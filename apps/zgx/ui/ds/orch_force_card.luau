@@ -25,8 +25,6 @@
 local HoverCard = require("@self/hover_card")
 local Button = require("@self/button")
 local Icon = require("@self/icon")
-local Text = require("@self/text")
-local FadeText = require("@self/fade_text")
 local Cells = require("@self/orch_cells")
 local status = require("@self/status")
 local locale = require("@self/locale")
@@ -135,7 +133,7 @@ local function facts(list: () -> { string }, class: string?, color: string?): No
 		flex_wrap = true,
 		gap = "$space.2",
 		ui.each(ui.computed(list), function(t: string): Node
-			return FadeText { t, style = "footnote", color = color or "$text.tertiary", min_w = 0 }
+			return ui.text { t, text_size = "$font.size.xs", color = color or "$text.tertiary", truncate = true, min_w = 0 }
 		end),
 	}
 end
@@ -151,8 +149,8 @@ local function chip(glyph: string, words: () -> string, color: string, class: st
 		rounded = "$radius.sm",
 		shrink = 0,
 		color = color,
-		Icon { name = glyph :: any, size = "xxs" },
-		Text { words, style = "label", tone = "inherit" },
+		Icon { name = glyph :: any, size = 11 },
+		ui.text { words, text_size = "$font.size.xs", weight = "$font.weight.medium" },
 	}
 end
 
@@ -296,7 +294,7 @@ function M.Card(props: Props): Node
 			end, ui.div { pt = "$zeron.space.hair", shrink = 0, status.StatusIcon { kind = function(): any
 				return st()
 			end, size = 14 } }),
-			Text {
+			ui.text {
 				function(): string
 					local x = n()
 					return if x then x.title else ""
@@ -305,8 +303,9 @@ function M.Card(props: Props): Node
 				lines = 2,
 				grow = 1,
 				min_w = 0,
-				style = "caption_strong",
-				tone = "primary",
+				text_size = "$font.size.sm",
+				weight = "$font.weight.medium",
+				color = "$text.primary",
 			},
 		},
 		-- Stopped by its usage limit: what it waits for, or where it runs
@@ -323,7 +322,7 @@ function M.Card(props: Props): Node
 			-- (Waiting, its title's glyph says so already.)
 			ui.show(function(): boolean
 				return limit.switched(lim())
-			end, Icon { name = "status-limited", size = "xxs" }),
+			end, Icon { name = "status-limited", size = 11 }),
 			-- (Its words as facts apart, spaced.)
 			ui.row {
 				class = "orch-force-card-limit-text",
@@ -334,7 +333,7 @@ function M.Card(props: Props): Node
 				ui.each(ui.computed(function(): { string }
 					return limit.parts(lim())
 				end), function(t: string): Node
-					return FadeText { t, style = "label", min_w = 0 }
+					return ui.text { t, text_size = "$font.size.xs", weight = "$font.weight.medium", truncate = true, min_w = 0 }
 				end),
 			},
 		}),
@@ -359,7 +358,7 @@ function M.Card(props: Props): Node
 		}),
 		ui.show(function(): boolean
 			return doing() ~= ""
-		end, Text { doing, class = "orch-force-card-doing", style = "footnote", tone = "primary", lines = 2, min_w = 0, w_full = true }),
+		end, ui.text { doing, class = "orch-force-card-doing", text_size = "$font.size.xs", color = "$text.primary", lines = 2, min_w = 0, w_full = true }),
 		ui.row {
 			w_full = true,
 			gap = "$space.1",
@@ -368,7 +367,7 @@ function M.Card(props: Props): Node
 			facts(context, "orch-force-card-context"),
 			ui.show(function(): boolean
 				return column() ~= ""
-			end, Text { column, class = "orch-force-card-column", shrink = 0, px = "$space.1", rounded = "$radius.sm", bg = "$zeron.chip.bg", style = "footnote", tone = "secondary" }),
+			end, ui.text { column, class = "orch-force-card-column", shrink = 0, px = "$space.1", rounded = "$radius.sm", bg = "$zeron.chip.bg", text_size = "$font.size.xs", color = "$text.secondary" }),
 		},
 		-- Signals: only those that apply.
 		ui.row {
@@ -505,14 +504,15 @@ function M.Card(props: Props): Node
 		class = "orch-force-card-orchestrator",
 		w_full = true,
 		gap = "$space.1",
-		Text {
+		ui.text {
 			function(): string
 				local x = n()
 				return if x then x.title else ""
 			end,
 			lines = 2,
-			style = "caption_strong",
-			tone = "primary",
+			text_size = "$font.size.sm",
+			weight = "$font.weight.medium",
+			color = "$text.primary",
 			w_full = true,
 		},
 		-- (A crew's, only for one that has a crew; a bot's next start.)
@@ -591,13 +591,14 @@ function M.Card(props: Props): Node
 		class = "orch-force-card-machine",
 		w_full = true,
 		gap = "$space.1",
-		Text {
+		ui.text {
 			function(): string
 				local x = n()
 				return if x then x.title else ""
 			end,
-			style = "caption_strong",
-			tone = "primary",
+			text_size = "$font.size.sm",
+			weight = "$font.weight.medium",
+			color = "$text.primary",
 		},
 		facts(function(): { string }
 				local d = device()
@@ -627,13 +628,14 @@ function M.Card(props: Props): Node
 		class = "orch-force-card-fold",
 		w_full = true,
 		gap = "$space.1",
-		Text {
+		ui.text {
 			function(): string
 				return locale.s("ds.orch.map.card.fold_title", { count = #folded() })
 			end,
 			class = "orch-force-card-fold-title",
-			style = "caption_strong",
-			tone = "primary",
+			text_size = "$font.size.sm",
+			weight = "$font.weight.medium",
+			color = "$text.primary",
 		},
 		ui.column {
 			w_full = true,
@@ -667,13 +669,14 @@ function M.Card(props: Props): Node
 							return if status.KINDS[k :: any] then k else "done"
 						end, size = 12 }),
 					},
-					FadeText {
+					ui.text {
 						function(): string
 							local ch = props.chat(cid)
 							return (ch and ch.title) or ""
 						end,
-						style = "footnote",
-						tone = "secondary",
+						text_size = "$font.size.xs",
+						color = "$text.secondary",
+						truncate = true,
 						min_w = 0,
 						grow = 1,
 					},

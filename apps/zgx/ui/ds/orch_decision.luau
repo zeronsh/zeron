@@ -74,9 +74,7 @@ local glass = require("@self/glass")
 local material = require("@self/material")
 local hue = require("@self/orch_hue")
 local decide = require("@self/orch_decide")
-local FadeText = require("@self/fade_text")
 local Text = require("@self/text")
-local text_styles = require("@self/text_styles")
 local Action = require("@self/orch_action")
 local toast = require("@self/toast")
 
@@ -161,8 +159,8 @@ local function score(s: { name: string, value: string }): Node
 		rounded = "$radius.full",
 		bg = "$zeron.secondary.bg",
 		shrink = 0,
-		Text { s.name, literal = true, style = "footnote", color = "$text.tertiary" },
-		Text { s.value, literal = true, tabular = true, style = "label", color = "$text.primary" },
+		ui.text { s.name, literal = true, text_size = "$font.size.xs", color = "$text.tertiary" },
+		ui.text { s.value, literal = true, tabular = true, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.primary" },
 	}
 end
 
@@ -179,8 +177,8 @@ local function link(props: Props, l: any): Node
 		items = "center",
 		shrink = 0,
 		rounded = "$radius.md",
-		bg = "transparent",
-		hover = control.wash(),
+		bg = "#00000000",
+		hover = { bg = "$hover" },
 		active = { bg = "$pressed" },
 		focus = control.ring,
 		on_click = function()
@@ -190,11 +188,8 @@ local function link(props: Props, l: any): Node
 		end,
 		if n
 			then badge.PullRequest { state = "open", number = n, size = "sm" }
-			else ui.div {
-				color = "$text.tertiary",
-				Icon { name = LINK_ICON[l.kind] or "arrow-up-right", size = "xs" },
-			},
-		if n then nil else FadeText { l.label or l.target or "", literal = true, max_w = 220, style = "footnote", color = "$text.secondary" },
+			else ui.div { color = "$text.tertiary", Icon { name = LINK_ICON[l.kind] or "arrow-up-right", size = 12 } },
+		if n then nil else ui.text { l.label or l.target or "", literal = true, truncate = true, max_w = 220, text_size = "$font.size.xs", color = "$text.secondary" },
 	}
 end
 
@@ -372,7 +367,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 			bg = function(): string
 				return if on() then "$selection.item" else material.pick("$zeron.settings.note", "$zeron.settings.card")()
 			end,
-			hover = control.wash(),
+			hover = { bg = "$hover" },
 			active = { bg = "$pressed" },
 			border = function(): number
 				return if on() then 2 elseif o.recommended then 1 else 1
@@ -420,7 +415,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					if o.index <= 9 then Kbd { text = tostring(o.index), tone = "quiet" } else nil,
+					if o.index <= 9 then Kbd { text = tostring(o.index), size = "sm", tone = "quiet" } else nil,
 					ui.text {
 						o.label,
 						literal = true,
@@ -432,10 +427,10 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						weight = "$font.weight.semibold",
 						color = "$text.primary",
 					},
-					ui.show(on, ui.div { class = "orch-decision-chosen", color = "$accent", shrink = 0, Icon { name = "check-circle", size = "md" } }),
+					ui.show(on, ui.div { class = "orch-decision-chosen", color = "$accent", shrink = 0, Icon { name = "check-circle", size = 16 } }),
 				},
 				if o.detail
-					then Text { o.detail, literal = true, wrap = true, w_full = true, style = "caption", color = "$text.secondary" }
+					then ui.text { o.detail, literal = true, wrap = true, w_full = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" }
 					else nil,
 				if #o.scores > 0
 					then ui.row {
@@ -457,17 +452,19 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						w_full = true,
 						gap = "$zeron.space.tight",
 						items = "start",
-						ui.div { color = "$accent", shrink = 0, pt = 2, Icon { name = "star-bold", size = "xxs" } },
-						ui.rich(text_styles.apply("footnote", {
+						ui.div { color = "$accent", shrink = 0, pt = 2, Icon { name = "star-bold", size = 11 } },
+						ui.rich {
 							wrap = true,
 							grow = 1,
 							min_w = 0,
+							text_size = "$font.size.xs",
+							line_height = "$font.line.xs",
 							ui.span { locale.t("ds.orch.decide.recommended"), weight = 500, color = "$accent" },
 							(function(): any
 								local w = decide.why(ask())
 								return if w then ui.span { `: {w}`, literal = true, color = "$text.secondary" } else nil
 							end)(),
-						})),
+						},
 					}
 					else nil,
 			},
@@ -541,11 +538,12 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 				gap = "$space.2",
 				items = "center",
 				status.StatusIcon { kind = state, size = 14 },
-				Text {
+				ui.text {
 					function(): string
 						return locale.s(`ds.orch.ask.{kind()}`)
 					end,
-					style = "label",
+					text_size = "$font.size.xs",
+					weight = "$font.weight.medium",
 					color = function(): string
 						return `$zeron.status.{state()}`
 					end,
@@ -557,9 +555,12 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 				ui.div { grow = 1 },
 				IconButton { icon = "close", label = locale.t("common.close"), size = "md", tone = "quiet", on_click = close },
 			},
-			ui.column(text_styles.apply("heading", {
+			ui.column {
 				class = "orch-decision-question",
 				w_full = true,
+				text_size = "$font.size.lg",
+				line_height = "$font.line.lg",
+				weight = "$font.weight.semibold",
 				color = "$text.primary",
 				Markdown {
 					text = function(): string
@@ -567,7 +568,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						return (a and a.question) or ""
 					end,
 				},
-			})),
+			},
 			-- Whose, whose orchestrator, how long ago; its links.
 			ui.row {
 				class = "orch-decision-meta",
@@ -591,8 +592,8 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 					gap = "$zeron.space.tight",
 					items = "center",
 					rounded = "$radius.md",
-					bg = "transparent",
-					hover = control.wash(),
+					bg = "#00000000",
+					hover = { bg = "$hover" },
 					active = { bg = "$pressed" },
 					focus = control.ring,
 					on_click = open_thread,
@@ -603,12 +604,13 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						end,
 						size = 6,
 					},
-					Text {
+					ui.text {
 						function(): string
 							local a = ask()
 							return props.name_of(a and a.from_chat) or ""
 						end,
-						style = "caption_strong",
+						text_size = "$font.size.sm",
+						weight = "$font.weight.medium",
 						color = "$text.secondary",
 					},
 				},
@@ -618,24 +620,24 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 				end, ui.row {
 					gap = "$space.1",
 					items = "center",
-					ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "bot", size = "xs" } },
-					Text {
+					ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "bot", size = 12 } },
+					ui.text {
 						function(): string
 							local a = ask()
 							return props.name_of(a and a.orchestrator_id) or ""
 						end,
-						style = "caption",
+						text_size = "$font.size.sm",
 						color = "$text.tertiary",
 					},
 				}),
-				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "clock-circle", size = "xs" } },
-				Text {
+				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "clock-circle", size = 12 } },
+				ui.text {
 					function(): string
 						local a = ask()
 						return locale.s("ds.orch.decide.asked_ago", { ago = status.ago(status.since((a and a.created) or 0)) })
 					end,
 					tabular = true,
-					style = "caption",
+					text_size = "$font.size.sm",
 					color = "$text.tertiary",
 				},
 				ui.div { w = ui.raw(4, "the links set a little apart") },
@@ -649,7 +651,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 				end, direction = "row", gap = "$zeron.space.tight", items = "center" }),
 			},
 		},
-		ui.div { w_full = true, h = control.HAIRLINE, shrink = 0, bg = "$border.subtle" },
+		ui.div { w_full = true, h = 1, shrink = 0, bg = "$border.subtle" },
 		-- What it's about, and the options.
 		ui.scroll {
 			class = "orch-decision-body",
@@ -684,15 +686,15 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						expanded = function(): boolean
 							return context_open:get()
 						end,
-						h = control.SCALE.xs,
+						h = 24,
 						px = "$space.2",
 						mx = ui.raw(-8, "its words in line with the text's"),
 						gap = "$space.2",
 						items = "center",
 						self = "start",
 						rounded = "$radius.md",
-						bg = "transparent",
-						hover = control.wash(),
+						bg = "#00000000",
+						hover = { bg = "$hover" },
 						focus = control.ring,
 						on_click = function()
 							context_open:set(not context_open:peek())
@@ -703,10 +705,10 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 								name = function(): any
 									return if context_open:get() then "alt-arrow-down" else "alt-arrow-right"
 								end,
-								size = "xs",
+								size = 12,
 							},
 						},
-						Text { locale.t("ds.orch.decide.context"), style = "caption_strong", color = "$text.secondary" },
+						ui.text { locale.t("ds.orch.decide.context"), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
 					},
 					ui.show(function(): boolean
 						return context_open:get()
@@ -773,7 +775,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 				},
 			},
 		},
-		ui.div { w_full = true, h = control.HAIRLINE, shrink = 0, bg = "$border.subtle" },
+		ui.div { w_full = true, h = 1, shrink = 0, bg = "$border.subtle" },
 		-- The foot: a reply, and the ways out.
 		ui.column {
 			class = "orch-decision-foot",
@@ -828,7 +830,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 					tone = "ghost",
 					size = "sm",
 					on_click = open_thread,
-					ui.div { color = "$text.tertiary", Icon { name = "chat-round-line", size = "sm" } },
+					ui.div { color = "$text.tertiary", Icon { name = "chat-round-line", size = 14 } },
 					locale.t("ds.orch.decide.open_thread"),
 				},
 				ui.div { grow = 1 },
@@ -844,7 +846,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						on_click = function()
 							action_defer_open:set(true)
 						end,
-						ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = "sm" } },
+						ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = 14 } },
 						locale.t("ds.orch.decide.defer"),
 					},
 				}),
@@ -929,7 +931,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 					tone = "ghost",
 					size = "sm",
 					on_click = open_thread,
-					ui.div { color = "$text.tertiary", Icon { name = "chat-round-line", size = "sm" } },
+					ui.div { color = "$text.tertiary", Icon { name = "chat-round-line", size = 14 } },
 					locale.t("ds.orch.decide.open_thread"),
 				},
 				ui.div { grow = 1 },
@@ -945,7 +947,7 @@ local Body = ui.component(function(args: { props: Props, phase: State<number> })
 						on_click = function()
 							defer_open:set(true)
 						end,
-						ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = "sm" } },
+						ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = 14 } },
 						locale.t("ds.orch.decide.defer"),
 					},
 				},
@@ -1036,7 +1038,7 @@ local Overlay = ui.component(function(args: OverlayArgs): Node
 		p = 0,
 		gap = 0,
 		rounded = "$zeron.dialog.radius",
-		bg = "transparent",
+		bg = "#00000000",
 		border = 0,
 		shadow = "$zeron.dialog.stage",
 		dismiss_on_backdrop = true,
@@ -1191,10 +1193,11 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 				gap = "$space.2",
 				items = "center",
 				status.StatusIcon { kind = state, size = 14 },
-				Text {
+				ui.text {
 					said,
 					class = "orch-qa-dialog-state",
-					style = "label",
+					text_size = "$font.size.xs",
+					weight = "$font.weight.medium",
 					color = function(): string
 						return `$zeron.status.{state()}`
 					end,
@@ -1242,9 +1245,12 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 				},
 				IconButton { icon = "close", label = locale.t("common.close"), size = "md", tone = "quiet", on_click = props.on_close },
 			},
-			ui.column(text_styles.apply("heading", {
+			ui.column {
 				class = "orch-decision-question",
 				w_full = true,
+				text_size = "$font.size.lg",
+				line_height = "$font.line.lg",
+				weight = "$font.weight.semibold",
 				color = "$text.primary",
 				Markdown {
 					text = function(): string
@@ -1253,7 +1259,7 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 					end,
 					breaks = true,
 				},
-			})),
+			},
 			-- Who answered (a way into the thread), when; where it was asked.
 			ui.row {
 				class = "orch-decision-meta",
@@ -1277,8 +1283,8 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 					gap = "$zeron.space.tight",
 					items = "center",
 					rounded = "$radius.md",
-					bg = "transparent",
-					hover = control.wash(),
+					bg = "#00000000",
+					hover = { bg = "$hover" },
 					active = { bg = "$pressed" },
 					focus = control.ring,
 					on_click = open_thread,
@@ -1289,10 +1295,10 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 						end,
 						size = 6,
 					},
-					Text { who, style = "caption_strong", color = "$text.secondary" },
+					ui.text { who, text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
 				}),
-				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "clock-circle", size = "xs" } },
-				Text {
+				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "clock-circle", size = 12 } },
+				ui.text {
 					function(): string
 						local e = entry()
 						if e and e.answered then
@@ -1302,7 +1308,7 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 					end,
 					class = "orch-qa-dialog-when",
 					tabular = true,
-					style = "caption",
+					text_size = "$font.size.sm",
 					color = "$text.tertiary",
 				},
 				ui.show(function(): boolean
@@ -1320,8 +1326,8 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 						items = "center",
 						shrink = 0,
 						rounded = "$radius.md",
-						bg = "transparent",
-						hover = control.wash(),
+						bg = "#00000000",
+						hover = { bg = "$hover" },
 						active = { bg = "$pressed" },
 						focus = control.ring,
 						on_click = function()
@@ -1332,13 +1338,13 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 								source(e)
 							end
 						end,
-						ui.div { color = "$text.tertiary", Icon { name = "arrow-up-right", size = "xs" } },
-						Text { locale.t("ds.orch.qa.where_asked"), style = "footnote", color = "$text.secondary" },
+						ui.div { color = "$text.tertiary", Icon { name = "arrow-up-right", size = 12 } },
+						ui.text { locale.t("ds.orch.qa.where_asked"), text_size = "$font.size.xs", color = "$text.secondary" },
 					},
 				}),
 			},
 		},
-		ui.div { w_full = true, h = control.HAIRLINE, shrink = 0, bg = "$border.subtle" },
+		ui.div { w_full = true, h = 1, shrink = 0, bg = "$border.subtle" },
 		-- The answer, whole, as the thread wrote it.
 		ui.scroll {
 			class = "orch-decision-body",
@@ -1372,18 +1378,18 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 				}),
 				ui.show(function(): boolean
 					return not answered()
-				end, Text {
+				end, ui.text {
 					function(): string
 						local e = entry()
 						return locale.s(if e and e.answering then "ds.orch.qa.dialog_answering" else "ds.orch.qa.dialog_waiting")
 					end,
 					class = "orch-qa-dialog-none",
-					style = "caption",
+					text_size = "$font.size.sm",
 					color = "$text.tertiary",
 				}),
 			},
 		},
-		ui.div { w_full = true, h = control.HAIRLINE, shrink = 0, bg = "$border.subtle" },
+		ui.div { w_full = true, h = 1, shrink = 0, bg = "$border.subtle" },
 		-- The foot: a follow-up, asked of the same thread.
 		ui.column {
 			class = "orch-decision-foot",
@@ -1420,7 +1426,7 @@ local AnswerBody = ui.component(function(args: { props: AnswerProps, entry: () -
 					tone = "ghost",
 					size = "sm",
 					on_click = open_thread,
-					ui.div { color = "$text.tertiary", Icon { name = "chat-round-line", size = "sm" } },
+					ui.div { color = "$text.tertiary", Icon { name = "chat-round-line", size = 14 } },
 					locale.t("ds.orch.decide.open_thread"),
 				}),
 				ui.div { grow = 1 },

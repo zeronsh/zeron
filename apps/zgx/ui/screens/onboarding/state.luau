@@ -77,19 +77,6 @@ function M.order(): { Step }
 	return out
 end
 
--- The address a name makes (zeron.sh/<slug>): lower case, every run of
--- anything but letters and digits one hyphen, none at either end. Name
--- your organization's line, and its page's proposal.
-function M.slug(s: string): string
-	local out = string.gsub(string.lower(s), "[^%w]+", "-")
-	return (string.gsub(out, "^%-*(.-)%-*$", "%1"))
-end
-
--- Where a step stands among the numbered ones (all but sign-in; done is
--- the last), and how many there are: the dots. Every step of the way through counts,
--- the ones passed over in this run too (a username already had, an
--- organization already in, pages finished before), so the dots stay put
--- as the run learns about the account. Nil for an unnumbered step.
 function M.position(step: Step): (number?, number)
 	local n: number? = nil
 	local count = 0

@@ -1,11 +1,6 @@
 local locale = require("@self/locale")
 local HoverCard = require("@self/hover_card")
 local progress = require("@self/progress")
-local Text = require("@self/text")
-
--- The ring (the chips' glyph size) and the card it opens.
-local RING = 12
-local CARD_W = 248
 
 export type Usage = { tokens: number?, window: number? }
 
@@ -45,8 +40,8 @@ end
 function M.Ring(props: { fraction: () -> number, ink: ((f: number) -> string)? }): Node
 	local ink = props.ink or M.ink
 	return ui.canvas {
-		w = RING,
-		h = RING,
+		w = 12,
+		h = 12,
 		shrink = 0,
 		draw = function(c, w, h)
 			local f = props.fraction()
@@ -76,7 +71,7 @@ function M.Card(props: { usage: () -> Usage? }): Node
 	end
 	return HoverCard.Card {
 		id = "composer-context-card",
-		w = CARD_W,
+		w = 248,
 		p = "$space.1",
 		gap = 0,
 		ui.row {
@@ -84,18 +79,20 @@ function M.Card(props: { usage: () -> Usage? }): Node
 			px = "$space.2",
 			gap = "$space.2",
 			items = "center",
-			Text {
+			ui.text {
 				locale.t("ds.composer.context.heading"),
-				style = "label",
-				tone = "tertiary",
 				grow = 1,
+				text_size = "$font.size.xs",
+				weight = "$font.weight.medium",
+				color = "$text.tertiary",
 			},
-			ui.show(known, Text {
+			ui.show(known, ui.text {
 				function(): string
 					return locale.s("ds.composer.context.percent", { n = math.floor((fraction() or 0) * 100 + 0.5) })
 				end,
-				style = "label",
 				tabular = true,
+				text_size = "$font.size.xs",
+				weight = "$font.weight.medium",
 				color = function(): string
 					return M.ink(fraction() or 0)
 				end,
@@ -117,26 +114,30 @@ function M.Card(props: { usage: () -> Usage? }): Node
 			}),
 			ui.column {
 				gap = "$zeron.space.hair",
-				Text {
+				ui.text {
 					function(): string
 						return (M.lines(usage()))
 					end,
-					style = "caption_strong",
 					id = "composer-context-used",
 					tabular = true,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					weight = "$font.weight.medium",
+					color = "$text.primary",
 				},
 				ui.show(function(): boolean
 					local _, second = M.lines(usage())
 					return second ~= nil
-				end, Text {
+				end, ui.text {
 					function(): string
 						local _, second = M.lines(usage())
 						return second or ""
 					end,
-					style = "caption",
-					tone = "tertiary",
 					id = "composer-context-left",
 					tabular = true,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					color = "$text.tertiary",
 				}),
 			},
 		},

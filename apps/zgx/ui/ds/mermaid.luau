@@ -3,8 +3,6 @@ local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
 local Lightbox = require("@self/lightbox")
 local locale = require("@self/locale")
-local look = require("@self/look")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -30,7 +28,7 @@ function M.writing(source: string, code: string): boolean
 end
 
 local function color(token: string): string?
-	local v = look.worn(token)
+	local v = ui.theme.get(token)
 	return if type(v) == "string" then v else nil
 end
 
@@ -100,7 +98,7 @@ export type Props = {
 }
 
 local function strip_button(props: { [string]: any }): Node
-	props.rounded = control.nested("$radius.xl", 1, control.CODE_HEAD.room)
+	props.rounded = ui.raw(control.nest("$radius.xl", 1, 5), "concentric with the code block, as its Copy")
 	props.size = "sm"
 	return IconButton(props :: any)
 end
@@ -202,22 +200,22 @@ M.Diagram = ui.component(function(props: Props): Node
 			min_w = 0,
 			rounded = "$radius.xl",
 			bg = "$zeron.prose.code.bg",
-			border = control.HAIRLINE,
+			border = 1,
 			border_color = "$zeron.prose.code.edge",
 			overflow = "hidden",
 			ui.row {
-				h = control.CODE_HEAD.h,
+				h = 34,
 				pl = "$space.4",
-				pr = ui.raw(control.CODE_HEAD.room, "even with Copy's room in the head"),
+				pr = ui.raw(5, "even with Copy's room in the 34 strip"),
 				items = "center",
 				gap = "$space.1",
 				selectable = false,
 				focus_group = "horizontal",
-				Text {
+				ui.text {
 					lang,
-					style = "footnote",
-					tone = "tertiary",
 					literal = true,
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
 					grow = 1,
 					min_w = 0,
 				},
@@ -231,23 +229,23 @@ M.Diagram = ui.component(function(props: Props): Node
 				},
 				ui.button {
 					label = locale.t("ds.markdown.copy_code"),
-					h = control.SCALE.xs,
+					h = 24,
 					px = "$space.2",
 					gap = "$space.1",
 					items = "center",
-					rounded = control.nested("$radius.xl", 1, control.CODE_HEAD.room),
-					bg = "transparent",
+					rounded = ui.raw(control.nest("$radius.xl", 1, 5), "concentric with the code block: its corner less its edge and inset"),
+					bg = "#00000000",
 					color = "$text.tertiary",
 					text_size = "$font.size.xs",
-					hover = control.wash("$text.primary"),
+					hover = { bg = "$hover", color = "$text.primary" },
 					active = { bg = "$pressed" },
-					focus = control.ring,
+					focus = { border = 0 },
 					on_click = copy,
 					Icon {
 						name = function()
 							return if copied:get() then "check" else "copy"
 						end,
-						size = "xs",
+						size = 12,
 					},
 					ui.text(function()
 						return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")
@@ -342,14 +340,14 @@ M.Diagram = ui.component(function(props: Props): Node
 					items = "center",
 					px = "$space.1",
 					color = "$text.tertiary",
-					Icon { name = "danger-triangle", size = "xs" },
-					Text {
+					Icon { name = "danger-triangle", size = 12 },
+					ui.text {
 						function(): string
 							local r = result:get()
 							return locale.s("ds.mermaid.failed", { reason = if r then (r :: any).error or "" else "" })
 						end,
-						style = "footnote",
-						tone = "tertiary",
+						text_size = "$font.size.xs",
+						color = "$text.tertiary",
 						grow = 1,
 						min_w = 0,
 					},

@@ -1,7 +1,6 @@
 -- Settings → Billing: the credits that run Cloud chats, the shipping app's Settings → Billing (crates/ui settings/billing.rs) in this design.
 
 local ds = require("@ds")
-local sizes = require("@ds/sizes")
 local billing = require("@account/billing")
 local cloud = require("@account/cloud")
 local cloud_page = require("@app/screens/settings/cloud")
@@ -9,8 +8,6 @@ local search = require("@app/screens/settings/search")
 local toast = require("@ds/toast")
 local locale = require("@ds/locale")
 local material = require("@ds/material")
-local Text = require("@ds/text")
-local control = require("@ds/control")
 
 local M = {}
 
@@ -93,13 +90,14 @@ end
 local function quiet(text: string | Message | () -> string, props: { [string]: any }?): Node
 	local t: { [any]: any } = {
 		text,
-		style = "caption",
-		tone = "tertiary",
+		text_size = "$font.size.sm",
+		line_height = "$font.line.sm",
+		color = "$text.tertiary",
 	}
 	for k, v in props or {} do
 		t[k] = v
 	end
-	return Text(t :: any)
+	return ui.text(t)
 end
 
 function M.view(): Node
@@ -205,19 +203,23 @@ function M.view(): Node
 					gap = "$space.2",
 					items = "baseline",
 					grow = 1,
-					Text {
+					ui.text {
 						function(): string
 							return group(math.floor(math.max(0, c().total)))
 						end,
-						style = "title",
+						text_size = "$font.size.xxl",
+						line_height = "$font.line.xxl",
+						weight = "$font.weight.semibold",
+						color = "$text.primary",
 						tabular = true,
 					},
-					Text {
+					ui.text {
 						function(): string
 							return ui.t("settings.billing.credits.unit", { n = math.floor(math.max(0, c().total)) }):get()
 						end,
-						style = "body",
-						tone = "secondary",
+						text_size = "$font.size.md",
+						line_height = "$font.line.md",
+						color = "$text.secondary",
 					},
 				},
 				quiet(figure_line),
@@ -226,7 +228,7 @@ function M.view(): Node
 				return share("monthly") + share("extra") > 0
 			end, ui.row {
 				w_full = true,
-				h = sizes.METER,
+				h = 4,
 				rounded = "$radius.full",
 				bg = "$zeron.secondary.bg",
 				overflow = "hidden",
@@ -251,7 +253,7 @@ function M.view(): Node
 			}),
 		}
 		local function amount(text: () -> string): Node
-			return Text { text, style = "body", tabular = true }
+			return ui.text { text, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.primary", tabular = true }
 		end
 		return ds.Settings.Section {
 			title = ui.t("settings.billing.credits.title"),
@@ -307,12 +309,12 @@ function M.view(): Node
 		return ui.column {
 			grow = 1,
 			basis = 0,
-			min_w = sizes.PLAN_CARD,
+			min_w = 150,
 			p = "$space.4",
 			gap = "$space.1",
 			rounded = "$radius.xl",
-			bg = material.card(),
-			border = control.HAIRLINE,
+			bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
+			border = 1,
 			border_color = function(): string
 				return if current() then "$zeron.selected.ring" else "$zeron.settings.edge"
 			end,
@@ -322,22 +324,24 @@ function M.view(): Node
 				w_full = true,
 				items = "center",
 				justify = "between",
-				h = sizes.CHIP,
-				Text { p.name, style = "body_strong", tone = "secondary" },
+				h = 20,
+				ui.text { p.name, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.secondary" },
 				ui.show(current, ds.Badge { ui.t("settings.billing.plan.current"), size = "sm", tone = "accent" }),
 			},
 			ui.row {
 				gap = "$space.1",
 				items = "baseline",
 				pt = "$space.1",
-				Text { M.price(p.price_cents), style = "headline", tabular = true },
+				ui.text { M.price(p.price_cents), text_size = "$font.size.xl", line_height = "$font.line.xl", weight = "$font.weight.semibold", color = "$text.primary", tabular = true },
 				quiet(ui.t("settings.billing.plan.per_month")),
 			},
-			Text {
+			ui.text {
 				function(): string
 					return ui.t("settings.billing.plan.a_month", { credits = credits_of(p.monthly_credits) }):get()
 				end,
-				style = "caption",
+				text_size = "$font.size.sm",
+				line_height = "$font.line.sm",
+				color = "$text.primary",
 				pt = "$space.1",
 			},
 			quiet(function(): string
@@ -430,7 +434,7 @@ function M.view(): Node
 								on_click = function()
 									open("portal", billing.manage)
 								end,
-								ds.Icon { name = "arrow-up-right", size = "sm" },
+								ds.Icon { name = "arrow-up-right", size = 14 },
 							},
 						},
 					}),

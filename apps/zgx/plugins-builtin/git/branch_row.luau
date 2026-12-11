@@ -1,8 +1,8 @@
 --!strict
 
+local PanelHome = require("@ds/panel_home")
 local Tooltip = require("@ds/tooltip")
-local Badge = require("@ds/badge")
-local Text = require("@ds/text") :: any
+local control = require("@ds/control")
 
 return function(zeron: any, Repo: any)
 	local heard = ui.state("git.branch_totals", {} :: { [string]: any })
@@ -52,39 +52,57 @@ return function(zeron: any, Repo: any)
 		end
 		return ui.show(function(): boolean
 			return totals() ~= nil
-		end, Badge.Tag {
+		end, ui.row {
 			id = "git-branch-totals",
+			role = "button",
 			label = function(): string
 				local t = totals() or { adds = 0, dels = 0 }
 				return zeron.s("home.diff_label", { adds = t.adds, dels = t.dels })
 			end,
 			tooltip = Tooltip { zeron.t("home.branch_changes") },
+			focusable = true,
+			cursor = "pointer",
+			shrink = 0,
+			h = 24,
+			px = "$space.1",
+			gap = "$space.1",
+			items = "center",
+			rounded = PanelHome.inner(6),
+			hover = { bg = "$hover" },
+			focus = control.ring,
 			on_click = function()
 				if panel then
 					Repo.open_tab(panel, session, "changes", "branch")
 				end
 			end,
-			parts = {
-				Text {
-					function(): string
-						local t = totals()
-						return if t then `+{t.adds}` else ""
-					end,
-					style = "mono_small",
-					literal = true,
-					tabular = true,
-					color = "$zeron.diff.added",
-				},
-				Text {
-					function(): string
-						local t = totals()
-						return if t then `−{t.dels}` else ""
-					end,
-					style = "mono_small",
-					literal = true,
-					tabular = true,
-					color = "$zeron.diff.removed",
-				},
+			on_key = function(e: any): boolean?
+				if (e.key == "Enter" or e.key == " ") and panel then
+					Repo.open_tab(panel, session, "changes", "branch")
+					return true
+				end
+				return nil
+			end,
+			ui.text {
+				function(): string
+					local t = totals()
+					return if t then `+{t.adds}` else ""
+				end,
+				literal = true,
+				font = "$font.mono",
+				tabular = true,
+				text_size = "$font.size.xs",
+				color = "$zeron.diff.added",
+			},
+			ui.text {
+				function(): string
+					local t = totals()
+					return if t then `−{t.dels}` else ""
+				end,
+				literal = true,
+				font = "$font.mono",
+				tabular = true,
+				text_size = "$font.size.xs",
+				color = "$zeron.diff.removed",
 			},
 		})
 	end

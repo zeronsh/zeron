@@ -232,7 +232,7 @@ test("a path that isn't there says so", function()
 	at_home(app, "MacBook Pro")
 	app:type('role:textbox "Search"', "/gone")
 	choose(app, "/gone")
-	expect(app:wait('~"No folder at /gone"', { timeout_ms = 2000 })).to_be(true)
+	expect(app:wait('~"NO FOLDER AT /GONE"', { timeout_ms = 2000 })).to_be(true)
 end)
 
 test("⌘L as the menu has it (the browser's Open Location) goes to an open palette", function()

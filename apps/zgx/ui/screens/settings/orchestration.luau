@@ -52,26 +52,38 @@ function M.view(): Node
 		ds.Settings.Section {
 			title = ui.t("settings.orchestration.crew_section"),
 			ds.Settings.Group {
-				search.row("auto_archive", {
-					label = ui.t("settings.orchestration.auto_archive.label"),
-					description = ui.t("settings.orchestration.auto_archive.description"),
-					control = ds.Switch { value = orchestration.auto_archive, label = ui.t("settings.orchestration.auto_archive.label") },
-				}),
+				search.anchor(
+					"auto_archive",
+					ds.Settings.Row {
+						label = ui.t("settings.orchestration.auto_archive.label"),
+						description = ui.t("settings.orchestration.auto_archive.description"),
+						control = ds.Switch { value = orchestration.auto_archive, label = ui.t("settings.orchestration.auto_archive.label") },
+					}
+				),
 				-- (Holds only while archiving is on: dimmed and out of reach
 				-- while it's off.)
-				search.row("idle_hours", {
-					label = ui.t("settings.orchestration.idle_hours.label"),
-					description = ui.t("settings.orchestration.idle_hours.description"),
-					disabled = function(): boolean
-						return not on()
-					end,
-					control_width = "sm",
-					control = ds.Select {
-						value = orchestration.idle_hours,
-						name = ui.t("settings.orchestration.idle_hours.label"),
-						options = idle_options,
-					},
-				}),
+				search.anchor(
+					"idle_hours",
+					ui.div {
+						w_full = true,
+						opacity = function()
+							return if on() then 1 else "$zeron.disabled"
+						end,
+						disabled = function()
+							return not on()
+						end,
+						ds.Settings.Row {
+							label = ui.t("settings.orchestration.idle_hours.label"),
+							description = ui.t("settings.orchestration.idle_hours.description"),
+							control = ds.Select {
+								value = orchestration.idle_hours,
+								name = ui.t("settings.orchestration.idle_hours.label"),
+								w = 160,
+								options = idle_options,
+							},
+						},
+					}
+				),
 			},
 		},
 	}

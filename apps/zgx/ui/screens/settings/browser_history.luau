@@ -6,7 +6,6 @@ local locale = require("@ds/locale")
 local IconButton = require("@ds/icon_button").IconButton
 local search = require("@app/screens/settings/search")
 local data = require("@app/screens/panel/browser_data")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -19,7 +18,9 @@ search.index(M.ID, ui.t("settings.browser_history.title"), ui.t("settings.browse
 	{ key = "history", title = ui.t("settings.browser.history_search"), terms = ui.t("settings.browser.history_terms") },
 })
 
-local row = search.row
+local function row(key: string, props: any): Node
+	return search.anchor(key, ds.Settings.Row(props))
+end
 
 local SPANS: { [string]: number? } = { hour = 3600, day = 86400, week = 7 * 86400, month = 28 * 86400, all = nil }
 local function span_options(): { { value: string, label: string } }
@@ -150,14 +151,14 @@ local VisitRow = ui.component(function(props: { visit: data.Visit, now: State<an
 				items = "end",
 				justify = "center",
 				h = "$zeron.icon_button.sm",
-				Text {
+				ui.text {
 					function(): string
 						return locale.clock(it().at)
 					end,
-					style = "caption",
-					tone = "tertiary",
 					literal = true,
 					tabular = true,
+					text_size = "$font.size.sm",
+					color = "$text.tertiary",
 					opacity = function(): number
 						return if lit() then 0 else 1
 					end,
@@ -239,13 +240,12 @@ function M.view(): Node
 					description = function(): string
 						return ui.t("settings.browser.clear_history.description", { n = total() }):get()
 					end,
-					control_width = "sm",
 					control = ui.row {
 						gap = "$space.2",
 						items = "center",
 						ui.div {
 							id = "settings-browser-span",
-							ds.Select { value = span, name = ui.t("settings.browser.clear_history.span"), options = span_options },
+							ds.Select { value = span, name = ui.t("settings.browser.clear_history.span"), w = 144, options = span_options },
 						},
 						ds.Button {
 							id = "settings-browser-clear",
@@ -308,16 +308,21 @@ function M.view(): Node
 				py = "$space.4",
 				ds.Hint { ui.t("settings.browser.history_none_match") },
 			}),
-			ds.Settings.ShowMore {
-				id = "settings-browser-more",
-				when = function(): boolean
-					return #visits:get() >= shown:get()
-				end,
-				on_click = function()
-					shown:set(shown:peek() + SHOWN)
-				end,
-				ui.text { ui.t("settings.browser.history_more") },
-			},
+			ui.show(function(): boolean
+				return #visits:get() >= shown:get()
+			end, ui.row {
+				w_full = true,
+				justify = "center",
+				ds.Button {
+					id = "settings-browser-more",
+					tone = "ghost",
+					size = "sm",
+					on_click = function()
+						shown:set(shown:peek() + SHOWN)
+					end,
+					ui.text { ui.t("settings.browser.history_more") },
+				},
+			}),
 		}),
 	}
 end

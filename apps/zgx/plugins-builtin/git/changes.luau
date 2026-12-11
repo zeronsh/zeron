@@ -1,25 +1,6 @@
 --!strict
--- Changes: what changed in a session's checkout, on the design system's
--- list (ds/git_changes); the styleguide's Commit page
--- (demos/example_git_commit) shows this view. Three scopes, as Zeron's Changes pane has them: the
--- work tree (against the last commit: staged or not, a box each), the
--- branch (since it left its base) and the last turn (since a chat's turn
--- started on its device). Under the list, the commit: its message and
--- Commit (and push, or amend); while a push goes, its progress; a push
--- refused, why, and what to do.
---
--- Its head holds the branch's slot (`slot:git.branch`, providing
--- `git_branch`: the session, its branch, its upstream, whether it's
--- pushed, how far ahead): the GitHub plugin puts "Create pull request" or
--- its pull request there. The Git plugin itself knows only git.
---
--- The list follows the checkout in place: files that move are drawn
--- again, the rest stay as they stood (ds/git_changes, `files` a function).
--- What's open, folded, chosen and where it's scrolled are by path, kept on
--- the session's model while the window is.
 
 local Changes = require("@ds/git_changes")
-local InlineError = require("@ds/inline_error")
 local git = require("@ds/git")
 local Badge = require("@ds/badge")
 local Button = require("@ds/button")
@@ -36,8 +17,6 @@ local people = require("@ds/people")
 local progress = require("@ds/progress")
 local banner = require("@ds/banner")
 local Inline = require("@ds/inline_block")
-local Text = require("@ds/text") :: any
-local motion = require("@ds/motion") :: any
 
 
 return function(zeron: any, Repo: any, words: any)
@@ -238,7 +217,7 @@ return function(zeron: any, Repo: any, words: any)
 				return nil
 			end
 			if f.status == "conflict" then
-				return git.no_check()
+				return ui.div { w = 16, h = 16, shrink = 0 }
 			end
 			return Checkbox {
 				value = function(): boolean
@@ -282,16 +261,21 @@ return function(zeron: any, Repo: any, words: any)
 		end
 		local function foot_of(f: Repo.File): Node?
 			if f.binary then
-				return Text { zeron.t("diff.binary"), style = "caption", tone = "tertiary" }
+				return ui.text { zeron.t("diff.binary"), text_size = "$font.size.sm", color = "$text.tertiary" }
 			end
 			local d = m.diff_of(f)
 			if d and d.problem then
-				return InlineError { words(d.problem, m.status:peek()).body }
+				return ui.text { words(d.problem, m.status:peek()).body, text_size = "$font.size.sm", color = "$zeron.tone.danger.ink" }
 			end
 			if d and d.cut then
-				return Text { zeron.t("diff.cut"), style = "caption", tone = "tertiary" }
+				return ui.text { zeron.t("diff.cut"), text_size = "$font.size.sm", color = "$text.tertiary" }
 			end
-			return progress.Line { zeron.t("diff.loading"), label = zeron.s("loading") }
+			return ui.row {
+				gap = "$space.2",
+				items = "center",
+				progress.ProgressRing { size = 12, tone = "neutral", label = zeron.s("loading") },
+				ui.text { zeron.t("diff.loading"), text_size = "$font.size.sm", color = "$text.tertiary" },
+			}
 		end
 		local function foot_when(f: Repo.File): boolean
 			if f.binary then
@@ -518,7 +502,7 @@ return function(zeron: any, Repo: any, words: any)
 						offset = diff_offset,
 					},
 				}
-			end, { w_full = true, h_full = true, enter = motion.timed({ opacity = { 0, 1 } }, "instant") })
+			end, { w_full = true, h_full = true, enter = { opacity = { 0, 1 }, duration = 100 } })
 		end
 
 		local function phase(): string
@@ -593,10 +577,10 @@ return function(zeron: any, Repo: any, words: any)
 				min_h = 0,
 				gap = "$space.4",
 				items = "stretch",
-				ui.column { w = "$zeron.git.list", shrink = 0, min_h = 0, panel(false) },
+				ui.column { w = ui.raw(360, "the gallery's file list beside a diff"), shrink = 0, min_h = 0, panel(false) },
 				ui.column { grow = 1, min_w = 0, min_h = 0, diff_card() },
 			}
-		end, { w_full = true, grow = 1, min_h = 0, enter = motion.timed({ opacity = { 0, 1 } }, "fast") })
+		end, { w_full = true, grow = 1, min_h = 0, enter = { opacity = { 0, 1 }, duration = 120 } })
 
 		local function commit(push: boolean, amend: boolean)
 			local message = m.message:peek()
@@ -649,8 +633,8 @@ return function(zeron: any, Repo: any, words: any)
 								local where = if s and s.upstream then s.upstream else `{(s and s.remote) or "origin"}/{(s and s.branch) or ""}`
 								return zeron.s("push.pushing", { n = math.max(1, (s and s.ahead) or 1), where = where })
 							end,
-							style = "body",
 							grow = 1,
+							text_size = "$font.size.md",
 							color = "$text.secondary",
 						},
 					},

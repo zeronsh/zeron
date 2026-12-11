@@ -13,21 +13,11 @@ local primitives_groups = require("@demos/primitives")
 local patterns_groups = require("@demos/patterns")
 -- Which of Zeron's built-in plugins run (Orchestrators' demos here).
 local plugins = require("@account/plugins")
--- The styleguide's Foundations pages (styleguide/pages), first in the sidebar.
-local styleguide_pages = require("@styleguide/pages")
--- Its contents: parts and chapters, a find field (styleguide/nav).
-local styleguide_nav = require("@styleguide/nav")
--- Its chapters, which the Orchestrators plugin's pages join while it's on.
-local styleguide_chapters = require("@styleguide/chapters")
-local icon_sizes = require("@ds/icon_sizes")
-local styleguide_board = require("@styleguide/doc/board")
--- Each Primitives page's state grids (styleguide/states), over its examples.
-local styleguide_states = require("@styleguide/states") :: { [string]: () -> { any } }
-local motion = require("@ds/motion")
 ds.setup()
 
 local dark = ui.persist("dark", true)
 local frosted = ds.material.frosted
+local sidebar = ui.persist("sidebar", true)
 local page = ui.persist("page", "buttons")
 local router: Router
 local function page_of(name: string): string
@@ -36,11 +26,8 @@ end
 local function on_page(id: string): boolean
 	return page_of(router.route:get().name) == id
 end
--- The windows' own chrome (the traffic lights) in the theme shown.
--- (Where there is no host, as in a test, there is no chrome to follow.)
 ui.effect(function()
-	local d = dark:get()
-	pcall(ui.invoke, "appearance", d)
+	ui.invoke("appearance", dark:get())
 end)
 local picked = ui.state("picked", 2)
 local on = ui.state("on", true)
@@ -142,182 +129,97 @@ local BRANCHES: { Dropdown.Item } = {
 	{ value = "zeron/composer", label = "zeron/composer" },
 }
 
--- The window as Zeron's is laid out (screens/shell, ds/sidebar,
--- ds/title_bar): the top bar's strip, and under it two cards set into the
--- window, the sidebar's and the page's, the window's gap round and between
--- them. (Geometry, not spacing: Zeron's own numbers.)
-local TOP = 42
-local GAP = (ui.theme.get("zeron.inset.gap") :: number?) or 4
--- The width of the bar's switches, as the title bar measures it.
-local bar_actions_w = ui.state("styleguide_bar_actions_w", 0)
-local FOOT = 5
--- The sidebar's width, as Zeron's (screens/shell/fit_policy): its default,
--- the least its rows read at, the most; dragged at its edge, kept across
--- launches, and always leaving the page this much.
-local SIDEBAR_W, SIDEBAR_MIN, SIDEBAR_MAX, PAGE_MIN = 272, 242, 400, 420
-local sidebar_w = ui.persist("styleguide_sidebar_w", SIDEBAR_W)
--- Folded away (⌘B, the title bar's toggle), kept across launches.
-local collapsed = ui.persist("styleguide_collapsed", false)
--- The width it takes now: its width, or 0 folded away; eased on the
--- column's motion as it folds and opens (ds/motion `column`), followed at
--- once as its edge is dragged.
-local nav_w = ui.state("nav_w", if collapsed:peek() then 0 else sidebar_w:peek())
--- (Open, at its width: a reload keeps the old width's state otherwise.)
-if not collapsed:peek() then
-	nav_w:set(sidebar_w:peek())
-end
+local TITLEBAR, SIDEBAR_W = 40, 220
+local SIDEBAR_MIN, PAGE_MIN = 160, 280
+local sidebar_w = ui.persist("sidebar_w", SIDEBAR_W)
+local nav_w = ui.state("nav_w", if sidebar:peek() then sidebar_w:peek() else 0)
 local function show_sidebar(open: boolean)
-	collapsed:set(not open)
-	anime.animate(nav_w, motion.column(nav_w:peek(), if open then sidebar_w:peek() else 0))
+	sidebar:set(open)
+	anime.animate(nav_w, { value = if open then sidebar_w:peek() else 0, duration = 200, ease = "out(3)" })
 end
-ui.command {
-	id = "styleguide.toggle_sidebar",
-	title = "Toggle sidebar",
-	menu = "View",
-	-- (As the app's own ⌘B, screens/shell/keys: reserved, its key a
-	-- function.)
-	key = function(): string?
-		return "cmd+b"
-	end,
-	reserved = true,
-	run = function()
-		show_sidebar(collapsed:peek())
-	end,
-}
-ui.command {
-	id = "styleguide.find",
-	title = "Find a page",
-	menu = "View",
-	-- (The Command palette page keeps ⌘K for itself while it shows.)
-	key = function(): string?
-		return if ui.shared("styleguide.palette_shows", false):get() then nil else "cmd+k"
-	end,
-	reserved = true,
-	run = function()
-		styleguide_nav.start_finding()
-	end,
-}
 local root = ui.ref()
--- A page's room in its card: at most this wide, centred, so a board reads
--- as one column whatever the window.
-local MEASURE = 1040
--- How far a page fades at its card's top and foot as it scrolls there.
-local FADE = 24
+local TOGGLE_X, TOGGLE_Y = 86, 6
+local CLEAR_OF_BUTTONS = 128
+local FADE = 72
+local HEADER = 48
 
--- `foot`: pinned to the bottom of the page, over it (a chat's composer).
--- (`fill`: the page fills the window rather than scrolling in it, its demo
--- growing into the room left: for a demo with its own scroll views, a
--- transcript's or an editor's, so a wheel gesture over it never moves the
--- page instead.)
--- (`board`: the page draws its own header, a styleguide board, so its
--- `about` isn't shown over it.)
--- (`source`: the files the page shows, printed under its title.)
-type Page = {
-	id: string,
-	title: string,
-	about: string,
-	demo: () -> Node,
-	foot: (() -> Node)?,
-	fill: boolean?,
-	board: boolean?,
-	source: string?,
-}
+type Page = { id: string, title: string, about: string, demo: () -> Node, foot: (() -> Node)?, fill: boolean? }
 type Group = { title: string, pages: { Page } }
 
 local function row(...: Child): Node
 	return ui.row { gap = "$space.3", items = "center", flex_wrap = true, ... }
 end
 
--- A titled run of examples on a page (demos/kit: its name over a card).
-local block = require("@demos/kit").block
+local function block(title: string, ...: Child): Node
+	return ui.column {
+		gap = "$space.3",
+		ds.SectionTitle { title },
+		...,
+	}
+end
 
 local GROUPS: { Group } = {
 	{
 		title = "Foundations",
 		pages = {
 			{
+				id = "type",
+				title = "Type",
+				about = "Every piece of text is one of these styles, in one of five tones.",
+				demo = function()
+					return ui.column {
+						gap = "$space.6",
+						block(
+							"STYLES",
+							ds.Text { "Welcome to Zeron", style = "display" },
+							ds.Text { "Choose a look", style = "title" },
+							ds.Text { "Heading", style = "heading" },
+							ds.Text { "Body copy sits at thirteen points, in Geist.", style = "body" },
+							ds.Text { "A caption.", style = "caption" },
+							ds.Text { "LABEL", style = "label" },
+							ds.Text { "cargo run -- gallery", style = "mono" }
+						),
+						block(
+							"TONES",
+							ds.Text { "Primary", tone = "primary" },
+							ds.Text { "Secondary", tone = "secondary" },
+							ds.Text { "Tertiary", tone = "tertiary" },
+							ds.Text { "Accent", tone = "accent" },
+							ds.Text { "Danger", tone = "danger" }
+						),
+					}
+				end,
+			},
+			{
 				id = "palette",
 				title = "Palette",
-				about = "Every hue by step, as Tailwind's: the same lightness at a step in any hue. The themes pick from it; a screen or a piece takes a token, never a step.",
+				about = "Every hue by step, as Tailwind's: the same lightness at a step in any hue. Pull colours from here.",
 				demo = function()
-					-- The hues and steps as ds/palette has them (tools/palette.py
-					-- writes it): its hues in the wheel's order, any new one
-					-- after them; the steps in number order.
-					local palette = require("@ds/palette") :: { [string]: { [string]: string } }
-					local WHEEL = {
+					local STEPS = { "50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950" }
+					local HUES = {
 						"gray", "red", "orange", "amber", "yellow", "lime", "green", "emerald", "teal",
 						"cyan", "sky", "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose",
 					}
-					local HUES: { string } = {}
-					for _, hue in WHEEL do
-						if palette[hue] then
-							table.insert(HUES, hue)
-						end
-					end
-					local extra: { string } = {}
-					for hue in palette do
-						if not table.find(WHEEL, hue) then
-							table.insert(extra, hue)
-						end
-					end
-					table.sort(extra)
-					for _, hue in extra do
-						table.insert(HUES, hue)
-					end
-					local STEPS: { string } = {}
-					for step in palette[HUES[1]] do
-						table.insert(STEPS, step)
-					end
-					table.sort(STEPS, function(a: string, b: string): boolean
-						return (tonumber(a) or 0) < (tonumber(b) or 0)
-					end)
-					-- The step under the pointer or the keys, named with its value.
-					local shown = ui.state("styleguide_palette_shown", "")
 					local SWATCH, NAME = 44, 64
 					local head: { Node } = { ui.div { w = NAME, shrink = 0 } }
 					for _, step in STEPS do
-						table.insert(head, ui.text { step, font = "$font.mono", text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary", w = SWATCH, shrink = 0, align = "center" })
+						table.insert(head, ui.text { step, w = SWATCH, shrink = 0, font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary", align = "center" })
 					end
 					local rows: { Node } = { ui.row { gap = "$zeron.space.hair", table.unpack(head) } }
 					for _, hue in HUES do
 						local cells: { Node } = { ds.Text { hue, style = "caption", tone = "secondary", w = NAME, shrink = 0 } }
 						for _, step in STEPS do
-							local name = `palette.{hue}.{step} {palette[hue][step]}`
 							table.insert(cells, ui.div {
 								w = SWATCH,
 								h = 28,
 								shrink = 0,
 								rounded = "$radius.sm",
 								bg = `$palette.{hue}.{step}`,
-								tooltip = name,
-								label = name,
-								focusable = true,
-								focus = require("@ds/control").ring,
-								on_hover = function(inside: boolean)
-									if inside then
-										shown:set(name)
-									end
-								end,
-								on_focus = function()
-									shown:set(name)
-								end,
+								tooltip = `palette.{hue}.{step}`,
 							})
 						end
 						table.insert(rows, ui.row { gap = "$zeron.space.hair", items = "center", table.unpack(cells) })
 					end
-					table.insert(rows, ui.row {
-						pt = "$space.3",
-						gap = "$space.2",
-						items = "center",
-						ds.Text { "Step", style = "caption", tone = "tertiary", w = NAME, shrink = 0 },
-						ds.Text {
-							function(): string
-								local v = shown:get()
-								return if v == "" then "Point at a step, or Tab to one" else v
-							end,
-							style = "mono",
-						},
-					})
 					return ui.column { gap = "$zeron.space.hair", table.unpack(rows) }
 				end,
 			},
@@ -350,7 +252,7 @@ local GROUPS: { Group } = {
 					return ui.column {
 						gap = "$space.6",
 						block(
-							"Tones",
+							"TONES",
 							row(
 								ds.Button { "Continue" },
 								ds.Button { "Secondary", tone = "secondary" },
@@ -359,7 +261,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"Sizes",
+							"SIZES",
 							row(
 								ds.Button { "Small", size = "sm" },
 								ds.Button { "Medium" },
@@ -367,7 +269,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"Shapes",
+							"SHAPES",
 							row(
 								ds.Button { "Continue", shape = "pill" },
 								ds.Button { "Secondary", tone = "secondary", shape = "pill" },
@@ -376,7 +278,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"With an icon",
+							"WITH AN ICON",
 							row(
 								ds.Button { ds.Icon { name = "plus" }, "New chat" },
 								ds.Button { tone = "secondary", ds.Icon { name = "copy" }, "Copy" },
@@ -386,7 +288,7 @@ local GROUPS: { Group } = {
 							)
 						),
 						block(
-							"Icon only",
+							"ICON ONLY",
 							row(
 								ds.Button { icon = true, label = "New", ds.Icon { name = "plus" } },
 								ds.Button { icon = true, tone = "secondary", label = "Settings", ds.Icon { name = "settings-minimalistic" } },
@@ -395,14 +297,14 @@ local GROUPS: { Group } = {
 								ds.Button { icon = true, tone = "ghost", label = "Delete", ds.Icon { name = "trash-bin-minimalistic" } }
 							),
 							row(
-								ds.Button { icon = true, size = "sm", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = icon_sizes.sm } },
+								ds.Button { icon = true, size = "sm", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = 14 } },
 								ds.Button { icon = true, tone = "secondary", label = "Edit", ds.Icon { name = "pen" } },
-								ds.Button { icon = true, size = "lg", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = icon_sizes.lg } },
+								ds.Button { icon = true, size = "lg", tone = "secondary", label = "Edit", ds.Icon { name = "pen", size = 18 } },
 								ds.Button { icon = true, shape = "pill", tone = "secondary", label = "Close", ds.Icon { name = "close" } },
-								ds.Button { icon = true, shape = "pill", size = "lg", label = "Send", ds.Icon { name = "arrow-right", size = icon_sizes.lg } }
+								ds.Button { icon = true, shape = "pill", size = "lg", label = "Send", ds.Icon { name = "arrow-right", size = 18 } }
 							)
 						),
-						block("States", row(ds.Button { "Disabled", disabled = true }, ds.Button { icon = true, disabled = true, label = "Add", ds.Icon { name = "plus" } })),
+						block("STATES", row(ds.Button { "Disabled", disabled = true }, ds.Button { icon = true, disabled = true, label = "Add", ds.Icon { name = "plus" } })),
 					}
 				end,
 			},
@@ -417,7 +319,7 @@ local GROUPS: { Group } = {
 				about = "A groove and a knob that springs across it; on, the groove fills with the accent.",
 				demo = function()
 					return block(
-						"States",
+						"STATES",
 						row(
 							ds.Switch { value = on, label = "Example" },
 							ds.Text {
@@ -454,19 +356,19 @@ local GROUPS: { Group } = {
 			{
 				id = "segmented",
 				title = "Segmented",
-				about = "One of a few options, a flat thumb springing to the chosen one. Tab lands on the chosen segment; the arrows move it.",
+				about = "One of a few options, a raised thumb springing to the chosen one.",
 				demo = function()
 					return block(
-						"Options",
+						"OPTIONS",
 						row(
 							ds.Segmented {
-								label = "Density",
 								value = density,
 								options = {
 									{ value = "compact", label = "Compact" },
 									{ value = "regular", label = "Regular" },
 									{ value = "roomy", label = "Roomy" },
 								},
+								segment = 72,
 							}
 						)
 					)
@@ -505,7 +407,7 @@ local GROUPS: { Group } = {
 						{ value = "orbit", label = "orbit" },
 					}
 					return block(
-						"Project",
+						"PROJECT",
 						row(
 							ds.Dropdown {
 								value = project,
@@ -537,7 +439,7 @@ local GROUPS: { Group } = {
 					return ui.column {
 						gap = "$space.6",
 						block(
-							"Picker",
+							"PICKER",
 							row(ds.ModelPicker {
 								model = model,
 								effort = effort,
@@ -549,7 +451,7 @@ local GROUPS: { Group } = {
 							})
 						),
 						block(
-							"Slider",
+							"SLIDER",
 							ui.div {
 								w = 280,
 								ds.EffortSlider { value = demo_effort, levels = CLAUDE_EFFORT, title = "REASONING" },
@@ -706,17 +608,7 @@ local GROUPS: { Group } = {
 							by_id[s.id] = s
 						end
 					end
-					-- A window: its title bar (the window's buttons, and the
-					-- sidebar's toggle beside them, where it stays at any width),
-					-- the sidebar, the open session.
-					-- The title bar's room: the top the main window gives its
-					-- sidebar and page (screens/shell/init, page), so this page's
-					-- start where the shipping ones do; a new chat's composer
-					-- centres under the chat's own title bar (screens/chat/dock).
-					local SHELL_TOP = 42
-					local TITLE_H = require("@app/screens/chat/dock").TITLE_H
-					-- What the page shows behind it: a picture, as ds.Wallpaper draws
-					-- one (a card scene's sky standing in for your own), its effect.
+					local TITLE_H = 38
 					local wallpaper = ui.persist("demo_sidebar_wallpaper", "violet-dusk")
 					if wallpaper:peek() ~= "none" and wallpaper:peek() ~= "violet-dusk" and wallpaper:peek() ~= "aurora" and wallpaper:peek() ~= "blossom" then
 						wallpaper:set("violet-dusk")
@@ -735,10 +627,7 @@ local GROUPS: { Group } = {
 						location = ui.persist("demo_sidebar_show_location", true),
 					}
 					local MARA: SidebarTypes.User = { id = "mara", name = "Mara Okafor" }
-					-- The sidebar, or (`island`) its rail.
-					-- (Its projects a function of the Many switch: the sidebar moves
-					-- its rows in place rather than being made again.)
-					local function sidebar(island: boolean): Node
+					local function sidebar(island: boolean, lots: boolean?): Node
 						return ds.Sidebar {
 							compact = compact,
 							organize = organize,
@@ -751,11 +640,9 @@ local GROUPS: { Group } = {
 							width = side_w,
 							selected = chosen,
 							pinned = pinned,
-							projects = function(): { SidebarTypes.Project }
-								return projects_for(many:get())
-							end,
+							projects = projects_for(lots == true),
 							user = MARA,
-							top = SHELL_TOP,
+							top = TITLE_H,
 							on_new = function()
 								chosen:set(nil)
 							end,
@@ -891,7 +778,7 @@ local GROUPS: { Group } = {
 								absolute = true,
 								left = 0,
 								right = 0,
-								top = SHELL_TOP,
+								top = TITLE_H,
 								bottom = 0,
 								px = "$space.6",
 								pt = "$space.6",
@@ -1025,7 +912,11 @@ local GROUPS: { Group } = {
 							ui.row {
 								grow = 1,
 								min_h = 0,
-								ui.div { h_full = true, sidebar(false) },
+								ui.presence(function(): boolean
+									return many:get()
+								end, function(lots: boolean): Node
+									return sidebar(false, lots)
+								end, { h_full = true }),
 								pane,
 							},
 							ui.div {
@@ -1034,7 +925,11 @@ local GROUPS: { Group } = {
 								bottom = ds.island.metrics().inset,
 								ui.show(function(): boolean
 									return side_mode:get() == "rail"
-								end, sidebar(true)),
+								end, ui.presence(function(): boolean
+									return many:get()
+								end, function(lots: boolean): Node
+									return sidebar(true, lots)
+								end)),
 							},
 							ui.div {
 								absolute = true,
@@ -1184,7 +1079,7 @@ local GROUPS: { Group } = {
 								overflow = "hidden",
 								Browser.Browser { key = key, tab = tab, w_full = true, grow = 1, min_h = 0 },
 							},
-							block("Chips, as the composer carries them", Cargo.Strip {
+							block("CHIPS, AS THE COMPOSER CARRIES THEM", Cargo.Strip {
 								items = items,
 								on_remove = function(id: string)
 									local left = {}
@@ -1218,49 +1113,7 @@ local GROUPS: { Group } = {
 							ds.Text { label, style = "caption" },
 						}
 					end
-					-- Under the pointer and pressed: the wash every kind takes
-					-- once it's clicked (`interactive`, or an `on_click`).
-					local function live(kind: ds.SurfaceKind, label: string): Node
-						return ds.Surface {
-							kind = kind,
-							interactive = true,
-							w = 140,
-							h = 88,
-							p = "$space.3",
-							ds.Text { label, style = "caption" },
-							ds.Text { "Hover, press", style = "caption", tone = "tertiary" },
-						}
-					end
-					local flat: { Child } = {}
-					for _, name in { "A flat row", "Under the pointer, a wash", "No edge, no lift" } do
-						table.insert(
-							flat,
-							ds.Surface {
-								depth = "flat",
-								interactive = true,
-								w = 240,
-								h = 28,
-								px = "$space.3",
-								justify = "center",
-								ds.Text { name, style = "caption" },
-							}
-						)
-					end
-					return ui.column {
-						gap = "$space.6",
-						items = "start",
-						block(
-							"Kinds",
-							row(
-								sample("plain", "Plain"),
-								sample("raised", "Raised"),
-								sample("sunken", "Sunken"),
-								sample("overlay", "Overlay")
-							)
-						),
-						block("Interactive", row(live("plain", "Plain"), live("raised", "Raised"), live("sunken", "Sunken"))),
-						block("Flat, as the app's rows", ui.column { gap = "$zeron.space.hair", table.unpack(flat) }),
-					}
+					return block("KINDS", row(sample("raised", "Raised"), sample("sunken", "Sunken"), sample("overlay", "Overlay")))
 				end,
 			},
 			{
@@ -1293,35 +1146,7 @@ local GROUPS: { Group } = {
 							}
 						)
 					end
-					-- Flat: the one form the app's rows take (sidebar, list
-					-- and session rows), the shared wash alone.
-					local rows: { Child } = {}
-					for i, name in { "Inbox", "Today", "Archived" } do
-						table.insert(
-							rows,
-							ds.Surface {
-								depth = "flat",
-								selected = function()
-									return picked:get() == i
-								end,
-								on_click = function()
-									picked:set(i)
-								end,
-								w = 240,
-								h = 28,
-								px = "$space.3",
-								justify = "center",
-								label = name,
-								ds.Text { name, style = "caption" },
-							}
-						)
-					end
-					return ui.column {
-						gap = "$space.6",
-						items = "start",
-						block("Options, raised", row(table.unpack(cards))),
-						block("Rows, flat", ui.column { gap = "$zeron.space.hair", table.unpack(rows) }),
-					}
+					return block("OPTIONS", row(table.unpack(cards)))
 				end,
 			},
 		},
@@ -1348,7 +1173,7 @@ local GROUPS: { Group } = {
 						local id = ui.persist("card_seed_demo", "user_mara")
 						local STORED = 20
 						return block(
-							"From a seed",
+							"FROM A SEED",
 							ui.row {
 								gap = "$space.6",
 								items = "start",
@@ -1367,7 +1192,9 @@ local GROUPS: { Group } = {
 										wrap = true,
 									},
 								},
-								ds.MemberCard { number = 1378, name = "Mara", since = "Oct 30, 2026", seed = id, scenes = STORED },
+								ui.presence(id, function(seed: string): Node
+									return ds.MemberCard { number = 1378, name = "Mara", since = "Oct 30, 2026", seed = seed, scenes = STORED }
+								end, { enter = { opacity = { 0, 1 }, duration = 160 }, exit = { opacity = 0, duration = 80 }, mode = "wait" }),
 							}
 						)
 					end
@@ -1675,7 +1502,7 @@ local GROUPS: { Group } = {
 				about = "The agents Zeron runs, each on its tile.",
 				demo = function()
 					return block(
-						"Marks",
+						"MARKS",
 						row(
 							ds.Mark { name = "claude" },
 							ds.Mark { name = "openai" },
@@ -1684,14 +1511,7 @@ local GROUPS: { Group } = {
 							ds.Mark { name = "opencode" },
 							ds.Mark { name = "antigravity" }
 						),
-						-- The sizes the app draws: a bare mark beside text (14, 16), a
-						-- tile in a row (32) and on a card (48).
-						row(
-							ds.Mark { name = "claude", size = 14, bare = true },
-							ds.Mark { name = "claude", size = 16, bare = true },
-							ds.Mark { name = "claude", size = 32 },
-							ds.Mark { name = "claude", size = 48 }
-						)
+						row(ds.Mark { name = "claude", size = 28 }, ds.Mark { name = "claude", size = 40 }, ds.Mark { name = "claude", size = 56 })
 					)
 				end,
 			},
@@ -1706,7 +1526,7 @@ local GROUPS: { Group } = {
 				about = "Where a flow is: a dot per step, the current one drawn out.",
 				demo = function()
 					return block(
-						"Steps",
+						"STEPS",
 						ds.Steps { count = 4, current = picked },
 						row(
 							ds.Button {
@@ -1749,22 +1569,20 @@ local GROUPS: { Group } = {
 						{ kind = "plan", title = "Plan the composer rewrite" },
 						{ kind = "done", title = "Rename the presence room" },
 					}
-					-- The sidebar's own rows (ds/session_row), each in its state,
-					-- so what the page shows is what the app draws.
-					local SessionRow = require("@ds/session_row")
 					local rows: { Node } = {}
-					for i, s in sessions do
-						local session = { id = `status-{i}`, title = s.title, status = s.kind, agent = "claude" }
+					for _, s in sessions do
 						table.insert(
 							rows,
-							ui.div {
+							ui.row {
 								w = 300,
-								SessionRow.Row {
-									cur = function(): any
-										return session
-									end,
-									on_click = function() end,
-								},
+								h = 28,
+								px = "$space.2",
+								gap = "$space.2",
+								items = "center",
+								rounded = "$radius.sm",
+								hover = { bg = "$hover" },
+								ds.StatusDot { kind = s.kind },
+								ds.FadeText { s.title, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
 							}
 						)
 					end
@@ -1780,10 +1598,10 @@ local GROUPS: { Group } = {
 					end
 					return ui.column {
 						gap = "$space.6",
-						block("In a chat's header", ui.column { gap = "$space.3", table.unpack(header) }),
-						block("In a list", ui.column { gap = "$zeron.list.gap", table.unpack(rows) }),
-						block("With their names", row(table.unpack(tags))),
-						block("Glyphs", row(table.unpack(glyphs))),
+						block("IN A CHAT'S HEADER", ui.column { gap = "$space.3", table.unpack(header) }),
+						block("IN A LIST", ui.column { gap = "$zeron.list.gap", table.unpack(rows) }),
+						block("WITH THEIR NAMES", row(table.unpack(tags))),
+						block("GLYPHS", row(table.unpack(glyphs))),
 					}
 				end,
 			},
@@ -1828,25 +1646,9 @@ if plugins.peek("orchestrators") then
 	local ok, result = pcall(function(): any
 		return orch.demos
 	end)
-	local demos: { Page } = if ok then result else { failed("orch-hue", "Orchestration", result) }
-	before("Containers", { title = "Orchestration", pages = demos } :: any)
-	-- Their pages in the styleguide's Orchestration chapter (styleguide/chapters).
-	for _, part in styleguide_chapters do
-		for _, chapter in part.chapters do
-			if chapter.id == "orchestration" then
-				for _, list in { pieces, demos } do
-					for _, p in list do
-						table.insert(chapter.pages, (p :: any).id)
-					end
-				end
-			end
-		end
-	end
+	before("Containers", { title = "Orchestration", pages = if ok then result else { failed("orch-hue", "Orchestration", result) } } :: any)
 end
 
-for i, p in styleguide_pages :: any do
-	table.insert(GROUPS[1].pages, i, p)
-end
 for _, extra in { patterns_groups, primitives_groups } do
 	for _, g in extra :: { Group } do
 		table.insert(GROUPS, g)
@@ -1871,7 +1673,6 @@ ui.effect(function()
 	if page:peek() ~= id then
 		page:set(id)
 	end
-	styleguide_nav.reveal(id)
 end)
 ui.effect(function()
 	local id = page:get()
@@ -1880,92 +1681,83 @@ ui.effect(function()
 	end
 end)
 
--- The sidebar: a card under the top bar, as Zeron's (ds/sidebar `card`):
--- its own wash over the window's glass, frosted; the page's fill, opaque.
--- Its content stands at its width as its edge folds over it, fading a
--- little (ds/motion `content`), so nothing in it moves.
 local function nav(): Node
-	local contents = {
-		pages = PAGES,
-		shown = on_page,
-		go = function(id: string)
-			router.navigate(id)
-		end,
-	}
-	local items = styleguide_nav.rows(contents :: any)
-	local body_el: any = nil
-	local folded_was = collapsed:peek()
-	ui.effect(function()
-		local folded = collapsed:get()
-		if folded ~= folded_was then
-			folded_was = folded
-			if body_el then
-				anime.animate(body_el :: Element, motion.content(not folded))
-			end
+	local items: { Node } = {}
+	for i, group in GROUPS do
+		table.insert(
+			items,
+			ds.SectionTitle {
+				group.title,
+				px = "$space.2",
+				mt = if i == 1 then nil else "$space.3",
+				mb = "$space.1",
+			}
+		)
+		for _, p in group.pages do
+			table.insert(
+				items,
+				ds.Surface {
+					selected = function()
+						return on_page(p.id)
+					end,
+					on_click = function()
+						router.navigate(p.id)
+					end,
+					depth = "flat",
+					rounded = "$radius.md",
+					px = "$space.2",
+					py = "$space.1",
+					ds.Text { p.title },
+				}
+			)
 		end
-	end)
-	return ui.div {
-		id = "styleguide-sidebar",
-		w = function(): number
+	end
+	return ui.column {
+		w = function()
 			return nav_w:get()
 		end,
 		h_full = true,
 		shrink = 0,
 		overflow = "hidden",
-		relative = true,
-		hidden = function(): boolean
-			return collapsed:get() and nav_w:get() <= 0
-		end,
+		border_sides = { 0, 1, 0, 0 },
+		border_color = "$border.subtle",
+		pointer_events = "none",
 		ui.column {
-			absolute = true,
-			left = GAP,
-			top = TOP,
-			bottom = FOOT,
-			w = function(): number
-				return sidebar_w:get() - GAP
+			w = function()
+				return sidebar_w:get()
 			end,
-			rounded = "$zeron.inset.radius",
-			overflow = "hidden",
-			bg = ds.material.pick("$zeron.sidebar.tint", "$zeron.sidebar.solid"),
-			on_mount = function(el: Element)
-				body_el = el
-				anime.animate(el, motion.content(not collapsed:peek(), true))
-			end,
-			ui.div { w_full = true, px = "$space.2", pt = "$space.2", pb = "$space.1", shrink = 0, styleguide_nav.find(contents :: any) },
-			-- The pages scroll when they run past the card, each end fading
-			-- only while there is more that way.
+			h_full = true,
+			ui.div { h = "$space.7", shrink = 0 },
 			ui.scroll {
 				w_full = true,
 				grow = 1,
-				min_h = 0,
-				fade = { 12, 12 },
+				fade = { 16, 16 },
 				fade_overflow = true,
-				ui.column { w_full = true, px = "$space.2", pb = "$space.2", gap = "$zeron.list.gap", table.unpack(items) },
+				ui.column { w_full = true, px = "$space.3", pb = "$space.3", gap = "$zeron.list.gap", table.unpack(items) },
 			},
 		},
 	}
 end
 
--- The sidebar's edge: in the gap beside its card, dragged, it resizes the
--- sidebar (and so the page); the gap lights under the pointer and while
--- it's held, as Zeron's does.
+local GRAB = 10
 local function edge(): Node
 	local from_x, from_w = 0, 0
 	local dragging = ui.state("edge_dragging", false)
 	local over = ui.state("edge_over", false)
 	return ui.show(
 		function()
-			return not collapsed:get()
+			return sidebar:get()
 		end,
 		ui.div {
 			absolute = true,
-			top = TOP,
-			bottom = FOOT,
-			w = GAP + 4,
+			top = 0,
+			bottom = 0,
+			w = GRAB,
 			left = function()
-				return nav_w:get() - 2
+				return nav_w:get() - GRAB / 2
 			end,
 			cursor = "col_resize",
+			items = "center",
 			label = "Resize sidebar",
 			on_hover = function(inside: boolean)
 				over:set(inside)
@@ -1978,7 +1770,7 @@ local function edge(): Node
 				if not dragging:peek() then
 					return
 				end
-				local most = math.clamp((root.width or 1000) - PAGE_MIN, SIDEBAR_MIN, SIDEBAR_MAX)
+				local most = math.max(SIDEBAR_MIN, (root.width or 1000) - PAGE_MIN)
 				local w = math.clamp(from_w + e.x - from_x, SIDEBAR_MIN, most)
 				sidebar_w:set(w)
 				nav_w:set(w)
@@ -1987,98 +1779,61 @@ local function edge(): Node
 				dragging:set(false)
 			end,
 			ui.div {
-				absolute = true,
-				left = 2,
-				top = 0,
-				bottom = 0,
-				w = GAP,
-				rounded = "$radius.full",
+				w = 1,
+				h_full = true,
 				pointer_events = "none",
-				bg = "$border.strong",
-				opacity = function(): number
-					return if over:get() or dragging:get() then 1 else 0
+				bg = function()
+					return if over:get() or dragging:get() then "$border.strong" else "#00000000"
 				end,
 			},
 		}
 	)
 end
 
--- The top bar: Zeron's (ds/title_bar), the sidebar's toggle and back and
--- forward beside the window's buttons, how the workbench shows at its other
--- end; the page's place on its line, past the controls.
-local function top_bar(): Node
+local function toggle(): Node
 	return ui.div {
 		absolute = true,
-		left = 0,
-		right = 0,
-		top = 0,
-		pointer_events = "none",
-		ds.TitleBar {
-			collapsed = collapsed,
-			on_toggle = function()
-				show_sidebar(collapsed:peek())
+		left = TOGGLE_X,
+		top = TOGGLE_Y,
+		ds.IconButton {
+			label = "Toggle sidebar",
+			size = "lg",
+			tooltip_side = "bottom",
+			on_click = function()
+				show_sidebar(not sidebar:peek())
 			end,
-			can_back = function(): boolean
-				return router.can_back:get()
-			end,
-			can_forward = function(): boolean
-				return router.can_forward:get()
-			end,
-			on_back = router.back,
-			on_forward = router.forward,
-			island = function(): boolean
-				return false
-			end,
-			actions_width = bar_actions_w,
-			actions = ui.row {
-				gap = "$space.2",
-				items = "center",
-				ds.Segmented {
-					value = dark,
-					label = "Theme",
-					options = { { value = false, label = "Light" }, { value = true, label = "Dark" } },
-				},
-				ds.Segmented {
-					value = frosted,
-					label = "Window",
-					options = { { value = true, label = "Frosted" }, { value = false, label = "Opaque" } },
-				},
-			},
+			ds.SidebarIcon { open = sidebar },
 		},
 	}
 end
 
--- Where the page is, on the top bar's line as Zeron puts an open chat's
--- title (`zeron.title`): over the page's card, past the bar's controls.
-local function where(): Node
+local function header(): Node
 	return ui.row {
-		absolute = true,
-		top = 0,
-		-- (Centred on the bar's line, as its controls are.)
-		h = function(): number
-			return ds.TitleBar.middle() * 2
-		end,
-		left = function(): number
-			return math.max(nav_w:get() + GAP + 12, ds.TitleBar.controls_end())
-		end,
-		-- (Short of the bar's switches: Theme and Window.)
-		right = function(): number
-			return ds.TitleBar.actions_right() + bar_actions_w:get() + 12
-		end,
+		h = TITLEBAR,
+		pl = ui.tween(sidebar, { from = CLEAR_OF_BUTTONS, to = ui.theme.get("space.6") :: number, duration = 200 }),
+		pr = "$space.3",
+		gap = "$space.2",
 		items = "center",
-		pointer_events = "none",
-		-- (Body's emphasis, md medium; past the room, it fades, never "…".)
-		ds.FadeText {
+		window_drag = true,
+		ds.Text {
 			function()
-				local id = page_of(router.route:get().name)
-				local chapter = styleguide_nav.chapter_of(id)
-				return if chapter then `{chapter} / {PAGES[id].title}` else PAGES[id].title
+				return PAGES[page_of(router.route:get().name)].title
 			end,
-			text_size = "$font.size.md",
-			line_height = "$font.line.md",
+			style = "body",
 			weight = "$font.weight.medium",
-			color = "$zeron.title",
-			min_w = 0,
+			grow = 1,
+		},
+		ds.Segmented {
+			value = dark,
+			label = "Theme",
+			segment = 52,
+			options = { { value = false, label = "Light" }, { value = true, label = "Dark" } },
+		},
+		ds.Segmented {
+			value = frosted,
+			label = "Window",
+			segment = 64,
+			options = { { value = true, label = "Frosted" }, { value = false, label = "Opaque" } },
 		},
 	}
 end
@@ -2108,62 +1863,24 @@ local function feet(): { Node }
 	return out
 end
 
--- Whether a page fills the window rather than scrolling in it: a `fill`
--- page, unless it has state grids, which go above its examples (then held
--- in a room this tall).
-local EXAMPLES_ROOM = 640
-local function fills(p: Page): boolean
-	return p.fill == true and styleguide_states[p.id] == nil
-end
-
--- Each page as its route shows it: what it is for, its examples, rising in
--- as it comes.
 local views: { [string]: () -> Node } = {}
 for id, p in PAGES do
 	views[id] = function(): Node
-		local fill = fills(p)
-		-- Its state grids, if it has them (styleguide/states).
-		local grids = if styleguide_states[id] then styleguide_states[id]() else nil
-		local body: { [any]: any } = {
-			id = "page-body",
+		local fill = p.fill == true
+		return ui.column {
 			w_full = true,
-			max_w = if fill then nil else MEASURE,
 			h_full = if fill then true else nil,
-			px = if fill then "$space.5" else "$space.7",
-			pt = if fill then "$space.5" else "$space.7",
-			pb = if fill then "$space.5" else "$space.8",
-			gap = "$space.7",
+			px = "$space.6",
+			pt = ui.raw(if fill then FADE else FADE - HEADER, "where the scroll fade ends"),
+			pb = if fill then "$space.6" else "$space.8",
+			gap = "$space.6",
 			opacity = 0,
 			on_mount = function(el)
-				anime.animate(el, motion.timed({ opacity = { 0, 1 }, y = { 6, 0 } }, "slow", "enter") :: ElementParams)
+				anime.animate(el, { opacity = { 0, 1 }, y = { 6, 0 }, duration = 220, ease = "outQuad" })
 			end,
-			-- A board draws its own header; a page in its room says what it is
-			-- for in a line; any other wears the styleguide's.
-			if p.board
-				then nil
-				elseif fill then ds.Text { p.about, tone = "secondary", wrap = true }
-				else styleguide_board.Header { title = p.title, lede = p.about, source = p.source },
-			if fill then ui.column { w_full = true, grow = 1, min_h = 0, p.demo() } else nil,
-			if grids and #grids > 0
-				then styleguide_board.Section {
-					title = "States",
-					description = "Every face it has, side by side: the hover and pressed ones held for the page.",
-					table.unpack(grids),
-				}
-				else nil,
-			if fill then nil
-				elseif grids and #grids > 0 then styleguide_board.Section {
-					title = "Examples",
-					-- A page made to fill the window keeps a room of its own.
-					if p.fill then ui.column { w_full = true, h = EXAMPLES_ROOM, p.demo() } else p.demo(),
-				}
-				else p.demo(),
+			ds.Text { p.about, tone = "secondary", wrap = true },
+			if fill then ui.column { w_full = true, grow = 1, min_h = 0, p.demo() } else p.demo(),
 		}
-		if fill then
-			return ui.column(body)
-		end
-		-- Centred in its card, at most the measure wide.
-		return ui.column { w_full = true, items = "center", ui.column(body) }
 	end
 end
 
@@ -2178,18 +1895,14 @@ local function content(): Node
 	return ui.presence(function(): string
 		return page_of(router.route:get().name)
 	end, function(id: string): Node
-		if fills(PAGES[id]) then
+		if PAGES[id].fill then
 			return ui.column { w_full = true, h_full = true, on_navigate = navigate, views[id]() }
 		end
-		-- The page scrolls in its card, fading at the card's top and foot
-		-- only while there is more that way.
-		return ui.scroll {
+		return ui.column {
 			w_full = true,
 			h_full = true,
-			fade = { FADE, FADE },
-			fade_overflow = true,
-			on_navigate = navigate,
-			views[id](),
+			pt = ui.raw(HEADER, "the header's height"),
+			ui.scroll { w_full = true, grow = 1, min_h = 0, fade = { FADE - HEADER, FADE }, on_navigate = navigate, views[id]() },
 		}
 	end, { w_full = true, h_full = true })
 end
@@ -2210,71 +1923,43 @@ return ui.overlay {
 	theme = function()
 		return if dark:get() then "zeron-dark" else "zeron-light"
 	end,
-	-- The window's glass, or (opaque) its colour: the shell's.
-	bg = motion.tween(frosted, motion.timed({ from = "$zeron.window", to = "$background" }, "page", "enter")),
-	-- What the window wears over its theme, as the app's shell does
-	-- (ds.look): the accent, the fonts.
-	ui.overlay {
+	bg = function()
+		return if frosted:get() then "$background" else "$zeron.window"
+	end,
+	ui.div { absolute = true, left = 0, right = 0, top = 0, h = TITLEBAR, window_drag = true },
+	ui.row {
 		w_full = true,
 		h_full = true,
-		theme = function()
-			return ds.look.window_theme()
-		end,
-		-- The top bar's strip: it moves the window.
-		ui.div { absolute = true, left = 0, right = 0, top = 0, h = TOP, window_drag = true },
-		ui.row {
-			w_full = true,
+		nav(),
+		ui.overlay {
+			grow = 1,
+			min_w = 0,
 			h_full = true,
-			nav(),
-			-- The page: a card under the top bar, the window's gap round it.
-			ui.div {
-				grow = 1,
-				min_w = 0,
-				h_full = true,
-				pt = ui.raw(TOP, "under the top bar"),
-				pb = ui.raw(FOOT, "the window's foot"),
-				pr = ui.raw(GAP, "the window's gap"),
-				pl = ui.raw(GAP, "the window's gap"),
-				ui.overlay {
-					id = "page-card",
-					w_full = true,
-					h_full = true,
-					rounded = "$zeron.inset.radius",
-					bg = "$zeron.inset.bg",
-					border = 1,
-					border_color = "$zeron.inset.edge",
-					overflow = "hidden",
-					content(),
-					feet(),
-				},
-			},
+			content(),
+			feet(),
+			ui.div { absolute = true, left = 0, right = 0, top = 0, header() },
 		},
-		where(),
-		edge(),
-		top_bar(),
-		-- On the dropdown page: one at the window's bottom-right corner, opening
-		-- down, so its panel goes past the window (zgx draws popups past it on
-		-- macOS; with too little room below, as over the Dock, it flips up).
-		ui.show(
-			function()
-				return on_page("dropdown")
-			end,
-			ui.div {
-				absolute = true,
-				-- (Insets take points, not spacing tokens.)
-				right = 16,
-				bottom = 12,
-				ds.Dropdown {
-					value = project,
-					label = "Project at the window's edge",
-					icon = "folder",
-					placeholder = "No project",
-					search = "Search projects…",
-					placement = { side = "bottom", align = "end", offset = 6 },
-					items = EDGE_PROJECTS,
-					actions = { { label = "New project", icon = "plus" } },
-				},
-			}
-		),
-	}
+	},
+	edge(),
+	toggle(),
+	ui.show(
+		function()
+			return on_page("dropdown")
+		end,
+		ui.div {
+			absolute = true,
+			right = 16,
+			bottom = 12,
+			ds.Dropdown {
+				value = project,
+				label = "Project at the window's edge",
+				icon = "folder",
+				placeholder = "No project",
+				search = "Search projects…",
+				placement = { side = "bottom", align = "end", offset = 6 },
+				items = EDGE_PROJECTS,
+				actions = { { label = "New project", icon = "plus" } },
+			},
+		}
+	),
 }

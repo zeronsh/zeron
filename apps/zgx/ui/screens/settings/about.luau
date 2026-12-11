@@ -4,7 +4,6 @@ local ds = require("@ds")
 local host = require("@app/screens/settings/host")
 local search = require("@app/screens/settings/search")
 local locale = require("@ds/locale")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -224,13 +223,16 @@ function M.summary(a: About): string
 	return table.concat(lines, "\n")
 end
 
-local row = search.row
+local function row(key: string, props: any): Node
+	return search.anchor(key, ds.Settings.Row(props))
+end
 
 local function fact(text: () -> string): Node
-	return Text {
+	return ui.text {
 		text,
-		style = "body",
-		tone = "secondary",
+		text_size = "$font.size.md",
+		line_height = "$font.line.md",
+		color = "$text.secondary",
 		tabular = true,
 	}
 end

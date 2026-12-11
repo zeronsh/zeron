@@ -6,7 +6,6 @@ local control = require("@ds/control")
 local state = require("@app/screens/templates/state")
 local words = require("@app/screens/plugins/words")
 local ThemeSwatch = require("@ds/theme_swatch")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -189,9 +188,7 @@ local function update(id: string, name: string)
 	end)
 end
 
--- Update, at the end of the line saying a newer version was found, as
--- Plugins' is.
-local UpdateButton = ui.component(function(props: { now: State<any> }): Node
+local UpdateLink = ui.component(function(props: { now: State<any> }): Node
 	local now = props.now
 	local function busy(): boolean
 		return updating:get() == now:get().id
@@ -199,20 +196,33 @@ local UpdateButton = ui.component(function(props: { now: State<any> }): Node
 	return ui.show(function(): boolean
 		local it: any = now:get()
 		return type(it.update) == "table" and it.update.refused == nil and not it.builtin
-	end, function(): Node
-		return ds.Button {
-			ui.t("templates.page.update"),
-			tone = "secondary",
-			size = "xs",
-			shrink = 0,
-			busy = busy,
-			on_click = function()
-				if not busy() then
-					update(now:peek().id, now:peek().name)
-				end
+	end, ui.row {
+		role = "button",
+		label = ui.t("templates.page.update"),
+		focusable = function(): boolean
+			return not busy()
+		end,
+		disabled = busy,
+		shrink = 0,
+		cursor = "pointer",
+		color = "$text.primary",
+		hover = { color = "$accent" },
+		on_click = function()
+			if not busy() then
+				update(now:peek().id, now:peek().name)
+			end
+		end,
+		ui.text {
+			function(): string
+				return if busy() then ui.t("templates.page.updating"):get() else ui.t("templates.page.update"):get()
 			end,
-		}
-	end)
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
+			weight = "$font.weight.medium",
+			underline = true,
+			underline_offset = 4,
+		},
+	})
 end)
 
 local function waiting(): Node
@@ -264,7 +274,7 @@ end
 local function controls(t: state.Template, now: State<any>): Node
 	local id = t.id
 	local menu_open = ui.use_state(false)
-	local more = ds.IconButton(Menu.trigger {
+	local more = ds.IconButton {
 		icon = "more-horizontal",
 		label = ui.t("templates.page.more_for", { name = t.name }),
 		size = "sm",
@@ -272,7 +282,7 @@ local function controls(t: state.Template, now: State<any>): Node
 		on_click = function()
 			menu_open:set(not menu_open:peek())
 		end,
-	})
+	}
 	local function pick(run: () -> ()): () -> ()
 		return function()
 			menu_open:set(false)
@@ -334,6 +344,8 @@ local function controls(t: state.Template, now: State<any>): Node
 	local panel: { [any]: any } = {
 		open = menu_open,
 		anchor = more,
+		placement = { side = "bottom", align = "end", offset = 4 },
+		w = 200,
 	}
 	for _, r in rows do
 		table.insert(panel, r)
@@ -369,8 +381,7 @@ local function controls(t: state.Template, now: State<any>): Node
 				ui.t("templates.page.use"),
 			},
 		}),
-		-- (The menu draws its anchor, the ⋯, in place.)
-		ui.menu(Menu.more(panel)),
+		ui.menu(Menu.panel(panel)),
 	}
 end
 
@@ -385,12 +396,8 @@ local function row(t: state.Template, _i: number, now: State<any>): Node
 			description = function(): string
 				return about(now:get())
 			end,
-			-- Who made it, leading the line under its name (the line left whole
-			-- to what's wrong, when something is).
 			byline = function(): string
-				local it = now:get()
-				local wrong = it.status == "broken" or it.status == "errors" or it.status == "out_of_date"
-				return if wrong then "" else author(it)
+				return author(now:get())
 			end,
 			lead = preview(t),
 			badge = ui.show(function(): boolean
@@ -400,7 +407,7 @@ local function row(t: state.Template, _i: number, now: State<any>): Node
 				local it: any = now:get()
 				return if it.builtin then nil else words.update(it)
 			end,
-			detail_action = UpdateButton { now = now },
+			detail_action = UpdateLink { now = now },
 			truncate = true,
 			control = controls(t, now),
 		},

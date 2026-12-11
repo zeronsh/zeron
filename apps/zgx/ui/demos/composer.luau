@@ -1,6 +1,5 @@
 local ds = require("@ds")
 local motion = require("@ds/motion")
-local Transcript = require("@ds/transcript")
 local Composer = require("@ds/composer")
 local UserMessage = require("@ds/user_message")
 local Markdown = require("@ds/markdown")
@@ -40,8 +39,6 @@ local notice = ui.state("cx_notice", nil :: Composer.Notice?)
 local dictating = ui.state("cx_dictating", false)
 local disabled = ui.state("cx_disabled", false)
 local narrow = ui.state("cx_narrow", false)
--- The transcript's "Scroll to end" pill: shown, the trays' pill moves aside
--- for it.
 local jump = ui.state("cx_jump", false)
 local jump_w = ui.state("cx_jump_w", 0)
 local pill_w = ui.state("cx_pill_w", 0)
@@ -695,11 +692,11 @@ local function chip(s: Spec): Node
 		px = "$space.2",
 		shrink = 0,
 		rounded = "$radius.md",
-		bg = "transparent",
+		bg = "#00000000",
 		border = 1,
 		border_over = true,
 		border_color = function()
-			return if on() then "$zeron.composer.option.ring" else "transparent"
+			return if on() then "$zeron.composer.option.ring" else "#00000000"
 		end,
 		color = function()
 			return if on() then "$text.primary" else "$text.secondary"
@@ -799,9 +796,6 @@ local page: Page = {
 							return if narrow:get() then 360 else 640
 						end,
 						relative = true,
-						-- (The transcript's "Scroll to end", where it floats: six
-						-- over the composer, centred. Its toggle in the index
-						-- brings it and takes it away.)
 						ui.row {
 							absolute = true,
 							left = 0,
@@ -815,20 +809,27 @@ local page: Page = {
 							ui.presence(function(): string?
 								return if jump:get() then "jump" else nil
 							end, function(): Node
-								return Transcript.JumpPill {
-									writing = function(): boolean
-										return false
+								local p = ds.glass({
+									id = "cx-jump",
+									h = 30,
+									px = "$space.3",
+									gap = "$space.2",
+									items = "center",
+									rounded = "$zeron.prose.bubble.radius",
+									color = "$text.primary",
+									text_size = "$font.size.sm",
+									weight = "$font.weight.medium",
+									on_resize = function(size: { w: number, h: number })
+										jump_w:set(size.w)
 									end,
-									on_width = function(w: number)
-										jump_w:set(w)
-									end,
-									on_click = function()
-										jump:set(false)
-									end,
-								}
+								}, "menu")
+								p.shadow = "$shadow.md"
+								p[1] = ui.text { "Scroll to end" }
+								p[2] = ds.Icon { name = "arrow-down", size = 14 }
+								return ui.row(p)
 							end, {
-								enter = motion.timed({ opacity = { 0, 1 }, y = { 8, 0 } }, "base", "enter"),
-								exit = motion.timed({ opacity = 0, y = 8 }, "fast"),
+								enter = { opacity = { 0, 1 }, y = { 8, 0 }, duration = 180, ease = "outQuad" },
+								exit = { opacity = 0, y = 8, duration = 120 },
 							}),
 						},
 						Composer {

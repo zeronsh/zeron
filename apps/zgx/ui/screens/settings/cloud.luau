@@ -1,13 +1,10 @@
 -- Settings → Cloud: chats that run on machines of their own, in your GitHub repositories, the shipping app's Settings → Cloud (crates/ui settings/cloud.rs) in thi
 
 local ds = require("@ds")
-local InlineError = require("@ds/inline_error")
-local sizes = require("@ds/sizes")
 local cloud = require("@account/cloud")
 local github = require("@account/github")
 local search = require("@app/screens/settings/search")
 local machine_logic = require("@app/screens/chat/cloud_machine")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -159,7 +156,7 @@ local function usage(): Node
 		return p
 	end
 	local chart_w = ui.use_state(0)
-	local GAP = (ui.theme.get("zeron.space.hair") :: number)
+	local GAP = (ui.theme.get("zeron.space.hair") :: number?) or 2
 	local function width(): number
 		local n = #days:get()
 		if n == 0 then
@@ -198,12 +195,12 @@ local function usage(): Node
 							end
 							return ui.t("settings.cloud.usage.left", { credits = M.credits(u.balance) }):get()
 						end,
-						control_width = "sm",
 						control = ds.Select {
 							value = range,
 							options = M.RANGES,
 							name = ui.t("settings.cloud.usage.range_name"),
 							size = "sm",
+							w = 140,
 						},
 					},
 					ui.column {
@@ -237,21 +234,23 @@ local function usage(): Node
 						ui.row {
 							w_full = true,
 							justify = "between",
-							Text {
+							ui.text {
 								function(): string
 									local list = days:get()
 									return if list[1] then M.short_day(list[1].day) else ""
 								end,
-								style = "footnote",
-								tone = "tertiary",
+								text_size = "$font.size.xs",
+								line_height = "$font.line.xs",
+								color = "$text.tertiary",
 							},
-							Text {
+							ui.text {
 								function(): string
 									local list = days:get()
 									return if #list > 0 then M.short_day(list[#list].day) else ""
 								end,
-								style = "footnote",
-								tone = "tertiary",
+								text_size = "$font.size.xs",
+								line_height = "$font.line.xs",
+								color = "$text.tertiary",
 							},
 						},
 					},
@@ -277,28 +276,18 @@ local SizeRow = ui.component(function(props: { row: State<machine_logic.DefaultR
 		checked = chosen,
 		focusable = true,
 		w_full = true,
-		min_h = sizes.OPTION_ROW,
+		min_h = 36,
 		px = "$space.2",
 		gap = "$space.2",
 		items = "center",
 		rounded = "$radius.md",
 		cursor = "pointer",
-		hover = require("@ds/control").wash(),
+		hover = { bg = "$hover" },
 		focus = require("@ds/control").ring,
 		on_click = function()
 			if not chosen() then
 				cloud.set_machine(row:peek().id)
 			end
-		end,
-		-- (A radio by the keyboard too: Space or Enter picks it.)
-		on_key = function(e: any): boolean?
-			if (e.key == "Enter" or e.key == " " or e.key == "Space") and not (e.cmd or e.ctrl or e.alt) then
-				if not chosen() then
-					cloud.set_machine(row:peek().id)
-				end
-				return true
-			end
-			return nil
 		end,
 		Grid.name(grid, function(): string
 			return row:get().name
@@ -362,7 +351,13 @@ local function default_machine(): Node
 					MachineChoice {},
 					ui.show(function(): boolean
 						return cloud.now:get().machine_failure ~= nil
-					end, InlineError { ui.t("settings.cloud.machine.failed") }),
+					end, ui.text {
+						ui.t("settings.cloud.machine.failed"),
+						wrap = true,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = "$zeron.tone.danger.ink",
+					}),
 				},
 			}
 		),
@@ -395,10 +390,10 @@ local function default_reach(): Node
 							elseif chosen:get() == "isolated" then ui.t("ds.composer.reach.isolated_hint"):get()
 							else ui.t("ds.composer.reach.devices_hint"):get()
 					end,
-					control_width = "sm",
 					control = ds.Select {
 						value = chosen,
 						name = ui.t("settings.cloud.reach.title"),
+						w = 160,
 						options = function(): { { value: string, label: string } }
 							return {
 								{ value = "devices", label = ui.t("ds.composer.reach.devices"):get() },
@@ -526,7 +521,7 @@ local function github_accounts(): Node
 					tone = "ghost",
 					size = "sm",
 					on_click = github.choose,
-					ds.Icon { name = "arrow-up-right", size = "sm" },
+					ds.Icon { name = "arrow-up-right", size = 14 },
 				},
 			},
 		}),
@@ -599,11 +594,12 @@ local function github_section(): Node
 				github_accounts(),
 				ui.show(function(): boolean
 					return #github.accounts(github_now()) > 0 and github.connecting(github_now())
-				end, Text {
+				end, ui.text {
 					ui.t("settings.cloud.github.another_hint"),
-					style = "caption",
-					tone = "tertiary",
 					wrap = true,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					color = "$text.tertiary",
 				}),
 				ui.show(block_shows, ds.GitHubBlock {
 					hug = true,
@@ -619,7 +615,7 @@ local function github_section(): Node
 						return github_now().repos
 					end,
 					failed = function()
-						return github.says(github_now())
+						return github_now().failure
 					end,
 					on_connect = function()
 						if github_now().phase == "unavailable" then
@@ -697,7 +693,7 @@ local function repositories(): Node
 								tone = "secondary",
 								size = "sm",
 								on_click = github.choose,
-								ds.Icon { name = "arrow-up-right", size = "sm" },
+								ds.Icon { name = "arrow-up-right", size = 14 },
 							},
 						},
 					}),
@@ -713,12 +709,13 @@ local function repositories(): Node
 							end, ds.Badge { ui.t("settings.cloud.repos.private"), size = "sm" }),
 							control = ui.show(function(): boolean
 								return github.many(github_now()) and r:get().account ~= nil
-							end, Text {
+							end, ui.text {
 								function(): string
 									return r:get().account or ""
 								end,
-								style = "caption",
-								tone = "tertiary",
+								text_size = "$font.size.sm",
+								line_height = "$font.line.sm",
+								color = "$text.tertiary",
 							}),
 						}
 					end, {
@@ -730,12 +727,13 @@ local function repositories(): Node
 						return count() > SHOWN
 					end, ui.row {
 						px = ds.Settings.inset(),
-						Text {
+						ui.text {
 							function(): string
 								return ui.t("settings.cloud.repos.more", { n = count() - SHOWN }):get()
 							end,
-							style = "caption",
-							tone = "tertiary",
+							text_size = "$font.size.sm",
+							line_height = "$font.line.sm",
+							color = "$text.tertiary",
 						},
 					}),
 				}

@@ -101,8 +101,8 @@ return ui.component(function(props: Props): Node
 			gap = "$space.2",
 			items = "center",
 			color = "$zeron.tone.accent.ink",
-			Icon { name = if props.kind == "bot" then "bot" else "users-group-rounded", size = "sm", aria_hidden = true },
-			Text { locale.t("ds.orch.proposal.label"), style = "label", tone = "inherit" },
+			Icon { name = if props.kind == "bot" then "bot" else "users-group-rounded", size = 14, aria_hidden = true },
+			ui.text { locale.t("ds.orch.proposal.label"), text_size = "$font.size.xs", line_height = "$font.line.xs", weight = "$font.weight.medium" },
 		},
 		ui.column {
 			w_full = true,

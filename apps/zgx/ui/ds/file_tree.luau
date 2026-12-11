@@ -1,9 +1,7 @@
 local control = require("@self/control")
-local toolbar = require("@self/toolbar")
 local token = require("@self/token")
 local motion = require("@self/motion")
--- A filter match's weight in a span (which takes a number, not a token).
-local MATCH_WEIGHT: number = (ui.theme.get("font.weight.medium") :: number)
+local MATCH_WEIGHT: number = (ui.theme.get("font.weight.medium") :: number?) or 500
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local ContextMenu = require("@self/context_menu")
@@ -15,8 +13,6 @@ local IconButton = IconButtonModule.IconButton
 local Rail = require("@self/rail")
 local locale = require("@self/locale")
 local EditorMenu = require("@self/editor_menu")
-local bare_input = require("@self/field").bare
-local Text = require("@self/text")
 
 export type Status = "modified" | "added" | "untracked" | "renamed" | "deleted" | "conflict" | "ignored"
 
@@ -51,15 +47,8 @@ local FLOAT_CORNER = "$radius.xl"
 local HEAD_FADE = 12
 local INSET = 4
 local INDENT = 14
-local CHEV = control.ICON.md
-local ICON = control.ICON.md
--- The dot for what a folder holds (its ink a little under full), how wide
--- a drag's name runs, the × in the filter, and the note over the list.
-local HOLDS_INK = 0.9
-local DRAG_NAME_MAX = 220
-local CLEAR_BOX = control.ICON.lg
-local NOTE_H = 22
--- The elbow's radius (the sidebar's).
+local CHEV = 16
+local ICON = 16
 local BEND = 6
 local MAX_STICKY = 4
 local GO = 70
@@ -514,12 +503,7 @@ export type Props = {
 	loading: (() -> boolean)?,
 	hooks: { tools: string? }?,
 	on_reveal: ((path: string) -> ())?,
-	-- Its head (the filter and its tools) as a pane's band (ds/files_pane):
-	-- its height, with a hairline under it that the file's header beside
-	-- it carries on; and room kept at its start for a control laid over the
-	-- pane (the tree's toggle), in points or a function of them. Without
-	-- `head`, the head keeps its own shape: a row with a little air under.
-	head: (number | () -> number)?,
+	head: number?,
 	lead: (number | () -> number)?,
 	on_expand: ((path: string) -> ())?,
 	revision: State<number>?,
@@ -713,9 +697,6 @@ local function component(props: Props): Node
 		end
 	end
 	local function anim(a: Anim?, from: number, to: number, dur: number, delay: number?): Anim
-		if motion.reduced_now() then
-			dur, delay = 0, 0
-		end
 		local t = clock:peek()
 		return { from = if a then value(a, t) else from, to = to, at = t, dur = dur, delay = delay or 0 }
 	end
@@ -1874,12 +1855,12 @@ local function component(props: Props): Node
 			spans.color = ink
 			inner = ui.rich(spans)
 		else
-			inner = Text {
+			inner = ui.text {
 				n.name,
-				style = "body",
 				literal = true,
 				ref = text_ref,
 				shrink = 0,
+				text_size = "$font.size.md",
 				color = ink,
 			}
 		end
@@ -1906,26 +1887,27 @@ local function component(props: Props): Node
 			return ui.div {
 				role = "img",
 				label = locale.t(HOLDS[r]),
-				w = control.ICON.md,
-				h = control.ICON.md,
+				w = 16,
+				h = 16,
 				shrink = 0,
 				items = "center",
 				justify = "center",
 				tooltip = locale.s(HOLDS[r]),
-				ui.div { w = control.DOT.md, h = control.DOT.md, rounded = "$radius.full", bg = `$zeron.git.{r}`, opacity = HOLDS_INK },
+				ui.div { w = 6, h = 6, rounded = "$radius.full", bg = `$zeron.git.{r}`, opacity = 0.9 },
 			}
 		end
 		local st = n.status
 		if not st then
 			return nil
 		end
-		return Text {
+		return ui.text {
 			LETTER[st],
-			style = "label",
 			tooltip = locale.s(SAID[st]),
-			w = control.ICON.md,
+			w = 16,
 			shrink = 0,
 			align = "center",
+			text_size = "$font.size.xs",
+			weight = "$font.weight.semibold",
 			color = `$zeron.git.{st}`,
 			tabular = true,
 		}
@@ -1936,7 +1918,7 @@ local function component(props: Props): Node
 				version:get()
 				return if wants_open(id) then 90 else 0
 			end),
-			{ duration = OPEN, ease = motion.CURVES.enter }
+			{ duration = OPEN, ease = "out(3)" }
 		)
 		return ui.div {
 			w = CHEV,
@@ -1946,7 +1928,7 @@ local function component(props: Props): Node
 			justify = "center",
 			color = "$text.tertiary",
 			rotate = turned,
-			Icon { name = "alt-arrow-right", size = "xs" },
+			Icon { name = "alt-arrow-right", size = 12 },
 		}
 	end
 	local function rename_field(id: number): Node
@@ -1971,7 +1953,7 @@ local function component(props: Props): Node
 				text_size = "$font.size.md",
 				rounded = "$radius.sm",
 				bg = "$surface.sunken",
-				border = control.HAIRLINE,
+				border = 1,
 				border_color = function(): string
 					return if rename_error:get() ~= "" then "$danger" else "$focus.ring"
 				end,
@@ -2097,7 +2079,7 @@ local function component(props: Props): Node
 				if in_drop(id) then
 					return "$zeron.files.drop"
 				end
-				return if hovered:get() then "$hover" else "transparent"
+				return if hovered:get() then "$hover" else "#00000000"
 			end,
 			pointer_events = "none",
 		}
@@ -2225,10 +2207,10 @@ local function component(props: Props): Node
 					FileIcon { name = first.name, dir = first.dir, size = ICON },
 					FadeText {
 						if count > 1 then `{count} items` else first.name,
-						style = "body",
 						literal = true,
+						text_size = "$font.size.md",
 						color = "$text.primary",
-						max_w = DRAG_NAME_MAX,
+						max_w = 220,
 					},
 				}
 				glass.style(card, "menu")
@@ -2399,8 +2381,7 @@ local function component(props: Props): Node
 				end
 				go_to(id)
 			end,
-			-- (Square, as the rows' washes.)
-			hover = control.wash(),
+			hover = { bg = "$hover" },
 			ui.row {
 				absolute = true,
 				left = x0,
@@ -2419,7 +2400,7 @@ local function component(props: Props): Node
 						justify = "center",
 						color = "$text.tertiary",
 						rotate = 90,
-						Icon { name = "alt-arrow-right", size = "xs" },
+						Icon { name = "alt-arrow-right", size = 12 },
 					},
 					FileIcon { name = n.name, dir = true, size = ICON },
 				},
@@ -2456,7 +2437,7 @@ local function component(props: Props): Node
 				absolute = true,
 				left = 0,
 				right = 0,
-				h = control.HAIRLINE,
+				h = 1,
 				bg = "$border",
 				top = function(): number
 					local st = stuck:get()
@@ -2564,10 +2545,6 @@ local function component(props: Props): Node
 	}
 
 	local filter_ref = ui.ref()
-	local filter_focused = ui.use_state(false)
-	-- Beside it, the tree's own actions: quiet until touched, a step
-	-- firmer while what they toggle is on.
-	-- (`key`: its name's message; the tooltip a string, read as it's built.)
 	local function tool(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), on: (() -> boolean)?): Node
 		local button: IconButtonModule.Props = {
 			label = locale.t(key),
@@ -2581,8 +2558,7 @@ local function component(props: Props): Node
 			on_click = on_click,
 		}
 		if floating then
-			-- (By the panel's corner: concentric with it.)
-			button.rounded = control.nested(FLOAT_CORNER, 1, BAND_ROOM)
+			button.rounded = ui.raw(control.nest(FLOAT_CORNER, 1, BAND_ROOM), "concentric with the floating panel's corner")
 		end
 		return IconButton(button)
 	end
@@ -2591,33 +2567,20 @@ local function component(props: Props): Node
 		return if type(l) == "function" then l() else (l or 0)
 	end
 	local as_band = props.head ~= nil
-	local ring = control.ring_when(function(): boolean
-		return filter_focused:get()
-	end)
-	-- (Not a roving toolbar: the filter keeps its arrows; its tools are one.)
-	local field = toolbar.Toolbar {
-		look = if as_band then "bar" else "plain",
-		roving = false,
+	local field = ui.row {
+		id = "files-header",
+		w_full = true,
 		h = props.head or 32,
-		-- The list's own inset, so the field and the rows' washes share
-		-- their edges, on both sides; at its start, the room kept.
-		inset_start = function(): any
+		pl = function(): any
 			return ui.raw(PAD + lead(), "the list's inset, past the room kept for the pane's control")
 		end,
-		-- (In the 40 band, as far from the end as from its top and foot.)
-		inset_end = ui.raw(if as_band then BAND_ROOM else PAD, "as far from the end as the field is from the band's top and foot"),
-		-- As a band, the hairline the file's header carries on runs under
-		-- it. (Cut under a control as it slides, the hairline stays whole:
-		-- the box round it draws it then.)
-		rule = as_band and not props.head_cut,
-		box = {
-			-- (The files' part of the pane's band: what plugins place by.)
-			id = "files-header",
-			w_full = true,
-			shrink = 0,
-			-- On its own, a little air under it.
-			pb = if as_band then nil else "$space.1",
-		},
+		pr = ui.raw(if as_band then BAND_ROOM else PAD, "as far from the end as the field is from the band's top and foot"),
+		pb = if as_band then nil else "$space.1",
+		border_sides = if as_band and not props.head_cut then { 0, 0, 1, 0 } else nil,
+		border_color = "$border.subtle",
+		gap = "$space.1",
+		items = "center",
+		shrink = 0,
 		ui.row {
 			grow = 1,
 			min_w = 0,
@@ -2626,28 +2589,23 @@ local function component(props: Props): Node
 			px = "$space.2",
 			gap = "$space.2",
 			items = "center",
-			rounded = if as_band then control.nested(if floating then FLOAT_CORNER else "$radius.xl", 1, BAND_ROOM) else "$radius.md",
+			rounded = if as_band then ui.raw(control.nest(if floating then FLOAT_CORNER else "$radius.xl", 1, BAND_ROOM), "concentric with the pane: its corner less its edge and the band's room") else "$radius.md",
 			bg = "$zeron.secondary.bg",
 			color = "$text.tertiary",
-			outline = ring.outline,
-			outline_offset = ring.outline_offset,
-			outline_color = ring.outline_color,
-			Icon { name = "search", size = "sm" },
-			ui.input(bare_input({
+			Icon { name = "search", size = 14 },
+			ui.input(EditorMenu.on({
 				ref = filter_ref,
-				on_focus = function()
-					filter_focused:set(true)
-				end,
-				on_blur = function()
-					filter_focused:set(false)
-				end,
 				value = filter,
 				label = locale.t("ds.file_tree.filter"),
 				placeholder = locale.t("ds.file_tree.filter"),
 				grow = 1,
-				h = control.SCALE.sm,
+				h = 28,
+				px = 0,
 				py = 0,
+				bg = "#00000000",
+				border = 0,
 				text_size = "$font.size.md",
+				focus = { border = 0 },
 				on_key = function(e): boolean?
 					if e.key == "Escape" then
 						if filter:peek() ~= "" then
@@ -2682,13 +2640,13 @@ local function component(props: Props): Node
 				gap = "$space.1",
 				items = "center",
 				shrink = 0,
-				Text {
+				ui.text {
 					function(): string
 						local c = match_count:get()
-						return locale.s("ds.file_tree.matches", { n = c })
+						return if c == 1 then "1 file" else `{c} files`
 					end,
-					style = "footnote",
-					tone = "tertiary",
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
 					tabular = true,
 				},
 				IconButton {
@@ -2696,23 +2654,24 @@ local function component(props: Props): Node
 					tooltip = locale.s("common.clear"),
 					tone = "quiet",
 					size = "sm",
-					w = CLEAR_BOX,
-					h = CLEAR_BOX,
-					rounded = control.nested("$radius.md", 5),
+					w = 18,
+					h = 18,
+					rounded = ui.raw(control.nest("$radius.md", 5), "concentric with the field: its corner less the room round the ×"),
 					on_click = function()
 						filter:set("")
 					end,
-					Icon { name = "close", size = "xs" },
+					Icon { name = "close", size = 12 },
 				},
 			}, ui.div {
 				shrink = 0,
 				Kbd { text = "/", tone = "quiet" },
 			}),
 		},
-		-- Its tools, a pair.
-		toolbar.Group {
-			label = locale.t("ds.file_tree.tools"),
-			box = { hook = if props.hooks then props.hooks.tools else nil },
+		ui.row {
+			hook = if props.hooks then props.hooks.tools else nil,
+			gap = "$zeron.space.hair",
+			items = "center",
+			shrink = 0,
 			tool("ds.file_tree.show_ignored_files", function(): Icon.Name
 				return if show_ignored:get() then "eye" else "eye-closed"
 			end, function()
@@ -2730,11 +2689,11 @@ local function component(props: Props): Node
 		absolute = true,
 		left = 0,
 		right = 0,
-		top = ui.theme.get("space.5") :: number,
+		top = 24,
 		items = "center",
 		gap = "$space.2",
 		px = "$space.4",
-		Text {
+		ui.text {
 			function(): string
 				local q = applied:get()
 				if q ~= "" then
@@ -2742,9 +2701,9 @@ local function component(props: Props): Node
 				end
 				return locale.s("ds.file_tree.empty")
 			end,
-			style = "body",
-			tone = "secondary",
 			literal = true,
+			text_size = "$font.size.md",
+			color = "$text.secondary",
 			align = "center",
 			wrap = true,
 		},
@@ -2752,7 +2711,7 @@ local function component(props: Props): Node
 			return filter:get() ~= ""
 		end, ui.button {
 			label = locale.t("ds.file_tree.clear_filter"),
-			h = control.SCALE.xs,
+			h = 24,
 			px = "$space.2",
 			rounded = "$radius.lg",
 			bg = "$zeron.secondary.bg",
@@ -2761,7 +2720,7 @@ local function component(props: Props): Node
 			on_click = function()
 				filter:set("")
 			end,
-			Text { locale.t("ds.file_tree.clear_filter"), style = "caption", tone = "secondary" },
+			ui.text { locale.t("ds.file_tree.clear_filter"), text_size = "$font.size.sm", color = "$text.secondary" },
 		}),
 	})
 
@@ -2784,27 +2743,20 @@ local function component(props: Props): Node
 		py = "$space.1",
 		rounded = "$radius.sm",
 		bg = "$zeron.menu.solid",
-		border = control.HAIRLINE,
+		border = 1,
 		border_color = "$danger",
 		shadow = "$shadow.md",
 		pointer_events = "none",
-		Text {
-			function(): string
+		ui.text { function(): string
 			return rename_error:get()
-		end,
-			style = "caption",
-			tone = "danger",
-			literal = true,
-			wrap = true,
-		},
+		end, text_size = "$font.size.sm", color = "$danger", literal = true, wrap = true },
 	})
 
 	local foot_note = ui.div {
 		absolute = true,
 		left = 0,
 		right = 0,
-		-- (Insets take points, not spacing tokens.)
-		bottom = ui.theme.get("space.2") :: number,
+		bottom = 8,
 		items = "center",
 		pointer_events = "none",
 		ui.presence(function(): string?
@@ -2812,11 +2764,11 @@ local function component(props: Props): Node
 		end, function(): Node
 			local said = note:peek()
 			local note_props = glass.style({
-				h = NOTE_H,
+				h = 22,
 				px = "$space.2",
 				items = "center",
 				rounded = "$radius.md",
-				Text {
+				ui.text {
 					function(): string
 						local t = note:get()
 						if t ~= "" then
@@ -2824,15 +2776,15 @@ local function component(props: Props): Node
 						end
 						return said
 					end,
-					style = "caption",
-					tone = "secondary",
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
 				},
 			}, "menu")
 			note_props.shadow = "$shadow.md"
 			return ui.row(note_props)
 		end, {
-			enter = motion.transition(motion.timed({ opacity = { 0, 1 }, y = { 4, 0 } }, "fast")),
-			exit = motion.transition(motion.timed({ opacity = 0 }, "base")),
+			enter = motion.transition({ opacity = { 0, 1 }, y = { 4, 0 }, duration = 140 }),
+			exit = motion.transition({ opacity = 0, duration = 160 }),
 		}),
 	}
 

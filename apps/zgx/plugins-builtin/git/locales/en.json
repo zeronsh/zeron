@@ -110,7 +110,6 @@
     "current": "current"
   },
   "history": {
-    "tools": "History actions",
     "head": "{n, plural, one {# commit} other {# commits}} on {branch}",
     "head_more": "{n} latest commits on {branch}",
     "older": "Show older commits",

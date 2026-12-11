@@ -1,13 +1,8 @@
 local Avatar = require("@self/avatar")
-local control = require("@self/control")
 local status = require("@self/status")
 local FadeText = require("@self/fade_text")
 local skeleton = require("@self/skeleton")
 local locale = require("@self/locale")
-local Text = require("@self/text")
-
--- The name of someone not known yet, while it loads.
-local UNKNOWN_NAME = { w = 72, h = 10 }
 
 local M = {}
 
@@ -83,7 +78,7 @@ M.face = face
 
 function M.name(who: Who, text: string?, weight: string?): Node
 	if who.unknown then
-		return skeleton.Bar { w = UNKNOWN_NAME.w, h = UNKNOWN_NAME.h, rounded = "$radius.sm" }
+		return skeleton.Bar { w = 72, h = 10, rounded = "$radius.sm" }
 	end
 	return ui.text { who.name, literal = true, shrink = 0, text_size = text, weight = weight or "$font.weight.medium", color = "$text.primary" }
 end
@@ -111,14 +106,14 @@ function M.AvatarStack(props: StackProps): Node
 		local covered = i < shown or rest > 0
 		table.insert(items, ui.div {
 			shrink = 0,
-			ml = if i == 1 then 0 else control.overlap(overlap),
+			ml = if i == 1 then 0 else ui.raw(-overlap, "faces overlap by a third"),
 			face(people[i], size, if covered then next_cut else nil),
 		})
 	end
 	if rest > 0 then
 		table.insert(items, ui.div {
 			shrink = 0,
-			ml = control.overlap(overlap),
+			ml = ui.raw(-overlap, "faces overlap by a third"),
 			ui.row {
 				w = size,
 				h = size,
@@ -162,7 +157,7 @@ function M.Person(props: PersonProps): Node
 			color = "$text.primary",
 		},
 		if type(detail) == "string"
-			then Text { detail, style = "caption", tone = "tertiary", shrink = 0 }
+			then ui.text { detail, literal = true, text_size = "$font.size.sm", color = "$text.tertiary", shrink = 0 }
 			else detail,
 	}
 end

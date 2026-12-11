@@ -253,7 +253,7 @@ function M.List(): Node
 					on_open = function()
 						route.settings("plugins")
 					end,
-					lead = ds.ProviderCard.disc(ds.Icon { name = "plus", size = "md" }),
+					lead = ds.ProviderCard.disc(ds.Icon { name = "plus", size = 16 }),
 					name = function(): string
 						return t("capabilities.plugins.install")
 					end,

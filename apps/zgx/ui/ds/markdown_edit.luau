@@ -2,9 +2,6 @@ local M = {}
 
 local MARKER = "$text.tertiary"
 local CODE_WASH = "$zeron.code.wash"
--- A strong run's weight: the theme's `font.weight.semibold`, as a number (a
--- highlight's spans take no tokens, and it runs where no theme is).
-local SEMIBOLD = 600
 
 type Props = { [string]: any }
 type Mark = { a: number, b: number, p: Props }
@@ -116,8 +113,8 @@ local function inline(line: string, from: number, marks: { Mark })
 		end
 	end
 	pairs_of("~~", "~~[^%s~\1].-~~", { strike = true }, true)
-	pairs_of("**", "%*%*[^%s%*\1].-%*%*", { weight = SEMIBOLD }, true)
-	pairs_of("__", "__[^%s_\1].-__", { weight = SEMIBOLD }, false)
+	pairs_of("**", "%*%*[^%s%*\1].-%*%*", { weight = 600 }, true)
+	pairs_of("__", "__[^%s_\1].-__", { weight = 600 }, false)
 	pairs_of("*", "%*[^%s%*\1][^%*]-%*", { italic = true }, true)
 	pairs_of("_", "_[^%s_\1][^_]-_", { italic = true }, false)
 end
@@ -185,7 +182,7 @@ function M.highlight(line: string, state: number): ({ { any } }, number)
 	if indent and hashes and space and #hashes <= 6 then
 		local stop = #indent + #hashes + #space
 		table.insert(marks, { a = #indent + 1, b = stop, p = { color = MARKER } })
-		table.insert(marks, { a = stop + 1, b = n, p = { weight = SEMIBOLD } })
+		table.insert(marks, { a = stop + 1, b = n, p = { weight = 600 } })
 		from = stop + 1
 	else
 		local q, gt = string.match(line, "^(%s*)(>%s?)")

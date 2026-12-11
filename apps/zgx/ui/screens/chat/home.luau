@@ -4,7 +4,6 @@ local shared = require("@app/screens/chat/shared")
 local EmptyState = require("@ds/empty_state")
 local route = require("@app/screens/shell/route")
 local boundary = require("@app/screens/shell/boundary")
-local control = require("@ds/control")
 
 local function first_project(): Node
 	return EmptyState {
@@ -46,7 +45,7 @@ local function Home(): Node
 		end, ui.slot("chat.home", { w_full = true, items = "center", gap = "$space.3", mb = "$space.8" })),
 		ui.show(function(): boolean
 			return route.needs_project:get()
-		end, ui.div { mt = control.PULL.centre_on_window, first_project() }),
+		end, ui.div { mt = ui.raw(-38, "half the title strip up: centred on the window, as the eye reads it"), first_project() }),
 	}
 end
 

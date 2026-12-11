@@ -103,7 +103,7 @@ fn escape_gives_focus_back_without_a_ring() {
     escape("⌘K from the composer", composer, palette, "#palette-search", Some("textbox \"Message\""), &mut f);
     escape("⌘K from a session row", session, palette, "#palette-search", Some("button \"Fix the build\""), &mut f);
     let options = "role:button \"Sidebar view options\"";
-    escape("the sidebar's ⋯", nothing, click(options), "role:menuitemcheckbox \"By project\"", Some("\"Sidebar view options\""), &mut f);
+    escape("the sidebar's ⋯", nothing, click(options), "role:checkbox \"By project\"", Some("\"Sidebar view options\""), &mut f);
     let row = Some("button \"Fix the build\"");
     escape("the session menu", session, |app| app.keys("shift+F10"), "role:menuitem \"Rename\"", row, &mut f);
     escape(

@@ -27,7 +27,7 @@ local function room(app: any): (number, number, string)
 	local first: number? = nil
 	local last: number? = nil
 	local what = ""
-	for line in app:tree("#mention-tray"):gmatch("[^\n]+") do
+	for line in app:tree("#mention-popover"):gmatch("[^\n]+") do
 		local d = indent(line)
 		if list_y and d <= list_in then
 			break
@@ -53,7 +53,7 @@ local function room(app: any): (number, number, string)
 		end
 	end
 	if not list_y or not first or not last then
-		error(`no list lines in:\n{app:tree("#mention-tray")}`)
+		error(`no list lines in:\n{app:tree("#mention-popover")}`)
 	end
 	return first - (list_y :: number), (list_b :: number) - last, what
 end
@@ -166,9 +166,8 @@ test("a long file name is cut before its extension, never clipped; a narrow wind
 	app:fill(BOX, "")
 	app:type(BOX, "@")
 	settle(app)
-	local x, right = edges(app:tree("#mention-tray"), "#mention-tray")
-	-- (The composer's width: the list spans it.)
-	expect(`width {(right :: number) - (x :: number)}`).to_be("width 316")
+	local x, right = edges(app:tree("#mention-popover"), "#mention-popover")
+	expect(`width {(right :: number) - (x :: number)}`).to_be("width 348")
 end)
 
 local function find(tree: string, needle: string): (number, number, number, number)

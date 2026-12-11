@@ -1,38 +1,22 @@
--- Setup's ending. Signed in: the organization is ready, and what was set up
--- in a few lines (the organization and your place in it, who was invited
--- in this run, where its chats live), and the way into it. Without an
--- account: the chats stay on this Mac, and the way into Zeron. The last of
--- setup's dots, all of them full (state.position counts it: 8 of 8, 3 of 3
--- without an account). The gallery's All set is the design.
---
--- Not wired yet: the shell doesn't exist in this app, so the way in
--- finishes setup (the window closes; the shell opens here once it exists).
-
 local ds = require("@ds")
 local people_ds = require("@ds/people")
-local control = require("@ds/control")
 local Onboarding = ds.Onboarding
 local state = require("./state")
 local actions = require("./actions")
 
 export type Props = { on_back: () -> () }
 
--- A row's lead, the organization's tile and the tick alike: the control
--- scale's md, so the rows' words stand in one column.
-local LEAD = control.SCALE.md
-
--- A row's lead for a fact rather than a thing: the gallery's tick.
 local function tick(): Node
 	return ui.row {
-		w = LEAD,
-		h = LEAD,
+		w = 32,
+		h = 32,
 		shrink = 0,
 		items = "center",
 		justify = "center",
 		rounded = "$radius.full",
 		bg = "$zeron.tone.success.wash",
 		color = "$zeron.tone.success.ink",
-		ds.Icon { name = "check-circle", size = "md" },
+		ds.Icon { name = "check-circle", size = 16 },
 	}
 end
 
@@ -56,7 +40,7 @@ return function(props: Props): Node
 		table.insert(rows, ds.Settings.Row {
 			label = org,
 			truncate = true,
-			lead = ds.Tile { label = org, hue = "violet", size = LEAD },
+			lead = ds.Tile { label = org, hue = "violet", size = 32 },
 			badge = ds.Badge { if owner then ui.t("onboarding.done.owner") else ui.t("onboarding.done.member") },
 		})
 	end
@@ -92,7 +76,7 @@ return function(props: Props): Node
 		back = Onboarding.Back { on_click = props.on_back },
 		continue = {
 			label = (if named then ui.t("onboarding.done.open_org", { org = org }) else ui.t("onboarding.done.open_zeron")) :: any,
-			max_w = Onboarding.NAMED_WAY_ON,
+			max_w = 260,
 			on_click = actions.finish,
 		},
 		Onboarding.Form {

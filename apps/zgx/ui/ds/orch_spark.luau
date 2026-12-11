@@ -20,8 +20,6 @@
 -- or "neutral". `Spark.fade(token, alpha)` is a theme token thinned, as a
 -- canvas paints it.
 
-local FadeText = require("@self/fade_text")
-
 local M = {}
 
 export type Sample = { at: number, v: number }
@@ -89,7 +87,7 @@ local function small(t: Text?, color: string, tabular: boolean?): Node?
 	if t == nil then
 		return nil
 	end
-	return FadeText { t :: any, tabular = tabular, style = "footnote", color = color, min_w = 0 }
+	return ui.text { t :: any, tabular = tabular, text_size = "$font.size.xs", color = color, truncate = true, min_w = 0 }
 end
 
 -- Where along the plot (0 to `w`) each moment falls: the window is `span`

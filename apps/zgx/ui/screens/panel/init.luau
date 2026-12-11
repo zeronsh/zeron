@@ -3,10 +3,13 @@
 local ds = require("@ds")
 local control = require("@ds/control")
 local token = require("@ds/token")
+local motion = require("@ds/motion")
 local TabStrip = require("@ds/tab_strip")
 local Icon = require("@ds/icon")
 local FileIcon = require("@ds/file_icons")
+local FadeText = require("@ds/fade_text")
 local Dock = require("@app/screens/chat/dock")
+local ContextMenu = require("@ds/context_menu")
 local IconButton = require("@ds/icon_button").IconButton
 
 local state = require("@app/screens/panel/state")
@@ -14,9 +17,6 @@ local plugins = require("@account/plugins")
 require("@app/screens/panel/lanes_seen")
 local Files = require("@app/screens/files")
 local FilePaths = require("@app/screens/files/paths")
-local Text = require("@ds/text")
--- The shell's layout (whether a session's panel is expanded), if it's there
--- (a fixture mounts the panel alone).
 local shell_view: any = nil
 do
 	local ok, found = pcall(function()
@@ -330,20 +330,10 @@ function M.close_focused_tab(): boolean
 	return M.close_active_tab()
 end
 
--- The strip where Zeron's is: in the window's top row over the panel (its
--- title strip, 38 with 4 of top pad: crates/ui/src/theme.rs
--- TITLEBAR_HEIGHT, TITLEBAR_TOP_PAD), its tabs centred in what's under the
--- pad, level with the title bar's controls; 8 in from the panel's start,
--- and room kept at its end for the title bar's panel toggle, which stands
--- over it. What isn't a tab moves the window. The tabs look as the design
--- system's (ds/tabs, its `pill` look at `sm`): each as wide as its label,
--- the chosen one on the flat selected wash; a long title fades at
--- the strip's longest. (Their end keeps a slot for ×, the unsaved dot and a side chat's
--- state.) As the top bar's tabs (screens/shell/session_tabs): the tile and the
--- slot each as far in from the tab's ends as from its top and bottom.
-local CHIP_H, SLOT = TabStrip.CHIP_H, TabStrip.SLOT
--- The band of its tabs, at the top of its card: as tall as a code pane's head, its
--- tabs as far in from the card's sides as from its top.
+local CHIP_H = 28
+local LABEL_MAX = 160
+local SLOT = 20
+local CHIP_INSET = (CHIP_H - SLOT) / 2
 local BAND_H = Dock.head()
 local STRIP_EDGE = (BAND_H - CHIP_H) / 2
 local STRIP_START = ui.raw(STRIP_EDGE, "a strip's tabs as far in from the card's side as from its top")
@@ -658,17 +648,17 @@ M.Panel = ui.component(function(props: Props): Node
 		end
 		local function make_icon(): Node
 			return if tab.kind == "terminal"
-			then Icon { name = "terminal", size = "sm" }
+			then Icon { name = "terminal", size = 14 }
 			elseif tab.kind == "browser" then ui.presence(function(): string
 					return if Browser then Browser.icon(tab) or "" else ""
 				end, function(path: string): Node
 					if path == "" then
-						return Icon { name = "global", size = "sm" }
+						return Icon { name = "global", size = 14 }
 					end
-					return ui.image { src = path, w = control.ICON.sm, h = control.ICON.sm, fit = "contain", rounded = "$radius.sm" }
+					return ui.image { src = path, w = 14, h = 14, fit = "contain", rounded = "$radius.sm" }
 				end)
-			elseif tab.kind == "plugin" then Icon { name = (tab.icon or "widget") :: any, size = "sm" }
-			elseif (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then Icon { name = Lanes.icon(tab) :: any, size = "sm" }
+			elseif tab.kind == "plugin" then Icon { name = (tab.icon or "widget") :: any, size = 14 }
+			elseif (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then Icon { name = Lanes.icon(tab) :: any, size = 14 }
 			else ui.presence(function(): string
 				if tab.kind == "files" then
 					local path = Files.tab_file(tab.id)
@@ -677,7 +667,7 @@ M.Panel = ui.component(function(props: Props): Node
 				return title()
 			end, function(name: string): Node
 				if name == "" then
-					return Icon { name = "folder-with-files", size = "sm" }
+					return Icon { name = "folder-with-files", size = 14 }
 				end
 				return FileIcon { name = name, size = 14 }
 			end)
@@ -689,7 +679,24 @@ M.Panel = ui.component(function(props: Props): Node
 			return ds.Tile { size = SLOT, inside = make_icon() }
 		end
 		chip_faces[id] = function(): Node
-			return TabStrip.Face(make_tile(), title)
+			return ui.row {
+				grow = 1,
+				min_w = 0,
+				h_full = true,
+				pl = ui.raw(CHIP_INSET, "as far in as the tile is from its top"),
+				pr = ui.raw(CHIP_INSET, "the tab's inset"),
+				gap = "$zeron.space.tight",
+				items = "center",
+				make_tile(),
+				FadeText {
+					title,
+					max_w = LABEL_MAX,
+					min_w = 0,
+					grow = 1,
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
+				},
+			}
 		end
 		local function others(side: string?): { string }
 			local out: { string } = {}
@@ -707,117 +714,37 @@ M.Panel = ui.component(function(props: Props): Node
 			end
 			return out
 		end
-		return TabStrip.Chip {
-			id = `panel-tab-{id}`,
-			key = id,
-			ref = ref,
-			label = title,
-			selected = is_active,
-			hovered = hovered,
-			strip = strip,
-			tile = make_tile(),
-			title = title,
-			-- Its end: × under the pointer; else a dot while unsaved, or
-			-- whether a side chat awaits a person or is at work.
-			end_slot = TabStrip.EndSlot {
-				hovered = hovered,
-				close = {
-					label = ui.t("panel.tab.close"),
-					-- (A node of its own each time the button is built.)
-					tooltip = function(): any
-						return ds.Tooltip { ui.t("panel.tab.close_tooltip"), keys = "cmd+w" }
-					end,
-					tooltip_side = "bottom",
-					on_click = function()
+		return ContextMenu {
+			label = ui.t("panel.tab.actions"),
+			ring = "$radius.lg",
+			shrink = 0,
+			items = function(): { any }
+				local entries: { any } = {
+					{ label = ui.t("panel.tab.close"):get(), icon = "close-thin", shortcut = "cmd+w", on_select = function()
 						close(id)
-					end,
-				},
-				state = function(): string?
-					if dirty() then
-						return "dirty"
+					end },
+					{ label = ui.t("panel.tab.close_others"):get(), on_select = function()
+						close_many(others(nil))
+					end },
+					{ label = ui.t("panel.tab.close_left"):get(), on_select = function()
+						close_many(others("left"))
+					end },
+					{ label = ui.t("panel.tab.close_right"):get(), on_select = function()
+						close_many(others("right"))
+					end },
+				}
+				local more = M.tab_menu(tab)
+				if #more > 0 then
+					table.insert(entries, { separator = true })
+					for _, e in more do
+						table.insert(entries, e)
 					end
-					return if tab.kind == "side_chat" and Lanes then Lanes.state(tab) else nil
-				end,
-				state_node = function(which: string): Node
-					if which == "dirty" then
-						return ui.div {
-							role = "img",
-							label = ui.t("panel.tab.unsaved"),
-							w = control.DOT.md,
-							h = control.DOT.md,
-							rounded = "$radius.full",
-							bg = "$accent",
-						}
-					end
-					return ui.div { id = `panel-tab-{id}-state`, SessionRow.state(which :: any) }
-				end,
-			},
-			on_click = function()
-				local k = key:peek()
-				if k then
-					state.activate(k, id)
 				end
+				return entries
 			end,
-			on_aux_click = function(e: any)
-				if e.button == "middle" then
-					close(id)
-				end
-			end,
-			on_key = TabStrip.keys(id, function(): { string }
-				return strip.order:peek()
-			end, function(other: string)
-				local k = key:peek()
-				if k then
-					state.activate(k, other)
-				end
-			end, function(other: string): any
-				return chip_refs[other]
-			end),
-			-- Keep the strip's identity while carrying context to a composer.
-			payload = function(): any
-				local payload: any = { panel_tab = id }
-				if tab.kind == "files" then
-					local path = Files.tab_file(id) or tab.path
-					if path then
-						local target = FilePaths.target_of(project, session)
-						payload.paths = { path }
-						payload.root = if target then target.root else nil
-					end
-				elseif tab.kind == "side_chat" and tab.chat and lanes_card
-					and lanes_card.unsent:peek()[tab.chat] == nil and lanes_card.forks:peek()[tab.chat] == nil then
-					payload.session = tab.chat
-				end
-				return payload
-			end,
-			menu = {
-				label = ui.t("panel.tab.actions"),
-				items = function(): { any }
-					local entries: { any } = {
-						-- (Strings: the menu types ahead through them.)
-						{ label = ui.t("panel.tab.close"):get(), icon = "close-thin", shortcut = "cmd+w", on_select = function()
-							close(id)
-						end },
-						{ label = ui.t("panel.tab.close_others"):get(), on_select = function()
-							close_many(others(nil))
-						end },
-						{ label = ui.t("panel.tab.close_left"):get(), on_select = function()
-							close_many(others("left"))
-						end },
-						{ label = ui.t("panel.tab.close_right"):get(), on_select = function()
-							close_many(others("right"))
-						end },
-					}
-					local more = M.tab_menu(tab)
-					if #more > 0 then
-						table.insert(entries, { separator = true })
-						for _, e in more do
-							table.insert(entries, e)
-						end
-					end
-					return entries
-				end,
-			},
-			extra = {
+			ui.row {
+				id = `panel-tab-{id}`,
+				ref = ref,
 				on_mount = function()
 					chips_mounted:set(chips_mounted:peek() + 1)
 				end,
@@ -830,6 +757,131 @@ M.Panel = ui.component(function(props: Props): Node
 						end),
 					}
 					else { panel = id },
+				role = "tab",
+				label = title,
+				selected = is_active,
+				h = CHIP_H,
+				shrink = 0,
+				pl = ui.raw(CHIP_INSET, "as far in as the tile is from its top"),
+				pr = ui.raw(CHIP_INSET, "the tab's inset"),
+				gap = "$zeron.space.tight",
+				items = "center",
+				rounded = "$radius.lg",
+				cursor = "pointer",
+				relative = true,
+				active = { bg = "$pressed" },
+				color = function(): string
+					return if is_active() or hovered:get() then "$text.primary" else "$text.secondary"
+				end,
+				on_hover = function(inside: boolean)
+					hovered:set(inside)
+				end,
+				on_click = function()
+					local k = key:peek()
+					if k then
+						state.activate(k, id)
+					end
+				end,
+				on_aux_click = function(e)
+					if e.button == "middle" then
+						close(id)
+					end
+				end,
+				focus = control.ring,
+				on_key = TabStrip.keys(id, function(): { string }
+					return strip.order:peek()
+				end, function(other: string)
+					local k = key:peek()
+					if k then
+						state.activate(k, other)
+					end
+				end, function(other: string): any
+					return chip_refs[other]
+				end),
+				on_press = function(e: any)
+					strip.press(e)
+				end,
+				on_drag = function(): any
+					strip.begin(id)
+					local payload: any = { panel_tab = id }
+					if tab.kind == "files" then
+						local path = Files.tab_file(id) or tab.path
+						if path then
+							local target = FilePaths.target_of(project, session)
+							payload.paths = { path }
+							payload.root = if target then target.root else nil
+						end
+					elseif tab.kind == "side_chat" and tab.chat and lanes_card
+						and lanes_card.unsent:peek()[tab.chat] == nil and lanes_card.forks:peek()[tab.chat] == nil then
+						payload.session = tab.chat
+					end
+					return payload
+				end,
+				drag_preview = function(): Node
+					return strip.preview(id)
+				end,
+				on_drag_end = function(payload: any, accepted: boolean)
+					strip.ended(payload, accepted)
+				end,
+				opacity = function(): number
+					return strip.opacity(id)
+				end,
+				TabStrip.Wash(function(): boolean
+					return hovered:get() and not is_active()
+				end),
+				make_tile(),
+				FadeText {
+					title,
+					max_w = LABEL_MAX,
+					min_w = 0,
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
+				},
+				ui.row {
+					w = SLOT,
+					h = SLOT,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					ui.presence(function(): string
+						if hovered:get() then
+							return "close"
+						elseif dirty() then
+							return "dirty"
+						end
+						return (if tab.kind == "side_chat" and Lanes then Lanes.state(tab) else nil) or ""
+					end, function(which: string): Node
+						if which == "" then
+							return ui.div {}
+						elseif which == "close" then
+							return IconButton {
+								label = ui.t("panel.tab.close"),
+								-- zgx-lint: allow(untracked-get)
+								tooltip = ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text("cmd+w") }):get(),
+								tooltip_side = "bottom",
+								size = "sm",
+								tone = "quiet",
+								w = SLOT,
+								h = SLOT,
+								rounded = "$radius.sm",
+								on_click = function()
+									close(id)
+								end,
+								Icon { name = "close", size = 12 },
+							}
+						elseif which == "dirty" then
+							return ui.div {
+								role = "img",
+								label = ui.t("panel.tab.unsaved"),
+								w = 6,
+								h = 6,
+								rounded = "$radius.full",
+								bg = "$accent",
+							}
+						end
+						return ui.div { id = `panel-tab-{id}-state`, SessionRow.state(which :: any) }
+					end, { shrink = 0 }),
+				},
 			},
 		}
 	end
@@ -923,8 +975,7 @@ M.Panel = ui.component(function(props: Props): Node
 			return
 		end
 		local left = 0
-		-- (The tabs' own gap, the strip's hair.)
-		local gap = (ui.theme.get("zeron.space.hair") :: number)
+		local gap = (ui.theme.get("zeron.space.hair") :: number?) or 2
 		for i, t in list do
 			local r = chip_refs[t.id]
 			local w = if r then r.width or 0 else 0
@@ -959,7 +1010,7 @@ M.Panel = ui.component(function(props: Props): Node
 					state.activate(k, nil)
 				end
 			end,
-			Icon { name = "plus", size = "sm" },
+			Icon { name = "plus", size = 14 },
 		}
 	end
 	local pinned_now = false
@@ -973,8 +1024,8 @@ M.Panel = ui.component(function(props: Props): Node
 			return pinned_now
 		end
 		local content = strip_content.width or 0
-		local hair = (ui.theme.get("zeron.space.hair") :: number)
-		local one = (ui.theme.get("space.1") :: number)
+		local hair = (ui.theme.get("zeron.space.hair") :: number?) or 2
+		local one = (ui.theme.get("space.1") :: number?) or 4
 		local needs = content + (if pinned_now then CHIP_H + hair else 0)
 		local room = view + (if pinned_now then CHIP_H + one else 0)
 		local threshold = if pinned_now then -2 else 0.5
@@ -992,38 +1043,34 @@ M.Panel = ui.component(function(props: Props): Node
 		pr = STRIP_START,
 		items = "center",
 		window_drag = true,
-		-- (No hairline under it: the strip and what's under it are one
-		-- surface.)
-		-- (The band's room: a scroll sized by nothing else is 320 wide.
-		-- Its empty part still moves the window, as nothing there takes a
-		-- press.)
-		TabStrip.Band {
-			strip = strip,
-			content = strip_content,
-			scroll = {
-				ref = strip_ref,
-				offset = strip_offset,
-				-- (Each edge fades only as far as tabs run past it: none at the
-				-- start, none when they all fit.)
-				fade_x = { STRIP_FADE, STRIP_FADE },
-				fade_overflow = true,
-			},
-			list = shown_tabs,
-			tab = chip,
-			key = function(t: Tab): string
-				return t.id
-			end,
-			after = {
-				-- (Only with a tab open, as Zeron's: the empty page is what it
-				-- opens. Here, after the last tab, while they all fit; pinned at
-				-- the strip's end, outside the scroll, once they don't.)
+		strip.Frame(ui.scroll_x {
+			ref = strip_ref,
+			offset = strip_offset,
+			grow = 1,
+			min_w = 0,
+			h = CHIP_H,
+			fade_x = { STRIP_FADE, STRIP_FADE },
+			fade_overflow = true,
+			ui.row {
+				ref = strip_content,
+				relative = true,
+				gap = "$zeron.space.hair",
+				items = "center",
+				strip.Highlight(),
+				ui.each(shown_tabs, chip, {
+					key = function(t: Tab): string
+						return t.id
+					end,
+					direction = "row",
+					gap = "$zeron.space.hair",
+					animate = motion.tab_slide(),
+				}),
 				ui.show(function(): boolean
 					return #tabs() > 0 and not new_pinned:get()
 				end, new_tab_button()),
 				ui.row { hook = "panel.strip", items = "center", gap = "$space.1" },
 			},
-		},
-		-- "+", pinned at the strip's end while the tabs run past it.
+		}),
 		ui.show(new_pinned, ui.div { shrink = 0, ml = "$space.1", new_tab_button() }),
 	})
 
@@ -1269,7 +1316,7 @@ M.Panel = ui.component(function(props: Props): Node
 					end
 				end,
 			},
-			Text {
+			ui.text {
 				function(): string
 					local a = asked:get()
 					if not a then
@@ -1280,10 +1327,10 @@ M.Panel = ui.component(function(props: Props): Node
 					end
 					return ui.t("panel.close_question.unsaved", { title = a.title }):get()
 				end,
-				style = "body",
-				tone = "secondary",
 				literal = true,
 				wrap = true,
+				text_size = "$font.size.md",
+				color = "$text.secondary",
 			},
 		},
 	}
@@ -1375,7 +1422,7 @@ M.Panel = ui.component(function(props: Props): Node
 		inner.w_full = nil
 		inner.w = function(): number
 			local v = if type(w) == "function" then w() else w
-			return math.max(v - 2 * CARD_EDGE, 0)
+			return ui.raw(math.max(v - 2 * CARD_EDGE, 0), "the width the shell lays it out at, inside the card's edge")
 		end
 	end
 	box[#box + 1] = ui.column {
@@ -1384,10 +1431,10 @@ M.Panel = ui.component(function(props: Props): Node
 		min_h = 0,
 		relative = true,
 		overflow = "hidden",
-		rounded = control.PANE.rounded,
+		rounded = "$zeron.inset.radius",
 		bg = "$zeron.inset.bg",
 		border = CARD_EDGE,
-		border_color = control.PANE.border_color,
+		border_color = "$zeron.inset.edge",
 		ui.column(inner),
 	}
 	box[#box + 1] = question

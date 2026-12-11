@@ -7,11 +7,6 @@ local Mark = require("@self/mark")
 local control = require("@self/control")
 local status = require("@self/status")
 local locale = require("@self/locale")
-local Text = require("@self/text")
-local ListRow = require("@self/list_row").ListRow
-local SectionTitle = require("@self/section_title")
-local motion = require("@self/motion")
-local FadeText = require("@self/fade_text")
 
 export type Child = { id: string, title: string, status: string?, agent: string?, updated: number? }
 export type Sub = { ref: string, title: string, status: string?, agent: string?, at: number? }
@@ -31,7 +26,7 @@ local CARD_RADIUS = "$radius.xl"
 local INSET = "$space.1"
 
 local function row_radius(): any
-	return control.nested(CARD_RADIUS, 1, INSET)
+	return ui.raw(control.nest(CARD_RADIUS, 1, INSET), "a row's corner, nested in the card's")
 end
 
 local function mark(kind: () -> string?): Node
@@ -41,7 +36,7 @@ local function mark(kind: () -> string?): Node
 	end, {
 		working = status.StatusIcon { kind = "working", size = 14 },
 		done = status.StatusIcon { kind = "done", size = 14 },
-		dot = ui.row { w = control.ICON.sm, h = control.ICON.sm, items = "center", justify = "center", ui.div { w = control.DOT.sm, h = control.DOT.sm, rounded = "$radius.full", bg = "$text.tertiary" } },
+		dot = ui.row { w = 14, h = 14, items = "center", justify = "center", ui.div { w = 5, h = 5, rounded = "$radius.full", bg = "$text.tertiary" } },
 	})
 end
 
@@ -54,71 +49,83 @@ local function lane(props: {
 	fallback_icon: Icon.Name,
 	on_click: () -> (),
 }): Node
-	return ListRow {
+	local hovered = ui.use_state(false)
+	return ui.button {
 		label = props.label,
-		h = "$zeron.sidebar.row",
+		w_full = true,
+		h = 30,
+		px = "$space.2",
+		gap = "$space.2",
+		items = "center",
 		rounded = row_radius(),
+		bg = function(): string
+			return if hovered:get() then "$hover" else "#00000000"
+		end,
+		hover = {},
+		active = {},
+		on_hover = function(inside: boolean)
+			hovered:set(inside)
+		end,
 		on_click = props.on_click,
-		ui.row {
-			w_full = true,
-			h_full = true,
-			px = "$space.2",
-			gap = "$space.2",
-			items = "center",
-			mark(props.kind),
-			ui.switch(function(): string
-				return if props.agent() then "mark" else "icon"
-			end, {
-				mark = Mark {
-					name = function(): any
-						return props.agent() or "claude"
-					end,
-					size = 14,
-					bare = true,
-				},
-				icon = ui.div { color = "$text.tertiary", Icon { name = props.fallback_icon, size = "sm" } },
-			}),
-			FadeText { props.name, style = "caption", grow = 1, min_w = 0, color = "$text.primary" },
-			Text {
-				function(): string
-					local at = props.at()
-					return if at then status.ago(status.since(at)) else ""
+		mark(props.kind),
+		ui.switch(function(): string
+			return if props.agent() then "mark" else "icon"
+		end, {
+			mark = Mark {
+				name = function(): any
+					return props.agent() or "claude"
 				end,
-				style = "footnote",
-				tone = "tertiary",
-				shrink = 0,
-				tabular = true,
+				size = 14,
+				bare = true,
 			},
+			icon = ui.div { color = "$text.tertiary", Icon { name = props.fallback_icon, size = 14 } },
+		}),
+		ui.text { props.name, literal = true, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.sm", color = "$text.primary" },
+		ui.text {
+			function(): string
+				local at = props.at()
+				return if at then status.ago(status.since(at)) else ""
+			end,
+			shrink = 0,
+			tabular = true,
+			text_size = "$font.size.xs",
+			color = "$text.tertiary",
 		},
 	}
 end
 
 local function action(icon: Icon.Name, words: Message, on_click: () -> ()): Node
-	return ListRow {
+	local hovered = ui.use_state(false)
+	return ui.button {
 		label = words,
-		h = "$zeron.sidebar.row",
+		w_full = true,
+		h = 30,
+		px = "$space.2",
+		gap = "$space.2",
+		items = "center",
 		rounded = row_radius(),
+		color = "$text.secondary",
+		bg = function(): string
+			return if hovered:get() then "$hover" else "#00000000"
+		end,
+		hover = {},
+		active = {},
+		on_hover = function(inside: boolean)
+			hovered:set(inside)
+		end,
 		on_click = on_click,
-		ui.row {
-			w_full = true,
-			h_full = true,
-			px = "$space.2",
-			gap = "$space.2",
-			items = "center",
-			color = "$text.secondary",
-			Icon { name = icon, size = "sm" },
-			Text { words, style = "caption", tone = "inherit" },
-		},
+		Icon { name = icon, size = 14 },
+		ui.text { words, text_size = "$font.size.sm" },
 	}
 end
 
 local function heading(words: Message, trail: Node?): Node
 	return ui.row {
 		w_full = true,
-		h = control.ROW,
+		h = 28,
 		px = "$space.2",
 		items = "center",
-		SectionTitle { words, grow = 1 },
+		ui.text { words, grow = 1, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
 		trail,
 	}
 end
@@ -233,21 +240,21 @@ return ui.component(function(props: Props): Node
 					return locale.s("ds.session_lanes.show_more", { n = math.min(total() - shown:get(), PAGE) })
 				end,
 				w_full = true,
-				h = control.ROW,
+				h = 28,
 				px = "$space.2",
 				items = "center",
 				rounded = row_radius(),
-				bg = "transparent",
-				hover = control.wash(),
+				bg = "#00000000",
+				hover = { bg = "$hover" },
 				on_click = function()
 					shown:set(shown:peek() + PAGE)
 				end,
-				Text {
+				ui.text {
 					function(): string
 						return locale.s("ds.session_lanes.show_more", { n = math.min(total() - shown:get(), PAGE) })
 					end,
-					style = "caption",
-					tone = "tertiary",
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
 				},
 			},
 		})
@@ -259,9 +266,9 @@ return ui.component(function(props: Props): Node
 		p = INSET,
 		gap = "$zeron.list.gap",
 		rounded = CARD_RADIUS,
-		border = control.HAIRLINE,
-		border_color = "$zeron.lanes.edge",
-		bg = material.pick("$zeron.menu.tint", "$zeron.lanes.card"),
+		border = 1,
+		border_color = "$zeron.settings.edge",
+		bg = material.pick("$zeron.menu.tint", "$zeron.settings.card"),
 		heading(
 			locale.t("ds.session_lanes.side_chats"),
 			ui.show(function(): boolean
@@ -290,7 +297,7 @@ return ui.component(function(props: Props): Node
 		end, ui.column {
 			w_full = true,
 			gap = "$zeron.list.gap",
-			ui.div { w_full = true, h = control.HAIRLINE, my = "$space.1", bg = "$zeron.lanes.rule" },
+			ui.div { w_full = true, h = 1, my = "$space.1", bg = "$zeron.settings.rule" },
 			heading(locale.t("ds.session_lanes.subagents")),
 			ui.column { w_full = true, gap = "$zeron.list.gap", ui.each(active, sub_row, { key = by_ref, w_full = true }) },
 			show_more(subs_shown, function(): number
@@ -307,27 +314,27 @@ return ui.component(function(props: Props): Node
 					return finished_open:get()
 				end,
 				w_full = true,
-				h = control.ROW,
+				h = 28,
 				px = "$space.2",
 				gap = "$space.2",
 				items = "center",
 				rounded = row_radius(),
-				bg = "transparent",
-				hover = control.wash(),
+				bg = "#00000000",
+				hover = { bg = "$hover" },
 				on_click = function()
 					finished_open:set(not finished_open:peek())
 				end,
 				ui.div {
 					color = "$text.tertiary",
-					rotate = motion.spring(finished_open, motion.sprung({ from = 0, to = 90 }, "control")),
-					Icon { name = "alt-arrow-right", size = "sm" },
+					rotate = ui.spring(finished_open, { from = 0, to = 90, stiffness = 380, damping = 30 }),
+					Icon { name = "alt-arrow-right", size = 14 },
 				},
-				Text {
+				ui.text {
 					function(): string
 						return locale.s("ds.session_lanes.finished", { n = #split:get().finished })
 					end,
-					style = "caption",
-					tone = "secondary",
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
 				},
 			}),
 			ui.column { w_full = true, gap = "$zeron.list.gap", ui.each(finished, sub_row, { key = by_ref, w_full = true }) },

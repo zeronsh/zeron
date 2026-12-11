@@ -111,7 +111,7 @@ test("narrowing the list lights the row now at its top, and the arrows move the 
 		settle(app)
 		if taken then
 			local rows: { string } = {}
-			for line in app:tree("#mention-tray"):gmatch("[^\n]+") do
+			for line in app:tree("#mention-popover"):gmatch("[^\n]+") do
 				local label = line:match('option "([^"]+)"')
 				if label then
 					table.insert(rows, label)
@@ -167,8 +167,7 @@ test("a draft whose last word is a trigger nothing matches still sends on Enter"
 		local app = chat()
 		app:type("role:textbox", words)
 		settle(app)
-		-- (Its list shows, with nothing in it.)
-		expect(app:has("#mention-tray")).to_be(true)
+		expect(app:has("#mention-popover")).to_be(true)
 		expect(app:has("role:option")).to_be(false)
 		app:key("Enter")
 		settle(app)
@@ -234,7 +233,7 @@ test("a trigger closed, deleted and typed again opens its list again", function(
 	local app = chat()
 	local function shown(): boolean
 		for line in app:tree():gmatch("[^\n]+") do
-			if line:find("mention-tray", 1, true) and not line:find(" hidden", 1, true) then
+			if line:find("mention-popover", 1, true) and not line:find(" hidden", 1, true) then
 				return true
 			end
 		end
@@ -265,21 +264,4 @@ test("a trigger closed, deleted and typed again opens its list again", function(
 		settle(app)
 		expect(shown()).to_be(true)
 	end
-end)
-
-test("a list that couldn't be had says so in its menu, over what did come, in place of an empty list's words", function()
-	local app = chat()
-	app:command("lists_fail")
-	app:type("role:textbox", "/")
-	settle(app)
-	expect(app:has('~"Commands couldn\'t be listed"')).to_be(true)
-	-- (Zeron's own still listed under it.)
-	expect(app:has('role:option "/model"')).to_be(true)
-	app:fill("role:textbox", "$")
-	settle(app)
-	expect(app:has('~"Skills couldn\'t be listed"')).to_be(true)
-	expect(app:has('~"No skills available"')).to_be(false)
-	app:fill("role:textbox", "@ma")
-	expect(app:wait('~"Files couldn\'t be searched"', { timeout_ms = 2000 })).to_be(true)
-	expect(app:has('~"No matching files"')).to_be(false)
 end)

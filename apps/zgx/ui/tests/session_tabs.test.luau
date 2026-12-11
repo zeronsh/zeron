@@ -172,7 +172,7 @@ test("typing a trigger in a split opens one menu, not one for the hidden compose
 	app:frames(30)
 	local open_menus = 0
 	for line in app:tree():gmatch("[^\n]+") do
-		if line:find("#mention-tray", 1, true) or line:find("#mention-panel", 1, true) then
+		if line:find("#mention-popover", 1, true) or line:find("#mention-panel", 1, true) then
 			if not line:find(" hidden", 1, true) and line:find("#mention-panel", 1, true) then
 				open_menus += 1
 			end
@@ -534,7 +534,7 @@ test("a tab's corner says a chat awaits you over one at work, and its × comes u
 
 	app:hover("#session-tab-a1")
 	app:frames(10)
-	expect(has(app, '#session-tab-a1 >> role:button "Close Tab"')).to_be(true)
+	expect(has(app, '#session-tab-a1 >> role:button "Close tab"')).to_be(true)
 	expect(has(app, "#session-tab-a1-state", 200)).to_be(false)
 	expect(app:error()).to_be_nil()
 end)

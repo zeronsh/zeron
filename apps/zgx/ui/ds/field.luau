@@ -3,8 +3,6 @@ local Hint = require("@self/hint")
 local control = require("@self/control")
 local material = require("@self/material")
 local EditorMenu = require("@self/editor_menu")
-local Text = require("@self/text")
-local InlineError = require("@self/inline_error")
 
 local M = {}
 
@@ -64,7 +62,7 @@ local function notes(props: WrapProps): Node?
 			end
 			return "$text.tertiary"
 		end
-		count_node = Text {
+		count_node = ui.text {
 			function()
 				local n = count.of()
 				local said = if count.say then count.say(n) else nil
@@ -74,9 +72,10 @@ local function notes(props: WrapProps): Node?
 				local limit = count.soft or count.max
 				return if limit then `{n}/{limit}` else tostring(n)
 			end,
-			style = "footnote",
 			shrink = 0,
 			tabular = true,
+			text_size = "$font.size.xs",
+			line_height = "$font.line.xs",
 			color = tone,
 		}
 	end
@@ -87,9 +86,21 @@ local function notes(props: WrapProps): Node?
 			grow = 1,
 			min_w = 0,
 			if err
-				then ui.show(problem, InlineError { function(): string
-					return problem() or ""
-				end }, if hint then M.hint(hint) else nil)
+				then ui.show(problem, ui.row {
+					gap = "$space.1",
+					items = "center",
+					color = "$zeron.tone.danger.ink",
+					live = "polite",
+					ui.div { y = -0.5, Icon { name = "danger-triangle", size = 12 } },
+					ui.text {
+						function()
+							return problem() or ""
+						end,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						wrap = true,
+					},
+				}, if hint then M.hint(hint) else nil)
 				elseif hint then M.hint(hint)
 				else nil,
 		},
@@ -102,11 +113,13 @@ function M.hint(text: any): Node
 end
 
 function M.label(text: any, size: control.Size?): Node
-	return Text {
+	return ui.text {
 		text,
 		literal = true,
-		style = if size == "lg" then "body_strong" else "caption_strong",
-		tone = "secondary",
+		text_size = if size == "lg" then "$font.size.md" else "$font.size.sm",
+		line_height = if size == "lg" then "$font.line.md" else "$font.line.sm",
+		weight = "$font.weight.medium",
+		color = "$text.secondary",
 	}
 end
 
@@ -151,7 +164,7 @@ function M.frame(props: FrameProps): Node
 		gap = "$space.2",
 		items = "center",
 		rounded = control.RADIUS[size],
-		border = control.HAIRLINE,
+		border = 1,
 		bg = function()
 			if joined() then
 				return "$zeron.menu.solid"
@@ -211,7 +224,7 @@ end
 function M.input(props: InputProps, size: control.Size, focused: State<boolean>): InputProps
 	local p = table.clone(props)
 	p.dim = control.dim(props.disabled)
-	p.bg = "transparent"
+	p.bg = "#00000000"
 	p.border = 0
 	p.rounded = 0
 	p.px = 0
@@ -237,18 +250,6 @@ function M.input(props: InputProps, size: control.Size, focused: State<boolean>)
 			on_blur(...)
 		end
 	end
-	return EditorMenu.on(p)
-end
-
--- An input with no frame of its own, standing in a row that is the frame (a
--- rename in place at its row's height, the search at a panel's top edge):
--- the props for `ui.input`, no fill, border or ring.
-function M.bare(props: { [any]: any }): { [any]: any }
-	local p = table.clone(props)
-	p.px = if p.px == nil then 0 else p.px
-	p.border = if p.border == nil then 0 else p.border
-	p.bg = if p.bg == nil then "transparent" else p.bg
-	p.focus = if p.focus == nil then { border = 0, outline = 0 } else p.focus
 	return EditorMenu.on(p)
 end
 

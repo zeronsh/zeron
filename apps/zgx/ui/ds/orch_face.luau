@@ -16,7 +16,6 @@
 -- presence.reduced_fade crossfade.
 local fluid = require("@self/orch_face_fluid")
 local motion = require("@self/motion")
-local control = require("@self/control")
 
 -- A living pill's face (P.2): the plain pill on the refined finish, or one of ten.
 export type Look = "plain" | "quiet" | "round" | "solo" | "sly" | "wide" | "bold" | "smile" | "kawaii"
@@ -700,7 +699,7 @@ function M.face(props: Props, status: Status, plan: Plan, on_mount: ((Element) -
 				color = shadow_colour,
 			}, "presence.shadow.y and .blur × the height")
 			else nil,
-		border = if props.edge == false or living then nil else control.HAIRLINE,
+		border = if props.edge == false or living then nil else 1,
 		border_color = if props.edge == false or living then nil else "$border.strong",
 		role = "img",
 		label = props.label or M.names[status],

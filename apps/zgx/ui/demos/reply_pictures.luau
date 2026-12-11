@@ -35,18 +35,18 @@ return {
 	about = "Pictures a reply names or an agent shows. Alone, a picture takes its own shape, as wide as the reading column and 420 tall at most, never past its own size. A long page shows its top and a long strip its middle, and an icon sits whole in a 64-point tile. Several together sit on a tray in justified rows, each corner the tray's less its inset. While one comes, its frame holds the place it will take. One that can't be shown is a quiet line, with why on hover. Hover for Copy and Show in Finder, secondary-click for the rest, and click to open it in the lightbox among the reply's pictures.",
 	demo = function()
 		return kit.page(
-			kit.block("Alone", reply("gp-alone", "![The shell](assets/composer/shell.png)")),
+			kit.block("ALONE", reply("gp-alone", "![The shell](assets/composer/shell.png)")),
 			kit.block(
-				"Together",
+				"TOGETHER",
 				reply("gp-run", "![The shell](assets/composer/shell.png)\n![The transcript](assets/composer/transcript.png)\n![Pixels](assets/lightbox/pixels.png)")
 			),
 			kit.block(
-				"Long, wide and small",
+				"LONG, WIDE AND SMALL",
 				reply("gp-shapes", "![Frame times](assets/pictures/wide.png)\n\n![The whole page](assets/lightbox/tall.png)\n\n![The icon](assets/pictures/tiny.png)")
 			),
-			kit.block("Coming", reply("gp-coming", "![The build log](slow/log.png)")),
+			kit.block("COMING", reply("gp-coming", "![The build log](slow/log.png)")),
 			kit.block(
-				"Couldn't be shown",
+				"COULDN'T BE SHOWN",
 				reply("gp-missing", "![Settings](captures/settings.png)"),
 				ReplyPicture.Line { words = "Couldn't show this image", reason = "The image is too large to show." },
 				ReplyPicture.Line { icon = "widget", words = "Couldn't show this visual" }

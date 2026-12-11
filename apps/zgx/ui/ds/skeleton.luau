@@ -1,19 +1,6 @@
--- A skeleton: where something is still on its way, its shape held in a
--- quiet wash that breathes, so a page keeps its layout as it loads and
--- nothing jumps when the real thing arrives.
---
--- `Skeleton { w = 120 }` a line of text; `h`, `rounded` for anything else;
--- `Skeleton.Row {}` a list row's shape, its lead and two lines.
-
-local motion = require("@self/motion")
-local control = require("@self/control")
-
 local M = {}
 
 export type Props = { w: any?, h: number?, w_full: boolean?, grow: number?, rounded: string? }
-
--- A second line's bar, under a title's.
-M.LINE = 8
 
 function M.Bar(props: Props): Node
 	return ui.div {
@@ -25,10 +12,7 @@ function M.Bar(props: Props): Node
 		rounded = props.rounded or "$radius.sm",
 		bg = "$zeron.secondary.hover",
 		aria_hidden = true,
-		-- (Still, with motion reduced.)
-		opacity = if motion.reduced_now()
-			then 0.8
-			else ui.loop { from = 0.55, to = 1, duration = motion.AMBIENT.shimmer, yoyo = true, ease = "inOut(2)", fps = 30 },
+		opacity = ui.loop { from = 0.55, to = 1, duration = 900, yoyo = true, ease = "inOut(2)", fps = 30 },
 	}
 end
 
@@ -46,9 +30,9 @@ function M.Row(props: { lead: number?, title: number?, line: number?, trail: num
 			min_w = 0,
 			gap = "$zeron.space.hair",
 			ui.div { h = "$font.line.md", justify = "center", M.Bar { w = props.title or 140 } },
-			if props.line ~= 0 then ui.div { h = "$font.line.sm", justify = "center", M.Bar { w = props.line or 240, h = M.LINE } } else nil,
+			if props.line ~= 0 then ui.div { h = "$font.line.sm", justify = "center", M.Bar { w = props.line or 240, h = 8 } } else nil,
 		},
-		if props.trail then M.Bar { w = props.trail, h = control.SCALE.xs, rounded = "$radius.lg" } else nil,
+		if props.trail then M.Bar { w = props.trail, h = 24, rounded = "$radius.lg" } else nil,
 	}
 end
 

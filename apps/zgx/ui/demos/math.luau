@@ -11,36 +11,24 @@ local SAMPLES = {
 	{ tex = "x + \\nosuchcommand{y}", display = true },
 }
 
--- TeX as its source, where it can't be set (or math is off).
-local function source(tex: string): Node
-	-- (A function: a string would read its braces as states to fill in.)
-	return ds.Text {
-		function(): string
-			return tex
-		end,
-		wrap = true,
-		style = "mono",
-		tone = "secondary",
-	}
-end
-
--- A sample: a display formula as a reply's ```math block shows it
--- (Math.Display: the formula, or with math off or TeX it can't set, the
--- code), an inline one as Math sets it in a line.
 local function sample(s: { tex: string, display: boolean }): Node
-	local shown: Node
-	if s.display then
-		shown = math_.Display(s.tex, function(): Node
-			return source(s.tex)
-		end)
-	else
-		shown = math_.Math { tex = s.tex, display = false } or source(s.tex)
-	end
+	local formula = math_.Math { tex = s.tex, display = s.display }
 	return ui.column {
 		w_full = true,
 		gap = "$space.2",
-		ds.Hint { if s.display then "Display" else "Inline" },
-		shown,
+		ui.text {
+			if s.display then "Display" else "Inline",
+			text_size = "$font.size.sm",
+			color = "$text.tertiary",
+		},
+		formula or ui.text {
+			s.tex,
+			literal = true,
+			wrap = true,
+			font = "$font.mono",
+			text_size = "$font.size.sm",
+			color = "$text.secondary",
+		},
 	}
 end
 
@@ -73,16 +61,8 @@ return {
 				gap = "$space.3",
 				items = "center",
 				flex_wrap = true,
-				ds.Select { value = math_.face, name = "Math font", size = "sm", width = "md", options = face_options },
-				ds.Select { value = math_.size, name = "Math size", size = "sm", width = "sm", options = size_options },
-				-- Settings → Appearance's own switch: off, a reply's math
-				-- shows as its code.
-				ui.row {
-					gap = "$space.2",
-					items = "center",
-					ds.Switch { value = math_.render, label = "Render math" },
-					ds.Text { "Render math", style = "caption", tone = "secondary" },
-				},
+				ds.Select { value = math_.face, name = "Math font", size = "sm", w = 180, options = face_options },
+				ds.Select { value = math_.size, name = "Math size", size = "sm", w = 100, options = size_options },
 			},
 			samples(),
 		}

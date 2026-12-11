@@ -1,26 +1,3 @@
--- GitHub for Cloud agents, as the host keeps it (src/github.rs): whether
--- the account's GitHub is connected for Cloud, and GitHub's device flow to
--- connect it (a code to enter on GitHub, approved there).
---
---   github.now:get()   { phase = "checking" | "unavailable" | "idle"
---                        | "starting" | "waiting" | "failed" | "connected",
---                        code?, account?, accounts?, already?,
---                        repos = { "owner/name" }, failure? }
---   github.accounts(now)  the logins connected for Cloud, whatever host answered
---   github.many(now)      whether there's more than one
---   github.connecting(now) whether a device flow is under way
---   github.says(now)     what went wrong and what to do, in the locale shown
---   github.load()        where the account stands (and the first time)
---   github.connect()     asks GitHub for a code, then waits for the approval
---   github.cancel()      stops waiting
---   github.open()        GitHub's page for the code
---   github.choose()      GitHub's page for the repositories Cloud can open
---   github.disconnect()   all of GitHub, as an engine with one login knows it
---   github.forget(account) one login; the others carry on
---
--- `failure` is which thing went wrong; `github.says(now)` is its words.
--- `already`: the login just approved was connected before, so nothing was added.
-
 local M = {}
 
 export type Account = {
@@ -66,29 +43,6 @@ end
 
 function M.connecting(now: Now): boolean
 	return now.phase == "starting" or now.phase == "waiting"
-end
-
--- The host's failure words, as messages.
-local FAILURES: { [string]: string } = {
-	zeron_unreachable = "onboarding.github.failure.zeron_unreachable",
-	cloud_unavailable = "onboarding.github.failure.cloud_unavailable",
-	cloud_setup_failed = "onboarding.github.failure.cloud_setup_failed",
-	cloud_setting_up = "onboarding.github.failure.cloud_setting_up",
-	cloud_not_set_up = "onboarding.github.failure.cloud_not_set_up",
-	github_unreachable = "onboarding.github.failure.github_unreachable",
-	expired = "onboarding.github.failure.expired",
-	not_approved = "onboarding.github.failure.not_approved",
-}
-
--- What went wrong and what to do, in the locale shown (read where it's
--- drawn, so it follows the language).
-function M.says(now: Now): string?
-	local word = now.failure
-	if not word then
-		return nil
-	end
-	local key = FAILURES[word]
-	return if key then ui.t(key):get() else word
 end
 
 function M.connect()

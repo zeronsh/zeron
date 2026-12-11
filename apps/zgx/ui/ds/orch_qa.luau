@@ -50,9 +50,6 @@ local data = require("@self/orch_data")
 local Card = require("@self/orch_card")
 local toast = require("@self/toast")
 local Ref = require("@self/orch_ref")
-local control = require("@self/control")
-local FadeText = require("@self/fade_text")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -396,7 +393,7 @@ local function entry(props: Props, row: State<Entry>): Node
 	local answer = ui.show(answered, ui.presence(function(): string
 		return if unread() then "unread" else "read"
 	end, function(kind: string): Node
-		return Text {
+		return ui.text {
 			function(): string
 				return M.plain(e().answer or "")
 			end,
@@ -407,7 +404,8 @@ local function entry(props: Props, row: State<Entry>): Node
 			wrap = true,
 			lines = if kind == "unread" then PREVIEW_UNREAD else PREVIEW_READ,
 			truncate = true,
-			style = "caption",
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
 			color = if kind == "unread" then "$text.secondary" else "$text.tertiary",
 		}
 	end, { w_full = true, min_w = 0 }))
@@ -435,9 +433,8 @@ local function entry(props: Props, row: State<Entry>): Node
 			p = 0,
 			gap = "$space.1",
 			items = "center",
-			bg = "transparent",
-			hover = { bg = "transparent" },
-			focus = control.ring_clear,
+			bg = "#00000000",
+			hover = { bg = "#00000000" },
 			on_click = open_thread,
 			hue.Dot {
 				hue = function(): number?
@@ -445,10 +442,11 @@ local function entry(props: Props, row: State<Entry>): Node
 				end,
 				size = 6,
 			},
-			FadeText {
+			ui.text {
 				where,
 				min_w = 0,
-				style = "footnote",
+				truncate = true,
+				text_size = "$font.size.xs",
 				color = "$text.secondary",
 			},
 		}),
@@ -513,11 +511,10 @@ local function entry(props: Props, row: State<Entry>): Node
 				if hovered:get() then
 					return "$hover"
 				end
-				return if unread() then fill() else "transparent"
+				return if unread() then fill() else "#00000000"
 			end
 		end)(),
 		hover = {},
-		focus = control.ring_inset,
 		active = { bg = "$pressed" },
 		on_hover = function(inside: boolean)
 			hovered:set(inside)
@@ -574,10 +571,10 @@ local Section = ui.component(function(props: Props): Node
 		gap = "$space.1",
 		ui.show(function(): boolean
 			return #list:get() == 0
-		end, Text {
+		end, ui.text {
 			locale.t("ds.orch.qa.empty"),
 			class = "orch-qa-empty",
-			style = "caption",
+			text_size = "$font.size.sm",
 			color = "$text.tertiary",
 			py = "$space.1",
 		}),
@@ -610,22 +607,21 @@ local Section = ui.component(function(props: Props): Node
 				return all:get()
 			end,
 			self = "start",
-			h = control.SCALE.sm,
+			h = 28,
 			px = ui.raw(10, "the cards' inset: its words under theirs"),
 			rounded = "$radius.md",
-			bg = "transparent",
-			hover = control.wash(),
-			focus = control.ring,
+			bg = "#00000000",
+			hover = { bg = "$hover" },
 			items = "center",
 			on_click = function()
 				all:set(not all:peek())
 			end,
-			Text {
+			ui.text {
 				function(): string
 					local n = #list:get() - limit
 					return if all:get() then locale.s("ds.orch.qa.fewer") else locale.s("ds.orch.qa.more", { n = n })
 				end,
-				style = "caption",
+				text_size = "$font.size.sm",
 				color = "$text.secondary",
 			},
 		}),

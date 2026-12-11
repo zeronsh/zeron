@@ -1,10 +1,5 @@
 -- The chat page: a new chat (`Home`), a session (`Session(id)`) and the window's one composer (`Composer`), which travels between them.
 
-local Text = require("@ds/text")
-
--- A part, or a stand-in saying it couldn't be shown (the error goes to
--- the log, for whoever is editing it).
--- (`what`: its name's catalog key, said in the locale shown.)
 local function part(path: string, what: string): any
 	local ok, loaded = pcall(function()
 		return (require :: any)(path)
@@ -19,14 +14,9 @@ local function part(path: string, what: string): any
 			h_full = true,
 			items = "center",
 			justify = "center",
-			Text {
-				ui.t("chat.init.couldnt_show", { what = function(): string
+			ui.text { ui.t("chat.init.couldnt_show", { what = function(): string
 				return ui.t(what):get()
-			end }),
-				style = "caption",
-				tone = "tertiary",
-				literal = true,
-			},
+			end }), literal = true, color = "$text.tertiary", text_size = "$font.size.sm" },
 		}
 	end
 end

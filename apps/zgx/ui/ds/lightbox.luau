@@ -1,18 +1,10 @@
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
+local glass = require("@self/glass")
 local control = require("@self/control")
-local toolbar = require("@self/toolbar")
 local Motion = require("@self/motion")
 local locale = require("@self/locale")
 local toast = require("@self/toast")
-local Text = require("@self/text")
-local Tooltip = require("@self/tooltip")
-local image_actions = require("@self/image_actions")
-
--- How wide the name runs in the island, and the zoom button (wide enough
--- for its percentage).
-local NAME_MAX = 220
-local ZOOM_MIN = 48
 
 local M = {}
 
@@ -44,13 +36,9 @@ local SETTLE = 140
 local SVG_PIXELS = 8000000
 local IDLE = 1600
 
--- Motion: in and out, and a zoom's step, ds/motion's snappy (moving from
--- the press's own frame, fast at first, no give); a picture swapped, or any
--- of it with reduced motion, a short fade.
--- A fade's length now: with motion reduced, ds/motion's crossfade at most.
+local FADE = 160
 local function fade_ms(): number
-	local ms = Motion.step("fast").duration :: number
-	return if Motion.reduced_now() then math.min(ms, Motion.FADE) else ms
+	return if Motion.reduced_now() then math.min(FADE, Motion.FADE) else FADE
 end
 local SLOW = ui.state("slow", 1)
 local function ms(d: number): number
@@ -71,8 +59,9 @@ local function window_size(track: boolean?): { width: number, height: number }
 	return { width = math.max(1, w), height = math.max(1, h) }
 end
 
-local function n(token: string): number
-	return ui.theme.get(token) :: number
+local function n(token: string, fallback: number): number
+	local v = ui.theme.get(token)
+	return if type(v) == "number" then v else fallback
 end
 
 local function key_of(group: string?, i: number, items: { Item }?): string?
@@ -113,15 +102,29 @@ function M.is_open(): boolean
 end
 
 local function copy_image(item: Item)
-	image_actions.copy_image(item.path or item.src)
+	local path = item.path or item.src
+	local ok, promise = pcall(ui.call, "image.copy", { path = path })
+	if ok and promise then
+		promise:after(function()
+			toast.show { title = locale.s("ds.lightbox.image_copied"), tone = "success" }
+		end, function(err: any)
+			toast.show { title = locale.s("ds.lightbox.copy_failed"), body = tostring(err), tone = "danger" }
+		end)
+	end
 end
 
 local function copy_path(item: Item)
-	image_actions.copy_path(item.path or item.src)
+	ui.clipboard.write(item.path or item.src)
+	toast.show { title = locale.s("ds.lightbox.path_copied"), tone = "success" }
 end
 
 local function reveal(item: Item)
-	image_actions.reveal(item.path or item.src)
+	local ok, promise = pcall(ui.call, "image.reveal", { path = item.path or item.src })
+	if ok and promise then
+		promise:after(nil, function(err: any)
+			toast.show { title = locale.s("ds.lightbox.reveal_failed", { platform = locale.platform() }), body = tostring(err), tone = "danger" }
+		end)
+	end
 end
 
 type Stage = {
@@ -184,8 +187,8 @@ local StageView = ui.component(function(st: Stage): Node
 
 	local function room(): (number, number, number, number)
 		local size = window_size(true)
-		local inset = n("zeron.lightbox.inset")
-		local foot = n("zeron.lightbox.foot")
+		local inset = n("zeron.lightbox.inset", 40)
+		local foot = n("zeron.lightbox.foot", 72)
 		return inset, inset, math.max(1, size.width - inset * 2), math.max(1, size.height - inset - foot)
 	end
 	local function fit_scale(): number
@@ -585,12 +588,6 @@ local StageView = ui.component(function(st: Stage): Node
 		end
 		return nil
 	end
-	-- The clip's corner, worked out each frame.
-	local function corner(): any
-		return ui.raw(geo().r, "the thumbnail's corner squaring as the picture grows from it")
-	end
-	-- How much of its laid-out size a vector picture is drawn at: all of
-	-- it, or less where that would pass SVG_PIXELS at 2x (the rest a scale).
 	local function svg_cap(g: Geo): number
 		local px = g.lw * g.lh * 4
 		return if px > SVG_PIXELS then math.sqrt(SVG_PIXELS / px) else 1
@@ -652,7 +649,7 @@ local StageView = ui.component(function(st: Stage): Node
 		motion = anime.animate(probe, {
 			cx = to.cx,
 			cy = to.cy,
-			duration = Motion.ms(650),
+			duration = 650,
 			ease = "outExpo",
 			onUpdate = function()
 				view.cx, view.cy = probe.cx, probe.cy
@@ -711,33 +708,36 @@ local StageView = ui.component(function(st: Stage): Node
 		return true
 	end
 
-	local island_props: { [any]: any } = {
-		glass = "island",
+	local island_props: ContainerProps = {
+		absolute = true,
+		bottom = n("zeron.lightbox.island_inset", 16),
+		self = "center",
+		h = n("zeron.island.control", 24) + n("zeron.island.pad", 4) * 2,
+		px = "$zeron.island.pad",
 		gap = "$zeron.island.gap",
+		items = "center",
+		role = "toolbar",
 		label = locale.t("ds.lightbox.image"),
-		box = {
-			absolute = true,
-			bottom = n("zeron.lightbox.island_inset"),
-			self = "center",
-			h = n("zeron.island.control") + n("zeron.island.pad") * 2,
-			px = "$zeron.island.pad",
-			opacity = Motion.tween(ui.computed(function(): number
-				return if awake:get() or held:get() then 1 else 0
-			end), Motion.step("base")),
-			on_hover = function(on: boolean)
-				held:set(on)
-				if not on then
-					poke()
-				end
-			end,
-		},
+		opacity = Motion.tween(ui.computed(function(): number
+			return if awake:get() or held:get() then 1 else 0
+		end), { duration = 180 }),
+		on_hover = function(on: boolean)
+			held:set(on)
+			if not on then
+				poke()
+			end
+		end,
 	}
-	-- (`key`: the name's message.)
+	glass.style(island_props, "island")
+	local function divider(): Node
+		return ui.div { w = 1, h = 14, mx = "$zeron.space.hair", bg = "$border.subtle", shrink = 0 }
+	end
 	local function button(icon: Icon.Name, key: string, keys: string?, on_click: () -> (), disabled: (() -> boolean)?): Node
+		local label = locale.s(key)
 		return IconButton {
 			icon = icon,
 			label = locale.t(key),
-			tooltip = if keys then Tooltip { locale.t(key), keys = keys } :: any else locale.s(key),
+			tooltip = if keys then `{label}  {ui.shortcut_text(keys)}` else label,
 			tooltip_side = "top",
 			size = "md",
 			on_click = on_click,
@@ -751,16 +751,18 @@ local StageView = ui.component(function(st: Stage): Node
 			end,
 		}
 	end
-	table.insert(island_props, Text {
+	table.insert(island_props, ui.text {
 		function(): string
 			local it = item()
 			return if it then it.name else ""
 		end,
-		style = "caption_strong",
 		literal = true,
 		truncate = true,
-		max_w = NAME_MAX,
+		max_w = 220,
 		px = "$space.2",
+		text_size = "$font.size.sm",
+		weight = "$font.weight.medium",
+		color = "$text.primary",
 	})
 	table.insert(
 		island_props,
@@ -771,21 +773,21 @@ local StageView = ui.component(function(st: Stage): Node
 			ui.row {
 				gap = "$zeron.island.gap",
 				items = "center",
-				toolbar.Divider(),
+				divider(),
 				button("alt-arrow-left", "ds.lightbox.previous", "left", function()
 					go(-1)
 				end, function(): boolean
 					local s = st.shown:get()
 					return s == nil or s.index <= 1
 				end),
-				Text {
+				ui.text {
 					function(): string
 						local s = st.shown:get()
 						return if s then locale.s("ds.lightbox.position", { i = tostring(s.index), n = tostring(#s.items) }) else ""
 					end,
-					style = "caption",
-					tone = "secondary",
 					tabular = true,
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
 					px = "$space.1",
 				},
 				button("alt-arrow-right", "ds.lightbox.next", "right", function()
@@ -797,27 +799,22 @@ local StageView = ui.component(function(st: Stage): Node
 			}
 		)
 	)
-	table.insert(island_props, toolbar.Divider())
+	table.insert(island_props, divider())
 	table.insert(island_props, button("minus", "ds.lightbox.zoom_out", "cmd+-", function()
 		step(-1)
 	end))
 	table.insert(island_props, ui.button {
 		label = locale.t("ds.lightbox.fit_or_own"),
-		tooltip = Tooltip {
-			pairs = {
-				{ words = locale.t("ds.file_viewer.fit"), keys = "cmd+0" },
-				{ words = locale.t("ds.file_viewer.actual_size"), keys = "cmd+1" },
-			},
-		},
+		tooltip = locale.s("ds.lightbox.fit_tip", { fit = ui.shortcut_text("cmd+0"), actual = ui.shortcut_text("cmd+1") }),
 		tooltip_placement = { side = "top", offset = 6 },
 		h = "$zeron.island.control",
-		min_w = ZOOM_MIN,
+		min_w = 48,
 		px = "$space.1",
 		justify = "center",
 		rounded = "$zeron.icon_button.radius",
-		bg = "transparent",
+		bg = "#00000000",
 		color = "$text.secondary",
-		hover = control.wash("$text.primary"),
+		hover = { bg = "$hover", color = "$text.primary" },
 		active = { bg = "$pressed", color = "$text.primary" },
 		focus = control.ring,
 		cursor = "pointer",
@@ -831,12 +828,12 @@ local StageView = ui.component(function(st: Stage): Node
 			held:set(false)
 			poke()
 		end,
-		Text { zoom_label, style = "caption", tone = "inherit", tabular = true },
+		ui.text { zoom_label, tabular = true, text_size = "$font.size.sm" },
 	})
 	table.insert(island_props, button("plus", "ds.lightbox.zoom_in", "cmd+=", function()
 		step(1)
 	end))
-	table.insert(island_props, toolbar.Divider())
+	table.insert(island_props, divider())
 	table.insert(island_props, button("copy", "ds.lightbox.copy_image", "cmd+c", function()
 		local it = item()
 		if it then
@@ -1009,7 +1006,9 @@ local StageView = ui.component(function(st: Stage): Node
 			h = function(): number
 				return math.max(1, geo().d.h)
 			end,
-			rounded = corner,
+			rounded = function(): any
+				return ui.raw(geo().r, "the thumbnail's corner squaring as the picture grows from it")
+			end,
 			shadow = "$zeron.lightbox.shadow",
 			pointer_events = "none",
 			opacity = function(): number
@@ -1031,7 +1030,9 @@ local StageView = ui.component(function(st: Stage): Node
 			h = function(): number
 				return geo().ch
 			end,
-			rounded = corner,
+			rounded = function(): any
+				return ui.raw(geo().r, "the thumbnail's corner squaring as the picture grows from it")
+			end,
 			overflow = "hidden",
 			pointer_events = "none",
 			opacity = function(): number
@@ -1236,18 +1237,19 @@ local StageView = ui.component(function(st: Stage): Node
 				opacity = function(): number
 					return math.clamp(st.alpha:get(), 0, 1)
 				end,
-				ui.div { color = "$text.tertiary", Icon { name = "gallery", size = "xxl" } },
-				Text {
+				ui.div { color = "$text.tertiary", Icon { name = "gallery", size = 24 } },
+				ui.text {
 					function(): string
 						local it = item()
 						return if it
 							then locale.s("ds.lightbox.not_shown_named", { name = it.name })
 							else locale.s("ds.lightbox.not_shown")
 					end,
-					style = "body",
 					literal = true,
+					text_size = "$font.size.md",
+					color = "$text.primary",
 				},
-				Text { locale.t("ds.lightbox.gone"), style = "caption", tone = "secondary" },
+				ui.text { locale.t("ds.lightbox.gone"), text_size = "$font.size.sm", color = "$text.secondary" },
 			}
 		),
 		ui.column {
@@ -1261,7 +1263,7 @@ local StageView = ui.component(function(st: Stage): Node
 				local lift = st.lift:get()
 				return math.clamp(if st.leaving:get() then lift else (lift - 0.6) / 0.4, 0, 1)
 			end,
-			toolbar.Toolbar(island_props :: any),
+			ui.row(island_props),
 		},
 		toast.Host {
 			front = function(): boolean
@@ -1362,8 +1364,8 @@ local HostBody = ui.component(function(): Node
 				settle:set(1)
 				LIFTED:set(key)
 			end)
-			animate(alpha, { value = 1, duration = ms(fade_ms()), ease = Motion.CURVES.enter })
-			animate(lift, { value = 1, duration = ms(fade_ms()), ease = Motion.CURVES.enter })
+			animate(alpha, { value = 1, duration = ms(fade_ms()), ease = "out(2)" })
+			animate(lift, { value = 1, duration = ms(fade_ms()), ease = "out(2)" })
 		end
 	end
 	local function leave()
@@ -1405,11 +1407,11 @@ local HostBody = ui.component(function(): Node
 			animate(lift, { value = 0, duration = ms(snappy.close * 0.8), ease = snappy.ease })
 		else
 			morphing:set(false)
-			animate(alpha, { value = 0, duration = ms(fade_ms()), ease = Motion.CURVES.enter })
+			animate(alpha, { value = 0, duration = ms(fade_ms()), ease = "out(2)" })
 			if not reduced() then
-				animate(settle, { value = 0.96, duration = ms(fade_ms()), ease = Motion.CURVES.enter })
+				animate(settle, { value = 0.96, duration = ms(fade_ms()), ease = "out(2)" })
 			end
-			animate(lift, { value = 0, duration = ms(fade_ms()), ease = Motion.CURVES.enter, onComplete = done })
+			animate(lift, { value = 0, duration = ms(fade_ms()), ease = "out(2)", onComplete = done })
 		end
 	end
 
@@ -1450,7 +1452,7 @@ local HostBody = ui.component(function(): Node
 				end
 			end)
 			if have.index ~= want.index and not reduced() then
-				animate(alpha, { value = 1, duration = ms(fade_ms()), ease = Motion.CURVES.enter })
+				animate(alpha, { value = 1, duration = ms(fade_ms()), ease = "out(2)" })
 			end
 		elseif not want and up:peek() and have then
 			leave()
@@ -1479,7 +1481,7 @@ local HostBody = ui.component(function(): Node
 		close = M.close,
 	}
 	return ui.div {
-		theme = { backdrop = "transparent" },
+		theme = { backdrop = "#00000000" },
 		ui.modal {
 			open = function(): boolean
 				return up:get()
@@ -1503,7 +1505,7 @@ local HostBody = ui.component(function(): Node
 			p = 0,
 			gap = 0,
 			rounded = 0,
-			bg = "transparent",
+			bg = "#00000000",
 			border = 0,
 			shadow = "$zeron.dialog.stage",
 			build = function()
@@ -1570,9 +1572,9 @@ function M.Thumb(props: ThumbProps): Node
 	local first = items()[props.index]
 	p.label = p.label or (if first then locale.t("ds.lightbox.open_named", { name = first.name }) else locale.t("ds.lightbox.open"))
 	p.p = p.p or 0
-	p.bg = "transparent"
-	p.hover = p.hover or { bg = "transparent" }
-	p.active = p.active or { bg = "transparent" }
+	p.bg = "#00000000"
+	p.hover = p.hover or { bg = "#00000000" }
+	p.active = p.active or { bg = "#00000000" }
 	p.focus = p.focus or control.ring
 	p.cursor = p.cursor or "zoom_in"
 	for k, v in M.source(props.group, if first and first.key then first.key else props.index, props.radius) do

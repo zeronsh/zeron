@@ -25,7 +25,7 @@ end
 
 local function shown(app: any): boolean
 	for line in app:tree():gmatch("[^\n]+") do
-		if line:find("mention-tray", 1, true) and not line:find(" hidden", 1, true) then
+		if line:find("mention-popover", 1, true) and not line:find(" hidden", 1, true) then
 			return true
 		end
 	end

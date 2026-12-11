@@ -51,9 +51,6 @@ local Tooltip = require("@self/tooltip")
 local pure = require("@self/orch_progress_clocks")
 local trace = require("@self/orch_perf_trace")
 local limit = require("@self/usage_limit")
-local FadeText = require("@self/fade_text")
-local Text = require("@self/text")
-local control = require("@self/control")
 
 local M = {}
 
@@ -143,13 +140,13 @@ local function small(text: any, extra: { [string]: any }?): Node
 		text,
 		tabular = true,
 		shrink = 0,
-		style = "footnote",
+		text_size = "$font.size.xs",
 		color = "$text.tertiary",
 	}
 	for k, v in extra or {} do
 		p[k] = v
 	end
-	return Text(p :: any)
+	return ui.text(p :: any)
 end
 
 M.Progress = ui.component(function(props: Props): Node
@@ -240,7 +237,7 @@ M.Progress = ui.component(function(props: Props): Node
 	end)
 	local function limit_facts(): Node
 		return ui.each(limit_rest, function(t: string): Node
-			return Text { t, class = "orch-progress-limit-fact", literal = true, shrink = 0, style = "footnote", color = "$zeron.status.limited" }
+			return ui.text { t, class = "orch-progress-limit-fact", literal = true, shrink = 0, text_size = "$font.size.xs", color = "$zeron.status.limited" }
 		end)
 	end
 	-- How it stands, and what it's on, held 300 ms at least.
@@ -302,7 +299,7 @@ M.Progress = ui.component(function(props: Props): Node
 			return if spin_over:get() then "still" else "spin"
 		end, function(k: string): Node
 			if k == "still" then
-				return ui.div { class = "orch-progress-refresh-still", shrink = 0, color = "$text.tertiary", Icon { name = "refresh", size = "micro" } }
+				return ui.div { class = "orch-progress-refresh-still", shrink = 0, color = "$text.tertiary", Icon { name = "refresh", size = 10 } }
 			end
 			return status.Spinner { size = 10 }
 		end, { shrink = 0 })
@@ -532,7 +529,7 @@ M.Progress = ui.component(function(props: Props): Node
 					class = "orch-progress-stalled-glyph",
 					shrink = 0,
 					color = "$zeron.tone.warning.ink",
-					Icon { name = "clock-circle", size = "xs" },
+					Icon { name = "clock-circle", size = 12 },
 				})
 				else glyph(14),
 			if lean then nil else ui.show(function(): boolean
@@ -581,11 +578,12 @@ M.Progress = ui.component(function(props: Props): Node
 					gap = "$space.1",
 					items = "center",
 					tooltip = Tooltip { note },
-					FadeText {
+					ui.text {
 						doing_text,
 						class = "orch-progress-doing",
 						literal = true,
 						min_w = 0,
+						truncate = true,
 						font = function(): string
 							return if doing() and not lim() then "$font.mono" else "$font.sans"
 						end,
@@ -601,7 +599,7 @@ M.Progress = ui.component(function(props: Props): Node
 						shrink = 0,
 						gap = "$zeron.space.hair",
 						items = "center",
-						ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = "xxs" } },
+						ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = 11 } },
 						small(tool_text, { class = "orch-progress-tool-time" }),
 					}),
 					ui.show(refreshing, ui.div {
@@ -649,7 +647,7 @@ M.Progress = ui.component(function(props: Props): Node
 			return MARKS[(c and c.agent) or ""] or ""
 		end, function(name: string): Node
 			if name == "" then
-				return Icon { name = "chat-round-line", size = "sm" }
+				return Icon { name = "chat-round-line", size = 14 }
 			end
 			return Mark { name = name, size = 15, bare = true }
 		end),
@@ -669,12 +667,14 @@ M.Progress = ui.component(function(props: Props): Node
 				min_w = 0,
 				gap = "$space.1",
 				items = "center",
-				FadeText {
+				ui.text {
 					title,
 					class = "orch-progress-title",
 					literal = true,
 					min_w = 0,
-					style = "caption_strong",
+					truncate = true,
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
 					color = "$text.primary",
 				},
 				-- Pinned: a quiet pin after its name.
@@ -683,17 +683,18 @@ M.Progress = ui.component(function(props: Props): Node
 					shrink = 0,
 					color = "$text.tertiary",
 					label = locale.t("ds.orch.progress.pinned"),
-					Icon { name = "pin", size = "xs" },
+					Icon { name = "pin", size = 12 },
 				}),
 			},
 			ui.show(function(): boolean
 				return context() ~= ""
-			end, FadeText {
+			end, ui.text {
 				context,
 				class = "orch-progress-context",
 				literal = true,
 				min_w = 0,
-				style = "footnote",
+				truncate = true,
+				text_size = "$font.size.xs",
 				color = "$text.tertiary",
 			}),
 		},
@@ -705,7 +706,7 @@ M.Progress = ui.component(function(props: Props): Node
 			gap = "$zeron.space.hair",
 			ui.show(function(): boolean
 				return clocks().elapsed ~= nil
-			end, Text {
+			end, ui.text {
 				function(): string
 					local e = clocks().elapsed
 					return if e then M.short(e) else ""
@@ -714,7 +715,8 @@ M.Progress = ui.component(function(props: Props): Node
 				class = "orch-progress-elapsed",
 				tabular = true,
 				shrink = 0,
-				style = "caption_strong",
+				text_size = "$font.size.sm",
+				weight = "$font.weight.medium",
 				color = function(): string
 					local r: any = row() or {}
 					return if M.ACTIVE[r.state or ""] then "$text.primary" else "$text.secondary"
@@ -761,7 +763,7 @@ M.Progress = ui.component(function(props: Props): Node
 	local telemetry = ui.row {
 		class = "orch-progress-activity",
 		w_full = true,
-		h = control.SCALE.xs,
+		h = 24,
 		gap = "$space.2",
 		items = "center",
 		glyph(14),
@@ -793,11 +795,12 @@ M.Progress = ui.component(function(props: Props): Node
 			min_w = 0,
 			gap = "$space.1",
 			items = "center",
-			FadeText {
+			ui.text {
 				on_text,
 				class = "orch-progress-doing",
 				literal = true,
 				min_w = 0,
+				truncate = true,
 				font = function(): string
 					return if doing() and not lim() then "$font.mono" else "$font.sans"
 				end,
@@ -819,7 +822,7 @@ M.Progress = ui.component(function(props: Props): Node
 				shrink = 0,
 				gap = "$zeron.space.hair",
 				items = "center",
-				ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = "xxs" } },
+				ui.div { color = "$text.tertiary", Icon { name = "clock-circle", size = 11 } },
 				small(tool_text, { class = "orch-progress-tool-time" }),
 			}),
 		},

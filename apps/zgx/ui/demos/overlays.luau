@@ -24,7 +24,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"Dialogs",
+				"DIALOGS",
 				kit.row(
 					Button { "Rename", tone = "secondary", on_click = ui.set(ask, true) },
 					Button { "Discard changes", tone = "secondary", on_click = ui.set(discard, true) },
@@ -32,7 +32,7 @@ return {
 				)
 			),
 			kit.block(
-				"Sheets",
+				"SHEETS",
 				kit.row(
 					Button { "New pull request", tone = "secondary", on_click = ui.set(sheet, true) },
 					Button { "From the foot", tone = "ghost", on_click = ui.set(bottom, true) }

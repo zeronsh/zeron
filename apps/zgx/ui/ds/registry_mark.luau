@@ -1,14 +1,3 @@
--- An agent from the ACP registry's mark, by its harness alone (`acp.<id>`):
--- its icon found where the app keeps every registry icon it has heard of
--- (`agent_icons`, src/agents.rs), so no caller has to carry it; until it's
--- there (or in a plugin, which can't read the app's values), the registry's
--- glyph. Drawn as ds/agent_look says: the theme's ink on a quiet tile, or
--- bare in the text's colour round it. ds.Mark and ds.AgentMark draw a
--- registry agent through this.
---
---   RegistryMark { harness = "acp.factory-droid", size = 14, bare = true }
-
-local control = require("@self/control")
 local Look = require("@self/agent_look")
 
 export type Props = {
@@ -50,7 +39,7 @@ local function draw(look: Look.Look, size: number, bare: boolean): Node
 		w = size,
 		h = size,
 		shrink = 0,
-		rounded = control.tile_radius(size),
+		rounded = ui.raw(size * 0.25, "a mark tile's radius scales with it"),
 		items = "center",
 		justify = "center",
 		bg = look.bg,

@@ -53,16 +53,4 @@ function M.pick(tint: string, solid: string): () -> string
 	end
 end
 
--- The menus' blur, where the window sees through; none when opaque.
-function M.frosted_blur(): () -> any
-	return function(): any
-		return if M.see_through() then "$zeron.menu.blur" else 0
-	end
-end
-
--- A settings card's fill (a group of rows, a git card, a plan).
-function M.card(): () -> string
-	return M.pick("$zeron.settings.tint", "$zeron.settings.card")
-end
-
 return M

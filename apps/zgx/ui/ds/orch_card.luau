@@ -16,8 +16,6 @@
 local ContextMenu = require("@self/context_menu")
 local IconButton = require("@self/icon_button").IconButton
 local material = require("@self/material")
-local FadeText = require("@self/fade_text")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -38,7 +36,7 @@ end
 
 -- Its title: two lines at most (a long one clamped), quieter when `quiet`.
 function M.Title(props: { text: () -> string, quiet: (() -> boolean)? }): Node
-	return Text {
+	return ui.text {
 		props.text,
 		class = "orch-card-title",
 		wrap = true,
@@ -46,7 +44,9 @@ function M.Title(props: { text: () -> string, quiet: (() -> boolean)? }): Node
 		truncate = true,
 		w_full = true,
 		min_w = 0,
-		style = "caption_strong",
+		text_size = "$font.size.sm",
+		line_height = "$font.line.sm",
+		weight = "$font.weight.medium",
 		color = function(): string
 			return if props.quiet and props.quiet() then "$text.secondary" else "$text.primary"
 		end,
@@ -72,11 +72,12 @@ end
 
 -- A part's words, small; `strong` for a priority's.
 function M.Word(props: { text: () -> string, ink: (() -> string)?, strong: boolean?, class: string?, shrink: number? }): Node
-	return FadeText {
+	return ui.text {
 		props.text,
 		class = props.class,
 		min_w = 0,
 		shrink = props.shrink,
+		truncate = true,
 		tabular = true,
 		text_size = "$font.size.xs",
 		weight = if props.strong then "$font.weight.medium" else nil,

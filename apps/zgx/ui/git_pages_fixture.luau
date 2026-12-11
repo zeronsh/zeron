@@ -4,6 +4,7 @@ ds.setup()
 
 local PAGES: { [string]: string } = {
 	git_commit = "@demos/example_git_commit",
+	git_pr = "@demos/example_git_pr",
 	git_review = "@demos/example_git_review",
 	git_merge = "@demos/example_git_merge",
 }

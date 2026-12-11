@@ -5,7 +5,7 @@ local motion = require("@ds/motion")
 local Icon = require("@ds/icon")
 local FileIcon = require("@ds/file_icons")
 local FadeText = require("@ds/fade_text")
-local TabStrip = require("@ds/tab_strip")
+local ContextMenu = require("@ds/context_menu")
 local IconButton = require("@ds/icon_button").IconButton
 local state = require("@app/screens/panel/state")
 local plugins = require("@account/plugins")
@@ -633,93 +633,37 @@ M.Panel = ui.component(function(props: Props): Node
 			end
 			return out
 		end
-		-- (The shared tab, in this strip's measures: it fills its tabs itself
-		-- and carries them by its own drag.)
-		return TabStrip.Chip {
-			id = `panel-tab-{id}`,
-			key = id,
-			ref = ref,
-			label = title,
-			selected = is_active,
-			hovered = hovered,
-			wash = false,
-			label_max = LABEL_MAX,
+		return ContextMenu {
+			label = ui.t("panel.tab.actions"),
 			ring = "$radius.md",
-			-- (Half a point down: on the label's lowercase middle, not its
-			-- line box's.)
-			tile = ui.div { y = 0.5, shrink = 0, icon },
-			title = title,
-			-- Its end: × under the pointer, a dot while unsaved.
-			end_slot = TabStrip.EndSlot {
-				size = SLOT,
-				hovered = hovered,
-				close = {
-					label = ui.t("panel.tab.close"),
-					-- (A node of its own each time the button is built.)
-					tooltip = function(): any
-						return ds.Tooltip { ui.t("panel.tab.close_tooltip"), keys = "cmd+w" }
-					end,
-					tooltip_side = "bottom",
-					on_click = function()
+			shrink = 0,
+			items = function(): { any }
+				local entries: { any } = {
+					{ label = ui.t("panel.tab.close"):get(), icon = "close", shortcut = "cmd+w", on_select = function()
 						close(id)
-					end,
-				},
-				state = function(): string?
-					return if dirty() then "dirty" else nil
-				end,
-				state_node = function(_which: string): Node
-					return ui.div {
-						role = "img",
-						label = ui.t("panel.tab.unsaved"),
-						w = 6,
-						h = 6,
-						rounded = "$radius.full",
-						bg = "$accent",
-					}
-				end,
-			},
-			on_click = function()
-				local k = key:peek()
-				if k then
-					state.activate(k, id)
-				end
-			end,
-			on_aux_click = function(e: any)
-				if e.button == "middle" then
-					close(id)
-				end
-			end,
-			menu = {
-				label = ui.t("panel.tab.actions"),
-				items = function(): { any }
-					local entries: { any } = {
-						-- (Strings: the menu types ahead through them.)
-						{ label = ui.t("panel.tab.close"):get(), icon = "close", shortcut = "cmd+w", on_select = function()
-							close(id)
-						end },
-						{ label = ui.t("panel.tab.close_others"):get(), on_select = function()
-							close_many(others(nil))
-						end },
-						{ label = ui.t("panel.tab.close_left"):get(), on_select = function()
-							close_many(others("left"))
-						end },
-						{ label = ui.t("panel.tab.close_right"):get(), on_select = function()
-							close_many(others("right"))
-						end },
-					}
-					local more = M.tab_menu(tab)
-					if #more > 0 then
-						table.insert(entries, { separator = true })
-						for _, e in more do
-							table.insert(entries, e)
-						end
+					end },
+					{ label = ui.t("panel.tab.close_others"):get(), on_select = function()
+						close_many(others(nil))
+					end },
+					{ label = ui.t("panel.tab.close_left"):get(), on_select = function()
+						close_many(others("left"))
+					end },
+					{ label = ui.t("panel.tab.close_right"):get(), on_select = function()
+						close_many(others("right"))
+					end },
+				}
+				local more = M.tab_menu(tab)
+				if #more > 0 then
+					table.insert(entries, { separator = true })
+					for _, e in more do
+						table.insert(entries, e)
 					end
-					return entries
-				end,
-			},
-			extra = {
-				-- (What plugins place by, and what's under them: the tab, and a
-				-- file tab's file, as a token.)
+				end
+				return entries
+			end,
+			ui.row {
+				id = `panel-tab-{id}`,
+				ref = ref,
 				class = if tab.kind == "files" then "panel-tab file-tab" else "panel-tab",
 				provide = if tab.kind == "files"
 					then {
@@ -729,20 +673,40 @@ M.Panel = ui.component(function(props: Props): Node
 						end),
 					}
 					else { panel = id },
+				role = "tab",
+				label = title,
+				selected = is_active,
 				h = CHIP_H,
+				shrink = 0,
 				pl = "$space.3",
 				pr = "$space.1",
-				-- (The chosen one on the flat wash; the others take the hover
-				-- wash under the pointer, their ink brightening with it.)
+				gap = "$zeron.space.tight",
+				items = "center",
+				rounded = "$radius.lg",
+				cursor = "pointer",
 				bg = function(): string
 					if is_active() then
 						return "$zeron.selected.flat.bg"
 					end
 					return if hovered:get() then "$hover" else "#00000000"
 				end,
-				-- Reordered by dragging onto another tab: the tab itself under
-				-- the pointer, as it looks chosen, floating on the menus' glass;
-				-- the one left behind faint until it lands.
+				color = function(): string
+					return if is_active() or hovered:get() then "$text.primary" else "$text.secondary"
+				end,
+				on_hover = function(inside: boolean)
+					hovered:set(inside)
+				end,
+				on_click = function()
+					local k = key:peek()
+					if k then
+						state.activate(k, id)
+					end
+				end,
+				on_aux_click = function(e)
+					if e.button == "middle" then
+						close(id)
+					end
+				end,
 				on_drag = function(): any
 					dragging:set(true)
 					local payload: any = { panel_tab = id }
@@ -788,10 +752,7 @@ M.Panel = ui.component(function(props: Props): Node
 				drop_when = function(payload: any): boolean
 					return type(payload) == "table" and payload.panel_tab ~= nil and payload.panel_tab ~= id
 				end,
-				-- The dragged tab takes this one's place as the pointer crosses
-				-- its middle (from either side), the strip sliding to make room
-				-- (its layout animation): where it shows is where it lands.
-				on_drag_over = function(payload: any, e: any)
+				on_drag_over = function(payload: any, e)
 					local k = key:peek()
 					if not k then
 						return
@@ -813,6 +774,47 @@ M.Panel = ui.component(function(props: Props): Node
 					end
 				end,
 				on_drop = function(_payload: any) end,
+				ui.div { y = 0.5, shrink = 0, icon },
+				FadeText {
+					title,
+					max_w = LABEL_MAX,
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
+				},
+				ui.row {
+					w = SLOT,
+					h = SLOT,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					ui.show(function(): boolean
+						return hovered:get()
+					end, IconButton {
+						label = ui.t("panel.tab.close"),
+						-- zgx-lint: allow(untracked-get)
+						tooltip = ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text("cmd+w") }):get(),
+						tooltip_side = "bottom",
+						size = "sm",
+						tone = "quiet",
+						w = SLOT,
+						h = SLOT,
+						rounded = "$radius.sm",
+						on_click = function()
+							close(id)
+						end,
+						Icon { name = "close", size = 12 },
+					}),
+					ui.show(function(): boolean
+						return dirty() and not hovered:get()
+					end, ui.div {
+						role = "img",
+						label = ui.t("panel.tab.unsaved"),
+						w = 6,
+						h = 6,
+						rounded = "$radius.full",
+						bg = "$accent",
+					}),
+				},
 			},
 		}
 	end

@@ -188,7 +188,7 @@ end)
 local function menu_rows(app: any): string
 	local out: { { y: number, l: string } } = {}
 	for line in app:tree():gmatch("[^\n]+") do
-		local l = line:match(' menuitemcheckbox "(By [a-z]+)"')
+		local l = line:match(' checkbox "(By [a-z]+)"')
 		if l then
 			table.insert(out, { y = tonumber(line:match(" %-?%d+,(%-?%d+) ")) :: number, l = l })
 		end
@@ -213,7 +213,7 @@ test("the view menu: both levels on at once, None off; their handles reorder the
 	app:frames(20)
 	expect(menu_rows(app)).to_be("By project,By device")
 	local function glyph_x(label: string): (number?, number?)
-		local tree = app:tree(`role:menuitemcheckbox "{label}"`)
+		local tree = app:tree(`role:checkbox "{label}"`)
 		local img = tree:match(" img (%-?%d+),")
 		local row = tree:match(" (%-?%d+),%-?%d+ %d+x%d+")
 		return tonumber(img), tonumber(row)
@@ -222,22 +222,19 @@ test("the view menu: both levels on at once, None off; their handles reorder the
 	local px, prow = glyph_x("By project")
 	local dx, drow = glyph_x("By device")
 	expect(`{(px :: number) - (prow :: number)} {(dx :: number) - (drow :: number)}`).to_be(`{(nx :: number) - (nrow :: number)} {(nx :: number) - (nrow :: number)}`)
-	-- Both on: project, then device; the menu stays open.
-	app:click('role:menuitemcheckbox "By device"')
+	app:click('role:checkbox "By device"')
 	app:frames(20)
 	expect(organize(app)).to_be("project,device")
 	expect(labels(app):sub(1, 18)).to_be("Atlas,MacBook Pro,")
-	-- Dragged by its handle above By project: device, then project.
-	app:drag('role:menuitemcheckbox "By device"', 'role:menuitemcheckbox "By project"')
+	app:drag('role:checkbox "By device"', 'role:checkbox "By project"')
 	app:frames(30)
 	expect(menu_rows(app)).to_be("By device,By project")
 	expect(organize(app)).to_be("device,project")
 	expect(labels(app):sub(1, 18)).to_be("MacBook Pro,Atlas,")
-	-- Off and on again: it keeps its place.
-	app:click('role:menuitemcheckbox "By device"')
+	app:click('role:checkbox "By device"')
 	app:frames(10)
 	expect(organize(app)).to_be("project")
-	app:click('role:menuitemcheckbox "By device"')
+	app:click('role:checkbox "By device"')
 	app:frames(10)
 	expect(organize(app)).to_be("device,project")
 	app:key("alt+ArrowDown")
@@ -247,12 +244,11 @@ test("the view menu: both levels on at once, None off; their handles reorder the
 	app:key("alt+ArrowUp")
 	app:frames(30)
 	expect(organize(app)).to_be("device,project")
-	-- None: both off; the rows stay in their order.
-	app:click('role:menuitemcheckbox "None"')
+	app:click('role:checkbox "None"')
 	app:frames(20)
 	expect(organize(app)).to_be("")
 	expect(menu_rows(app)).to_be("By device,By project")
-	expect(app:has('role:menuitemcheckbox "By project"')).to_be(true)
+	expect(app:has('role:checkbox "By project"')).to_be(true)
 end)
 
 test("Organize kept as one choice before reads as its one level", function()

@@ -25,7 +25,6 @@
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
-local Menu = require("@ds/menu")
 local mcp = require("@account/mcp")
 local sessions = require("@account/sessions")
 local orchestration = require("@account/orchestration")
@@ -209,12 +208,12 @@ local function starts_when(bot: string?, flow_id: string?): Node
 		ds.Text { ui.t("bots.step.starts_when") :: any, style = "label", tone = "secondary" },
 		ui.show(function(): boolean
 			return #list:get() == 0
-		end, Menu.Note { ui.t("bots.flows.by_hand") :: any }),
+		end, editor.note(ui.t("bots.flows.by_hand") :: any)),
 		ui.each(list, function(t: any, _i: number, now: State<any>): Node
 			return ds.Tag {
-				function(): string
+				(function(): string
 					return words.source(now:get())
-				end,
+				end) :: any,
 				icon = words.icon(t) :: any,
 				size = "sm",
 				on_click = function()
@@ -228,7 +227,7 @@ local function starts_when(bot: string?, flow_id: string?): Node
 			return flow_id ~= nil and bot ~= nil
 		end, ui.row {
 			ds.Button {
-				ds.Icon { name = "plus", size = "sm" },
+				ds.Icon { name = "plus", size = 14 },
 				ui.t("bots.runs.add") :: any,
 				id = "bot-step-add-start",
 				tone = "secondary",
@@ -395,15 +394,15 @@ local function action_parts(bot: string?, n: any, change: ((any) -> ()) -> ()): 
 			return tools().state or "loading"
 		end, function(kind: string): Node
 			if kind == "loading" then
-				return Menu.Loading { label = ui.t("bots.step.tools_loading") :: any }
+				return editor.loading(ui.t("bots.step.tools_loading") :: any)
 			elseif kind == "unavailable" then
-				return Menu.Note { ui.t("bots.step.tools_unavailable") :: any }
+				return editor.note(ui.t("bots.step.tools_unavailable") :: any)
 			elseif kind == "failed" then
 				return ui.row {
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					Menu.Note { ui.t("bots.step.tools_failed") :: any, failed = true },
+					editor.note(ui.t("bots.step.tools_failed") :: any, true),
 					ds.Button { ui.t("bots.trigger.log.retry") :: any, tone = "secondary", size = "sm", on_click = function()
 						mcp.reload_tools(server:peek(), device())
 					end },

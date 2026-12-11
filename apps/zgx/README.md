@@ -125,8 +125,6 @@ ui/
     themes/          zeron-dark.json, zeron-light.json (restyle in place as saved)
     palettes.luau    applies chosen light/dark themes over any active template
     text.luau        type styles × tones (ui.variants)
-    page.luau        every page in the page's card (Settings', a catalog's,
-                     a plugin's): one title, column, top and edge (ds.Page)
     button.luau      primary / secondary / ghost / accent × sm / md / lg
     surface.luau     plain / raised / sunken / overlay; interactive; selected
     mark.luau        a harness mark on its tile
@@ -176,9 +174,8 @@ zgx's design guide has three layers, and this follows them:
    the script.
 3. **Spacing is a scale.** Every padding, margin and gap is a step of
    `space.1`–`space.8` (4, 8, 12, 16, 24, 32, 48, 64), written out in both
-   theme files, or one of three half-steps for the inside of controls and
-   between a name and its value: `zeron.space.hair` (2), `zeron.space.tight`
-   (6) and `zeron.space.snug` (10). Fixed geometry, like a title bar's height or
+   theme files, or one of two half-steps for controls: `zeron.space.hair` (2)
+   and `zeron.space.snug` (10). Fixed geometry, like a title bar's height or
    where a control sits beside the traffic lights, is a named constant, not a
    spacing token.
 4. **The lint keeps screens honest.** Entries call `ui.theme.strict("warn")`
@@ -219,8 +216,8 @@ Screens import only from `@ds` plus zgx's layout primitives
 moves into `ds/`, and into the gallery, before it is used.
 
 Glass uses one wash for hover, pressed and selected; selection adds only a
-ring, never a drop shadow. The dark window is the theme's #0b0b0d at 80% over
-the under-window blur.
+ring, never a drop shadow. The dark window is a #080808 scrim at 90% over the
+under-window blur.
 
 ## Patterns
 

@@ -16,7 +16,9 @@ search.index(M.ID, ui.t("settings.files.title"), ui.t("settings.files.terms"), {
 	{ key = "show_all", title = ui.t("settings.files.show_all.label"), terms = ui.t("settings.files.show_all.terms") },
 })
 
-local row = search.row
+local function row(key: string, props: any): Node
+	return search.anchor(key, ds.Settings.Row(props))
+end
 
 function M.view(): Node
 	return ds.Settings.Page {
@@ -40,10 +42,10 @@ function M.view(): Node
 						row("autosave_delay", {
 							label = ui.t("settings.files.autosave_delay.label"),
 							description = ui.t("settings.files.autosave_delay.description"),
-							control_width = "sm",
 							control = ds.Select {
 								value = prefs.autosave_delay,
 								name = ui.t("settings.files.autosave_delay.label"),
+								w = 128,
 								options = prefs.AUTOSAVE_DELAYS,
 							},
 						}),

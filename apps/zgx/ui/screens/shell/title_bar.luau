@@ -95,12 +95,28 @@ return function(props: Props): Node
 					function(): boolean
 						return badge() > 0
 					end,
-					ui.div {
+					ui.row {
 						absolute = true,
 						right = -2,
 						top = -2,
+						h = 13,
+						min_w = 13,
+						px = ui.raw(3, "production's titlebar count badge (running_pill.rs): its digits 3 in from its round ends"),
+						items = "center",
+						justify = "center",
+						rounded = "$radius.full",
+						bg = "$zeron.status.working",
 						pointer_events = "none",
-						ds.Count { n = badge, color = "$zeron.status.working", solid = true },
+						ui.text {
+							function(): string
+								local n = badge()
+								return if n > 99 then "99+" else tostring(n)
+							end,
+							text_size = "$font.size.xs",
+							weight = "$font.weight.medium",
+							color = "$background",
+							tabular = true,
+						},
 					}
 				),
 			}
@@ -112,7 +128,7 @@ return function(props: Props): Node
 			end,
 			ds.IconButton {
 				label = ui.t("shell.title_bar.panel"),
-				tooltip = ds.Tooltip { ui.t("shell.title_bar.panel"), keys = "cmd+r" } :: any,
+				tooltip = locale.s("shell.title_bar.panel_tooltip", { key = ui.shortcut_text("cmd+r") }),
 				tooltip_side = "bottom",
 				w = size,
 				h = size,

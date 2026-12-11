@@ -32,7 +32,7 @@ return {
 		return ui.column {
 			gap = "$space.6",
 			block(
-				"Menu",
+				"MENU",
 				backdrop(ds.Glass {
 					kind = "menu",
 					w = 200,
@@ -42,7 +42,7 @@ return {
 				})
 			),
 			block(
-				"Island",
+				"ISLAND",
 				backdrop(ds.Glass {
 					kind = "island",
 					p = "$space.1",

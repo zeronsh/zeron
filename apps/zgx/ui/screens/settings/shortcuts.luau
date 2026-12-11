@@ -212,7 +212,7 @@ local function restore(): Node?
 	end, ds.Button {
 		tone = "ghost",
 		size = "sm",
-		ds.Icon { name = "restart", size = "sm" },
+		ds.Icon { name = "restart", size = 14 },
 		ui.t("settings.shortcuts.restore"),
 		on_click = function()
 			notice:set(nil)

@@ -13,7 +13,7 @@ return {
 	demo = function()
 		return ui.overlay { w_full = true, h_full = true, min_w = 0, ui.scroll { w_full = true, h_full = true, min_w = 0, fade = { 16, 16 }, fade_overflow = true, kit.page(
 			kit.block(
-				"Banners",
+				"BANNERS",
 				ui.column {
 					gap = "$space.2",
 					w_full = true,
@@ -24,7 +24,7 @@ return {
 				}
 			),
 			kit.block(
-				"Callouts",
+				"CALLOUTS",
 				ui.column {
 					gap = "$space.3",
 					w = 560,
@@ -54,7 +54,7 @@ return {
 				}
 			),
 			kit.block(
-				"Toasts",
+				"TOASTS",
 				kit.row(
 					Button {
 						"Success",

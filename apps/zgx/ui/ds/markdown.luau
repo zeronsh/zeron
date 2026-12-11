@@ -1,5 +1,4 @@
 local control = require("@self/control")
-local text_styles = require("@self/text_styles")
 local token = require("@self/token")
 local Icon = require("@self/icon")
 local Lightbox = require("@self/lightbox")
@@ -17,11 +16,6 @@ local MarkdownFind = require("@self/markdown_find")
 local AttachmentMentions = require("@self/attachment_mentions")
 local locale = require("@self/locale")
 local look = require("@self/look")
-local Text = require("@self/text")
-
--- A list item's marker column, and a quote's rail.
-local MARKER_W = 24
-local QUOTE_RAIL = 2
 
 export type LinkEntry = Links.Entry
 export type Props = {
@@ -269,7 +263,7 @@ local accented_ink = look.accented_ink
 
 local function veil_color(v: Veil, color: any, c: VeilChunk): any
 	local shown = if type(color) == "function" then color() else color
-	local plain = if type(shown) == "string" and string.sub(shown, 1, 1) == "$" then look.worn(string.sub(shown, 2)) else shown
+	local plain = if type(shown) == "string" and string.sub(shown, 1, 1) == "$" then ui.theme.get(string.sub(shown, 2)) else shown
 	local r, g, b, a = string.match(tostring(plain), "^#(%x%x)(%x%x)(%x%x)(%x?%x?)$")
 	if not r then
 		return color
@@ -950,10 +944,8 @@ local TableBlock = ui.component(function(props: { b: any, ctx: Ctx?, veil_id: st
 			w_full = true,
 			wheel_across = true,
 			rounded = "$radius.xl",
-			border = control.HAIRLINE,
-			border_color = "$zeron.prose.code.edge",
-			-- Each edge fades as far as there's more past it, up to its width:
-			-- nothing at rest on a table that fits.
+			border = 1,
+			border_color = "$border",
 			fade_x = function(): { number }
 				local at = offset:get()
 				local more = (content.width or 0) - math.max(0, (box.width or 0) - 2) - at
@@ -1107,15 +1099,15 @@ local QuoteCopy = ui.component(function(props: { text: string }): Node
 		selectable = false,
 		self = "start",
 		shrink = 0,
-		h = control.SCALE.xs,
+		h = 24,
 		px = "$space.2",
 		gap = "$space.1",
 		items = "center",
 		rounded = "$radius.md",
-		bg = "transparent",
+		bg = "#00000000",
 		color = "$text.tertiary",
 		text_size = "$font.size.xs",
-		hover = control.wash("$text.primary"),
+		hover = { bg = "$hover", color = "$text.primary" },
 		active = { bg = "$pressed" },
 		focus = control.ring,
 		on_click = function()
@@ -1132,7 +1124,7 @@ local QuoteCopy = ui.component(function(props: { text: string }): Node
 			name = function()
 				return if copied:get() then "check" else "copy"
 			end,
-			size = "xs",
+			size = 12,
 		},
 		ui.text(function()
 			return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")
@@ -1161,25 +1153,22 @@ local CodeBlock = ui.component(function(props: { lang: string, text: string, cla
 		min_w = 0,
 		rounded = "$radius.xl",
 		bg = "$zeron.prose.code.bg",
-		border = control.HAIRLINE,
+		border = 1,
 		border_color = "$zeron.prose.code.edge",
 		overflow = "hidden",
 		ui.row {
-			h = control.CODE_HEAD.h,
+			h = 34,
 			pl = "$space.4",
-			-- Copy as far from the end as from the top and foot.
-			pr = ui.raw(control.CODE_HEAD.room, "even with Copy's room in the head"),
+			pr = ui.raw(5, "even with Copy's room in the 34 strip"),
 			items = "center",
 			gap = "$space.1",
 			selectable = false,
 			focus_group = "horizontal",
-			Text {
-				style = "footnote",
-				tone = "tertiary",
-				-- The language by its name ("Rust", "TypeScript"), or the
-				-- fence's own tag for one the highlighter doesn't know.
+			ui.text {
 				if Syntax.highlighter(props.lang) then Syntax.name(props.lang) elseif props.lang == "" then "text" else props.lang,
 				literal = true,
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 				grow = 1,
 				min_w = 0,
 			},
@@ -1189,27 +1178,27 @@ local CodeBlock = ui.component(function(props: { lang: string, text: string, cla
 				icon = "wrap-text",
 				size = "sm",
 				tooltip = locale.s("ds.markdown.fit_content"),
-				rounded = control.nested("$radius.xl", 1, control.CODE_HEAD.room),
+				rounded = ui.raw(control.nest("$radius.xl", 1, 5), "concentric with the code block, as Copy"),
 			},
 			ui.button {
 				label = locale.t("ds.markdown.copy_code"),
-				h = control.SCALE.xs,
+				h = 24,
 				px = "$space.2",
 				gap = "$space.1",
 				items = "center",
-				rounded = control.nested("$radius.xl", 1, control.CODE_HEAD.room),
-				bg = "transparent",
+				rounded = ui.raw(control.nest("$radius.xl", 1, 5), "concentric with the code block: its corner less its edge and inset"),
+				bg = "#00000000",
 				color = "$text.tertiary",
 				text_size = "$font.size.xs",
-				hover = control.wash("$text.primary"),
+				hover = { bg = "$hover", color = "$text.primary" },
 				active = { bg = "$pressed" },
-				focus = control.ring,
+				focus = { border = 0 },
 				on_click = copy,
 				Icon {
 					name = function()
 						return if copied:get() then "check" else "copy"
 					end,
-					size = "xs",
+					size = 12,
 				},
 				ui.text(function()
 					return if copied:get() then locale.s("ds.markdown.copied") else locale.s("common.copy")
@@ -1312,7 +1301,7 @@ local function marker(ordered: boolean, n: number, ctx: Ctx?): Node
 		return ui.text {
 			`{n}.`,
 			aria_hidden = true,
-			w = MARKER_W,
+			w = 24,
 			shrink = 0,
 			tabular = true,
 			text_size = size,
@@ -1322,12 +1311,12 @@ local function marker(ordered: boolean, n: number, ctx: Ctx?): Node
 	end
 	return ui.row {
 		aria_hidden = true,
-		w = MARKER_W,
+		w = 24,
 		h = line,
 		shrink = 0,
 		items = "center",
 		pl = "$space.1",
-		ui.div { w = control.DOT.sm, h = control.DOT.sm, rounded = "$radius.full", bg = "$zeron.prose.marker" },
+		ui.div { w = 5, h = 5, rounded = "$radius.full", bg = "$zeron.prose.marker" },
 	}
 end
 
@@ -1349,9 +1338,7 @@ local function pending_height(b: any): number
 	return lines * 22
 end
 
--- One block, by its kind; `ink`, its text's colour where not the primary (a
--- quote's). `veil_id`: stable path for the streaming veil.
-local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?, opens: boolean?): Node
+local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?): Node
 	if (b :: any).t == "pending" then
 		return ui.div { w_full = true, h = pending_height(b) }
 	end
@@ -1421,13 +1408,10 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?
 			weight = "$font.weight.semibold",
 			text_size = if small then SMALL_SIZE else `${key}.size`,
 			line_height = if small then SMALL_LINE else `${key}.line`,
-			letter_spacing = if level == 1 then text_styles.TRACK.snug else nil,
+			letter_spacing = if level == 1 then -0.3 else nil,
 			color = ink,
-			-- More room above than the blocks keep, less below: a heading
-			-- belongs to what follows it. Opening the text, none: what holds
-			-- the text sets that edge.
-			pt = if opens then 0 elseif level < 3 then "$space.3" else "$space.1",
-			mb = control.PULL.heading_on_text,
+			pt = if level < 3 then "$space.3" else "$space.1",
+			mb = ui.raw(-6, "a heading sits closer to what it heads"),
 			class = "md-heading",
 		}, ctx, veil_id)
 	elseif b.t == "code" and b.lang == "math" then
@@ -1495,7 +1479,7 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?
 				local tick, is_done = ctx.task, done
 				body = without_box(item)
 				lead = ui.row {
-					w = MARKER_W,
+					w = 24,
 					h = LINE,
 					shrink = 0,
 					items = "center",
@@ -1528,12 +1512,12 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?
 			class = "md-quote",
 			w_full = true,
 			gap = "$space.4",
-			ui.div { w = QUOTE_RAIL, shrink = 0, rounded = "$radius.full", bg = "$zeron.prose.quote_rail" },
+			ui.div { w = 2, shrink = 0, rounded = "$radius.full", bg = "$zeron.prose.quote_rail" },
 			ui.column { grow = 1, min_w = 0, gap = "$space.3", blocks(b.b, "$text.secondary", ctx, if veil_id then `{veil_id}.q` else nil) },
 			if ctx and ctx.copy_quotes then QuoteCopy { text = plain_of(b.b or {}) } else nil,
 		}
 	elseif b.t == "hr" then
-		return ui.div { w_full = true, h = control.HAIRLINE, my = "$space.2", bg = "$border" }
+		return ui.div { w_full = true, h = 1, my = "$space.2", bg = "$border" }
 	elseif b.t == "table" then
 		return TableBlock { b = b, ctx = ctx, veil_id = veil_id }
 	elseif (b.t == "img" or b.t == "pics") and ctx and ctx.pictures then
@@ -1811,11 +1795,11 @@ return function(props: Props): Node
 			use_ctx = seeded
 		end
 		if not find or not q or q == "" then
-			return boxed(block(b, ink, use_ctx, id, n == 1))
+			return boxed(block(b, ink, use_ctx, id))
 		end
 		local mine: Ctx = if use_ctx then table.clone(use_ctx) else { tasks = {} }
 		mine.find = { q = string.lower(q), cur = k, n = 0 }
-		local node = block(b, ink, mine, id, n == 1)
+		local node = block(b, ink, mine, id)
 		local reveal = (find :: Find).reveal
 		if k == 0 or not reveal then
 			return boxed(node)
@@ -1828,7 +1812,7 @@ return function(props: Props): Node
 			ref = r,
 			w_full = true,
 			min_w = 0,
-			mb = if b.t == "h" then control.PULL.heading_on_text else nil,
+			mb = if b.t == "h" then ui.raw(-6, "a heading sits closer to what it heads") else nil,
 			node,
 		})
 	end
@@ -1850,7 +1834,7 @@ return function(props: Props): Node
 	local function top(b: MarkdownBlock, n: number): Node
 		local id = if ctx and ctx.veil then tostring(n) else nil
 		if not find then
-			return boxed(block(b, ink, ctx, id, n == 1))
+			return boxed(block(b, ink, ctx, id))
 		end
 		local f = find :: Find
 		local r = ui.ref()
@@ -1858,9 +1842,7 @@ return function(props: Props): Node
 			ref = r,
 			w_full = true,
 			min_w = 0,
-			-- (A heading's pull toward what it heads, which its own margin
-			-- gives it only as the column's child.)
-			mb = if b.t == "h" then control.PULL.heading_on_text else nil,
+			mb = if b.t == "h" then ui.raw(-6, "a heading sits closer to what it heads") else nil,
 			ui.presence(function(): string
 				local q = f.query()
 				if q == "" then
@@ -1879,7 +1861,7 @@ return function(props: Props): Node
 						reveal(r)
 					end)
 				end
-				return block(b, ink, mine, id, n == 1)
+				return block(b, ink, mine, id)
 			end, { w_full = true, min_w = 0 }),
 		})
 	end

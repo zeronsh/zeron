@@ -53,10 +53,6 @@
 		"hover": "#ffffff0d",
 		"pressed": "#ffffff17",
 		"selection.item": "#ffffff1a",
-		// Text selected: the accent's wash, as light's (zgx's default is a
-		// blue of its own here); in a window at the back, a soft grey.
-		"selection": "alpha({accent}, 0.3)",
-		"selection.inactive": "alpha({text.primary}, 0.16)",
 		// Scrollbars: no track (the content runs under it, as macOS's
 		// overlay bars), a thumb of the text's own ink, faint at rest and
 		// firmer under the pointer or dragged.
@@ -113,7 +109,7 @@
 			"sidebar": { "tint": "#ebebeb0d" },
 			// A panel's tab: shipping's `tab_frame` wash(0.10) chosen, `tab`'s
 			// wash(0.06) under the pointer (hsla(0, 0, 0.92, a)).
-			"tab": { "selected": "{zeron.selected.flat.bg}", "hover": "#ebebeb0f" },
+			"tab": { "selected": "#ebebeb1a", "hover": "#ebebeb0f" },
 			// A wall of printed cards in a dark room: the window's colour over
 			// each, so their paper reads as lit from the words' side, not
 			// brighter than the way on.
@@ -162,7 +158,6 @@
 			},
 			// A raised thing's edge; no light along its top.
 			"edge": "#ffffff0d",
-			"image_edge": "#ffffff1a",
 			"highlight": "0 0 0 0 #00000000",
 			// Under what is raised: close and soft.
 			"lift": "0 1 3 0 #00000066",
@@ -180,7 +175,7 @@
 				"bg": "#ffffff1c",
 				"ring": "#ffffff14",
 				"highlight": "0 0 0 0 #00000000",
-				"lift": "0 0 0 0 #00000000",
+				"lift": "0 2 6 0 #00000073",
 				// Flat, as Zeron's sidebar rows: the shared wash alone.
 				"flat": { "bg": "#ebebeb24" }
 			},
@@ -194,7 +189,7 @@
 			"accent.active": "#83699f",
 			// Menus and dropdowns: a deep charcoal over macOS's popover material
 			// (a light grey frost in dark), so it reads as our dark glass.
-			"menu": { "tint": "#08080826", "solid": "#1c1c1f", "shadow": "0 20 56 0 #00000052", "selected": "{zeron.selected.flat.bg}" },
+			"menu": { "tint": "#08080826", "solid": "#1c1c1f", "shadow": "0 20 56 0 #00000052", "selected": "#ebebeb17" },
 			// A search's matched letters: the accent's wash firmer than light's
 			// (a faint violet on charcoal all but vanishes).
 			"match": { "wash": "alpha({accent}, 0.34)" },
@@ -225,8 +220,6 @@
 			// The accent presets a person can choose (crates/theme AccentPreset),
 			// each at this theme's step: lighter on dark.
 			"accents": { "default": "#9277b0", "zeron": "{palette.violet.400}", "orange": "{palette.orange.400}", "amber": "{palette.amber.400}", "green": "{palette.green.400}", "cyan": "{palette.cyan.400}", "blue": "{palette.blue.400}", "pink": "{palette.pink.400}" },
-			// What follows a preset accent: under the pointer, pressed, and as ink on a wash.
-			"accent_set": { "zeron": { "hover": "{palette.violet.300}", "active": "{palette.violet.500}", "ink": "{palette.violet.300}" }, "orange": { "hover": "{palette.orange.300}", "active": "{palette.orange.500}", "ink": "{palette.orange.300}" }, "amber": { "hover": "{palette.amber.300}", "active": "{palette.amber.500}", "ink": "{palette.amber.300}" }, "green": { "hover": "{palette.green.300}", "active": "{palette.green.500}", "ink": "{palette.green.300}" }, "cyan": { "hover": "{palette.cyan.300}", "active": "{palette.cyan.500}", "ink": "{palette.cyan.300}" }, "blue": { "hover": "{palette.blue.300}", "active": "{palette.blue.500}", "ink": "{palette.blue.300}" }, "pink": { "hover": "{palette.pink.300}", "active": "{palette.pink.500}", "ink": "{palette.pink.300}" } },
 			// A dialog: the menu's glass, over a deep dim.
 			"dialog": { "tint": "{zeron.menu.tint}", "shadow": "0 24 64 0 #00000080" },
 			// The composer: a darker wash than the window under it (the pill
@@ -239,7 +232,7 @@
 			// The lightbox: a deep scrim over a blur of the window, the picture
 			// on it with no edge of its own (dark reads it by light).
 			"lightbox": { "scrim": "#060607e0", "shadow": "0 0 0 0 #00000000" },
-			"composer": { "tint": "#08080826", "solid": "#18181b", "edge": "#c7d2de17", "shadow": "0 12 32 0 #00000066" },
+			"composer": { "tint": "#08080826", "tray": { "tint": "{zeron.composer.tint}" }, "solid": "#18181b", "edge": "#c7d2de17", "shadow": "0 12 32 0 #00000066" },
 			// Frosted, as Zeron's (crates/ui/src): menus, popovers, the palette and
 			// dialogs the composer's dark tint / the overlay glass (popover.rs
 			// `surface_bg`), the island its overlay glass (shell.rs, theme.rs

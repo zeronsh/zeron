@@ -18,7 +18,7 @@ local function box(line: string): (number, number, number, number)
 end
 
 local function shows(app: any, i: number, case: string)
-	local tree = app:tree("#mention-tray")
+	local tree = app:tree("#mention-popover")
 	local top, bottom, y, b = nil, nil, nil, nil
 	for line in tree:gmatch("[^\n]+") do
 		if line:find(" listbox ", 1, true) then
@@ -42,8 +42,7 @@ local function key(app: any, k: string)
 end
 
 local function walk(app: any, what: string, rows: number): number
-	local n = app:count("#mention-tray >> role:option")
-	-- (More rows than show: the list scrolls.)
+	local n = app:count("#mention-popover >> role:option")
 	expect(`{what}: {n} rows, more than {rows}: {n > rows}`).to_be(`{what}: {n} rows, more than {rows}: true`)
 	shows(app, 1, `{what} opened`)
 	for i = 2, n do

@@ -104,13 +104,17 @@ return {
 			page("ex_invite", "Invite your teammates", function()
 				return require("@demos/example_invite")
 			end),
+			page("ex_orgs", "Choose an organization", function()
+				return require("@demos/example_orgs")
+			end),
 			page("ex_done", "All set", function()
 				return require("@demos/example_done")
 			end),
-			-- This device's setup (Appearance, GitHub
-			-- when signed in, Providers, then the ending).
 			page("ex_appearance", "Make it yours", function()
 				return require("@demos/example_appearance")
+			end),
+			page("ex_sync", "Sync your work", function()
+				return require("@demos/example_sync")
 			end),
 			page("ex_github", "Connect GitHub", function()
 				return require("@demos/example_github")
@@ -141,6 +145,9 @@ return {
 			end),
 			page("ex_git_commit", "Commit", function()
 				return require("@demos/example_git_commit")
+			end),
+			page("ex_git_pr", "Pull request", function()
+				return require("@demos/example_git_pr")
 			end),
 			page("ex_git_review", "Review", function()
 				return require("@demos/example_git_review")

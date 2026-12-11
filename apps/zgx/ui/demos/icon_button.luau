@@ -1,7 +1,8 @@
 local ds = require("@ds")
 
--- (The gallery's titled block: demos/kit.)
-local block = require("@demos/kit").block
+local function block(title: string, ...: Child): Node
+	return ui.column { gap = "$space.3", ds.SectionTitle { title }, ... }
+end
 local function row(...: Child): Node
 	return ui.row { gap = "$space.3", items = "center", flex_wrap = true, ... }
 end
@@ -15,7 +16,7 @@ return {
 		return ui.column {
 			gap = "$space.6",
 			block(
-				"Sizes",
+				"SIZES",
 				row(
 					ds.IconButton { icon = "more-horizontal", label = "Small (22)", size = "sm" },
 					ds.IconButton { icon = "more-horizontal", label = "Medium (24)", size = "md" },
@@ -23,7 +24,7 @@ return {
 				)
 			),
 			block(
-				"Tones",
+				"TONES",
 				row(
 					ds.IconButton { icon = "pen", label = "Normal" },
 					ds.IconButton { icon = "pen", label = "Quiet", tone = "quiet" },
@@ -31,7 +32,7 @@ return {
 				)
 			),
 			block(
-				"States",
+				"STATES",
 				row(
 					ds.IconButton {
 						icon = "more-horizontal",
@@ -46,7 +47,7 @@ return {
 				)
 			),
 			block(
-				"In a bar",
+				"IN A BAR",
 				ds.Glass {
 					kind = "island",
 					p = "$space.1",

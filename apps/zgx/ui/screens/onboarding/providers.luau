@@ -1,24 +1,3 @@
--- The coding agents on this Mac, the step before the ending either way
--- (7 of 8, 2 of 3 without an account: state.position counts the ending), in
--- Settings → Providers' own cards (ds.ProviderCard): each agent with its
--- version and switch, its accounts with their plan and usage, and at its
--- foot the way to connect one, so several can be connected here as in
--- Settings. The gallery's Your agents is the design, and its states are
--- this step's: looking, found, a sign-in waiting or failed (in the card's
--- foot), none installed (the agents to install, each a click; Skip for
--- now, since the rest of the app works without one), an install under way,
--- and this Mac couldn't be checked (Skip for now again). The words and the
--- cards scroll together, the title giving way to a small one in the top.
---
--- What's found is the engine's (account/agents). The cards are a keyed
--- `ui.each` whose rows get their agent as state: an agent's card is built
--- once and changes in place as its switch flips, its sign-in starts and
--- ends, its accounts come and go and their usage moves, so the button just
--- pressed stays, and the page keeps its scroll (tests/providers_stability).
--- Only the step's own states swap (`presence`), as only they replace what
--- shows.
-
-local motion = require("@ds/motion")
 local ds = require("@ds")
 local agents = require("@account/agents")
 local toast = require("@ds/toast")
@@ -247,7 +226,6 @@ return function(props: Props): Node
 				return ui.t("onboarding.providers.found", { n = #installed() }):get()
 			end,
 		},
-		-- The step's own states: these alone swap what shows.
-		ui.presence(kind, body, motion.swap({ w_full = true })),
+		ui.presence(kind, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 140 }, exit = { opacity = 0, duration = 80 }, mode = "wait" }),
 	}
 end

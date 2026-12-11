@@ -16,9 +16,6 @@
 --   (Its rows and what each lane draws: ds/orch_map_spans, pure.)
 
 local Icon = require("@self/icon")
-local Text = require("@self/text")
-local FadeText = require("@self/fade_text")
-local control = require("@self/control")
 local status = require("@self/status")
 local locale = require("@self/locale")
 local hue = require("@self/orch_hue")
@@ -266,7 +263,7 @@ M.View = ui.component(function(props: {
 			h = MACHINE_H,
 			ui.show(function(): boolean
 				return row:get().y > 0
-			end, ui.div { absolute = true, left = 0, right = 0, top = 0, h = control.HAIRLINE, bg = "$border" }),
+			end, ui.div { absolute = true, left = 0, right = 0, top = 0, h = 1, bg = "$border" }),
 			ui.column {
 				absolute = true,
 				left = 0,
@@ -300,13 +297,13 @@ M.View = ui.component(function(props: {
 			pl = 22,
 			gap = "$space.1",
 			items = "center",
-			ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "folder", size = "xs" } },
-			Text {
+			ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "folder", size = 12 } },
+			ui.text {
 				function(): string
 					return row:get().name or ""
 				end,
-				style = "footnote",
-				tone = "tertiary",
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 			},
 		}
 	end
@@ -340,13 +337,12 @@ M.View = ui.component(function(props: {
 			end,
 			h = LANE_H,
 			rounded = "$radius.sm",
-			bg = "transparent",
+			bg = "#00000000",
 			-- (Fading out: finished a while ago, ds/orch_map_visibility.)
 			opacity = function(): number
 				return t().opacity or 1
 			end,
-			hover = control.wash(),
-			focus = control.ring_inset,
+			hover = { bg = "$hover" },
 			on_drag = drag.on_drag,
 			drag_preview = drag.drag_preview,
 			drag_preview_anchor = drag.drag_preview_anchor,
@@ -399,13 +395,14 @@ M.View = ui.component(function(props: {
 						return t().hue
 					end, size = 6 }),
 				},
-				FadeText {
+				ui.text {
 					-- (The chat's own name first, as the other views have it.)
 					function(): string
 						local live = c().title
 						return if live and live ~= "" then live else (t().title or "")
 					end,
 					min_w = 0,
+					truncate = true,
 					text_size = "$font.size.xs",
 					weight = function(): string
 						return if t().kind == "orchestrator" then "$font.weight.semibold" else "$font.weight.regular"
@@ -429,7 +426,7 @@ M.View = ui.component(function(props: {
 				right = 4,
 				gap = 6,
 				items = "center",
-				Text {
+				ui.text {
 					function(): string
 						local a = activity()
 						local s = st()
@@ -443,7 +440,7 @@ M.View = ui.component(function(props: {
 						return ""
 					end,
 					shrink = 0,
-					style = "footnote",
+					text_size = "$font.size.xs",
 					color = function(): string
 						local s = st()
 						if s == "input" or s == "approval" or s == "failed" or s == "done" then
@@ -455,17 +452,17 @@ M.View = ui.component(function(props: {
 				-- Done: how long ago, quiet after the word.
 				ui.show(function(): boolean
 					return st() == "done" and c().updated ~= nil
-				end, Text {
+				end, ui.text {
 					function(): string
 						local u = c().updated
 						return if u then status.ago(kit.since(u)) else ""
 					end,
 					shrink = 0,
 					tabular = true,
-					style = "footnote",
-					tone = "tertiary",
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
 				}),
-				FadeText {
+				ui.text {
 					function(): string
 						local a = activity()
 						return if a then a.label or "" else ""
@@ -473,8 +470,10 @@ M.View = ui.component(function(props: {
 					literal = true,
 					grow = 1,
 					min_w = 0,
-					style = "mono_small",
-					tone = "tertiary",
+					truncate = true,
+					font = "$font.mono",
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
 				},
 			}),
 		}
@@ -509,7 +508,7 @@ M.View = ui.component(function(props: {
 			items = "center",
 			shrink = 0,
 			swatch(texture, tick_kind),
-			Text { word, style = "footnote", tone = "tertiary" },
+			ui.text { word, text_size = "$font.size.xs", color = "$text.tertiary" },
 		}
 	end
 	local legend: any = { gap = "$space.3", items = "center", shrink = 1, min_w = 0, overflow = "hidden" }
@@ -519,7 +518,7 @@ M.View = ui.component(function(props: {
 	-- (What happened, after a divider: the same four always, each its own
 	-- mark.)
 	local ticks_legend: any = { gap = "$space.3", items = "center", shrink = 0,
-		ui.div { w = control.HAIRLINE, h = 14, bg = "$border.subtle", shrink = 0 } }
+		ui.div { w = 1, h = 14, bg = "$border.subtle", shrink = 0 } }
 	for _, k in LEGEND_TICKS do
 		local item = legend_item(locale.t(`ds.orch.map.tick.{k}`), nil, k)
 		table.insert(ticks_legend, item)
@@ -538,17 +537,17 @@ M.View = ui.component(function(props: {
 			rounded = "$radius.sm",
 			items = "center",
 			bg = function(): string
-				return if on() then "$selection.item" else "transparent"
+				return if on() then "$selection.item" else "#00000000"
 			end,
-			hover = control.wash(),
-			focus = control.ring,
+			hover = { bg = "$hover" },
 			on_click = function()
 				props.on_window(mins)
 			end,
-			Text {
+			ui.text {
 				locale.t(`ds.orch.map.span_{mins}`),
 				tabular = true,
-				style = "label",
+				text_size = "$font.size.xs",
+				weight = "$font.weight.medium",
 				color = function(): string
 					return if on() then "$text.primary" else "$text.tertiary"
 				end,

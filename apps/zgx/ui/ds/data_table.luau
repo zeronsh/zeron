@@ -8,8 +8,6 @@ export type Props = {
 	label: string?,
 }
 
-local control = require("@self/control")
-
 local JUSTIFY = { start = "start", center = "center", ["end"] = "end" }
 
 return function(props: Props): Node
@@ -25,7 +23,7 @@ return function(props: Props): Node
 			grow = if col.w then 0 else 1,
 			basis = if col.w then nil else 0,
 			shrink = if col.w then 0 else 1,
-			w = col.w,
+			w = if col.w then ui.raw(col.w, "the column's width, as the data asks") else nil,
 			px = "$space.3",
 			py = "$space.2",
 			items = "start",
@@ -67,7 +65,7 @@ return function(props: Props): Node
 	for r = 1, props.rows do
 		if r > 1 or labelled then
 			table.insert(out, ui.div {
-				h = control.HAIRLINE,
+				h = 1,
 				shrink = 0,
 				mx = "$space.3",
 				bg = if r == 1 then "$border" else "$border.subtle",
@@ -89,9 +87,7 @@ return function(props: Props): Node
 		class = "data-table",
 		role = "group",
 		label = props.label,
-		-- (Out past the words' edge by a cell's padding, so the text lines up
-		-- with them and the wash hangs past it.)
-		mx = control.past_padding(pad),
+		mx = ui.raw(-pad, "a cell's padding: the first column's text on the words' edge"),
 		self = "stretch",
 		out,
 	}

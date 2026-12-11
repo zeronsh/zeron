@@ -28,10 +28,6 @@ function M.glass(props: { [any]: any }): { [any]: any }
 	props.bg = "$zeron.island.tint"
 	props.backdrop_blur = "$zeron.island.blur"
 	props.shadow = "$zeron.island.shadow"
-	-- (Its hairline: glass.style's island's, so an island is one look
-	-- whoever draws it.)
-	props.border = "$zeron.island.edge"
-	props.border_color = "$border.subtle"
 	return props
 end
 

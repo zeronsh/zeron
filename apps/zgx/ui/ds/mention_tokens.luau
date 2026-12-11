@@ -3,10 +3,6 @@ local Icon = require("@ds/icon")
 
 local M = {}
 
--- A token's name weight: the theme's `font.weight.medium`, as a number (a
--- highlight's spans take no tokens, and it runs where no theme is).
-local MEDIUM = 500
-
 export type Trigger = "@" | "/" | "$"
 export type Item = {
 	value: string,
@@ -237,7 +233,7 @@ function M.highlight(line: string, state: number): ({ { any } }, number)
 			if last > from then
 				local ink = if trigger == "@" then "$zeron.composer.token.file" else "$zeron.composer.token.action"
 				table.insert(spans, { from, from, "$zeron.composer.token.trigger" } :: any)
-				table.insert(spans, { from + 1, last, ink, weight = MEDIUM } :: any)
+				table.insert(spans, { from + 1, last, ink, weight = 500 } :: any)
 			end
 		end
 		at = e + 1

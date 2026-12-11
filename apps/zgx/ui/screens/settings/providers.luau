@@ -13,7 +13,6 @@ local registry = require("@account/registry")
 local add_agent = require("@app/screens/settings/add_agent")
 local sign_in_terminal = require("@app/screens/settings/sign_in_terminal")
 local cloud = require("@account/cloud")
-local motion = require("@ds/motion")
 
 local M = {}
 
@@ -561,7 +560,7 @@ local function more(): Node
 								then ui.t("settings.providers.add.row_description", { n = n }):get()
 								else ui.t("settings.providers.add.row_description_none"):get()
 						end,
-						lead = ds.ProviderCard.disc(ds.Icon { name = "plus", size = "md" }),
+						lead = ds.ProviderCard.disc(ds.Icon { name = "plus", size = 16 }),
 						on_click = function()
 							go("add")
 						end,
@@ -863,11 +862,11 @@ local function settings_dialog(): Node
 						local note = POLICY_NOTE[policy:get()]
 						return if note then ui.t(note):get() else ""
 					end,
-					control_width = "md",
 					control = ds.Select {
 						value = policy,
 						name = ui.t("settings.providers.update_policy.label"),
 						size = "sm",
+						w = 148,
 						options = POLICIES,
 						on_change = function(v: string)
 							local a = agent()
@@ -921,12 +920,9 @@ local function agents_page(): Node
 	return ds.Settings.Page {
 		title = ui.t("settings.providers.title"),
 		description = ui.t("settings.providers.description"),
-		-- Agents are per device: which one's (a choice once there's more
-		-- than this one).
-		-- (The same choice as Plugins': screens/settings/devices.)
-		-- (On the title's line, as Plugins' is.)
-		actions = devices_page.picker(shown_device, choose_device, cloud_choice),
-		ui.presence(kind, body, motion.swap({ w_full = true })),
+		trail = devices_page.picker(shown_device, choose_device, cloud_choice),
+		trail_top = true,
+		ui.presence(kind, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
 	}
 end
 
@@ -961,7 +957,7 @@ function M.view(): Node
 			return view:get()
 		end, function(v: string): Node
 			return ui.column { w_full = true, items = "center", page_for(v) }
-		end, { w_full = true, enter = motion.timed({ opacity = { 0, 1 }, y = { 6, 0 } }, "base"), exit = motion.timed({ opacity = 0 }, "instant", "exit"), mode = "wait" }),
+		end, { w_full = true, enter = { opacity = { 0, 1 }, y = { 6, 0 }, duration = 160 }, exit = { opacity = 0, duration = 80 }, mode = "wait" }),
 		settings_dialog(),
 		resets_dialog(),
 		sign_in_terminal.Dialog(function(id: string)

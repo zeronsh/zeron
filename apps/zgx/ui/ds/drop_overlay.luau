@@ -1,6 +1,5 @@
 local glass = require("@self/glass")
 local locale = require("@self/locale")
-local Text = require("@self/text")
 
 export type Props = { shown: () -> boolean, id: string?, label: string?, tone: ("accent")? }
 
@@ -9,7 +8,7 @@ return function(props: Props): Node
 		rounded = "$radius.full",
 		px = "$space.3",
 		py = "$space.1",
-		Text { props.label or locale.t("ds.drop_overlay.drop"), style = "body" },
+		ui.text { props.label or locale.t("ds.drop_overlay.drop"), text_size = "$font.size.md", color = "$text.primary" },
 	}, "menu")
 	pill.shadow = nil
 	pill.border = 0
@@ -29,7 +28,7 @@ return function(props: Props): Node
 				pointer_events = "none",
 				rounded = "$radius.xl",
 				bg = "$zeron.drop.ref.wash",
-				border = require("@self/control").RING,
+				border = 2,
 				border_color = "$zeron.drop.ref.edge",
 				ui.row {
 					id = if props.id then `{props.id}-label` else nil,
@@ -37,9 +36,10 @@ return function(props: Props): Node
 					px = "$space.3",
 					py = "$space.1",
 					bg = "$accent",
-					Text {
+					ui.text {
 						props.label or locale.t("ds.drop_overlay.drop"),
-						style = "body_strong",
+						text_size = "$font.size.md",
+						weight = "$font.weight.medium",
 						color = "$accent.text",
 					},
 				},

@@ -1,45 +1,52 @@
--- All set: the real ending (screens/onboarding/done), signed in, in
--- setup's window, with the onboarding state it reads set by the
--- styleguide's fixture (styleguide/fixtures/setup). You're all set shows
--- the same screen at the end of the way through without an account.
-
-local fixture = require("@styleguide/fixtures/setup")
-local done = require("@screens/onboarding/done")
-
-local shown = ui.state("ex_done_shown", "owner")
-
-type Scene = fixture.Scene
-
-local SCENES: { [string]: Scene } = {
-	owner = { step = "done", org = { name = "Halcyon Labs", admin = true }, invited = { "theo@halcyon.dev", "priya@halcyon.dev" } },
-	alone = { step = "done", org = { name = "Halcyon Labs", admin = true } },
-	member = { step = "done", org = { name = "Northwind Robotics", admin = false } },
-	no_org = { step = "done" },
-}
+local ds = require("@ds")
+local kit = require("@demos/example_kit")
 
 return {
 	id = "ex_done",
 	title = "All set",
-	source = "screens/onboarding/done.luau",
-	about = "The real ending of setup, signed in: the organization is ready, what was set up in a few lines (the organization and your place in it, who was invited in this run, that chats sync), and the way into it. Not a numbered step, so no dots. Its states are what the run did: made the organization and invited, made it alone, joined one as a member, or ended in none.",
+	about = "The last step of setup: the organization made, what was set up in three lines, and the way in. After it the window closes and Zeron opens on the organization.",
 	demo = function()
-		return fixture.stage {
-			states = {
-				{ value = "owner", label = "Made, invited" },
-				{ value = "alone", label = "Made, no invites" },
-				{ value = "member", label = "Member" },
-				{ value = "no_org", label = "No organization" },
+		return kit.stage {
+			w = 680,
+			h = 500,
+			kit.step {
+				step = 3,
+				count = 3,
+				continue = { label = "Open Halcyon Labs" },
+				kit.form {
+					wide = true,
+					title = "Halcyon Labs is ready",
+					body = "You're its owner. Here's what was set up.",
+					ds.Settings.Group {
+						ds.Settings.Row {
+							label = "Halcyon Labs",
+							description = "zeron.sh/halcyon-labs",
+							lead = ds.Tile { label = "Halcyon Labs", hue = "violet", size = 32 },
+							badge = ds.Badge { "Owner" },
+						},
+						ds.Settings.Row {
+							label = "2 invites sent",
+							description = "Theo Lindqvist and Priya Raman join as members once they accept.",
+							lead = ds.AvatarStack { people = { { id = "theo", name = "Theo Lindqvist" }, { id = "priya", name = "Priya Raman" } }, size = 24 },
+						},
+						ds.Settings.Row {
+							label = "Chats stay in step",
+							description = "Your chats and agents sync across all your devices.",
+							lead = ui.row {
+								w = 32,
+								h = 32,
+								shrink = 0,
+								items = "center",
+								justify = "center",
+								rounded = "$radius.full",
+								bg = "$zeron.tone.success.wash",
+								color = "$zeron.tone.success.ink",
+								ds.Icon { name = "check-circle", size = 16 },
+							},
+						},
+					},
+				},
 			},
-			state = shown,
-			key = function(): string
-				return shown:get()
-			end,
-			scene = function(): Scene
-				return SCENES[shown:peek()] or SCENES.owner
-			end,
-			screen = function(): Node
-				return done { on_back = fixture.note("on_back: actions.back(), to Your agents.") }
-			end,
 		}
 	end,
 }

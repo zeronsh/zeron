@@ -6,15 +6,11 @@ local ToggleButton = require("@ds/toggle_button")
 local Tabs = require("@ds/tabs")
 local SearchField = require("@ds/search_field")
 local FadeText = require("@ds/fade_text")
-local Text = require("@ds/text")
-local Git = require("@ds/git")
-local ListRow = require("@ds/list_row").ListRow
 local Icon = require("@ds/icon")
 local badge = require("@ds/badge")
 local people = require("@ds/people")
 local comment = require("@ds/comment")
 local toolbar = require("@ds/toolbar")
-local Settings = require("@ds/settings")
 local banner = require("@ds/banner")
 local kit = require("@demos/kit")
 
@@ -23,7 +19,6 @@ local message = ui.state("gt_message", "Add the design system's primitives")
 local view = ui.state("gt_view", "unified")
 local wrap = ui.state("gt_wrap", false)
 local list = ui.state("gt_list", "open")
-local opened = ui.state("gt_opened", 1142)
 local query = ui.state("gt_query", "")
 local draft = ui.state("gt_draft", "")
 local resolved = ui.state("gt_resolved", false)
@@ -40,17 +35,28 @@ local ADA: people.Who = { id = "ada", name = "Ada Lovelace" }
 local GRACE: people.Who = { id = "grace", name = "Grace Hopper" }
 local ALAN: people.Who = { id = "alan", name = "Alan Turing" }
 
--- A staging row: the Git plugin's (ds/git), its box first.
-local function file_row(i: number, f: Git.File): Node
-	return Git.file_row(f, Checkbox {
-		value = function()
-			return staged:get()[i]
-		end,
-		on_change = function(on)
-			staged:set_key(i, on)
-		end,
-		name = f.path,
-	})
+local function file_row(i: number, f: any): Node
+	return ui.row {
+		h = 28,
+		pl = "$space.6",
+		pr = "$space.2",
+		gap = "$space.2",
+		items = "center",
+		rounded = "$radius.md",
+		hover = { bg = "$hover" },
+		Checkbox {
+			value = function()
+				return staged:get()[i]
+			end,
+			on_change = function(on)
+				staged:set_key(i, on)
+			end,
+			name = f.path,
+		},
+		badge.FileStatus { status = f.status },
+		FadeText { f.path, grow = 1, text_size = "$font.size.md", color = if f.status == "deleted" then "$text.tertiary" else "$text.primary" },
+		badge.DiffStat { added = f.add, removed = f.del },
+	}
 end
 
 local function changes(): Node
@@ -91,7 +97,7 @@ local function changes(): Node
 				name = "Stage all",
 			},
 			ui.div { color = "$text.tertiary", Icon { name = "folder", size = 14 } },
-			Text { "ds", style = "body_strong", grow = 1 },
+			ui.text { "ds", grow = 1, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
 			badge.Count {
 				n = function()
 					local n = 0
@@ -131,40 +137,33 @@ local function changes(): Node
 end
 
 local function pr_row(number: number, state: badge.PrState, title: string, who: people.Who, reviewers: { people.Who }, checks: badge.ChecksState, review: badge.ReviewState, ago: number, add: number, del: number): Node
-	return ListRow {
-		label = `#{number} {title}`,
+	return ui.row {
+		w_full = true,
 		h = 56,
-		selected = function()
-			return opened:get() == number
-		end,
-		on_click = function()
-			opened:set(number)
-		end,
-		ui.row {
-			w_full = true,
-			h_full = true,
-			px = "$space.3",
-			gap = "$space.3",
-			items = "center",
-			badge.PullRequest { state = state, number = number },
-			ui.column {
-				grow = 1,
-				min_w = 0,
-				gap = "$zeron.space.hair",
-				FadeText { title, style = "body_strong" },
-				ui.row {
-					gap = "$space.2",
-					items = "center",
-					people.face(who, 14),
-					Text { who.name, style = "caption", tone = "secondary", shrink = 0 },
-					people.Timestamp { at = os.time() - ago, compact = true },
-					badge.DiffStat { added = add, removed = del },
-				},
+		px = "$space.3",
+		gap = "$space.3",
+		items = "center",
+		rounded = "$radius.lg",
+		hover = { bg = "$hover" },
+		cursor = "pointer",
+		badge.PullRequest { state = state, number = number },
+		ui.column {
+			grow = 1,
+			min_w = 0,
+			gap = "$zeron.space.hair",
+			FadeText { title, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
+			ui.row {
+				gap = "$space.2",
+				items = "center",
+				people.face(who, 14),
+				ui.text { who.name, text_size = "$font.size.sm", color = "$text.secondary", shrink = 0 },
+				people.Timestamp { at = os.time() - ago, compact = true },
+				badge.DiffStat { added = add, removed = del },
 			},
-			badge.Checks { state = checks, size = "sm" },
-			badge.Review { state = review, size = "sm" },
-			people.AvatarStack { people = reviewers, size = 18, max = 3 },
 		},
+		badge.Checks { state = checks, size = "sm" },
+		badge.Review { state = review, size = "sm" },
+		people.AvatarStack { people = reviewers, size = 18, max = 3 },
 	}
 end
 
@@ -175,7 +174,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"Changes",
+				"CHANGES",
 				ui.row {
 					gap = "$space.6",
 					items = "start",
@@ -199,7 +198,7 @@ return {
 				}
 			),
 			kit.block(
-				"Pull requests",
+				"PULL REQUESTS",
 				ui.column {
 					w = 760,
 					gap = "$space.3",
@@ -219,7 +218,8 @@ return {
 						ui.div { grow = 1 },
 						SearchField { value = query, size = "sm", placeholder = "Filter", w = 200, shortcut = "cmd+f" },
 					},
-					Settings.Group {
+					ui.column {
+						gap = "$zeron.list.gap",
 						pr_row(1142, "open", "Add the design system's primitives", ME, { ADA, GRACE }, "passing", "approved", 1800, 2480, 61),
 						pr_row(1151, "draft", "Settings pages on the new primitives", ME, {}, "running", "pending", 600, 412, 90),
 						pr_row(1139, "open", "Teach the sidebar to use Badge for its pull requests", ADA, { ME, GRACE, ALAN, { id = "k", name = "Katherine" } }, "failing", "changes", 86400, 18, 44),
@@ -228,7 +228,7 @@ return {
 				}
 			),
 			kit.block(
-				"A review thread, inline",
+				"A REVIEW THREAD, INLINE",
 				ui.column {
 					w = 560,
 					comment.Thread {

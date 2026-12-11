@@ -25,13 +25,7 @@ local MIDDLE = (H + TOP_PAD) / 2
 local LIGHT, LIGHT_FIRST, LIGHT_PITCH = 14, 21, 23
 local TOGGLE_IN, ROW_PAD = 88, 10
 local LIGHTS_GAP, FULL_SCREEN_IN = 16, 12
--- How they slide over: as Zeron's do (`titlebar_tween`, 200 ms, ease out),
--- once the system's animation is over. The window draws no frames while
--- macOS animates it in or out (it shows a picture of the window meanwhile:
--- zgx's frames say "the window stopped presenting" for its 0.35 s going in,
--- and as long coming out), so a slide timed to it is never seen; nothing
--- moves until it's done, then they slide from where they stood.
-local FULL_SCREEN_SLIDE = { duration = motion.STEPS.base, ease = "cubicBezier(0, 0, 0.58, 1)" }
+local FULL_SCREEN_SLIDE = { duration = 200, ease = "cubicBezier(0, 0, 0.58, 1)" }
 
 local function window_state(name: string): State<any>?
 	local window = (ui :: any).window
@@ -137,7 +131,7 @@ local function follow(target: any, at: { [string]: (full: boolean) -> number }, 
 		if held then
 			ui.after(0.05, function()
 				held = false
-				go(now, motion.timed(FULL_SCREEN_SLIDE, "base"))
+				go(now, FULL_SCREEN_SLIDE)
 			end)
 			return
 		end
@@ -239,7 +233,7 @@ local TitleBar = ui.component(function(props: Props): Node
 					w = LIGHT,
 					h = LIGHT,
 					rounded = "$radius.full",
-					bg = `$zeron.lights.{hue}`,
+					bg = `$palette.{hue}.400`,
 				}
 			)
 		end
@@ -262,7 +256,7 @@ local TitleBar = ui.component(function(props: Props): Node
 			return middle() - (if shown() then ISLAND_TO else ISLAND_FROM) / 2
 		end), motion.sidebar),
 		h = island_h,
-		opacity = ui.tween(here, motion.step("slow", "enter")),
+		opacity = ui.tween(here, { duration = 220, ease = "out(3)" }),
 	}
 	island.glass(left_island)
 	table.insert(bar, ui.div(left_island))
@@ -355,15 +349,15 @@ local TitleBar = ui.component(function(props: Props): Node
 					return buttons.y
 				end
 				return middle() - (if on_art:get() == 1 then ISLAND_TO else ISLAND_FROM) / 2
-			end), motion.step("slow", "enter")),
+			end), { duration = 260, ease = "out(3)" }),
 			h = motion.tween(ui.computed(function(): number
 				local buttons = caption()
 				if buttons then
 					return buttons.height
 				end
 				return if on_art:get() == 1 then ISLAND_TO else ISLAND_FROM
-			end), motion.step("slow", "enter")),
-			opacity = ui.tween(on_art, motion.step("slow", "enter")),
+			end), { duration = 260, ease = "out(3)" }),
+			opacity = ui.tween(on_art, { duration = 220, ease = "out(3)" }),
 		}
 		island.glass(actions_island)
 		actions_island.rounded_tl = hung
@@ -387,7 +381,7 @@ local TitleBar = ui.component(function(props: Props): Node
 				end,
 				h = CONTROL,
 				items = "center",
-				gap = "$zeron.island.gap",
+				gap = ui.raw(CONTROL_GAP, "the island's gap between its controls, counted in its width"),
 				pointer_events = "auto",
 				window_drag = true,
 				props.actions,

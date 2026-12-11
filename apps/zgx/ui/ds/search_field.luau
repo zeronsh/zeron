@@ -2,7 +2,6 @@ local Kbd = require("@self/kbd")
 local TextField = require("@self/text_field")
 local control = require("@self/control")
 local locale = require("@self/locale")
-local Text = require("@self/text")
 
 export type Props = {
 	value: State<string>,
@@ -20,11 +19,6 @@ export type Props = {
 	w: number?,
 	w_full: boolean?,
 	grow: number?,
-	-- Out of reach (a value, a state or a function): TextField's, dimmed
-	-- to `$zeron.disabled`, no input.
-	disabled: (boolean | State<boolean> | () -> boolean)?,
-	-- Held in its hover or focused face, for the styleguide (TextField's).
-	pin: ("hover" | "focus")?,
 }
 
 return function(props: Props): Node
@@ -39,14 +33,14 @@ return function(props: Props): Node
 			if props.results
 				then ui.show(function()
 					return value:get() ~= ""
-				end, Text {
+				end, ui.text {
 					function()
 						local n = (props.results :: () -> number)()
 						return locale.s("ds.search_field.results", { n = n, count = tostring(n) })
 					end,
-					style = "footnote",
-					tone = "tertiary",
 					tabular = true,
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
 				})
 				else nil,
 			if props.shortcut
@@ -68,7 +62,6 @@ return function(props: Props): Node
 		size = size,
 		rounded = if props.shape == "pill" then "$radius.full" else nil,
 		quiet = props.quiet,
-		pin = props.pin,
 		pl = props.pl,
 		autofocus = props.autofocus,
 		on_key = props.on_key,
@@ -76,6 +69,5 @@ return function(props: Props): Node
 		w = props.w,
 		w_full = props.w_full,
 		grow = props.grow,
-		disabled = props.disabled :: any,
 	}
 end

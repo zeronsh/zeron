@@ -1,63 +1,4 @@
--- A strip of tabs: the chosen tab's wash, one pill gliding to the tab that
--- takes it (the session tabs' and the panel's), and tabs that reorder by
--- dragging, as Safari's and Arc's do (the panel's).
---
--- Dragged, a tab rises a little (larger, its shadow deeper) and follows the
--- pointer along the strip, held to its line and kept inside it; the others
--- slide aside as its leading edge passes their middle, and let go it
--- settles into its place, which the strip keeps then (`commit`, once). It leaves the strip as
--- it's grabbed: one tab, the lifted one, and where it would land a gap its
--- width. Carried off the strip, the drag is the platform's again (its
--- preview follows the pointer) and the gap closes; brought back, it opens
--- where the tab is held; let go over nothing (or Escape), the tab flies back
--- into its gap. (The pointer is followed through the native drag's moves
--- over the strip: zgx gives Luau no way to start a native drag mid-gesture.)
---
---   TabStrip.Highlight {         the chosen tab's wash: first in the tabs'
---     key, order, width,         row, which is `relative`
---     content, selected,
---     h, rounded, hidden? }
---
---   local strip = TabStrip.new {
---     key = "panel_tab",          -- the payload's field naming a tab of it
---     items = () -> { string },   -- the tabs' ids in order (tracked)
---     width = (id) -> number,     -- a tab's width as laid out (a ref's)
---     content = ref,              -- the row the tabs are in (its width)
---     offset = State<number>,     -- the scroll's offset
---     selected = () -> string?,   -- the chosen tab
---     face = (id) -> Node,        -- what a tab shows, still (made afresh)
---     commit = (id, index) -> (), -- dropped on the strip: its new place
---     on_away = (away) -> (),     -- (optional) carried off the strip, or back
---     h = 28, rounded = "$radius.lg",
---   }
---   strip.order               the ids as the strip shows them: `ui.each` it
---   strip.Frame(scroll)       the scroll, with the lifted tab over it
---   strip.Highlight()         the chosen tab's wash (hidden while it's lifted)
---   strip.zone(props)         the strip's props, with its drop handlers
---   strip.press(e)            a tab's `on_press`: where it was grabbed
---   strip.begin(id)           a tab's `on_drag`, before its payload
---   strip.ended(_, accepted)  a tab's `on_drag_end`
---   strip.preview(id)         a tab's `drag_preview`: shown off the strip
---   strip.opacity(id)         a tab's: gone while it's carried (its gap)
---   strip.busy()              (untracked) a tab carried or settling
---
---   TabStrip.Wash(lit, rounded?)  a tab's hover wash, fading
---   TabStrip.keys(id, list, go, ref_of)   a tab's `on_key`: arrows, Home, End
---
--- The tab itself, as the session tabs and the panel's share it:
---
---   TabStrip.Chip { … }         a tile, a title and an end slot, with the
---                               strip's drag, its keys and a context menu
---   TabStrip.EndSlot { … }      × under the pointer, else what the tab says
---   TabStrip.Face(tile, title)  the same, still (lifted, or a drag's preview)
---   TabStrip.Band { … }         the scroll, its row, the wash and the tabs
-
 local motion = require("@self/motion")
-local control = require("@self/control")
-local Icon = require("@self/icon")
-local IconButton = require("@self/icon_button").IconButton
-local FadeText = require("@self/fade_text")
-local ContextMenu = require("@self/context_menu")
 
 local function id_of(key: string, what: string): string
 	return `{(string.gsub(key, "_", "-"))}-{what}`
@@ -66,7 +7,7 @@ end
 local M = {}
 
 local function gap(): number
-	return (ui.theme.get("zeron.space.hair") :: number)
+	return (ui.theme.get("zeron.space.hair") :: number?) or 2
 end
 
 local function left_in(list: { string }, width: (string) -> number, id: string): number
@@ -80,8 +21,7 @@ local function left_in(list: { string }, width: (string) -> number, id: string):
 	return x
 end
 
--- A tab's hover wash, under its content, fading in and out (`motion.hover`). (The tab is `relative`; this comes first in it.)
-function M.Wash(lit: () -> boolean, rounded: any?): Node
+function M.Wash(lit: () -> boolean): Node
 	local on = ui.computed(function(): number
 		return if lit() then 1 else 0
 	end)
@@ -91,7 +31,7 @@ function M.Wash(lit: () -> boolean, rounded: any?): Node
 		top = 0,
 		right = 0,
 		bottom = 0,
-		rounded = rounded or "$radius.lg",
+		rounded = "$radius.lg",
 		bg = "$hover",
 		pointer_events = "none",
 		opacity = motion.tween(on, motion.hover()),
@@ -172,10 +112,10 @@ function M.Highlight(props: HighlightProps): Node
 			pointer_events = "none",
 			x = motion.spring(ui.computed(function(): number
 				return left_in(props.order(), props.width, chosen())
-			end), motion.SPRINGS.control),
+			end), motion.TAB_SLIDE_SPRING),
 			w = motion.spring(ui.computed(function(): number
 				return props.width(chosen())
-			end), motion.SPRINGS.control),
+			end), motion.TAB_SLIDE_SPRING),
 			opacity = function(): number
 				return if props.hidden and props.hidden() then 0 else 1
 			end,
@@ -562,217 +502,6 @@ function M.new(props: Props)
 	end
 
 	return self
-end
-
--- A strip tab's measures: its height, its end slot, how long its title runs.
-M.CHIP_H, M.SLOT, M.LABEL_MAX = control.SCALE.sm, 20, 160
--- A tab's words and tile, as far in from its ends as the tile is from its top.
-local CHIP_INSET = ui.raw((M.CHIP_H - M.SLOT) / 2, "half of what a tab's height leaves round its tile")
-
-export type EndSlotProps = {
-	hovered: State<boolean>,
-	close: {
-		label: Label,
-		-- (A function: read as the × is made.)
-		tooltip: (string | false | () -> any)?,
-		tooltip_side: ("top" | "bottom")?,
-		on_click: () -> (),
-	},
-	-- What it says away from the pointer ("" or nil: nothing), and how.
-	state: () -> string?,
-	state_node: (which: string) -> Node,
-	-- Its width and height, for a chip that isn't `CHIP_H` tall.
-	size: number?,
-}
-
--- A tab's end: its × under the pointer; else what `state` says.
-function M.EndSlot(p: EndSlotProps): Node
-	local size = p.size or M.SLOT
-	return ui.row {
-		w = size,
-		h = size,
-		shrink = 0,
-		items = "center",
-		justify = "center",
-		ui.presence(function(): string
-			return if p.hovered:get() then "close" else p.state() or ""
-		end, function(which: string): Node
-			if which == "" then
-				return ui.div {}
-			elseif which ~= "close" then
-				return p.state_node(which)
-			end
-			local tip = p.close.tooltip
-			return IconButton {
-				label = p.close.label,
-				tooltip = if type(tip) == "function" then tip() else tip,
-				tooltip_side = p.close.tooltip_side,
-				size = "sm",
-				tone = "quiet",
-				w = size,
-				h = size,
-				rounded = "$radius.sm",
-				on_click = p.close.on_click,
-				Icon { name = "close", size = "xs" },
-			}
-		end, { shrink = 0 }),
-	}
-end
-
--- What a tab shows, still: its tile and title, room kept for its end.
-function M.Face(tile: Node, title: any): Node
-	return ui.row {
-		grow = 1,
-		min_w = 0,
-		h_full = true,
-		pl = CHIP_INSET,
-		pr = CHIP_INSET,
-		gap = "$zeron.space.tight",
-		items = "center",
-		tile,
-		FadeText { title, style = "caption_strong", max_w = M.LABEL_MAX, min_w = 0, grow = 1 },
-	}
-end
-
-export type ChipProps = {
-	id: string,
-	ref: any,
-	label: any,
-	selected: () -> boolean,
-	hovered: State<boolean>,
-	-- Something held over it that it would take: washed as if hovered.
-	held: State<boolean>?,
-	-- The `TabStrip.new` it's in. None: a strip that carries its tabs itself,
-	-- by `extra`'s drag handlers.
-	strip: any?,
-	key: string,
-	tile: Node,
-	title: () -> string,
-	end_slot: Node,
-	on_click: () -> (),
-	on_aux_click: ((e: any) -> ())?,
-	on_key: ((e: any) -> boolean)?,
-	-- What its drag carries.
-	payload: (() -> any)?,
-	menu: { label: Label, items: () -> { any } },
-	-- False: no wash or press of its own, for a strip that fills its tabs
-	-- itself (`extra.bg`).
-	wash: boolean?,
-	-- How long its title runs, and its context menu's ring.
-	label_max: number?,
-	ring: any?,
-	-- Merged into the tab last (a drop target's handlers, a plugin's class).
-	extra: { [string]: any }?,
-}
-
--- A tab of a strip: chosen, it stands on the strip's wash, which glides to
--- it; the others take the hover wash, their ink brightening. Pressed, any
--- darkens. Dragged, it lifts and follows the pointer (`TabStrip.new`).
-function M.Chip(p: ChipProps): Node
-	local strip, id = p.strip, p.key
-	local washed = p.wash ~= false
-	local row: { [any]: any } = {
-		id = p.id,
-		ref = p.ref,
-		role = "tab",
-		label = p.label,
-		selected = p.selected,
-		h = M.CHIP_H,
-		shrink = 0,
-		pl = CHIP_INSET,
-		pr = CHIP_INSET,
-		gap = "$zeron.space.tight",
-		items = "center",
-		rounded = "$radius.lg",
-		cursor = "pointer",
-		relative = true,
-		active = if washed then { bg = "$pressed" } else nil,
-		color = function(): string
-			return if p.selected() or p.hovered:get() then "$text.primary" else "$text.secondary"
-		end,
-		on_hover = function(inside: boolean)
-			p.hovered:set(inside)
-		end,
-		on_click = p.on_click,
-		on_aux_click = p.on_aux_click,
-		focus = if p.on_key then control.ring else nil,
-		on_key = p.on_key,
-		if washed
-			then M.Wash(function(): boolean
-				return (p.hovered:get() or (p.held ~= nil and p.held:get())) and not p.selected()
-			end)
-			else nil,
-		p.tile,
-		FadeText { p.title, style = "caption_strong", max_w = p.label_max or M.LABEL_MAX, min_w = 0 },
-		p.end_slot,
-	}
-	if strip then
-		row.on_press = function(e: any)
-			strip.press(e)
-		end
-		row.on_drag = function(): any
-			strip.begin(id)
-			return (p.payload :: () -> any)()
-		end
-		row.drag_preview = function(): Node
-			return strip.preview(id)
-		end
-		row.on_drag_end = function(payload: any, accepted: boolean)
-			strip.ended(payload, accepted)
-		end
-		row.opacity = function(): number
-			return strip.opacity(id)
-		end
-	end
-	for k, v in p.extra or {} do
-		row[k] = v
-	end
-	return ContextMenu {
-		label = p.menu.label,
-		ring = p.ring or "$radius.lg",
-		shrink = 0,
-		items = p.menu.items,
-		ui.row(row),
-	}
-end
-
-export type BandProps = {
-	strip: any,
-	-- The tabs' row (its width: what `TabStrip.new` reads as `content`).
-	content: any,
-	-- The scroll view's own props (its `offset`, its fades).
-	scroll: { [any]: any },
-	list: any,
-	tab: (item: any, i: number) -> Node,
-	key: (item: any) -> string,
-	-- After the tabs, in the scroll.
-	after: { Node }?,
-}
-
--- A strip's scroll: the row of tabs, the chosen one's wash under them.
-function M.Band(p: BandProps): Node
-	local row: { [any]: any } = {
-		ref = p.content,
-		relative = true,
-		gap = "$zeron.space.hair",
-		items = "center",
-		p.strip.Highlight(),
-		ui.each(p.list, p.tab, {
-			key = p.key,
-			direction = "row",
-			gap = "$zeron.space.hair",
-			animate = motion.tab_slide(),
-		}),
-	}
-	for _, node in p.after or {} do
-		table.insert(row, node)
-	end
-	local scroll = table.clone(p.scroll)
-	scroll.grow = 1
-	scroll.min_w = 0
-	scroll.h = M.CHIP_H
-	table.insert(scroll, ui.row(row))
-	return p.strip.Frame(ui.scroll_x(scroll))
 end
 
 return M

@@ -118,12 +118,6 @@ fn place(ui: &Path, templates: &Path, o: &Official) -> (String, PathBuf) {
     }
 }
 
-/// `o` written into `templates` from `ui` (or brought up to date there):
-/// its id. Files an earlier Zeron wrote that this one doesn't, go (a stale
-/// copy would stand in for the default's own). Its `.base.json` is what
-/// names them as Zeron's, so it's written only once they've gone: an update
-/// cut short still finds the folder its own. Its manifest goes last (a
-/// folder with a manifest is a template).
 pub fn install_one(ui: &Path, templates: &Path, o: &Official) -> Result<String, String> {
     let (id, dir) = place(ui, templates, o);
     let want = wanted(ui, o, &id);
@@ -132,17 +126,16 @@ pub fn install_one(ui: &Path, templates: &Path, o: &Official) -> Result<String, 
     }
     let write = |rel: &str, bytes: &[u8]| live::put(&dir.join(rel), bytes).map_err(|e| format!("Couldn't write {}'s {rel}: {e}", o.name));
     for (rel, bytes) in &want {
-        if rel != MANIFEST && rel != BASE {
+        if rel != MANIFEST {
             write(rel, bytes)?;
         }
     }
+    write(MANIFEST, &want[MANIFEST])?;
     for (rel, path) in contents(&dir).unwrap_or_default() {
         if !want.contains_key(&rel) {
             std::fs::remove_file(path).map_err(|e| format!("Couldn't remove {}'s {rel}: {e}", o.name))?;
         }
     }
-    write(BASE, &want[BASE])?;
-    write(MANIFEST, &want[MANIFEST])?;
     forget(&dir);
     Ok(id)
 }
@@ -293,7 +286,16 @@ mod tests {
         let files = overlay();
         assert_eq!(
             files,
-            ["ds/tokens.luau", "screens/panel/init.luau", "screens/shell/init.luau", "screens/shell/page.luau", "screens/shell/view.luau"],
+            [
+                "ds/sidebar.luau",
+                "ds/tokens.luau",
+                "screens/chat/composer.luau",
+                "screens/chat/lane_tab.luau",
+                "screens/panel/init.luau",
+                "screens/shell/init.luau",
+                "screens/shell/page.luau",
+                "screens/shell/view.luau",
+            ],
             "Zeron v2's files"
         );
         for rel in &files {
@@ -353,60 +355,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(at.join("screens/extra.luau")).unwrap(), "-- an agent's");
     }
 
-    /// An update that takes files out of v2 (they're the default's again):
-    /// the copies an earlier Zeron installed go, or they'd go on standing in
-    /// for the default's, and the folder stays Zeron's, also when the update
-    /// is cut short before they've gone.
-    #[test]
-    fn an_update_takes_what_v2_no_longer_ships_out_of_its_folder() {
-        let t = dir("update");
-        install(&ui(), &t);
-        let at = t.join("zeron-v2");
-        let earlier = |t: &Path| {
-            let mut base: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(t.join("zeron-v2/.base.json")).unwrap()).unwrap();
-            for rel in ["ds/sidebar.luau", "screens/chat/composer.luau", "screens/chat/lane_tab.luau"] {
-                write(t, &format!("zeron-v2/{rel}"), "-- an earlier v2's copy");
-                base.insert(rel.to_string(), "0".to_string());
-            }
-            std::fs::write(t.join("zeron-v2/.base.json"), serde_json::to_vec_pretty(&base).unwrap()).unwrap();
-        };
-        earlier(&t);
-        assert!(verified_at(&ui(), &at).is_none(), "an earlier v2's folder isn't this build's");
-        assert_eq!(install(&ui(), &t), ["zeron-v2"], "still Zeron's folder, at its own id");
-        for rel in ["ds/sidebar.luau", "screens/chat/composer.luau", "screens/chat/lane_tab.luau"] {
-            assert!(!at.join(rel).exists(), "{rel}: a stale copy would shadow the default's");
-        }
-        assert_eq!(verified_at(&ui(), &at), Some(V2));
-        // What the window runs: the default's own for each of them.
-        write(&t, ".zeron/ds/sidebar.luau", "-- the default's");
-        let (want, overlay) = live::plan(&t, "zeron-v2", &Default::default(), false);
-        assert_eq!(want["ds/sidebar.luau"], t.join(".zeron/ds/sidebar.luau"));
-        assert!(!overlay.from_template.contains("ds/sidebar.luau"));
-        // Cut short (a file that can't go yet): its record still names what's
-        // left, so the next launch finishes the job at the same id.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            earlier(&t);
-            let mut base: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(at.join(".base.json")).unwrap()).unwrap();
-            base.insert("old/stuck.luau".to_string(), "0".to_string());
-            std::fs::write(at.join(".base.json"), serde_json::to_vec_pretty(&base).unwrap()).unwrap();
-            write(&at, "old/stuck.luau", "-- an earlier v2's");
-            let old = at.join("old");
-            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let failed = install_one(&ui(), &t, &V2);
-            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert!(failed.is_err());
-            assert!(read_json(&at.join(BASE)).get("old/stuck.luau").is_some(), "its record outlives what it names");
-            assert_eq!(install(&ui(), &t), ["zeron-v2"]);
-            assert!(!at.join("old/stuck.luau").exists());
-            assert_eq!(verified_at(&ui(), &at), Some(V2));
-        }
-    }
-
-    /// R18, as for the retired theme templates: a folder that says it's
-    /// Zeron's (an imported package's, one written by hand) is never
-    /// listed or trusted as Zeron's unless it's this build's, byte for byte.
     #[test]
     fn a_folder_posing_as_zeron_v2_is_never_zeron_s() {
         let t = dir("posing");

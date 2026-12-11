@@ -25,7 +25,6 @@ local Draw = require("@self/orch_scratchpad_draw")
 local material = require("@self/material")
 local locale = require("@self/locale")
 local status = require("@self/status")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -67,14 +66,14 @@ function M.Status(): Node
 	local function word(): string
 		return Sync.state({ text, shapes })
 	end
-	return Text {
+	return ui.text {
 		function(): string
 			return locale.s(`ds.orch.scratchpad.{word()}`)
 		end,
 		class = "orch-scratchpad-status",
 		tabular = true,
 		shrink = 0,
-		style = "footnote",
+		text_size = "$font.size.xs",
 		color = function(): string
 			return if word() == "failed" then "$zeron.status.failed" else "$text.tertiary"
 		end,
@@ -100,14 +99,14 @@ end
 local function Notice(props: Props): Node
 	return ui.show(function(): boolean
 		return missing(props) ~= nil
-	end, Text {
+	end, ui.text {
 		function(): string
 			return locale.s(if missing(props) == "app" then "ds.orch.scratchpad.needs_app" else "ds.orch.scratchpad.needs_engine")
 		end,
 		id = "scratchpad-notice",
 		class = "orch-scratchpad-notice",
 		w_full = true,
-		style = "caption",
+		text_size = "$font.size.sm",
 		color = "$zeron.status.failed",
 	})
 end
@@ -202,14 +201,14 @@ local function History(props: Props): Node
 				return i == 1
 			end,
 			trail = {
-				Text {
+				ui.text {
 					function(): string
 						local v = r:get()
 						return `{by_word(v.by)}  {status.ago(status.since(v.edited_at or v.at or 0))}`
 					end,
 					shrink = 0,
 					tabular = true,
-					style = "footnote",
+					text_size = "$font.size.xs",
 					color = "$text.tertiary",
 				},
 			},
@@ -256,11 +255,11 @@ local function History(props: Props): Node
 					heading = locale.t("ds.orch.scratchpad.history"),
 					ui.show(function(): boolean
 						return #list:get() == 0
-					end, Text {
+					end, ui.text {
 						locale.t("ds.orch.scratchpad.no_history"),
 						px = "$space.2",
 						py = "$space.1",
-						style = "caption",
+						text_size = "$font.size.sm",
 						color = "$text.tertiary",
 					}),
 					ui.each(list, row, { key = function(r: any): string
@@ -338,7 +337,7 @@ local function Notes(props: Props, h: any, grow: number?): Node
 		w_full = true,
 		h_full = true,
 		p = "$space.3",
-		bg = "transparent",
+		bg = "#00000000",
 		rounded = "$radius.lg",
 		border = 0,
 		focus = { border = 0 },
@@ -358,7 +357,7 @@ local function Notes(props: Props, h: any, grow: number?): Node
 			p = "$space.4",
 			ui.show(function(): boolean
 				return reading:get() == ""
-			end, Text { locale.t("ds.orch.scratchpad.empty"), style = "caption", color = "$text.tertiary" }),
+			end, ui.text { locale.t("ds.orch.scratchpad.empty"), text_size = "$font.size.sm", color = "$text.tertiary" }),
 			Markdown {
 				text = function(): string
 					return reading:get()

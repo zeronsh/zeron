@@ -48,8 +48,7 @@ end
 local function local_checkout(app: any)
 	app:command("go_home")
 	settle(app)
-	pick(app, "Checkout", "Local checkout")
-	-- (A chat shown between, so the next new chat is an arrival.)
+	pick(app, "Checkout", "Local checkout Work in")
 	app:command("go_s2")
 	settle(app)
 end
@@ -180,7 +179,7 @@ test("a new chat that will run on another device starts nothing early", function
 	app:command("go_home")
 	settle(app)
 	pick(app, "Device", "Build box")
-	pick(app, "Checkout", "Local checkout")
+	pick(app, "Checkout", "Local checkout Work in")
 	app:type(BOX, "On the box")
 	settle(app)
 	expect(calls(app)).to_contain("refs:/srv/borealis:box")

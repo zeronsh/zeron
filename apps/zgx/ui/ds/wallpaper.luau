@@ -1,41 +1,3 @@
--- A new chat's wallpaper, as Zeron's: whatever stands in it (a picture of
--- your own, or what a plugin draws there) under one of Zeron's effects,
--- drawn over it as one picture (dither, ASCII, halftone, scanlines), faded
--- from the top, full, to nothing at its foot. The main window's new chat
--- draws it in its page's card; the gallery's App shell shows it (and every
--- effect).
---
---   Wallpaper {
---   	effect = state,              "none" | "dither" | "ascii" | "halftone" | "scanlines"
---   	shown = fn,                  whether it shows (a new chat's; a session has none)
---   	key = fn,                    what stands in it now ("" nothing), and
---   	content = function(key) … end   builds that, filling the art's box
---   	picture = fn,                the picture standing there (its grid, for the effects)
---   	width = state, beside = fn,  where the window is (below)
---   	provide = { … },             what its content reads (`ui.use_context`)
---   }
---
--- The art holds still in the window as its box moves under it: it's laid
--- `width` wide (the window's) from the box's right edge, moved right by
--- `beside` (what stands between the box and the window's right, a panel),
--- and the box shows what of it falls inside. A sidebar or a panel sliding
--- only moves the box's edges: the art, its effect and the effect's grid
--- (the picture's own pixels) stay where they are. A window resized lays
--- the art out again, covering it (zgx's `fit`), with no script when
--- `width` is a state.
--- Changing what stands in it, or the effect, crossfades (an effect is its
--- layer's shader, given as it is made); `intensity`, `density` and `faded`
--- change in place.
---
--- `Picture { src, w, h, x, y, zoom }` is a picture laid in it as Zeron lays
--- its new-thread background: covering the box, `zoom` times that (1 to 4),
--- the overflow cut at `x`, `y` (0 to 1: from the left or top edge, 0.5
--- centred). `w`, `h` are its size in pixels.
---
--- `follow(box, px, py)` is the props a page puts on its box so what
--- stands in it can follow the pointer (`px`, `py`, 0 to 1, 0.5 at rest).
-
-local motion = require("@self/motion")
 local effects = require("@self/effects")
 
 local M = {}
@@ -207,13 +169,8 @@ function M.Wallpaper(props: Props): Node
 			top = 0,
 			bottom = 0,
 			pointer_events = "none",
-			-- The new art fades in as itself (the box the effect already draws
-			-- through, not a box of its own inside it) over the old leaving.
-			-- The old holds on as the new comes (an ease in against the new's
-			-- ease out), so the two together never let the card show between:
-			-- both easing out dimmed the art by a fifth mid-way.
-			enter = motion.transition({ opacity = { 0, 1 }, duration = FADE, ease = motion.CURVES.enter }),
-			exit = motion.transition({ opacity = 0, duration = FADE, ease = "in(3)" }),
+			enter = { opacity = { 0, 1 }, duration = FADE, ease = "out(3)" },
+			exit = { opacity = 0, duration = FADE, ease = "in(3)" },
 		}),
 	}
 end

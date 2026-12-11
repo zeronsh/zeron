@@ -6,7 +6,6 @@
 
 local ds = require("@ds")
 local material = require("@ds/material")
-local control = require("@ds/control")
 local FadeText = require("@ds/fade_text")
 local Menu = require("@ds/menu")
 
@@ -32,10 +31,11 @@ function M.State(props: { word: () -> string, tone: () -> Tone, class: string? }
 				return `$zeron.tone.{props.tone()}.ink`
 			end,
 		},
-		ds.Text {
+		ui.text {
 			props.word,
-			style = "caption",
-			tone = "secondary",
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
+			color = "$text.secondary",
 		},
 	}
 end
@@ -106,7 +106,7 @@ function M.Row(props: RowProps): Node
 		w_full = true,
 		shrink = 0,
 		cursor = "pointer",
-		focus = control.ring_inset,
+		focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = -2 },
 		on_click = props.on_open,
 		on_focus = props.on_focus,
 		ds.Surface {
@@ -129,28 +129,32 @@ function M.Row(props: RowProps): Node
 				gap = "$zeron.space.hair",
 				FadeText {
 					props.name,
-					style = "body_strong",
-					tone = "primary",
 					w_full = true,
 					min_w = 0,
+					text_size = "$font.size.md",
+					line_height = "$font.line.md",
+					weight = "$font.weight.medium",
+					color = "$text.primary",
 				},
 				FadeText {
 					props.line,
-					style = "caption",
-					tone = "tertiary",
 					w_full = true,
 					min_w = 0,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					color = "$text.tertiary",
 				},
 			},
 			if props.where
 				then FadeText {
 					props.where,
-					style = "caption",
-					tone = "secondary",
 					class = "capability-where",
 					basis = 0,
 					grow = 2,
 					min_w = 0,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					color = "$text.secondary",
 				}
 				else nil,
 			if props.state then ui.row { basis = 0, grow = 2, min_w = 0, items = "center", props.state } else nil,
@@ -231,19 +235,22 @@ function M.Group(props: {
 			px = "$space.1",
 			gap = "$space.2",
 			items = "center",
-			ds.Text {
-				props.title :: any,
-				style = "label",
-				tone = "tertiary",
+			ui.text {
+				props.title,
+				text_size = "$font.size.xs",
+				line_height = "$font.line.xs",
+				weight = "$font.weight.medium",
+				color = "$text.tertiary",
 			},
 			if props.count
-				then ds.Text {
+				then ui.text {
 					function(): string
 						return tostring((props.count :: () -> number)())
 					end,
-					style = "footnote",
-					tone = "tertiary",
 					tabular = true,
+					text_size = "$font.size.xs",
+					line_height = "$font.line.xs",
+					color = "$text.tertiary",
 				}
 				else nil,
 		},
@@ -251,7 +258,7 @@ function M.Group(props: {
 			w_full = true,
 			rounded = "$radius.xl",
 			bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
-			border = control.HAIRLINE,
+			border = 1,
 			border_color = "$zeron.settings.edge",
 			overflow = "hidden",
 			table.unpack(rows),
@@ -268,9 +275,7 @@ function M.Each<T>(list: any, key: (item: T) -> string, row: (now: State<T>) -> 
 			ui.show(function(): boolean
 				local first = list:get()[1]
 				return first ~= nil and key(first) ~= key(item)
-			end, function(): Node
-				return ds.Settings.Rule()
-			end),
+			end, ds.Settings.Rule),
 			row(now),
 		}
 	end, { key = key, w_full = true })
@@ -387,12 +392,12 @@ function M.Page(props: { back: Message, on_back: () -> (), name: string?, [numbe
 					end,
 				}),
 				color = "$text.tertiary",
-				hover = control.INK_UP,
+				hover = { color = "$text.primary" },
 				focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = 2 },
 				rounded = "$radius.sm",
 				on_click = props.on_back,
-				ds.Icon { name = "alt-arrow-left", size = "sm" },
-				ds.Text { props.back :: any, style = "caption", tone = "inherit" },
+				ds.Icon { name = "alt-arrow-left", size = 14 },
+				ui.text { props.back, text_size = "$font.size.sm", line_height = "$font.line.sm" },
 			},
 			table.unpack(body),
 		},
@@ -414,17 +419,21 @@ function M.Head(props: { lead: Node, name: () -> string, line: () -> string, sta
 				grow = 1,
 				min_w = 0,
 				gap = "$space.1",
-				ds.Text {
+				ui.text {
 					props.name,
-					style = "headline",
 					heading = 1,
+					text_size = "$font.size.xl",
+					line_height = "$font.line.xl",
+					weight = "$font.weight.semibold",
+					color = "$text.primary",
 					wrap = true,
 					selectable = true,
 				},
-				ds.Text {
+				ui.text {
 					props.line,
-					style = "body",
-					tone = "secondary",
+					text_size = "$font.size.md",
+					line_height = "$font.line.md",
+					color = "$text.secondary",
 					wrap = true,
 					selectable = true,
 				},
@@ -443,14 +452,15 @@ function M.Fact(props: { label: Message | () -> string, value: () -> string, mon
 		py = "$space.3",
 		gap = "$space.4",
 		items = "start",
-		ds.Text {
-			props.label :: any,
-			style = "body",
-			tone = "secondary",
+		ui.text {
+			props.label,
 			shrink = 0,
 			basis = 0,
 			grow = 1,
 			min_w = 0,
+			text_size = "$font.size.md",
+			line_height = "$font.line.md",
+			color = "$text.secondary",
 		},
 		ui.text {
 			props.value,
@@ -488,7 +498,7 @@ function M.Section(props: {
 			w_full = true,
 			rounded = "$radius.xl",
 			bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
-			border = control.HAIRLINE,
+			border = 1,
 			border_color = "$zeron.settings.edge",
 			overflow = "hidden",
 			table.unpack(rows),

@@ -1,25 +1,3 @@
--- A change, as Zeron's git pages draw one: a pull request's header and its
--- tabs, a list of changed files, a diff of one file (with a + on any line
--- to comment there, and what stands under a line: a thread, a comment
--- being written), its checks folded to a line, and what happened to it in
--- order (the activity). The Git and GitHub plugins draw from here, with
--- data of their own: nothing here
--- knows a pull request, a person or a line until it is given one.
---
---   local git = require("@ds/git")
---   git.header({ state = "open", number = 1142, title = "…", author = who, branch = "x", base = "main", added = 3, removed = 1 }, narrow)
---   git.diff({ path = "a.rs", status = "modified", add = 1, del = 1 }, lines, { on_comment = … })
---   git.checks_block { list = checks, open = state }
---   git.activity(events, { branch = "x", base = "main" })
---
--- The vocabulary is Zeron's (pull_requests.rs row_status: Draft, Open,
--- Approved, Changes requested, Merge conflicts; Checks · n). Every piece has
--- two widths, the window's and a side pane's (`narrow`): Zeron's right pane
--- is 360 at its narrowest (settings.rs RIGHT_PANE_MIN), and the narrow
--- layout holds there: the header stacks, the tabs' badges drop under them,
--- the diff keeps one column of line numbers.
-
-local motion = require("@self/motion")
 local Badge = require("@self/badge")
 local material = require("@self/material")
 local Icon = require("@self/icon")
@@ -37,23 +15,16 @@ local locale = require("@self/locale")
 local Syntax = require("@self/syntax")
 local lex = require("@self/syntax/lex")
 
--- The bar on a commented line, the checks' summary row, a commit's short
--- sha, and a location chip under the pointer.
-local COMMENT_BAR = 2
-local CHECKS_ROW = 60
-local SHA_W = 60
-local WHERE_HOVER = 0.8
-
 local M = {}
 
 M.RADIUS = "$radius.xl"
 M.EDGE = 1
 function M.text_inset(): number
-	return ((ui.theme.get("space.3") :: number)) + M.EDGE
+	return ((ui.theme.get("space.3") :: number?) or 12) + M.EDGE
 end
 M.HEAD_END, M.HEAD_GAP = "$space.2", "$space.1"
 function M.end_inset(): number
-	return ((ui.theme.get("space.2") :: number)) + M.EDGE
+	return ((ui.theme.get("space.2") :: number?) or 8) + M.EDGE
 end
 
 function M.glyph(inside: any, tone: string?, size: number?): Node
@@ -67,12 +38,12 @@ function M.glyph(inside: any, tone: string?, size: number?): Node
 		rounded = "$radius.full",
 		bg = if tone then `$zeron.tone.{tone}.wash` else "$zeron.secondary.bg",
 		color = if tone then `$zeron.tone.{tone}.ink` else "$text.secondary",
-		if type(inside) == "string" then Icon { name = inside :: any, size = if d >= 32 then "md" else "sm" } else inside,
+		if type(inside) == "string" then Icon { name = inside :: any, size = if d >= 32 then 16 else 14 } else inside,
 	}
 end
 
 local function quiet(text: string): Node
-	return Text { text, style = "caption", tone = "tertiary", literal = true }
+	return ui.text { text, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" }
 end
 
 export type Header = {
@@ -162,13 +133,7 @@ end
 
 export type File = { path: string, status: string, add: number, del: number }
 
--- A changed file, as a list row: its status letter, its path (fading if
--- long; `label` in its place, a file's own name under its folder's
--- header), what it adds and takes; `check` puts a staging box before it.
--- `opts`: its height and side room, when it stands inset in a list (the
--- Changes list's: a 30-point row, its words on the card's column), and
--- `before_stat`, what stands just before its counts.
-function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, px: any?, before_stat: Node? }?): Node
+function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, px: any? }?): Node
 	return ui.row {
 		w_full = true,
 		h = (opts and opts.h) or 36,
@@ -179,44 +144,49 @@ function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, p
 		Badge.FileStatus { status = f.status :: any },
 		FadeText {
 			label or f.path,
-			style = "body",
 			grow = 1,
+			text_size = "$font.size.md",
 			color = if f.status == "deleted" then "$text.tertiary" else "$text.primary",
 		},
-		opts and opts.before_stat,
 		Badge.DiffStat { added = f.add, removed = f.del },
 	}
 end
 
--- A checkbox's room, in a row that has none (a file in conflict).
-function M.no_check(): Node
-	return ui.div { w = control.ICON.md, h = control.ICON.md, shrink = 0 }
-end
-
--- A card of rows with a title row over them, as the settings' groups are
--- built, for lists that aren't settings: files, checks. `faded(i)` says
--- the hairline over row `i` is not drawn (a ringed row keeps the lines
--- next to it from crowding its ring); its room stays, so nothing moves.
 function M.card(head: Node?, rows: { Node }, faded: ((i: number) -> boolean)?): Node
-	local items: { [any]: any } = { shrink = 1 }
+	local items: { any } = {}
 	if head then
 		table.insert(items, head)
 	end
-	for _, r in rows do
+	for i, r in rows do
+		if i > 1 or head then
+			table.insert(items, ui.div {
+				h = 1,
+				w_full = true,
+				shrink = 0,
+				bg = "$zeron.settings.rule",
+				aria_hidden = true,
+				opacity = if faded
+					then function(): number
+						return if faded(i) then 0 else 1
+					end
+					else nil,
+			})
+		end
 		table.insert(items, r)
 	end
-	if faded then
-		-- (The group counts its children, the head among them.)
-		local before = if head then 1 else 0
-		items.faded = function(at: number): boolean
-			return faded(at - before)
-		end
-	end
-	return Settings.Group(items :: any)
+	return ui.column {
+		w_full = true,
+		rounded = M.RADIUS,
+		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
+		border = M.EDGE,
+		border_color = "$zeron.settings.edge",
+		overflow = "hidden",
+		table.unpack(items),
+	}
 end
 
 function M.rule(): Node
-	return layout.Divider { ink = "$zeron.settings.rule" }
+	return ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true }
 end
 
 export type FrameProps = { id: string?, fill: boolean?, padded: boolean?, [number]: Child }
@@ -231,9 +201,10 @@ function M.frame(props: FrameProps): Node
 		w_full = true,
 		h_full = if props.fill then true else nil,
 		min_h = if props.fill then 0 else nil,
-		p = if props.padded then "$space.4" else nil,
+		px = if props.padded then "$space.4" else nil,
+		py = if props.padded then "$space.3" else nil,
 		rounded = M.RADIUS,
-		bg = material.card(),
+		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
 		border = M.EDGE,
 		border_color = "$zeron.settings.edge",
 		overflow = "hidden",
@@ -254,8 +225,7 @@ function M.chevron(angle: () -> number, size: number?, duration: number?): Node
 			return
 		end
 		last = now
-		local animate: any = anime.animate
-		animate(box, motion.params({ rotate = { if now then 90 else -90, 0 }, duration = duration or motion.STEPS.base, ease = "outQuart" } :: any))
+		anime.animate(box, { rotate = { if now then 90 else -90, 0 }, duration = duration or 160, ease = "outQuart" })
 	end)
 	return ui.div {
 		ref = box,
@@ -469,11 +439,7 @@ function M.pairs(lines: { Line }): { Pair }
 	return out
 end
 
--- The gutter: the +'s own slot first (the design system's, so nothing
--- moves as it shows), the line numbers (36 each, room for four figures)
--- and the sign (16). Its width is where the code's text starts, and so
--- where a block under a line starts its words.
-local NUM, SIGN = 36, control.ICON.md
+local NUM, SIGN = 36, 16
 function M.gutter(narrow: boolean?): number
 	return Inline.SLOT + (if narrow then NUM else NUM * 2) + SIGN
 end
@@ -520,7 +486,7 @@ local function mark_of(mark: (() -> string?)?): Node?
 			return if mark() then 1 else 0
 		end,
 		bg = function(): string
-			return if mark() == "lit" then "$zeron.diff.comment_wash" else "transparent"
+			return if mark() == "lit" then "$zeron.diff.comment_wash" else "#00000000"
 		end,
 		ui.div {
 			class = "diff-mark-bar",
@@ -528,7 +494,7 @@ local function mark_of(mark: (() -> string?)?): Node?
 			left = 0,
 			top = 0,
 			bottom = 0,
-			w = COMMENT_BAR,
+			w = ui.raw(2, "a comment's bar at the line's start"),
 			bg = "$accent",
 			opacity = function(): number
 				return if mark() == "lit" then 1 else 0.55
@@ -586,17 +552,12 @@ local DiffLine = ui.component(function(props: { line: Line, narrow: boolean?, on
 	}
 	local numbers: { Node } = { ui.div(slot) }
 	if props.narrow then
-		table.insert(numbers, Text { tostring(l.new or l.old or ""), style = "mono_small", tone = "tertiary", w = NUM, shrink = 0, align = "right", tabular = true })
+		table.insert(numbers, ui.text { tostring(l.new or l.old or ""), w = NUM, shrink = 0, align = "right", font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary", tabular = true })
 	else
-		table.insert(numbers, Text { if l.old then tostring(l.old) else "", style = "mono_small", tone = "tertiary", w = NUM, shrink = 0, align = "right", tabular = true })
-		table.insert(numbers, Text { if l.new then tostring(l.new) else "", style = "mono_small", tone = "tertiary", w = NUM, shrink = 0, align = "right", tabular = true })
+		table.insert(numbers, ui.text { if l.old then tostring(l.old) else "", w = NUM, shrink = 0, align = "right", font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary", tabular = true })
+		table.insert(numbers, ui.text { if l.new then tostring(l.new) else "", w = NUM, shrink = 0, align = "right", font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary", tabular = true })
 	end
-	table.insert(numbers, Text { if l.kind == " " then "" else l.kind, style = "mono", w = SIGN, shrink = 0, align = "center", color = ink })
-	-- (The children as one list, unpacked last: an unpacked list in the
-	-- middle of a table gives only its first item.) The text is never cut:
-	-- the diff scrolls sideways, as the app's does (long-line wrapping is a
-	-- toolbar choice there), so a long line can be read to its end. Its
-	-- label is the line as a diff writes it, sign first.
+	table.insert(numbers, ui.text { if l.kind == " " then "" else l.kind, w = SIGN, shrink = 0, align = "center", font = "$font.mono", text_size = "$font.size.sm", color = ink })
 	local kids: { Node } = numbers
 	table.insert(kids, code(l, props.runs, props.wrap))
 	local mark = mark_of(props.mark)
@@ -610,7 +571,7 @@ local DiffLine = ui.component(function(props: { line: Line, narrow: boolean?, on
 		h = if props.wrap then nil else M.LINE_H,
 		min_h = if props.wrap then M.LINE_H else nil,
 		items = if props.wrap then "start" else "center",
-		py = if props.wrap then "$zeron.space.hair" else nil,
+		py = if props.wrap then ui.raw(2, "a wrapped line's text on the line's own baseline") else nil,
 		relative = true,
 		bg = wash,
 		on_hover = if props.on_comment
@@ -638,9 +599,9 @@ function M.hunk_row(l: Line): Node
 		gap = "$space.3",
 		items = "center",
 		bg = "$zeron.secondary.bg",
-		Text { ranges or l.text, style = "mono_small", tone = "tertiary", literal = true, shrink = 0 },
+		ui.text { ranges or l.text, literal = true, shrink = 0, font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary" },
 		if context and context ~= ""
-			then Text { context, style = "mono_small", tone = "secondary", literal = true, shrink = 0 }
+			then ui.text { context, literal = true, shrink = 0, font = "$font.mono", text_size = "$font.size.xs", color = "$text.secondary" }
 			else nil,
 	}
 end
@@ -668,12 +629,12 @@ local function half(l: Line?, side: string, runs_of: { Run }?, wrap: boolean?, s
 		min_h = M.LINE_H,
 		h_full = true,
 		items = if wrap then "start" else "center",
-		py = if wrap then "$zeron.space.hair" else nil,
+		py = if wrap then ui.raw(2, "a wrapped line's text on the line's own baseline") else nil,
 		overflow = "hidden",
 		bg = wash,
 		slot,
-		Text { if n then tostring(n) else "", style = "mono_small", tone = "tertiary", w = NUM, shrink = 0, align = "right", tabular = true },
-		Text { if kind == " " then "" else kind, style = "mono", w = SIGN, shrink = 0, align = "center", color = ink },
+		ui.text { if n then tostring(n) else "", w = NUM, shrink = 0, align = "right", font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary", tabular = true },
+		ui.text { if kind == " " then "" else kind, w = SIGN, shrink = 0, align = "center", font = "$font.mono", text_size = "$font.size.sm", color = ink },
 		code(l, runs_of, wrap),
 	}
 end
@@ -716,7 +677,7 @@ local SplitLine = ui.component(function(props: { pair: Pair, left_runs: { Run }?
 			end
 			else nil,
 		half(p.left, "left", props.left_runs, props.wrap, ui.div { w = Inline.SLOT, shrink = 0 }),
-		ui.div { w = control.HAIRLINE, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true },
+		ui.div { w = 1, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true },
 		half(r, "right", props.right_runs, props.wrap, slot),
 		mark_of(props.mark),
 	}
@@ -743,13 +704,13 @@ export type Diff = {
 function M.diff_head(f: File, actions: Node?): Node
 	return ui.row {
 		w_full = true,
-		h = control.SCALE.lg,
+		h = 40,
 		shrink = 0,
 		px = "$space.3",
 		gap = "$space.2",
 		items = "center",
 		Badge.FileStatus { status = f.status :: any },
-		FadeText { f.path, style = "body", grow = 1, color = "$text.primary" },
+		FadeText { f.path, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
 		Badge.DiffStat { added = f.add, removed = f.del },
 		actions,
 	}
@@ -901,17 +862,14 @@ function M.checks_block(o: ChecksBlock): Node
 	else
 		lead = M.glyph("check-circle", "success")
 	end
-	-- (Its ring on the card's corner, which would clip a square one.)
-	local focus_ring = table.clone(control.ring_inset) :: any
-	focus_ring.rounded = control.nested(M.RADIUS, M.EDGE)
 	local rows: { Node } = {}
 	for _, c in o.list do
-		table.insert(rows, M.rule())
+		table.insert(rows, ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true })
 		table.insert(rows, check_row(c))
 	end
 	if #o.list == 0 and o.empty then
-		table.insert(rows, M.rule())
-		table.insert(rows, ui.div { w_full = true, px = "$space.4", py = "$space.3", Text { o.empty, style = "caption", tone = "secondary", wrap = true } })
+		table.insert(rows, ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true })
+		table.insert(rows, ui.div { w_full = true, px = "$space.4", py = "$space.3", ui.text { o.empty, wrap = true, text_size = "$font.size.sm", color = "$text.secondary" } })
 	end
 	if o.log then
 		table.insert(rows, ui.div { w_full = true, px = "$space.4", pb = "$space.4", o.log })
@@ -923,15 +881,15 @@ function M.checks_block(o: ChecksBlock): Node
 			else locale.t("ds.git.checks_label", { summary = summary }),
 		expanded = open,
 		w_full = true,
-		h = CHECKS_ROW,
+		h = 60,
 		px = "$space.4",
 		gap = "$space.3",
 		items = "center",
 		cursor = "pointer",
-		bg = "transparent",
-		hover = control.wash(),
-		active = { bg = "transparent" },
-		focus = focus_ring,
+		bg = "#00000000",
+		hover = { bg = "$hover" },
+		active = { bg = "#00000000" },
+		focus = { border = 0 },
 		on_click = function()
 			open:set(not open:peek())
 		end,
@@ -941,15 +899,13 @@ function M.checks_block(o: ChecksBlock): Node
 			min_w = 0,
 			items = "start",
 			gap = "$zeron.space.hair",
-			Text { locale.t("ds.git.checks"), style = "body_strong" },
-			-- One line, how they stand and what to know, fading at its end
-			-- where it runs long (never wrapping); the outcome is the glyph's
-			-- to say, so the words stay quiet.
+			ui.text { locale.t("ds.git.checks"), text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary" },
 			FadeText {
 				if called then `{summary} · {called}` else summary,
-				style = "caption",
 				literal = true,
 				w_full = true,
+				text_size = "$font.size.sm",
+				line_height = "$font.line.sm",
 				color = "$text.secondary",
 			},
 		},
@@ -963,14 +919,14 @@ function M.checks_block(o: ChecksBlock): Node
 		overflow = "hidden",
 		layout = "height",
 		layout_clip = true,
-		layout_duration = motion.d("base"),
+		layout_duration = 200,
 		layout_ease = "outQuart",
 		ui.show(open, ui.column { w_full = true, table.unpack(rows) }),
 	}
 	return ui.column {
 		w_full = true,
 		rounded = M.RADIUS,
-		bg = material.card(),
+		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
 		border = M.EDGE,
 		border_color = "$zeron.settings.edge",
 		overflow = "hidden",
@@ -1012,7 +968,7 @@ export type Event = {
 
 export type ActivityOpts = { branch: string?, base: string? }
 
-local LEAD = control.SCALE.xs
+local LEAD = 24
 
 local function line(e: Event, what: string | Message, extra: Node?): Node
 	return ui.row {
@@ -1022,7 +978,7 @@ local function line(e: Event, what: string | Message, extra: Node?): Node
 		items = "center",
 		flex_wrap = true,
 		if e.who then people.name(e.who, "$font.size.sm") else nil,
-		Text { what, style = "caption", tone = "secondary", literal = true },
+		ui.text { what, literal = true, text_size = "$font.size.sm", color = "$text.secondary" },
 		extra,
 		people.Timestamp { at = e.at, size = "sm", tone = "tertiary" },
 	}
@@ -1036,14 +992,14 @@ local function note(...: Node): Node
 		gap = "$space.1",
 		rounded = "$radius.lg",
 		bg = material.pick("$zeron.settings.note", "$zeron.settings.card"),
-		border = control.HAIRLINE,
+		border = 1,
 		border_color = "$zeron.settings.edge",
 		...,
 	}
 end
 
 local function said(e: Event): Node
-	return note(e.content or Text { e.body or "", style = "caption", literal = true, wrap = true })
+	return note(e.content or ui.text { e.body or "", literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.primary", wrap = true })
 end
 
 local function where_chip(e: Event): Node
@@ -1058,7 +1014,7 @@ local function where_chip(e: Event): Node
 		cursor = "pointer",
 		shrink = 0,
 		rounded = "$radius.sm",
-		hover = { opacity = WHERE_HOVER },
+		hover = { opacity = 0.8 },
 		focus = control.ring,
 		on_click = e.on_where,
 		chip,
@@ -1077,8 +1033,8 @@ local function event(e: Event, last: boolean, o: ActivityOpts): Node
 				w_full = true,
 				gap = "$space.2",
 				items = "center",
-				Text { c.sha, style = "mono_small", tone = "tertiary", literal = true, w = SHA_W, shrink = 0 },
-				FadeText { c.subject, style = "caption", grow = 1, color = "$text.primary" },
+				ui.text { c.sha, literal = true, w = 60, shrink = 0, font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary" },
+				FadeText { c.subject, grow = 1, text_size = "$font.size.sm", color = "$text.primary" },
 			})
 		end
 		body = ui.column {
@@ -1161,7 +1117,7 @@ function M.activity(events: { Event }, opts: ActivityOpts?): Node
 			left = LEAD / 2 - 0.5,
 			top = LEAD / 2,
 			bottom = LEAD / 2,
-			w = control.HAIRLINE,
+			w = 1,
 			bg = "$zeron.settings.rule",
 			pointer_events = "none",
 			aria_hidden = true,

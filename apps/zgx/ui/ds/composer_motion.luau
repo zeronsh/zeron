@@ -1,9 +1,6 @@
 local Layout = require("@ds/composer_layout")
 local M = {}
 
--- How long after its width moves the pill still follows it at once.
-local AFTER_WIDTH_MS = 400
-
 local function mix(a: number, b: number, p: number): number
 	return a + (b - a) * p
 end
@@ -187,7 +184,7 @@ local function is_single_line_growth(shown: Layout.Geometry, next: Layout.Geomet
 	return delta > 0 and delta <= math.max(1, next.line_height) * 1.5 + 0.01
 end
 
-function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, settlement: ReadOnlyState<{ revision: number, status: string }>?, width: ReadOnlyState<number>?, written: ReadOnlyState<any>?)
+function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, settlement: ReadOnlyState<{ revision: number, status: string }>?)
 	local motion = require("@self/motion")
 	local initial = target:peek()
 	local origin = ui.use_state(initial)
@@ -202,41 +199,6 @@ function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, set
 	local snap_seen = if snap then snap:peek() else nil
 	local settling = ui.use_state(false)
 	local cancel_ack: (() -> ())? = nil
-	-- Its width just moved (a column gliding beside it, the window resized):
-	-- its lines rewrap at once, so its height follows them. What's written,
-	-- or sent, just before still eases it.
-	local width_seen = if width then width:peek() else 0
-	local written_seen = if written then written:peek() else nil
-	local width_until, written_until = 0, 0
-	local function width_moving(): boolean
-		if width then
-			local w = width:peek()
-			-- (Its first measure is no move.)
-			if w ~= width_seen then
-				if width_seen > 0 then
-					width_until = ui.now() + AFTER_WIDTH_MS
-				end
-				width_seen = w
-			end
-		end
-		if written then
-			local now = written:peek()
-			if now ~= written_seen then
-				written_seen = now
-				written_until = ui.now() + AFTER_WIDTH_MS
-			end
-		end
-		return ui.now() < width_until and ui.now() >= written_until
-	end
-	if width then
-		ui.effect(function()
-			width:get()
-			if written then
-				written:get()
-			end
-			width_moving()
-		end)
-	end
 	local function cancel()
 		generation += 1
 		if run then
@@ -289,8 +251,7 @@ function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, set
 			return
 		end
 		local shown = frame:peek()
-		-- Layout already applies width; an otherwise unchanged frame needs no run.
-		if width_moving() or same_shape(shown, next) or is_single_line_growth(shown, next) then
+		if same_shape(shown, next) or is_single_line_growth(shown, next) then
 			settle(next)
 			return
 		end
@@ -302,15 +263,15 @@ function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, set
 			progress:set(0)
 			active:set(true)
 		end)
-		run = anime.animate(progress, motion.timed({
-			value = 1,
+		run = anime.animate(progress, {
+			value = 1, duration = 220, ease = "out(3)",
 			onComplete = function()
 				if alive and generation == own then
 					run = nil
 					active:set(false)
 				end
 			end,
-		}, "slow", "enter") :: TableParams)
+		})
 	end)
 	ui.on_cleanup(function()
 		alive = false

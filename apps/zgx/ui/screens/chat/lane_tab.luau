@@ -1,7 +1,6 @@
 --!strict
 
 local ds = require("@ds")
-local sizes = require("@ds/sizes")
 local Dictation = require("@app/screens/chat/dictation")
 local T = require("@ds/transcript")
 local lanes = require("@app/screens/chat/lanes")
@@ -127,10 +126,10 @@ function M.tile(tab: any): Node
 		return if p then p.id else ""
 	end, function(which: string): Node
 		if which == "" then
-			return ds.Tile { size = sizes.TAB_TILE, inside = ds.Icon { name = "side-chat", size = "sm" } }
+			return ds.Tile { size = 20, inside = ds.Icon { name = "side-chat", size = 14 } }
 		end
 		return ds.Tile {
-			size = sizes.TAB_TILE,
+			size = 20,
 			label = function(): string?
 				local p = project_of(tab, picked)
 				return if p then p.name else nil
@@ -152,7 +151,7 @@ function M.tile(tab: any): Node
 				return if p then p.id else nil
 			end,
 		}
-	end, { w = sizes.TAB_TILE, h = sizes.TAB_TILE, shrink = 0 })
+	end, { w = 20, h = 20, shrink = 0 })
 end
 
 local TAB_STATES: { [string]: boolean } = { approval = true, input = true, working = true, connecting = true }
@@ -746,9 +745,6 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		on_mention = if completions then completions.on_mention else nil,
 		mention_empty = if completions then completions.empty else nil,
 		mention_sections = if completions then completions.sections else nil,
-		mention_failed = if completions then completions.failed else nil,
-		mention_searching = if completions then completions.searching else nil,
-		-- (Its own line first, else its Cloud machine's, on a chat with one.)
 		notice = ui.computed(function(): any
 			local mine = notice:get()
 			if mine then

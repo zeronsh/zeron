@@ -18,7 +18,6 @@ local SelectionMenu = require("@self/selection_menu")
 local Rail = require("@self/rail")
 local motion = require("@self/motion")
 local locale = require("@self/locale")
-local Text = require("@self/text")
 
 export type Tool = Activity.Tool
 export type Message = {
@@ -184,71 +183,17 @@ local function trace(what: string, ...: any)
 	end
 end
 
--- "Scroll to end": the menus' glass (solid when opaque), a closer shadow, a
--- pill over the reply firming to the solid fill as it is touched. `blur`: it
--- leaves as the view arrives, so the keys go where it's told, not on to the
--- next control.
-local JUMP_H = 30
-local function jump_pill(p: { writing: () -> boolean, blur: boolean?, on_width: ((w: number) -> ())?, on_click: () -> () }): Node
-	local pill = glass.style({
-		label = locale.t("ds.transcript.jump_to_latest"),
-		h = JUMP_H,
-		px = "$space.3",
-		gap = "$space.2",
-		items = "center",
-		rounded = "$zeron.prose.bubble.radius",
-		cursor = "pointer",
-		color = "$text.primary",
-		hover = { bg = "$zeron.menu.solid" },
-		active = { bg = "$zeron.menu.solid" },
-	}, "menu")
-	pill.shadow = "$shadow.md"
-	local pill_ref = ui.ref()
-	pill.ref = pill_ref
-	pill.on_resize = function(size: { w: number, h: number })
-		if p.on_width then
-			p.on_width(size.w)
-		end
-	end
-	pill.on_click = function()
-		if p.blur then
-			local el = pill_ref:peek()
-			if el then
-				el:blur()
-			end
-		end
-		p.on_click()
-	end
-	pill[1] = ui.show(p.writing, status.StatusDot { kind = "working" })
-	pill[2] = Text {
-		function(): string
-			return if p.writing() then locale.s("ds.transcript.new_reply") else locale.s("ds.transcript.jump_to_latest")
-		end,
-		style = "caption_strong",
-		tone = "inherit",
-	}
-	pill[3] = Icon { name = "arrow-down", size = "sm" }
-	return ui.button(pill)
-end
-
--- The lane under a message, as Zeron's (transcript.rs, the hover strip):
--- always there, so nothing moves as it shows; under the pointer, the
--- message's time and Copy, then what plugins add (`chat.message.actions`).
--- A person's sits under their bubble's right edge, a reply's on its text's
--- left. 8 above its 24-point line.
 local LANE = 32
--- The time's ink, the arrow's between two agents' names, and the gap from
--- a mark to its name in a caption (Zeron's).
-local STAMP_INK, ARROW_INK = 0.55, 0.7
-local MARK_GAP = ui.raw(5, "Zeron's caption mark-to-name gap")
+local LANE_TOP = 8
 
 local COPIED = ui.state("transcript_copied", {} :: { [string]: boolean })
 
 local function strip(m: Message, row: State<Message>, hovered: () -> boolean): Node
 	local mine = m.role == "user"
 	local function set_copied(on: boolean)
-		-- (The one id: only this row's binding runs again.)
-		COPIED:set_key(m.id, if on then true else nil)
+		local all = table.clone(COPIED:peek())
+		all[m.id] = if on then true else nil
+		COPIED:set(all)
 	end
 	local function is_copied(): boolean
 		return COPIED:get()[m.id] == true
@@ -272,7 +217,7 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 	return ui.row {
 		w_full = true,
 		h = LANE,
-		pt = "$space.2",
+		pt = ui.raw(LANE_TOP, "Zeron's 8 over the lane's 24-point line"),
 		items = "center",
 		justify = if mine then "end" else "start",
 		selectable = false,
@@ -284,13 +229,13 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 				class = "message-actions",
 				gap = "$space.2",
 				items = "center",
-				Text {
+				ui.text {
 					function(): string
 						return row:get().at or ""
 					end,
-					style = "caption",
-					tone = "secondary",
-					opacity = STAMP_INK,
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
+					opacity = ui.raw(0.55, "Zeron's timestamp: the muted ink at 55%"),
 				},
 				ui.show(
 					function(): boolean
@@ -299,13 +244,13 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 					ui.button {
 						label = locale.t("ds.transcript.copy_message"),
 						tooltip = locale.s("ds.transcript.copy_message"),
-						w = control.SCALE.xs,
-						h = control.SCALE.xs,
+						w = 24,
+						h = 24,
 						p = 0,
 						items = "center",
 						justify = "center",
 						rounded = "$radius.md",
-						bg = "transparent",
+						bg = "#00000000",
 						color = "$text.secondary",
 						hover = { bg = "$zeron.secondary.bg" },
 						active = { bg = "$zeron.secondary.hover" },
@@ -316,19 +261,19 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 							name = function()
 								return if is_copied() then "check" else "copy"
 							end,
-							size = "sm",
+							size = 14,
 						},
 					}
 				),
 				ui.row { hook = "chat.message.actions", gap = "$space.2", items = "center" },
 			}
-		end, { enter = motion.timed({ opacity = { 0, 1 } }, "fast") }),
+		end, { enter = { opacity = { 0, 1 }, duration = 150 } }),
 	}
 end
 
 local function switch_side(name: string?, mark: Mark.Name?): Node
 	return ui.row {
-		gap = MARK_GAP,
+		gap = ui.raw(5, "Zeron's caption mark-to-name gap"),
 		items = "center",
 		min_w = 0,
 		if mark then ui.div { aria_hidden = true, Mark { name = mark, size = 14, bare = true } } else nil,
@@ -398,7 +343,7 @@ local function seam(m: Message): Node
 		w_full = true,
 		justify = "end",
 		ui.row {
-			gap = "$zeron.space.tight",
+			gap = ui.raw(6, "Zeron's caption gap"),
 			items = "center",
 			min_w = 0,
 			text_size = "$font.size.md",
@@ -407,8 +352,8 @@ local function seam(m: Message): Node
 			switch_side(m.from, m.from_mark),
 			ui.div {
 				aria_hidden = true,
-				opacity = ARROW_INK,
-				Icon { name = "arrow-right", size = "xs" },
+				opacity = ui.raw(0.7, "Zeron's caption arrow, fainter than its names"),
+				Icon { name = "arrow-right", size = 12 },
 			},
 			switch_side(m.to, m.to_mark),
 		},
@@ -504,7 +449,7 @@ local function sender_line(m: Message, props: Props): Node
 		local c = now()
 		local mark = if c then c.mark else nil
 		local line: { [any]: any } = {
-			gap = "$zeron.space.tight",
+			gap = ui.raw(6, "Zeron's caption gap"),
 			items = "center",
 			min_w = 0,
 			max_w = "80%",
@@ -513,12 +458,12 @@ local function sender_line(m: Message, props: Props): Node
 			selectable = false,
 			ui.text { locale.t("ds.transcript.message_from"), shrink = 0 },
 			ui.row {
-				gap = MARK_GAP,
+				gap = ui.raw(5, "Zeron's caption mark-to-name gap"),
 				items = "center",
 				min_w = 0,
 				ui.div {
 					aria_hidden = true,
-					if mark then Mark { name = mark, size = 14, bare = true } else Icon { name = "chat-round-line", size = "sm" },
+					if mark then Mark { name = mark, size = 14, bare = true } else Icon { name = "chat-round-line", size = 14 },
 				},
 				ui.text {
 					function(): string
@@ -537,9 +482,8 @@ local function sender_line(m: Message, props: Props): Node
 				return `{locale.s("ds.transcript.message_from")} {if live then live.title else from.title}`
 			end
 			line.cursor = "pointer"
-			-- (A line of text that opens, not a control: no box of its own.)
-			line.h, line.px, line.py, line.bg = "auto" :: any, 0, 0, "transparent"
-			line.hover = control.INK_UP
+			line.h, line.px, line.py, line.bg = "auto" :: any, 0, 0, "#00000000"
+			line.hover = { color = "$text.primary" }
 			line.active = { color = "$text.primary" }
 			line.on_click = function()
 				if props.open_sender then
@@ -552,7 +496,7 @@ local function sender_line(m: Message, props: Props): Node
 			return ui.row { w_full = true, justify = "end", ui.button(line) }
 		end
 		return ui.row { w_full = true, justify = "end", ui.row(line) }
-	end, { w_full = true, pb = "$zeron.space.tight" })
+	end, { w_full = true, pb = ui.raw(6, "Zeron's USER_CAPTION_GAP") })
 end
 
 local function seed_of(id: string): number
@@ -577,13 +521,14 @@ local function turn_line(line: () -> TurnLine?): Node
 			local l = line()
 			return l ~= nil and l.spinner == true
 		end, status.StatusIcon { kind = "working", size = 14 }),
-		Text {
+		ui.text {
 			function(): string
 				local l = line()
 				return if l then l.text else ""
 			end,
-			style = "caption",
-			tone = "tertiary",
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
+			color = "$text.tertiary",
 		},
 	}
 end
@@ -642,9 +587,9 @@ local function waiting_line(row: State<Message>, on_retry: ((id: string) -> ())?
 				self = "start",
 				mt = "$space.4",
 				p = 0,
-				bg = "transparent",
-				active = { bg = "transparent" },
-				hover = { bg = "transparent", underline = true },
+				bg = "#00000000",
+				active = { bg = "#00000000" },
+				hover = { bg = "#00000000", underline = true },
 				cursor = "pointer",
 				selectable = false,
 				text_size = "$font.size.sm",
@@ -672,7 +617,7 @@ local function waiting_line(row: State<Message>, on_retry: ((id: string) -> ())?
 				seed = seed_of(row:peek().id),
 			},
 		}
-	end, { w_full = true, exit = motion.timed({ opacity = 0 }, "fast") })
+	end, { w_full = true, exit = { opacity = 0, duration = 120 } })
 end
 
 local BLOCKS: { [string]: { [Ref]: boolean } } = {}
@@ -808,22 +753,13 @@ local function guess_run(blocks: { Block }): number
 	return math.max(0, h - 12)
 end
 
--- A long settled reply's blocks are kept by the app (`set_source`): its row
--- says its runs (`runs`: each `{ key, n, guess, sum }`) and a run's blocks
--- are asked for as it's built, so opening it hands this script its end's
--- blocks alone, not its thousands.
-export type Source = {
-	run: (id: string, key: string) -> { Block },
-	blocks: (id: string) -> { Block },
-	-- The run holding a block, if any does.
-	run_of: (id: string, block: string) -> string?,
-}
-local source: Source? = nil
 local function run_blocks(id: string, key: string): { Block }
-	return if source then source.run(id, key) else {}
+	local ok, list = pcall(ui.call_sync, "chat.reply_run", { id = id, key = key })
+	return if ok and type(list) == "table" then list else {}
 end
 local function aside_blocks(id: string): { Block }
-	return if source then source.blocks(id) else {}
+	local ok, list = pcall(ui.call_sync, "chat.reply_blocks", id)
+	return if ok and type(list) == "table" then list else {}
 end
 
 local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, draft: State<Draft>?, view: View?, aside: boolean?): Node
@@ -1070,8 +1006,8 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			local c = current_key()
 			local holds = false
 			if c and aside and string.sub(c, 1, #m.id + 1) == `{m.id}:` then
-				-- (Its blocks not asked for yet: the host says which run has it.)
-				holds = source ~= nil and source.run_of(m.id, string.sub(c, #m.id + 2)) == run.key
+				local ok, at = pcall(ui.call_sync, "chat.reply_run_of", { id = m.id, block = string.sub(c, #m.id + 2) })
+				holds = ok and at == run.key
 			elseif c and not aside then
 				for _, b in row:peek().blocks do
 					if c == `{m.id}:{b.id}` then
@@ -1305,7 +1241,7 @@ local function reply(
 		ui.overlay {
 			w_full = true,
 			h = LANE,
-			mt = control.PULL.lane_under_text,
+			mt = ui.raw(-12, "the lane sits under the text, not a block gap below it"),
 			ui.presence(function()
 				if not now().streaming then
 					return nil
@@ -1315,16 +1251,14 @@ local function reply(
 			end, function(kind: string)
 				if kind == "said" then
 					return ui.column {
-						mt = "$space.2",
+						mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
 						turn_line(function(): TurnLine?
 							return view and view.turn_state and view.turn_state(now(), false)
 						end),
 					}
 				end
 				return ui.column {
-					-- (Where it stood as a slot of its own: the block gap less
-					-- the 4 its own line height already gives.)
-					mt = "$space.2",
+					mt = ui.raw(8, "the block gap less the indicator's own line spacing"),
 					Working {
 						since = function(): number
 							local m = now()
@@ -1333,7 +1267,7 @@ local function reply(
 						seed = seed_of(m.id),
 					},
 				}
-			end, { exit = motion.timed({ opacity = 0 }, "base") }),
+			end, { exit = { opacity = 0, duration = 160 } }),
 			strip(m, row, hovered),
 		},
 	}
@@ -1701,7 +1635,7 @@ local function Transcript(props: Props): Node
 				glide = anime.animate(offset, {
 					value = { glide_start, target },
 					duration = motion.ms(GLIDE_MS),
-					ease = motion.CURVES.enter,
+					ease = "outQuad",
 					onComplete = function()
 						if shown_turn ~= view or glides ~= turn then
 							return
@@ -2247,12 +2181,12 @@ local function Transcript(props: Props): Node
 				h = WORD,
 				px = "$zeron.space.snug",
 				rounded = "$radius.full",
-				bg = "transparent",
+				bg = "#00000000",
 				color = "$text.primary",
 				text_size = "$font.size.sm",
 				weight = "$font.weight.medium",
 				cursor = "pointer",
-				hover = control.wash(),
+				hover = { bg = "$hover" },
 				active = { bg = "$pressed" },
 				on_click = function()
 					local at = spot:peek()
@@ -2290,7 +2224,7 @@ local function Transcript(props: Props): Node
 			word(locale.t("ds.transcript.mention"), locale.t("ds.transcript.mention_hint"), props.on_mention),
 			word(locale.t("ds.transcript.attach"), locale.t("ds.transcript.attach_hint"), props.on_attach),
 		}
-		control.contain(glass.style(bar, "menu"), { radius = "$radius.full", inset = "$zeron.space.hair", border = control.HAIRLINE })
+		control.contain(glass.style(bar, "menu"), { radius = "$radius.full", inset = "$zeron.space.hair", border = 1 })
 		return ui.row(bar)
 	end)
 	local pending: (() -> ())? = nil
@@ -2739,8 +2673,8 @@ local function Transcript(props: Props): Node
 			top = 0,
 			bottom = 0,
 			pointer_events = "none",
-			enter = motion.timed({ opacity = { 0, 1 }, y = { 4, 0 } }, "fast", "enter"),
-			exit = motion.timed({ opacity = 0 }, "instant"),
+			enter = { opacity = { 0, 1 }, y = { 4, 0 }, duration = 140, ease = "outQuad" },
+			exit = { opacity = 0, duration = 90 },
 		}),
 		ui.row {
 			absolute = true,
@@ -2751,7 +2685,6 @@ local function Transcript(props: Props): Node
 				return if f > 0 then f + 2 else 0
 			end,
 			pt = ui.raw(36, "room above the floating pill for its drop shadow when clipped above the composer"),
-			-- (Zeron's: the pill floats six above the composer.)
 			pb = function(): number
 				return ui.raw(if foot() > 0 then 4 else 6, "Zeron's: the pill floats six above the composer")
 			end,
@@ -2761,31 +2694,52 @@ local function Transcript(props: Props): Node
 			x = motion.spring(ui.computed(function(): number
 				local other = if props.beside then props.beside() else nil
 				return if other and other > 0 then -(other + 8) / 2 else 0
-			end), motion.SPRINGS.control),
+			end), { stiffness = 380, damping = 30 }),
 			ui.presence(function()
 				return if away:get() then "away" else nil
 			end, function()
-				return jump_pill {
-					writing = function(): boolean
-						return writing:get()
-					end,
-					blur = props.on_jump ~= nil,
-					on_width = function(w: number)
-						jump_w = w
-						if props.on_jump_width and away:peek() then
-							props.on_jump_width(w)
+				local pill = glass.style({
+					label = locale.t("ds.transcript.jump_to_latest"),
+					h = 30,
+					px = "$space.3",
+					gap = "$space.2",
+					items = "center",
+					rounded = "$zeron.prose.bubble.radius",
+					cursor = "pointer",
+					color = "$text.primary",
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
+					hover = { bg = "$zeron.menu.solid" },
+					active = { bg = "$zeron.menu.solid" },
+				}, "menu")
+				pill.shadow = "$shadow.md"
+				local pill_ref = ui.ref()
+				pill.ref = pill_ref
+				pill.on_resize = function(size: { w: number, h: number })
+					jump_w = size.w
+					if props.on_jump_width and away:peek() then
+						props.on_jump_width(size.w)
+					end
+				end
+				pill.on_click = function()
+					if props.on_jump then
+						local el = pill_ref:peek()
+						if el then
+							el:blur()
 						end
-					end,
-					on_click = function()
-						if props.on_jump then
-							props.on_jump()
-						end
-						show_end()
-					end,
-				}
+						props.on_jump()
+					end
+					show_end()
+				end
+				pill[1] = ui.show(writing, status.StatusDot { kind = "working" })
+				pill[2] = ui.text(function()
+					return if writing:get() then locale.s("ds.transcript.new_reply") else locale.s("ds.transcript.jump_to_latest")
+				end)
+				pill[3] = Icon { name = "arrow-down", size = 14 }
+				return ui.button(pill)
 			end, {
-				enter = motion.timed({ opacity = { 0, 1 }, y = { 8, 0 } }, "base", "enter"),
-				exit = motion.timed({ opacity = 0, y = 8 }, "fast"),
+				enter = { opacity = { 0, 1 }, y = { 8, 0 }, duration = 180, ease = "outQuad" },
+				exit = { opacity = 0, y = 8, duration = 120 },
 			}),
 		},
 	}
@@ -2875,16 +2829,6 @@ return {
 			go()
 		end
 	end,
-	-- The "Scroll to end" pill, for a page that shows it apart.
-	JumpPill = jump_pill,
-	-- Where a long reply's blocks come from (the chat's store sets it).
-	set_source = function(s: Source)
-		source = s
-	end,
-	-- A person sending: `push` adds their prompt and its reply, and the
-	-- transcript shown glides the prompt to the top (or jumps to the end
-	-- from far up). `id`: the prompt's, which then holds the runway.
-	-- (`name`: a named transcript's, a side chat's; none, the chat page's.)
 	send = function(push: () -> (), id: string?, name: string?)
 		if id then
 			mark_sent(id)

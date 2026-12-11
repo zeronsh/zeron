@@ -790,7 +790,7 @@ mod tests {
         app.click("#settings-page >> role:button \"Linear (Work) actions\"");
         app.frames(20);
         assert_eq!(app.error(), None);
-        app.click("role:menuitem \"Rename…\"");
+        app.click("role:button \"Rename…\"");
         app.frames(20);
         assert_eq!(app.error(), None);
         let rename_texts = app.texts();

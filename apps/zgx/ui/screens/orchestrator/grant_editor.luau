@@ -25,10 +25,10 @@
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
-local Menu = require("@ds/menu")
 local mcp = require("@account/mcp")
 local grants = require("@account/bots_grants")
 local words = require("@app/screens/orchestrator/bot_words")
+local editor = require("@app/screens/orchestrator/trigger_editor")
 
 local M = {}
 
@@ -256,15 +256,15 @@ function M.Levels(props: Props): Node
 			return tools().state or "loading"
 		end, function(kind: string): Node
 			if kind == "loading" then
-				return Menu.Loading { label = ui.t("bots.step.tools_loading") :: any }
+				return editor.loading(ui.t("bots.step.tools_loading") :: any)
 			elseif kind == "unavailable" then
-				return Menu.Note { ui.t("bots.step.tools_unavailable") :: any }
+				return editor.note(ui.t("bots.step.tools_unavailable") :: any)
 			elseif kind == "failed" then
 				return ui.row {
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					Menu.Note { ui.t("bots.step.tools_failed") :: any, failed = true },
+					editor.note(ui.t("bots.step.tools_failed") :: any, true),
 					ds.Button { ui.t("bots.trigger.log.retry") :: any, tone = "secondary", size = "sm", on_click = function()
 						mcp.reload_tools(id(), device())
 					end },

@@ -70,14 +70,14 @@ return {
 					},
 					Settings.Row {
 						label = "Open files in",
-						control_width = "md",
 						control = Select {
 							value = editor,
 							name = "Open files in",
+							w = 180,
 							options = { { value = "zed", label = "Zed" }, { value = "cursor", label = "Cursor" }, { value = "code", label = "VS Code" } },
 						},
 					},
-					Settings.Row { label = "Fetch in the background", description = "Add a remote to fetch every 5 minutes.", control = Switch { value = fetch, label = "Fetch" }, disabled = true },
+					Settings.Row { label = "Fetch in the background", description = "Every 5 minutes, while Zeron is open.", control = Switch { value = fetch, label = "Fetch" }, disabled = true },
 				},
 			},
 			Settings.Section {

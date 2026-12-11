@@ -20,6 +20,10 @@ CURATED = [
     "crates/ui/src/files/preview.rs",
     "crates/ui/src/files/tree.rs",
     "apps/zgx/src/files.rs",
+    "apps/zgx/ui/demos/files.luau",
+    "apps/zgx/ui/ds/file_tree.luau",
+    "apps/zgx/ui/ds/file_viewer.luau",
+    "apps/zgx/ui/ds/files_pane.luau",
     "apps/zgx/tools/files_snapshot.py",
 ]
 TEXT_GLOBS = [
@@ -37,7 +41,6 @@ TEXT_LEFT_OUT = {
     "docs/performance-workspace-search.md",
     "docs/mobile-polish.md",
 }
-OWN_SOURCES = ("apps/zgx/ui/ds/", "apps/zgx/ui/demos/")
 GUARDED_NAMES = {
     "consent.rs",
     "consent.luau",
@@ -119,7 +122,7 @@ def main():
     def take(path, cap):
         nonlocal budget
         full = os.path.join(ROOT, path)
-        if os.path.basename(path) in GUARDED_NAMES or path.startswith(OWN_SOURCES):
+        if os.path.basename(path) in GUARDED_NAMES:
             return
         if not os.path.isfile(full) or os.path.getsize(full) > min(cap, budget):
             return

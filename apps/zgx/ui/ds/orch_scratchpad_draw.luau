@@ -28,8 +28,6 @@ local Sync = require("@self/orch_scratchpad_sync")
 local locale = require("@self/locale")
 local material = require("@self/material")
 local look = require("@self/look")
-local control = require("@self/control")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -978,7 +976,7 @@ M.Board = ui.component(function(props: BoardProps): Node
 		gap = "$space.1",
 		items = "center",
 		ui.row { gap = "$zeron.space.hair", items = "center", table.unpack(tools :: { Node }) },
-		ui.div { w = control.HAIRLINE, h = 16, mx = "$space.2", bg = "$border.subtle" },
+		ui.div { w = 1, h = 16, mx = "$space.2", bg = "$border.subtle" },
 		ui.row { gap = "$zeron.space.hair", items = "center", table.unpack(swatches :: { Node }) },
 		ui.div { grow = 1 },
 		ui.show(function(): boolean
@@ -1195,7 +1193,7 @@ M.Board = ui.component(function(props: BoardProps): Node
 			items = "center",
 			justify = "center",
 			pointer_events = "none",
-			Text { locale.t("ds.orch.scratchpad.no_drawing"), style = "caption", color = "$text.tertiary" },
+			ui.text { locale.t("ds.orch.scratchpad.no_drawing"), text_size = "$font.size.sm", color = "$text.tertiary" },
 		}),
 		-- (Under the words being written: they take their presses.)
 		ui.show(function(): boolean

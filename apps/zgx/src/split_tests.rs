@@ -344,10 +344,8 @@ fn the_composers_menu_comes_back_with_the_window_and_stays_shut_after_escape() {
     app.click(field);
     app.type_text(field, "@");
     app.frames(20);
-    // (The tray round @'s launcher, and round the other triggers' list:
-    // ds/composer_mentions.)
     let open_now = |app: &mut TestApp| {
-        app.tree().lines().any(|l| l.contains("#mention-tray") && !l.contains(" hidden"))
+        app.tree().lines().any(|l| l.contains("#mention-popover") && !l.contains(" hidden"))
     };
     assert!(open_now(&mut app), "typed: its menu\n{}", app.tree());
     for popups_first in [true, false] {

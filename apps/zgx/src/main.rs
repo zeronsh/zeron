@@ -76,8 +76,6 @@ mod composer_layout_tests;
 #[cfg(test)]
 mod composer_motion_tests;
 #[cfg(test)]
-mod composer_glide_tests;
-#[cfg(test)]
 mod hit_sweep_tests;
 #[cfg(test)]
 mod hit_tests;
@@ -580,12 +578,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         &lent,
     );
     errors::attach_host(&host, entry);
-    let host = if entry == "gallery.luau" {
-        plugins::lend_to_gallery(host)
-    } else {
-        zgx_run::install_fetcher(&host);
-        host
-    };
+    zgx_run::install_fetcher(&host);
     host.window_chrome(
         cx.window_info.titlebar_area.clone(),
         cx.window_info.controls.clone(),

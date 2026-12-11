@@ -1,14 +1,6 @@
--- Dictation: hold the microphone or its shortcut, speak, let go, and the words
--- land in the draft you can still edit (src/dictation.rs records and
--- transcribes; Settings → Voice turns it on). Anything that changes the draft
--- while it's listening throws the recording away, and Send waits for the words.
---
---   local dictation = Dictation.bind(draft, key, blocked, "main")
---   ds.Composer { dictation = dictation, … }
---
--- `key` names what the draft belongs to (another chat, another queued message:
--- another key), `blocked` says it can't be dictated into now.
-local IconButton = require("@ds/icon_button").IconButton
+-- Dictation: hold the microphone or its shortcut, speak, let go, and the words land in the draft you can still edit (src/dictation.rs records and transcribes; Set
+
+local Button = require("@ds/button")
 local Icon = require("@ds/icon")
 local toast = require("@ds/toast")
 local keys = require("@app/screens/shell/keys")
@@ -157,8 +149,8 @@ ui.command {
 }
 local function Mic(target: string): Node
 	local released = -1000
-	return IconButton {
-		id = "dictation-microphone", label = ui.t("chat.dictation.hold"), size = "lg", rounded = "$radius.full",
+	return Button {
+		id = "dictation-microphone", label = ui.t("chat.dictation.hold"), tone = "ghost", shape = "pill", size = "sm", icon = true,
 		on_press = function() start(nil, target) end,
 		on_release = function() released = ui.now(); finish() end,
 		on_key = function(e)
@@ -174,7 +166,7 @@ local function Mic(target: string): Node
 			if ui.now() - released < 100 then return end
 			if M.active:peek() then op("stop") else start(nil, target) end
 		end,
-		Icon { name = "microphone", size = "lg" },
+		Icon { name = "microphone", size = 18 },
 	}
 end
 

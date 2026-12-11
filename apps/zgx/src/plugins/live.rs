@@ -16,7 +16,7 @@ pub const NEVER_TEMPLATED: &[&str] = &["screens/plugins/", "screens/templates/",
 fn not_the_app(rel: &str) -> bool {
     let first = rel.split('/').next().unwrap_or(rel);
     matches!(first, "demos" | "tests" | ".zgx") || super::official::source_file(rel)
-        || matches!(rel, "gallery.luau" | "intro.luau" | "consent.luau" | "template_consent.luau" | "zgx.json")
+        || matches!(rel, "gallery.luau" | "intro.luau" | "consent.luau" | "template_consent.luau")
         || (!rel.contains('/') && rel.ends_with("_fixture.luau"))
 }
 
@@ -1001,7 +1001,7 @@ mod tests {
         let z = t.join(ZERON);
         assert!(z.join("app.luau").is_file() && z.join("screens/shell/sidebar.luau").is_file() && z.join("ds/init.luau").is_file());
         assert!(!z.join("gallery.luau").exists() && !z.join("tests").exists() && !z.join("demos").exists());
-        assert!(!z.join("consent.luau").exists() && !z.join("zgx.json").exists());
+        assert!(!z.join("consent.luau").exists());
         assert!(z.join(".hashes.json").is_file() && z.join(".catalog.json").is_file());
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(z.join("zeron-template.json")).unwrap()).unwrap();
         let root = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml")).unwrap();

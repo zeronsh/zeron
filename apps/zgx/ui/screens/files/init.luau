@@ -9,7 +9,6 @@ local comments = require("@app/screens/files/comments")
 local prefs = require("@app/screens/settings/prefs")
 local api = require("@app/screens/files/api")
 local paths = require("@app/screens/files/paths")
-local Text = require("@ds/text")
 
 type Workspace = Workspace.Workspace
 type View = Workspace.View
@@ -93,7 +92,7 @@ local DeleteQuestion = ui.component(function(props: { w: Workspace }): Node
 					Workspace.confirm_delete(w)
 				end,
 			},
-			Text {
+			ui.text {
 				function(): string
 					local paths = w.confirm:get() or {}
 					if #paths == 1 then
@@ -101,10 +100,10 @@ local DeleteQuestion = ui.component(function(props: { w: Workspace }): Node
 					end
 					return ui.t("files.delete.many", { n = #paths }):get()
 				end,
-				style = "body",
-				tone = "secondary",
 				literal = true,
 				wrap = true,
+				text_size = "$font.size.md",
+				color = "$text.secondary",
 			},
 		},
 	}

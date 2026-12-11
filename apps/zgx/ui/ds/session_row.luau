@@ -1,43 +1,4 @@
 --!strict
--- A session's row, wherever sessions are listed: the left sidebar's
--- (ds/sidebar) and the panel home's side chats and subagents
--- (ds/panel_home). One look, from one place: a theme, a template or a
--- plugin changing it changes both.
---
--- What a row is made of (ds/sidebar builds its own frame round them, for
--- its rail and its drag; any other list takes `Row`, `Header` and `Pager`
--- whole):
---
---   SessionRow.line(text, ...)            a compact row's line: its words and
---                                         what sits at its end
---   SessionRow.label(text, strong?)       a title, faded where it's cut
---   SessionRow.hint(text)                 a quiet note (a time, a count)
---   SessionRow.mark(cur, strong)          its harness's mark, faint at rest
---   SessionRow.state(kind)                its state's glyph, in its hue
---   SessionRow.standing(cur)              its corner: its state, else its time
---   SessionRow.Corner { cur, hovered, jump?, action? }
---                                         the corner as a row wears it: its
---                                         action under the pointer, ⌘N while
---                                         ⌘ is held, as wide as the wider
---   SessionRow.pr_badge(pr)               its pull request
---   SessionRow.subagents(n)               subagents running under it
---   SessionRow.on_tree(body, tree, lead)  under a group: a branch off the
---                                         group's trunk
---   SessionRow.pager_words(says)          and its words
---   SessionRow.header_words(name, count, folded, trail?)
---                                         a group header's name, and folded
---                                         how many it holds
---   SessionRow.tile(inside, badge?)       a group's tile, a badge for the most
---                                         pressing while its rows are hidden
---
---   SessionRow.Row { … }                  a whole row, for lists outside the
---   SessionRow.Header { … }               sidebar (the sidebar's frame, at a
---   SessionRow.Pager { … }                list's own width)
---   SessionRow.Fold { open, h, body }     a group's rows, opening and closing
---                                         as the sidebar's do
---
--- A row's session (`cur`) is read through a function, so what it shows
--- follows the session in place and the row keeps its node.
 
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
@@ -52,16 +13,6 @@ local motion = require("@self/motion")
 local ContextMenu = require("@self/context_menu")
 local locale = require("@self/locale")
 local Tooltip = require("@self/tooltip")
-local Text = require("@self/text")
-local Kbd = require("@self/kbd")
-local Badge = require("@self/badge")
-local control = require("@self/control")
-local sizes = require("@self/sizes")
-
--- A row's corner, where its time, shortcut or action stands, and regular's
--- second line.
-local CORNER = 16
-local SUB_LINE = 14
 
 local M = {}
 
@@ -125,7 +76,7 @@ function M.label(text: string | () -> string, strong: (() -> boolean)?, weight: 
 end
 
 function M.hint(text: string | () -> string): Node
-	return Text { text, style = "footnote", tone = "tertiary", shrink = 0, tabular = true }
+	return ui.text { text, literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary", tabular = true }
 end
 
 function M.mark(cur: () -> Session, strong: () -> boolean): Node
@@ -166,7 +117,7 @@ function M.mark(cur: () -> Session, strong: () -> boolean): Node
 			},
 			ui.show(function(): boolean
 				return registry() == ""
-			end, ui.div { w = control.DOT.sm, h = control.DOT.sm, rounded = "$radius.full", bg = "$text.disabled" })
+			end, ui.div { w = 5, h = 5, rounded = "$radius.full", bg = "$text.disabled" })
 		),
 	}
 end
@@ -183,8 +134,8 @@ function M.state(kind: status.Kind, note: (() -> string?)?, parts: (() -> { stri
 	end
 	return ui.div {
 		shrink = 0,
-		w = control.ICON.md,
-		h = control.ICON.md,
+		w = 16,
+		h = 16,
 		items = "center",
 		justify = "center",
 		color = `$zeron.status.{kind}`,
@@ -266,8 +217,8 @@ function M.Corner(props: CornerProps): Node
 	return ui.overlay {
 		shrink = 0,
 		relative = true,
-		min_w = CORNER,
-		h = CORNER,
+		min_w = 16,
+		h = 16,
 		items = "end",
 		justify = "center",
 		ui.div {
@@ -283,15 +234,12 @@ function M.Corner(props: CornerProps): Node
 			end,
 			ui.div {
 				class = "jump-hint",
-				h = CORNER,
+				h = 16,
 				justify = "center",
 				pointer_events = "none",
-				Kbd {
-					keys = function(): string
-						return `cmd+{jump() or ""}`
-					end,
-					tone = "quiet",
-				},
+				M.hint(function(): string
+					return ui.shortcut_text(`cmd+{jump() or ""}`)
+				end),
 			}
 		),
 		if action
@@ -299,15 +247,37 @@ function M.Corner(props: CornerProps): Node
 				function(): boolean
 					return hovered:get() and jump() == nil
 				end,
-				-- (The button 3 points past the corner's 16 either side.)
-				ui.div { absolute = true, right = control.DOT_OUTSET, top = control.DOT_OUTSET, action }
+				ui.div { absolute = true, right = -3, top = -3, action }
 			)
 			else nil,
 	}
 end
 
 function M.pr_badge(pr: { number: number, state: string?, title: string? }): Node
-	return Badge.PullRequest { state = (pr.state or "open") :: any, number = pr.number, title = pr.title, size = "sm" }
+	local state = pr.state or "open"
+	local hue = `$zeron.pr.{state}`
+	local known = state == "open" or state == "merged" or state == "closed" or state == "draft"
+	local named = locale.s(`ds.sidebar.pr.{if known then state else "open"}`)
+	return ui.row {
+		shrink = 0,
+		relative = true,
+		h = 16,
+		px = "$space.1",
+		gap = "$zeron.space.hair",
+		items = "center",
+		rounded = "$radius.sm",
+		tooltip = if pr.title
+			then locale.s("ds.sidebar.pr.tooltip", { state = named, title = pr.title })
+			else locale.s("ds.sidebar.pr.tooltip_untitled", { state = named }),
+		label = locale.t("ds.sidebar.pr.label", { n = tostring(pr.number), state = state }),
+		ui.div { absolute = true, left = 0, right = 0, top = 0, bottom = 0, rounded = "$radius.sm", bg = hue, opacity = 0.1 },
+		ui.div {
+			color = hue,
+			opacity = 0.85,
+			Icon { name = if state == "draft" then "pull-request-draft" else "pull-request", size = 11 },
+		},
+		ui.text { tostring(pr.number), text_size = "$font.size.xs", weight = "$font.weight.medium", color = hue, tabular = true, opacity = 0.85 },
+	}
 end
 
 function M.subagents(n: () -> number): Node
@@ -318,7 +288,7 @@ function M.subagents(n: () -> number): Node
 		ui.row {
 			shrink = 0,
 			relative = true,
-			h = sizes.CHIP_SM,
+			h = 16,
 			px = "$space.1",
 			gap = "$space.1",
 			items = "center",
@@ -326,14 +296,15 @@ function M.subagents(n: () -> number): Node
 			label = function(): string
 				return locale.s("ds.sidebar.subagents_running", { n = n() })
 			end,
-			ui.div { absolute = true, left = 0, right = 0, top = 0, bottom = 0, rounded = "$radius.full", bg = "$zeron.status.working", opacity = control.STATUS_WASH },
+			ui.div { absolute = true, left = 0, right = 0, top = 0, bottom = 0, rounded = "$radius.full", bg = "$zeron.status.working", opacity = 0.1 },
 			status.StatusDot { kind = "working", size = 5 },
-			Text {
+			ui.text {
 				function(): string
 					local c = n()
 					return if c > 99 then "99+" else tostring(c)
 				end,
-				style = "label",
+				text_size = "$font.size.xs",
+				weight = "$font.weight.medium",
 				color = "$zeron.status.working",
 				tabular = true,
 			},
@@ -452,15 +423,15 @@ function M.second_line(
 ): Node
 	local props: ContainerProps = {
 		w_full = true,
-		h = SUB_LINE,
+		h = 14,
 		pr = "$space.2",
 		gap = "$space.1",
 		items = "center",
-		ui.show(branch, ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = "xxs" } }),
+		ui.show(branch, ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = 11 } }),
 		FadeText {
 			text,
-			style = "footnote",
 			grow = 1,
+			text_size = "$font.size.xs",
 			color = "$text.tertiary",
 		},
 	}
@@ -469,17 +440,26 @@ function M.second_line(
 	else
 		props.opacity = motion.tween(ui.computed(function(): number
 			return if shown() then 1 else 0
-		end), motion.step("base"))
+		end), { duration = 160 })
 	end
 	return ui.row(props)
 end
 
--- "Show N more" / "Show less": its words quiet, where a row's words stand.
+function M.pager_lead(whole: () -> boolean): Node
+	return ui.div {
+		color = "$text.tertiary",
+		ui.presence(function(): string
+			return if whole() then "alt-arrow-up" else "alt-arrow-down"
+		end, function(name: string): Node
+			return Icon { name = name :: Icon.Name, size = 12 }
+		end),
+	}
+end
 function M.pager_words(says: () -> string): Node
 	return M.line(FadeText {
 		says,
-		style = "caption",
 		grow = 1,
+		text_size = "$font.size.sm",
 		color = "$text.tertiary",
 	})
 end
@@ -496,8 +476,9 @@ function M.header_words(name: () -> string, count: () -> string, folded: () -> b
 	return M.line(
 		FadeText {
 			name,
-			style = "body_strong",
 			grow = 1,
+			text_size = "$font.size.md",
+			weight = "$font.weight.medium",
 			color = "$text.primary",
 		},
 		ui.row {
@@ -535,7 +516,7 @@ local function fold_keys(name: any, open: () -> boolean, toggle: () -> ()): { [s
 		label = name,
 		focusable = true,
 		expanded = open,
-		focus = control.ring_inset,
+		focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = -2 },
 		on_key = function(e: any): boolean?
 			if (e.key == "Enter" or e.key == " " or e.key == "Space") and not (e.cmd or e.ctrl or e.alt or e.editing) then
 				toggle()
@@ -566,8 +547,9 @@ function M.Section(props: SectionProps): Node
 		on_click = if foldable then props.on_toggle else nil,
 		FadeText {
 			props.title,
-			style = "label",
 			grow = 1,
+			text_size = "$font.size.xs",
+			weight = "$font.weight.medium",
 		},
 		if foldable and props.count
 			then ui.show(function(): boolean
@@ -601,12 +583,12 @@ end
 function M.tile(inside: Node, badge: (() -> status.Kind?)?, hue: string?, src: string?, emoji: string?, project: string?): Node
 	return ui.div {
 		relative = true,
-		w = "$zeron.menu.glyph.box",
-		h = "$zeron.menu.glyph.box",
+		w = 18,
+		h = 18,
 		Tile { hue = hue, inside = inside, size = 18, src = src, emoji = emoji, project = project },
 		if badge
 			then ui.presence(badge, function(kind: status.Kind): Node
-				return ui.div { absolute = true, right = control.DOT_OUTSET, top = control.DOT_OUTSET, status.StatusDot { kind = kind, size = 8 } }
+				return ui.div { absolute = true, right = -3, top = -3, status.StatusDot { kind = kind, size = 8 } }
 			end)
 			else nil,
 	}
@@ -649,7 +631,7 @@ export type FrameProps = {
 }
 
 local function words_inset(): number
-	return (ui.theme.get("space.2") :: number)
+	return (ui.theme.get("space.2") :: number?) or 8
 end
 
 function M.Frame(r: FrameProps): Node
@@ -660,7 +642,7 @@ function M.Frame(r: FrameProps): Node
 	end
 	local content: { any } = {
 		ui.div {
-			w = if leads then motion.tween(ui.computed(slot_w), motion.step("slow", "enter")) else M.SLOT,
+			w = if leads then motion.tween(ui.computed(slot_w), { duration = 260, ease = "out(3)" }) else M.SLOT,
 			h = M.SLOT,
 			shrink = 0,
 			items = "center",
@@ -706,7 +688,7 @@ function M.Frame(r: FrameProps): Node
 		label = r.name,
 		w_full = true,
 		h = if type(r.h) == "function"
-			then motion.tween(ui.computed(r.h :: () -> number), motion.step("slow", "enter"))
+			then motion.tween(ui.computed(r.h :: () -> number), { duration = 260, ease = "out(3)" })
 			else (r.h :: number?) or M.SLOT,
 		shrink = 0,
 		border = 0,
@@ -885,7 +867,7 @@ function M.Header(props: HeaderProps): Node
 			if props.lead then
 				return props.lead(badge)
 			end
-			return M.tile(Icon { name = props.icon or "folder", size = "xs" }, badge)
+			return M.tile(Icon { name = props.icon or "folder", size = 12 }, badge)
 		end)(),
 		words = M.header_words(
 			props.name,
@@ -921,15 +903,16 @@ export type PagerProps = {
 
 function M.Pager(props: PagerProps): Node
 	local says = M.pager_says(props.whole, props.more)
+	local harness = props.harness or function(): boolean
+		return true
+	end
 	local tree = props.tree
 	local body = M.Frame {
 		id = props.id,
 		class = "group-pager",
 		name = says,
-		leads = function(): boolean
-			return false
-		end,
-		lead = ui.div {},
+		leads = harness,
+		lead = M.pager_lead(props.whole),
 		indent = if tree
 			then function(): number
 				local t = tree()
@@ -941,7 +924,7 @@ function M.Pager(props: PagerProps): Node
 	}
 	if tree then
 		return M.on_tree(body, tree, function(): number
-			return words_inset()
+			return if harness() then (M.SLOT - 14) / 2 else words_inset()
 		end)
 	end
 	return body
@@ -997,12 +980,6 @@ function M.Fold(props: FoldProps): Node
 		ui.div {
 			w_full = true,
 			overflow = "hidden",
-			-- (A body placed out of the flow sits against it: its height
-			-- given, it isn't squeezed as the box eases, nor counted as
-			-- spilling out of the clip.)
-			relative = true,
-			-- (Whole points: a list inside lays its rows out again at every
-			-- fraction, and zgx's layout never settles on some.)
 			h = function(): number
 				return math.floor(props.h() * amount:get() + 0.5)
 			end,

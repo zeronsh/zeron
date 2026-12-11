@@ -1,10 +1,8 @@
 local Button = require("@self/button")
-local control = require("@self/control")
 local IconButton = require("@self/icon_button").IconButton
 local Markdown = require("@self/markdown")
 local comment = require("@self/comment")
 local locale = require("@self/locale")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -145,7 +143,7 @@ function M.Note(props: NoteProps): Node
 		gap = "$space.2",
 		items = "center",
 		mt = "$space.1",
-		ml = if first and not first.primary then control.PULL.small_button_on_text else nil,
+		ml = if first and not first.primary then ui.raw(-10, "a small button's padding") else nil,
 	}
 	for _, a in props.actions or {} do
 		table.insert(actions, Button {
@@ -158,8 +156,7 @@ function M.Note(props: NoteProps): Node
 	return M.InlineBlock {
 		inset = props.inset,
 		joined = props.joined,
-		-- A comment's name and words, its size and ink.
-		Text { props.from, style = "body_strong", literal = true },
+		ui.text { props.from, literal = true, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
 		ui.column {
 			w_full = true,
 			theme = { zeron = { prose = { size = "{zeron.prose.small.size}", line = "{zeron.prose.small.line}" } } },

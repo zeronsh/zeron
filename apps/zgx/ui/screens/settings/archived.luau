@@ -1,8 +1,6 @@
 -- Settings → Archived: the sessions put away, hidden from the sidebar until restored (Zeron's: crates/ui/src/settings/archived.rs).
 
 local ds = require("@ds")
-local control = require("@ds/control")
-local sizes = require("@ds/sizes")
 local SessionRow = require("@ds/session_row")
 local Tile = require("@ds/tile")
 local Icon = require("@ds/icon")
@@ -10,7 +8,6 @@ local ContextMenu = require("@ds/context_menu")
 local locale = require("@ds/locale")
 local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -146,8 +143,8 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 		local p = project_of(pid)
 		if not p then
 			return ui.row {
-				w = sizes.ROW_LEAD,
-				h = sizes.ROW_LEAD,
+				w = 28,
+				h = 28,
 				shrink = 0,
 				items = "center",
 				justify = "center",
@@ -159,14 +156,14 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 			}
 		end
 		local l = route.look(p.id) or { hue = route.hue(p.id) }
-		return Tile { label = p.name, hue = l.hue, src = l.src, emoji = l.emoji, size = sizes.ROW_LEAD, project = p.id }
+		return Tile { label = p.name, hue = l.hue, src = l.src, emoji = l.emoji, size = 28, project = p.id }
 	end)
 	local function lit(): boolean
 		return over:get()
 	end
 	local corner = ui.row {
 		relative = true,
-		h = control.SCALE.xs,
+		h = 24,
 		items = "center",
 		justify = "end",
 		ui.row {
@@ -201,7 +198,6 @@ local Row = ui.component(function(props: { now: State<any> }): Node
 	}
 	return ContextMenu {
 		label = locale.t("ds.sidebar.session_actions"),
-		ring = "$radius.md",
 		w_full = true,
 		items = function(): { any }
 			local id = now:peek().id
@@ -248,7 +244,7 @@ local function group(g: Group, _i: number, now: State<any>): Node
 		return (now:get() :: Group).chats
 	end)
 	local row_h = ui.computed(function(): number
-		return ds.Settings.truncated_row_h(sizes.ROW_LEAD)
+		return ds.Settings.truncated_row_h(28)
 	end)
 	return ds.Settings.Section {
 		title = ui.t(`settings.archived.group.{g.key}`),
@@ -324,7 +320,7 @@ local function delete_all_button(): Node
 			return #all() > 0
 		end,
 		ui.div {
-			mx = control.past_padding(ui.theme.get("zeron.space.snug") :: number),
+			mx = ui.raw(-((ui.theme.get("zeron.space.snug") :: number?) or 10), "the ghost's own padding"),
 			ds.Button {
 				id = "archived-delete-all",
 				tone = "ghost",
@@ -344,7 +340,7 @@ local function delete_all_button(): Node
 					gap = "$space.1",
 					items = "center",
 					color = "$danger",
-					Icon { name = "trash-bin-minimalistic", size = "sm" },
+					Icon { name = "trash-bin-minimalistic", size = 14 },
 					ui.text { ui.t("settings.archived.delete_all") },
 				},
 			},
@@ -353,7 +349,7 @@ local function delete_all_button(): Node
 end
 
 local function body(says: () -> string): Node
-	return Text { says, style = "paragraph", tone = "secondary", w_full = true, wrap = true }
+	return ui.text { says, w_full = true, wrap = true, text_size = "$font.size.md", line_height = 20, color = "$text.secondary" }
 end
 
 function M.view(): Node
@@ -363,8 +359,8 @@ function M.view(): Node
 			local n = #all()
 			return if n == 0 then locale.s("settings.archived.description_none") else locale.s("settings.archived.description", { n = n })
 		end,
-		-- (On the title's line, as Plugins' choice of device is.)
-		actions = delete_all_button(),
+		trail = delete_all_button(),
+		trail_top = true,
 		ui.show(
 			function(): boolean
 				return #all() == 0
@@ -416,18 +412,24 @@ function M.view(): Node
 			gap = "$space.6",
 			w_full = true,
 		}),
-		ds.Settings.ShowMore {
-			id = "archived-more",
-			when = function(): boolean
+		ui.show(
+			function(): boolean
 				return #matching:get() > shown:get()
 			end,
-			on_click = function()
-				shown:set(shown:peek() + M.SHOWN)
-			end,
-			ui.text(function(): string
-				return locale.s("settings.archived.show_more", { n = math.min(#matching:get() - shown:get(), M.SHOWN) })
-			end),
-		},
+			ui.row {
+				w_full = true,
+				justify = "center",
+				ds.Button {
+					id = "archived-more",
+					tone = "ghost",
+					size = "sm",
+					on_click = function()
+						shown:set(shown:peek() + M.SHOWN)
+					end,
+					ui.t("settings.archived.show_more"),
+				},
+			}
+		),
 		ds.Dialog {
 			open = delete_open,
 			title = ui.t("shell.sidebar.session.delete_title") :: any,

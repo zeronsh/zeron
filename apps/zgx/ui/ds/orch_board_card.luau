@@ -30,8 +30,6 @@ local Ctx = require("@self/orch_board_ctx")
 local Ref = require("@self/orch_ref")
 local trace = require("@self/orch_perf_trace")
 local Motion = require("@self/orch_board_motion")
-local control = require("@self/control")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -237,7 +235,7 @@ function M.Chip(props: { chip: () -> any, on_link: ((link: any) -> ())? }): Node
 		gap = "$zeron.space.tight",
 		items = "center",
 		rounded = "$radius.sm",
-		border = control.HAIRLINE,
+		border = 1,
 		border_color = "$border",
 		color = "$text.tertiary",
 		ui.div {
@@ -247,18 +245,18 @@ function M.Chip(props: { chip: () -> any, on_link: ((link: any) -> ())? }): Node
 					local c = chip()
 					return (c and CHIP_ICON[c.kind]) or "tag"
 				end,
-				size = "xxs",
+				size = 11,
 			},
 		},
-		Text {
+		ui.text {
 			function(): string
 				local c = chip()
 				return if c then c.label else ""
 			end,
 			min_w = 0,
-			tabular = true,
 			truncate = true,
-			style = "footnote",
+			tabular = true,
+			text_size = "$font.size.xs",
 			color = "$text.secondary",
 		},
 	})
@@ -274,14 +272,13 @@ function M.Threads(props: { count: () -> number }): Node
 		gap = "$zeron.space.tight",
 		items = "center",
 		color = "$text.tertiary",
-		Icon { name = "chat-round-line", size = "xs" },
-		Text {
+		Icon { name = "chat-round-line", size = 12 },
+		ui.text {
 			function(): string
 				return tostring(props.count())
 			end,
 			tabular = true,
-			style = "footnote",
-			tone = "inherit",
+			text_size = "$font.size.xs",
 		},
 	})
 end
@@ -476,7 +473,7 @@ M.Card = ui.component(function(props: Props): Node
 				},
 			}
 			else nil,
-		Text {
+		ui.text {
 			function(): string
 				return title:get()
 			end,
@@ -486,7 +483,9 @@ M.Card = ui.component(function(props: Props): Node
 			wrap = true,
 			lines = 2,
 			truncate = true,
-			style = "caption_strong",
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
+			weight = "$font.weight.medium",
 			color = if quiet then "$text.secondary" else "$text.primary",
 		},
 		ui.div {
@@ -514,7 +513,7 @@ M.Card = ui.component(function(props: Props): Node
 			end,
 			size = 13,
 		},
-		Text {
+		ui.text {
 			function(): string
 				return words:get()
 			end,
@@ -522,21 +521,22 @@ M.Card = ui.component(function(props: Props): Node
 			shrink = 1,
 			min_w = 0,
 			truncate = true,
-			style = "label",
+			text_size = "$font.size.xs",
+			weight = "$font.weight.medium",
 			color = "$text.secondary",
 		},
 		ui.show(function(): boolean
 			return tail:get() ~= ""
-		end, Text {
+		end, ui.text {
 			function(): string
 				return tail:get()
 			end,
 			class = "orch-card-clock",
 			shrink = 2,
 			min_w = 0,
-			tabular = true,
 			truncate = true,
-			style = "footnote",
+			tabular = true,
+			text_size = "$font.size.xs",
 			color = "$text.tertiary",
 		}),
 		ui.div { grow = 1, min_w = 0 },
@@ -574,11 +574,10 @@ M.Card = ui.component(function(props: Props): Node
 			return if hovered:get() or selected:get() then "$hover" else rest()
 		end,
 		hover = {},
-		focus = control.ring,
 		active = { bg = "$pressed" },
-		border = control.HAIRLINE,
+		border = 1,
 		border_color = function(): string
-			return if selected:get() then "$focus.ring" else "transparent"
+			return if selected:get() then "$focus.ring" else "#00000000"
 		end,
 		on_hover = function(inside: boolean)
 			hovered:set(inside)
@@ -601,7 +600,7 @@ M.Card = ui.component(function(props: Props): Node
 				local s = summary:get()
 				return if s ~= "" then s else nil
 			end, function(s: string): Node
-				return Text {
+				return ui.text {
 					s,
 					class = "orch-card-summary",
 					w_full = true,
@@ -609,7 +608,8 @@ M.Card = ui.component(function(props: Props): Node
 					wrap = true,
 					lines = 2,
 					truncate = true,
-					style = "caption",
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
 					color = "$text.secondary",
 				}
 			end, {

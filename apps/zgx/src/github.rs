@@ -1,35 +1,3 @@
-//! GitHub for Cloud agents, for the scripts: the account's GitHub
-//! connection (held by the engine's vault) and GitHub's device flow to make
-//! one, as the shipping app's Settings → Cloud runs them (crates/ui/src/
-//! settings/cloud.rs). Cloud agents work on machines of their own; GitHub
-//! is how they clone and push, so a connection counts once it's allowed on
-//! the account's Cloud. Cloud is part of every signed-in account: one not
-//! set up yet is set up here (`CloudEnable`, which starts no machine), as
-//! the shipping app does.
-//!
-//! What scripts see, `github`:
-//!   { phase = "checking" | "unavailable" | "idle" | "starting" | "waiting"
-//!            | "failed" | "connected",
-//!     code?, account?, repos = { "owner/name" }, failure?,
-//!     accounts = { { slot, login, avatar?, status = "connected"
-//!                    | "needs_reconnect" } },
-//!     already? }
-//! (`failure` is which thing went wrong, a word the screen says in its locale
-//! (account/github): a code that expired, turned down, or GitHub out of reach. `accounts`: every login connected for
-//! Cloud, empty from an engine or vault from before several logins, which
-//! leaves `account` to name the one there is. `already`: the login just
-//! approved was connected before, so nothing was added.)
-//! and call:
-//!   github.load (an action)       where the account stands
-//!   github.connect (an action)    asks GitHub for a code, then waits for it
-//!                                 to be approved there
-//!   github.cancel (an action)     stops waiting
-//!   github.open (an action)       GitHub's page for entering the code
-//!   github.choose (an action)     GitHub's page for the repositories Cloud
-//!                                 can open
-//!   github.disconnect (an action) GitHub no longer used by Cloud
-//!   github.forget ({ slot })      one login disconnected, the others kept
-
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -279,7 +247,7 @@ impl GitHub {
             Err(error) => {
                 eprintln!("zeron-zgx: github: Cloud's status unavailable: {error}");
                 if self.generation.get() == generation {
-                    self.unavailable("zeron_unreachable");
+                    self.unavailable("Zeron can't be reached right now. Skip for now.");
                 }
                 return;
             }
@@ -288,7 +256,7 @@ impl GitHub {
             return;
         }
         if status["available"].as_bool() != Some(true) {
-            self.unavailable("cloud_unavailable");
+            self.unavailable("Cloud isn't available for this account yet. Skip for now.");
             return;
         }
         if status["state"].as_str() == Some("off") {
@@ -298,7 +266,7 @@ impl GitHub {
                 Err(error) => {
                     eprintln!("zeron-zgx: github: Cloud didn't set up: {error}");
                     if self.generation.get() == generation {
-                        self.unavailable("cloud_setup_failed");
+                        self.unavailable("Cloud couldn't be set up. Skip for now.");
                     }
                     return;
                 }
@@ -306,7 +274,7 @@ impl GitHub {
         }
         let enabled = !matches!(status["state"].as_str(), Some("off" | "deleting"));
         let Some(cloud) = status["deviceId"].as_str().filter(|_| enabled) else {
-            self.unavailable("cloud_setting_up");
+            self.unavailable("Cloud is still setting up. Skip for now.");
             return;
         };
         *self.cloud.borrow_mut() = Some(cloud.into());
@@ -324,7 +292,7 @@ impl GitHub {
             Err(error) => {
                 eprintln!("zeron-zgx: github: the vault didn't answer: {error}");
                 if self.generation.get() == generation {
-                    self.unavailable("zeron_unreachable");
+                    self.unavailable("Zeron can't be reached right now. Skip for now.");
                 }
                 return;
             }
@@ -378,7 +346,7 @@ impl GitHub {
     async fn connect(self: Rc<Self>) {
         let generation = self.next_generation();
         let Some(cloud) = self.cloud.borrow().clone() else {
-            self.fail("cloud_not_set_up");
+            self.fail("Cloud isn't set up for this account yet.");
             return;
         };
         *self.failure.borrow_mut() = None;
@@ -403,7 +371,7 @@ impl GitHub {
             Err(error) => {
                 eprintln!("zeron-zgx: github: no code from GitHub: {error}");
                 if self.generation.get() == generation {
-                    self.fail("github_unreachable");
+                    self.fail("GitHub couldn't be reached. Try again.");
                 }
                 return;
             }
@@ -416,7 +384,7 @@ impl GitHub {
             flow["userCode"].as_str(),
             flow["verificationUri"].as_str(),
         ) else {
-            self.fail("github_unreachable");
+            self.fail("GitHub couldn't be reached. Try again.");
             return;
         };
         let flow_id = flow_id.to_string();
@@ -432,7 +400,7 @@ impl GitHub {
                 return;
             }
             if expires_at > 0 && now_ms() > expires_at {
-                self.fail("expired");
+                self.fail("The code expired before it was approved.");
                 return;
             }
             match engine.call("GithubConnectPoll", json!({ "flowId": flow_id })).await {
@@ -455,7 +423,7 @@ impl GitHub {
                             progress["error"].as_str().unwrap_or("no reason given")
                         );
                         if self.generation.get() == generation {
-                            self.fail("not_approved");
+                            self.fail("GitHub didn't approve the connection. Try again.");
                         }
                         return;
                     }
@@ -466,7 +434,7 @@ impl GitHub {
                     if failures >= 3 {
                         eprintln!("zeron-zgx: github: lost the connection's progress: {error}");
                         if self.generation.get() == generation {
-                            self.fail("github_unreachable");
+                            self.fail("GitHub couldn't be reached. Try again.");
                         }
                         return;
                     }

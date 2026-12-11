@@ -14,9 +14,6 @@
 --   }
 
 local Icon = require("@self/icon")
-local Text = require("@self/text")
-local FadeText = require("@self/fade_text")
-local control = require("@self/control")
 local status = require("@self/status")
 local locale = require("@self/locale")
 local motion = require("@self/motion")
@@ -251,7 +248,7 @@ return ui.component(function(props: Props): Node
 			end,
 			ui.show(function(): boolean
 				return row:get().y > 0
-			end, ui.div { absolute = true, left = 0, right = 0, top = 0, h = control.HAIRLINE, bg = "$border" }),
+			end, ui.div { absolute = true, left = 0, right = 0, top = 0, h = 1, bg = "$border" }),
 			ui.column {
 				absolute = true,
 				left = 0,
@@ -275,15 +272,15 @@ return ui.component(function(props: Props): Node
 			-- A machine with nothing at work.
 			ui.show(function(): boolean
 				return (row:get().count or 0) == 0
-			end, Text {
+			end, ui.text {
 				locale.t("ds.orch.map.idle"),
 				absolute = true,
 				left = function(): number
 					return row:get().idle_x or (layout:get().content_x + 4)
 				end,
 				top = Layout.HEAD_H + 6,
-				style = "footnote",
-				tone = "tertiary",
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 			}),
 		}
 	end
@@ -301,13 +298,13 @@ return ui.component(function(props: Props): Node
 			h = Layout.PROJECT_H,
 			gap = "$space.1",
 			items = "center",
-			ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "folder", size = "xs" } },
-			Text {
+			ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "folder", size = 12 } },
+			ui.text {
 				function(): string
 					return row:get().name
 				end,
-				style = "footnote",
-				tone = "tertiary",
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 			},
 		}
 	end
@@ -365,9 +362,8 @@ return ui.component(function(props: Props): Node
 			gap = "$space.2",
 			items = "center",
 			rounded = "$radius.md",
-			bg = "transparent",
-			hover = control.wash(),
-			focus = control.ring_inset,
+			bg = "#00000000",
+			hover = { bg = "$hover" },
 			on_drag = drag.on_drag,
 			drag_preview = drag.drag_preview,
 			drag_preview_anchor = drag.drag_preview_anchor,
@@ -384,7 +380,7 @@ return ui.component(function(props: Props): Node
 					return ost() == "working" and not row:get().paused
 				end,
 			},
-			FadeText {
+			ui.text {
 				function(): string
 					return me().name or ""
 				end,
@@ -392,13 +388,14 @@ return ui.component(function(props: Props): Node
 				max_w = function(): number
 					return row:get().w * 0.5
 				end,
+				truncate = true,
 				text_size = "$font.size.md",
 				weight = "$font.weight.semibold",
 				color = function(): string
 					return if row:get().paused then "$text.tertiary" else "$text.primary"
 				end,
 			},
-			FadeText {
+			ui.text {
 				function(): string
 					if row:get().paused then
 						return locale.s("ds.orch.map.paused")
@@ -408,9 +405,10 @@ return ui.component(function(props: Props): Node
 				end,
 				grow = 1,
 				min_w = 0,
+				truncate = true,
 				tabular = true,
-				style = "footnote",
-				tone = "tertiary",
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 			},
 			-- What it's doing itself, when it works.
 			ui.show(function(): boolean
@@ -461,9 +459,8 @@ return ui.component(function(props: Props): Node
 			gap = "$space.2",
 			items = "center",
 			rounded = "$radius.md",
-			bg = "transparent",
-			hover = control.wash(),
-			focus = control.ring_inset,
+			bg = "#00000000",
+			hover = { bg = "$hover" },
 			on_drag = drag.on_drag,
 			drag_preview = drag.drag_preview,
 			drag_preview_anchor = drag.drag_preview_anchor,
@@ -487,7 +484,7 @@ return ui.component(function(props: Props): Node
 					local s = st()
 					return if s == "idle" then "idle" else "state"
 				end, {
-					idle = ui.div { w = 7, h = 7, rounded = "$radius.full", border = control.HAIRLINE, border_color = "$text.tertiary" },
+					idle = ui.div { w = 7, h = 7, rounded = "$radius.full", border = 1, border_color = "$text.tertiary" },
 					state = status.StatusIcon {
 						kind = function(): any
 							return st()
@@ -496,7 +493,7 @@ return ui.component(function(props: Props): Node
 					},
 				}),
 			},
-			FadeText {
+			ui.text {
 				function(): string
 					return name_of(row:get().id)
 				end,
@@ -504,7 +501,8 @@ return ui.component(function(props: Props): Node
 				max_w = function(): number
 					return row:get().w * (if wide() then 0.36 else 0.5)
 				end,
-				style = "caption",
+				truncate = true,
+				text_size = "$font.size.sm",
 				color = function(): string
 					local s = st()
 					return if s == "done" or s == "idle" then "$text.secondary" else "$text.primary"
@@ -522,7 +520,7 @@ return ui.component(function(props: Props): Node
 				hue.Dot { hue = function(): number?
 					return row:get().hue
 				end, size = 6 },
-				Text {
+				ui.text {
 					function(): string
 						local id = row:get().origin
 						for _, o in (props.world().now or {}).orchestrators or {} do
@@ -532,12 +530,12 @@ return ui.component(function(props: Props): Node
 						end
 						return ""
 					end,
-					style = "footnote",
-					tone = "tertiary",
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
 				},
 			}),
 			-- What it's doing: its word, then what it's running.
-			Text {
+			ui.text {
 				function(): string
 					local a = activity()
 					local s = st()
@@ -549,7 +547,7 @@ return ui.component(function(props: Props): Node
 					return ""
 				end,
 				shrink = 0,
-				style = "footnote",
+				text_size = "$font.size.xs",
 				color = function(): string
 					local s = st()
 					if s == "input" or s == "approval" or s == "failed" then
@@ -558,7 +556,7 @@ return ui.component(function(props: Props): Node
 					return "$text.secondary"
 				end,
 			},
-			FadeText {
+			ui.text {
 				function(): string
 					local a = activity()
 					return if a and wide() then a.label or "" else ""
@@ -566,8 +564,10 @@ return ui.component(function(props: Props): Node
 				literal = true,
 				grow = 1,
 				min_w = 0,
-				style = "mono_small",
-				tone = "tertiary",
+				truncate = true,
+				font = "$font.mono",
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 			},
 			ui.show(function(): boolean
 				local t = c().todo
@@ -588,7 +588,7 @@ return ui.component(function(props: Props): Node
 				cell = 3,
 				h = 10,
 			}),
-			Text {
+			ui.text {
 				function(): string
 					local a = activity()
 					if a and a.since then
@@ -601,8 +601,8 @@ return ui.component(function(props: Props): Node
 				w = 34,
 				align = "end",
 				tabular = true,
-				style = "footnote",
-				tone = "tertiary",
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 			},
 		}
 	end
@@ -712,7 +712,7 @@ return ui.component(function(props: Props): Node
 		end, ui.row {
 			w_full = true,
 			py = "$space.3",
-			Text { locale.t("ds.orch.map.empty"), style = "caption", tone = "tertiary" },
+			ui.text { locale.t("ds.orch.map.empty"), text_size = "$font.size.sm", color = "$text.tertiary" },
 		}),
 		-- A secondary click on a row (a machine's head): its menu.
 		kit.MenuField {

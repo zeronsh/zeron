@@ -2,7 +2,6 @@ local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local prefers = require("@self/prefers")
 local locale = require("@self/locale")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -356,14 +355,7 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: Size? }): Node
 	local given = props.kind
 	if type(given) ~= "function" then
 		local kind = given :: Kind
-		-- (Named for assistive technology, as StatusDot is: its long name.)
-		return ui.div {
-			shrink = 0,
-			role = "img",
-			label = KINDS[kind].long,
-			color = `$zeron.status.{hue(kind)}`,
-			glyph(kind, size),
-		}
+		return ui.div { shrink = 0, color = `$zeron.status.{hue(kind)}`, glyph(kind, size) }
 	end
 	local kind = given :: () -> Kind
 	local function drawn(): string
@@ -372,11 +364,6 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: Size? }): Node
 	end
 	return ui.div {
 		shrink = 0,
-		role = "img",
-		label = function(): string
-			local k = KINDS[kind()]
-			return if k then k.long else ""
-		end,
 		color = function(): string
 			return `$zeron.status.{hue(kind())}`
 		end,
@@ -440,13 +427,6 @@ function M.StatusDot(props: { kind: Kind, size: number? }): Node
 	if not k.pulse then
 		return ui.div(dot)
 	end
-	return M.pulsing(dot)
-end
-
--- A live dot's pulse (StatusDot's, badge.Dot's): `props`' node dimming to
--- half and back every two seconds, in six steps each way, only while it
--- can be seen, still when motion is reduced.
-function M.pulsing(dot: ContainerProps): Node
 	if stepped() then
 		-- Dimming to half (200 ms), held (800), brightening (200), held:
 		-- by the steps' clock.
@@ -466,7 +446,7 @@ function M.pulsing(dot: ContainerProps): Node
 	return looping(dot, function(el)
 		return anime.animate(el, {
 			opacity = { 1, 0.5 },
-			duration = motion.AMBIENT.blink,
+			duration = 200,
 			ease = "steps(6)",
 			loop = true,
 			alternate = true,
@@ -483,7 +463,7 @@ function M.StatusTag(props: { kind: Kind }): Node
 		items = "center",
 		color = `$zeron.status.{hue(props.kind)}`,
 		M.StatusDot { kind = props.kind, size = 6 },
-		Text { locale.t(NAMES[props.kind][2]), style = "footnote", tone = "inherit" },
+		ui.text { locale.t(NAMES[props.kind][2]), text_size = "$font.size.xs" },
 	}
 end
 

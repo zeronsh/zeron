@@ -1,15 +1,3 @@
--- Onboarding: a step at a time in setup's window (ds.Onboarding.Frame),
--- each step its own module with its footer, the numbered ones with their
--- dots. Two ways through (state.PATHS): signed in, the look, the account's
--- name and card, naming its organization and inviting to it, GitHub and
--- the agents; without an
--- account, the look and the agents. Sign-in opens both, and You're all set
--- ends them. A session that was kept starts on the look, an account that
--- already has its username passes over claiming one (its card still
--- shows), and one already in an organization works in it, past naming one
--- (and inviting, unless it's its own).
-
-local motion = require("@ds/motion")
 local ds = require("@ds")
 local Onboarding = ds.Onboarding
 local state = require("@self/state")
@@ -140,8 +128,8 @@ return function(): Node
 			w_full = true,
 			h_full = true,
 			mode = "wait",
-			enter = motion.transition({ opacity = { 0, 1 }, y = { 12, 0 }, blur = { 8, 0 }, duration = motion.AMBIENT.page, ease = "outExpo" }),
-			exit = motion.transition(motion.timed({ opacity = 0, y = -8 }, "base", "exit")),
+			enter = { opacity = { 0, 1 }, y = { 12, 0 }, blur = { 8, 0 }, duration = 420, ease = "outExpo" },
+			exit = { opacity = 0, y = -8, duration = 160, ease = "inQuad" },
 		}),
 	}
 end

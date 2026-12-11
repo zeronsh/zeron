@@ -1,7 +1,5 @@
 local ds = require("@ds")
 local state = require("./state")
-local Text = require("@ds/text")
-local motion = require("@ds/motion")
 local Onboarding = ds.Onboarding
 
 local M = {}
@@ -51,7 +49,7 @@ M.WALL = {
 }
 
 function M.card(w: number): { x: number, y: number, w: number, h: number }
-	local cw, ch = ds.CardSize.W * M.WALL.z, ds.CardSize.H * M.WALL.z
+	local cw, ch = 300 * M.WALL.z, 420 * M.WALL.z
 	return { x = w + M.WALL.over - cw, y = M.WALL.column.start, w = cw, h = ch }
 end
 
@@ -124,7 +122,7 @@ function M.screen(props: Props?): Node
 	end
 	local lines: { Node } = {}
 	for _, l in LINES do
-		table.insert(lines, Text { l, style = "reading", tone = "secondary", wrap = true })
+		table.insert(lines, ui.text { l, text_size = "$font.size.lg", line_height = "$font.line.lg", color = "$text.secondary", wrap = true })
 	end
 	local gap = ui.theme.get("space.5") :: number
 	local line_h = ui.theme.get("font.line.md") :: number
@@ -138,13 +136,14 @@ function M.screen(props: Props?): Node
 		gap = "$space.5",
 		ds.Text { TITLE, style = "display", heading = 1, wrap = true },
 		ui.column { w_full = true, gap = "$space.2", table.unpack(lines) },
-		Text {
+		ui.text {
 			said,
-			style = "body",
 			absolute = true,
 			left = 0,
 			bottom = -(gap + line_h),
 			h = line_h,
+			text_size = "$font.size.md",
+			line_height = "$font.line.md",
 			color = function()
 				return if status:get() == "failed" then "$zeron.tone.danger.ink" else "$text.secondary"
 			end,
@@ -192,7 +191,7 @@ function M.screen(props: Props?): Node
 			bottom = 0,
 			ui.presence(direction, function(d: string): Node
 				return walls[d]().build()
-			end, { enter = motion.timed({ opacity = { 0, 1 } }, "page"), exit = motion.timed({ opacity = 0 }, "base", "exit") }),
+			end, { enter = { opacity = { 0, 1 }, duration = 320 }, exit = { opacity = 0, duration = 200 } }),
 		},
 		ui.column {
 			ref = room,

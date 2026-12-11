@@ -45,8 +45,6 @@ local decide = require("@self/orch_decide")
 local Choices = require("@self/orch_choices")
 local FoldScroll = require("@self/fold_scroll")
 local Icon = require("@self/icon")
-local FadeText = require("@self/fade_text")
-local Text = require("@self/text")
 
 export type Props = {
 	needs: () -> { any },
@@ -433,10 +431,11 @@ return ui.component(function(props: Props): Node
 				gap = "$space.2",
 				items = "center",
 				status.StatusIcon { kind = state, size = 14 },
-				Text {
+				ui.text {
 					kind_word,
 					shrink = 0,
-					style = "label",
+					text_size = "$font.size.xs",
+					weight = "$font.weight.medium",
 					color = function(): string
 						return `$zeron.status.{state()}`
 					end,
@@ -462,23 +461,23 @@ return ui.component(function(props: Props): Node
 					shrink = 1,
 					px = "$zeron.space.hair",
 					rounded = "$radius.sm",
-					bg = "transparent",
-					hover = control.wash(),
+					bg = "#00000000",
+					hover = { bg = "$hover" },
 					active = { bg = "$pressed" },
 					focus = control.ring,
 					on_click = open_thread,
 					hue.Dot { hue = function(): number?
 						return item:get().hue
 					end, size = 6 },
-					FadeText { from_name, style = "footnote", color = "$text.tertiary", min_w = 0 },
+					ui.text { from_name, text_size = "$font.size.xs", color = "$text.tertiary", truncate = true, min_w = 0 },
 				},
 				ui.div { grow = 1 },
-				Text {
+				ui.text {
 					function(): string
 						return status.ago(status.since(item:get().at or 0))
 					end,
 					tabular = true,
-					style = "footnote",
+					text_size = "$font.size.xs",
 					color = "$text.tertiary",
 				},
 				-- (A chat awaiting input with no ask of its own: into it.)
@@ -539,9 +538,9 @@ return ui.component(function(props: Props): Node
 						min_w = 0,
 						p = 0,
 						items = "center",
-						bg = "transparent",
-						hover = { bg = "transparent" },
-						active = { bg = "transparent" },
+						bg = "#00000000",
+						hover = { bg = "#00000000" },
+						active = { bg = "#00000000" },
 						focus = control.ring,
 						cursor = "pointer",
 						on_click = expand,
@@ -600,27 +599,28 @@ return ui.component(function(props: Props): Node
 					return inputs_open:get()
 				end,
 				w_full = true,
-				h = control.SCALE.sm,
+				h = 28,
 				px = "$space.2",
 				mx = ui.raw(-8, "its words over the rows' words, its wash out past them"),
 				gap = "$space.2",
 				items = "center",
 				rounded = "$radius.md",
-				bg = "transparent",
-				hover = control.wash(),
+				bg = "#00000000",
+				hover = { bg = "$hover" },
 				active = { bg = "$pressed" },
 				focus = control.ring,
 				on_click = function()
 					inputs_open:set(not inputs_open:peek())
 				end,
 				status.StatusIcon { kind = "input", size = 14 },
-				FadeText {
+				ui.text {
 					function(): string
 						return locale.s("ds.orch.ask.inputs", { n = #list:get() })
 					end,
 					grow = 1,
 					min_w = 0,
-					style = "caption",
+					truncate = true,
+					text_size = "$font.size.sm",
 					color = "$text.secondary",
 				},
 				ui.div {
@@ -629,7 +629,7 @@ return ui.component(function(props: Props): Node
 						name = function(): any
 							return if inputs_open:get() then "alt-arrow-down" else "alt-arrow-right"
 						end,
-						size = "xs",
+						size = 12,
 					},
 				},
 			},
@@ -672,7 +672,7 @@ return ui.component(function(props: Props): Node
 	end
 
 	local function rule(): Node
-		return ui.div { w_full = true, h = control.HAIRLINE, bg = "$border.subtle" }
+		return ui.div { w_full = true, h = 1, bg = "$border.subtle" }
 	end
 
 	-- What was answered lately (the engine's, and what it took here),
@@ -691,23 +691,24 @@ return ui.component(function(props: Props): Node
 				w_full = true,
 				gap = "$space.2",
 				items = "center",
-				FadeText {
+				ui.text {
 					function(): string
 						return plain(r:get().question or "")
 					end,
 					literal = true,
+					truncate = true,
 					grow = 1,
 					min_w = 0,
-					style = "caption",
+					text_size = "$font.size.sm",
 					color = "$text.secondary",
 				},
-				Text {
+				ui.text {
 					function(): string
 						return status.ago(status.since(r:get().at or 0))
 					end,
 					tabular = true,
 					shrink = 0,
-					style = "footnote",
+					text_size = "$font.size.xs",
 					color = "$text.tertiary",
 				},
 			},
@@ -715,14 +716,15 @@ return ui.component(function(props: Props): Node
 				w_full = true,
 				gap = "$zeron.space.tight",
 				items = "center",
-				ui.div { color = "$zeron.status.done", shrink = 0, Icon { name = "check", size = "micro" } },
-				FadeText {
+				ui.div { color = "$zeron.status.done", shrink = 0, Icon { name = "check", size = 10 } },
+				ui.text {
 					function(): string
 						return r:get().answer or ""
 					end,
 					literal = true,
+					truncate = true,
 					min_w = 0,
-					style = "footnote",
+					text_size = "$font.size.xs",
 					color = "$text.tertiary",
 				},
 			},
@@ -740,14 +742,14 @@ return ui.component(function(props: Props): Node
 				expanded = function(): boolean
 					return recent_open:get()
 				end,
-				h = control.SCALE.sm,
+				h = 28,
 				px = "$space.2",
 				mx = ui.raw(-8, "its words over the rows' words, its wash out past them"),
 				gap = "$space.2",
 				items = "center",
 				rounded = "$radius.md",
-				bg = "transparent",
-				hover = control.wash(),
+				bg = "#00000000",
+				hover = { bg = "$hover" },
 				active = { bg = "$pressed" },
 				focus = control.ring,
 				self = "start",
@@ -760,16 +762,16 @@ return ui.component(function(props: Props): Node
 						name = function(): any
 							return if recent_open:get() then "alt-arrow-down" else "alt-arrow-right"
 						end,
-						size = "xs",
+						size = 12,
 					},
 				},
-				Text { locale.t("ds.orch.decide.recent"), style = "caption_strong", color = "$text.secondary" },
-				Text {
+				ui.text { locale.t("ds.orch.decide.recent"), text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.secondary" },
+				ui.text {
 					function(): string
 						return tostring(#recent:get())
 					end,
 					tabular = true,
-					style = "footnote",
+					text_size = "$font.size.xs",
 					color = "$text.tertiary",
 				},
 			},
@@ -796,7 +798,7 @@ return ui.component(function(props: Props): Node
 			gap = "$space.2",
 			items = "center",
 			status.StatusIcon { kind = "done", size = 14 },
-			Text { locale.t("ds.orch.ask.none"), style = "caption", color = "$text.tertiary" },
+			ui.text { locale.t("ds.orch.ask.none"), text_size = "$font.size.sm", color = "$text.tertiary" },
 		}),
 		-- (Its own scroll once "n more" has opened it: about SCROLL_ROWS
 		-- rows tall, each row's height as laid out.)
@@ -834,11 +836,10 @@ return ui.component(function(props: Props): Node
 			label = function(): string
 				return if expanded:get() then locale.s("ds.orch.less") else locale.s("ds.orch.more", { n = #grouped:get() - limit })
 			end,
-			h = control.SCALE.sm,
+			h = 28,
 			gap = "$space.2",
 			items = "center",
-			bg = "transparent",
-			focus = control.ring,
+			bg = "#00000000",
 			on_click = function()
 				expanded:set(not expanded:peek())
 			end,
@@ -848,14 +849,14 @@ return ui.component(function(props: Props): Node
 					name = function(): any
 						return if expanded:get() then "alt-arrow-up" else "alt-arrow-down"
 					end,
-					size = "xs",
+					size = 12,
 				},
 			},
-			Text {
+			ui.text {
 				function(): string
 					return if expanded:get() then locale.s("ds.orch.less") else locale.s("ds.orch.more", { n = #grouped:get() - limit })
 				end,
-				style = "caption",
+				text_size = "$font.size.sm",
 				color = "$text.secondary",
 			},
 		}),

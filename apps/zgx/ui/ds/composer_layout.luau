@@ -22,9 +22,6 @@ export type Input = {
 	asking: boolean,
 	dictating: boolean,
 	multiline: boolean,
-	-- The most the pill may stand (a tray open over it, the page short): the
-	-- text box gives way, down to its least.
-	most_height: number?,
 }
 export type Controls = {
 	leading: { left: number, bottom: number, height: number },
@@ -133,12 +130,8 @@ function M.calculate(p: Input, previous_text_expanded: boolean): Geometry
 	local compact_line = math.clamp(math.max(LINE, line_height), LINE, ONE_LINE)
 	local natural_text = if p.sample then math.max(p.sample.wrapped_height, p.sample.line_height) else LINE
 	local natural_box = natural_text + TEXT_TOP + TEXT_BOTTOM
+	local box = math.clamp(natural_box, TEXT_MIN, TEXT_MAX)
 	local head_adjustment = if head > 0 then head + p.header_gap - TEXT_TOP else 0
-	local box_most = TEXT_MAX
-	if p.most_height then
-		box_most = math.clamp(p.most_height - head_adjustment - chrome.actions_height - M.BORDER * 2, TEXT_MIN, TEXT_MAX)
-	end
-	local box = math.clamp(natural_box, TEXT_MIN, box_most)
 	local height = if expanded then box + head_adjustment + chrome.actions_height + M.BORDER * 2 else ONE_LINE + M.BORDER * 2
 	local natural_height = if expanded then natural_box + head_adjustment + chrome.actions_height + M.BORDER * 2 else height
 	local left = if expanded then TEXT_OPEN_SIDE else line_left

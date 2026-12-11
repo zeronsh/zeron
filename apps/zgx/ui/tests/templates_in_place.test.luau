@@ -256,11 +256,7 @@ test("a newer version found says so and updates in place; a refused one says why
 	app:click('#template-ledger >> role:button "Update"')
 	app:frames(10)
 	expect(calls(app)).to_contain("update:ledger")
-	-- Busy in place: its words kept, a second press sending nothing.
-	local sent = #calls(app)
-	app:click('#template-ledger >> role:button "Update"')
-	app:frames(2)
-	expect(#calls(app)).to_be(sent)
+	expect(app:tree("#template-ledger")).to_contain("Updating")
 	local before = row(app, "ledger")
 	app:command("updated_ledger")
 	app:frames(20)

@@ -1,45 +1,41 @@
--- Keys: the one way the design system shows them, wherever it does (a
--- palette row's shortcut, a footer's legend, a menu item's keys, a
--- tooltip's): each key in a cap of its own (⌘ then N), a quiet wash of the
--- text's ink. Three tones: `quiet` beside a label of its own, `normal` in a
--- legend, `disabled` on what can't be done now.
---
--- `Kbd { keys = "cmd+shift+n" }` (as `ui.command`'s keys: on macOS the
--- modifiers as symbols in its order, ⌃⌥⇧⌘, then the key; elsewhere
--- Ctrl+Shift+N) or `Kbd { text = "esc" }` (shown as written, one cap).
--- `keys` may be a function (a row's number, as the list moves), `tone` too
--- (a menu item's, following whether it is enabled).
-
 local locale = require("@self/locale")
 
--- The look of a cap.
 local recipe = ui.variants {
 	base = {
 		items = "center",
 		justify = "center",
 		shrink = 0,
 		weight = "$font.weight.medium",
-		h = 18,
-		min_w = 18,
-		px = "$space.1",
-		rounded = "$radius.sm",
-		bg = "$zeron.secondary.bg",
-		text_size = "$font.size.xs",
 	},
 	variants = {
+		look = {
+			cap = { px = "$space.1", rounded = "$radius.sm", bg = "$zeron.secondary.bg" },
+			plain = {},
+		},
+		size = {
+			sm = { h = 18, min_w = 18, text_size = "$font.size.xs" },
+			md = { h = 20, min_w = 20, text_size = "$font.size.sm" },
+		},
 		tone = {
 			quiet = { color = "$text.tertiary" },
 			normal = { color = "$text.secondary" },
 			disabled = { color = "$text.disabled" },
 		},
 	},
-	defaults = { tone = "normal" },
+	compound = {
+		{ look = "plain", min_w = 0, weight = "$font.weight.regular" },
+	},
+	defaults = { look = "cap", size = "sm", tone = "normal" },
 }
 
+export type Look = "cap" | "plain"
+export type Size = "sm" | "md"
 export type Tone = "quiet" | "normal" | "disabled"
 export type Props = {
-	keys: (string | () -> string)?,
+	keys: string?,
 	text: string?,
+	look: Look?,
+	size: Size?,
 	tone: (Tone | () -> Tone)?,
 }
 
@@ -122,26 +118,39 @@ local function spoken(parts: { string }): string
 	return table.concat(words, " ")
 end
 
-local function Kbd(props: Props): Node
-	local keys = props.keys
-	if type(keys) == "function" then
-		return ui.presence(keys, function(now: string): Node
-			return Kbd { keys = now, tone = props.tone }
-		end)
-	end
-	local parts = if props.text then { props.text } else split((keys :: string?) or "")
-	local style = { tone = props.tone or "normal" } :: any
-	-- (One label for assistive technology; the caps themselves hidden.)
+local function shown(part: string): string
+	return if part == "Space" then locale.s("ds.kbd.space") else part
+end
+
+return function(props: Props): Node
+	local look = props.look or "cap"
+	local parts = if props.text then { props.text } else split(props.keys or "")
+	local style = { look = look, size = props.size or "sm", tone = props.tone or "normal" } :: any
 	local function said(): string
 		return spoken(parts)
 	end
+	if look == "plain" then
+		return ui.row {
+			variants = recipe(style),
+			role = "img",
+			label = said,
+			ui.text {
+				function(): string
+					local out: { string } = {}
+					for _, p in parts do
+						table.insert(out, shown(p))
+					end
+					return table.concat(out, if mac then "" else "+")
+				end,
+				literal = true,
+				aria_hidden = true,
+			},
+		}
+	end
 	local row: { [any]: any } = { gap = "$zeron.space.hair", items = "center", shrink = 0, role = "img", label = said }
 	for _, key in parts do
-		-- ("Space" in the locale's words, the rest as written.)
 		local text: any = if key == "Space" then locale.t("ds.kbd.space") else key
 		table.insert(row, ui.row { variants = recipe(style), aria_hidden = true, ui.text { text, literal = true } })
 	end
 	return ui.row(row)
 end
-
-return Kbd

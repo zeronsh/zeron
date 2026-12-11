@@ -1,13 +1,3 @@
--- Zeron's sidebar glyph (icons.zeron.sh "Sidebar", as the shipping app draws
--- it in crates/ui/src/icons.rs): a rounded frame holding a panel that
--- narrows as the sidebar closes. `SidebarIcon { open = state, size = 16 }`.
--- `side = "right"`: the same glyph mirrored, its panel at the right, for a
--- panel on the window's right (a session's panel), narrowing toward its edge.
--- `ink`: its colour, the secondary text's by default (a title bar's controls
--- give theirs, `$zeron.bar.ink`, solid so their wash never shows through).
-local motion = require("@self/motion")
-
-
 export type Props = { open: State<boolean>, size: number?, side: ("left" | "right")?, ink: string? }
 
 return function(props: Props): Node
@@ -42,7 +32,7 @@ return function(props: Props): Node
 			rounded = raw(0.875 * s),
 			bg = ink,
 			ui.div { w = "$zeron.glyph.stroke", shrink = 0 },
-			ui.div { w = motion.tween(props.open, motion.timed({ from = 0, to = (5.5 - 1.75) * s }, "base")), shrink = 0 },
+			ui.div { w = ui.tween(props.open, { from = 0, to = (5.5 - 1.75) * s, duration = 200 }), shrink = 0 },
 		},
 	}
 end

@@ -119,7 +119,9 @@ function M.Workflows(props: { of: () -> string?, on_open: (flow_id: string) -> (
 						function(): string
 							return cur().name
 						end,
-						style = "body_strong",
+						text_size = "$font.size.md",
+						line_height = "$font.line.md",
+						weight = "$font.weight.medium",
 						color = "$text.primary",
 						min_w = 0,
 					},
@@ -128,7 +130,8 @@ function M.Workflows(props: { of: () -> string?, on_open: (flow_id: string) -> (
 							local c = cur()
 							return `{M.starts(props.of(), c.id)} · {M.last_run(c.id)}`
 						end,
-						style = "caption",
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
 						color = "$text.tertiary",
 						min_w = 0,
 					},

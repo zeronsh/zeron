@@ -23,9 +23,6 @@
 --   Graph { world, chat, comms, on_open_chat, on_open_orchestrator }
 
 local Icon = require("@self/icon")
-local Text = require("@self/text")
-local FadeText = require("@self/fade_text")
-local control = require("@self/control")
 local IconButton = require("@self/icon_button").IconButton
 local HoverCard = require("@self/hover_card")
 local status = require("@self/status")
@@ -1821,9 +1818,9 @@ M.View = ui.component(function(props: {
 			justify = "center",
 			color = "$text.secondary",
 			bg = "$surface.raised",
-			border = control.HAIRLINE,
+			border = 1,
 			border_color = "$border",
-			hover = control.wash(),
+			hover = { bg = "$hover" },
 			on_hover = function(inside: boolean)
 				grip_hot:set(inside)
 				-- (Left for the space: nothing under the pointer.)
@@ -1846,7 +1843,7 @@ M.View = ui.component(function(props: {
 			end,
 			drag_preview_anchor = { 0, 0.5 },
 			drag_preview_offset = { 12, 0 },
-			Icon { name = "drag-handle", size = "xs" },
+			Icon { name = "drag-handle", size = 12 },
 		}
 	end
 	local function to_world(px: number, py: number): (number, number)
@@ -2069,37 +2066,41 @@ M.View = ui.component(function(props: {
 				end, status.StatusIcon { kind = function(): any
 					return st()
 				end, size = 14 }),
-				FadeText {
+				ui.text {
 					function(): string
 						local x = n()
 						return if x then x.title else ""
 					end,
 					grow = 1,
 					min_w = 0,
-					style = "caption_strong",
-					tone = "primary",
+					truncate = true,
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
+					color = "$text.primary",
 				},
 			},
 			-- (What it's doing, and what it runs, where there's something to say.)
 			ui.show(function(): boolean
 				return doing() ~= ""
-			end, Text { doing, style = "footnote", tone = "secondary" }),
+			end, ui.text { doing, text_size = "$font.size.xs", color = "$text.secondary" }),
 			ui.show(function(): boolean
 				return running() ~= ""
-			end, FadeText {
+			end, ui.text {
 				running,
 				literal = true,
+				truncate = true,
 				w_full = true,
-				style = "mono_small",
-				tone = "tertiary",
+				font = "$font.mono",
+				text_size = "$font.size.xs",
+				color = "$text.tertiary",
 			}),
 			ui.row {
 				w_full = true,
 				gap = "$space.2",
 				items = "center",
-				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "monitor", size = "xs" } },
-				FadeText { device_name, style = "footnote", tone = "tertiary", min_w = 0 },
-				Text {
+				ui.div { color = "$text.tertiary", shrink = 0, Icon { name = "monitor", size = 12 } },
+				ui.text { device_name, text_size = "$font.size.xs", color = "$text.tertiary", truncate = true, min_w = 0 },
+				ui.text {
 					function(): string
 						return c().model or ""
 					end,
@@ -2107,8 +2108,8 @@ M.View = ui.component(function(props: {
 					align = "end",
 					truncate = true,
 					min_w = 0,
-					style = "footnote",
-					tone = "tertiary",
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
 				},
 			},
 			ui.show(function(): boolean

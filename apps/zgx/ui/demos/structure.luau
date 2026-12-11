@@ -8,7 +8,6 @@ local ToggleButton = require("@ds/toggle_button")
 local IconButton = require("@ds/icon_button").IconButton
 local Button = require("@ds/button")
 local Hint = require("@ds/hint")
-local Text = require("@ds/text")
 local Rail = require("@ds/rail")
 local kit = require("@demos/kit")
 
@@ -28,7 +27,7 @@ return {
 	demo = function()
 		return kit.page(
 			kit.block(
-				"Split button",
+				"SPLIT BUTTON",
 				kit.row(
 					SplitButton {
 						"Commit",
@@ -60,7 +59,7 @@ return {
 				)
 			),
 			kit.block(
-				"Toolbar",
+				"TOOLBAR",
 				ui.column {
 					w = 620,
 					gap = "$space.4",
@@ -94,7 +93,7 @@ return {
 				}
 			),
 			kit.block(
-				"Breadcrumbs and links",
+				"BREADCRUMBS AND LINKS",
 				layout.Breadcrumbs {
 					items = {
 						{ label = "comet-native", icon = "folder", on_click = function() end },
@@ -113,18 +112,18 @@ return {
 				)
 			),
 			kit.block(
-				"Dividers",
+				"DIVIDERS",
 				ui.column {
 					w = 420,
 					gap = "$space.4",
 					layout.Divider {},
 					layout.Divider { label = "or" },
 					layout.Divider { strong = true },
-					ui.row { gap = "$space.3", items = "center", Text { "Left", tone = "secondary" }, layout.Divider { vertical = true }, Text { "Right", tone = "secondary" } },
+					ui.row { gap = "$space.3", items = "center", ui.text { "Left", color = "$text.secondary" }, layout.Divider { vertical = true }, ui.text { "Right", color = "$text.secondary" } },
 				}
 			),
 			kit.block(
-				"Key–value",
+				"KEY–VALUE",
 				ui.column {
 					w = 440,
 					layout.KeyValue {
@@ -140,7 +139,7 @@ return {
 				}
 			),
 			kit.block(
-				"Scrollbar",
+				"SCROLLBAR",
 				ui.column {
 					w = 420,
 					gap = "$space.3",
@@ -172,7 +171,7 @@ return {
 								table.unpack((function(): { Node }
 									local rows: { Node } = {}
 									for n = 1, 40 do
-										table.insert(rows, ui.row { h = "$space.6", items = "center", Text { `Line {n}`, tone = "secondary" } })
+										table.insert(rows, ui.text { `Line {n}`, h = 24, text_size = "$font.size.md", color = "$text.secondary" })
 									end
 									return rows
 								end)()),

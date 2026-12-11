@@ -43,6 +43,31 @@ local function trim(t: string): string
 	return string.match(t, "^%s*(.-)%s*$") or ""
 end
 
+-- A line in place of a list: what it has nothing of, or (`failed`) why it
+-- couldn't be had. The bots' editors share it.
+function M.note(words: any, failed: boolean?): Node
+	return ui.row {
+		w_full = true,
+		min_h = 28,
+		px = "$space.2",
+		items = "center",
+		ds.Text { words, style = "caption", tone = if failed then "danger" else "tertiary", wrap = true },
+	}
+end
+
+-- A list on its way: its rows' bars where they will stand.
+function M.loading(label: any): Node
+	return ui.column {
+		w_full = true,
+		gap = "$zeron.list.gap",
+		role = "status",
+		label = label,
+		ds.Skeleton { w_full = true, h = 28, rounded = Menu.row_radius() },
+		ds.Skeleton { w_full = true, h = 28, rounded = Menu.row_radius() },
+		ds.Skeleton { w_full = true, h = 28, rounded = Menu.row_radius() },
+	}
+end
+
 M.open = ui.state("bot_trigger_open", false)
 M.bot = ui.state("bot_trigger_bot", nil :: string?)
 M.trigger = ui.state("bot_trigger_id", nil :: string?)
@@ -387,22 +412,22 @@ local Log = ui.component(function(props: { trigger: string }): Node
 			return st
 		end, function(kind: string): Node
 			if kind == "loading" then
-				return Menu.Loading { label = ui.t("bots.trigger.log.loading") :: any }
+				return M.loading(ui.t("bots.trigger.log.loading") :: any)
 			elseif kind == "unavailable" then
-				return Menu.Note { ui.t("bots.trigger.log.unavailable") :: any }
+				return M.note(ui.t("bots.trigger.log.unavailable") :: any)
 			elseif kind == "failed" then
 				return ui.row {
 					w_full = true,
 					gap = "$space.2",
 					items = "center",
-					Menu.Note { ui.t("bots.trigger.log.failed") :: any, failed = true },
+					M.note(ui.t("bots.trigger.log.failed") :: any, true),
 					ds.Button { ui.t("bots.trigger.log.retry") :: any, tone = "secondary", size = "sm", on_click = function()
 						log:set({ state = "loading", entries = {} })
 						load(nil)
 					end },
 				}
 			elseif kind == "empty" then
-				return Menu.Note { ui.t("bots.trigger.log.empty") :: any }
+				return M.note(ui.t("bots.trigger.log.empty") :: any)
 			end
 			return ui.column {
 				w_full = true,
@@ -412,25 +437,33 @@ local Log = ui.component(function(props: { trigger: string }): Node
 				end, { key = function(e: any): string
 					return `{e.at or ""}|{(e.result or {}).kind or ""}|{e.summary or ""}`
 				end }),
-				ds.Settings.ShowMore {
-					ui.t("bots.trigger.log.older") :: any,
-					when = function(): boolean
+				ui.show(
+					function(): boolean
 						return shown_n:get() < #(log:get().entries or {}) or log:get().more == true
 					end,
-					on_click = function()
-						local list = log:peek().entries or {}
-						local n = shown_n:peek()
-						shown_n:set(n + STEP)
-						-- (All of this page shown: the engine's next.)
-						if n >= #list and log:peek().more == true then
-							local last = list[#list]
-							local before = last and M.parse_iso(last.at)
-							if before then
-								load(before)
-							end
-						end
-					end,
-				},
+					ui.row {
+						w_full = true,
+						justify = "center",
+						ds.Button {
+							ui.t("bots.trigger.log.older") :: any,
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								local list = log:peek().entries or {}
+								local n = shown_n:peek()
+								shown_n:set(n + STEP)
+								-- (All of this page shown: the engine's next.)
+								if n >= #list and log:peek().more == true then
+									local last = list[#list]
+									local before = last and M.parse_iso(last.at)
+									if before then
+										load(before)
+									end
+								end
+							end,
+						},
+					}
+				),
 			}
 		end, { w_full = true }),
 	}
@@ -565,7 +598,7 @@ function M.Dialog(): Node
 			return if #flow_options() == 0 then "none" else "some"
 		end, function(kind: string): Node
 			if kind == "none" then
-				return Menu.Note { ui.t("bots.trigger.no_flows") :: any }
+				return M.note(ui.t("bots.trigger.no_flows") :: any)
 			end
 			return ds.Select {
 				value = f.flow,
@@ -597,7 +630,7 @@ function M.Dialog(): Node
 			ui.show(function(): boolean
 				return not confirming:get()
 			end, ds.Button {
-				ds.Icon { name = "action-play", size = "sm" },
+				ds.Icon { name = "action-play", size = 14 },
 				ui.t("bots.trigger.run_now") :: any,
 				tone = "secondary",
 				size = "sm",

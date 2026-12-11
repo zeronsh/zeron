@@ -5,7 +5,6 @@ local ds = require("@ds")
 local locale = require("@ds/locale")
 local toast = require("@ds/toast")
 local store = require("@app/screens/settings/store")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -161,12 +160,14 @@ local function row(_k: Key, _i: number, now: State<Key>): Node
 			control = ui.row {
 				gap = "$space.3",
 				items = "center",
-				Text {
+				ui.text {
 					function(): string
 						return short(k().fingerprint)
 					end,
-					style = "mono_small",
-					tone = "tertiary",
+					font = "$font.mono",
+					text_size = "$font.size.xs",
+					line_height = "$font.line.xs",
+					color = "$text.tertiary",
 				},
 				ui.show(
 					function(): boolean

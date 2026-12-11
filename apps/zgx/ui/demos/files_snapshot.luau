@@ -11886,6 +11886,15441 @@ ui.command {
 
 return {}
 ]],
+		["apps/zgx/ui/demos/choices.luau"] = [[
+-- Select, slider and number stepper.
+
+local Select = require("@ds/select")
+local Slider = require("@ds/slider")
+local NumberStepper = require("@ds/stepper")
+local kit = require("@demos/kit")
+
+local appearance = ui.state("ch_appearance", "system")
+local editor = ui.state("ch_editor", nil :: string?)
+local merge = ui.state("ch_merge", "squash")
+local zone = ui.state("ch_zone", "lon")
+local long_one = ui.state("ch_long", "long")
+local volume = ui.state("ch_volume", 60)
+local scale = ui.state("ch_scale", 100)
+local context = ui.state("ch_context", 200)
+local agents = ui.state("ch_agents", 4)
+local timeout = ui.state("ch_timeout", 30)
+local opacity = ui.state("ch_opacity", 0.9)
+
+return {
+	id = "choices",
+	title = "Select, slider, stepper",
+	about = "A select opens its options over itself, the chosen one under the pointer. The slider shares the switch's groove and knob. The stepper types, steps, or takes the arrows.",
+	demo = function()
+		return kit.page(
+			kit.block(
+				"SELECT",
+				ui.row {
+					gap = "$space.6",
+					items = "start",
+					flex_wrap = true,
+					Select {
+						value = appearance,
+						label = "Appearance",
+						options = {
+							{ value = "system", label = "Match system", icon = "monitor" },
+							{ value = "light", label = "Light", icon = "global" },
+							{ value = "dark", label = "Dark", icon = "moon" },
+						},
+					},
+					Select {
+						value = editor,
+						label = "Open files in",
+						placeholder = "Choose an editor",
+						hint = "Used by Open in editor.",
+						options = {
+							{ value = "zed", label = "Zed" },
+							{ value = "cursor", label = "Cursor" },
+							{ value = "code", label = "VS Code" },
+							{ value = "xcode", label = "Xcode", disabled = true },
+						},
+					},
+					Select {
+						value = merge,
+						label = "Merge with",
+						w = 280,
+						options = {
+							{ value = "merge", label = "Merge commit", description = "Every commit, joined by a merge." },
+							{ value = "squash", label = "Squash and merge", description = "One commit on the base." },
+							{ value = "rebase", label = "Rebase and merge", description = "Each commit replayed on top." },
+						},
+					},
+				},
+				kit.row(
+					Select {
+						value = zone,
+						name = "Time zone",
+						w = 200,
+						options = {
+							{ value = "hon", label = "Honolulu" }, { value = "anc", label = "Anchorage" },
+							{ value = "van", label = "Vancouver" }, { value = "den", label = "Denver" },
+							{ value = "chi", label = "Chicago" }, { value = "nyc", label = "New York" },
+							{ value = "sao", label = "São Paulo" }, { value = "lon", label = "London" },
+							{ value = "par", label = "Paris" }, { value = "cai", label = "Cairo" },
+							{ value = "dub", label = "Dubai" }, { value = "del", label = "Delhi" },
+							{ value = "sgp", label = "Singapore" }, { value = "tok", label = "Tokyo" },
+							{ value = "syd", label = "Sydney" }, { value = "akl", label = "Auckland" },
+						},
+					},
+					Select {
+						value = long_one,
+						name = "Long",
+						w = 160,
+						options = {
+							{ value = "long", label = "A name far longer than its button" },
+							{ value = "short", label = "Short" },
+						},
+					},
+					Select { value = appearance, size = "lg", w = 200, name = "Large", options = { { value = "system", label = "Match system", icon = "monitor" }, { value = "light", label = "Light", icon = "global" }, { value = "dark", label = "Dark", icon = "moon" } } }
+				),
+				kit.row(
+					Select { value = appearance, size = "sm", w = 160, name = "Small", options = { { value = "system", label = "Match system" }, { value = "light", label = "Light" }, { value = "dark", label = "Dark" } } },
+					Select { value = appearance, disabled = true, w = 180, name = "Disabled", options = { { value = "system", label = "Match system" } } },
+					Select {
+						value = editor,
+						w = 200,
+						name = "Wrong",
+						placeholder = "Required",
+						options = { { value = "zed", label = "Zed" } },
+						error = function()
+							return if editor:get() == nil then "Choose one." else nil
+						end,
+					}
+				)
+			),
+			kit.block(
+				"SLIDER",
+				ui.column {
+					gap = "$space.5",
+					w = 360,
+					Slider {
+						value = volume,
+						min = 0,
+						max = 100,
+						step = 1,
+						label = "Volume",
+						w_full = true,
+						format = function(v)
+							return `{math.floor(v)}%`
+						end,
+					},
+					Slider {
+						value = scale,
+						min = 75,
+						max = 150,
+						label = "Interface scale",
+						w_full = true,
+						marks = {
+							{ value = 75, label = "75%" },
+							{ value = 100, label = "100%" },
+							{ value = 125, label = "125%" },
+							{ value = 150, label = "150%" },
+						},
+					},
+					Slider {
+						value = opacity,
+						min = 0.5,
+						max = 1,
+						step = 0.01,
+						label = "Window opacity",
+						w_full = true,
+						disabled = true,
+						format = function(v)
+							return `{math.floor(v * 100 + 0.5)}%`
+						end,
+					},
+				}
+			),
+			kit.block(
+				"NUMBER STEPPER",
+				kit.row(
+					NumberStepper { value = agents, min = 1, max = 8, label = "Parallel agents" },
+					NumberStepper { value = timeout, min = 5, max = 300, step = 5, unit = "s", label = "Timeout" },
+					NumberStepper { value = context, min = 0, max = 1000, step = 50, unit = "k", size = "sm", name = "Context" },
+					NumberStepper { value = agents, disabled = true, name = "Disabled", label = "Locked" }
+				)
+			)
+		)
+	end,
+}
+]],
+		["apps/zgx/ui/demos/context_menu.luau"] = [[
+-- The gallery's Context menu page: right-click (or Control-click, or focus
+-- one and press Shift+F10 or the Menu key) a session, the empty list around
+-- them, a message, a file; and, at the window's corner, one whose menu
+-- flips to stay on screen. What a choice did shows under them. A page is
+-- { id, title, about, demo, foot }.
+
+local ds = require("@ds")
+local ContextMenu = require("@ds/context_menu")
+
+type Entry = ContextMenu.Entry
+-- An entry onto a menu (typed as one, so its icon is checked as an icon).
+local function add(menu: { Entry }, entry: Entry)
+	table.insert(menu, entry)
+end
+
+-- Each menu's open state, by name (`menu:s1`, `menu:area`), so `zgx inspect
+-- set` can open one without a pointer.
+local opens: { [string]: State<boolean> } = {}
+local function opened(id: string): State<boolean>
+	if not opens[id] then
+		opens[id] = ui.state(`menu:{id}`, false)
+	end
+	return opens[id]
+end
+-- What the last choice did.
+local did = ui.state("context_menu_did", "")
+
+type Session = { id: string, title: string, project: string, time: string, status: ds.StatusKind? }
+local SESSIONS: { Session } = {
+	{ id = "s1", title = "Port the context menu to zgx", project = "comet-native", time = "now", status = "working" },
+	{ id = "s2", title = "Fix the flaky local_first shutdown test", project = "comet-native", time = "2h" },
+	{ id = "s3", title = "Review the Tailscale MTU wrapper", project = "zgx", time = "1d", status = "input" },
+	{ id = "s4", title = "Draft release notes for v0.2.129", project = "landing", time = "3d" },
+}
+local PROJECTS = { "comet-native", "zgx", "zui", "landing" }
+local pinned = ui.state("context_menu_pinned", { s2 = true } :: { [string]: boolean })
+local moved = ui.state("context_menu_moved", {} :: { [string]: string })
+local selected = ui.state("context_menu_selected", "s1")
+local sort = ui.state("context_menu_sort", "updated")
+local show_branch = ui.state("context_menu_branch", true)
+local show_pr = ui.state("context_menu_pr", false)
+
+local function said(text: string): () -> ()
+	return function()
+		did:set(text)
+	end
+end
+
+-- A session's menu, as Zeron's sidebar has it (shell.rs's chat menu), and
+-- more: what it would copy, where it would move it, and the keys for each.
+local function session_menu(s: Session): { Entry }
+	local is_pinned = pinned:peek()[s.id] == true
+	local here = moved:peek()[s.id] or s.project
+	local move_to: { Entry } = { { heading = "Projects" } }
+	for _, p in PROJECTS do
+		add(move_to, {
+			label = p,
+			icon = "folder",
+			checked = function(): boolean
+				return (moved:get()[s.id] or s.project) == p
+			end,
+			-- Where it is already: nowhere to move it.
+			disabled = p == here,
+			on_select = function()
+				local m = table.clone(moved:peek())
+				m[s.id] = p
+				moved:set(m)
+				did:set(`Moved “{s.title}” to {p}`)
+			end,
+		})
+	end
+	add(move_to, { separator = true })
+	add(move_to, { label = "New section…", icon = "plus", on_select = said("Asked for a new section") })
+	return {
+		{ label = "Open in side chat", icon = "chat-round-line", shortcut = "cmd+enter", on_select = said(`Opened “{s.title}” beside`) },
+		{ label = "Rename", icon = "pen", shortcut = "enter", on_select = said(`Renaming “{s.title}”`) },
+		{
+			label = if is_pinned then "Unpin" else "Pin",
+			icon = "pin",
+			shortcut = "cmd+shift+p",
+			on_select = function()
+				local p = table.clone(pinned:peek())
+				p[s.id] = if is_pinned then nil else true
+				pinned:set(p)
+				did:set(if is_pinned then `Unpinned “{s.title}”` else `Pinned “{s.title}”`)
+			end,
+		},
+		{
+			label = "Copy",
+			icon = "copy",
+			submenu = {
+				{ label = "Path", icon = "folder", on_select = said("Copied the path") },
+				{ label = "Session link", icon = "global", shortcut = "cmd+shift+c", on_select = said("Copied the session link") },
+				{ label = "Session ID", icon = "document", on_select = said("Copied the session ID") },
+			},
+		},
+		{ label = "Move to", icon = "folder-with-files", submenu = move_to },
+		{ separator = true },
+		{
+			label = "Archive",
+			icon = "archive-minimalistic",
+			shortcut = "cmd+backspace",
+			disabled = if s.status == "working" then "Stop it first: its agent is still working" else nil,
+			on_select = said(`Archived “{s.title}”`),
+		},
+		{
+			label = "Delete",
+			icon = "trash-bin-minimalistic",
+			danger = true,
+			confirm = "Click again to delete",
+			on_select = said(`Deleted “{s.title}”`),
+		},
+	}
+end
+
+-- The empty list's: what makes a session, and how the list is shown
+-- (toggles that leave it open, to change several at once).
+local function area_menu(): { Entry }
+	return {
+		{ label = "New session", icon = "pen-new-square", shortcut = "cmd+n", on_select = said("Started a new session") },
+		{ label = "Paste", icon = "copy", shortcut = "cmd+v", disabled = "Nothing copied to paste" },
+		{ separator = true },
+		{ heading = "Sort by" },
+		{
+			label = "Last updated",
+			icon = "clock-circle",
+			keep_open = true,
+			checked = function(): boolean
+				return sort:get() == "updated"
+			end,
+			on_select = function()
+				sort:set("updated")
+				did:set("Sorted by last updated")
+			end,
+		},
+		{
+			label = "Created",
+			icon = "calendar",
+			keep_open = true,
+			checked = function(): boolean
+				return sort:get() == "created"
+			end,
+			on_select = function()
+				sort:set("created")
+				did:set("Sorted by created")
+			end,
+		},
+		{ heading = "Show" },
+		{
+			label = "Branch",
+			icon = "git-branch",
+			keep_open = true,
+			checked = function(): boolean
+				return show_branch:get()
+			end,
+			on_select = function()
+				show_branch:set(not show_branch:peek())
+			end,
+		},
+		{
+			label = "Pull request",
+			icon = "pull-request",
+			keep_open = true,
+			checked = function(): boolean
+				return show_pr:get()
+			end,
+			on_select = function()
+				show_pr:set(not show_pr:peek())
+			end,
+		},
+	}
+end
+
+type Message = { id: string, who: "user" | "agent", text: string, streaming: boolean? }
+local MESSAGES: { Message } = {
+	{ id = "m1", who = "user", text = "Can the context menu keep its submenu open while I move to it diagonally?" },
+	{
+		id = "m2",
+		who = "agent",
+		streaming = true,
+		text = "Yes: while the pointer heads for the submenu, the rows it crosses wait before they take over…",
+	},
+}
+local function message_menu(m: Message): { Entry }
+	local entries: { Entry } = {
+		{ label = "Copy", icon = "copy", shortcut = "cmd+c", on_select = said("Copied the message") },
+		{ label = "Copy as Markdown", icon = "document", on_select = said("Copied the message as Markdown") },
+		{ label = "Quote in reply", icon = "chat-round-line", on_select = said("Quoted it in the reply") },
+	}
+	if m.who == "user" then
+		add(entries, { label = "Edit", icon = "pen", on_select = said("Editing the message") })
+	else
+		add(entries, {
+			label = "Fork from here",
+			icon = "git-branch",
+			disabled = if m.streaming then "Once the reply has finished" else nil,
+			on_select = said("Forked a new session from here"),
+		})
+	end
+	add(entries, { separator = true })
+	add(entries, {
+		label = "Delete message",
+		icon = "trash-bin-minimalistic",
+		danger = true,
+		confirm = "Click again to delete",
+		on_select = said("Deleted the message"),
+	})
+	return entries
+end
+
+type File = { path: string, change: string? }
+local FILES: { File } = {
+	{ path = "ui/ds/context_menu.luau", change = "A" },
+	{ path = "ui/ds/tokens.luau", change = "M" },
+	{ path = "ui/demos/context_menu.luau", change = "M" },
+	{ path = "README.md" },
+}
+local function file_menu(f: File): { Entry }
+	local name = string.match(f.path, "[^/]+$") or f.path
+	return {
+		{ label = "Open", icon = "document", shortcut = "enter", on_select = said(`Opened {name}`) },
+		{
+			label = "Open with",
+			icon = "arrow-up-right",
+			submenu = {
+				{ label = "Zed", icon = "pen", on_select = said(`Opened {name} in Zed`) },
+				{ label = "Visual Studio Code", icon = "pen", on_select = said(`Opened {name} in Visual Studio Code`) },
+				{ label = "Xcode", icon = "pen", on_select = said(`Opened {name} in Xcode`) },
+				{ separator = true },
+				{
+					label = "Other",
+					icon = "more-horizontal",
+					submenu = {
+						{ label = "TextEdit", icon = "document", on_select = said(`Opened {name} in TextEdit`) },
+						{ label = "Terminal", icon = "terminal", on_select = said(`Opened {name} in Terminal`) },
+					},
+				},
+			},
+		},
+		{ label = "Reveal in Finder", icon = "folder", shortcut = "cmd+shift+r", on_select = said(`Revealed {name} in Finder`) },
+		{ heading = "Copy" },
+		{ label = "Path", icon = "copy", shortcut = "cmd+alt+c", on_select = said("Copied its path") },
+		{ label = "Relative path", icon = "copy", shortcut = "cmd+shift+alt+c", on_select = said("Copied its relative path") },
+		{ separator = true },
+		{ heading = "Changes" },
+		{
+			label = "Stage",
+			icon = "check",
+			disabled = if f.change then nil else "No changes to stage",
+			on_select = said(`Staged {name}`),
+		},
+		{
+			label = "Discard changes",
+			icon = "refresh",
+			danger = true,
+			disabled = if f.change then nil else "No changes to discard",
+			confirm = "Click again to discard",
+			on_select = said(`Discarded the changes to {name}`),
+		},
+	}
+end
+
+-- A session row's fill: a wash under the pointer and when pressed; selected,
+-- the selected fill throughout (as Surface's flat selection: a wash under it
+-- would dim it).
+local SESSION_ROW = ui.variants {
+	base = { bg = "#00000000", hover = { bg = "$hover" }, active = { bg = "$pressed" } },
+	variants = { selected = { [true] = {}, [false] = {} } },
+	compound = {
+		{
+			selected = true,
+			bg = "$zeron.selected.flat.bg",
+			hover = { bg = "$zeron.selected.flat.bg" },
+			active = { bg = "$zeron.selected.flat.bg" },
+		},
+	},
+	defaults = { selected = false },
+}
+
+-- A session's row, as the sidebar's (its harness, its title, how long ago),
+-- ringed while a menu opened from the keys is open.
+local function session_row(s: Session): Node
+	return ContextMenu {
+		label = "Session actions",
+		open = opened(s.id),
+		ring = "$radius.md",
+		w_full = true,
+		items = function()
+			return session_menu(s)
+		end,
+		ui.button {
+			label = s.title,
+			w_full = true,
+			h = 32,
+			px = "$space.2",
+			gap = "$space.2",
+			items = "center",
+			rounded = "$radius.md",
+			variants = SESSION_ROW {
+				selected = function(): boolean
+					return selected:get() == s.id
+				end,
+			},
+			on_click = function()
+				selected:set(s.id)
+			end,
+			ds.Mark { name = "claude", size = 14, bare = true },
+			ds.FadeText { s.title, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
+			ui.show(function(): boolean
+				return pinned:get()[s.id] == true
+			end, ui.div { color = "$text.tertiary", ds.Icon { name = "pin", size = 12 } }),
+			if s.status then ds.StatusDot { kind = s.status, size = 8 } else nil,
+			ui.text { s.time, shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" },
+		},
+	}
+end
+
+-- A message, as the transcript draws one: the user's in a bubble at the
+-- end, the agent's on the page.
+local function message(m: Message): Node
+	local user = m.who == "user"
+	return ui.row {
+		w_full = true,
+		justify = if user then "end" else "start",
+		ContextMenu {
+			label = "Message actions",
+			open = opened(m.id),
+			ring = "$radius.lg",
+			items = function()
+				return message_menu(m)
+			end,
+			ui.div {
+				focusable = true,
+				label = m.text,
+				max_w = if user then 360 else nil,
+				px = if user then "$space.3" else "$space.1",
+				py = "$space.2",
+				rounded = "$radius.lg",
+				bg = if user then "$zeron.secondary.bg" else "#00000000",
+				ds.Text { m.text, wrap = true, tone = if m.streaming then "secondary" else "primary" },
+			},
+		},
+	}
+end
+
+local function file_row(f: File): Node
+	local name = string.match(f.path, "[^/]+$") or f.path
+	local dir = string.sub(f.path, 1, #f.path - #name)
+	return ContextMenu {
+		label = "File actions",
+		open = opened(f.path),
+		ring = "$radius.sm",
+		w_full = true,
+		items = function()
+			return file_menu(f)
+		end,
+		ui.button {
+			label = f.path,
+			w_full = true,
+			h = 28,
+			px = "$space.2",
+			gap = "$space.2",
+			items = "center",
+			rounded = "$radius.sm",
+			bg = "#00000000",
+			hover = { bg = "$hover" },
+			active = { bg = "$pressed" },
+			ui.div { color = "$text.tertiary", ds.Icon { name = "document", size = 14 } },
+			ui.text { name, shrink = 0, text_size = "$font.size.md", color = "$text.primary" },
+			ds.FadeText { dir, grow = 1, text_size = "$font.size.sm", color = "$text.tertiary" },
+			ui.text {
+				f.change or "",
+				shrink = 0,
+				font = "$font.mono",
+				text_size = "$font.size.xs",
+				color = if f.change == "A" then "$success" else "$warning",
+			},
+		},
+	}
+end
+
+-- (A specimen opens nothing.)
+local function none(): { Entry }?
+	return nil
+end
+
+local function block(title: string, ...: Child): Node
+	return ui.column {
+		gap = "$space.3",
+		ds.SectionTitle { title },
+		...,
+	}
+end
+
+return {
+	id = "context-menu",
+	title = "Context menu",
+	about = "Right-click anything: a session, the list around them, a message, a file. Or focus one and press Shift+F10.",
+	demo = function(): Node
+		local sessions: { Node } = {}
+		for _, s in SESSIONS do
+			table.insert(sessions, session_row(s))
+		end
+		local messages: { Node } = {}
+		for _, m in MESSAGES do
+			table.insert(messages, message(m))
+		end
+		local files: { Node } = {}
+		for _, f in FILES do
+			table.insert(files, file_row(f))
+		end
+		return ui.column {
+			gap = "$space.6",
+			ui.row {
+				gap = "$space.6",
+				items = "start",
+				flex_wrap = true,
+				block(
+					"SESSIONS",
+					-- The list and the room under it: the empty list's own menu.
+					ContextMenu {
+						label = "Session list",
+						open = opened("area"),
+						ring = "$radius.lg",
+						w = 320,
+						items = function()
+							return area_menu()
+						end,
+						ui.column {
+							w_full = true,
+							h = 220,
+							p = "$space.1",
+							gap = "$zeron.list.gap",
+							rounded = "$radius.lg",
+							bg = "$zeron.secondary.bg",
+							table.unpack(sessions),
+						},
+					}
+				),
+				block(
+					"FILES",
+					ui.column { w = 320, gap = "$zeron.list.gap", table.unpack(files) }
+				),
+			},
+			block("MESSAGES", ui.column { w = 664, gap = "$space.3", table.unpack(messages) }),
+			-- The panels as they open, in place: to see them without a click.
+			block(
+				"PANELS",
+				ui.row {
+					gap = "$space.6",
+					items = "start",
+					flex_wrap = true,
+					ContextMenu { still = session_menu(SESSIONS[1]), items = none },
+					ContextMenu { still = file_menu(FILES[4]), items = none },
+					ContextMenu { still = area_menu(), items = none },
+				}
+			),
+			ds.Text {
+				function(): string
+					local d = did:get()
+					return if d == "" then "Choose something and what it did shows here." else d
+				end,
+				style = "caption",
+				tone = "tertiary",
+			},
+		}
+	end,
+	-- At the window's bottom-right corner: its menu has no room to the right
+	-- or below, so it opens to the left of the pointer and above it.
+	foot = function(): Node
+		return ui.row {
+			w_full = true,
+			justify = "end",
+			ContextMenu {
+				label = "Session actions",
+				open = opened("corner"),
+				ring = "$radius.md",
+				items = function()
+					return session_menu(SESSIONS[2])
+				end,
+				ui.button {
+					label = "Right-click at the corner",
+					h = 28,
+					px = "$space.3",
+					items = "center",
+					rounded = "$radius.md",
+					bg = "$zeron.secondary.bg",
+					hover = { bg = "$zeron.secondary.hover" },
+					active = { bg = "$zeron.secondary.active" },
+					ds.Text { "Right-click at the corner", style = "caption", tone = "secondary" },
+				},
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/example_done.luau"] = [[
+-- Setup, the last step: the organization is made. What was set up, in
+-- three lines (its name and address, who was invited, where its chats
+-- live), and the way into it. Nothing to go back to.
+
+local ds = require("@ds")
+local kit = require("@demos/example_kit")
+
+return {
+	id = "ex_done",
+	title = "All set",
+	about = "The last step of setup: the organization made, what was set up in three lines, and the way in. After it the window closes and Zeron opens on the organization.",
+	demo = function()
+		return kit.stage {
+			w = 680,
+			h = 500,
+			kit.step {
+				step = 3,
+				count = 3,
+				continue = { label = "Open Halcyon Labs" },
+				kit.form {
+					wide = true,
+					title = "Halcyon Labs is ready",
+					body = "You're its owner. Here's what was set up.",
+					ds.Settings.Group {
+						ds.Settings.Row {
+							label = "Halcyon Labs",
+							description = "zeron.sh/halcyon-labs",
+							lead = ds.Tile { label = "Halcyon Labs", hue = "violet", size = 32 },
+							badge = ds.Badge { "Owner" },
+						},
+						ds.Settings.Row {
+							label = "2 invites sent",
+							description = "Theo Lindqvist and Priya Raman join as members once they accept.",
+							lead = ds.AvatarStack { people = { { id = "theo", name = "Theo Lindqvist" }, { id = "priya", name = "Priya Raman" } }, size = 24 },
+						},
+						ds.Settings.Row {
+							label = "Chats stay in step",
+							description = "Your chats and agents sync across all your devices.",
+							lead = ui.row {
+								w = 32,
+								h = 32,
+								shrink = 0,
+								items = "center",
+								justify = "center",
+								rounded = "$radius.full",
+								bg = "$zeron.tone.success.wash",
+								color = "$zeron.tone.success.ink",
+								ds.Icon { name = "check-circle", size = 16 },
+							},
+						},
+					},
+				},
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/example_git_review.luau"] = [[
+-- The git journey, third page: the review. The pull request as its
+-- reviewers see it, in the app's own three tabs (pull_request_detail.rs:
+-- Summary, Code, Activity). Summary is where to act: what it is, its checks
+-- folded to a line, the verdicts so far, and the one place to approve, ask
+-- for changes, or just comment. Code is the change itself: its files and
+-- the diff of the one chosen, with a thread on a line and a + on any
+-- other to start one. Activity is what happened, in order: the commits as
+-- one event, each comment, the checks, each verdict. Then the checks
+-- running, a check that failed, changes asked for, and the request
+-- approved; each at the window's width and a side pane's. The pieces are
+-- in git_parts.luau.
+
+local ds = require("@ds")
+local Markdown = require("@ds/markdown")
+local git = require("@demos/git_parts")
+local Comment = require("@ds/comment")
+local Changes = require("@demos/git_changes")
+
+local shown = ui.state("ex_gr_state", "running")
+local tab = ui.state("ex_gr_tab", "summary")
+local draft = ui.state("ex_gr_draft", "")
+local review = ui.state("ex_gr_review", "")
+local resolved = ui.state("ex_gr_resolved", false)
+-- The Code tab: the file chosen for the diff (the window's width), the
+-- files open in place and the folders folded (a pane's), the filter, the
+-- line a comment is being written on, its words, and the comments made
+-- (by file and line).
+local chosen = ui.state("ex_gr_chosen", "ui/ds/badge.luau")
+local open = ui.state("ex_gr_open", { ["ui/ds/badge.luau"] = true } :: { [string]: boolean })
+local folded = ui.state("ex_gr_folded", {} :: { [string]: boolean })
+local filter = ui.state("ex_gr_filter", "")
+local list_offset = ui.state("ex_gr_list_scroll", 0)
+-- Where the diff's pane is scrolled to, and the pane's frame as an element
+-- (kept from its `on_resize`: that handle reports a live `y`, a ref's
+-- doesn't): a comment opening under a line brings itself into view
+-- through them.
+local pane_offset = ui.state("ex_gr_code_scroll", 0)
+local pane_frame: any = nil
+local composing = ui.state("ex_gr_composing", "")
+local new_draft = ui.state("ex_gr_new", "")
+local reply_draft = ui.state("ex_gr_reply", "")
+local extra = ui.state("ex_gr_extra", {} :: { [string]: string })
+
+local function tab_now(): string
+	local t = tab:get()
+	return if t == "code" or t == "activity" then t else "summary"
+end
+
+local function checks_for(state: string): { git.Check }
+	if state == "running" then
+		return {
+			{ name = "Build", state = "passing", detail = "Passed in 2m 14s" },
+			{ name = "Tests", state = "running", detail = "Running, 3m so far" },
+			{ name = "Lint", state = "passing", detail = "Passed in 41s" },
+		}
+	elseif state == "failed" then
+		return {
+			{ name = "Build", state = "passing", detail = "Passed in 2m 14s" },
+			{ name = "Tests", state = "failing", detail = "2 of 318 failed: badge renders a pull request's state" },
+			{ name = "Lint", state = "passing", detail = "Passed in 41s" },
+		}
+	end
+	return {
+		{ name = "Build", state = "passing", detail = "Passed in 2m 14s" },
+		{ name = "Tests", state = "passing", detail = "318 passed in 4m 02s" },
+		{ name = "Lint", state = "passing", detail = "Passed in 41s" },
+	}
+end
+
+-- The failing check's log, open in the block when something failed.
+local FAILED_LOG = {
+	"FAIL badge renders a pull request's state (ui/ds/badge.test.luau:88)",
+	"  expected ink $zeron.pr.open, got $zeron.tone.neutral.ink",
+	"FAIL badge keeps a colour given outright (ui/ds/badge.test.luau:102)",
+	"  expected #2ea043, got #8b949e",
+	"316 passed, 2 failed in 4m 02s",
+}
+
+local function verdicts_for(state: string): { git.Verdict }
+	local now = os.time()
+	if state == "changes" then
+		return { { who = git.THEO, verdict = "changes", at = now - 2400 } }
+	elseif state == "approved" then
+		return {
+			{ who = git.THEO, verdict = "approved", at = now - 720 },
+			{ who = git.PRIYA, verdict = "approved", at = now - 60 },
+		}
+	end
+	return {}
+end
+
+return {
+	id = "ex_git_review",
+	title = "Review",
+	about = "The git journey, 3 of 4: the pull request as its reviewers see it, in the app's three tabs. Summary to act (checks folded to a line, verdicts, the review box), Code to read the change and comment on a line, Activity for what happened in order. Then the checks running, one that failed, changes asked for, and the request approved; at the window's width and a side pane's.",
+	demo = function()
+		-- The verdicts so far, over the review box: what each reviewer said.
+		local function verdicts(state: string): Node?
+			if state == "changes" then
+				return ds.Settings.Group {
+					ds.Settings.Row {
+						label = git.THEO.name,
+						description = "Asked for changes, 40 minutes ago",
+						lead = ds.Avatar { seed = git.THEO.id, size = 32, label = git.THEO.name },
+						badge = ds.ReviewBadge { state = "changes", size = "sm" },
+					},
+					ds.Settings.Row {
+						label = git.PRIYA.name,
+						description = "Hasn't looked yet",
+						lead = ds.Avatar { seed = git.PRIYA.id, size = 32, label = git.PRIYA.name },
+						badge = ds.ReviewBadge { state = "pending", size = "sm" },
+					},
+				}
+			elseif state == "approved" then
+				return ds.Settings.Group {
+					ds.Settings.Row {
+						label = git.THEO.name,
+						description = "Approved, 12 minutes ago",
+						lead = ds.Avatar { seed = git.THEO.id, size = 32, label = git.THEO.name },
+						badge = ds.ReviewBadge { state = "approved", size = "sm" },
+					},
+					ds.Settings.Row {
+						label = git.PRIYA.name,
+						description = "Approved, just now",
+						lead = ds.Avatar { seed = git.PRIYA.id, size = 32, label = git.PRIYA.name },
+						badge = ds.ReviewBadge { state = "approved", size = "sm" },
+					},
+				}
+			end
+			return nil
+		end
+		-- The review box: a note, then the verdict it goes with. Narrow, the
+		-- three ways stack, the way on first.
+		local function review_box(state: string, narrow: boolean): Node
+			if state == "approved" then
+				return ds.Callout {
+					tone = "success",
+					title = "Approved by Theo and Priya",
+					body = "Every check passed. It's ready to merge.",
+					action = { label = "Merge", primary = true },
+				}
+			end
+			local approve = ds.Button { "Approve", ds.Icon { name = "check", size = 16 }, w_full = narrow }
+			local changes = ds.Button { "Request changes", tone = "secondary", w_full = narrow }
+			local comment = ds.Button { "Comment", tone = "ghost", w_full = narrow }
+			return ui.column {
+				w_full = true,
+				gap = "$space.3",
+				ds.TextArea { value = review, placeholder = "Leave a review", name = "Review", rows = 3, max_rows = 8, w_full = true },
+				if narrow
+					then ui.column { w_full = true, gap = "$space.2", approve, changes, comment }
+					else ui.row { w_full = true, justify = "end", gap = "$space.2", comment, changes, approve },
+			}
+		end
+		-- Summary: what it is and where it stands, and the way to say so. A
+		-- failure is said once, by the checks block, which then comes first:
+		-- it is what a reviewer needs before the description, and opening it
+		-- shows the failing check and its log without a scroll.
+		local function summary(state: string, checks: { git.Check }, narrow: boolean): Node
+			local failed = state == "failed"
+			local block = git.checks_block { list = checks, open = git.checks_open, log = if failed then git.log(FAILED_LOG) else nil }
+			local description = ds.Settings.Section {
+				title = "Description",
+				ui.column { w_full = true, px = "$space.4", py = "$space.3", rounded = "$radius.xl", bg = "$zeron.settings.card", border = 1, border_color = "$zeron.settings.edge", Markdown { text = git.PR.body } },
+			}
+			return ui.column {
+				w_full = true,
+				gap = "$space.5",
+				if failed then block else description,
+				if failed then description else block,
+				ds.Settings.Section { title = "Review", verdicts(state), review_box(state, narrow) },
+			}
+		end
+		-- What stands under a line of a file, top to bottom: the thread
+		-- already there, one made here, and the comment being written. Each
+		-- is the design system's band, built with the diff's gutter as its
+		-- inset, joined to the block above it. A comment is keyed by file and
+		-- line ("ui/ds/badge.luau|n45").
+		local function blocks_under(state: string, path: string, key: string): { git.Block }?
+			local out: { git.Block } = {}
+			local at = `{path}|{key}`
+			local made = extra:get()
+			if path == "ui/ds/badge.luau" and key == "n42" then
+				table.insert(out, { kind = "thread", build = function(ctx: git.BlockCtx): Node
+					return git.thread { inset = ctx.inset, joined = ctx.joined, draft = draft, resolved = resolved, changes = state == "changes" }
+				end })
+			end
+			if made[at] then
+				table.insert(out, { kind = "made", build = function(ctx: git.BlockCtx): Node
+					local comments: { Comment.Comment } = { { author = git.ME, at = os.time(), body = made[at], mine = true } }
+					return ds.InlineThread {
+						inset = ctx.inset,
+						joined = ctx.joined,
+						location = `{path}:{string.sub(key, 2)}`,
+						draft = reply_draft,
+						me = git.ME,
+						comments = comments,
+					}
+				end })
+			end
+			if composing:get() == at then
+				table.insert(out, { kind = "composer", build = function(ctx: git.BlockCtx): Node
+					return ds.InlineComposer {
+						inset = ctx.inset,
+						joined = ctx.joined,
+						reveal = ctx.reveal,
+						location = `{path}:{string.sub(key, 2)}`,
+						value = new_draft,
+						placeholder = "Comment on this line",
+						submit = "Comment",
+						on_submit = function(text: string)
+							extra:set_key(at, text)
+							composing:set("")
+						end,
+						on_cancel = function()
+							composing:set("")
+						end,
+					}
+				end })
+			end
+			return if #out > 0 then out else nil
+		end
+		-- Code: the changed files as one list (four, or a thousand), in their
+		-- folders, with a filter and what there is over it. At the window's
+		-- width the diff of the file chosen stands beside the list in a pane
+		-- of its own, with the thread on its line 42 and a + on any line to
+		-- start one; at a pane's width a file opens its diff in place under
+		-- its row, threads and all, and the list is the one scroll surface.
+		local function code(state: string, narrow: boolean): Node
+			local files = Changes.files(git.many:peek())
+			local by_path: { [string]: Changes.File } = {}
+			for _, f in files do
+				by_path[f.path] = f
+			end
+			-- The chosen file is one of these; the first, if not.
+			if not by_path[chosen:peek()] and files[1] then
+				ui.after(0, function()
+					chosen:set(files[1].path)
+				end)
+			end
+			if narrow then
+				-- The files in their card (what there is and the filter as its
+				-- head), each opening its diff in place; a comment opening under
+				-- a line brings itself into the list's frame.
+				local list_frame: any = nil
+				return Changes.panel {
+					files = files,
+					filter = filter,
+					narrow = true,
+					folded = folded,
+					open = open,
+					after = function(path: string, key: string): { git.Block }?
+						return blocks_under(state, path, key)
+					end,
+					on_comment = function(path: string, key: string)
+						composing:set(`{path}|{key}`)
+					end,
+					reveal = {
+						offset = list_offset,
+						frame = function()
+							return list_frame
+						end,
+					},
+					offset = list_offset,
+					on_frame = function(el)
+						list_frame = el
+					end,
+				}
+			end
+			local function diff_now(): Node
+				local f = by_path[chosen:get()] or files[1]
+				return git.diff(f.path, f.status, f.add, f.del, {
+					narrow = false,
+					after = function(key: string): { git.Block }?
+						return blocks_under(state, f.path, key)
+					end,
+					on_comment = function(key: string)
+						composing:set(`{f.path}|{key}`)
+					end,
+					reveal = {
+						offset = pane_offset,
+						frame = function()
+							return pane_frame
+						end,
+					},
+				})
+			end
+			-- Another file, another diff; a comment opened or made under a
+			-- line, a block in place under it.
+			local diff = ui.presence(function(): string
+				return chosen:get()
+			end, function(_: string): Node
+				return diff_now()
+			end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 100 }, exit = { opacity = 0, duration = 50 }, mode = "wait" })
+			local pane = ui.div {
+				grow = 1,
+				min_w = 0,
+				min_h = 0,
+				h_full = true,
+				on_resize = function(_size, el)
+					pane_frame = el
+				end,
+				ui.scroll {
+					id = "diff-scroll",
+					offset = pane_offset,
+					w_full = true,
+					h_full = true,
+					fade = { 16, 16 },
+					fade_overflow = true,
+					diff,
+				},
+			}
+			-- The list's card and the diff's start on one line, their heads of
+			-- one height, so their first rows share a line.
+			local panel = Changes.panel {
+				files = files,
+				filter = filter,
+				folded = folded,
+				chosen = chosen,
+				on_choose = function(f: Changes.File)
+					chosen:set(f.path)
+				end,
+				offset = list_offset,
+			}
+			return ui.row {
+				w_full = true,
+				grow = 1,
+				min_h = 0,
+				gap = "$space.4",
+				items = "stretch",
+				ui.column { w = 300, shrink = 0, min_h = 0, panel },
+				pane,
+			}
+		end
+		local function page(state: string, narrow: boolean, fixed: boolean): Node
+			local checks = checks_for(state)
+			local passing = 0
+			for _, c in checks do
+				passing += if c.state == "passing" then 1 else 0
+			end
+			local review_state = if state == "changes" then "changes" elseif state == "approved" then "approved" else "pending"
+			local checks_state = if state == "running" then "running" elseif state == "failed" then "failing" else "passing"
+			local events = git.events { checks = checks, verdicts = verdicts_for(state) }
+			-- The Code tab is built in place at the window's height; the
+			-- other two come and go under the tabs.
+			local content: Node = if fixed
+				then code(state, narrow)
+				else ui.presence(tab_now, function(t: string): Node
+					if t == "activity" then
+						return git.activity(events)
+					end
+					return summary(state, checks, narrow)
+				end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" })
+			return ui.column {
+				w_full = true,
+				grow = if fixed then 1 else nil,
+				min_h = if fixed then 0 else nil,
+				gap = "$space.5",
+				git.header("open", narrow),
+				git.tabs {
+					value = tab,
+					narrow = narrow,
+					options = {
+						{ value = "summary", label = "Summary" },
+						{ value = "code", label = "Code", count = #git.FILES },
+						{ value = "activity", label = "Activity", count = #events },
+					},
+					badges = {
+						ds.ChecksBadge { state = checks_state :: any, passed = passing, total = #checks, size = "md" },
+						ds.ReviewBadge { state = review_state :: any, size = "md" },
+					},
+				},
+				content,
+			}
+		end
+		return git.window {
+			states = {
+				{ value = "running", label = "Checks running" },
+				{ value = "failed", label = "A check failed" },
+				{ value = "changes", label = "Changes requested" },
+				{ value = "approved", label = "Approved" },
+			},
+			state = shown,
+			fixed = function(): boolean
+				return tab_now() == "code"
+			end,
+			body = function(narrow: boolean, fixed: boolean): Node
+				return ui.presence(function(): string
+					return shown:get()
+				end, function(state: string): Node
+					return page(state, narrow, fixed)
+				end, { w_full = true, h_full = fixed, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" })
+			end,
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/example_members.luau"] = [[
+-- Settings: members. Who's in the organization, who's been asked, and what
+-- each can do, with seats counted and the ways out asked twice.
+
+local ds = require("@ds")
+local kit = require("@demos/example_kit")
+
+local query = ui.state("ex_mem_query", "")
+local shown = ui.state("ex_mem_state", "ready")
+local removing = ui.state("ex_mem_removing", false)
+local inviting = ui.state("ex_mem_inviting", false)
+local invitees = ui.state("ex_mem_invitees", {} :: { string })
+
+type Member = { id: string, name: string, email: string, role: string, you: boolean?, seen: string }
+
+local MEMBERS: { Member } = {
+	{ id = "mara", name = "Mara Okafor", email = "mara@halcyon.dev", role = "owner", you = true, seen = "Active now" },
+	{ id = "theo", name = "Theo Lindqvist", email = "theo@halcyon.dev", role = "admin", seen = "Active 2 hours ago" },
+	{ id = "priya", name = "Priya Raman", email = "priya@halcyon.dev", role = "member", seen = "Active yesterday" },
+	{ id = "jonas", name = "Jonas Weber", email = "jonas@halcyon.dev", role = "member", seen = "Active 3 days ago" },
+	{ id = "ines", name = "Ines Duarte", email = "ines@halcyon.dev", role = "viewer", seen = "Active last week" },
+}
+local INVITES = {
+	{ email = "sam@halcyon.dev", when = "Invited 2 days ago · Member" },
+	{ email = "lena@northwind.io", when = "Invite expired · Viewer", expired = true },
+}
+local ROLES = {
+	{ value = "admin", label = "Admin" },
+	{ value = "member", label = "Member" },
+	{ value = "viewer", label = "Viewer" },
+}
+
+-- The members the search finds.
+local found = ui.computed(function(): { Member }
+	local q = string.lower(query:get())
+	local out: { Member } = {}
+	for _, m in MEMBERS do
+		if q == "" or string.find(string.lower(m.name .. " " .. m.email), q, 1, true) then
+			table.insert(out, m)
+		end
+	end
+	return out
+end)
+
+local function row(m: Member): Node
+	local control: Node
+	if m.role == "owner" then
+		control = ds.Badge { "Owner", size = "md" }
+	else
+		control = ui.row {
+			gap = "$space.1",
+			items = "center",
+			ds.Select { value = ui.state(`ex_mem_role_{m.id}`, m.role), name = `{m.name}'s role`, size = "sm", w = 108, options = ROLES },
+			ds.IconButton { icon = "more-horizontal", label = `More for {m.name}`, size = "md", tone = "quiet", on_click = function() removing:set(true) end },
+		}
+	end
+	return ds.Settings.Row {
+		label = m.name,
+		description = `{m.email} · {m.seen}`,
+		lead = ds.Avatar { seed = m.id, size = 32 },
+		badge = if m.you then ds.Badge { "You" } else nil,
+		control = control,
+	}
+end
+
+-- A pending invitation: who, and the ways to send it again or take it back.
+local function invitation(i: any): Node
+	return ds.Settings.Row {
+		label = i.email,
+		description = i.when,
+		lead = ds.Avatar { seed = i.email, size = 32 },
+		badge = if i.expired then ds.Badge { "Expired", tone = "warning" } else nil,
+		control = ui.row {
+			gap = "$space.1",
+			ds.Button { "Resend", tone = "ghost", size = "sm" },
+			ds.Button { "Revoke", tone = "ghost", size = "sm" },
+		},
+	}
+end
+
+return {
+	id = "ex_members",
+	title = "Members",
+	about = "Settings → Members: everyone in the organization, found by name, each with a role to change and a way out; the invitations still open, with the seats they hold. And what shows while they load, when they fail, and when a search finds no one.",
+	demo = function()
+		local function body(key: string): Node
+			if key == "loading" then
+				return ds.Settings.Group { ds.SkeletonRow { trail = 108 }, ds.SkeletonRow { title = 110, line = 200, trail = 108 }, ds.SkeletonRow { title = 130, line = 220, trail = 108 }, ds.SkeletonRow { title = 100, line = 180, trail = 108 } }
+			elseif key == "failed" then
+				return ds.Callout { tone = "danger", title = "Couldn't load members", body = "Something went wrong on our side. Your team's access hasn't changed.", action = { label = "Try again", on_click = function() shown:set("ready") end } }
+			end
+			if key == "nobody" then
+				return ds.EmptyState { icon = "search", title = "No one by that name", body = "Check the spelling, or invite them.", size = "sm", action = { label = "Invite someone", on_click = function() inviting:set(true) end } }
+			end
+			-- Those the search finds, each row its member's as the search
+			-- narrows and widens.
+			return ds.Settings.Each(found, row, {
+				key = function(m: any): string
+					return m.id
+				end,
+			})
+		end
+		return kit.stage {
+			states = {
+				{ value = "ready", label = "Ready" },
+				{ value = "loading", label = "Loading" },
+				{ value = "failed", label = "Failed" },
+			},
+			state = shown,
+			w = 900,
+			h = 640,
+			overlays = {
+				ds.Dialog {
+					open = removing,
+					title = "Remove Priya Raman?",
+					body = "They lose access to Halcyon Labs at once. Chats they started stay with the team.",
+					tone = "danger",
+					confirm = { label = "Remove" },
+				},
+				ds.Dialog {
+					open = inviting,
+					title = "Invite to Halcyon Labs",
+					body = "3 seats left. Each invitation holds one for 7 days.",
+					size = "md",
+					confirm = { label = "Send invites" },
+					ds.TokenField { value = invitees, name = "Email addresses", placeholder = "name@company.com", w_full = true, autofocus = true },
+				},
+			},
+			kit.settings {
+				page = "members",
+				ds.Settings.Page {
+					title = "Members",
+					description = "Everyone in Halcyon Labs, and what they can do here.",
+					-- The search beside the one action, over the list it filters.
+					trail = ui.row {
+						gap = "$space.2",
+						items = "center",
+						ds.SearchField { value = query, placeholder = "Find someone", size = "sm", w = 180 },
+						ds.Button { "Invite", size = "sm", on_click = function() inviting:set(true) end },
+					},
+					ds.Settings.Section {
+						ui.presence(function(): string
+							local s = shown:get()
+							if s ~= "ready" then
+								return s
+							end
+							return if #found:get() > 0 then "found" else "nobody"
+						end, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
+					},
+					-- Invitations hold seats, so the seats stand at the head of them.
+					ds.Settings.Section {
+						title = "Invitations",
+						ds.Settings.Group {
+							ds.Settings.Row {
+								label = "7 of 10 seats used",
+								description = "Pending invitations hold a seat until they expire.",
+								control = ui.row { gap = "$space.3", items = "center", ds.ProgressBar { value = function() return 0.7 end, w = 120, label = "Seats used" }, ds.Button { "Add seats", tone = "secondary", size = "sm" } },
+							},
+							invitation(INVITES[1]),
+							invitation(INVITES[2]),
+						},
+					},
+				},
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/example_profile.luau"] = [[
+-- Settings: a profile. Who you are to your team, with your member card
+-- beside the fields as the live preview of it: the fields at the left, and
+-- at the right the card as it will be, your name on it changing as you
+-- type it (one composed object: the card, and the ways to share it in a
+-- quiet pill of glyphs under it, as wide as the card; no name or number
+-- beside it that the card already says). Live: it tilts and shines under
+-- the pointer. Where the
+-- window is too narrow for two columns, the card stands centred over the
+-- fields instead. Someone with no card yet sees the card's outline in the
+-- same place, and the way to one.
+--
+-- The groups that aren't about how you appear (your preferences, where
+-- you're signed in, the way out) stay in the fields' column under the
+-- identity group: one column of groups keeps the page's rhythm, and the
+-- card's column stays the object's own.
+
+local ds = require("@ds")
+local kit = require("@demos/example_kit")
+
+local name = ui.state("ex_pr_name", "Mara Okafor")
+local title = ui.state("ex_pr_title", "Staff engineer")
+local zone = ui.state("ex_pr_zone", "lisbon")
+local digest = ui.state("ex_pr_digest", true)
+local shown = ui.state("ex_pr_state", "ready")
+local deleting = ui.state("ex_pr_deleting", false)
+-- The card's own state: shared, copied, or neither (the control sets it).
+local card_state = ui.state("ex_pr_card", "ready")
+-- The window's width (the demo's switch): settings' own, or one too narrow
+-- for the list of pages, which goes, and for two columns.
+local width = ui.state("ex_pr_width", "full")
+local function narrow(): boolean
+	return width:get() == "narrow"
+end
+local FULL, NARROW = 900, 560
+
+-- Your card, as the directory has it: the next number on the day the
+-- account was made (there were 1,373 members on Oct 28, 2026), and the
+-- badges given since (none yet). Its name is the display name's, as typed.
+local YOU = {
+	number = 1378,
+	-- The username: the card's address (zeron.sh/c/mara), chosen once.
+	username = "mara",
+	since = "Oct 30, 2026",
+	layers = {
+		{ src = "assets/cards/blossom/sky.webp", depth = 0 },
+		{ src = "assets/cards/blossom/far.webp", depth = 1 },
+		{ src = "assets/cards/blossom/near.webp", depth = 2 },
+		{ src = "assets/cards/blossom/detail.webp", depth = 3 },
+	},
+	holo = "glyph",
+	badges = {} :: { ds.CardBadge },
+}
+
+-- The card beside the fields: a card's 300 by 420 at this, the column it
+-- stands in as wide as it.
+local ZOOM = 0.6
+local W, H = 300, 420
+local CARD_W = W * ZOOM
+
+-- A card's outline where a card would be, for someone without one yet: a
+-- dashed hairline on the card's own shape, the mark faint in its corner.
+local function outline(): Node
+	return ui.div {
+		w = CARD_W,
+		h = H * ZOOM,
+		shrink = 0,
+		p = "$space.3",
+		rounded = "$zeron.card.radius",
+		border = 1,
+		border_dash = { 4, 4 },
+		border_color = "$border.strong",
+		ui.text { "zeron", font = "$font.sans", weight = "$font.weight.bold", text_size = "$font.size.xs", color = "$text.disabled" },
+	}
+end
+
+return {
+	id = "ex_profile",
+	title = "Profile",
+	about = "Settings → Profile: your photo, name and title as your team sees them, with your member card beside the fields as the live preview (your name on it as you type), the ways to share it under it, your preferences, the devices you're signed in on, and an account deletion that makes you type your email. A save that says how it went; a profile with no card yet.",
+	demo = function()
+		local function name_error(): string?
+			return if string.match(name:get(), "%S") then nil else "Your teammates need something to call you."
+		end
+		local function has_card(): boolean
+			return shown:get() ~= "nocard"
+		end
+		-- The card as it will be, your name on it as you type it; under it,
+		-- the ways to share it, glyphs alone, the card's width.
+		local function preview(): Node
+			return ui.column {
+				w = CARD_W,
+				shrink = 0,
+				gap = "$space.3",
+				items = "center",
+				ui.div {
+					zoom = ZOOM,
+					shrink = 0,
+					ds.MemberCard {
+						number = YOU.number,
+						name = function(): string
+							local n = name:get()
+							return if string.match(n, "%S") then n else "—"
+						end,
+						since = YOU.since,
+						layers = YOU.layers,
+						holo = YOU.holo,
+						badges = if #YOU.badges > 0 then YOU.badges else nil,
+					},
+				},
+				-- Its address, the username: where the card lives, what the
+				-- ways under it share.
+				ui.text { `zeron.sh/c/{YOU.username}`, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" },
+				ds.CardActions { state = card_state, form = "glyphs", w = CARD_W },
+			}
+		end
+		-- No card yet (no username chosen, or no account): its outline in the
+		-- same place, and the way to one, which is a username.
+		local function missing(): Node
+			return ui.column {
+				w = CARD_W,
+				shrink = 0,
+				gap = "$space.3",
+				items = "center",
+				outline(),
+				ui.text { "No card yet", text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" },
+				ds.Button { "Claim a username", tone = "secondary", size = "sm" },
+			}
+		end
+		local function aside(): Node
+			return ui.presence(has_card, function(with_card: boolean): Node
+				return if with_card then preview() else missing()
+			end, { enter = { opacity = { 0, 1 }, duration = 160 }, exit = { opacity = 0, duration = 80 }, mode = "wait" })
+		end
+		return kit.stage {
+			states = {
+				{ value = "ready", label = "Ready" },
+				{ value = "saving", label = "Saving" },
+				{ value = "failed", label = "Failed" },
+				{ value = "nocard", label = "No card" },
+			},
+			state = shown,
+			also = ds.Segmented {
+				value = width,
+				options = { { value = "full", label = "Full window" }, { value = "narrow", label = "Narrow" } },
+				label = "Width",
+			},
+			w = function(): number
+				return if narrow() then NARROW else FULL
+			end,
+			h = 640,
+			overlays = {
+				ds.Dialog {
+					open = deleting,
+					title = "Delete your account?",
+					body = "You'll leave Halcyon Labs and be signed out everywhere. This can't be undone.",
+					tone = "danger",
+					size = "md",
+					confirm_text = "mara@halcyon.dev",
+					confirm = { label = "Delete account" },
+				},
+			},
+			kit.settings {
+				page = "profile",
+				-- (Built again as the width switches: the aside moves.)
+				ui.presence(narrow, function(is_narrow: boolean): Node
+					return ds.Settings.Page {
+						title = "Profile",
+						description = "How you appear to everyone in Halcyon Labs.",
+						aside = aside(),
+						aside_w = CARD_W,
+						aside_top = is_narrow,
+						ui.show(function()
+							return shown:get() == "failed"
+						end, ds.Callout { tone = "danger", title = "Couldn't save your profile", body = "Your changes are still here. Check your connection and try again.", action = { label = "Try again", on_click = function() shown:set("ready") end } }),
+						-- Who you are: what the card beside it previews.
+						ds.Settings.Section {
+							ds.Settings.Group {
+								ds.Settings.Row {
+									label = "Photo",
+									description = "Shows beside your chats and comments.",
+									lead = ds.Avatar { seed = "mara", size = 40 },
+									control = ds.Button { "Change", tone = "secondary", size = "sm" },
+								},
+								ds.Settings.Row {
+									label = "Name",
+									description = "What your teammates call you. It's on your card.",
+									stacked = true,
+									control = ds.TextField { value = name, name = "Name", w_full = true, error = name_error },
+								},
+								ds.Settings.Row {
+									label = "Title",
+									description = "Under your name, wherever it shows.",
+									stacked = true,
+									control = ds.TextField { value = title, name = "Title", placeholder = "What you do", w_full = true },
+								},
+								-- The username: chosen once, so no control; what it is,
+								-- or that it isn't yet (the card's column offers it).
+								ds.Settings.Row {
+									label = "Username",
+									description = function()
+										return if has_card() then `zeron.sh/c/{YOU.username}` else "Not chosen yet. Your card needs one."
+									end,
+								},
+								ds.Settings.Row {
+									label = "Email",
+									description = "mara@halcyon.dev",
+									badge = ds.Badge { "Verified", tone = "success", icon = "check-circle" },
+									control = ds.Button { "Change", tone = "secondary", size = "sm" },
+								},
+							},
+							ui.row {
+								w_full = true,
+								justify = "end",
+								pt = "$space.2",
+								gap = "$space.2",
+								ds.Button {
+									function()
+										return if shown:get() == "saving" then "Saving…" else "Save changes"
+									end,
+									disabled = function()
+										return shown:get() == "saving" or name_error() ~= nil
+									end,
+								},
+							},
+						},
+						ds.Settings.Section {
+							title = "Preferences",
+							ds.Settings.Group {
+								ds.Settings.Row {
+									label = "Time zone",
+									description = "Used for quiet hours and your weekly digest.",
+									control = ds.Select {
+										value = zone,
+										name = "Time zone",
+										w = 160,
+										options = {
+											{ value = "lisbon", label = "Lisbon" },
+											{ value = "london", label = "London" },
+											{ value = "berlin", label = "Berlin" },
+											{ value = "nyc", label = "New York" },
+										},
+									},
+								},
+								ds.Settings.Row { label = "Weekly digest", description = "What your agents did, on Monday mornings.", control = ds.Switch { value = digest, label = "Weekly digest" } },
+							},
+						},
+						ds.Settings.Section {
+							title = "Signed in on",
+							ds.Settings.Group {
+								ds.Settings.Row { label = "Mara's MacBook Pro", description = "Lisbon · Active now", icon = "laptop", badge = ds.Badge { "This device" } },
+								ds.Settings.Row { label = "build-box-02", description = "Frankfurt · 3 hours ago", icon = "remote-server", control = ds.Button { "Sign out", tone = "ghost", size = "sm" } },
+							},
+						},
+						ds.Settings.Section {
+							ds.Settings.Group {
+								ds.Settings.Row { label = "Delete account", description = "Your chats stay with your team. This can't be undone.", danger = true, on_click = function() deleting:set(true) end },
+							},
+						},
+					}
+				end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 160 }, exit = { opacity = 0, duration = 80 }, mode = "wait" }),
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/example_setup_done.luau"] = [[
+-- Setup's ending for this device (onboarding.rs render_done): what was set
+-- up, a line each (the look, sync, GitHub when you're signed in, the
+-- agents), and the way into Zeron. Not a numbered step, so no dots. With
+-- no project yet, the way on is adding one (a project is a folder on one
+-- of your devices) and I'll do this later stands beside it; with projects
+-- already (synced from another device), it's simply Start using Zeron.
+-- Anything skipped says where it waits ("Not yet · Settings → Cloud").
+--
+-- Each line keeps its place whatever it says; signed out, GitHub's line
+-- isn't there at all, as GitHub isn't a step then.
+
+local ds = require("@ds")
+local kit = require("@demos/example_kit")
+local setup = require("@demos/setup_parts")
+
+local shown = ui.state("ex_sd_state", "first")
+
+local function skipped(): boolean
+	return shown:get() == "skipped"
+end
+local function projects(): boolean
+	return shown:get() == "projects"
+end
+
+-- A line of the summary (ds.Onboarding.Fact, the app's own step's).
+local function fact(label: string, value: () -> string): Node
+	return ds.Onboarding.Fact { label = label, value = value }
+end
+
+return {
+	id = "ex_setup_done",
+	title = "You're all set",
+	about = "The ending of this device's setup: the look, sync, GitHub (signed in only) and the agents, a line each, anything skipped saying where it waits; then Add a project (or I'll do this later), or Start using Zeron when projects came with the account.",
+	demo = function()
+		local function view(account: string): Node
+			local inside = account == "in"
+			local rows: { Node } = {
+				fact("Appearance", function()
+					return "Dark · Zeron"
+				end),
+				fact("Sync", function()
+					return if inside then "On" else "Only on this Mac"
+				end),
+			}
+			if inside then
+				table.insert(rows, fact("GitHub", function()
+					return if skipped() then "Not yet · Settings → Cloud" else "Connected"
+				end))
+			end
+			table.insert(rows, fact("Agents", function()
+				return if skipped() then "None yet" else "Claude Code, Codex and Cursor"
+			end))
+			return kit.step {
+				back = kit.back {},
+				aside = ui.show(function()
+					return not projects()
+				end, kit.quiet { label = "I'll do this later" }),
+				continue = {
+					label = function()
+						return if projects() then "Start using Zeron" else "Add a project"
+					end,
+				},
+				kit.form {
+					wide = true,
+					title = "You're all set",
+					body = function()
+						return if projects() then "Pick a project and start a chat." else "A project is a folder on one of your devices. Add one to start a chat."
+					end,
+					ds.Settings.Group(rows :: any),
+				},
+			}
+		end
+		return kit.stage {
+			states = {
+				{ value = "first", label = "No projects" },
+				{ value = "projects", label = "Has projects" },
+				{ value = "skipped", label = "Skipped some" },
+			},
+			state = shown,
+			also = setup.account_switch(),
+			w = 680,
+			h = 500,
+			ui.presence(function(): string
+				return setup.account:get()
+			end, view, { w_full = true, h_full = true }),
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/example_way_in.luau"] = [[
+-- The intro's way in (ds.Onboarding.WayIn), on stills of the scene it
+-- stands on: the night it opens on and the sunrise the way in shows over,
+-- with its words. Setup's forward pill in glass, a size for the window and
+-- a step up for a whole display. Hover and press it; Tab for its focus
+-- ring.
+
+local ds = require("@ds")
+local Onboarding = ds.Onboarding
+
+-- The scene's plates (intro.luau's), shown whole: past the reveal, the
+-- picture under its characters.
+local PLATES = {
+	{ src = "assets/art/plate-1-night.jpg", label = "Night" },
+	{ src = "assets/art/plate-3-sunrise.jpg", label = "Sunrise" },
+}
+
+type Option = { label: string, size: "md" | "lg" }
+local OPTIONS: { Option } = {
+	{ label = "Window size", size = "md" },
+	{ label = "Display size", size = "lg" },
+}
+
+-- A still of the scene, `w` by `h`, with what stands on it.
+local function still(src: string, w: number, h: number, ...: Node): Node
+	return ui.overlay {
+		w = w,
+		h = h,
+		rounded = "$radius.lg",
+		overflow = "hidden",
+		ui.image { src = src, absolute = true, left = 0, right = 0, top = 0, bottom = 0, fit = "cover" },
+		ui.column {
+			absolute = true,
+			left = 0,
+			right = 0,
+			top = 0,
+			bottom = 0,
+			items = "center",
+			justify = "center",
+			gap = "$space.6",
+			...,
+		},
+	}
+end
+
+return {
+	id = "ex_way_in",
+	title = "Intro: the way in",
+	about = "The intro's Get started: setup's forward pill (the one sign-in's Create an account is) in frosted glass, a white tint over a blur of the sky, a hairline and light words, so it stands on the night and on the sunrise, and is the same object the intro hands over to sign-in.",
+	demo = function()
+		local rows: { Node } = {}
+		for _, plate in PLATES do
+			local cells: { Node } = {}
+			for _, o in OPTIONS do
+				table.insert(
+					cells,
+					ui.column {
+						gap = "$space.2",
+						still(plate.src, 260, 150, Onboarding.WayIn { label = "Get started", size = o.size }),
+						ds.Text { `{plate.label} · {o.label}`, style = "caption", tone = "tertiary" },
+					}
+				)
+			end
+			table.insert(rows, ui.row { gap = "$space.3", flex_wrap = true, table.unpack(cells) })
+		end
+		return ui.column {
+			gap = "$space.6",
+			ui.column { gap = "$space.4", table.unpack(rows) },
+			-- In place: under the words, at the display's size.
+			ui.column {
+				gap = "$space.2",
+				still(
+					"assets/art/plate-3-sunrise.jpg",
+					820,
+					360,
+					ui.text {
+						"Your agents, anywhere.",
+						-- (The intro's own words, art outside the ds, scaled to the still.)
+						font = ui.raw("Instrument Serif", "the intro's own type, art outside the ds"),
+						text_size = ui.raw(56, "the intro's words, at this still's scale"),
+						color = "$zeron.scene.words",
+					},
+					Onboarding.WayIn { id = "way_in", label = "Get started", size = "lg" }
+				),
+				ds.Text { "In place, under the words", style = "caption", tone = "tertiary" },
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/files.luau"] = [[
+-- The gallery's Files page: a project's tree beside the file it shows.
+-- This checkout's own files, as git lists them (a snapshot taken by
+-- tools/files_snapshot.py: a script reads only files the user picks), with
+-- their status and, for a sample of them, their text; or fifty
+-- thousand made-up files, to feel the tree at size. Opening takes a moment,
+-- as reading would. A page is { id, title, about, demo }.
+
+local ds = require("@ds")
+local control = require("@ds/control")
+local FileTree = require("@ds/file_tree")
+local FileViewer = require("@ds/file_viewer")
+local FilesPane = require("@ds/files_pane")
+local Inline = require("@ds/inline_block")
+local snapshot = require("@demos/files_snapshot")
+
+type Doc = FileViewer.Doc
+-- The snapshot's pictures' sizes (width and height) and files' text, by
+-- path. (Generated data, its tables keyed by literal paths: read here by
+-- any path, so typed as the maps they are, through this one cast.)
+local by_path = snapshot :: any
+local IMAGE_SIZES: { [string]: { number } } = by_path.images
+local TEXTS: { [string]: string } = by_path.texts
+
+-- Which project: this checkout, or the large one.
+local source = ui.state("files_source", "checkout")
+local active = ui.state("files_active", nil :: string?)
+local reveal = ui.state("files_reveal", nil :: string?)
+local doc = ui.state("files_doc", nil :: Doc?)
+-- How wide the pane is, tree and file together (0: all there is): Zeron's
+-- right pane at its narrowest and its default, where the tree can't sit
+-- beside the file and comes over it instead.
+local pane = ui.state("files_pane", 0)
+-- Whether the tree shows beside the file: remembered, as the app would.
+local tree_shown = ui.persist("files_tree", true)
+-- The file header's shape, to compare: one line, two, or the path.
+local head = ui.state("files_head", "line" :: FileViewer.Head)
+-- The pane's own commands (`toggle`), for the key bound below.
+local pane_commands: { [string]: () -> () } = {}
+local pane_ref = ui.ref()
+-- ⇧⌘E hides and shows the tree from anywhere while the page shows.
+ui.command {
+	id = "files.tree",
+	title = "Toggle File Tree",
+	menu = "View",
+	key = FilesPane.keys,
+	run = function()
+		local toggle = pane_commands.toggle
+		if pane_ref.mounted and toggle then
+			toggle()
+		end
+	end,
+}
+-- What stands between the file's lines: a comment being written, and any
+-- note or thread put there, and the words of each.
+type Note = { key: string, line: number, kind: string? }
+local notes = ui.state("files_notes", {} :: { Note })
+local note_draft = ui.state("files_note_draft", "")
+local function drop_note(key: string)
+	local keep: { Note } = {}
+	for _, n in notes:peek() do
+		if n.key ~= key then
+			table.insert(keep, n)
+		end
+	end
+	notes:set(keep)
+end
+-- The tree's scroll position (named, so `zgx inspect set` can drive it).
+local offset = ui.state("files_offset", 0)
+-- What a picked file holds (`Open…`), outside either project.
+local picked: { path: string, text: string?, image: string? }? = nil
+
+local IMAGE = { png = true, jpg = true, jpeg = true }
+local BINARY = {
+	ttf = true, otf = true, woff = true, woff2 = true, ico = true, icns = true, zip = true, gz = true,
+	tgz = true, a = true, so = true, dylib = true, wasm = true, bin = true, car = true, mp4 = true,
+	mov = true, jar = true, rlib = true, pdf = true, keystore = true, gif = true, webp = true, db = true,
+	sqlite = true, xcuserstate = true, otc = true, ttc = true, riv = true,
+}
+local LIMIT = 8 * 1024 * 1024
+-- Where the gallery's own files sit in the checkout: image src paths are
+-- relative to ui/.
+local UI_DIR = "apps/zgx/ui/"
+-- What was renamed or moved (each `from` to `to`, in order) and made, so a
+-- file keeps its text wherever it goes and a new one opens empty.
+local moves: { { from: string, to: string } } = {}
+local made: { [string]: boolean } = {}
+local function original(path: string): string
+	for i = #moves, 1, -1 do
+		local mv = moves[i]
+		if path == mv.to then
+			path = mv.from
+		elseif string.sub(path, 1, #mv.to + 1) == mv.to .. "/" then
+			path = mv.from .. string.sub(path, #mv.to + 1)
+		end
+	end
+	return path
+end
+
+local function ext(path: string): string
+	return string.lower(string.match(path, "%.([^%./]+)$") or "")
+end
+
+-- This checkout.
+local checkout = FileTree.lines(snapshot.name, snapshot.files, snapshot.root)
+
+-- Fifty thousand files: eighty packages of modules, a generated folder of
+-- five thousand, and a vendored one git ignores. Made in order, so no sort.
+local large_model: FileTree.Model? = nil
+local function hash(n: number): number
+	n = bit32.bxor(n, bit32.rshift(n, 16))
+	n = (n * 0x45d9f3b) % 0x100000000
+	n = bit32.bxor(n, bit32.rshift(n, 16))
+	return n
+end
+local function status_for(i: number): FileTree.Status?
+	local r = hash(i) % 1000
+	if r < 30 then
+		return "modified"
+	elseif r < 40 then
+		return "added"
+	elseif r < 52 then
+		return "untracked"
+	elseif r < 55 then
+		return "deleted"
+	elseif r < 57 then
+		return "renamed"
+	elseif r < 58 then
+		return "conflict"
+	end
+	return nil
+end
+local WORDS = { "auth", "billing", "cache", "config", "editor", "events", "files", "graph", "index", "layout", "mesh", "net", "parse", "query", "render", "search", "store", "sync", "theme", "worker" }
+local function large(): FileTree.Model
+	if large_model then
+		return large_model
+	end
+	local m = FileTree.model("monorepo", nil)
+	local add = FileTree.add
+	local n = 0
+	local pkgs = add(m, 0, "packages", true)
+	local gen = add(m, 0, "generated", true)
+	local vendor = add(m, 0, "vendor", true, "ignored")
+	for p = 1, 80 do
+		local pkg = add(m, pkgs, string.format("pkg-%02d-%s", p, WORDS[(p - 1) % #WORDS + 1]), true)
+		local src = add(m, pkg, "src", true)
+		local tests = add(m, pkg, "tests", true)
+		for mod = 1, 20 do
+			local dir = add(m, src, string.format("%s-%02d", WORDS[(mod - 1) % #WORDS + 1], mod), true)
+			for f = 1, 24 do
+				n += 1
+				add(m, dir, string.format("%s_%02d.ts", WORDS[(f + mod) % #WORDS + 1], f), false, status_for(n), 800 + hash(n) % 24000)
+			end
+		end
+		for f = 1, 40 do
+			n += 1
+			add(m, tests, string.format("case_%03d.test.ts", f), false, status_for(n), 400 + hash(n) % 6000)
+		end
+		n += 1
+		add(m, pkg, "package.json", false, status_for(n), 640)
+		add(m, pkg, "README.md", false, nil, 1800)
+		add(m, pkg, "tsconfig.json", false, nil, 320)
+	end
+	for f = 1, 5000 do
+		n += 1
+		add(m, gen, string.format("schema_%04d.json", f), false, if f % 97 == 0 then "modified" else nil, 2000 + hash(n) % 40000)
+	end
+	for f = 1, 400 do
+		add(m, vendor, string.format("dep_%03d.js", f), false, "ignored", 9000)
+	end
+	add(m, 0, "dump.sql", false, "untracked", 48 * 1024 * 1024)
+	add(m, 0, "logo.bin", false, nil, 92 * 1024)
+	add(m, 0, "README.md", false, "modified", 2400)
+	local built = FileTree.finish(m, true)
+	large_model = built
+	return built
+end
+
+local function model(): FileTree.Model
+	return if source:peek() == "large" then large() else checkout
+end
+
+-- A made-up file's text: a module's shape, the same each time it opens.
+local function made_up(path: string, size: number): string
+	local lines: { string } = {}
+	local seed = #path
+	for i = 1, #path do
+		seed = (seed * 31 + string.byte(path, i)) % 1000003
+	end
+	local name = string.match(path, "([^/]+)%.%w+$") or "module"
+	if ext(path) == "md" then
+		return `# {name}\n\nA package of the monorepo: fifty thousand files, made up to show the tree at size.\n\n- Its modules are under \`src/\`.\n- Its tests under \`tests/\`.\n`
+	elseif ext(path) == "json" then
+		return `\{\n  "name": "{name}",\n  "version": "1.{seed % 40}.0",\n  "private": true\n}\n`
+	end
+	table.insert(lines, `import \{ {WORDS[seed % #WORDS + 1]} } from "../{WORDS[(seed + 3) % #WORDS + 1]}";`)
+	table.insert(lines, "")
+	local count = math.clamp(math.floor(size / 40), 20, 4000)
+	local i = 0
+	while #lines < count do
+		i += 1
+		local w = WORDS[(seed + i) % #WORDS + 1]
+		table.insert(lines, `// {w}: what it does, in a line.`)
+		table.insert(lines, `export function {w}{i}(input: string, depth = {i % 7}): number \{`)
+		table.insert(lines, `  const parts = input.split("/").filter(Boolean);`)
+		table.insert(lines, `  return parts.length * depth + {(seed * i) % 97};`)
+		table.insert(lines, "}")
+		table.insert(lines, "")
+	end
+	return table.concat(lines, "\n")
+end
+
+-- Opening a file: loading for a moment (longer for a bigger one), then
+-- what it is.
+local opening = 0
+local function open(path: string?)
+	opening += 1
+	local mine = opening
+	if not path then
+		doc:set(nil)
+		return
+	end
+	if picked and picked.path == path then
+		local p = picked
+		doc:set({ path = path, state = "ready", text = p.text, image = p.image, absolute = path })
+		return
+	end
+	local m = model()
+	local id = m.by_path[path]
+	local node = if id then m.nodes[id] else nil
+	local size = if node then node.size else nil
+	local status: any = if node then (if node.ignored then "ignored" else node.status) else nil
+	local absolute = if m.root then `{m.root}/{path}` else nil
+	doc:set({ path = path, state = "loading", size = size, status = status, absolute = absolute })
+	local wait = 60 + math.min(320, (size or 0) / 600)
+	ui.after(wait, function()
+		if mine ~= opening then
+			return
+		end
+		local e = ext(path)
+		local d: Doc = { path = path, state = "ready", size = size, status = status, absolute = absolute }
+		if not node then
+			d.state = "error"
+			d.error = "It isn't in this project any more."
+		elseif node.gone then
+			d.state = "gone"
+		elseif IMAGE[e] and m == checkout then
+			-- The snapshot's root is a made-up place, so only the gallery's own
+			-- pictures (beside this script, under ui/) can be shown.
+			local from = original(path)
+			if string.sub(from, 1, #UI_DIR) == UI_DIR then
+				d.image = string.sub(from, #UI_DIR + 1)
+				local dims = IMAGE_SIZES[from]
+				if dims then
+					d.width, d.height = dims[1], dims[2]
+				end
+			else
+				d.state = "error"
+				d.error = "The gallery can show only its own pictures from this checkout. Open this one from disk with Open… to see it."
+			end
+		elseif IMAGE[e] and m.root then
+			d.image = `{m.root}/{original(path)}`
+			local dims = IMAGE_SIZES[original(path)]
+			if dims then
+				d.width, d.height = dims[1], dims[2]
+			end
+		elseif BINARY[e] then
+			d.state = "binary"
+		elseif (size or 0) > LIMIT then
+			d.state = "large"
+		elseif made[path] then
+			d.text = ""
+		elseif m == checkout then
+			local text = TEXTS[original(path)]
+			if text then
+				d.text = text
+			else
+				d.state = "error"
+				d.error = "This file is not in this demo: the gallery carries the text of only a sample of this checkout. Open it from disk with Open… to see it."
+			end
+		else
+			d.text = made_up(path, size or 2000)
+		end
+		doc:set(d)
+	end)
+end
+-- Another project: nothing open, and its tree from the top.
+local last_source = source:peek()
+ui.effect(function()
+	local now = source:get()
+	if now ~= last_source then
+		last_source = now
+		active:set(nil)
+		offset:set(0)
+	end
+end)
+-- The doc follows the file the tree opens.
+local last_active: string? = nil
+ui.effect(function()
+	local a = active:get()
+	if a ~= last_active then
+		last_active = a
+		open(a)
+	end
+end)
+
+-- A file from disk, picked: shown as it is (outside either project).
+local function open_from_disk()
+	ui.open_files({ title = "Open a File" }):after(function(files)
+		local f = files and files[1]
+		if not f then
+			return
+		end
+		local e = ext(f.name)
+		if IMAGE[e] then
+			picked = { path = f.path, image = f.path }
+			active:set(f.path)
+			return
+		end
+		ui.read_file(f):after(function(text: string)
+			picked = { path = f.path, text = text }
+			active:set(f.path)
+		end)
+	end)
+end
+
+local did = ui.state("files_did", "")
+
+return {
+	id = "files",
+	title = "Files",
+	fill = true,
+	about = "A project's files beside the one they show, one band across both: the tree hides and shows (its toggle, ⇧⌘E), and in a narrow pane comes over the file. This checkout as git lists it, its status and much of its text; or fifty thousand files, to feel the tree at size.",
+	demo = function(): Node
+		return ui.column {
+			w_full = true,
+			h_full = true,
+			gap = "$space.3",
+			ui.row {
+				gap = "$space.3",
+				items = "center",
+				ds.Segmented {
+					value = source,
+					label = "Project",
+					options = { { value = "checkout", label = "This checkout" }, { value = "large", label = "50,000 files" } },
+				},
+				ds.Segmented {
+					value = pane,
+					label = "Pane",
+					options = { { value = 0, label = "Full" }, { value = 520, label = "520" }, { value = 360, label = "360" } },
+				},
+				ds.Segmented {
+					value = head,
+					label = "Header",
+					options = { { value = "line", label = "One line" }, { value = "stack", label = "Two lines" }, { value = "path", label = "Path" } },
+				},
+				ds.Button {
+					"Open…",
+					tone = "secondary",
+					size = "sm",
+					on_click = open_from_disk,
+				},
+				ui.text {
+					function(): string
+						return did:get()
+					end,
+					literal = true,
+					text_size = "$font.size.sm",
+					color = "$text.tertiary",
+				},
+			},
+			ui.presence(function(): string
+				return `{source:get()}|{head:get()}`
+			end, function(key: string): Node
+				local which = string.match(key, "^[^|]*") or "checkout"
+				local m = if which == "large" then large() else checkout
+				-- The pane, in a frame: Zeron's right pane at its narrowest
+				-- and its default, or all there is.
+				return FilesPane {
+					id = "files-pane",
+					ref = pane_ref,
+					shown = tree_shown,
+					head = head:peek(),
+					commands = pane_commands,
+					w = function(): Length
+						local w = pane:get()
+						return if w == 0 then "auto" else w
+					end,
+					grow = function(): number
+						return if pane:get() == 0 then 1 else 0
+					end,
+					self = "start",
+					h_full = true,
+					rounded = "$radius.xl",
+					-- The bars' buttons sit in the card's corners: concentric.
+					theme = { zeron = { icon_button = { radius = control.nest("$radius.xl", 1, 6) } } },
+					border = 1,
+					border_color = "$border.subtle",
+					bg = "$surface.base",
+					tree = {
+						model = m,
+						active = active,
+						reveal = reveal,
+						offset = offset,
+						on_reveal = function(path: string)
+							did:set(`Would reveal {path} in Finder`)
+						end,
+						on_rename = function(from: string, to: string): string?
+							table.insert(moves, { from = from, to = to })
+							did:set(`Renamed {from} → {to}`)
+							return nil
+						end,
+						on_move = function(paths: { string }, into: string): string?
+							for _, p in paths do
+								local name = string.match(p, "[^/]+$") or p
+								table.insert(moves, { from = p, to = if into == "" then name else `{into}/{name}` })
+							end
+							did:set(`Moved {#paths} into {if into == "" then m.name else into}`)
+							return nil
+						end,
+						on_create = function(path: string, dir: boolean): string?
+							made[path] = true
+							did:set(`Made {if dir then "folder" else "file"} {path}`)
+							return nil
+						end,
+						on_delete = function(paths: { string }): string?
+							did:set(`Moved {#paths} to the Trash`)
+							return nil
+						end,
+					},
+					viewer = {
+						id = "file-pane",
+						doc = doc,
+						root = m.name,
+						limit = LIMIT,
+						blocks = notes,
+						block_view = function(b: any, c: any): Node
+							if b.kind == "note" then
+								return Inline.Note {
+									inset = c.inset,
+									joined = c.joined,
+									from = "Claude",
+									body = "This file has no tests yet. `Badge` is the place to start.",
+									actions = {
+										{
+											label = "Dismiss",
+											on_click = function()
+												drop_note(b.key)
+											end,
+										},
+									},
+								}
+							elseif b.kind == "thread" then
+								return Inline.Thread {
+									inset = c.inset,
+									joined = c.joined,
+									draft = note_draft,
+									me = { id = "mira", name = "Mira" },
+									comments = {
+										{ author = { id = "ada", name = "Ada" }, at = os.time() - 7200, body = "Is this the wash every badge should use?" },
+										{ author = { id = "mira", name = "Mira" }, at = os.time() - 1800, body = "Each theme has its own.", mine = true },
+									},
+								}
+							end
+							local d = doc:peek()
+							return Inline.Composer {
+								inset = c.inset,
+								joined = c.joined,
+								value = note_draft,
+								location = `{if d then d.path else ""}:{b.line}`,
+								on_cancel = function()
+									drop_note(b.key)
+								end,
+								on_submit = function()
+									drop_note(b.key)
+								end,
+							}
+						end,
+						on_add_block = function(line: number)
+							notes:set({ { key = `note-{line}`, line = line } })
+						end,
+						on_save = function(path: string, text: string)
+							local d = doc:peek()
+							if d and d.path == path then
+								local next_doc = table.clone(d)
+								next_doc.text = text
+								next_doc.size = #text
+								doc:set(next_doc)
+							end
+							did:set(`Saved {path}`)
+						end,
+						on_crumb = function(folder: string)
+							reveal:set(if folder == "" then nil else folder)
+						end,
+						on_reveal = function(path: string)
+							did:set(`Would reveal {path} in Finder`)
+						end,
+						on_open_editor = function(path: string)
+							did:set(`Would open {path} in your editor`)
+						end,
+						on_open_default = function(path: string)
+							did:set(`Would open {path} in its app`)
+						end,
+						on_retry = function(path: string)
+							open(path)
+						end,
+					},
+				}
+			end, { w_full = true, grow = 1, min_h = 0, items = "start" }),
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/git_parts.luau"] = [[
+-- The git journey's pieces, shared by its pages: one pull request from
+-- its commit to its merge (#1142, "Add the design system's primitives",
+-- zeron/primitives into main), the people around it, its commits and
+-- files, a diff of one file (with a comment on any line of it), its checks
+-- (as a block that folds to one line), what happened to it in order (the
+-- activity), and the header every page of it opens with. The vocabulary
+-- is Zeron's (pull_requests.rs row_status: Draft, Open, Approved, Changes
+-- requested, Merge conflicts; Checks · n).
+--
+-- Every page has two widths: the window's, and a side pane's. Zeron's
+-- right pane is 520 by default and 360 at its narrowest (settings.rs
+-- RIGHT_PANE_MIN); its pull request page tightens its gutters to 16 below
+-- 480 (pull_request_detail.rs NARROW_PAGE, NARROW_PAD_X). The narrow
+-- layout here is drawn for the narrowest pane, so it holds at any width
+-- the pane can take: its header stacks, its tabs' badges drop under them,
+-- its diff keeps one column of line numbers, its buttons stack.
+--
+-- The pieces themselves are the design system's (ds/git), which the GitHub
+-- plugin draws from too: this file is the journey's own facts (the pull
+-- request, its people, its commits and files, the diff of badge.luau) and
+-- the window the pages stand in, with the pieces taken over as they were.
+
+local ds = require("@ds")
+local Git = require("@ds/git")
+local Comment = require("@ds/comment")
+local people = require("@ds/people")
+local kit = require("@demos/example_kit")
+
+local M = {}
+
+export type Line = Git.Line
+export type BlockCtx = Git.BlockCtx
+export type Block = Git.Block
+export type Diff = Git.Diff
+export type Check = Git.Check
+export type Tabs = Git.TabsProps
+
+M.RADIUS = Git.RADIUS
+M.EDGE = Git.EDGE
+
+-- The window the pages sit in: a pane's worth, wide enough for a list
+-- beside a diff; and the side pane at its narrowest.
+M.W, M.H = 960, 640
+M.NARROW = 360
+
+-- Which width the pages are shown at (the demo's switch), and whether the
+-- change has a thousand files or four (the second switch).
+M.width = ui.state("ex_git_width", "full")
+function M.narrow(): boolean
+	return M.width:get() == "narrow"
+end
+M.many = ui.state("ex_git_many", false)
+
+-- Whether the checks block stands open: remembered, as the app would.
+M.checks_open = ui.persist("ex_git_checks_open", false)
+
+-- The people: you, and the others on the pull request.
+local ME: people.Who = { id = "mara", name = "Mara Okafor" }
+local THEO: people.Who = { id = "theo", name = "Theo Lindqvist" }
+local PRIYA: people.Who = { id = "priya", name = "Priya Raman" }
+local JONAS: people.Who = { id = "jonas", name = "Jonas Weber" }
+M.ME, M.THEO, M.PRIYA, M.JONAS = ME, THEO, PRIYA, JONAS
+
+M.PR = {
+	number = 1142,
+	title = "Add the design system's primitives",
+	branch = "zeron/primitives",
+	base = "main",
+	added = 2480,
+	removed = 61,
+	commits = 3,
+	opened = "2 hours ago",
+	body = "Fields, choices, notices, overlays and the settings pieces, each a recipe over the tokens. Screens import only `@ds`.\n\n- `TextField`, `TextArea`, `TokenField`, `Select`, `Slider`\n- `Callout`, `Banner`, `toast`\n- `Dialog`, `Sheet`\n- `Settings.Page`, `Section`, `Group`, `Row`\n\nThe lint warns on any value that isn't a token.",
+}
+
+-- The branch's commits, oldest first.
+M.COMMITS = {
+	{ sha = "a41c0d2", subject = "Add the badge primitives" },
+	{ sha = "7e9f31b", subject = "Token field, select and slider" },
+	{ sha = "3f2c9a1", subject = "Settings pieces, and the token lint" },
+}
+
+-- The commit's files: Zeron's statuses, with the lines each adds and takes.
+M.FILES = {
+	{ path = "ui/ds/badge.luau", status = "added", add = 312, del = 0 },
+	{ path = "ui/ds/tokens.luau", status = "modified", add = 64, del = 2 },
+	{ path = "ui/ds/sidebar.luau", status = "modified", add = 4, del = 18 },
+	{ path = "ui/ds/old_tag.luau", status = "deleted", add = 0, del = 41 },
+}
+-- The same tree, two files in conflict after main moved under them.
+M.CONFLICTED = {
+	{ path = "ui/ds/badge.luau", status = "added", add = 312, del = 0 },
+	{ path = "ui/ds/tokens.luau", status = "conflict", add = 64, del = 2 },
+	{ path = "ui/ds/sidebar.luau", status = "conflict", add = 4, del = 18 },
+	{ path = "ui/ds/old_tag.luau", status = "deleted", add = 0, del = 41 },
+}
+
+-- A window with the strip, the state switch and the width switch, and the
+-- page: `body` builds it for a width (true: the side pane's), and is built
+-- again when the width switches. `fixed` says when the page keeps to the
+-- window's height and scrolls in parts instead (the Code tab); the page is
+-- built again as that changes too.
+export type Window = {
+	states: any,
+	state: any,
+	body: ((narrow: boolean, fixed: boolean) -> Node)?,
+	fixed: (() -> boolean)?,
+	[number]: Child,
+}
+
+function M.window(props: Window): Node
+	local body: Node
+	if props.body then
+		local build = props.body
+		local fixed = props.fixed or function()
+			return false
+		end
+		body = ui.presence(function(): string
+			return `{M.width:get()}|{fixed()}|{M.many:get()}`
+		end, function(key: string): Node
+			local narrow, is_fixed = M.width:peek() == "narrow", fixed()
+			return kit.window { narrow = M.narrow, fixed = is_fixed, build(narrow, is_fixed) }
+		end, { w_full = true, h_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" })
+	else
+		body = kit.window { narrow = M.narrow, props[1] }
+	end
+	return kit.stage {
+		states = props.states,
+		state = props.state,
+		also = ui.row {
+			gap = "$space.3",
+			items = "center",
+			ds.Segmented {
+				value = M.width,
+				options = { { value = "full", label = "Full window" }, { value = "narrow", label = "Side pane" } },
+				label = "Width",
+			},
+			ds.Segmented {
+				value = M.many,
+				options = { { value = false, label = "Few" }, { value = true, label = "Many" } },
+				label = "Files",
+			},
+		},
+		w = function(): number
+			return if M.narrow() then M.NARROW else M.W
+		end,
+		h = M.H,
+		body,
+	}
+end
+
+-- The pieces, as the design system has them.
+M.glyph = Git.glyph
+M.tabs = Git.tabs
+M.file_row = Git.file_row
+M.card = Git.card
+M.chevron = Git.chevron
+M.selectable = Git.selectable
+M.faded = Git.faded
+M.files_list = Git.files_list
+M.files_select = Git.files_select
+M.line_key = Git.line_key
+M.gutter = Git.gutter
+M.DiffLine = Git.DiffLine
+M.checks = Git.checks
+M.checks_summary = Git.checks_summary
+M.checks_block = Git.checks_block
+M.log = Git.log
+
+-- The pull request's header, as every page of it opens (ds/git.header),
+-- for #1142 in `state`.
+function M.header(state: string, narrow: boolean?): Node
+	local pr = M.PR
+	return Git.header({
+		state = state,
+		number = pr.number,
+		title = pr.title,
+		author = M.ME,
+		opened = pr.opened,
+		branch = pr.branch,
+		base = pr.base,
+		added = pr.added,
+		removed = pr.removed,
+	}, narrow)
+end
+
+-- The diff of badge.luau the pages show: two hunks, as the change really
+-- reads.
+local HUNK: { Line } = {
+	{ kind = "hunk", text = "@@ -40,7 +40,9 @@ function M.Badge(props: Props): Node" },
+	{ kind = " ", old = 40, new = 40, text = '	local size = SIZE[props.size or "sm"]' },
+	{ kind = " ", old = 41, new = 41, text = '	local look: Look = props.look or "soft"' },
+	{ kind = "-", old = 42, text = '	local ink = `$zeron.tone.{props.tone or "neutral"}.ink`' },
+	{ kind = "+", new = 42, text = "	local ink = ink_of(props)" },
+	{ kind = "+", new = 43, text = "	-- A colour given outright (a pull request's state) wins over a tone." },
+	{ kind = " ", old = 43, new = 44, text = '	local radius = if props.shape == "pill" then "$radius.full" else size.radius' },
+	{ kind = " ", old = 44, new = 45, text = "	local text = props[1]" },
+	{ kind = "hunk", text = "@@ -118,6 +120,12 @@ function M.Badge(props: Props): Node" },
+	{ kind = " ", old = 118, new = 120, text = "	return ui.row {" },
+	{ kind = "+", new = 121, text = "		shrink = 0," },
+	{ kind = "+", new = 122, text = "		relative = true," },
+	{ kind = " ", old = 119, new = 123, text = "		h = size.h," },
+}
+
+M.HUNK = HUNK
+
+-- A diff of one file of the change: a few lines of badge.luau, as the
+-- change really reads (ds/git.diff).
+function M.diff(path: string, status: string, add: number, del: number, opts: Diff?): Node
+	return Git.diff({ path = path, status = status, add = add, del = del }, HUNK, opts)
+end
+
+-- A review thread on a line of the change, as Zeron shows one inline: the
+-- design system's band under the line, its words on the code's text edge
+-- (`inset`), joined to a block above it if there is one.
+function M.thread(opts: { inset: number?, joined: boolean?, draft: State<string>, resolved: State<boolean>, changes: boolean? }): Node
+	local comments: { Comment.Comment } = {
+		{
+			author = M.THEO,
+			at = os.time() - 3600 * 2 + 200,
+			body = "Should the soft wash follow the theme's strength here, or stay at 12% in both?",
+			badge = if opts.changes then ds.ReviewBadge { state = "changes", size = "sm" } else ds.ReviewBadge { state = "commented", size = "sm" },
+		},
+		{
+			author = M.ME,
+			at = os.time() - 1800,
+			body = "Each theme has its own: 14% in dark, 11% in light. A faint hue on charcoal all but vanishes.",
+			mine = true,
+		},
+	}
+	return ds.InlineThread {
+		inset = opts.inset,
+		joined = opts.joined,
+		location = "ui/ds/badge.luau:42",
+		resolved = opts.resolved,
+		draft = opts.draft,
+		me = M.ME,
+		comments = comments,
+	}
+end
+
+-- What happened to the pull request, in order: its commits (a run of them
+-- as one event, so comments stand out), each comment, the checks' outcome,
+-- each verdict, and the merge. Each with who and when.
+export type Event = Git.Event
+
+export type Verdict = { who: people.Who, verdict: string, at: number }
+
+function M.events(o: { checks: { Check }, verdicts: { Verdict }?, merged: boolean? }): { Event }
+	local now = os.time()
+	local list: { Event } = {
+		{ kind = "commits", who = M.ME, at = now - 7200, commits = M.COMMITS },
+		{ kind = "comment", who = M.THEO, at = now - 7000, where = "ui/ds/badge.luau:42", body = "Should the soft wash follow the theme's strength here, or stay at 12% in both?" },
+		{ kind = "checks", at = now - 3300, checks = o.checks, sha = M.COMMITS[#M.COMMITS].sha },
+		{ kind = "comment", who = M.ME, at = now - 1800, where = "ui/ds/badge.luau:42", body = "Each theme has its own: 14% in dark, 11% in light. A faint hue on charcoal all but vanishes." },
+	}
+	for _, v in o.verdicts or {} do
+		local review: Event = { kind = "review", who = v.who, at = v.at, verdict = v.verdict }
+		table.insert(list, review)
+	end
+	if o.merged then
+		local merged: Event = { kind = "merged", who = M.ME, at = now - 30 }
+		table.insert(list, merged)
+	end
+	table.sort(list, function(a: Event, b: Event): boolean
+		return a.at < b.at
+	end)
+	return list
+end
+
+function M.activity(events: { Event }): Node
+	return Git.activity(events, { branch = M.PR.branch, base = M.PR.base })
+end
+
+return M
+]],
+		["apps/zgx/ui/demos/lightbox.luau"] = [[
+-- The lightbox: pictures opened from where they are, a message's
+-- thumbnails and the composer's chips, and pictures of every shape and size
+-- (a tiny icon, a tall one, a wide one, pixels to look at closely).
+
+local Lightbox = require("@ds/lightbox")
+local cargo = require("@ds/composer_cargo")
+local kit = require("@demos/kit")
+
+type Item = Lightbox.Item
+
+-- A message's pictures, as its thumbnails show them.
+local MESSAGE: { Item } = {
+	{ src = "assets/composer/shell.png", name = "Screenshot 2026-10-30 at 11.42.07.png", w = 868, h = 617 },
+	{ src = "assets/composer/transcript.png", name = "Screenshot 2026-10-30 at 11.43.52.png", w = 868, h = 617 },
+	{ src = "assets/art/plate-1-night.jpg", name = "plate-1-night.jpg" },
+}
+
+-- Every shape and size.
+local SHAPES: { Item } = {
+	{ src = "assets/favicons/zeron.png", name = "zeron.png (64 × 64)" },
+	{ src = "assets/lightbox/tall.png", name = "tall.png (520 × 1800)" },
+	{ src = "assets/art/plate-2-bluehour.jpg", name = "plate-2-bluehour.jpg (2100 × 700)" },
+	{ src = "assets/lightbox/pixels.png", name = "pixels.png (1200 × 800)" },
+}
+
+-- The composer's chips (ds/composer_cargo), opening the pictures among them.
+local CARGO = ui.state("lb_cargo", {
+	{ id = "lb-shell", kind = "image", name = "Screenshot 2026-10-30 at 11.42.07.png", src = "assets/composer/shell.png", meta = "PNG · 868 × 617" },
+	{ id = "lb-dock", kind = "file", name = "composer_dock.rs", meta = "Rust · 48 KB" },
+	{ id = "lb-art", kind = "image", name = "plate-3-sunrise.jpg", src = "assets/art/plate-3-sunrise.jpg", meta = "JPEG · 296 KB" },
+} :: { cargo.Item })
+
+local function cargo_images(): ({ Item }, { [string]: number })
+	local out: { Item } = {}
+	local at: { [string]: number } = {}
+	for _, c in CARGO:get() do
+		if c.kind == "image" and c.src then
+			table.insert(out, { src = c.src, name = c.name, key = c.id })
+			at[c.id] = #out
+		end
+	end
+	return out, at
+end
+
+-- A message's thumbnail: Zeron's size and corner, a hairline over its edge.
+local function thumb(group: string, items: { Item }, i: number, w: string, h: string, radius: string): Node
+	local r = ui.theme.get(string.sub(radius, 2)) :: number
+	return Lightbox.Thumb {
+		group = group,
+		index = i,
+		items = items,
+		radius = r,
+		w = w,
+		h = h,
+		shrink = 0,
+		rounded = radius,
+		ui.overlay {
+			w_full = true,
+			h_full = true,
+			rounded = radius,
+			overflow = "hidden",
+			border = 1,
+			border_color = "$border",
+			border_over = true,
+			ui.image { src = items[i].src, fit = "cover", w_full = true, h_full = true },
+		},
+	}
+end
+
+local function strip(group: string, items: { Item }): Node
+	local nodes: { Node } = {}
+	for i = 1, #items do
+		table.insert(nodes, thumb(group, items, i, "$zeron.prose.thumb.w", "$zeron.prose.thumb.h", "$zeron.prose.thumb.radius"))
+	end
+	return kit.row(table.unpack(nodes))
+end
+
+return {
+	id = "lightbox",
+	title = "Lightbox",
+	about = "A picture opened from its thumbnail grows out of it into place, and goes back into it as it closes. Pinch or ⌘-scroll zooms about the pointer, a double click toggles fitted and its own size, a drag pans. ← → go between a set's pictures, ⌘C copies, Escape or a click outside closes. Its controls come up as the pointer moves.",
+	demo = function()
+		return kit.page(
+			kit.block("A MESSAGE'S IMAGES", strip("lb-message", MESSAGE)),
+			kit.block(
+				"THE COMPOSER'S CHIPS",
+				ui.div {
+					w = 420,
+					rounded = "$zeron.composer.radius",
+					bg = "$zeron.composer.tint",
+					pb = "$zeron.composer.chip.inset",
+					cargo.Strip {
+						items = CARGO,
+						on_open = function(id: string)
+							local images, at = cargo_images()
+							if at[id] then
+								Lightbox.open(images, at[id], "lb-cargo")
+							end
+						end,
+						source = function(item: cargo.Item): { [string]: any }?
+							return Lightbox.source("lb-cargo", item.id, ui.theme.get("zeron.composer.chip.radius") :: number)
+						end,
+					},
+				}
+			),
+			kit.block("SHAPES AND SIZES", strip("lb-shapes", SHAPES)),
+			Lightbox.Host()
+		)
+	end,
+}
+]],
+		["apps/zgx/ui/demos/onboarding.luau"] = [[
+-- Onboarding: a hero, a step header, and option cards (one, or several).
+
+local onboarding = require("@ds/onboarding")
+local Button = require("@ds/button")
+local Mark = require("@ds/mark")
+local Icon = require("@ds/icon")
+local badge = require("@ds/badge")
+local Surface = require("@ds/surface")
+local kit = require("@demos/kit")
+
+local step = ui.state("ob_step", 2)
+local look = ui.state("ob_look", "system")
+local agents = ui.state("ob_agents", { "claude", "codex" })
+local where = ui.state("ob_where", "worktree")
+
+return {
+	id = "onboarding_blocks",
+	title = "Onboarding",
+	about = "A hero opens a screen, centred. A step header says where in the flow this is and what it asks. Option cards make a choice by picking a card, one or several; chosen, a card wears the accent's ring, never a fill.",
+	demo = function()
+		return kit.page(
+			kit.block(
+				"HERO",
+				Surface {
+					kind = "sunken",
+					w_full = true,
+					h = 380,
+					p = "$space.6",
+					onboarding.Hero {
+						art = ui.svg { src = "assets/icons/ui/zeron-logo.svg", w = 40, h = 46, tint = "$text.primary" },
+						title = "Welcome to Zeron",
+						body = "Every agent you use, on every machine you have, in one place.",
+						foot = ui.text { "Already set up on another Mac? Sign in", text_size = "$font.size.sm", color = "$text.tertiary" },
+						Button { "Get started", size = "lg", w = 280, Icon { name = "arrow-right" } },
+					},
+				}
+			),
+			kit.block(
+				"STEP HEADER",
+				ui.column {
+					w = 520,
+					gap = "$space.4",
+					onboarding.StepHeader {
+						step = function()
+							return step:get()
+						end,
+						count = 4,
+						title = "Which agents do you use?",
+						body = "Zeron finds the ones installed here. Pick any to set up now; the rest can wait.",
+					},
+					kit.row(
+						Button {
+							"Back",
+							tone = "ghost",
+							size = "sm",
+							on_click = function()
+								step:set(math.max(1, step:peek() - 1))
+							end,
+						},
+						Button {
+							"Next",
+							tone = "secondary",
+							size = "sm",
+							on_click = function()
+								step:set(math.min(4, step:peek() + 1))
+							end,
+						}
+					),
+				}
+			),
+			kit.block(
+				"SEVERAL, AS TILES",
+				ui.column {
+					w = 560,
+					onboarding.OptionCards {
+						value = agents,
+						multiple = true,
+						columns = 3,
+						label = "Agents",
+						options = {
+							{ value = "claude", title = "Claude Code", description = "Installed", mark = "claude" },
+							{ value = "codex", title = "Codex", description = "Installed", mark = "openai" },
+							{ value = "grok", title = "Grok", description = "Not found", mark = "grok" },
+							{ value = "cursor", title = "Cursor", description = "Installed", mark = "cursor" },
+							{ value = "opencode", title = "OpenCode", description = "Not found", mark = "opencode" },
+							{ value = "devin", title = "Devin", description = "Needs a team plan", mark = "devin", disabled = true },
+						},
+					},
+				}
+			),
+			kit.block(
+				"ONE, AS TILES",
+				ui.column {
+					w = 560,
+					onboarding.OptionCards {
+						value = look,
+						columns = 3,
+						label = "Appearance",
+						options = {
+							{ value = "system", title = "Match system", icon = "monitor" },
+							{ value = "light", title = "Light", icon = "global" },
+							{ value = "dark", title = "Dark", icon = "moon" },
+						},
+					},
+				}
+			),
+			kit.block(
+				"ONE, AS ROWS",
+				ui.column {
+					w = 480,
+					onboarding.OptionCards {
+						value = where,
+						columns = 1,
+						label = "Where agents work",
+						options = {
+							{
+								value = "worktree",
+								title = "In a worktree",
+								description = "Each chat on a branch of its own. Your checkout stays as you left it.",
+								icon = "worktree",
+								badge = badge.Badge { "Recommended", tone = "accent" },
+							},
+							{ value = "checkout", title = "In your checkout", description = "Changes land where you're working.", icon = "folder" },
+						},
+					},
+				}
+			)
+		)
+	end,
+}
+]],
+		["apps/zgx/ui/demos/private_text.luau"] = [[
+-- The gallery's Private text page: email addresses, hidden, blurred, for
+-- screen sharing (Settings → General → Hide email addresses), each one shown
+-- by a click. The switch here is the app's own setting.
+
+local ds = require("@ds")
+
+local PEOPLE = {
+	{ seed = "mara", name = "Mara Okafor", email = "mara@halcyon.dev" },
+	{ seed = "theo", name = "Theo Lindqvist", email = "theo.lindqvist@halcyon.dev" },
+	{ seed = "ines", name = "Ines Duarte", email = "ines_duarte+zeron@northwind.io" },
+}
+
+return {
+	id = "private_text",
+	title = "Private text",
+	about = "An email address that hides, blurred, while screens may be seen: a blurred stand-in of the same length, never the address, that a click shows. Settings → General turns it on everywhere.",
+	demo = function(): Node
+		local rows: { Node } = {}
+		for _, p in PEOPLE do
+			table.insert(rows, ds.Settings.Row {
+				label = p.name,
+				description = p.email,
+				private_description = true,
+				lead = ds.Avatar { seed = p.seed, size = 32, label = p.name },
+			})
+		end
+		return ui.column {
+			w = 420,
+			gap = "$space.6",
+			ds.Settings.Group {
+				ds.Settings.Row {
+					label = "Hide email addresses",
+					description = "Blurred everywhere, for screen sharing. Click one to see it.",
+					control = ds.Switch { value = ds.PrivateText.hidden, label = "Hide email addresses" },
+				},
+			},
+			ds.Settings.Group(rows :: any),
+			ui.column {
+				gap = "$space.1",
+				ds.Hint { "In a line of text, the same height and baseline:" },
+				ui.row {
+					gap = "$space.1",
+					items = "baseline",
+					ui.text { "Signed in as", text_size = "$font.size.md", color = "$text.secondary" },
+					ds.PrivateText { "mara@halcyon.dev", text_size = "$font.size.md", color = "$text.primary" },
+				},
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/settings.luau"] = [[
+-- Settings: a page, sections, groups and rows, built from the other
+-- primitives.
+
+local Settings = require("@ds/settings")
+local Switch = require("@ds/switch")
+local Select = require("@ds/select")
+local TextField = require("@ds/text_field")
+local NumberStepper = require("@ds/stepper")
+local Segmented = require("@ds/segmented")
+local Button = require("@ds/button")
+local SearchField = require("@ds/search_field")
+
+local sign = ui.state("st_sign", true)
+local push = ui.state("st_push", false)
+local fetch = ui.state("st_fetch", true)
+local editor = ui.state("st_editor", "zed" :: string?)
+local author = ui.state("st_author", "Mara")
+local email = ui.state("st_email", "ada@example.net")
+local agents = ui.state("st_agents", 4)
+local mode = ui.state("st_mode", "worktree")
+local query = ui.state("st_query", "")
+
+return {
+	id = "settings",
+	title = "Settings",
+	about = "A page at a reading width; sections under a small title; groups of rows on a quiet card, a hairline between each; a row's name and line, its control at its end, or stacked under it, or leading on.",
+	demo = function()
+		return Settings.Page {
+			title = "Git",
+			description = "How Zeron commits, pushes and keeps your branches in step.",
+			trail = SearchField { value = query, placeholder = "Search settings", size = "sm", w = 200 },
+			Settings.Section {
+				title = "Commits",
+				description = "Applies to every project on this Mac.",
+				Settings.Group {
+					Settings.Row {
+						label = "Sign commits",
+						description = "With the SSH key Zeron made for this device.",
+						control = Switch { value = sign, label = "Sign commits" },
+					},
+					Settings.Row {
+						label = "Push after committing",
+						description = "To the branch's upstream, setting one if it has none.",
+						control = Switch { value = push, label = "Push after committing" },
+					},
+					Settings.Row {
+						label = "Author",
+						description = "The name and email on commits Zeron makes for you.",
+						stacked = true,
+						control = ui.row {
+							gap = "$space.3",
+							TextField { value = author, name = "Name", grow = 1 },
+							TextField { value = email, name = "Email", grow = 1, icon = "global" },
+						},
+					},
+				},
+			},
+			Settings.Section {
+				title = "Agents",
+				Settings.Group {
+					Settings.Row {
+						label = "Where agents work",
+						control = Segmented {
+							value = mode,
+							label = "Where agents work",
+							options = { { value = "worktree", label = "Worktree" }, { value = "checkout", label = "Checkout" } },
+						},
+					},
+					Settings.Row {
+						label = "Parallel agents",
+						description = "How many run at once before the rest wait.",
+						control = NumberStepper { value = agents, min = 1, max = 8, name = "Parallel agents" },
+					},
+					Settings.Row {
+						label = "Open files in",
+						control = Select {
+							value = editor,
+							name = "Open files in",
+							w = 180,
+							options = { { value = "zed", label = "Zed" }, { value = "cursor", label = "Cursor" }, { value = "code", label = "VS Code" } },
+						},
+					},
+					Settings.Row { label = "Fetch in the background", description = "Every 5 minutes, while Zeron is open.", control = Switch { value = fetch, label = "Fetch" }, disabled = true },
+				},
+			},
+			Settings.Section {
+				title = "Accounts",
+				Settings.Group {
+					Settings.Row { label = "GitHub", description = "Signed in as maraokafor", icon = "global", on_click = function() end, value = "Connected" },
+					Settings.Row { label = "SSH keys", icon = "lock-keyhole-unlocked", on_click = function() end, value = "2 keys" },
+				},
+			},
+			Settings.Section {
+				Settings.Group {
+					Settings.Row {
+						label = "Reset Git settings",
+						description = "Back to Zeron's defaults. Your repositories aren't touched.",
+						control = Button { "Reset", tone = "secondary", size = "sm" },
+					},
+					Settings.Row { label = "Sign out of GitHub", danger = true, on_click = function() end },
+				},
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/syntax.luau"] = [[
+-- The gallery's Syntax highlighting page: a sample of every language in an
+-- editable, highlighted textarea (type in it: only the edited line and those
+-- whose state it changes are coloured again), the same sample drawn
+-- read-only from `Syntax.lines`, and a file of 10,000 lines to type in, with
+-- what colouring all of it costs. The lexing checks run as it opens; what
+-- they found shows at the top right. A page is { id, title, about, demo }:
+-- `demo` builds what the page shows.
+
+local Syntax = require("@ds/syntax")
+local SelectionMenu = require("@ds/selection_menu")
+local Dropdown = require("@ds/dropdown")
+local Segmented = require("@ds/segmented")
+local Text = require("@ds/text")
+local samples = require("@demos/syntax_samples")
+local tests = require("@demos/syntax_tests")
+
+local language = ui.state("syntax_language", "rust" :: string?)
+local view = ui.state("syntax_view", "edit")
+
+-- The editors' height: room for a sample whole.
+local EDITOR_H = 560
+local STRESS_LINES = 10000
+
+local items = {}
+for _, l in Syntax.languages() do
+	table.insert(items, { value = l.id, label = l.name })
+end
+
+-- A long Rust file: the sample over and over, each copy its own module, so
+-- it has a real file's mix of comments, strings and code.
+local function large(): string
+	local parts = {}
+	local lines = 0
+	local copy = 0
+	local per = select(2, string.gsub(samples.rust, "\n", ""))
+	while lines < STRESS_LINES do
+		copy += 1
+		table.insert(parts, `mod copy_{copy} \{\n`)
+		table.insert(parts, samples.rust)
+		table.insert(parts, "}\n")
+		lines += per + 2
+	end
+	return table.concat(parts)
+end
+
+-- What colouring every line of `text` costs, from the first line to the
+-- last, carrying each line's state to the next (what opening the file
+-- costs if every line were in view; the editor colours only those that
+-- are).
+local function measure(text: string, id: string): { total: number, per: number, lines: number }
+	local h = Syntax.highlighter(id)
+	local start = os.clock()
+	local state: any = 0
+	local n = 0
+	if h then
+		for line in string.gmatch(text, "([^\n]*)\n") do
+			local _, st = h(line, state)
+			state = st
+			n += 1
+		end
+	end
+	local total = (os.clock() - start) * 1000
+	return { total = total, per = if n > 0 then total * 1000 / n else 0, lines = n }
+end
+
+local function editor(id: string, value: State<string>): Node
+	return ui.textarea {
+		label = `{Syntax.name(id)} sample`,
+		value = value,
+		highlight = Syntax.highlighter(id),
+		line_numbers = true,
+		font = "$font.mono",
+		-- The textarea takes its type size as a number, not a token.
+		text_size = ui.theme.get("zeron.prose.code.size") :: number,
+		tab = "    ",
+		current_line = "$hover",
+		-- No inset on the scrolling sides: a textarea clips inside its padding.
+		py = 0,
+		pr = 0,
+		line_height = "$zeron.editor.line",
+		w_full = true,
+		h = EDITOR_H,
+		bg = "$surface.sunken",
+		rounded = "$radius.lg",
+	}
+end
+
+-- The sample drawn as text, line by line, from Syntax.lines: what Files
+-- shows a file with, and markdown a code block.
+local function reading(id: string): Node
+	local rows = {}
+	for _, line in Syntax.lines(samples[id] or "", id) do
+		local rich: RichProps = {
+			font = "$font.mono",
+			text_size = "$zeron.prose.code.size",
+			line_height = "$zeron.prose.code.line",
+			literal = true,
+		}
+		for _, run in line do
+			table.insert(rich, ui.span { run.text, color = run.color, literal = true })
+		end
+		if #line == 0 then
+			table.insert(rich, " ")
+		end
+		table.insert(rows, ui.rich(rich))
+	end
+	return SelectionMenu {
+		w_full = true,
+		h = EDITOR_H,
+		p = "$space.4",
+		bg = "$surface.sunken",
+		rounded = "$radius.lg",
+		overflow = "hidden",
+		rows,
+	}
+end
+
+local stress_text = ui.state("syntax_stress", "")
+-- What colouring the whole file cost, measured in a call of its own once
+-- the page shows (a script call has 50 ms; building the page takes some).
+local stress_cost = ui.state("syntax_stress_cost", "")
+
+local function stress(): Node
+	if stress_text:peek() == "" then
+		stress_text:set(large())
+	end
+	stress_cost:set("Colouring every line…")
+	ui.after(60, function()
+		local m = measure(stress_text:peek(), "rust")
+		stress_cost:set(
+			string.format(
+				"%s lines coloured top to bottom in %.1f ms, %.2f µs a line. The editor colours only the lines in view, and after a keystroke only the edited line and those its state reaches.",
+				(string.reverse((string.gsub(string.reverse(tostring(m.lines)), "(%d%d%d)(%d)", "%1,%2")))),
+				m.total,
+				m.per
+			)
+		)
+	end)
+	return ui.column {
+		gap = "$space.3",
+		w_full = true,
+		Text { stress_cost, style = "caption", tone = "secondary", wrap = true, w_full = true },
+		editor("rust", stress_text),
+	}
+end
+
+local function content(key: string): Node
+	local id, mode = string.match(key, "^(.-)|(.*)$")
+	id = id or "rust"
+	if mode == "stress" then
+		return stress()
+	elseif mode == "read" then
+		return reading(id :: string)
+	end
+	local value = ui.state(`syntax_text_{id}`, samples[id :: string] or "")
+	return editor(id :: string, value)
+end
+
+-- The checks, run once as the page opens.
+local result = tests.run()
+local verdict = if #result.failed == 0
+	then `{result.passed} lexing checks pass`
+	else `{#result.failed} of {result.passed + #result.failed} lexing checks fail`
+
+return {
+	id = "syntax",
+	title = "Syntax highlighting",
+	about = "Code coloured as it's typed: every language Zeron shows, incremental line by line.",
+	demo = function(): Node
+		return ui.column {
+			gap = "$space.4",
+			w_full = true,
+			ui.row {
+				gap = "$space.3",
+				w_full = true,
+				align = "center",
+				Dropdown {
+					value = language,
+					items = items,
+					icon = "file-code",
+					search = "Search languages…",
+					label = "Language",
+				},
+				Segmented {
+					value = view,
+					label = "View",
+					options = {
+						{ value = "edit", label = "Edit" },
+						{ value = "read", label = "Read-only" },
+						{ value = "stress", label = "10,000 lines" },
+					},
+				},
+				ui.div { grow = 1 },
+				Text { verdict, style = "caption", tone = if #result.failed == 0 then "tertiary" else "danger" },
+			},
+			ui.show(
+				#result.failed > 0,
+				ui.column {
+					gap = "$space.1",
+					(function()
+						local rows = {}
+						for _, f in result.failed do
+							table.insert(rows, Text { f, style = "mono", tone = "danger", literal = true })
+						end
+						return rows
+					end)(),
+				}
+			),
+			ui.presence(function()
+				return `{language:get() or "rust"}|{view:get()}`
+			end, content, { w_full = true }),
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/demos/text_area.luau"] = [[
+-- Multi-line text field: auto-grow with a cap, and a commit message's
+-- subject count.
+
+local TextArea = require("@ds/text_area")
+local kit = require("@demos/kit")
+
+local notes = ui.state("ta_notes", "")
+local message = ui.state("ta_message", "Generalise the PR badge into Badge\n\nThe sidebar drew its own; the git pages need the same look for checks and reviews, so it moves into the design system.")
+local review = ui.state("ta_review", "Looks good. One question about the wash in light:")
+local bad = ui.state("ta_bad", "")
+
+return {
+	id = "text_area",
+	title = "Multi-line field",
+	about = "Grows with what is written, from its least rows to a cap, then scrolls. A commit message holds to git's rules: its first line wants 50 characters and stops by 72, every other line wraps by 72, and whatever runs past takes the warning's ink, on whichever line it is.",
+	demo = function()
+		return kit.page(
+			kit.block(
+				"GROWS TO A CAP",
+				ui.row {
+					gap = "$space.6",
+					items = "start",
+					flex_wrap = true,
+					TextArea { value = notes, label = "Notes", placeholder = "Anything the agent should know…", hint = "Grows from 3 to 8 lines.", rows = 3, max_rows = 8 },
+					TextArea {
+						value = bad,
+						label = "Description",
+						rows = 2,
+						error = function()
+							return if bad:get() == "" then "A description is required." else nil
+						end,
+					},
+				}
+			),
+			kit.block(
+				"A COMMIT MESSAGE",
+				TextArea {
+					value = message,
+					label = "Message",
+					placeholder = "Summary of the change",
+					subject = { soft = 50, max = 72 },
+					rows = 3,
+					max_rows = 10,
+					w = 440,
+					hint = "⌘↵ commits.",
+				}
+			),
+			kit.block("SMALL, IN A REVIEW", TextArea { value = review, size = "sm", rows = 2, max_rows = 6, name = "Reply", w = 360 })
+		)
+	end,
+}
+]],
+		["apps/zgx/ui/demos/transcript.luau"] = [[
+-- The gallery's Transcript page: a conversation of three hundred turns,
+-- virtualized, and a reply to watch streaming in. "Send" adds a prompt and
+-- writes its reply: it thinks, its tools arrive one by one, then its text
+-- grows a few words at a time as incremental markdown, at the speed picked.
+-- "Stop" ends it where it is, as interrupting an agent does.
+--
+-- The composer under it is the real one. Select text anywhere in the
+-- conversation: Mention quotes it in the draft, Attach adds it to the strip.
+
+local ds = require("@ds")
+local T = require("@ds/transcript")
+local Quote = require("@ds/quote")
+local samples = require("@demos/transcript_samples")
+
+type Message = T.Message
+
+local TURNS = 300
+-- Characters a second, each speed: slow enough to watch the markdown form,
+-- a model's usual pace, and a fast one's.
+local SPEEDS: { [string]: number } = { slow = 45, steady = 220, fast = 900 }
+-- How often the reply's text is committed: often enough that it reads as a
+-- flow, not lumps (Zeron's 120 ms read as lumps), rarely enough that each
+-- commit carries a few words.
+local TICK = 33
+
+-- The conversation ends on a reply that shows pictures (`![alt](path)`):
+-- two that load, a moment late, and one that can't be read.
+local function with_pictures(list: { Message }): { Message }
+	table.insert(list, { id = "pics-u", role = "user", text = "Show me the screens you captured, and the failed one." })
+	table.insert(list, {
+		id = "pics-a",
+		role = "assistant",
+		model = "Opus 5.5",
+		text = "Here's the shell after the change:\n\n![The shell](assets/composer/shell.png)\n\nAnd the transcript beside it:\n\n![The transcript](assets/composer/transcript.png)\n\nThe third capture didn't save:\n\n![The settings page](captures/settings.png)",
+	})
+	return list
+end
+-- Then a reply whose work opens to what each tool did (ds/tool_detail):
+-- an edit (its diff, and the whole of it when asked), a command's long
+-- output (the whole of it when asked, a moment late), a command that
+-- failed, and a read.
+local LOG: { string } = {}
+for i = 1, 40 do
+	table.insert(LOG, `test transcript::row_{i} ... ok`)
+end
+local function with_tools(list: { Message }): { Message }
+	table.insert(list, { id = "tools-u", role = "user", text = "Fix the fold toggle and run the tests." })
+	table.insert(list, {
+		id = "tools-a",
+		role = "assistant",
+		model = "Opus 5.5",
+		text = "Done: the toggle now keys by id. The suite passes, and the lint run that failed was a stale cache.",
+		worked = 48,
+		tools = {
+			{ id = "tools-t1", kind = "read", verb = "Read", target = "transcript.rs", output = "fn toggle_user_fold(&mut self, row_ix: usize) {\n    let id = self.rows[row_ix].id.clone();\n    self.user_folds.toggle(id);\n}" },
+			{
+				id = "tools-t2",
+				kind = "edit",
+				verb = "Edited",
+				target = "transcript.rs",
+				added = 2,
+				removed = 1,
+				diff_ref = "gallery/tools-t2.diff",
+				diff = {
+					kind = "diff",
+					path = "crates/ui/src/transcript.rs",
+					lines = {
+						{ kind = "hunk", text = "@@ -6996,4 +6996,5 @@" },
+						{ kind = " ", old = 6996, new = 6996, text = "        .on_click(cx.listener(move |this, _, _, cx| {" },
+						{ kind = "-", old = 6997, text = "            this.toggle_user_fold(row_ix, collapsed_h, cx);" },
+						{ kind = "+", new = 6997, text = "            let Some(ix) = this.row_index(&row_id) else { return };" },
+						{ kind = "+", new = 6998, text = "            this.toggle_user_fold(row_id.clone(), ix, collapsed_h, cx);" },
+						{ kind = " ", old = 6998, new = 6999, text = "        }))" },
+					},
+				},
+			},
+			{ id = "tools-t3", kind = "exec", verb = "Ran", target = "cargo test -p zeron-ui transcript", output = table.concat(LOG, "\n"), output_ref = "gallery/tools-t3", output_bytes = 18432 },
+			{ id = "tools-t4", kind = "exec", verb = "Ran", target = "cargo clippy -p zeron-ui", failed = true, output = "error: could not compile `zeron-ui` (lib) due to 1 previous error\nerror[E0425]: cannot find value `row_ix` in this scope\n  --> crates/ui/src/transcript.rs:7001:31" },
+		},
+	})
+	return list
+end
+local messages = ui.state("transcript_messages_v5", with_tools(with_pictures(samples.conversation(TURNS))) :: { Message })
+
+-- The whole of a tool's output or diff, as the engine's sidecar gives it,
+-- a moment late.
+local ToolDetail = require("@ds/tool_detail")
+ToolDetail.fetch = function(blob_ref: string): any
+	return {
+		after = function(_self: any, ok: (any) -> (), _err: any)
+			ui.after(600, function()
+				if blob_ref == "gallery/tools-t3" then
+					local all = table.clone(LOG)
+					for i = 41, 120 do
+						table.insert(all, `test transcript::row_{i} ... ok`)
+					end
+					table.insert(all, "test result: ok. 120 passed; 0 failed")
+					ok({ kind = "output", lines = all, more = 0 })
+				else
+					ok({
+						kind = "diff",
+						path = "crates/ui/src/transcript.rs",
+						lines = {
+							{ kind = "hunk", text = "@@ -6990,10 +6990,11 @@" },
+							{ kind = " ", old = 6990, new = 6990, text = "    fn render_user_body(&mut self, row_id: SharedString) -> AnyElement {" },
+							{ kind = " ", old = 6991, new = 6991, text = "        let collapsed_h = self.collapsed_height();" },
+							{ kind = " ", old = 6996, new = 6996, text = "        .on_click(cx.listener(move |this, _, _, cx| {" },
+							{ kind = "-", old = 6997, text = "            this.toggle_user_fold(row_ix, collapsed_h, cx);" },
+							{ kind = "+", new = 6997, text = "            let Some(ix) = this.row_index(&row_id) else { return };" },
+							{ kind = "+", new = 6998, text = "            this.toggle_user_fold(row_id.clone(), ix, collapsed_h, cx);" },
+							{ kind = " ", old = 6998, new = 6999, text = "        }))" },
+							{ kind = " ", old = 6999, new = 7000, text = "    }" },
+						},
+					})
+				end
+			end)
+		end,
+	}
+end
+
+-- The reply's pictures: as the app reads them, from a chat folder here (the
+-- gallery's own files, a moment late), the missing one refused.
+local ReplyImages = require("@app/screens/chat/reply_images")
+local pictures = ReplyImages.for_session(function(): any
+	return { id = "gallery", cwd = "/gallery" }
+end, function(_target: any, path: string): any
+	local rel = string.match(path, "^/gallery/(.*)$")
+	return {
+		after = function(_self: any, ok: (any) -> (), err: (any) -> ())
+			ui.after(700, function()
+				if rel and string.sub(rel, 1, 7) == "assets/" then
+					ok({ src = rel })
+				else
+					err("No such file in the chat's folder")
+				end
+			end)
+		end,
+	}
+end)
+local offset = ui.state("transcript_offset_v2", math.huge)
+local speed = ui.state("transcript_speed", "steady")
+local writing = ui.state("transcript_writing", false)
+local sent = ui.state("transcript_sent", 0)
+local draft = ui.state("transcript_draft", { id = "", text = "" })
+
+-- The composer: what's being written, what the message carries, each quote
+-- mentioned (its passage, by its line in the draft), and a bump that gives it
+-- the keys.
+local typed = ui.state("transcript_typed", "")
+local cargo = ui.state("transcript_cargo", {} :: { any })
+local quotes = ui.state("transcript_quotes", {} :: { [string]: string })
+local to_composer = ui.state("transcript_to_composer", 0)
+local chips = 0
+local access = ui.state("transcript_access", "full" :: string?)
+local plan = ui.state("transcript_plan", false)
+local model = ui.state("transcript_model", "opus" :: string?)
+local effort = ui.state("transcript_effort", "high" :: string?)
+local HARNESSES: { ds.Harness } = {
+	{ id = "claude", label = "Claude", mark = "claude" },
+}
+local EFFORT = {
+	{ value = "medium", label = "Medium" },
+	{ value = "high", label = "High" },
+}
+local MODELS: { ds.Model } = {
+	{ value = "opus", label = "Opus 5.5", harness = "claude", efforts = EFFORT, effort = "high" },
+	{ value = "fable", label = "Fable 5.1", harness = "claude", efforts = EFFORT, effort = "high" },
+}
+
+-- The reply being written: its place in the list, its whole text, how much
+-- shows, and the timers driving it.
+local live = { index = 0, text = "", shown = 0, stops = {} :: { () -> () } }
+
+local function halt()
+	for _, stop in live.stops do
+		stop()
+	end
+	live.stops = {}
+end
+
+-- Ends what is being written: the live reply, and any a reload left
+-- writing with no timers behind it (they look back from the end).
+local function finish()
+	halt()
+	local all = messages:peek()
+	local now = ui.now() / 1000
+	ui.batch(function()
+		for i = #all, math.max(1, #all - 8), -1 do
+			local m = all[i]
+			if m.streaming then
+				-- The text it got to, from the draft, into the list once.
+				if draft:peek().id == m.id then
+					messages:set_key({ i, "text" }, draft:peek().text)
+				end
+				messages:set_key({ i, "streaming" }, false)
+				messages:set_key({ i, "worked" }, math.max(1, math.floor(now - (m.started or now))))
+			end
+		end
+		writing:set(false)
+	end)
+end
+-- A reload drops the timers: nothing is being written after one.
+finish()
+
+-- The text, a few words a tick: as many characters as the speed allows
+-- since the last, then on to the end of the word it lands in.
+local function stream()
+	local budget = 0
+	local last = ui.now()
+	table.insert(
+		live.stops,
+		ui.every(TICK, function()
+			-- By the clock, not the tick count: a late tick carries more.
+			local now = ui.now()
+			budget += SPEEDS[speed:peek()] * (now - last) / 1000
+			last = now
+			local want = live.shown + math.floor(budget)
+			if want <= live.shown then
+				return true
+			end
+			budget -= want - live.shown
+			local stop = string.find(live.text, "[%s]", want) or #live.text
+			live.shown = math.min(stop, #live.text)
+			draft:set_key("text", string.sub(live.text, 1, live.shown))
+			if live.shown >= #live.text then
+				finish()
+				return false
+			end
+			return true
+		end)
+	)
+end
+
+-- What was typed and carried, sent: `text` (the sample's own, from the Send
+-- button) and `carried`, what rode with it.
+local function send(text: string?, carried: { any }?)
+	if writing:peek() then
+		return
+	end
+	halt()
+	sent:add(1)
+	local prompt, reply, which = samples.live(sent:peek())
+	local tag = `live{sent:peek()}`
+	-- Sending lifts the prompt to the top of the view (from far up, it goes
+	-- to the end), the reply to be written under it.
+	draft:set { id = `{tag}a`, text = "" }
+	T.send(function()
+		local t = os.date("*t")
+		messages:push { id = `{tag}u`, role = "user", text = text or prompt, attachments = carried or samples.ATTACH[which] }
+		messages:push {
+			id = `{tag}a`,
+			role = "assistant",
+			text = "",
+			harness = "claude",
+			model = "Opus 5.5",
+			at = samples.clock(t.hour * 60 + t.min),
+			tools = {},
+			streaming = true,
+			started = ui.now() / 1000,
+		}
+		writing:set(true)
+	end)
+	live.index = messages:len()
+	live.text = reply
+	live.shown = 0
+	-- It thinks, then its tools arrive one by one, then it writes.
+	local tools = samples.tools(which, tag)
+	local n = 0
+	table.insert(
+		live.stops,
+		ui.after(700, function()
+			if #tools == 0 then
+				stream()
+				return
+			end
+			table.insert(
+				live.stops,
+				ui.every(420, function()
+					n += 1
+					messages:set_key({ live.index, "tools", n }, tools[n])
+					if n >= #tools then
+						table.insert(live.stops, ui.after(500, stream))
+						return false
+					end
+					return true
+				end)
+			)
+		end)
+	)
+end
+
+return {
+	id = "transcript",
+	title = "Transcript",
+	fill = true,
+	about = "A long conversation, virtualized: what a person sent in bubbles that fold when long, what the agent did as a tree of tools, and replies in markdown, streaming in as they are written.",
+	demo = function(): Node
+		return ui.column {
+			w_full = true,
+			h_full = true,
+			gap = "$space.4",
+			ui.row {
+				gap = "$space.3",
+				items = "center",
+				ui.show(
+					writing,
+					ds.Button { "Stop", tone = "secondary", size = "sm", on_click = finish },
+					ds.Button { "Send a message", tone = "primary", size = "sm", on_click = function()
+						send()
+					end }
+				),
+				ds.Segmented {
+					value = speed,
+					label = "Speed",
+					options = {
+						{ value = "slow", label = "Slow" },
+						{ value = "steady", label = "Steady" },
+						{ value = "fast", label = "Fast" },
+					},
+				},
+				ds.Text {
+					function()
+						return `{messages:len()} messages`
+					end,
+					style = "caption",
+					tone = "tertiary",
+				},
+			},
+			ui.column {
+				w_full = true,
+				-- The demo's frame: the window's height, less what's above it.
+				grow = 1,
+				min_h = 0,
+				rounded = "$radius.xl",
+				border = 1,
+				border_color = "$border.subtle",
+				overflow = "hidden",
+				T.Transcript {
+					messages = messages,
+					offset = offset,
+					draft = draft,
+					pictures = pictures,
+					on_mention = function(q)
+						local line = Quote.line(q)
+						local kept = table.clone(quotes:peek())
+						kept[line] = q.text
+						quotes:set(kept)
+						typed:set(Quote.add(typed:peek(), line))
+						to_composer:add(1)
+					end,
+					on_attach = function(q)
+						chips += 1
+						cargo:push(Quote.chip(q, `quote{chips}`))
+						to_composer:add(1)
+					end,
+				},
+			},
+			ui.row {
+				w_full = true,
+				justify = "center",
+				shrink = 0,
+				ui.column {
+					w_full = true,
+					max_w = ui.theme.get("zeron.prose.measure") :: number,
+					min_w = 0,
+					ds.Composer {
+						value = typed,
+						placeholder = "Ask anything",
+						running = writing,
+						access = access,
+						plan = plan,
+						model = model,
+						effort = effort,
+						harnesses = HARNESSES,
+						models = MODELS,
+						menus_below = false,
+						focus = to_composer,
+						cargo = cargo,
+						on_remove_cargo = function(id: string)
+							local left = {}
+							for _, item in cargo:peek() do
+								if item.id ~= id then
+									table.insert(left, item)
+								end
+							end
+							cargo:set(left)
+						end,
+						on_stop = finish,
+						on_send = function(text: string)
+							local carried = {}
+							for _, item in cargo:peek() do
+								table.insert(carried, { kind = "file", name = item.name, meta = item.meta, icon = "cursor" })
+							end
+							local full = Quote.expand(text, Quote.kept(text, quotes:peek()))
+							ui.batch(function()
+								typed:set("")
+								cargo:set({})
+								quotes:set({})
+							end)
+							send(full, carried)
+						end,
+					},
+				},
+			},
+		}
+	end,
+}
+]],
+		["apps/zgx/ui/ds/activity.luau"] = [[
+-- What an agent did on its way to a reply, as Zeron's transcript draws its
+-- tools (transcript.rs, `activity_rail`): a quiet summary ("Ran 3 commands ·
+-- read 2 files"), the working loader before it while it works, and under it,
+-- open (a click on the summary), a
+-- row a tool: a hairline trunk down the gutter, a rounded elbow off it to
+-- each tool's glyph, then what it did. The sidebar's groups draw the same
+-- tree (`$zeron.tree`, 1 point, 6-point elbows).
+--
+-- While the agent works the tree is open and its rows arrive one by one,
+-- each sliding in under the last as the trunk reaches down to it; the
+-- summary rolls as it grows. Settled, it folds to its summary unless opened.
+--
+-- A thought is a row with no glyph, no branch and no line of its own: its
+-- words themselves sit in the tree, rendered as the reply's markdown is,
+-- folded past four lines under "Show all N lines" (`thought_row`). The
+-- trunk runs past a thought only to a tool below it: the tree ends at the
+-- last tool call.
+--
+-- `Activity { tools = function() return tools end, live = function() … end }`.
+
+local tree_line = require("@self/tree_line")
+local control = require("@self/control")
+local Icon = require("@self/icon")
+local FadeText = require("@self/fade_text")
+local status = require("@self/status")
+local ToolDetail = require("@self/tool_detail")
+local Markdown = require("@self/markdown")
+local locale = require("@self/locale")
+
+export type Kind = "exec" | "read" | "edit" | "write" | "search" | "glob" | "web" | "todo" | "agent" | "thought"
+-- One tool: what kind, what it did ("Read", "transcript.rs"), and for an
+-- edit the lines it added and removed; `failed` tints its glyph.
+export type Tool = {
+	id: string,
+	kind: Kind,
+	verb: string,
+	-- A subagent's spawn: the doc it runs in, how it stands, its title.
+	subagent: { ref: string, title: string?, status: string? }?,
+	target: string?,
+	-- The whole call, when the line says less (a command of many lines, a
+	-- tool's input): the row opens to it.
+	call: string?,
+	-- Its call is prose (a thought's words), not code.
+	prose: boolean?,
+	-- Being written now (a thought's words still coming): its fold shows
+	-- the latest lines, as Zeron's streaming thought keeps its tail.
+	live: boolean?,
+	added: number?,
+	removed: number?,
+	failed: boolean?,
+	-- What its row opens to beyond its call (ds/tool_detail): its output's
+	-- summary, its files' counts, an older doc's diff, and the refs of its
+	-- whole output and diff.
+	output: string?,
+	output_ref: string?,
+	output_bytes: number?,
+	diff_ref: string?,
+	stats: { ToolDetail.Stat }?,
+	diff: ToolDetail.Diff?,
+}
+
+export type Props = {
+	tools: () -> { Tool },
+	live: (() -> boolean)?,
+	-- How long it worked, in seconds, once it is done ("Worked for 42s").
+	worked: (() -> number?)?,
+	-- Its line, as the caller words it (Zeron's grouping, the host's); by
+	-- default, counted from its tools here.
+	summary: (() -> string?)?,
+	-- A name to keep whether the reader opened or folded it under, across
+	-- it being made again (a reload, a list row scrolled back).
+	key: string?,
+	-- What it folds, made only while open or folding, in place of its
+	-- tools' rows: a compact transcript's work (its words and groups).
+	body: (() -> Node)?,
+	-- A subagent's spawn row (its tool's `subagent`): what opens it (its
+	-- lane). Without it, the row opens its call as any does.
+	open_subagent: ((sub: any) -> ())?,
+}
+
+local GLYPH: { [Kind]: Icon.Name } = {
+	exec = "terminal",
+	read = "document",
+	edit = "pen",
+	write = "document-add",
+	search = "search",
+	glob = "folder-with-files",
+	web = "global",
+	todo = "checklist",
+	agent = "bot",
+	thought = "chat-round-line",
+}
+
+-- The tree, in points: the trunk's x (under the working loader's middle, so
+-- the trunk runs down from it), the elbow's radius (Zeron's), where the
+-- branch ends, the glyph's place and size, and the gutter they take before
+-- the words. Zeron hangs its tree off a chevron 12 points in; with no
+-- chevron the tree starts at the reply's own left edge. Rows are a little
+-- tighter than Zeron's 32: a long run of tools reads as one list, not a
+-- column of chips.
+local LOADER = 16
+local TRUNK, BEND, BRANCH_END = LOADER / 2 + 0.5, 6, 20
+local GLYPH_LEFT, GLYPH_SIZE = 24, 16
+local GUTTER = 48
+local ROW, HEADER = 28, 26
+-- How long the tree takes to open and fold.
+local FOLD = 200
+
+-- The summary: each kind counted, in the order an agent tends to work.
+-- (Each kind's phrase a message, `{n, plural, …}`: its key.)
+local PHRASES: { { kind: Kind, key: string } } = {
+	{ kind = "thought", key = "ds.activity.phrase.thought" },
+	{ kind = "search", key = "ds.activity.phrase.search" },
+	{ kind = "glob", key = "ds.activity.phrase.glob" },
+	{ kind = "read", key = "ds.activity.phrase.read" },
+	{ kind = "exec", key = "ds.activity.phrase.exec" },
+	{ kind = "edit", key = "ds.activity.phrase.edit" },
+	{ kind = "write", key = "ds.activity.phrase.write" },
+	{ kind = "web", key = "ds.activity.phrase.web" },
+	{ kind = "todo", key = "ds.activity.phrase.todo" },
+	{ kind = "agent", key = "ds.activity.phrase.agent" },
+}
+
+local function summary(tools: { Tool }): string
+	local counts: { [string]: number } = {}
+	local failed = 0
+	for _, t in tools do
+		counts[t.kind] = (counts[t.kind] or 0) + 1
+		if t.failed then
+			failed += 1
+		end
+	end
+	local parts: { string } = {}
+	for _, p in PHRASES do
+		local n = counts[p.kind]
+		if n then
+			table.insert(parts, locale.s(p.key, { n = n }))
+		end
+	end
+	if failed > 0 then
+		table.insert(parts, locale.s("ds.activity.failed", { n = tostring(failed) }))
+	end
+	local s = table.concat(parts, " · ")
+	return string.upper(string.sub(s, 1, 1)) .. string.sub(s, 2)
+end
+
+-- What a row's line says of its tool, on one line whatever it was given
+-- (a command's newlines, a pattern's tabs, as single spaces).
+local function line_of(t: Tool): string
+	return (string.gsub(t.target or "", "%s+", " "))
+end
+
+-- A row opened: the whole call, in its own block under the line, wrapping,
+-- as tall as it is.
+local function call_block(now: () -> Tool): Node
+	return ui.div {
+		ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
+		mb = "$space.1",
+		px = "$space.3",
+		py = "$space.2",
+		rounded = "$radius.md",
+		bg = "$zeron.code.wash",
+		ui.text {
+			function(): string
+				return now().call or ""
+			end,
+			literal = true,
+			wrap = true,
+			font = if now().prose then nil else "$font.mono",
+			text_size = if now().prose then "$font.size.sm" else "$font.size.xs",
+			line_height = if now().prose then "$font.line.sm" else "$font.line.xs",
+			color = "$text.secondary",
+		},
+	}
+end
+
+-- One tool's row: its branch off the trunk (the trunk going on below unless
+-- it is the last), its glyph, what it did, on one line that clips whatever
+-- is in it, so no tool's words draw over the next. It follows its tool
+-- (`now`) as it goes on: finished, failed, its lines counted. A tool whose
+-- line says less than its call opens to it (a press on the line), kept open
+-- by its id.
+-- (`running`: it is the one in flight, its glyph the working loader.)
+-- What the reader opened, kept apart from the rows (a reload, a row
+-- scrolled back): each tool's call by its id, each group by its key. One
+-- map each, holding only what's open (or, for a group, chosen), not a
+-- state per tool.
+local CALLS_OPEN = ui.state("activity_calls_open", {} :: { [string]: boolean })
+local GROUPS_CHOSEN = ui.state("activity_groups_chosen", {} :: { [string]: boolean })
+
+-- A thought's row: no glyph, no branch, no header, its words themselves
+-- where a tool's line sits, rendered as the reply's markdown is
+-- (ds/markdown, a step smaller, in the secondary ink); the trunk passes it
+-- only on its way to a tool below (`below`). Past four lines it folds: the
+-- words fade out over the last line and a half, and under them, once they
+-- have faded away, a small quiet "Show all N lines"; opened, the whole
+-- thought, "Show fewer lines" under it to fold it back.
+-- Open is kept by the thought's id, as a call's is. A thought that fits
+-- shows no button. Whether it folds is measured, as a long message's is
+-- (ds/user_message): the words are laid out whole behind the clip, so
+-- nothing rewraps as it opens.
+--
+-- Being written or settled, the fold is the same: its first lines, fading
+-- out at the foot, "Show all N lines" under them. (Zeron's streaming thought
+-- keeps its tail, the fade at the top; the user wanted one fold, faded at
+-- the foot, Nov 2 2026.)
+local THOUGHT_LINES = 4
+local THOUGHT_FADE = 1.5
+-- The button, and the room it takes under the words (folded, under their
+-- faded foot; open, under their last line).
+local THOUGHT_BUTTON = 20
+local THOUGHT_ROOM = THOUGHT_BUTTON + 6
+-- The gap ds/markdown leaves between a small text's blocks (`$space.3`):
+-- taken off the words' height to count their lines.
+local THOUGHT_GAP = 12
+
+local function thought_row(now: () -> Tool, below: () -> boolean): Node
+	local id = now().id
+	local line = ui.theme.get("zeron.prose.small.line") :: number
+	local folded_h = THOUGHT_LINES * line
+	local body = ui.ref()
+	local function is_open(): boolean
+		return CALLS_OPEN:get()[id] == true
+	end
+	local function set_open(on: boolean)
+		local all = table.clone(CALLS_OPEN:peek())
+		all[id] = on
+		CALLS_OPEN:set(all)
+	end
+	local function live(): boolean
+		return now().live == true
+	end
+	-- (A thought named only, without its words: its name.)
+	local function words(): string
+		return now().call or now().verb
+	end
+	-- Folds once the words run past four lines (half a point over for
+	-- rounding); a ref reads 0 before its first layout, so a thought stands
+	-- open until measured, which for one that fits changes nothing.
+	local long = ui.computed(function(): boolean
+		return (body.height or 0) > folded_h + 0.5
+	end)
+	local function folded(): boolean
+		return long:get() and not is_open()
+	end
+	-- About how many lines the words run to: their height in lines of the
+	-- prose, less the gaps between their blocks.
+	local function lines(): number
+		local gaps = 0
+		for _ in string.gmatch(words(), "\n%s*\n") do
+			gaps += 1
+		end
+		return math.max(1, math.floor(((body.height or 0) - gaps * THOUGHT_GAP) / line + 0.5))
+	end
+	-- The clip: four lines while folded; open, as tall as the words. Not
+	-- measured yet (just mounted: a tool group opening), four lines too, a
+	-- ceiling a short thought never meets: a long one starts folded rather
+	-- than standing whole for a frame and shrinking back, which made a group
+	-- opening overshoot and settle.
+	local function window(): number
+		if (body.height or 0) <= 0 and not is_open() then
+			return folded_h
+		end
+		return if folded() then folded_h else 1e6
+	end
+	-- Written and folded: the words shifted up so their latest line sits
+	-- at the window's foot.
+	local function rise(): number
+		return 0
+	end
+	local function fade(): { number }
+		if not folded() then
+			return { 0, 0 }
+		end
+		local px = line * THOUGHT_FADE
+		return { 0, px }
+	end
+	local function label(): string
+		return if is_open() then locale.s("ds.activity.show_fewer_lines") else locale.s("ds.activity.show_all_lines", { n = tostring(lines()) })
+	end
+	return ui.column {
+		w_full = true,
+		relative = true,
+		class = "thought",
+		-- No branch: the trunk alone, past the words to a tool below, when
+		-- one follows; nothing when the thought ends the group.
+		ui.canvas {
+			absolute = true,
+			left = 0,
+			top = 0,
+			bottom = 0,
+			w = TRUNK + 1,
+			pointer_events = "none",
+			draw = function(c, _, h)
+				if below() then
+					c:rect(TRUNK - 0.5, 0, 1, h, "$zeron.tree")
+				end
+			end,
+		},
+		ui.div {
+			w_full = true,
+			min_w = 0,
+			pl = ui.raw(GUTTER, "where a tool's words start, past the tree's gutter"),
+			py = ui.raw((ROW - line) / 2, "the first line's middle on the branch, as a tool's line is"),
+			ui.column {
+				relative = true,
+				w_full = true,
+				min_w = 0,
+				ui.column {
+					class = "thought-words",
+					w_full = true,
+					min_w = 0,
+					overflow = "hidden",
+					max_h = window,
+					layout = "height",
+					layout_clip = true,
+					layout_duration = 260,
+					layout_ease = "outQuart",
+					fade = fade,
+					ui.column {
+						ref = body,
+						class = "thought-body",
+						w_full = true,
+						min_w = 0,
+						shrink = 0,
+						y = rise,
+						Markdown {
+							text = words,
+							-- (Parsed incrementally while it can grow.)
+							key = if now().live then `thought:{id}` else nil,
+							small = true,
+							ink = "$text.secondary",
+						},
+					},
+				},
+				-- The button's room under the clip, once there is a button:
+				-- the words have faded away before it shows.
+				ui.div {
+					w_full = true,
+					shrink = 0,
+					h = function(): number
+						return if long:get() then THOUGHT_ROOM else 0
+					end,
+				},
+				-- The way to open and fold it: a small, quiet button on the
+				-- fill, at the words' left edge, in the room under them.
+				ui.show(
+					long,
+					ui.button {
+						label = label,
+						expanded = is_open,
+						absolute = true,
+						left = 0,
+						bottom = 0,
+						h = THOUGHT_BUTTON,
+						px = "$zeron.space.tight",
+						items = "center",
+						rounded = "$radius.sm",
+						bg = "$zeron.secondary.bg",
+						color = "$text.secondary",
+						hover = { bg = "$zeron.secondary.hover", color = "$text.primary" },
+						active = { bg = "$zeron.secondary.active", color = "$text.primary" },
+						focus = control.ring,
+						cursor = "pointer",
+						selectable = false,
+						on_click = function()
+							set_open(not is_open())
+						end,
+						ui.text {
+							label,
+							text_size = "$font.size.xs",
+							weight = "$font.weight.medium",
+						},
+					}
+				),
+			},
+		},
+	}
+end
+
+-- (`below`: a tool with a branch follows, so the trunk runs on under this
+-- one; `running`: it is the one in flight, its glyph the working loader.)
+local function row(now: () -> Tool, below: () -> boolean, running: () -> boolean, open_subagent: ((sub: any) -> ())?): Node
+	if now().kind == "thought" then
+		return thought_row(now, below)
+	end
+	local function tint(): string
+		return if now().failed then "$danger" else "$text.secondary"
+	end
+	local id = now().id
+	local function has_call(): boolean
+		return now().call ~= nil
+	end
+	-- Opens to what it did, too: an edit's diff, a command's output, a
+	-- read's or a search's result (ds/tool_detail), once it has some.
+	local function has_detail(): boolean
+		return ToolDetail.has(now() :: any)
+	end
+	-- Open as the reader left it (opened or closed), else closed.
+	local function showing(): boolean
+		if not (has_call() or has_detail()) then
+			return false
+		end
+		return CALLS_OPEN:get()[id] == true
+	end
+	-- A subagent's spawn, with somewhere to open it: the row opens its lane.
+	local function lane(): any
+		return if open_subagent then (now() :: any).subagent else nil
+	end
+	-- (A tool that may come to have a result opens: whether it has one
+	-- isn't known as its row is made.)
+	local OPENS: { [string]: boolean } = { exec = true, read = true, edit = true, write = true, search = true, glob = true, web = true }
+	local opens = has_call() or lane() ~= nil or OPENS[now().kind] == true
+	return ui.column {
+		w_full = true,
+		relative = true,
+		-- The branch, and the trunk on down past an opened call.
+		ui.canvas {
+			absolute = true,
+			left = 0,
+			top = 0,
+			bottom = 0,
+			w = BRANCH_END + 1,
+			pointer_events = "none",
+			draw = function(c, _, h)
+				local mid = ROW / 2
+				c:fill(tree_line.branch { x = TRUNK, mid = mid, tip = BRANCH_END, h = h, bend = BEND, on = below() }, "$zeron.tree")
+			end,
+		},
+		ui.button {
+			w_full = true,
+			h = ROW,
+			p = 0,
+			items = "center",
+			relative = true,
+			overflow = "hidden",
+			bg = "#00000000",
+			hover = { bg = "#00000000" },
+			active = { bg = "#00000000" },
+			-- Only a row that opens is a stop for the keys (a long run of
+			-- tools isn't a long run of stops), its ring showing there.
+			focusable = opens,
+			focus = if opens then control.ring else { border = 0 },
+			selectable = false,
+			label = function(): string
+				local t = now()
+				local sub = lane()
+				if sub then
+					return locale.s("ds.activity.open_subagent", { title = sub.title or locale.s("ds.activity.subagent") })
+				end
+				return if t.target then `{t.verb} {line_of(t)}` else t.verb
+			end,
+			-- (A tool's call comes with it: whether it opens is known as its
+			-- row is made.)
+			expanded = if opens then showing else nil,
+			cursor = if opens then "pointer" else nil,
+			on_click = function()
+				local sub = lane()
+				if sub and open_subagent then
+					open_subagent(sub)
+					return
+				end
+				if has_call() or has_detail() then
+					local all = table.clone(CALLS_OPEN:peek())
+					all[id] = not showing()
+					CALLS_OPEN:set(all)
+				end
+			end,
+			ui.div {
+				absolute = true,
+				left = GLYPH_LEFT,
+				top = (ROW - GLYPH_SIZE) / 2,
+				color = tint,
+				ui.show(running, status.StatusIcon { kind = "working", size = GLYPH_SIZE }, Icon {
+					name = function(): Icon.Name
+						return GLYPH[now().kind]
+					end,
+					size = GLYPH_SIZE,
+				}),
+			},
+			ui.row {
+				pl = ui.raw(GUTTER, "past the tree's gutter"),
+				grow = 1,
+				min_w = 0,
+				gap = "$space.1",
+				items = "center",
+				ui.text {
+					function(): string
+						return now().verb
+					end,
+					literal = true,
+					shrink = 0,
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
+				},
+				ui.show(
+					function(): boolean
+						return now().target ~= nil
+					end,
+					FadeText {
+						function(): string
+							return line_of(now())
+						end,
+						literal = true,
+						shrink = 1,
+						font = "$font.mono",
+						text_size = "$font.size.sm",
+						color = "$text.primary",
+					}
+				),
+				-- An edit's lines, added and removed, in their hues.
+				ui.show(
+					function(): boolean
+						return now().added ~= nil
+					end,
+					ui.text {
+						function(): string
+							return `+{now().added or 0}`
+						end,
+						shrink = 0,
+						tabular = true,
+						font = "$font.mono",
+						text_size = "$font.size.xs",
+						color = "$success",
+					}
+				),
+				ui.show(
+					function(): boolean
+						local r = now().removed
+						return r ~= nil and r > 0
+					end,
+					ui.text {
+						function(): string
+							return `−{now().removed or 0}`
+						end,
+						shrink = 0,
+						tabular = true,
+						font = "$font.mono",
+						text_size = "$font.size.xs",
+						color = "$danger",
+					}
+				),
+			},
+		},
+		ui.show(
+			showing,
+			ui.column {
+				w_full = true,
+				ui.show(has_call, call_block(now)),
+				ui.show(
+					has_detail,
+					ui.div {
+						ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
+						mb = "$space.1",
+						ToolDetail.ToolDetail { tool = now :: any },
+					}
+				),
+			}
+		),
+	}
+end
+
+return ui.component(function(props: Props): Node
+	local live = props.live or function()
+		return false
+	end
+	-- What the reader chose (nil until they do): open while it works, folded
+	-- once it's done, unless they said otherwise.
+	-- Kept under `key` when given, so one opened stays open as it is made
+	-- again (a reload, its row scrolled back).
+	local own = ui.use_state(nil :: boolean?)
+	local key = props.key
+	local function choice(): boolean?
+		return if key then GROUPS_CHOSEN:get()[key] else own:get()
+	end
+	local function choose(on: boolean)
+		if key then
+			local all = table.clone(GROUPS_CHOSEN:peek())
+			all[key] = on
+			GROUPS_CHOSEN:set(all)
+		else
+			own:set(on)
+		end
+	end
+	local function open(): boolean
+		local c = choice()
+		if c ~= nil then
+			return c
+		end
+		return live()
+	end
+	local opened = ui.computed(open)
+	local tools = ui.computed(props.tools)
+	-- Each tool by its id: a row finds its own at once, not by a walk of
+	-- the group.
+	local by_id = ui.computed(function(): { [string]: Tool }
+		local out: { [string]: Tool } = {}
+		for _, x in tools:get() do
+			out[x.id] = x
+		end
+		return out
+	end)
+	local count = ui.computed(function(): number
+		return #tools:get()
+	end)
+	local title = ui.computed(function(): string
+		local given = if props.summary then props.summary() else nil
+		local s = given or summary(tools:get())
+		local secs = if props.worked then props.worked() else nil
+		if secs and not live() then
+			return locale.s("ds.activity.worked_for", { secs = tostring(secs), summary = s })
+		end
+		return s
+	end)
+	-- Each tool's place in the list, to know the last (the one in flight
+	-- while the group works).
+	local function last_of(t: Tool): () -> boolean
+		return function(): boolean
+			local list = tools:get()
+			return list[#list] ~= nil and list[#list].id == t.id
+		end
+	end
+	-- Whether the trunk runs on below a tool: one with a branch (any but a
+	-- thought) comes after it. (A thought draws no branch, so the tree ends
+	-- at the last tool call.)
+	local function below_of(t: Tool): () -> boolean
+		return function(): boolean
+			local seen = false
+			for _, x in tools:get() do
+				if seen and x.kind ~= "thought" then
+					return true
+				end
+				if x.id == t.id then
+					seen = true
+				end
+			end
+			return false
+		end
+	end
+	-- The rows exist while the tree is open or folding: folded away, they'd
+	-- be built for nothing as a list scrolls, and a selection across the
+	-- reply would take text no one can see.
+	local mounted = ui.use_state(opened:peek())
+	local folding: (() -> ())? = nil
+	ui.effect(function()
+		local on = opened:get()
+		if folding then
+			folding()
+			folding = nil
+		end
+		if on then
+			mounted:set(true)
+		elseif mounted:peek() then
+			folding = ui.after(FOLD, function()
+				folding = nil
+				mounted:set(false)
+			end)
+		end
+	end)
+	return ui.column {
+		w_full = true,
+		ui.show(
+			function()
+				return count:get() > 0
+			end,
+			ui.button {
+				label = title,
+				expanded = opened,
+				-- (A control, not what was said: out of a selection across the reply.)
+				selectable = false,
+				h = HEADER,
+				p = 0,
+				bg = "#00000000",
+				active = { bg = "#00000000" },
+				w_full = true,
+				items = "center",
+				gap = "$space.2",
+				cursor = "pointer",
+				color = "$text.secondary",
+				hover = { color = "$text.primary", bg = "#00000000" },
+				focus = { border = 0 },
+				on_click = function()
+					choose(not open())
+				end,
+				-- The press is the toggle's from press to release (zgx keeps
+				-- the pointer for a node with both), so the reply's
+				-- selection around it never starts, extends or picks a word
+				-- from it, however the fold moves the words under the
+				-- pointer.
+				on_press = function() end,
+				on_release = function() end,
+				-- While it works, the working loader before the summary, its
+				-- ring over the trunk below; done, the summary alone, on the
+				-- reply's left edge.
+				ui.show(live, status.StatusIcon { kind = "working", size = LOADER }),
+				FadeText { title, roll = true, grow = 1, text_size = "$font.size.sm" },
+			}
+		),
+		-- The tree: its rows, each arriving under the last.
+		ui.column {
+			w_full = true,
+			overflow = "hidden",
+			layout = "height",
+			layout_clip = true,
+			layout_duration = FOLD,
+			layout_ease = "outQuart",
+			max_h = function(): number
+				return if opened:get() then 1e6 else 0
+			end,
+			if props.body
+				then ui.presence(function(): string?
+					return if mounted:get() then "body" else nil
+				end, function(): Node
+					return (props.body :: () -> Node)()
+				end, { w_full = true })
+				else ui.show(
+				mounted,
+				ui.each(tools, function(t: Tool)
+					local last = last_of(t)
+					-- (An animated list's rows have no row state: the tool as
+					-- it is now, found by its id.)
+					local now = ui.computed(function(): Tool
+						return by_id:get()[t.id] or t
+					end)
+					return row(function(): Tool
+						return now:get()
+					end, below_of(t), function(): boolean
+						return live() and last()
+					end, props.open_subagent)
+				end, {
+					key = function(t: Tool): string
+						return t.id
+					end,
+					enter = { opacity = { 0, 1 }, y = { -6, 0 }, duration = 360, ease = "outExpo" },
+				})
+			),
+		},
+	}
+end)
+]],
+		["apps/zgx/ui/ds/appearance_picker.luau"] = [[
+-- Make it yours: how Zeron looks, chosen in three rows, each seen as it's
+-- made. The colour scheme (System, Light, Dark), each a small window drawn
+-- in that scheme; the window's material (Frosted, the desktop showing
+-- through it softly, or Opaque); and the accent, Zeron's presets after the
+-- theme's own (ds/look). Setup's first step after sign-in is this, and the
+-- gallery's Make it yours draws it too.
+--
+--   AppearancePicker { scheme = state, frosted = state, accent = state }
+--
+-- It only sets the states: the window round it takes each choice (the app
+-- applies its scheme, material and accent; the gallery previews them in its
+-- stage), so the step is its own preview, the accent showing in the ring of
+-- the chosen card and in each small window's send button.
+
+local Settings = require("@self/settings")
+local Segmented = require("@self/segmented")
+local control = require("@self/control")
+local look = require("@self/look")
+local locale = require("@self/locale")
+local palettes = require("@self/palettes")
+
+export type Props = {
+	-- "system", "light" or "dark".
+	scheme: State<string>,
+	frosted: State<boolean>,
+	-- An accent's value (ds/look's ACCENTS).
+	accent: State<string>,
+}
+
+-- The scheme cards' geometry: three across the list's measure (480) with a
+-- gap of 12; the small window inside each at the card's even inset.
+local CARD_W = 152
+local INSET = 4
+local PREVIEW_W = CARD_W - 2 * (1 + INSET)
+-- Near a window's own proportions (the user found 56 squished).
+local PREVIEW_H = 72
+-- The small window's own parts: its sidebar, a row of it, the composer.
+local SIDE_W = 44
+local SIDE_ROW = 10
+local COMPOSER = 14
+
+-- A small window in one scheme: its sidebar with the chosen chat in the
+-- sidebar's wash, two lines of a chat, and the composer with the accent's
+-- send button at its end. Drawn in the scheme's own tokens, whatever the
+-- window around it shows.
+local function miniature(on_dark: boolean, chosen_ink: () -> string): Node
+	local function line(w: string): Node
+		return ui.div { h = 4, w = w, shrink = 0, rounded = "$radius.full", bg = "$border.strong" }
+	end
+	local function side_row(selected: boolean, w: string): Node
+		return ui.row {
+			w_full = true,
+			h = SIDE_ROW,
+			shrink = 0,
+			px = "$zeron.space.hair",
+			items = "center",
+			rounded = "$radius.sm",
+			bg = if selected then "$zeron.selected.flat.bg" else nil,
+			line(w),
+		}
+	end
+	return ui.row {
+		-- (The scheme as worn now: a template's colours, or Zeron's.)
+		theme = if on_dark then palettes.scheme.dark else palettes.scheme.light,
+		w = PREVIEW_W,
+		h = PREVIEW_H,
+		shrink = 0,
+		bg = "$zeron.window",
+		ui.column {
+			w = SIDE_W,
+			h_full = true,
+			shrink = 0,
+			p = "$space.1",
+			gap = "$zeron.space.hair",
+			bg = "$hover",
+			side_row(true, "70%"),
+			side_row(false, "55%"),
+			side_row(false, "80%"),
+		},
+		ui.column {
+			grow = 1,
+			min_w = 0,
+			h_full = true,
+			p = "$space.2",
+			gap = "$space.1",
+			line("75%"),
+			line("50%"),
+			ui.div { grow = 1 },
+			ui.row {
+				w_full = true,
+				h = COMPOSER,
+				shrink = 0,
+				p = "$zeron.space.hair",
+				justify = "end",
+				rounded = "$radius.full",
+				border = 1,
+				border_color = "$border",
+				-- (A pill's contents are pills.)
+				ui.div {
+					w = COMPOSER - 2 * 3,
+					h_full = true,
+					rounded = "$radius.full",
+					bg = chosen_ink,
+				},
+			},
+		},
+	}
+end
+
+-- System: the two schemes side by side, dark at the left, light at the
+-- right, one window cut down the middle.
+local function halves(chosen_ink: () -> string): Node
+	local half = PREVIEW_W / 2
+	return ui.row {
+		w = PREVIEW_W,
+		h = PREVIEW_H,
+		shrink = 0,
+		ui.div { w = half, h_full = true, shrink = 0, relative = true, overflow = "hidden", ui.div { absolute = true, left = 0, top = 0, miniature(true, chosen_ink) } },
+		ui.div { w = half, h_full = true, shrink = 0, relative = true, overflow = "hidden", ui.div { absolute = true, left = -half, top = 0, miniature(false, chosen_ink) } },
+	}
+end
+
+-- A scheme as an option card: the small window, its name under it. Chosen,
+-- the accent's ring over its edge (onboarding's option cards: a ring,
+-- never a fill or a shadow), easing in.
+local function scheme_card(scheme: State<string>, chosen_ink: () -> string, value: string, label: string | Message): Node
+	local function on(): boolean
+		return scheme:get() == value
+	end
+	local function pick()
+		scheme:set(value)
+	end
+	local preview = if value == "system" then halves(chosen_ink) else miniature(value == "dark", chosen_ink)
+	return ui.column {
+		role = "radio",
+		checked = on,
+		label = label,
+		focusable = true,
+		cursor = "pointer",
+		relative = true,
+		w = CARD_W,
+		shrink = 0,
+		p = ui.raw(INSET, "the card's even inset round its window"),
+		gap = "$space.1",
+		rounded = "$radius.xl",
+		border = 1,
+		bg = "$zeron.option.bg",
+		border_color = "$zeron.option.edge",
+		hover = { bg = "$hover" },
+		focus = control.ring,
+		on_click = pick,
+		on_key = function(e)
+			if e.key == " " or e.key == "Enter" then
+				pick()
+				return true
+			end
+			return false
+		end,
+		-- The small window follows the card's corner, its inset in.
+		ui.div {
+			w_full = true,
+			shrink = 0,
+			rounded = ui.raw(control.nest("$radius.xl", 1, INSET), "the card's corner, its edge and inset in"),
+			overflow = "hidden",
+			preview,
+		},
+		ui.text {
+			label,
+			w_full = true,
+			-- Room under the name to the card's edge, as much as over it.
+			py = "$space.1",
+			align = "center",
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
+			weight = "$font.weight.medium",
+			color = function()
+				return if on() then "$text.primary" else "$text.secondary"
+			end,
+		},
+		ui.div {
+			absolute = true,
+			left = -1,
+			top = -1,
+			right = -1,
+			bottom = -1,
+			rounded = "$radius.xl",
+			border = 2,
+			border_color = chosen_ink,
+			pointer_events = "none",
+			opacity = ui.tween(ui.computed(function(): number
+				return if on() then 1 else 0
+			end), { duration = 140 }),
+		},
+	}
+end
+
+-- An accent as a swatch, its ring (the text's ink, round the dot with a
+-- gap) easing in when it's chosen. Each preset's swatch shows the ink it
+-- would take in the scheme shown.
+local SWATCH = 16
+local RING = 24
+local function swatch(accent: State<string>, a: look.Accent): Node
+	local function on(): boolean
+		return accent:get() == a.value
+	end
+	local function pick()
+		accent:set(a.value)
+	end
+	return ui.row {
+		role = "radio",
+		checked = on,
+		-- (Read in a function: its name follows the locale.)
+		label = function(): string
+			return a.label
+		end,
+		focusable = true,
+		cursor = "pointer",
+		relative = true,
+		w = RING,
+		h = RING,
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		rounded = "$radius.full",
+		focus = control.ring,
+		on_click = pick,
+		on_key = function(e)
+			if e.key == " " or e.key == "Enter" then
+				pick()
+				return true
+			end
+			return false
+		end,
+		ui.div {
+			w = SWATCH,
+			h = SWATCH,
+			rounded = "$radius.full",
+			bg = look.ink(a),
+		},
+		ui.div {
+			absolute = true,
+			left = 0,
+			top = 0,
+			right = 0,
+			bottom = 0,
+			rounded = "$radius.full",
+			border = 2,
+			border_color = "$text.secondary",
+			pointer_events = "none",
+			opacity = ui.tween(ui.computed(function(): number
+				return if on() then 1 else 0
+			end), { duration = 140 }),
+		},
+	}
+end
+
+-- The accents as a row of swatches, one chosen (Settings → Appearance's
+-- Accent row; this picker's own).
+local function accents(accent: State<string>): Node
+	local swatches: { Node } = {}
+	for _, a in look.ACCENTS do
+		table.insert(swatches, swatch(accent, a))
+	end
+	return ui.row {
+		role = "radiogroup",
+		label = locale.t("ds.appearance_picker.accent"),
+		items = "center",
+		table.unpack(swatches),
+	}
+end
+
+local function picker(props: Props): Node
+	local scheme, frosted, accent = props.scheme, props.frosted, props.accent
+	local function chosen_ink(): string
+		return look.ink(look.find(accent:get()))
+	end
+	-- The cards and the rows under them a step closer than a form's own
+	-- gap: one set of choices, and the window's room.
+	return ui.column {
+		w_full = true,
+		gap = "$space.3",
+		ui.row {
+			w_full = true,
+			gap = "$space.3",
+			role = "radiogroup",
+			label = locale.t("ds.appearance_picker.color_scheme"),
+			scheme_card(scheme, chosen_ink, "system", locale.t("ds.appearance_picker.scheme.system")),
+			scheme_card(scheme, chosen_ink, "light", locale.t("ds.appearance_picker.scheme.light")),
+			scheme_card(scheme, chosen_ink, "dark", locale.t("ds.appearance_picker.scheme.dark")),
+		},
+		Settings.Group {
+			Settings.Row {
+				label = locale.t("ds.appearance_picker.window"),
+				description = function()
+					return if frosted:get() then locale.s("ds.appearance_picker.frosted_hint") else locale.s("ds.appearance_picker.opaque_hint")
+				end,
+				control = Segmented {
+					value = frosted,
+					label = locale.t("ds.appearance_picker.window"),
+					segment = 64,
+					options = {
+						{ value = true, label = locale.t("ds.appearance_picker.frosted") },
+						{ value = false, label = locale.t("ds.appearance_picker.opaque") },
+					},
+				},
+			},
+			Settings.Row {
+				label = locale.t("ds.appearance_picker.accent"),
+				description = function()
+					return look.find(accent:get()).label
+				end,
+				control = accents(accent),
+			},
+		},
+	}
+end
+
+-- `AppearancePicker { scheme, frosted, accent }`, and its accents alone
+-- (`AppearancePicker.Accents { value = state }`).
+return setmetatable({
+	Accents = function(p: { value: State<string> }): Node
+		return accents(p.value)
+	end,
+}, {
+	__call = function(_: any, props: Props): Node
+		return picker(props)
+	end,
+})
+]],
+		["apps/zgx/ui/ds/button.luau"] = [[
+-- Buttons, as Zeron's are: 8-point corners (6 small) unless `shape =
+-- "pill"`. `Button { "Continue", on_click = … }` is the primary; `tone`
+-- picks its weight (`danger` for a confirm that can't be taken back),
+-- `size` its height (`xs`, a header's or a bar's, the panel controls' 24). An icon goes beside the text as a
+-- child (`ds.Icon`); `icon = true` makes a square button of an icon alone
+-- (give it a `label`). Every tone says its own hover and press: zgx's button
+-- would otherwise lay its own pressed wash over the fill.
+
+local recipe = ui.variants {
+	base = {
+		items = "center",
+		justify = "center",
+		gap = "$space.2",
+		font = "$font.sans",
+		weight = "$font.weight.medium",
+		cursor = "pointer",
+		disabled = { opacity = 0.4 },
+	},
+	variants = {
+		tone = {
+			-- The way on: one per screen.
+			primary = {
+				bg = "$zeron.primary.bg",
+				color = "$zeron.primary.text",
+				hover = { bg = "$zeron.primary.hover" },
+				active = { bg = "$zeron.primary.active" },
+			},
+			-- Beside it: a fill, firmer as it is touched.
+			secondary = {
+				bg = "$zeron.secondary.bg",
+				color = "$text.primary",
+				hover = { bg = "$zeron.secondary.hover" },
+				active = { bg = "$zeron.secondary.active" },
+			},
+			-- Back, Skip: text until touched.
+			ghost = {
+				bg = "#00000000",
+				color = "$text.secondary",
+				hover = { bg = "$zeron.secondary.bg", color = "$text.primary" },
+				active = { bg = "$zeron.secondary.hover", color = "$text.primary" },
+			},
+			accent = {
+				bg = "$accent",
+				color = "$accent.text",
+				hover = { bg = "$accent.hover" },
+				active = { bg = "$zeron.accent.active" },
+			},
+			-- Delete, Discard: a confirm that can't be taken back.
+			danger = {
+				bg = "$zeron.destructive.bg",
+				color = "$zeron.destructive.text",
+				hover = { bg = "$zeron.destructive.hover" },
+				active = { bg = "$zeron.destructive.active" },
+			},
+		},
+		size = {
+			-- A header's or a bar's: the panel's controls' height (its icon
+			-- buttons', its chips'), their padding and corner.
+			xs = { h = 24, px = "$zeron.space.tight", rounded = "$radius.lg", text_size = "$font.size.sm" },
+			sm = { h = 28, px = "$zeron.space.snug", rounded = "$radius.md", text_size = "$font.size.sm" },
+			md = { h = "$control.height", px = "$space.3", rounded = "$radius.lg", text_size = "$font.size.md" },
+			lg = { h = 40, px = "$space.5", rounded = "$radius.lg", text_size = "$font.size.lg" },
+		},
+		shape = { rounded = {}, pill = {} },
+		icon = { [true] = {}, [false] = {} },
+	},
+	-- Shape and icon decide over the sizes' corners and padding.
+	compound = {
+		{ shape = "pill", rounded = "$radius.full" },
+		{ icon = true, size = "xs", w = 24, px = 0 },
+		{ icon = true, size = "sm", w = 28, px = 0 },
+		{ icon = true, size = "md", w = "$control.height", px = 0 },
+		{ icon = true, size = "lg", w = 40, px = 0 },
+	},
+	defaults = { tone = "primary", size = "md", shape = "rounded", icon = false },
+}
+
+export type Tone = "primary" | "secondary" | "ghost" | "accent" | "danger"
+export type Size = "xs" | "sm" | "md" | "lg"
+export type Shape = "rounded" | "pill"
+export type Props = Merge<ContainerProps, {
+	tone: Tone?,
+	size: Size?,
+	shape: Shape?,
+	icon: boolean?,
+	-- Working (a state or a function): a spinner in the label's place, the
+	-- label kept (unseen) so the button holds its width, and clicks ignored.
+	-- Never "Saving…".
+	busy: (State<boolean> | () -> boolean)?,
+	[number]: Child,
+}>
+
+-- The spinner in each tone's text colour, and at each size.
+local INK: { [string]: string } = {
+	primary = "$zeron.primary.text",
+	secondary = "$text.primary",
+	ghost = "$text.secondary",
+	accent = "$accent.text",
+	danger = "$zeron.destructive.text",
+}
+local SPIN: { [string]: number } = { sm = 12, md = 14, lg = 16 }
+
+local status = require("@self/status")
+
+return function(props: Props): Node
+	local p = table.clone(props) :: any
+	p.variants = recipe { tone = props.tone, size = props.size, shape = props.shape, icon = props.icon }
+	p.tone, p.size, p.shape, p.icon, p.busy = nil, nil, nil, nil, nil
+	local given = props.busy
+	if given == nil then
+		return ui.button(p)
+	end
+	local function busy(): boolean
+		return if type(given) == "function" then given() == true else (given :: any):get() == true
+	end
+	-- The label, unseen while busy: it keeps the button's width.
+	local label: { [any]: any } = {
+		items = "center",
+		gap = "$space.2",
+		opacity = function(): number
+			return if busy() then 0 else 1
+		end,
+	}
+	for i, child in ipairs(props :: any) do
+		label[i] = child
+		p[i] = nil
+	end
+	p.relative = true
+	p[1] = ui.row(label)
+	p[2] = ui.show(
+		busy,
+		ui.row {
+			absolute = true,
+			left = 0,
+			right = 0,
+			top = 0,
+			bottom = 0,
+			items = "center",
+			justify = "center",
+			pointer_events = "none",
+			status.Spinner { size = SPIN[props.size or "md"], ink = INK[props.tone or "primary"] },
+		}
+	)
+	local click = props.on_click
+	if click then
+		p.on_click = function(...)
+			if not busy() then
+				click(...)
+			end
+		end
+	end
+	return ui.button(p)
+end
+]],
+		["apps/zgx/ui/ds/card_wall.luau"] = [[
+-- A wall of member cards beside a screen's words: columns of cards drifting
+-- up, each at its own pace, held still under the pointer. The wall runs the
+-- window's full height, under the title bar's strip, and ends above the
+-- footer's buttons, dissolving into the window as it goes, so it is cut by
+-- nothing. Each card stands under a scrim of the window's colour
+-- (`zeron.wall.scrim`: in the dark, a printed card is dimmed to the room's
+-- light and no brighter than the way on; in light the paper is near the
+-- window's own white and the scrim is clear), lifted from the one card under
+-- the pointer, which then tilts and shows its foil as a card does.
+--
+--   CardWall {
+--   	z = 0.78, over = 36,
+--   	columns = { { members = { … }, cycle = 104000, start = 40 } },
+--   }
+--
+-- It lays itself over its nearest positioned box (setup's Frame, the
+-- gallery's stage), taking no room in the column it is put in. Its last
+-- column runs past that box's right edge by `over`, cropped as a wall that
+-- goes on would be. `CardWall.width(z, columns)` is how wide it is.
+--
+-- Reduce motion: nothing drifts, nothing rises in; the wall stands.
+
+local motion = require("@self/motion")
+local MemberCard = require("@self/member_card")
+local prefers = require("@self/prefers")
+
+export type Member = {
+	number: number,
+	name: string,
+	since: string,
+	layers: { MemberCard.Layer },
+	holo: MemberCard.Holo,
+	badges: { MemberCard.Badge }?,
+}
+
+-- A column: its cards (shown twice over, so its loop never shows a join),
+-- the ms it takes to rise by one set of them, and where it starts (points
+-- from the wall's top; negative, up into the window's edge, so no two
+-- columns line up).
+export type Column = { members: { Member }, cycle: number, start: number }
+
+export type Props = {
+	columns: { Column },
+	-- The cards' size, of their own.
+	z: number,
+	-- How far the wall runs past its box's right edge.
+	over: number,
+	-- The cards' art holds still (a wall of many small cards).
+	still: boolean?,
+	-- Wallpaper: each card under a thicker veil, kept whole down the card
+	-- (the words stand on it).
+	veiled: boolean?,
+	-- A wall that must show the same frame as another copy of it (the
+	-- intro's stand-in for setup's window, and that window): its columns
+	-- stand at their starts until this gives a time (`ui.now()`'s), then
+	-- drift as reckoned from it, so every copy given the same time stands
+	-- where the others do, whenever each mounted, with nothing held or
+	-- started later. It doesn't rise in.
+	epoch: (() -> number?)?,
+	-- The first column's first card catches the light as this turns true.
+	glint: (() -> boolean)?,
+}
+
+-- A card's own size (member_card's), and the gap between cards in a column
+-- (space.3, in points for the loop's sum).
+local W, H = 300, 420
+local GAP = 12
+
+local function reduced(): boolean
+	return motion.reduced()
+end
+
+-- A card in the wall, at `z` of its size, under its scrim (or the thicker
+-- veil of a wall that is wallpaper). The scrim lies on the art and thins out
+-- down the card (its own clip fades it over the card's lower part), so the
+-- sky steps back into the room's light while the paper keeps near its own
+-- cream: dimmed paper read as grey, and the name on it as mud. It lifts
+-- while the pointer is on the card (the card's own tilt and foil follow
+-- it), and settles back a little more slowly than it lifted.
+--
+-- The wall holds still only while the pointer is on a card (`anims`, the
+-- columns' drifts): over a gap, between the columns or between two cards of
+-- one, it drifts on, and a card that drifts under a resting pointer stops
+-- there, under it, as a card met by the hand does; off the card, it goes on
+-- at once. (Nothing can flutter: a held card doesn't move, so it can't leave
+-- the pointer by itself, and a moving one stops within a frame of meeting
+-- it.)
+local ART_FADE = 260
+-- How the scrim goes as the pointer comes (ms), and comes back as it goes.
+local LIFT, SETTLE = 160, 360
+type CardProps = {
+	m: Member,
+	z: number,
+	still: boolean,
+	veiled: boolean?,
+	anims: { any },
+	standing: () -> boolean,
+	glint: (() -> boolean)?,
+}
+local Card = ui.component(function(p: CardProps): Node
+	-- The scrim's fade, a tween each way: a tween has one duration, so the
+	-- scrim nests two, `lift` (inside) and `settle` (outside), their
+	-- opacities multiplying. Lifted, the pair re-arm out of sight (`settle`
+	-- down, then `lift` back up), so a leave is `settle`'s alone. (A leave
+	-- within half a second eases both back at once.) Per hover, not an
+	-- animation started on each: a pointer crossing a card again and again
+	-- had each one replace the last before it finished.
+	local lift = ui.use_state(1)
+	local settle = ui.use_state(1)
+	-- Which hover the timers belong to: a later one disowns them.
+	local turn = 0
+	-- The card's own hover (the one that tilts it): the scrim lifts and the
+	-- wall holds; off it, the scrim settles and the wall goes on.
+	local function hover(inside: boolean)
+		turn += 1
+		local mine = turn
+		if inside then
+			lift:set(0)
+			ui.after(LIFT, function()
+				if turn == mine then
+					settle:set(0)
+				end
+			end)
+			ui.after(LIFT + SETTLE, function()
+				if turn == mine then
+					lift:set(1)
+				end
+			end)
+		else
+			lift:set(1)
+			settle:set(1)
+		end
+		for _, a in p.anims do
+			if inside then
+				a:pause()
+			elseif not p.standing() then
+				a:play()
+			end
+		end
+	end
+	return ui.div {
+		zoom = p.z,
+		relative = true,
+		shrink = 0,
+		MemberCard {
+			number = p.m.number,
+			name = p.m.name,
+			since = p.m.since,
+			layers = p.m.layers,
+			holo = p.m.holo,
+			badges = p.m.badges,
+			still = p.still,
+			shadow = "$zeron.wall.shadow",
+			on_hover = hover,
+			glint = p.glint,
+		},
+		ui.div {
+			absolute = true,
+			left = 0,
+			right = 0,
+			top = 0,
+			bottom = 0,
+			rounded = "$zeron.card.radius",
+			overflow = "hidden",
+			-- (Wallpaper keeps its veil whole: the words stand on it.)
+			fade = if p.veiled then nil else { 0, ART_FADE },
+			pointer_events = "none",
+			opacity = ui.tween(settle, { duration = SETTLE, ease = "outQuad" }),
+			ui.div {
+				w_full = true,
+				h_full = true,
+				bg = if p.veiled then "$zeron.wall.veil" else "$zeron.wall.scrim",
+				opacity = ui.tween(lift, { duration = LIFT, ease = "outQuad" }),
+			},
+		},
+	}
+end)
+
+-- One column of cards, drifting up for ever: the cards twice over, moved by
+-- one set's height each cycle so the join never shows. Given an epoch, it
+-- stands at its start until there is one, then drifts as reckoned from it
+-- (its time into the cycle, `(now - epoch) % cycle`, the engine's from
+-- there). Its start is a margin, not a move: standing, it is no layer.
+type ColumnProps = {
+	c: Column,
+	z: number,
+	still: boolean,
+	veiled: boolean?,
+	anims: { any },
+	epoch: (() -> number?)?,
+	standing: () -> boolean,
+	glint: (() -> boolean)?,
+}
+local ColumnOf = ui.component(function(p: ColumnProps): Node
+	local start = p.c.start
+	local step = H * p.z + GAP
+	local loop = #p.c.members * step
+	local kids: { Node } = {}
+	for _ = 1, 2 do
+		for i, m in p.c.members do
+			table.insert(kids, Card {
+				m = m,
+				z = p.z,
+				still = p.still,
+				veiled = p.veiled,
+				anims = p.anims,
+				standing = p.standing,
+				glint = if i == 1 and #kids == 0 then p.glint else nil,
+			})
+		end
+	end
+	local drift: any = nil
+	-- Given an epoch, the drift goes where it reckons and on from there.
+	local function reckon(epoch: number?)
+		if epoch and drift then
+			drift.currentTime = (ui.now() - epoch) % p.c.cycle
+			drift:play()
+		end
+	end
+	ui.effect(function()
+		reckon(if p.epoch then p.epoch() else nil)
+	end)
+	return ui.column {
+		gap = "$space.3",
+		items = "center",
+		shrink = 0,
+		w = W * p.z,
+		mt = ui.raw(start, "where the column starts: its drift's origin"),
+		on_mount = function(el)
+			if reduced() then
+				return
+			end
+			drift = anime.animate(el, {
+				y = { 0, -loop },
+				duration = p.c.cycle,
+				ease = "linear",
+				loop = true,
+				autoplay = p.epoch == nil,
+			})
+			table.insert(p.anims, drift)
+			reckon(if p.epoch then p.epoch() else nil)
+		end,
+		table.unpack(kids),
+	}
+end)
+
+-- The light across the wall: from above. The cards run to the window's top
+-- edge (a long, gradual fade over the top, so a card rising out of the
+-- window melts away rather than meeting an edge),
+-- stand in full light through the window's upper half, and darken on the
+-- way down into the footer, gone before its buttons, so the way on sits on
+-- the window itself. A card drifting up rises out of the dark into the
+-- light. (One long fall-off, not a band at each end: a short band dissolves
+-- a card's paper into grey mid-card; this reads as a room lit from above.)
+-- The fade is the clip's own, so it is the window's colour in either theme.
+-- (The fall-off is short on purpose: a cream card over a dark window must
+-- pass through grey as it goes, so a card is in that grey for as little of
+-- its drift as the eased edge allows, and the two cards above it stand in
+-- full light.)
+local BREATH, FALL = 44, 130
+-- Where the wall ends: above the footer's buttons (the footer's 72 less its
+-- buttons' 32, halved, is where they begin: 52 up from the window's foot;
+-- the wall stops a little above, so nothing of it stands under them).
+local BUTTONS = 56
+
+local M = {}
+
+-- How wide a wall of `columns` columns of cards at `z` is.
+function M.width(z: number, columns: number): number
+	return W * z * columns + GAP * (columns - 1)
+end
+
+-- The wall: its columns, laid over its box's full height, clipped to it and
+-- lit from above (each card holds it while the pointer is on it). It rises
+-- into place as it opens, unless it's a copy given an epoch. (The fade is
+-- the clip's; the rise is the box around it, so it doesn't fade.)
+function M.Wall(props: Props): Node
+	local anims: { any } = {}
+	ui.on_cleanup(function()
+		for _, a in anims do
+			a:cancel()
+		end
+	end)
+	local epoch = props.epoch
+	-- Standing at its start: a copy given an epoch, with none yet.
+	local function standing(): boolean
+		return epoch ~= nil and epoch() == nil
+	end
+	local still = props.still == true
+	local columns: { Node } = {}
+	for i, c in props.columns do
+		table.insert(columns, ColumnOf {
+			c = c,
+			z = props.z,
+			still = still,
+			veiled = props.veiled,
+			anims = anims,
+			epoch = epoch,
+			standing = standing,
+			glint = if i == 1 then props.glint else nil,
+		})
+	end
+	local rises = not reduced() and epoch == nil
+	return ui.div {
+		id = "wall",
+		absolute = true,
+		left = 0,
+		right = 0,
+		top = 0,
+		bottom = 0,
+		opacity = if rises then 0 else 1,
+		on_mount = function(el)
+			if rises then
+				anime.animate(el, { opacity = { 0, 1 }, y = { 28, 0 }, duration = 900, ease = "out(3)" })
+			end
+		end,
+		ui.div {
+			absolute = true,
+			left = 0,
+			right = 0,
+			top = 0,
+			bottom = BUTTONS,
+			overflow = "hidden",
+			fade = { BREATH, FALL },
+			ui.row {
+				absolute = true,
+				top = 0,
+				right = -props.over,
+				gap = "$space.3",
+				items = "start",
+				table.unpack(columns),
+			},
+		},
+	}
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/code_view.luau"] = [[
+-- What a code editor shows of its file. zgx's textarea has no way to hide a
+-- line or leave room between two, and its scrolling is its own; so the editor
+-- gives it text to show rather than the file: a window of a few screens of
+-- lines, the folded ones left out, a run of empty rows where a block stands
+-- between two lines, and a long line broken into rows if it wraps. Those are
+-- all this module's. It knows where each row of the window comes from, so a
+-- caret, a selection or an edit in the window is a place in the file, and
+-- back.
+--
+-- Three numbers place everything: a file offset is in bytes from 0, as the
+-- textarea's selection counts; a line is from 1; a row is a row of what
+-- shows, from 0, a fixed height each. `top[line]` is the rows above a line
+-- (a hidden line has none of its own, so it has the same `top` as the next),
+-- one number a line: made again when lines or folds change, a few hundred
+-- nanoseconds a line, and read by a binary search everywhere else.
+--
+-- Nothing here touches the interface: `ds/code_editor` drives it.
+
+local M = {}
+M.__index = M
+
+-- The folded line's summary, drawn after its text: ` ⋯ }  12 lines`.
+M.ELLIPSIS = " ⋯ "
+
+export type Region = { first: number, last: number, closer: string? }
+export type Row = {
+	line: number,
+	-- The file's bytes it shows: `from` to `to`, then `extra` bytes that
+	-- aren't the file's (a fold's summary).
+	from: number,
+	to: number,
+	extra: number,
+	-- Empty, under a block.
+	spacer: boolean?,
+	-- A wrapped line's second row or later.
+	more: boolean?,
+}
+export type Window = {
+	first_row: number,
+	rows: { Row },
+	-- Where each row starts in `text`.
+	at: { number },
+	text: string,
+	-- The first and last lines in it.
+	first_line: number,
+	last_line: number,
+	-- What the folded lines read, by their text: the highlighter colours
+	-- the summary.
+	summaries: { [string]: number },
+	-- A wrapped line's rows, by their text: `{ line, from, to, last }`.
+	wrapped: { [string]: { any } },
+}
+
+type Block = { line: number, rows: number, given: number }
+type Fields = {
+	text: string,
+	starts: { number },
+	n: number,
+	-- The rows above each line (see above).
+	top: { number },
+	regions: { Region },
+	by_first: { [number]: Region },
+	folded: { [number]: Region },
+	blocks: { [string]: Block },
+	cols: number?,
+	tab: number,
+	breaks: { [number]: { number } },
+	win: Window?,
+}
+export type CodeView = setmetatable<Fields, typeof(M)>
+
+function M.new(text: string): CodeView
+	local self: CodeView = setmetatable({
+		text = "",
+		starts = {} :: { number },
+		n = 0,
+		top = {} :: { number },
+		regions = {} :: { Region },
+		by_first = {} :: { [number]: Region },
+		folded = {} :: { [number]: Region },
+		-- Blocks standing under lines, by key: their line, their rows, and the
+		-- line they were last given or told of.
+		blocks = {} :: { [string]: Block },
+		-- Wrapping at this many columns (nil: not at all), and where the
+		-- wrapped lines break: bytes from the line's start.
+		cols = nil :: number?,
+		tab = 8,
+		breaks = {} :: { [number]: { number } },
+		win = nil :: Window?,
+	}, M)
+	self:reset(text)
+	return self
+end
+
+---------------------------------------------------------------------------
+-- The file.
+
+-- A new text: no folds, no history of the old one.
+function M.reset(self: CodeView, text: string)
+	self.text = text
+	local starts = table.create(64) :: { number }
+	starts[1] = 0
+	local n, at = 1, 0
+	while true do
+		local nl = string.find(text, "\n", at + 1, true)
+		if not nl then
+			break
+		end
+		n += 1
+		starts[n] = nl
+		at = nl
+	end
+	self.starts, self.n = starts, n
+	self.regions, self.by_first, self.folded = {}, {}, {}
+	self.breaks = {}
+	self:layout()
+end
+
+function M.line_start(self: CodeView, line: number): number
+	return self.starts[line]
+end
+
+-- Where a line ends, before its newline.
+function M.line_end(self: CodeView, line: number): number
+	local nxt = self.starts[line + 1]
+	return if nxt then nxt - 1 else #self.text
+end
+
+function M.line_text(self: CodeView, line: number): string
+	return string.sub(self.text, self.starts[line] + 1, self:line_end(line))
+end
+
+-- The line holding offset `p`.
+function M.line_of(self: CodeView, p: number): number
+	local starts = self.starts
+	local lo, hi = 1, self.n
+	while lo < hi do
+		local mid = (lo + hi + 1) // 2
+		if starts[mid] <= p then
+			lo = mid
+		else
+			hi = mid - 1
+		end
+	end
+	return lo
+end
+
+-- Bytes `from` to `to` become `ins`: the text and the lines' starts, and
+-- what stands on lines moved along. Returns whether the lines changed.
+function M.splice(self: CodeView, from: number, to: number, ins: string): boolean
+	local text = self.text
+	local a, b = self:line_of(from), self:line_of(to)
+	self.text = string.sub(text, 1, from) .. ins .. string.sub(text, to + 1)
+	local d = #ins - (to - from)
+	local added: { number } = {}
+	if #ins > 0 then
+		local at = 0
+		while true do
+			local nl = string.find(ins, "\n", at + 1, true)
+			if not nl then
+				break
+			end
+			table.insert(added, from + nl)
+			at = nl
+		end
+	end
+	local starts = self.starts
+	local n = self.n
+	local gone, got = b - a, #added
+	if got ~= gone then
+		-- The lines after, moved to their new places.
+		table.move(starts, b + 1, n, a + got + 1)
+		if got < gone then
+			for i = n - (gone - got) + 1, n do
+				starts[i] = nil
+			end
+		end
+	end
+	for i = 1, got do
+		starts[a + i] = added[i]
+	end
+	n += got - gone
+	self.n = n
+	if d ~= 0 then
+		for i = a + got + 1, n do
+			starts[i] += d
+		end
+	end
+	if got ~= gone then
+		self:shift(a, b, got - gone)
+	end
+	return got ~= gone
+end
+
+-- Lines `a` to `b` are now `delta` more: what stands on them keeps its line.
+-- A fold whose head went is open again; nothing hides by surprise.
+function M.shift(self: CodeView, a: number, b: number, delta: number)
+	local function moved(line: number): number
+		if line > b then
+			return line + delta
+		end
+		return math.min(line, a + math.max(0, b - a + delta))
+	end
+	local folded: { [number]: Region } = {}
+	for first, r in self.folded do
+		if first <= a or first > b then
+			local nf = if first > b then first + delta else first
+			local nl = moved(r.last)
+			if nl > nf then
+				folded[nf] = { first = nf, last = nl, closer = r.closer }
+			end
+		end
+	end
+	self.folded = folded
+	for _, r in self.regions do
+		r.first = moved(r.first)
+		r.last = moved(r.last)
+	end
+	self:index_regions()
+	for _, block in self.blocks do
+		block.line = moved(block.line)
+	end
+end
+
+---------------------------------------------------------------------------
+-- Folds.
+
+function M.index_regions(self: CodeView)
+	local by: { [number]: Region } = {}
+	for _, r in self.regions do
+		if r.last > r.first then
+			by[r.first] = r
+		end
+	end
+	self.by_first = by
+end
+
+-- The regions found again: what was folded stays so where its head still
+-- opens a region, keeping the region's new extent.
+function M.set_regions(self: CodeView, regions: { Region }): boolean
+	self.regions = regions
+	self:index_regions()
+	local folded: { [number]: Region } = {}
+	local changed = false
+	for first, old in self.folded do
+		local r = self.by_first[first]
+		if r then
+			folded[first] = { first = first, last = r.last, closer = r.closer }
+			changed = changed or r.last ~= old.last
+		else
+			-- Its head stopped opening one: it opens, all of it showing.
+			changed = true
+		end
+	end
+	self.folded = folded
+	return changed
+end
+
+function M.is_folded(self: CodeView, line: number): boolean
+	return self.folded[line] ~= nil
+end
+
+function M.fold(self: CodeView, line: number): boolean
+	local r = self.by_first[line]
+	if not r or self.folded[line] then
+		return false
+	end
+	self.folded[line] = { first = r.first, last = r.last, closer = r.closer }
+	return true
+end
+
+function M.unfold(self: CodeView, line: number): boolean
+	if not self.folded[line] then
+		return false
+	end
+	self.folded[line] = nil
+	return true
+end
+
+function M.fold_all(self: CodeView)
+	for first in self.by_first do
+		self:fold(first)
+	end
+end
+
+function M.unfold_all(self: CodeView): boolean
+	local any = next(self.folded) ~= nil
+	self.folded = {}
+	return any
+end
+
+-- The region to act on for a caret on `line`: the innermost that holds it.
+function M.region_at(self: CodeView, line: number): Region?
+	local best: Region? = nil
+	if self.by_first[line] then
+		return self.by_first[line]
+	end
+	for _, r in self.regions do
+		if r.first > line then
+			break
+		end
+		if r.last >= line and (not best or r.first > best.first) then
+			best = r
+		end
+	end
+	return best
+end
+
+-- Every fold hiding `line` (or lines `line` to `to`) opened: true if any.
+function M.open_around(self: CodeView, line: number, to: number?): boolean
+	local last = to or line
+	local any = false
+	for first, r in self.folded do
+		if first < last and r.last >= line then
+			self.folded[first] = nil
+			any = true
+		end
+	end
+	return any
+end
+
+---------------------------------------------------------------------------
+-- Rows.
+
+-- Where a long line breaks into rows of `cols`: after a space where one is
+-- in reach, else mid-word, never inside a character. A tab takes `tab`
+-- columns and a character of three bytes or more two, near enough what they
+-- draw: a row a little long scrolls; it never misplaces the row under it.
+local function breaks_of(s: string, cols: number, tab: number): { number }?
+	local n = #s
+	if n <= cols and not string.find(s, "\t", 1, true) then
+		return nil
+	end
+	local out: { number }? = nil
+	local col, i = 0, 1
+	local start = 1
+	local space = 0
+	while i <= n do
+		local b = string.byte(s, i)
+		local w, len = 1, 1
+		if b == 9 then
+			w = tab
+		elseif b >= 0xF0 then
+			w, len = 2, 4
+		elseif b >= 0xE0 then
+			w, len = 2, 3
+		elseif b >= 0xC0 then
+			len = 2
+		end
+		if col + w > cols and i > start then
+			local cut = if space > start then space else i
+			if not out then
+				out = {}
+			end
+			table.insert(out :: { number }, cut - 1)
+			start = cut
+			col = 0
+			space = 0
+			i = cut
+		else
+			col += w
+			i += len
+			-- (After a space, or punctuation code breaks well after.)
+			if b == 32 or b == 44 or b == 40 or b == 91 or b == 123 or b == 47 then
+				space = i
+			end
+		end
+	end
+	return out
+end
+
+-- The rows again: after lines, folds, blocks or the wrapping width change.
+function M.layout(self: CodeView)
+	local top = self.top
+	local n = self.n
+	local cols = self.cols
+	local folded = self.folded
+	local starts = self.starts
+	local spacers: { [number]: number }? = nil
+	for _, block in self.blocks do
+		spacers = spacers or {}
+		local s = spacers :: { [number]: number }
+		s[block.line] = (s[block.line] or 0) + block.rows
+	end
+	local breaks: { [number]: { number } } = {}
+	local text = self.text
+	local r = 0
+	local hide_to = 0
+	local tab = self.tab
+	for i = 1, n do
+		top[i] = r
+		if i > hide_to then
+			r += 1
+			if cols then
+				local a = starts[i]
+				local e = (starts[i + 1] or (#text + 1)) - 1
+				if e - a > cols or (e > a and string.byte(text, a + 1) == 9) then
+					local b = breaks_of(string.sub(text, a + 1, e), cols, tab)
+					if b then
+						breaks[i] = b
+						r += #b
+					end
+				end
+			end
+			if spacers and spacers[i] then
+				r += spacers[i]
+			end
+			local f = folded[i]
+			if f then
+				hide_to = f.last
+			end
+		end
+	end
+	top[n + 1] = r
+	for i = #top, n + 2, -1 do
+		top[i] = nil
+	end
+	self.breaks = breaks
+end
+
+function M.total_rows(self: CodeView): number
+	return self.top[self.n + 1]
+end
+
+function M.is_hidden(self: CodeView, line: number): boolean
+	return self.top[line] == self.top[line + 1]
+end
+
+-- The first row of a line (hidden: the row of the line after its fold).
+function M.row_of(self: CodeView, line: number): number
+	return self.top[line]
+end
+
+-- The line a row belongs to.
+function M.line_at(self: CodeView, row: number): number
+	local top = self.top
+	local lo, hi = 1, self.n
+	while lo < hi do
+		local mid = (lo + hi + 1) // 2
+		if top[mid] <= row then
+			lo = mid
+		else
+			hi = mid - 1
+		end
+	end
+	return lo
+end
+
+-- The line showing for `line`: itself, or the head of the fold hiding it.
+function M.shown_line(self: CodeView, line: number): number
+	if not self:is_hidden(line) then
+		return line
+	end
+	local top = self.top
+	local t = top[line]
+	local lo, hi = 1, line
+	while lo < hi do
+		local mid = (lo + hi) // 2
+		if top[mid] >= t then
+			hi = mid
+		else
+			lo = mid + 1
+		end
+	end
+	return math.max(1, lo - 1)
+end
+
+-- What follows a folded line's text.
+local function summary(r: Region): string
+	local count = r.last - r.first
+	local words = if count == 1 then "1 line" else `{count} lines`
+	if r.closer then
+		return `{M.ELLIPSIS}{r.closer}  {words}`
+	end
+	return `{M.ELLIPSIS} {words}`
+end
+
+---------------------------------------------------------------------------
+-- The window: rows `from_row` to `to_row` of what shows, rounded out to whole
+-- lines, as the text a textarea holds and the map back to the file.
+
+function M.window(self: CodeView, from_row: number, to_row: number): Window
+	local top, starts, text = self.top, self.starts, self.text
+	local n = self.n
+	local line = self:line_at(math.max(0, from_row))
+	local total = self:total_rows()
+	to_row = math.min(to_row, total)
+	local rows: { Row } = {}
+	local at: { number } = {}
+	local parts: { string } = {}
+	local count, used = 0, 0
+	local summaries: { [string]: number }, wrapped: { [string]: { any } } = {}, {}
+	local spacers: { [number]: number } = {}
+	for _, block in self.blocks do
+		spacers[block.line] = (spacers[block.line] or 0) + block.rows
+	end
+	local function push(row: Row, s: string)
+		count += 1
+		rows[count] = row
+		at[count] = used
+		parts[count] = s
+		used += #s + 1
+	end
+	local first_line = line
+	local last_line = line
+	while line <= n and top[line] < to_row do
+		last_line = line
+		local a = starts[line]
+		local e = self:line_end(line)
+		local folded = self.folded[line]
+		local b = self.breaks[line]
+		if b then
+			local from = 0
+			local whole = string.sub(text, a + 1, e)
+			for i = 1, #b + 1 do
+				local to = b[i] or (e - a)
+				local s = string.sub(whole, from + 1, to)
+				push({ line = line, from = a + from, to = a + to, extra = 0, more = i > 1 }, s)
+				wrapped[s] = { whole, from, to, i == #b + 1 }
+				from = to
+			end
+		else
+			local s = string.sub(text, a + 1, e)
+			if folded then
+				local tail = summary(folded)
+				summaries[s .. tail] = #s
+				push({ line = line, from = a, to = e, extra = #tail }, s .. tail)
+			else
+				push({ line = line, from = a, to = e, extra = 0 }, s)
+			end
+		end
+		for _ = 1, spacers[line] or 0 do
+			push({ line = line, from = e, to = e, extra = 0, spacer = true }, "")
+		end
+		line += 1
+		if folded then
+			line = folded.last + 1
+		end
+	end
+	local win: Window = {
+		first_row = top[first_line],
+		rows = rows,
+		at = at,
+		text = table.concat(parts, "\n"),
+		first_line = first_line,
+		last_line = last_line,
+		summaries = summaries,
+		wrapped = wrapped,
+	}
+	self.win = win
+	return win
+end
+
+-- The row of the window holding window offset `w`.
+local function row_at(win: Window, w: number): number
+	local at = win.at
+	local lo, hi = 1, #at
+	while lo < hi do
+		local mid = (lo + hi + 1) // 2
+		if at[mid] <= w then
+			lo = mid
+		else
+			hi = mid - 1
+		end
+	end
+	return lo
+end
+M.row_at = row_at
+
+-- The file offset of window offset `w`. In what isn't the file (a summary,
+-- a spacer row) it falls to the file's text before, or with `after`, the
+-- text after.
+function M.to_file(self: CodeView, w: number, after: boolean?): number
+	local win = self.win :: Window
+	local k = row_at(win, w)
+	local r = win.rows[k]
+	if r.spacer then
+		if after then
+			while k < #win.rows and win.rows[k].spacer do
+				k += 1
+			end
+			local nxt = win.rows[k]
+			return if nxt.spacer then #self.text else nxt.from
+		end
+		while k > 1 and win.rows[k].spacer do
+			k -= 1
+		end
+		return win.rows[k].to
+	end
+	return r.from + math.min(w - win.at[k], r.to - r.from)
+end
+
+-- The window offset of file offset `p`, on the row it shows on; nil if that
+-- isn't in the window. A place in a fold is its head's end.
+function M.to_window(self: CodeView, p: number): number?
+	local win = self.win
+	if not win then
+		return nil
+	end
+	local line = self:line_of(p)
+	if self:is_hidden(line) then
+		line = self:shown_line(line)
+		p = self:line_end(line)
+	end
+	if line < win.first_line or line > win.last_line then
+		return nil
+	end
+	local k = self.top[line] - win.first_row + 1
+	local rows = win.rows
+	while rows[k + 1] and rows[k + 1].more and rows[k + 1].line == line and rows[k + 1].from <= p do
+		k += 1
+	end
+	return win.at[k] + (p - rows[k].from)
+end
+
+-- As `to_window`, but a place outside the window lands on its nearer end.
+function M.to_window_clamped(self: CodeView, p: number): number
+	local w = self:to_window(p)
+	if w then
+		return w
+	end
+	local win = self.win :: Window
+	return if self:line_of(p) < win.first_line then 0 else #win.text
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/context_usage.luau"] = [[
+-- How full a model's context is, as the composer's ring shows it and its
+-- card says it (Zeron's crates/ui/src/context_usage.rs): what the agent
+-- reports (tokens in it, the window's size, either missing), how full that
+-- is, the ink it reads in (the text's own, amber from three quarters, red
+-- from nine tenths), and the card itself.
+--
+--   context_usage.fraction(u)  0 to 1, or nil while it can't be said
+--   context_usage.lines(u)     the card's two lines, as Zeron writes them
+--   context_usage.ink(f)       the ring's and the bar's ink at `f`
+--   Card { usage = fn }        the card (ds/hover_card's), "Context window"
+--                              and how full at its head, a slim bar, the
+--                              lines (followed as the usage changes)
+
+local locale = require("@self/locale")
+local HoverCard = require("@self/hover_card")
+local progress = require("@self/progress")
+
+export type Usage = { tokens: number?, window: number? }
+
+local M = {}
+
+-- A count of tokens, its thousands grouped ("408,389").
+function M.grouped(n: number): string
+	local digits = string.format("%d", math.max(0, math.floor(n + 0.5)))
+	local out = string.reverse((string.gsub(string.reverse(digits), "(%d%d%d)", "%1,")))
+	return (string.gsub(out, "^,", ""))
+end
+
+function M.fraction(u: Usage?): number?
+	if u and u.tokens and u.window and u.window > 0 then
+		return math.clamp(u.tokens / u.window, 0, 1)
+	end
+	return nil
+end
+
+-- Used of the window and what is left; or what is known of it (tokens
+-- with no window, a window with nothing counted yet, nothing at all).
+function M.lines(u: Usage?): (string, string?)
+	local tokens = if u then u.tokens else nil
+	local window = if u then u.window else nil
+	if tokens and window and window > 0 then
+		return locale.s("ds.composer.context.of", { used = M.grouped(tokens), window = M.grouped(window) }),
+			locale.s("ds.composer.context.left", { n = M.grouped(math.max(window - tokens, 0)) })
+	elseif tokens then
+		return locale.s("ds.composer.context.used_only", { n = M.grouped(tokens) }), locale.s("ds.composer.context.no_limit")
+	elseif window and window > 0 then
+		return locale.s("ds.composer.context.capacity", { n = M.grouped(window) }), locale.s("ds.composer.context.waiting")
+	end
+	return locale.s("ds.composer.context.unreported"), nil
+end
+
+function M.ink(f: number): string
+	return if f >= 0.9 then "$danger" elseif f >= 0.75 then "$warning" else "$text.secondary"
+end
+
+local function tone(f: number): progress.Tone
+	return if f >= 0.9 then "danger" elseif f >= 0.75 then "warning" else "neutral"
+end
+
+-- The card: a hover card (ds/hover_card: the menus' glass, framed once),
+-- a group's inset (its heading's row, then the
+-- body on the heading's text edge). The percentage sits at the heading's
+-- end in the ring's ink; the figures are tabular, so they don't jitter as
+-- they count.
+function M.Card(props: { usage: () -> Usage? }): Node
+	local usage = props.usage
+	local function fraction(): number?
+		return M.fraction(usage())
+	end
+	local function known(): boolean
+		return fraction() ~= nil
+	end
+	return HoverCard.Card {
+		id = "composer-context-card",
+		w = 248,
+		p = "$space.1",
+		gap = 0,
+		ui.row {
+			h = "$zeron.menu.heading",
+			px = "$space.2",
+			gap = "$space.2",
+			items = "center",
+			ui.text {
+				locale.t("ds.composer.context.heading"),
+				grow = 1,
+				text_size = "$font.size.xs",
+				weight = "$font.weight.medium",
+				color = "$text.tertiary",
+			},
+			ui.show(known, ui.text {
+				function(): string
+					return locale.s("ds.composer.context.percent", { n = math.floor((fraction() or 0) * 100 + 0.5) })
+				end,
+				tabular = true,
+				text_size = "$font.size.xs",
+				weight = "$font.weight.medium",
+				color = function(): string
+					return M.ink(fraction() or 0)
+				end,
+			}),
+		},
+		ui.column {
+			px = "$space.2",
+			pt = "$space.1",
+			pb = "$space.2",
+			gap = "$space.2",
+			ui.show(known, progress.ProgressBar {
+				value = fraction,
+				size = "thin",
+				w_full = true,
+				label = locale.t("ds.composer.context.heading"),
+				tone = function(): progress.Tone
+					return tone(fraction() or 0)
+				end,
+			}),
+			ui.column {
+				gap = "$zeron.space.hair",
+				ui.text {
+					function(): string
+						return (M.lines(usage()))
+					end,
+					id = "composer-context-used",
+					tabular = true,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					weight = "$font.weight.medium",
+					color = "$text.primary",
+				},
+				ui.show(function(): boolean
+					local _, second = M.lines(usage())
+					return second ~= nil
+				end, ui.text {
+					function(): string
+						local _, second = M.lines(usage())
+						return second or ""
+					end,
+					id = "composer-context-left",
+					tabular = true,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					color = "$text.tertiary",
+				}),
+			},
+		},
+	}
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/dialog.luau"] = [[
+-- Dialogs and sheets: panels that hold the window until they are answered.
+-- Both are zgx's modal underneath, so focus is trapped in them (starting
+-- on their first control) and goes back where it was as they close. Escape
+-- and a click outside close them.
+--
+-- The modal's own panel is bare: it only places what stands in it, the
+-- panel, a denser glass than a menu's (it sits over zgx's dim on the page,
+-- not the platform's material). The whole panel moves as it opens and
+-- closes, its glass with its content, and the modal stays until it has left.
+--
+-- A dialog asks one thing in the middle of the window: a title, a line
+-- saying what it means, anything of the caller's, then its buttons at the
+-- foot, the way on last. Its only marks are its words and its buttons: no
+-- badge, no ×. A destructive one (`tone = "danger"`) says so with its red
+-- confirm, the focus starting on Cancel so Enter can't take it by accident;
+-- `confirm_text` makes the person type a word (the branch's name) first.
+-- Any other takes Enter as its confirm.
+--
+--   Dialog { open = state, title = "Discard 3 changes?", body = "…",
+--     tone = "danger", confirm = { label = "Discard", on_click = … } }
+--
+-- A sheet slides in from the window's end edge (or rises from its foot)
+-- for longer work beside the page: a title, a body that scrolls, a foot.
+-- With no foot to leave by, it has a × of its own.
+--
+--   Sheet { open = state, title = "New pull request", foot = …, …content }
+
+local locale = require("@self/locale")
+local motion = require("@self/motion")
+local Button = require("@self/button")
+local IconButton = require("@self/icon_button").IconButton
+local Icon = require("@self/icon")
+local TextField = require("@self/text_field")
+local glass = require("@self/glass")
+local material = require("@self/material")
+
+local M = {}
+
+-- (Its words may be messages, `ui.t`, drawn as they are.)
+export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, keep_open: boolean? }
+export type DialogProps = {
+	open: State<boolean>,
+	title: string | Message | () -> string,
+	body: (string | Message | () -> string)?,
+	tone: ("default" | "danger")?,
+	-- A glyph over the title, for a dialog that wants one.
+	icon: Icon.Name?,
+	size: ("sm" | "md" | "lg")?,
+	confirm: Action?,
+	cancel: (string | Message | false)?,
+	-- A word to type before the confirm will go.
+	confirm_text: string?,
+	-- Whether a click outside closes it (not for one that must be answered).
+	dismissable: boolean?,
+	-- What stands in it built as it opens, after its children: choices
+	-- made from the data as it is then (its focus starts on their first).
+	build: (() -> Node)?,
+	[number]: Child,
+}
+
+-- How the panel arrives and leaves (Zeron's dialog-in, its 180; leaving, a
+-- little quicker than it came).
+local IN = { duration = 200, ease = "out(3)" }
+local OUT = { duration = 130, ease = "in(2)" }
+
+-- The stage: the modal, kept up while the panel leaves. `phase` runs from 0
+-- (gone) to 1 (here) and the caller's panel follows it; `panel` builds it,
+-- and `w`, `h` and `placement` place it; `ref` is the bare panel's.
+local function stage(props: { open: State<boolean>, label: Label, dismissable: boolean, w: any, h: any, placement: any, ref: any?, panel: (phase: State<number>) -> Node }): Node
+	local open = props.open
+	-- (From where it stands: open across a hot reload, it doesn't arrive
+	-- again.)
+	local phase = ui.use_state(if open:peek() then 1 else 0)
+	local shown = ui.use_state(open:peek())
+	local moving: any = nil
+	ui.effect(function()
+		local want = open:get()
+		if moving then
+			moving:cancel()
+			moving = nil
+		end
+		if want then
+			shown:set(true)
+			-- (At once with motion reduced: ds/motion.)
+			local opening: TableParams = { value = 1, duration = IN.duration, ease = IN.ease }
+			moving = anime.animate(phase, motion.params(opening))
+		elseif shown:peek() then
+			local closing: TableParams = {
+				value = 0,
+				duration = OUT.duration,
+				ease = OUT.ease,
+				onComplete = function()
+					shown:set(false)
+				end,
+			}
+			moving = anime.animate(phase, motion.params(closing))
+		end
+	end)
+	return ui.modal {
+		open = function()
+			return shown:get()
+		end,
+		on_close = function()
+			open:set(false)
+		end,
+		label = props.label,
+		w = props.w,
+		h = props.h,
+		placement = props.placement,
+		p = 0,
+		gap = 0,
+		rounded = "$zeron.dialog.radius",
+		bg = "#00000000",
+		border = 0,
+		shadow = "$zeron.dialog.stage",
+		dismiss_on_backdrop = props.dismissable,
+		build = function()
+			return ui.column {
+				ref = props.ref,
+				w_full = true,
+				h_full = props.h ~= nil,
+				props.panel(phase),
+			}
+		end,
+	}
+end
+
+-- The panel: a dialog's glass, corner and shadow.
+local function panel(props: ContainerProps): ContainerProps
+	glass.style(props, "menu")
+	props.bg = function()
+		return if material.frosted:get() then "$zeron.dialog.tint" else "$zeron.dialog.solid"
+	end
+	props.rounded = "$zeron.dialog.radius"
+	props.shadow = "$zeron.dialog.shadow"
+	return props
+end
+
+-- What a dialog says, built fresh each time it opens (a typed confirmation
+-- starts empty).
+local DialogBody = ui.component(function(args: { props: DialogProps, close: () -> (), phase: State<number> }): Node
+	local props, close, phase = args.props, args.close, args.phase
+	local danger = props.tone == "danger"
+	local typed = ui.use_state("")
+	local function ready(): boolean
+		return props.confirm_text == nil or typed:get() == props.confirm_text
+	end
+	local function go()
+		if not ready() then
+			return
+		end
+		local confirm = props.confirm
+		if confirm and not confirm.keep_open then
+			close()
+		end
+		if confirm and confirm.on_click then
+			confirm.on_click()
+		end
+	end
+	local children: { any } = {}
+	for _, c in ipairs(props :: any) do
+		table.insert(children, c)
+	end
+	if props.build then
+		table.insert(children, props.build())
+	end
+	local has_field = #children > 0 or props.confirm_text ~= nil
+	return ui.column(panel {
+		w_full = true,
+		p = "$space.5",
+		gap = "$space.5",
+		opacity = function()
+			return phase:get()
+		end,
+		scale = function()
+			return 0.98 + 0.02 * phase:get()
+		end,
+		y = function()
+			return 4 * (1 - phase:get())
+		end,
+		on_key = function(e)
+			if e.key == "Enter" and not danger and props.confirm then
+				go()
+				return true
+			end
+			return false
+		end,
+		ui.column {
+			gap = "$zeron.space.tight",
+			if props.icon
+				then ui.div { pb = "$zeron.space.tight", color = "$text.secondary", Icon { name = props.icon, size = 20 } }
+				else nil,
+			ui.text { props.title, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary", wrap = true },
+			if props.body
+				then ui.text { props.body, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
+				else nil,
+		},
+		if #children > 0 then ui.column { gap = "$space.3", table.unpack(children) } else nil,
+		if props.confirm_text
+			then ui.column {
+				gap = "$space.2",
+				ui.rich {
+					text_size = "$font.size.md",
+					line_height = 20,
+					color = "$text.secondary",
+					ui.span { locale.t("ds.dialog.type_confirm.before") },
+					ui.span { props.confirm_text, font = "$font.mono", color = "$text.primary" },
+					ui.span { locale.t("ds.dialog.type_confirm.after") },
+				},
+				TextField {
+					value = typed,
+					name = locale.t("ds.dialog.type_confirm.name", { word = props.confirm_text }),
+					w_full = true,
+					autofocus = true,
+					-- Enter confirms; leaving the field never does (an input's
+					-- commit also fires on leaving it changed: typed, then
+					-- Cancel, must not delete anything).
+					on_key = function(e: any): boolean?
+						if e.key == "Enter" and not (e.shift or e.cmd or e.alt or e.ctrl) then
+							go()
+							return true
+						end
+						return nil
+					end,
+				},
+			}
+			else nil,
+		ui.row {
+			gap = "$space.2",
+			justify = "end",
+			items = "center",
+			if props.cancel ~= false
+				then Button { (props.cancel or locale.t("common.cancel")) :: any, tone = "secondary", on_click = close }
+				else nil,
+			if props.confirm
+				then Button {
+					props.confirm.label,
+					tone = if danger then "danger" else "primary",
+					disabled = function()
+						return not ready()
+					end,
+					-- Nothing to type in: the way on has the focus, but for a
+					-- danger's, where that is Cancel, the first control.
+					on_mount = if has_field or danger
+						then nil
+						else function(el: Element)
+							ui.after(0, function()
+								el:focus()
+							end)
+						end,
+					on_click = go,
+				}
+				else nil,
+		},
+	})
+end)
+
+M.Dialog = ui.component(function(props: DialogProps): Node
+	local open = props.open
+	local function close()
+		open:set(false)
+	end
+	return stage {
+		open = open,
+		label = props.title,
+		dismissable = props.dismissable ~= false,
+		w = `$zeron.dialog.{props.size or "sm"}`,
+		panel = function(phase: State<number>): Node
+			return DialogBody { props = props, close = close, phase = phase }
+		end,
+	}
+end)
+
+export type SheetProps = {
+	open: State<boolean>,
+	title: string | Message | () -> string,
+	description: (string | Message | () -> string)?,
+	side: ("end" | "bottom")?,
+	-- Its width (end) or height (bottom).
+	size: number?,
+	-- What sits at its foot, over a hairline (its buttons).
+	foot: Node?,
+	[number]: Child,
+}
+
+-- A sheet's way across: its own size, and the gap to the window's edge.
+local EDGE = 8
+
+M.Sheet = ui.component(function(props: SheetProps): Node
+	local open = props.open
+	local bottom = props.side == "bottom"
+	local children: { any } = {}
+	for _, c in ipairs(props :: any) do
+		table.insert(children, c)
+	end
+	local width = props.size or (ui.theme.get("zeron.dialog.sheet") :: number)
+	-- Tall as the window: zgx's modal has no height to take a percentage
+	-- of, but its foot sits `EDGE` off the window's, wherever its top is, so
+	-- where that foot lies says how tall the window is.
+	local box = ui.ref()
+	local foot = ui.use_state(nil :: number?)
+	if not bottom then
+		ui.effect(function()
+			foot:get()
+			if box:get() and (box.height or 0) > 0 then
+				-- A beat on, its top having settled with its height (and
+				-- again while that moves it).
+				ui.after(32, function()
+					local el = box:peek()
+					if el then
+						foot:set((el.y or 0) + (box.height or 0))
+					end
+				end)
+			end
+		end)
+	end
+	local function height(): number?
+		if bottom then
+			return props.size or 360
+		end
+		local at = foot:get()
+		return if at then at - EDGE else nil
+	end
+	local function travel(): number
+		return if bottom then (height() or 0) + EDGE else width + EDGE
+	end
+	return stage {
+		open = open,
+		label = props.title,
+		dismissable = true,
+		w = if bottom then "$zeron.dialog.lg" else width,
+		h = height,
+		ref = box,
+		placement = { x = if bottom then "center" else "end", y = "end", inset = EDGE },
+		panel = function(phase: State<number>): Node
+			-- (Moved by a box round it: the panel clips its corners, and what
+			-- moves inside a clip reads as overflowing it.)
+			return ui.column {
+				w_full = true,
+				h_full = true,
+				x = function()
+					return if bottom then 0 else travel() * (1 - phase:get())
+				end,
+				y = function()
+					return if bottom then travel() * (1 - phase:get()) else 0
+				end,
+				ui.column(panel {
+				w_full = true,
+				h_full = true,
+				p = 0,
+				gap = 0,
+				overflow = "hidden",
+				ui.row {
+					px = "$space.5",
+					pt = "$space.5",
+					pb = "$space.4",
+					gap = "$space.3",
+					items = "start",
+					shrink = 0,
+					ui.column {
+						grow = 1,
+						min_w = 0,
+						gap = "$zeron.space.tight",
+						ui.text { props.title, heading = 2, text_size = "$font.size.lg", line_height = "$font.line.lg", weight = "$font.weight.semibold", color = "$text.primary" },
+						if props.description
+							then ui.text { props.description, text_size = "$font.size.md", line_height = 20, color = "$text.secondary", wrap = true }
+							else nil,
+					},
+					if props.foot
+						then nil
+						else ui.div {
+							mt = ui.raw(-2, "centres the × on the title's line"),
+							mr = ui.raw(-4, "the ×'s glyph on the sheet's padding edge"),
+							IconButton {
+								icon = "close",
+								label = locale.t("common.close"),
+								tooltip = false,
+								on_click = function()
+									open:set(false)
+								end,
+							},
+						},
+				},
+				ui.scroll {
+					grow = 1,
+					min_h = 0,
+					w_full = true,
+					fade = { 12, 12 },
+					fade_overflow = true,
+					-- The inset on a column inside: a scroll clips inside its
+					-- own padding, and its fades would fall short of its edges.
+					ui.column { w_full = true, px = "$space.5", pb = "$space.5", gap = "$space.4", table.unpack(children) },
+				},
+				if props.foot
+					then ui.row {
+						shrink = 0,
+						px = "$space.5",
+						py = "$space.4",
+						gap = "$space.2",
+						justify = "end",
+						items = "center",
+						border_sides = { 1, 0, 0, 0 },
+						border_color = "$border.subtle",
+						props.foot,
+					}
+					else nil,
+				}),
+			}
+		end,
+	}
+end)
+
+return M
+]],
+		["apps/zgx/ui/ds/effort_slider.luau"] = [=[
+-- A reasoning-effort slider, after Ask's (its model picker's Reasoning bar,
+-- Ask.app's kit/slider.luau): a 24-point inset groove, a fill running from
+-- its start to a pill thumb, a ghost under the pointer showing where a press
+-- would land, a notch at each level between the ends. Pressing or dragging
+-- sets it; with focus, ←/→ (and Home/End) step it.
+--
+-- Its fill is ours: a field of ASCII glyphs in the intro's 5 by 7 font
+-- (decode.GLYPHS, ` .-+xXS80#@`), sparse and dim at the start, denser and
+-- brighter toward the thumb. Each level has its own colour and its own
+-- field (how dense it gets, how much it wanders, how fast it drifts): the
+-- harder it thinks, the busier the characters. A level's field mounts with
+-- its look and crossfades in (a shader's parameters are given as its node
+-- is made; only its ramp's end, which the track's width moves, is set on it
+-- after).
+--
+-- `EffortSlider { value = effort, levels = { { value = "low", label = "Low" }, … },
+-- title = "REASONING" }`. `levels` may be a function (the levels of a model
+-- that changes): the slider follows them in place.
+
+local motion = require("@self/motion")
+local decode = require("@self/decode")
+local RollText = require("@self/roll_text")
+local prefers = require("@self/prefers")
+local locale = require("@self/locale")
+
+export type Level = { value: string, label: string }
+export type Props = {
+	value: State<string?>,
+	levels: { Level } | () -> { Level },
+	on_change: ((value: string) -> ())?,
+	-- A header over the track: this title, the level's name under it
+	-- (rolling as it changes), and the caller's control at its right (a
+	-- toggle: Fast mode).
+	title: (string | Message)?,
+	accessory: Node?,
+	-- What assistive technology calls it.
+	label: Label?,
+	-- `false` inside a panel that keeps the keys for itself.
+	keys: boolean?,
+}
+
+-- The groove's height and the thumb's width (Ask's).
+local H, KNOB = 24, 18
+
+-- How often the field redraws as it drifts.
+local FPS = 12
+
+-- A level's look: its colour (a zeron.effort token) and its field: how
+-- dense the glyphs get at the thumb, how far the density wanders, how fast
+-- it drifts.
+type Look = { token: string, to: number, wander: number, drift: number }
+local LOOKS: { [string]: Look } = {
+	none = { token = "none", to = 0.24, wander = 0.18, drift = 0.1 },
+	minimal = { token = "minimal", to = 0.34, wander = 0.22, drift = 0.14 },
+	low = { token = "low", to = 0.44, wander = 0.26, drift = 0.18 },
+	medium = { token = "medium", to = 0.56, wander = 0.3, drift = 0.24 },
+	high = { token = "high", to = 0.68, wander = 0.34, drift = 0.3 },
+	xhigh = { token = "xhigh", to = 0.82, wander = 0.38, drift = 0.38 },
+	max = { token = "max", to = 0.96, wander = 0.44, drift = 0.48 },
+}
+LOOKS.extended, LOOKS.ultra, LOOKS.deep = LOOKS.xhigh, LOOKS.max, LOOKS.max
+local LADDER = { "none", "minimal", "low", "medium", "high", "xhigh", "max" }
+-- A level the ladder doesn't name takes the look at its place in the list.
+local function look_of(id: string, i: number, n: number): Look
+	local known = LOOKS[id]
+	if known then
+		return known
+	end
+	local at = if n > 1 then (i - 1) / (n - 1) else 0
+	return LOOKS[LADDER[math.clamp(math.floor(at * (#LADDER - 1) + 0.5) + 1, 1, #LADDER)]]
+end
+
+-- A look's colour: its token (each theme its own: deeper in light, where
+-- the characters draw on a pale track). A wash of it is the token under an
+-- opacity, so it follows the theme where it sits.
+local function ink(look: Look): string
+	return `$zeron.effort.{look.token}`
+end
+
+-- The field: cells of 6 by 8 font pixels (a pixel a whole number of device
+-- pixels, so the glyphs stay crisp), rows centred in the box. A cell's
+-- density ramps from the start to the thumb, wandering with a value noise
+-- that drifts left over time; the density picks the glyph and how brightly
+-- it is lit.
+-- params[0]: ink; [1]: font pixel (points), density at the start, at the
+-- end, curve; [2]: wander, drift (cells a second), seed, where the ramp
+-- ends (points: the fill's end, so every level runs sparse to dense).
+local FIELD = ui.shader(decode.GLYPHS .. [[
+fn es_hash(p:vec2<f32>)->f32 { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
+fn es_noise(p:vec2<f32>)->f32 {
+ let i=floor(p); let f=fract(p); let u=f*f*(3.-2.*f);
+ let a=es_hash(i); let b=es_hash(i+vec2(1.,0.));
+ let c=es_hash(i+vec2(0.,1.)); let d=es_hash(i+vec2(1.,1.));
+ return mix(mix(a,b,u.x),mix(c,d,u.x),u.y);
+}
+fn fill(input:FillInput)->vec4<f32> {
+ let ink=input.params[0];
+ let r=input.params[1];
+ let q=input.params[2];
+ let px=max(1.,round(r.x*input.scale))/input.scale;
+ let cell=vec2(6.,8.)*px;
+ let rows=floor(input.size.y/cell.y);
+ let top=(input.size.y-rows*cell.y)*.5;
+ let p=vec2(input.p.x,input.p.y-top);
+ if p.y<0. || p.y>=rows*cell.y {return vec4(0.);}
+ let c=floor(p/cell);
+ let u=clamp((c.x+.5)*cell.x/max(q.w,1.),0.,1.);
+ var d=r.y+(r.z-r.y)*pow(u,r.w);
+ d+=(es_noise(vec2(c.x*.31-input.time*q.y,c.y*.57+q.z))-.5)*q.x;
+ d=clamp(d,0.,1.);
+ let g=glyph(u32(d*10.999));
+ let fp=vec2<u32>(floor((p-c*cell)/px));
+ var lit=0.;
+ if fp.x<5u && fp.y<7u {lit=f32((select(g.y,g.x>>(fp.y*5u),fp.y<6u)>>(4u-fp.x))&1u);}
+ return vec4(ink.rgb,ink.a*lit*(.45+.55*d));
+}
+]], { fps = FPS })
+
+return ui.component(function(props: Props): Node
+	local given = props.levels
+	local function levels(): { Level }
+		return if type(given) == "function" then given() else given
+	end
+	local function count(): number
+		return #levels()
+	end
+	local track = ui.ref()
+	-- The pointer's place across the track (a level's fraction), -1 outside.
+	local hover = ui.use_state(-1)
+	local pressed = ui.use_state(false)
+
+	local function index(): number
+		local v = props.value:get()
+		for i, l in levels() do
+			if l.value == v then
+				return i
+			end
+		end
+		return 1
+	end
+	local function look(i: number): Look
+		local list = levels()
+		local l = list[i]
+		return look_of(if l then l.value else "", i, #list)
+	end
+	-- The track inside its 2-point inset.
+	local function inner(): number
+		return math.max((track.width or 200) - 4, KNOB)
+	end
+	-- Whether the track has been laid out (its width known).
+	local function measured(): boolean
+		return (track.width or 0) > KNOB + 4
+	end
+	-- A level's fraction along the track, and the level nearest a fraction.
+	local function frac(i: number): number
+		local n = count()
+		return if n > 1 then (i - 1) / (n - 1) else 0
+	end
+	local function nearest(f: number): number
+		local n = count()
+		return math.clamp(math.floor(f * (n - 1) + 0.5) + 1, 1, n)
+	end
+	-- Where the thumb centres at fraction `f` (the lowest at the far left,
+	-- the highest at the far right); the fill and the ghost run to it.
+	local function spot(f: number): number
+		return 2 + KNOB / 2 + math.floor(f * (inner() - KNOB) + 0.5)
+	end
+	local function edge(f: number): number
+		return spot(f) - 2
+	end
+	-- The level's fraction under a pointer event.
+	local function at(e: any): number
+		local span = inner() - KNOB
+		if span <= 0 then
+			return 0
+		end
+		return frac(nearest(math.clamp(((e.local_x or 0) - 2 - KNOB / 2) / span, 0, 1)))
+	end
+	local function set(i: number)
+		local l = levels()[i]
+		if not l or l.value == props.value:peek() then
+			return
+		end
+		if props.on_change then
+			props.on_change(l.value)
+		else
+			props.value:set(l.value)
+		end
+		-- Each level it lands on, a tap under the trackpad, as the shipping
+		-- app's detents (src/haptics.rs; nothing where the host has none).
+		pcall(ui.invoke, "haptic.step")
+	end
+	local function grown(): boolean
+		return hover:get() >= 0 or pressed:get()
+	end
+	-- Levels spring from one to the next.
+	local function moving(f: () -> number): any
+		return ui.spring(ui.computed(f), { stiffness = 420, damping = 34 })
+	end
+	local function grow(a: number, b: number): any
+		return ui.tween(ui.computed(function(): number
+			return if grown() then b else a
+		end), { duration = 160 })
+	end
+
+	-- Each look's field, mounted with it and crossfading in, once the track
+	-- has a width. Its ramp ends at the level's thumb: set on it as the
+	-- width or the level moves (a level of the same look, or a new width,
+	-- keeps the field).
+	local field = ui.presence(function(): string?
+		if not measured() then
+			return nil
+		end
+		return look(index()).token
+	end, function(): Node
+		local l = look(index())
+		local el = ui.ref()
+		ui.effect(function()
+			local at = edge(frac(index()))
+			local node = el:peek()
+			if node then
+				anime.utils.set(node, { shaderParam11 = at })
+			end
+		end)
+		return ui.div {
+			ref = el,
+			w = inner,
+			h = H - 4,
+			bg_shader = FIELD,
+			-- 5 by 7 point characters, the ramp ending at the level's thumb.
+			-- (A token: the shader's colour follows the theme.)
+			shader_params = { ink(l), { 1, 0.04, l.to, 1.4 }, { l.wander, l.drift, 3, edge(frac(index())) }, { 0, 0, 0, 0 } },
+			on_mount = function(node)
+				anime.utils.set(node, { shaderParam11 = edge(frac(index())) })
+				-- Drifting, unless motion is reduced.
+				if not motion.reduced_now() then
+					anime.animate(node, {
+						shaderTime = { 0, 600 },
+						duration = 600000,
+						loop = true,
+						ease = "linear",
+						frameRate = FPS,
+					})
+				end
+			end,
+		}
+	end, {
+		absolute = true,
+		left = 0,
+		top = 0,
+		w = inner,
+		h = H - 4,
+		enter = { opacity = { 0, 1 }, duration = 220 },
+		exit = { opacity = 0, duration = 220 },
+	})
+
+	-- A notch at each level between the ends, each its place's.
+	local notches = ui.each(
+		ui.computed(function(): { number }
+			local out: { number } = {}
+			for k = 2, count() - 1 do
+				table.insert(out, k)
+			end
+			return out
+		end),
+		function(k: number): Node
+			return ui.div {
+				absolute = true,
+				top = (H - 6) / 2,
+				w = 2,
+				h = 6,
+				rounded = "$radius.full",
+				bg = "$border.strong",
+				pointer_events = "none",
+				left = function()
+					return spot(frac(k)) - 1
+				end,
+			}
+		end,
+		{
+			key = function(k: number): number
+				return k
+			end,
+		}
+	)
+
+	local keys = props.keys ~= false
+	local groove = ui.div {
+		ref = track,
+		w_full = true,
+		h = H,
+		shrink = 0,
+		relative = true,
+		rounded = "$radius.md",
+		cursor = "pointer",
+		bg = "$zeron.slider.track",
+		-- (zgx has no slider role for a node of the script's own; ui.slider
+		-- is its native one.)
+		label = props.label or props.title or locale.t("ds.effort_slider.reasoning"),
+		focusable = keys,
+		on_hover = function(inside: boolean)
+			if not inside then
+				hover:set(-1)
+			end
+		end,
+		on_press = function(e)
+			pressed:set(true)
+			set(nearest(at(e)))
+		end,
+		on_pointer_move = function(e)
+			local f = at(e)
+			hover:set(f)
+			if pressed:peek() then
+				set(nearest(f))
+			end
+		end,
+		on_release = function()
+			pressed:set(false)
+		end,
+		on_key = if keys
+			then function(e)
+				local i = index()
+				if e.key == "ArrowLeft" or e.key == "ArrowDown" then
+					set(math.max(1, i - 1))
+				elseif e.key == "ArrowRight" or e.key == "ArrowUp" then
+					set(math.min(count(), i + 1))
+				elseif e.key == "Home" then
+					set(1)
+				elseif e.key == "End" then
+					set(count())
+				else
+					return false
+				end
+				return true
+			end
+			else nil,
+		-- The groove's ring.
+		ui.div {
+			absolute = true,
+			left = 0,
+			top = 0,
+			right = 0,
+			bottom = 0,
+			rounded = "$radius.md",
+			border = 1,
+			border_color = "$border",
+			pointer_events = "none",
+		},
+		-- What moves (the ghost, the fill, the notches, the thumb), mounted
+		-- once the track has its width: built before it, they sprang from a
+		-- stand-in width to their place each time the slider opened.
+		ui.show(measured, ui.div {
+			absolute = true,
+			left = 0,
+			top = 0,
+			right = 0,
+			bottom = 0,
+			pointer_events = "none",
+			-- The ghost: where a press would land.
+			ui.div {
+				absolute = true,
+				left = 2,
+				top = 2,
+				bottom = 2,
+				pointer_events = "none",
+				w = ui.tween(ui.computed(function(): number
+					return edge(math.max(hover:get(), 0))
+				end), { duration = 140 }),
+				opacity = ui.tween(ui.computed(function(): number
+					return if hover:get() >= 0 then 1 else 0
+				end), { duration = 120 }),
+				ui.div {
+					w_full = true,
+					h_full = true,
+					rounded = "$radius.sm",
+					opacity = 0.1,
+					bg = function()
+						local h = hover:get()
+						return ink(look(if h >= 0 then nearest(h) else index()))
+					end,
+				},
+			},
+			-- The fill: the field over the level's tint, in its ring.
+			ui.div {
+				absolute = true,
+				left = 2,
+				top = 2,
+				bottom = 2,
+				rounded = "$radius.sm",
+				overflow = "hidden",
+				pointer_events = "none",
+				w = moving(function(): number
+					return edge(frac(index()))
+				end),
+				-- The level's tint.
+				ui.div {
+					absolute = true,
+					left = 0,
+					top = 0,
+					right = 0,
+					bottom = 0,
+					opacity = "$zeron.slider.tint",
+					bg = function()
+						return ink(look(index()))
+					end,
+				},
+				field,
+				-- Its ring.
+				ui.div {
+					absolute = true,
+					left = 0,
+					top = 0,
+					right = 0,
+					bottom = 0,
+					rounded = "$radius.sm",
+					border = 1,
+					opacity = "$zeron.slider.ring",
+					pointer_events = "none",
+					border_color = function()
+						return ink(look(index()))
+					end,
+				},
+			},
+			notches,
+			-- The thumb: a handle as the primary button is drawn, in a ring of the
+			-- level's colour, on the fill's leading edge; a little larger under the
+			-- pointer (sized, not scaled, so its edges stay crisp).
+			ui.div {
+				absolute = true,
+				left = 0,
+				pointer_events = "none",
+				x = moving(function(): number
+					return spot(frac(index())) - KNOB / 2 - (if grown() then 1 else 0)
+				end),
+				top = grow(1, 0),
+				w = grow(KNOB, KNOB + 2),
+				h = grow(H - 2, H),
+				rounded = "$radius.md",
+				bg = function()
+					return ink(look(index()))
+				end,
+				shadow = "$shadow.sm",
+				ui.div {
+					absolute = true,
+					left = 2,
+					top = 2,
+					w = grow(KNOB - 4, KNOB - 2),
+					h = grow(H - 6, H - 4),
+					rounded = "$radius.sm",
+					bg = "$zeron.primary.bg",
+					ui.div {
+						absolute = true,
+						w = 2,
+						h = 8,
+						rounded = "$radius.full",
+						left = grow(6, 7),
+						top = grow(5, 6),
+						bg = "$zeron.primary.text",
+					},
+				},
+			},
+		}),
+	}
+
+	if not props.title then
+		return groove
+	end
+	-- The header: the title, the level's name under it (left-aligned,
+	-- rolling as it changes), the caller's control at the right.
+	return ui.column {
+		w_full = true,
+		gap = "$space.2",
+		ui.row {
+			w_full = true,
+			-- Inset as a menu row's text is in its row: the title over the
+			-- groove's inside, past its rounded end.
+			px = "$space.2",
+			items = "center",
+			gap = "$space.2",
+			ui.column {
+				grow = 1,
+				min_w = 0,
+				gap = "$zeron.space.hair",
+				ui.text {
+					props.title,
+					font = "$font.mono",
+					text_size = "$font.size.xs",
+					letter_spacing = 1,
+					color = "$text.tertiary",
+				},
+				RollText {
+					function(): string
+						local l = levels()[index()]
+					return if l then l.label else ""
+					end,
+					text_size = "$font.size.sm",
+					weight = "$font.weight.medium",
+					color = "$text.primary",
+				},
+			},
+			props.accessory,
+		},
+		groove,
+	}
+end)
+]=],
+		["apps/zgx/ui/ds/field.luau"] = [[
+-- A field's frame, which every field shares (a text field, a multi-line
+-- one, search, a number stepper, a select's trigger): a label over it, a
+-- hint or an error under it with a count at the end, and the box between,
+-- a quiet well whose hairline firms under the pointer and takes the accent
+-- with the focus ring while focus is inside. An error turns the edge and
+-- the ring to the danger's, and says why where the hint was.
+--
+-- `field.frame { size, focused, error, … children }` makes the box;
+-- `field.wrap { label, hint, error, count, box }` lays the label and the
+-- notes round it. Components build on these; screens use the fields.
+
+local Icon = require("@self/icon")
+local Hint = require("@self/hint")
+local control = require("@self/control")
+local EditorMenu = require("@self/editor_menu")
+
+local M = {}
+
+export type Count = {
+	-- What is counted (a function of the field's text, its first line's
+	-- length for a commit's subject).
+	of: () -> number,
+	-- Past `soft` it warns, past `max` it is over.
+	soft: number?,
+	max: number?,
+	-- Says something else in its place, given the count: the words, and
+	-- whether they warn.
+	say: ((n: number) -> (string?, boolean?))?,
+}
+
+-- The frame: a row (its own props refine the defaults) told the field's
+-- size, its input's focus and the pointer over it (states the field sets),
+-- and whether it is wrong (`error`, a row's: a value, state or function).
+-- `grows`: as tall as it needs, a control's height at least.
+export type FrameProps = Merge<ContainerProps, {
+	size: control.Size?,
+	focused: State<boolean>,
+	hovered: State<boolean>,
+	grows: boolean?,
+	-- While true, joined to what opens under it (see `frame`).
+	joined: (() -> boolean)?,
+}>
+
+-- The label, the box and the notes round it, and the width they share.
+export type WrapProps = {
+	label: any,
+	hint: any,
+	error: Props_error,
+	count: Count?,
+	size: control.Size?,
+	box: Node,
+	-- A value, state or function: the field dims and takes no input while
+	-- it holds (a role that can't edit, a save on its way).
+	disabled: Props_disabled,
+	w: Props_w,
+	w_full: boolean?,
+	grow: number?,
+	min_w: Props_min_w,
+	max_w: Props_max_w,
+	shrink: number?,
+}
+
+-- What a field's notes say: under it, the error (in the danger's ink, a
+-- glyph before it) or the hint; the count at the end.
+local function notes(props: WrapProps): Node?
+	local hint, err, count = props.hint, props.error, props.count
+	if not hint and not err and not count then
+		return nil
+	end
+	local function problem(): string?
+		return control.read(err)
+	end
+	local count_node = nil
+	if count then
+		local function tone(): string
+			local n = count.of()
+			if count.say then
+				local _, warns = count.say(n)
+				if warns then
+					return "$zeron.tone.warning.ink"
+				end
+			end
+			if count.max and n > count.max then
+				return "$zeron.tone.danger.ink"
+			elseif count.soft and n > count.soft then
+				return "$zeron.tone.warning.ink"
+			end
+			return "$text.tertiary"
+		end
+		count_node = ui.text {
+			function()
+				local n = count.of()
+				local said = if count.say then count.say(n) else nil
+				if said then
+					return said
+				end
+				local limit = count.soft or count.max
+				return if limit then `{n}/{limit}` else tostring(n)
+			end,
+			shrink = 0,
+			tabular = true,
+			text_size = "$font.size.xs",
+			line_height = "$font.line.xs",
+			color = tone,
+		}
+	end
+	return ui.row {
+		gap = "$space.2",
+		items = "start",
+		ui.column {
+			grow = 1,
+			min_w = 0,
+			if err
+				then ui.show(problem, ui.row {
+					gap = "$space.1",
+					items = "center",
+					color = "$zeron.tone.danger.ink",
+					live = "polite",
+					-- Half a point up: an icon beside text sits on its
+					-- x-height, not its box.
+					ui.div { y = -0.5, Icon { name = "danger-triangle", size = 12 } },
+					ui.text {
+						function()
+							return problem() or ""
+						end,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						wrap = true,
+					},
+				}, if hint then M.hint(hint) else nil)
+				elseif hint then M.hint(hint)
+				else nil,
+		},
+		count_node,
+	}
+end
+
+-- A hint under a field: the design system's Hint.
+function M.hint(text: any): Node
+	return Hint { text }
+end
+
+-- The label over a field.
+function M.label(text: any, size: control.Size?): Node
+	return ui.text {
+		text,
+		text_size = if size == "lg" then "$font.size.md" else "$font.size.sm",
+		line_height = if size == "lg" then "$font.line.md" else "$font.line.sm",
+		weight = "$font.weight.medium",
+		color = "$text.secondary",
+	}
+end
+
+-- The label, the box and its notes, stacked: `box` is the frame.
+function M.wrap(props: WrapProps): Node
+	local label = props.label
+	local n = notes(props)
+	return ui.column {
+		gap = "$zeron.space.tight",
+		w = props.w,
+		w_full = props.w_full,
+		grow = props.grow,
+		min_w = props.min_w,
+		max_w = props.max_w,
+		shrink = props.shrink,
+		disabled = props.disabled,
+		opacity = if props.disabled
+			then function(): any
+				return if control.value(props.disabled) then "$zeron.disabled" else nil
+			end
+			else nil,
+		if label then M.label(label, props.size) else nil,
+		props.box,
+		n,
+	}
+end
+
+-- The box: `focused` and `hovered` are states the caller's input sets (its
+-- focus and the pointer over the frame), `error` a value, state or function
+-- that is set while it is wrong. Its own props (`h`, `px`, `rounded`…)
+-- refine the defaults for its size.
+function M.frame(props: FrameProps): Node
+	local size: control.Size = props.size or "md"
+	local focused = props.focused
+	local hovered = props.hovered
+	local err = props.error
+	local function invalid(): boolean
+		local e = control.read(err)
+		return if e and e ~= "" then true else false
+	end
+	-- Joined to what opens under it (`joined`, a function): its bottom
+	-- corners square and its bottom edge gone, on the menus' solid surface,
+	-- so the field and what hangs from it read as one shape.
+	local joined: () -> boolean = props.joined or function(): boolean
+		return false
+	end
+	local p: { [any]: any } = {
+		h = control.H[size],
+		px = control.PAD[size],
+		gap = "$space.2",
+		items = "center",
+		rounded = control.RADIUS[size],
+		border = 1,
+		bg = function()
+			if joined() then
+				return "$zeron.menu.solid"
+			end
+			return if hovered:get() and not focused:get() then "$zeron.field.hover" else "$zeron.field.bg"
+		end,
+		border_color = function()
+			if invalid() then
+				return "$zeron.field.edge_error"
+			elseif focused:get() or joined() then
+				return "$zeron.field.edge_focus"
+			elseif hovered:get() then
+				return "$zeron.field.edge_hover"
+			end
+			return "$zeron.field.edge"
+		end,
+		cursor = "text",
+		-- A press anywhere on it focuses its input: a group round the input
+		-- (which carries the name and takes the focus), not a control of
+		-- its own, and no Tab stop.
+		role = "group",
+		focusable = false,
+		on_hover = function(inside: boolean)
+			hovered:set(inside)
+		end,
+	}
+	-- (Joined, no ring: it would ring the field alone, not the shape.)
+	local function has_focus(): boolean
+		return focused:get() and not joined()
+	end
+	for k, v in control.ring_when(has_focus, invalid) do
+		p[k] = v
+	end
+	for k, v in props :: { [string | number]: unknown } do
+		if k ~= "size" and k ~= "focused" and k ~= "hovered" and k ~= "error" and k ~= "grows" and k ~= "joined" then
+			p[k] = v
+		end
+	end
+	if props.joined then
+		-- Its corner as a number (a pill's is half its height), for the two
+		-- that square while joined.
+		local r = p.rounded
+		local corner: number = if type(r) == "number"
+			then r
+			elseif r == "$radius.full" then (control.H[size] :: number) / 2
+			else ((ui.theme.get(string.sub(tostring(r), 2)) :: number?) or 0)
+		-- (All four from one value, `corners`: a reactive single corner
+		-- doesn't merge with a static `rounded`, and the field went an odd
+		-- shape at rest.)
+		p.rounded = nil
+		p.corners = function(): { [string]: number }
+			local low = if joined() then 0 else corner
+			return { tl = corner, tr = corner, br = low, bl = low }
+		end
+		p.border_sides = function(): { number }
+			return if joined() then { 1, 1, 0, 1 } else { 1, 1, 1, 1 }
+		end
+	end
+	-- As tall as it needs, a control's height at least (chips wrapping).
+	if props.grows then
+		p.min_h = p.h
+		p.h = nil
+	end
+	return ui.row(p)
+end
+
+-- The props an input inside a frame takes: no box of its own, the frame's
+-- type, the accent caret, and the frame told of its focus.
+function M.input(props: InputProps, size: control.Size, focused: State<boolean>): InputProps
+	local p = table.clone(props)
+	p.bg = "#00000000"
+	p.border = 0
+	p.rounded = 0
+	p.px = 0
+	p.py = 0
+	p.grow = 1
+	p.min_w = 0
+	p.h_full = true
+	p.focus = { border = 0, outline = 0 }
+	p.text_size = control.TEXT[size]
+	p.color = "$text.primary"
+	p.placeholder_color = "$zeron.field.placeholder"
+	p.caret_color = "$accent"
+	local on_focus, on_blur = props.on_focus, props.on_blur
+	p.on_focus = function(...)
+		focused:set(true)
+		-- (An `Action` is Rust's to run: only a function is called here.)
+		if type(on_focus) == "function" then
+			on_focus(...)
+		end
+	end
+	p.on_blur = function(...)
+		focused:set(false)
+		if type(on_blur) == "function" then
+			on_blur(...)
+		end
+	end
+	-- The design system's text menu (ds/editor_menu), not zgx's own.
+	return EditorMenu.on(p)
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/file_tree.luau"] = [=[
+-- A project's files as a tree: Zeron's file panel (crates/ui/src/files),
+-- and a step past it.
+--
+-- One virtualized list, however many files: only the rows in view are
+-- built, and a folder opening or closing re-lays it out from heights it
+-- knows (as the sidebar's list does). A folder folds smoothly: its rows
+-- grow in under it, their ink after them; closing, the ink goes first. A
+-- folder of ten thousand moves only the rows that can show; the rest stand
+-- in as one.
+--
+-- Each row: a chevron (folders), the file's icon (Zeron's Symbols set), its
+-- name fading out where it doesn't fit, and at its end its git status: a
+-- letter in the status's hue (M, A, U, R, D, C), its name in the same ink;
+-- a folder, a dot for the most pressing thing inside it. What git ignores
+-- recedes. Under each folder, a hairline guide runs down from its chevron
+-- and turns into its last row with a rounded elbow (the sidebar's tree);
+-- the guide of the folder you're in is firmer. Scrolled deep, the folders
+-- you're inside stay at the top, each pushed up by the next as its rows
+-- end; a click on one goes back to it.
+--
+-- Filtering keeps each match's folders around it, open, the matched
+-- letters marked. The keys: ↑ ↓ (⇧ extends), ← closes or goes to the
+-- folder, → opens or goes in (⌥ for everything inside), Home, End, Page
+-- Up/Down, ↵ opens, F2 renames, ⌘⌫ moves to the Trash, ⌘A, Esc, and typing
+-- a name's first letters jumps to it. Click, ⌘-click and ⇧-click select;
+-- rows drag (onto a folder, or a file's folder; held over a closed one, it
+-- opens; near an edge, the list scrolls), and out of the window as files.
+-- A secondary click, the Menu key or ⇧F10 opens a row's menu.
+--
+-- `FileTree { model = FileTree.lines(name, text), active = state }`. The
+-- model is built once (`FileTree.lines`, or `FileTree.model` with `add`
+-- and `finish` for one made in code) and kept by the tree, which changes
+-- it as files are renamed, moved, made or deleted (each asks its handler
+-- first: one that returns a message refuses, and the message shows; an
+-- empty one refuses quietly, for a handler that asks first).
+--
+-- A project too big to read whole loads a folder as it opens: its folders
+-- are made `loaded = false` (`FileTree.sync` puts a folder's entries in,
+-- `FileTree.place` a path found elsewhere, `FileTree.drop` one gone), the
+-- tree asks for one as it opens (`on_expand`), and a `revision` state
+-- moved after any change outside tells it to lay out again, keeping its
+-- folds, selection and scroll.
+
+local control = require("@self/control")
+-- (Reduce motion: what travels lands at once.)
+local motion = require("@self/motion")
+-- A filter match's weight in a span (which takes a number, not a token).
+local MATCH_WEIGHT: number = (ui.theme.get("font.weight.medium") :: number?) or 500
+local Icon = require("@self/icon")
+local FileIcon = require("@self/file_icons")
+local ContextMenu = require("@self/context_menu")
+local Kbd = require("@self/kbd")
+local FadeText = require("@self/fade_text")
+local glass = require("@self/glass")
+local IconButtonModule = require("@self/icon_button")
+local IconButton = IconButtonModule.IconButton
+local Rail = require("@self/rail")
+local locale = require("@self/locale")
+local EditorMenu = require("@self/editor_menu")
+
+export type Status = "modified" | "added" | "untracked" | "renamed" | "deleted" | "conflict" | "ignored"
+
+-- A file or folder. `kids`: a folder's, sorted (folders first, then by
+-- name); `roll`: the most pressing status in it and under it.
+export type Entry = {
+	name: string,
+	lower: string,
+	path: string,
+	dir: boolean,
+	depth: number,
+	parent: number,
+	kids: { number }?,
+	status: Status?,
+	roll: Status?,
+	ignored: boolean?,
+	size: number?,
+	gone: boolean?,
+	-- A folder whose entries aren't read yet (false): opening it asks.
+	loaded: boolean?,
+}
+export type Model = {
+	name: string,
+	-- Where it is on disk (a copied path is absolute under it).
+	root: string?,
+	nodes: { Entry },
+	top: { number },
+	by_path: { [string]: number },
+	files: number,
+}
+
+-- Geometry: a row (its wash a point in from each edge, so washes never
+-- touch unless they're one selection), its inset from the panel's edge,
+-- each level's indent (Zeron's), the chevron's slot and the icon.
+local ROW = 26
+local PAD_PANE = 8
+-- A 28 control's room in the 40 head band.
+local BAND_ROOM_PANE = 6
+-- Floating (`float`, a panel of its own over something): one inset all
+-- round, so the rows' washes, the filter and the tools are concentric with
+-- the panel's corner (FLOAT_CORNER less its edge and a row's corner).
+local FLOAT_CORNER = "$radius.xl"
+-- The soft edge where a head slides under a control laid over it.
+local HEAD_FADE = 12
+local INSET = 4
+local INDENT = 14
+local CHEV = 16
+local ICON = 16
+-- The elbow's radius (the sidebar's).
+local BEND = 6
+-- At most this many folders stay at the top as you scroll inside them.
+local MAX_STICKY = 4
+-- Folding: going, the ink fades first, then the rows close; coming, they
+-- open, then the ink fades in (the sidebar's rhythm, a beat quicker: a tree
+-- folds often).
+local GO = 70
+local CLOSE, CLOSE_AFTER = 180, 40
+local OPEN = 200
+local COME, COME_AFTER = 140, 70
+-- Typing: letters within this long make one name (the context menu's).
+local TYPEAHEAD = 750
+-- A drag near an edge scrolls: the band, and the fastest step a frame.
+local SCROLL_BAND, SCROLL_MAX = 28, 14
+
+-- Which status matters most: a folder shows its most pressing.
+local RANK: { [string]: number } = { untracked = 1, added = 2, modified = 3, renamed = 4, deleted = 5, conflict = 6 }
+local LETTER: { [string]: string } = { modified = "M", added = "A", untracked = "U", renamed = "R", deleted = "D", conflict = "C" }
+-- Each status's name, and what a folder holding it says: their keys, read
+-- where they're drawn (a tooltip as a string, as it's built).
+local SAID: { [string]: string } = {
+	modified = "ds.file_tree.status.modified",
+	added = "ds.file_tree.status.added",
+	untracked = "ds.file_tree.status.untracked",
+	renamed = "ds.file_tree.status.renamed",
+	deleted = "ds.file_tree.status.deleted",
+	conflict = "ds.file_tree.status.conflict",
+}
+local HOLDS: { [string]: string } = {
+	modified = "ds.file_tree.holds.modified",
+	added = "ds.file_tree.holds.added",
+	untracked = "ds.file_tree.holds.untracked",
+	renamed = "ds.file_tree.holds.renamed",
+	deleted = "ds.file_tree.holds.deleted",
+	conflict = "ds.file_tree.holds.conflict",
+}
+
+-- The model.
+
+local M = {}
+
+function M.model(name: string, root: string?): Model
+	return { name = name, root = root, nodes = {}, top = {}, by_path = {}, files = 0 }
+end
+
+-- A file or folder under `parent` (0: the top), its index.
+function M.add(m: Model, parent: number, name: string, dir: boolean, status: Status?, size: number?): number
+	local p = if parent > 0 then m.nodes[parent] else nil
+	local path = if p then p.path .. "/" .. name else name
+	local n: Entry = {
+		name = name,
+		lower = string.lower(name),
+		path = path,
+		dir = dir,
+		depth = if p then p.depth + 1 else 0,
+		parent = parent,
+		kids = if dir then {} else nil,
+		status = if status == "ignored" then nil else status,
+		ignored = status == "ignored" or (p ~= nil and p.ignored) or nil,
+		size = size,
+		gone = status == "deleted" or nil,
+	}
+	table.insert(m.nodes, n)
+	local id = #m.nodes
+	if p then
+		table.insert(p.kids :: { number }, id)
+	else
+		table.insert(m.top, id)
+	end
+	m.by_path[path] = id
+	if not dir then
+		m.files += 1
+	end
+	return id
+end
+
+local function before(m: Model): (number, number) -> boolean
+	local nodes = m.nodes
+	return function(a: number, b: number): boolean
+		local x, y = nodes[a], nodes[b]
+		if x.dir ~= y.dir then
+			return x.dir
+		end
+		if x.lower ~= y.lower then
+			return x.lower < y.lower
+		end
+		return x.name < y.name
+	end
+end
+
+-- Each folder's most pressing status, from its files up.
+local function roll_up(m: Model)
+	local nodes = m.nodes
+	local rank: { number } = table.create(#nodes, 0)
+	for i = #nodes, 1, -1 do
+		local n = nodes[i]
+		if n.parent >= 0 then
+			local own = if n.status then RANK[n.status] or 0 else 0
+			local r = math.max(own, rank[i])
+			rank[i] = r
+			if n.parent > 0 and r > rank[n.parent] then
+				rank[n.parent] = r
+			end
+		end
+	end
+	local by_rank: { [number]: Status } = {}
+	for s, r in RANK do
+		if s ~= "untracked" or not by_rank[r] then
+			by_rank[r] = s :: Status
+		end
+	end
+	for i, n in nodes do
+		n.roll = if rank[i] > 0 then by_rank[rank[i]] else nil
+	end
+end
+
+-- Sorts each folder (unless made in order: `sorted`) and rolls statuses up.
+function M.finish(m: Model, sorted: boolean?): Model
+	if not sorted then
+		local cmp = before(m)
+		table.sort(m.top, cmp)
+		for _, n in m.nodes do
+			if n.kids and #n.kids > 1 then
+				table.sort(n.kids, cmp)
+			end
+		end
+	end
+	roll_up(m)
+	return m
+end
+
+-- A model from lines of `path<TAB>size<TAB>status` (a path ending in `/`
+-- is a folder; folders on the way are made).
+function M.lines(name: string, text: string, root: string?): Model
+	local m = M.model(name, root)
+	local function folder(path: string): number
+		if path == "" then
+			return 0
+		end
+		local id = m.by_path[path]
+		if id then
+			return id
+		end
+		local cut = string.find(path, "/[^/]*$")
+		local parent = if cut then folder(string.sub(path, 1, cut - 1)) else 0
+		return M.add(m, parent, if cut then string.sub(path, cut + 1) else path, true)
+	end
+	for line in string.gmatch(text, "[^\n]+") do
+		local path, size, status = string.match(line, "^([^\t]*)\t?([^\t]*)\t?([^\t]*)$")
+		if path and path ~= "" then
+			local dir = string.sub(path, -1) == "/"
+			if dir then
+				path = string.sub(path, 1, -2)
+			end
+			local st: Status? = if status and status ~= "" then status :: Status else nil
+			local cut = string.find(path, "/[^/]*$")
+			local parent = if cut then folder(string.sub(path, 1, cut - 1)) else 0
+			local leaf = if cut then string.sub(path, cut + 1) else path
+			if dir then
+				local id = folder(path)
+				if st == "ignored" then
+					m.nodes[id].ignored = true
+				end
+			elseif not m.by_path[path] then
+				M.add(m, parent, leaf, false, st, tonumber(size))
+			end
+		end
+	end
+	-- (A folder marked ignored after its files were added: theirs too; and
+	-- a folder holding nothing but what's ignored is ignored itself.)
+	for _, n in m.nodes do
+		if n.parent > 0 and m.nodes[n.parent].ignored then
+			n.ignored = true
+		end
+	end
+	for i = #m.nodes, 1, -1 do
+		local n = m.nodes[i]
+		if n.kids and #n.kids > 0 and not n.ignored then
+			local all = true
+			for _, k in n.kids do
+				if not m.nodes[k].ignored then
+					all = false
+					break
+				end
+			end
+			if all then
+				n.ignored = true
+			end
+		end
+	end
+	return M.finish(m)
+end
+
+-- Its changes: each keeps `path`, `depth`, `by_path` and the rolled
+-- statuses true.
+local function repath(m: Model, id: number)
+	local n = m.nodes[id]
+	local p = if n.parent > 0 then m.nodes[n.parent] else nil
+	m.by_path[n.path] = nil
+	n.path = if p then p.path .. "/" .. n.name else n.name
+	n.depth = if p then p.depth + 1 else 0
+	m.by_path[n.path] = id
+	if n.kids then
+		for _, k in n.kids do
+			repath(m, k)
+		end
+	end
+end
+local function siblings(m: Model, parent: number): { number }
+	return if parent > 0 then m.nodes[parent].kids :: { number } else m.top
+end
+local function detach(m: Model, id: number)
+	local list = siblings(m, m.nodes[id].parent)
+	local i = table.find(list, id)
+	if i then
+		table.remove(list, i)
+	end
+end
+local function attach(m: Model, id: number, parent: number)
+	local list = siblings(m, parent)
+	local cmp = before(m)
+	local at = #list + 1
+	for i, k in list do
+		if cmp(id, k) then
+			at = i
+			break
+		end
+	end
+	table.insert(list, at, id)
+	m.nodes[id].parent = parent
+end
+local function forget(m: Model, id: number)
+	local n = m.nodes[id]
+	m.by_path[n.path] = nil
+	n.parent = -1
+	if not n.dir then
+		m.files -= 1
+	end
+	if n.kids then
+		for _, k in n.kids do
+			forget(m, k)
+		end
+	end
+end
+
+-- Whether `id` is `under` or inside it.
+local function within(m: Model, id: number, under: number): boolean
+	local i = id
+	while i > 0 do
+		if i == under then
+			return true
+		end
+		i = m.nodes[i].parent
+	end
+	return false
+end
+
+-- Changes from outside (a lazily read project): each keeps the model as
+-- `finish` leaves it. Tell the tree with its `revision`.
+
+export type Listed = { name: string, dir: boolean, size: number?, ignored: boolean? }
+
+-- A folder's entries as read (`path` "" for the top): what's new added in
+-- order, what's gone forgotten, sizes brought up to date, the folder marked
+-- loaded. Answers whether anything changed.
+function M.sync(m: Model, path: string, entries: { Listed }): boolean
+	local parent = if path == "" then 0 else m.by_path[path]
+	if not parent then
+		return false
+	end
+	local changed = false
+	if parent > 0 and m.nodes[parent].loaded == false then
+		m.nodes[parent].loaded = true
+		changed = true
+	end
+	local seen: { [string]: boolean } = {}
+	local added = false
+	local under_ignored = parent > 0 and m.nodes[parent].ignored == true
+	for _, e in entries do
+		seen[e.name] = true
+		local full = if path == "" then e.name else path .. "/" .. e.name
+		local id = m.by_path[full]
+		if id and m.nodes[id].dir ~= e.dir then
+			detach(m, id)
+			forget(m, id)
+			id = nil
+		end
+		if id then
+			local n = m.nodes[id]
+			local ign = (e.ignored or under_ignored) or nil
+			if n.size ~= e.size or n.ignored ~= ign then
+				n.size = e.size
+				n.ignored = ign
+				changed = true
+			end
+		else
+			-- (Added at the end, and the folder sorted once: a first reading
+			-- of thousands stays linear-ish.)
+			local new = M.add(m, parent, e.name, e.dir, if e.ignored then "ignored" else nil, e.size)
+			if e.dir then
+				m.nodes[new].loaded = false
+			end
+			added = true
+			changed = true
+		end
+	end
+	for _, k in table.clone(siblings(m, parent)) do
+		if not seen[m.nodes[k].name] then
+			detach(m, k)
+			forget(m, k)
+			changed = true
+		end
+	end
+	if added then
+		table.sort(siblings(m, parent), before(m))
+	end
+	return changed
+end
+
+-- Git's statuses for the whole folder, `{ [path] = status }` (paths from
+-- the top; absent, clean): each file read so far marked, and each folder
+-- marked with the most pressing status under it, read or not (a folder not
+-- opened yet still shows what changed inside it), as the shipping app
+-- rolls them up (crates/ui/src/files/git_status.rs). What git ignores keeps
+-- its own mark. Answers whether anything changed.
+function M.statuses(m: Model, map: { [string]: string }): boolean
+	local nodes = m.nodes
+	local rank: { [number]: number } = {}
+	for path, st in map do
+		local r = RANK[st] or 0
+		if r > 0 then
+			local id = m.by_path[path]
+			if id then
+				rank[id] = math.max(rank[id] or 0, r)
+			end
+			-- (Each folder on its way, as far as it's known.)
+			local dir = path
+			while true do
+				local cut = string.find(dir, "/[^/]*$")
+				if not cut then
+					break
+				end
+				dir = string.sub(dir, 1, cut - 1)
+				local up = m.by_path[dir]
+				if up then
+					rank[up] = math.max(rank[up] or 0, r)
+				end
+			end
+		end
+	end
+	local by_rank: { [number]: Status } = {}
+	for st, r in RANK do
+		if st ~= "untracked" or not by_rank[r] then
+			by_rank[r] = st :: Status
+		end
+	end
+	local changed = false
+	for i, n in nodes do
+		if n.parent >= 0 then
+			local own: Status? = if n.dir or n.ignored then nil else (map[n.path] :: Status?)
+			local roll: Status? = if rank[i] then by_rank[rank[i]] else nil
+			if n.status ~= own or n.roll ~= roll then
+				n.status = own
+				n.roll = roll
+				changed = true
+			end
+		end
+	end
+	return changed
+end
+
+-- A path found elsewhere (a search), with the folders on its way: each made
+-- unread if it's new. Answers its index.
+function M.place(m: Model, path: string, dir: boolean, size: number?): number
+	local id = m.by_path[path]
+	if id then
+		return id
+	end
+	local cut = string.find(path, "/[^/]*$")
+	local parent = if cut then M.place(m, string.sub(path, 1, cut - 1), true) else 0
+	local new = M.add(m, parent, if cut then string.sub(path, cut + 1) else path, dir, nil, size)
+	detach(m, new)
+	attach(m, new, parent)
+	if dir then
+		m.nodes[new].loaded = false
+	end
+	return new
+end
+
+-- A path gone, and everything in it. Answers whether it was there.
+function M.drop(m: Model, path: string): boolean
+	local id = m.by_path[path]
+	if not id then
+		return false
+	end
+	detach(m, id)
+	forget(m, id)
+	return true
+end
+
+-- What's wrong with `name` for a file in `parent` (nil: nothing).
+local function name_problem(m: Model, parent: number, name: string, self_id: number?): string?
+	if name == "" or string.match(name, "^%s*$") then
+		return locale.s("ds.file_tree.name_needed")
+	elseif string.find(name, "/", 1, true) or string.find(name, "\\", 1, true) then
+		return locale.s("ds.file_tree.name_slash")
+	elseif name == "." or name == ".." or name == ".git" then
+		return locale.s("ds.file_tree.name_reserved", { name = name })
+	end
+	local lower = string.lower(name)
+	for _, k in siblings(m, parent) do
+		if k ~= self_id and m.nodes[k].lower == lower then
+			return locale.s(
+				if m.nodes[k].dir then "ds.file_tree.name_taken_folder" else "ds.file_tree.name_taken_file",
+				{ name = m.nodes[k].name }
+			)
+		end
+	end
+	return nil
+end
+
+-- A query against a name: where it matched (a run of letters, or the
+-- letters in order), or nil.
+local function matched(lower: string, q: string): { number }?
+	local s = string.find(lower, q, 1, true)
+	if s then
+		local out: { number } = table.create(#q, 0)
+		for i = 0, #q - 1 do
+			out[i + 1] = s + i
+		end
+		return out
+	end
+	local out: { number } = {}
+	local at = 1
+	for i = 1, #q do
+		local c = string.sub(q, i, i)
+		local f = string.find(lower, c, at, true)
+		if not f then
+			return nil
+		end
+		table.insert(out, f)
+		at = f + 1
+	end
+	return out
+end
+
+-- The component.
+
+export type Props = {
+	model: Model,
+	-- The file shown: a click or ↵ sets it; set elsewhere, the tree shows
+	-- it (its folders opened, scrolled to, selected).
+	active: State<string?>?,
+	-- The filter, and whether its field shows at the top (true).
+	filter: State<string>?,
+	search: boolean?,
+	-- Whether what git ignores shows (dimmed); true by default.
+	show_ignored: State<boolean>?,
+	-- Set a path: shown, as `active` changing would, then set back to nil.
+	reveal: State<string?>?,
+	-- Its scroll position (its own by default), to keep or drive it.
+	offset: State<number>?,
+	on_open: ((path: string) -> ())?,
+	-- A file opened beside the one showing (a tab of its own): its row
+	-- menu's Open in New Tab, a middle click, ⌘↵. Absent, none of them.
+	on_open_new: ((path: string) -> ())?,
+	-- A file or folder (each of the selection) carried with the next
+	-- message: its row menu's Add to Chat. `paths` from the top, `root` the
+	-- folder's own. Absent, no such item.
+	on_add_to_chat: ((paths: { string }, root: string?) -> ())?,
+	on_rename: ((from: string, to: string) -> string?)?,
+	on_move: ((paths: { string }, into: string) -> string?)?,
+	on_create: ((path: string, dir: boolean) -> string?)?,
+	-- (`confirmed`: asked already, as the row menu's Delete does; ⌘⌫ doesn't.)
+	on_delete: ((paths: { string }, confirmed: boolean) -> string?)?,
+	-- Deleting puts files in the Trash (true, by default) or ends them for
+	-- good (false): what its menu and question say.
+	trash: boolean?,
+	-- Whether Reveal in Finder applies now (the files are on this machine).
+	openable: (() -> boolean)?,
+	-- A floating panel's tree (FLOAT_CORNER, a hairline edge): its rows,
+	-- filter and tools one inset in all round, concentric with that
+	-- corner; its head as tall as the filter and that inset either side.
+	float: boolean?,
+	-- How much of its head's start is under a control laid over it (a
+	-- pane's toggle) as it slides: cut there, fading out as it passes
+	-- under, so the control never has the head's words behind it.
+	head_cut: (() -> number)?,
+	-- Entries others add to a row's menu (plugins'), asked for as it opens.
+	more_menu: ((path: string, kind: "file" | "folder") -> { ContextMenu.Entry })?,
+	-- Whether its top is still being read (a lazily read model): its empty
+	-- words wait.
+	loading: (() -> boolean)?,
+	-- Declared hooks for plugins (zgx's `hook`): its tools in the head.
+	hooks: { tools: string? }?,
+	on_reveal: ((path: string) -> ())?,
+	-- Its head (the filter and its tools) as a pane's band (ds/files_pane):
+	-- its height, with a hairline under it that the file's header beside
+	-- it carries on; and room kept at its start for a control laid over the
+	-- pane (the tree's toggle), in points or a function of them. Without
+	-- `head`, the head keeps its own shape: a row with a little air under.
+	head: number?,
+	lead: (number | () -> number)?,
+	-- A lazily read model: a folder not read yet (`loaded = false`) opening,
+	-- by hand or as kept from before; and a state moved after the model is
+	-- changed outside (`FileTree.sync`, `place`, `drop`).
+	on_expand: ((path: string) -> ())?,
+	revision: State<number>?,
+	-- The open folders' paths, if the caller keeps them (its own by
+	-- default): a tree made again for the same files opens as it was.
+	folds: State<{ string }>?,
+	[any]: any,
+}
+
+local BOX_KEYS = {
+	model = true,
+	active = true,
+	filter = true,
+	search = true,
+	show_ignored = true,
+	reveal = true,
+	offset = true,
+	on_open = true,
+	on_open_new = true,
+	on_add_to_chat = true,
+	on_rename = true,
+	on_move = true,
+	on_create = true,
+	on_delete = true,
+	on_reveal = true,
+	head = true,
+	lead = true,
+	on_expand = true,
+	revision = true,
+	trash = true,
+	loading = true,
+	openable = true,
+	head_cut = true,
+	float = true,
+	more_menu = true,
+	folds = true,
+	hooks = true,
+	children = true,
+}
+
+-- A floating tree's one inset: its panel's corner less its edge and a
+-- row's corner.
+function M.float_inset(): number
+	return control.nest(FLOAT_CORNER, 1, "$radius.md")
+end
+-- Its head's height, floating: the filter's and that inset either side.
+function M.float_head(): number
+	return (ui.theme.get("zeron.icon_button.lg") :: number? or 28) + 2 * M.float_inset()
+end
+M.FLOAT_CORNER = FLOAT_CORNER
+
+local function component(props: Props): Node
+	local floating = props.float == true
+	local PAD: number = if floating then M.float_inset() else PAD_PANE
+	local BAND_ROOM: number = if floating then M.float_inset() else BAND_ROOM_PANE
+	local m = props.model
+	local nodes = m.nodes
+	local active = props.active or ui.use_state(nil :: string?)
+	local filter = props.filter or ui.use_state("")
+	local show_ignored = props.show_ignored or ui.use_state(true)
+
+	-- What changes the rows: the model (renamed, moved, made, deleted), the
+	-- folds, a fold starting or settling.
+	local version = ui.use_state(0)
+	local narrow_reset: () -> () = function() end
+	local function changed()
+		narrow_reset()
+		version:set(version:peek() + 1)
+	end
+	-- Open folders, by index (and, while filtering, those closed by hand:
+	-- a filter opens every folder holding a match).
+	local expanded: { [number]: boolean } = {}
+	local closed_in_filter: { [number]: boolean } = {}
+	-- (Kept by path too, so the folds outlive the script being saved.)
+	local kept_open = props.folds or ui.use_state({} :: { string })
+	-- A folder opening that isn't read yet asks for its entries.
+	-- (Asked at once, never from a timer: one made while the rows are laid
+	-- out belongs to that layout, and goes with the next.)
+	local function wants_entries(id: number)
+		local n = nodes[id]
+		if n and n.dir and n.loaded == false and props.on_expand then
+			props.on_expand(n.path)
+		end
+	end
+	-- (And in a lazily read model, those found as their folders are read.)
+	local function restore_kept(): boolean
+		local any = false
+		for _, path in kept_open:peek() do
+			local id = m.by_path[path]
+			if id and not expanded[id] then
+				expanded[id] = true
+				any = true
+				wants_entries(id)
+			end
+		end
+		return any
+	end
+	restore_kept()
+	local keep_pending = false
+	local function keep_folds()
+		if keep_pending then
+			return
+		end
+		keep_pending = true
+		ui.after(0, function()
+			keep_pending = false
+			local out: { string } = {}
+			for id in expanded do
+				if nodes[id] and nodes[id].parent >= 0 then
+					table.insert(out, nodes[id].path)
+				end
+			end
+			-- (Kept ones not read yet stay kept, for when they are.)
+			for _, path in kept_open:peek() do
+				if not m.by_path[path] and props.on_expand then
+					table.insert(out, path)
+				end
+			end
+			kept_open:set(out)
+		end)
+	end
+	-- Selection: by index, the row the keys move from (`cursor`) and where a
+	-- ⇧ range runs from (`anchor`).
+	local selected: { [number]: boolean } = {}
+	local sel_v = ui.use_state(0)
+	local cursor = ui.use_state(0)
+	local anchor = 0
+	local focused = ui.use_state(false)
+	local hover_id = ui.use_state(0)
+	local renaming = ui.use_state(0)
+	local rename_error = ui.use_state("")
+	-- A file being made: its index, removed again if it's let go unnamed.
+	local creating = 0
+	-- Where a drag would land (a folder's index; -1, the top; 0, nowhere).
+	local drop_at = ui.use_state(0)
+	local dragging = ui.use_state(false)
+	local drag_y: number? = nil
+	-- A note at the foot (what was typed, a path copied), fading.
+	local note = ui.use_state("")
+	local note_v = 0
+
+	local list_offset = props.offset or ui.use_state(0)
+	local list_view = ui.ref()
+	local root_ref = ui.ref()
+	local row_refs: { [number]: any } = {}
+
+	-- The filter the rows follow: at once, or in a big tree a beat after
+	-- typing pauses (each letter there lays out thousands of rows), so the
+	-- field never waits on them.
+	local applied = ui.use_state(filter:peek())
+	local BIG = 20000
+	local typed_v = 0
+	ui.effect(function()
+		local q = filter:get()
+		if #nodes < BIG or q == "" then
+			applied:set(q)
+			return
+		end
+		typed_v += 1
+		local v = typed_v
+		ui.after(90, function()
+			if v == typed_v then
+				applied:set(q)
+			end
+		end)
+	end)
+	local function filtering(): boolean
+		return applied:peek() ~= ""
+	end
+	local function say(text: string)
+		note_v += 1
+		local v = note_v
+		note:set(text)
+		ui.after(1200, function()
+			if note_v == v then
+				note:set("")
+			end
+		end)
+	end
+
+	-- Folds animate on one clock (milliseconds), running only while one
+	-- moves, as the sidebar's do.
+	local clock = ui.use_state(0)
+	type Anim = { from: number, to: number, at: number, dur: number, delay: number }
+	local function value(a: Anim, t: number): number
+		if a.dur <= 0 then
+			return a.to
+		end
+		local p = math.clamp((t - a.at - a.delay) / a.dur, 0, 1)
+		p = 1 - (1 - p) ^ 3
+		return a.from + (a.to - a.from) * p
+	end
+	local function still(v: number): Anim
+		return { from = v, to = v, at = 0, dur = 0, delay = 0 }
+	end
+	type Fold = { id: number, h: Anim, o: Anim, done: number }
+	local folds: { [number]: Fold } = {}
+	local ticking: any = nil
+	local function settle()
+		local t = clock:peek()
+		local any_left, settled = false, false
+		for id, f in folds do
+			if t >= f.done then
+				folds[id] = nil
+				settled = true
+			else
+				any_left = true
+			end
+		end
+		if settled then
+			changed()
+		end
+		if not any_left and ticking then
+			ticking:cancel()
+			ticking = nil
+		end
+	end
+	local function anim(a: Anim?, from: number, to: number, dur: number, delay: number?): Anim
+		local t = clock:peek()
+		return { from = if a then value(a, t) else from, to = to, at = t, dur = dur, delay = delay or 0 }
+	end
+	local function start_clock()
+		if not ticking then
+			ticking = anime.animate(clock, {
+				value = clock:peek() + 1e7,
+				duration = 1e7,
+				ease = "linear",
+				onUpdate = settle,
+			})
+		end
+	end
+
+	-- A folder's state, as the rows see it (still there while it closes).
+	local function is_open(id: number): boolean
+		if folds[id] then
+			return true
+		end
+		if filtering() then
+			return not closed_in_filter[id]
+		end
+		return expanded[id] == true
+	end
+	-- Opened or closed by hand (what a filter or a click says).
+	local function wants_open(id: number): boolean
+		if filtering() then
+			return not closed_in_filter[id]
+		end
+		return expanded[id] == true
+	end
+	local function write_open(id: number, on: boolean)
+		if filtering() then
+			closed_in_filter[id] = if on then nil else true
+		else
+			expanded[id] = if on then true else nil
+			keep_folds()
+		end
+		if on then
+			wants_entries(id)
+		end
+	end
+	local function set_open(id: number, on: boolean, still_fold: boolean?)
+		local n = nodes[id]
+		if not n or not n.dir or wants_open(id) == on then
+			return
+		end
+		write_open(id, on)
+		if not still_fold then
+			local f = folds[id]
+			local t = clock:peek()
+			if on then
+				folds[id] = {
+					id = id,
+					h = anim(f and f.h, 0, 1, OPEN),
+					o = anim(f and f.o, 0, 1, COME, COME_AFTER),
+					done = t + math.max(OPEN, COME + COME_AFTER),
+				}
+			else
+				folds[id] = {
+					id = id,
+					o = anim(f and f.o, 1, 0, GO),
+					h = anim(f and f.h, 1, 0, CLOSE, CLOSE_AFTER),
+					done = t + CLOSE + CLOSE_AFTER,
+				}
+			end
+			start_clock()
+		end
+		changed()
+	end
+	-- Everything inside it opened or closed (⌥), it with them.
+	local function set_open_deep(id: number, on: boolean)
+		local function walk(i: number)
+			local n = nodes[i]
+			if n.kids then
+				for _, k in n.kids do
+					if nodes[k].dir then
+						write_open(k, on)
+						walk(k)
+					end
+				end
+			end
+		end
+		walk(id)
+		if wants_open(id) == on then
+			changed()
+		else
+			set_open(id, on)
+		end
+	end
+	local function collapse_all()
+		for id in expanded do
+			expanded[id] = nil
+		end
+		keep_folds()
+		if filtering() then
+			for i, n in nodes do
+				if n.dir then
+					closed_in_filter[i] = true
+				end
+			end
+		end
+		changed()
+	end
+
+	-- The filter: each match and the folders holding it.
+	local keep: { [number]: boolean } = {}
+	local hits: { [number]: boolean } = {}
+	local match_count = ui.use_state(0)
+	-- (A query typed on from the last only tests the last one's matches.)
+	type Narrow = { q: string, mode: string, ids: { number } }
+	local narrow: Narrow? = nil
+	-- What the rows mark: the query and how it matched.
+	local marking: { q: string, mode: string } = { q = "", mode = "literal" }
+	narrow_reset = function()
+		narrow = nil
+	end
+	local function refilter(q: string)
+		keep, hits = {}, {}
+		local count = 0
+		if q == "" then
+			narrow = nil
+			match_count:set(0)
+			return
+		end
+		local lq = string.lower(q)
+		local by_path = string.find(lq, "/", 1, true) ~= nil
+		local from: { number }? = nil
+		local was = narrow
+		if was and string.sub(lq, 1, #was.q) == was.q and (was.mode == "path") == by_path then
+			from = was.ids
+		end
+		-- (Where it matched is worked out as a row shows, not here.)
+		local function test(i: number, mode: string): boolean
+			local n = nodes[i]
+			if n.parent < 0 then
+				return false
+			end
+			if mode == "path" then
+				return string.find(string.lower(n.path), lq, 1, true) ~= nil
+			elseif mode == "fuzzy" then
+				return matched(n.lower, lq) ~= nil
+			end
+			return string.find(n.lower, lq, 1, true) ~= nil
+		end
+		local found: { number } = {}
+		local function scan(mode: string)
+			found = {}
+			hits = {}
+			if from then
+				for _, i in from do
+					if test(i, mode) then
+						hits[i] = true
+						table.insert(found, i)
+					end
+				end
+			else
+				for i in nodes do
+					if test(i, mode) then
+						hits[i] = true
+						table.insert(found, i)
+					end
+				end
+			end
+		end
+		-- Letters in a row first; only with none anywhere, letters in order.
+		local mode = if by_path then "path" else "literal"
+		if was and from and was.mode == "fuzzy" then
+			mode = "fuzzy"
+		end
+		scan(mode)
+		if #found == 0 and mode == "literal" then
+			-- (Letters in order aren't among the last's runs: all again.)
+			mode = "fuzzy"
+			from = nil
+			scan(mode)
+		end
+		narrow = { q = lq, mode = mode, ids = found }
+		marking = { q = lq, mode = mode }
+		for _, i in found do
+			if not nodes[i].dir then
+				count += 1
+			end
+			local p = i
+			while p > 0 and not keep[p] do
+				keep[p] = true
+				p = nodes[p].parent
+			end
+		end
+		match_count:set(count)
+	end
+
+	-- The rows: which entries show, in order. While a fold moves, its rows
+	-- past what can show stand in as one (`rest`), so the list never finds a
+	-- thousand tiny rows in view and builds them all.
+	type Shape = {
+		ids: { number },
+		index: { [number]: number },
+		-- The row after each folder's last (its rows run to it).
+		ends: { [number]: number },
+		rest: { [number]: number },
+		chain: { [number]: { Fold } },
+		moving: { number },
+	}
+	local current: Shape = { ids = {}, index = {}, ends = {}, rest = {}, chain = {}, moving = {} }
+	local last_query = nil :: string?
+	local last_revision = if props.revision then props.revision:peek() else 0
+	local function build_shape(): Shape
+		local q = applied:get()
+		show_ignored:get()
+		version:get()
+		-- Changed outside: kept folds found again, the filter run again.
+		local rev = if props.revision then props.revision:get() else 0
+		if rev ~= last_revision then
+			last_revision = rev
+			narrow = nil
+			if q ~= "" then
+				last_query = nil
+			end
+		end
+		if q ~= last_query then
+			last_query = q
+			refilter(q)
+			closed_in_filter = {}
+		end
+		local f_on = q ~= ""
+		local ign = show_ignored:peek()
+		local s: Shape = { ids = {}, index = {}, ends = {}, rest = {}, chain = {}, moving = {} }
+		local ids, index, ends = s.ids, s.index, s.ends
+		local view = math.max(600, (list_view.height or 0)) + 2 * ROW
+		local budget_rows = math.ceil(view / ROW) + 2
+		local function shows(id: number): boolean
+			local n = nodes[id]
+			if f_on and not keep[id] then
+				return false
+			end
+			if n.ignored and not ign then
+				return false
+			end
+			return true
+		end
+		-- How many rows a folder's open insides would make.
+		local function count(kids: { number }): number
+			local c = 0
+			for _, k in kids do
+				if shows(k) then
+					c += 1
+					local n = nodes[k]
+					if n.kids and is_open(k) then
+						c += count(n.kids)
+					end
+				end
+			end
+			return c
+		end
+		type Budget = { left: number, rest: number }
+		local function walk(kids: { number }, chain: { Fold }?, budget: Budget?)
+			for _, id in kids do
+				if shows(id) then
+					local n = nodes[id]
+					if budget and budget.left <= 0 then
+						budget.rest += 1
+						if n.kids and is_open(id) then
+							budget.rest += count(n.kids)
+						end
+					else
+						if budget then
+							budget.left -= 1
+						end
+						table.insert(ids, id)
+						local row = #ids
+						index[id] = row
+						if chain then
+							s.chain[row] = chain
+							table.insert(s.moving, row)
+						end
+						if n.kids and is_open(id) then
+							local f = folds[id]
+							if f then
+								local inner = table.clone(chain or {})
+								table.insert(inner, f)
+								local b = { left = budget_rows, rest = 0 }
+								walk(n.kids, inner, b)
+								if b.rest > 0 then
+									table.insert(ids, 0)
+									local r = #ids
+									s.rest[r] = b.rest
+									s.chain[r] = inner
+									table.insert(s.moving, r)
+								end
+							else
+								walk(n.kids, chain, budget)
+							end
+						end
+						ends[id] = #ids + 1
+					end
+				end
+			end
+		end
+		walk(m.top, nil, nil)
+		return s
+	end
+	-- Changed outside: kept folds found as their folders come in, opened
+	-- (an effect: opening asks for entries, which mustn't happen while the
+	-- rows are laid out).
+	if props.revision then
+		local rev_state = props.revision
+		ui.effect(function()
+			rev_state:get()
+			if restore_kept() then
+				changed()
+			end
+		end)
+	end
+	local shape_v = 0
+	local shaped = ui.computed(function(): number
+		current = build_shape()
+		shape_v += 1
+		return shape_v
+	end)
+	local function shape(): Shape
+		shaped:get()
+		return current
+	end
+	-- Made again with a scroll kept from before (`offset` the caller's) over
+	-- a model still being read: the list can't go there until the rows
+	-- are in, and would settle at the top. So the place is held and gone
+	-- back to as rows come, until it's reached or the list is scrolled by
+	-- hand (a long while passing too: then the rows there are, are what
+	-- there is). Never by the clock alone in the ordinary case: a slow
+	-- machine reads folders slowly.
+	local wanted: number? = if props.offset and list_offset:peek() > 0 then list_offset:peek() else nil
+	if wanted then
+		ui.after(10000, function()
+			wanted = nil
+		end)
+		ui.effect(function()
+			local s = shape()
+			local want = wanted
+			if not want then
+				return
+			end
+			local most = math.max(0, #s.ids * ROW - (list_view.height or 0))
+			local to = math.min(want, most)
+			if to >= want - 0.5 then
+				wanted = nil
+				list_offset:set(want)
+			elseif to > list_offset:peek() then
+				list_offset:set(to)
+			end
+		end)
+	end
+	local function shape_peek(): Shape
+		shaped:peek()
+		return current
+	end
+	local heights = ui.computed(function(): { number }
+		local s = shape()
+		local n = #s.ids
+		local hs = table.create(n, ROW)
+		if #s.moving > 0 then
+			local t = clock:get()
+			for _, i in s.moving do
+				local h = if s.rest[i] then s.rest[i] * ROW else ROW
+				for _, f in s.chain[i] do
+					h *= value(f.h, t)
+				end
+				hs[i] = h
+			end
+		end
+		return hs
+	end)
+	-- Where row `i` starts, and the row at `y` (rows are ROW tall but for
+	-- those moving).
+	local function top_of(i: number): number
+		local s, hs = shape_peek(), heights:peek()
+		local y = (i - 1) * ROW
+		for _, j in s.moving do
+			if j >= i then
+				break
+			end
+			y += hs[j] - ROW
+		end
+		return y
+	end
+	local function row_at(y: number): number
+		local s, hs = shape_peek(), heights:peek()
+		local adj = 0
+		for _, j in s.moving do
+			local top = (j - 1) * ROW + adj
+			if y < top then
+				break
+			end
+			if y < top + hs[j] then
+				return j
+			end
+			adj += hs[j] - ROW
+		end
+		return math.clamp(math.floor((y - adj) / ROW) + 1, 1, math.max(1, #s.ids))
+	end
+	local function total(): number
+		local s = shape_peek()
+		return top_of(#s.ids + 1)
+	end
+
+	-- Selection.
+	local function select_only(id: number)
+		selected = if id > 0 then { [id] = true } else {}
+		anchor = id
+		cursor:set(id)
+		sel_v:set(sel_v:peek() + 1)
+	end
+	local function select_range(to: number)
+		local s = shape_peek()
+		local a, b = s.index[anchor] or s.index[to], s.index[to]
+		if not a or not b then
+			return select_only(to)
+		end
+		selected = {}
+		for i = math.min(a, b), math.max(a, b) do
+			local id = s.ids[i]
+			if id > 0 then
+				selected[id] = true
+			end
+		end
+		cursor:set(to)
+		sel_v:set(sel_v:peek() + 1)
+	end
+	local function toggle_selected(id: number)
+		selected[id] = if selected[id] then nil else true
+		anchor = id
+		cursor:set(id)
+		sel_v:set(sel_v:peek() + 1)
+	end
+	local function is_selected(id: number): boolean
+		sel_v:get()
+		return selected[id] == true
+	end
+	-- What an action takes: the selection, if `id` is in it; else `id`.
+	local function targets(id: number): { number }
+		if selected[id] then
+			local out: { number } = {}
+			for _, i in shape_peek().ids do
+				if i > 0 and selected[i] then
+					table.insert(out, i)
+				end
+			end
+			return out
+		end
+		return { id }
+	end
+	local function paths_of(ids: { number }): { string }
+		local out: { string } = {}
+		for _, i in ids do
+			table.insert(out, nodes[i].path)
+		end
+		return out
+	end
+	local function absolute(path: string): string
+		return if m.root then m.root .. "/" .. path else path
+	end
+
+	-- How many folders stand at the top over row `i` (as many of its own
+	-- as can), so a row brought into view isn't under them.
+	local function stack_over(i: number): number
+		local id = shape_peek().ids[i] or 0
+		local d = if id > 0 then nodes[id].depth else 0
+		return math.min(d, MAX_STICKY)
+	end
+	local function scroll_into_view(i: number, center: boolean?)
+		local view = list_view.height or 0
+		if view <= 0 then
+			return
+		end
+		local top = top_of(i)
+		local o = list_offset:peek()
+		local cover = stack_over(i) * ROW
+		local most = math.max(0, total() - view)
+		if center then
+			list_offset:set(math.clamp(top - (view - ROW) / 2, 0, most))
+		elseif top < o + cover then
+			list_offset:set(math.clamp(top - cover, 0, most))
+		elseif top + ROW > o + view then
+			list_offset:set(math.clamp(top + ROW - view, 0, most))
+		end
+	end
+	-- (A row scrolled to is built a frame later: it's waited for.)
+	local function focus_row(id: number, tries: number?)
+		ui.after(0, function()
+			local r = row_refs[id]
+			local el = if r then r:peek() else nil
+			if el then
+				el:focus()
+			elseif (tries or 0) < 4 then
+				focus_row(id, (tries or 0) + 1)
+			end
+		end)
+	end
+	local function go_to(id: number, how: ("only" | "extend")?, center: boolean?)
+		if id <= 0 then
+			return
+		end
+		if how == "extend" then
+			select_range(id)
+		else
+			select_only(id)
+		end
+		local i = shape_peek().index[id]
+		if i then
+			scroll_into_view(i, center)
+		end
+		focus_row(id)
+	end
+
+	-- Shows a path: its folders opened (still: no fold to wait for), scrolled
+	-- to the middle, selected.
+	local function reveal(path: string)
+		local id = m.by_path[path]
+		if not id then
+			return
+		end
+		local p = nodes[id].parent
+		while p > 0 do
+			if not wants_open(p) then
+				write_open(p, true)
+			end
+			p = nodes[p].parent
+		end
+		if nodes[id].ignored and not show_ignored:peek() then
+			show_ignored:set(true)
+		end
+		changed()
+		select_only(id)
+		ui.after(0, function()
+			local i = shape_peek().index[id]
+			if i then
+				local view = list_view.height or 0
+				local top = top_of(i)
+				local o = list_offset:peek()
+				-- (Only if it doesn't show already.)
+				if top < o + stack_over(i) * ROW or top + ROW > o + view then
+					scroll_into_view(i, true)
+				end
+			end
+		end)
+	end
+	-- (Made again with its folds and scroll kept by the caller, the file
+	-- open is where it was left: not revealed again, which would scroll
+	-- away from there.)
+	local opened_here: string? = if props.folds and props.offset then active:peek() else nil
+	ui.effect(function()
+		local a = active:get()
+		if a and a ~= opened_here then
+			reveal(a)
+		end
+		opened_here = nil
+	end)
+	if props.reveal then
+		local r = props.reveal
+		ui.effect(function()
+			local p = r:get()
+			if p then
+				reveal(p)
+				ui.after(0, function()
+					r:set(nil)
+				end)
+			end
+		end)
+	end
+
+	local function open_file(id: number)
+		local n = nodes[id]
+		if n.dir then
+			set_open(id, not wants_open(id))
+			return
+		end
+		opened_here = n.path
+		active:set(n.path)
+		if props.on_open then
+			props.on_open(n.path)
+		end
+	end
+
+	-- A file in a tab of its own (the one showing stays).
+	local function open_new(id: number)
+		local n = nodes[id]
+		local open = props.on_open_new
+		if n.dir or not open then
+			return
+		end
+		open(n.path)
+	end
+
+	-- Changes, each asking its handler first.
+	local function apply_rename(id: number, name: string): string?
+		local n = nodes[id]
+		local problem = name_problem(m, n.parent, name, id)
+		if problem then
+			return problem
+		end
+		if name == n.name then
+			return nil
+		end
+		local parent_path = if n.parent > 0 then nodes[n.parent].path .. "/" else ""
+		if props.on_rename then
+			local refused = props.on_rename(n.path, parent_path .. name)
+			if refused then
+				return refused
+			end
+		end
+		local was = n.path
+		detach(m, id)
+		n.name, n.lower = name, string.lower(name)
+		attach(m, id, n.parent)
+		repath(m, id)
+		local a = active:peek()
+		if a and (a == was or string.sub(a, 1, #was + 1) == was .. "/") then
+			opened_here = n.path .. string.sub(a, #was + 1)
+			active:set(opened_here)
+		end
+		changed()
+		return nil
+	end
+	local function finish_create(id: number, name: string): string?
+		local n = nodes[id]
+		local problem = name_problem(m, n.parent, name, id)
+		if problem then
+			return problem
+		end
+		local parent_path = if n.parent > 0 then nodes[n.parent].path .. "/" else ""
+		if props.on_create then
+			local refused = props.on_create(parent_path .. name, n.dir)
+			if refused then
+				return refused
+			end
+		end
+		detach(m, id)
+		n.name, n.lower = name, string.lower(name)
+		attach(m, id, n.parent)
+		repath(m, id)
+		n.status = "untracked"
+		roll_up(m)
+		creating = 0
+		changed()
+		if not n.dir then
+			open_file(id)
+		end
+		return nil
+	end
+	local function drop_created()
+		if creating > 0 then
+			local id = creating
+			creating = 0
+			detach(m, id)
+			forget(m, id)
+			changed()
+		end
+	end
+	local function start_rename(id: number)
+		rename_error:set("")
+		renaming:set(id)
+		select_only(id)
+		local i = shape_peek().index[id]
+		if i then
+			scroll_into_view(i)
+		end
+	end
+	local function end_rename(commit: boolean, text: string?)
+		local id = renaming:peek()
+		if id == 0 then
+			return
+		end
+		if commit and text then
+			local problem = if id == creating then finish_create(id, text) else apply_rename(id, text)
+			if problem then
+				rename_error:set(problem)
+				return
+			end
+		elseif id == creating then
+			drop_created()
+		end
+		renaming:set(0)
+		rename_error:set("")
+		focus_row(id)
+	end
+	local function create(dir: boolean, near: number)
+		-- In the folder clicked (or the file's), opened.
+		local parent = 0
+		if near > 0 then
+			parent = if nodes[near].dir then near else nodes[near].parent
+		end
+		if parent > 0 then
+			set_open(parent, true, true)
+		end
+		drop_created()
+		local id = M.add(m, parent, "", dir)
+		-- (First among its kind while it's named.)
+		detach(m, id)
+		local list = siblings(m, parent)
+		local at = 1
+		if not dir then
+			for i, k in list do
+				at = i + 1
+				if not nodes[k].dir then
+					at = i
+					break
+				end
+			end
+		end
+		table.insert(list, math.min(at, #list + 1), id)
+		creating = id
+		changed()
+		start_rename(id)
+	end
+	local function move(ids: { number }, into: number): string?
+		-- (`into` 0: the top.)
+		for _, id in ids do
+			if into > 0 and within(m, into, id) then
+				return locale.s("ds.file_tree.into_itself")
+			end
+			local problem = name_problem(m, into, nodes[id].name, id)
+			if problem and nodes[id].parent ~= into then
+				return problem
+			end
+		end
+		local moving: { number } = {}
+		for _, id in ids do
+			if nodes[id].parent ~= into then
+				table.insert(moving, id)
+			end
+		end
+		if #moving == 0 then
+			return nil
+		end
+		if props.on_move then
+			local refused = props.on_move(paths_of(moving), if into > 0 then nodes[into].path else "")
+			if refused then
+				return refused
+			end
+		end
+		local a = active:peek()
+		for _, id in moving do
+			local was = nodes[id].path
+			detach(m, id)
+			attach(m, id, into)
+			repath(m, id)
+			if a and (a == was or string.sub(a, 1, #was + 1) == was .. "/") then
+				opened_here = nodes[id].path .. string.sub(a, #was + 1)
+				active:set(opened_here)
+			end
+		end
+		if into > 0 then
+			set_open(into, true)
+		end
+		roll_up(m)
+		changed()
+		selected = {}
+		for _, id in moving do
+			selected[id] = true
+		end
+		sel_v:set(sel_v:peek() + 1)
+		return nil
+	end
+	local function delete(ids: { number }, confirmed: boolean?)
+		if props.on_delete then
+			local refused = props.on_delete(paths_of(ids), confirmed == true)
+			if refused then
+				if refused ~= "" then
+					say(refused)
+				end
+				return
+			end
+		end
+		-- The row after them takes the cursor.
+		local s = shape_peek()
+		local last = 0
+		for _, id in ids do
+			last = math.max(last, s.ends[id] or ((s.index[id] or 0) + 1))
+		end
+		local next_id = s.ids[last] or 0
+		for _, id in ids do
+			if nodes[id].parent >= 0 then
+				detach(m, id)
+				forget(m, id)
+			end
+		end
+		roll_up(m)
+		changed()
+		select_only(if next_id > 0 and nodes[next_id].parent >= 0 then next_id else 0)
+	end
+	local function copy(text: string, what: string)
+		ui.clipboard.write(text)
+		say(what)
+	end
+
+	-- A row's menu (the selection's, if it's in it).
+	local function menu_for(id: number): { ContextMenu.Entry }
+		if not selected[id] then
+			select_only(id)
+		end
+		local ids = targets(id)
+		local n = nodes[id]
+		local many = #ids > 1
+		local paths = paths_of(ids)
+		local abs: { string } = {}
+		for _, p in paths do
+			table.insert(abs, absolute(p))
+		end
+		local entries: { ContextMenu.Entry } = {}
+		local function add(e: ContextMenu.Entry)
+			table.insert(entries, e)
+		end
+		if not many then
+			if n.dir then
+				add({
+					label = if wants_open(id) then locale.s("common.close") else locale.s("common.open"),
+					icon = if wants_open(id) then "alt-arrow-down" else "alt-arrow-right",
+					shortcut = "enter",
+					on_select = function()
+						set_open(id, not wants_open(id))
+					end,
+				})
+			else
+				add({ label = locale.s("common.open"), icon = "document", shortcut = "enter", on_select = function()
+					open_file(id)
+				end })
+				if props.on_open_new then
+					add({ label = locale.s("ds.file_tree.open_new_tab"), icon = "split-columns", shortcut = "cmd+enter", on_select = function()
+						open_new(id)
+					end })
+				end
+			end
+			if props.on_reveal and (props.openable == nil or props.openable()) then
+				add({ label = locale.s("ds.file_tree.reveal"), icon = "folder", shortcut = "alt+cmd+r", on_select = function()
+					(props.on_reveal :: (string) -> ())(abs[1])
+				end })
+			end
+			add({ separator = true })
+			add({ label = locale.s("ds.file_tree.new_file"), icon = "document-add", on_select = function()
+				create(false, id)
+			end })
+			add({ label = locale.s("ds.file_tree.new_folder"), icon = "folder", on_select = function()
+				create(true, id)
+			end })
+			add({ separator = true })
+		end
+		-- (The shipping app's first: the file, or each of the selection,
+		-- carried with the next message.)
+		if props.on_add_to_chat then
+			add({ label = locale.s("ds.file_tree.add_to_chat"), icon = "chat-round-line", on_select = function()
+				(props.on_add_to_chat :: (paths: { string }, root: string?) -> ())(paths, m.root)
+			end })
+		end
+		add({
+			label = if many then locale.s("ds.file_tree.copy_paths") else locale.s("ds.file_tree.copy_path"),
+			icon = "copy",
+			shortcut = "alt+cmd+c",
+			on_select = function()
+				copy(table.concat(abs, "\n"), locale.s("ds.file_tree.copied", { n = #abs }))
+			end,
+		})
+		add({
+			label = if many then locale.s("ds.file_tree.copy_relative_paths") else locale.s("ds.file_tree.copy_relative_path"),
+			shortcut = "alt+shift+cmd+c",
+			on_select = function()
+				copy(table.concat(paths, "\n"), locale.s("ds.file_tree.copied_relative", { n = #paths }))
+			end,
+		})
+		if n.dir and not many then
+			add({ separator = true })
+			add({ label = locale.s("ds.file_tree.expand_all_inside"), icon = "expand-arrows", shortcut = "alt+right", on_select = function()
+				set_open_deep(id, true)
+			end })
+			add({ label = locale.s("ds.file_tree.collapse_all_inside"), icon = "collapse-arrows", shortcut = "alt+left", on_select = function()
+				set_open_deep(id, false)
+			end })
+		end
+		add({ separator = true })
+		if not many then
+			add({ label = locale.s("ds.file_tree.rename"), icon = "pen", shortcut = "F2", on_select = function()
+				start_rename(id)
+			end })
+		end
+		-- What others add (plugins), asked for as it opens: after a rule,
+		-- before Delete.
+		if not many and props.more_menu then
+			local extra = props.more_menu(n.path, if n.dir then "folder" else "file")
+			if #extra > 0 then
+				add({ separator = true })
+				for _, e in extra do
+					add(e)
+				end
+				add({ separator = true })
+			end
+		end
+		local trash = props.trash ~= false
+		add({
+			label = locale.s(if trash then "ds.file_tree.trash" else "ds.file_tree.delete", { n = #ids }),
+			icon = "trash-bin-minimalistic",
+			shortcut = "cmd+backspace",
+			danger = true,
+			confirm = if trash
+				then (if many
+					then locale.s("ds.file_tree.confirm_trash_many", { n = #ids })
+					else locale.s("ds.file_tree.confirm_trash_one", { name = n.name }))
+				else (if many
+					then locale.s("ds.file_tree.confirm_delete_many", { n = #ids })
+					else locale.s("ds.file_tree.confirm_delete_one", { name = n.name })),
+			on_select = function()
+				delete(ids, true)
+			end,
+		})
+		return entries
+	end
+	-- The empty list's menu.
+	local function area_menu(): { ContextMenu.Entry }
+		return {
+			{ label = locale.s("ds.file_tree.new_file"), icon = "document-add", on_select = function()
+				create(false, 0)
+			end },
+			{ label = locale.s("ds.file_tree.new_folder"), icon = "folder", on_select = function()
+				create(true, 0)
+			end },
+			{ separator = true },
+			{ label = locale.s("ds.file_tree.collapse_all_folders"), icon = "collapse-arrows", on_select = collapse_all },
+			{
+				label = locale.s("ds.file_tree.show_ignored_files"),
+				icon = "eye",
+				checked = function(): boolean
+					return show_ignored:get()
+				end,
+				on_select = function()
+					show_ignored:set(not show_ignored:peek())
+				end,
+			},
+			{ separator = true },
+			{ label = locale.s("ds.file_tree.copy_path"), icon = "copy", on_select = function()
+				copy(m.root or m.name, locale.s("ds.file_tree.copied", { n = 1 }))
+			end },
+		}
+	end
+
+	-- The keys.
+	local typed, typed_at = "", 0
+	local function visible_ids(): { number }
+		return shape_peek().ids
+	end
+	local function step(by: number, extend: boolean)
+		local s = shape_peek()
+		local ids = s.ids
+		if #ids == 0 then
+			return
+		end
+		local i = s.index[cursor:peek()] or (if by > 0 then 0 else #ids + 1)
+		local j = math.clamp(i + by, 1, #ids)
+		while ids[j] == 0 and j > 1 and j < #ids do
+			j += if by > 0 then 1 else -1
+		end
+		if ids[j] > 0 then
+			go_to(ids[j], if extend then "extend" else "only")
+		end
+	end
+	local function type_ahead(ch: string)
+		local now = ui.now()
+		local again = now - typed_at < TYPEAHEAD
+		typed = if again then typed .. string.lower(ch) else string.lower(ch)
+		typed_at = now
+		say(typed)
+		local ids = visible_ids()
+		local s = shape_peek()
+		local from = s.index[cursor:peek()] or 0
+		-- The same letter again steps through those it starts; more letters
+		-- stay on the row while it still matches.
+		local same = string.rep(string.sub(typed, 1, 1), #typed) == typed
+		local start = if same or not again then from + 1 else math.max(from, 1)
+		local q = if same then string.sub(typed, 1, 1) else typed
+		for k = 0, #ids - 1 do
+			local i = (start - 1 + k) % #ids + 1
+			local id = ids[i]
+			if id > 0 and string.sub(nodes[id].lower, 1, #q) == q then
+				go_to(id)
+				return
+			end
+		end
+	end
+	local function on_key(e: any): boolean?
+		if renaming:peek() > 0 then
+			return nil
+		end
+		if e.editing then
+			return nil
+		end
+		local id = cursor:peek()
+		local n = if id > 0 then nodes[id] else nil
+		local k = e.key
+		if k == "ArrowDown" then
+			step(1, e.shift)
+		elseif k == "ArrowUp" then
+			step(-1, e.shift)
+		elseif k == "PageDown" or k == "PageUp" then
+			step((if k == "PageDown" then 1 else -1) * math.max(1, math.floor((list_view.height or 0) / ROW) - 1), e.shift)
+		elseif k == "Home" then
+			local ids = visible_ids()
+			if ids[1] then
+				go_to(ids[1], if e.shift then "extend" else "only")
+			end
+		elseif k == "End" then
+			local ids = visible_ids()
+			local j = #ids
+			while j > 0 and ids[j] == 0 do
+				j -= 1
+			end
+			if j > 0 then
+				go_to(ids[j], if e.shift then "extend" else "only")
+			end
+		elseif k == "ArrowRight" and n then
+			if n.dir and e.alt then
+				set_open_deep(id, true)
+			elseif n.dir and not wants_open(id) then
+				set_open(id, true)
+			elseif n.dir and n.kids then
+				local s = shape_peek()
+				for _, kid in n.kids do
+					if s.index[kid] then
+						go_to(kid)
+						break
+					end
+				end
+			end
+		elseif k == "ArrowLeft" and n then
+			if n.dir and e.alt then
+				set_open_deep(id, false)
+			elseif n.dir and wants_open(id) then
+				set_open(id, false)
+			elseif n.parent > 0 then
+				go_to(n.parent)
+			end
+		elseif k == "Enter" and e.cmd and n and props.on_open_new then
+			open_new(id)
+		elseif (k == "Enter" or k == " ") and n then
+			open_file(id)
+		elseif k == "F2" and n then
+			start_rename(id)
+		elseif k == "Backspace" and e.cmd and n then
+			delete(targets(id))
+		elseif e.cmd and k == "a" then
+			selected = {}
+			for _, i in visible_ids() do
+				if i > 0 then
+					selected[i] = true
+				end
+			end
+			sel_v:set(sel_v:peek() + 1)
+		elseif e.cmd and e.alt and k == "c" and n then
+			local ps = paths_of(targets(id))
+			for i, p in ps do
+				ps[i] = absolute(p)
+			end
+			copy(table.concat(ps, "\n"), locale.s("ds.file_tree.copied", { n = #ps }))
+		elseif k == "Escape" then
+			if filter:peek() ~= "" then
+				filter:set("")
+			elseif id > 0 and #targets(id) > 1 then
+				select_only(id)
+			else
+				-- (Nothing of its own to undo: Esc goes on, to what holds the
+				-- tree — a floating one closes.)
+				return nil
+			end
+		elseif #k == 1 and not e.cmd and not e.ctrl and not e.alt and k ~= " " then
+			type_ahead(k)
+		else
+			return nil
+		end
+		return true
+	end
+
+	-- A row.
+	local function guides(id: number): Node
+		local n = nodes[id]
+		local d = n.depth
+		if d == 0 then
+			return ui.div {}
+		end
+		-- Whether each of its folders' guides runs on past it: so while a
+		-- row on the way down isn't its folder's last.
+		local function last_kid(i: number): boolean
+			local p = nodes[i].parent
+			local list = siblings(m, p)
+			local s = shape_peek()
+			for j = #list, 1, -1 do
+				if s.index[list[j]] then
+					return list[j] == i
+				end
+			end
+			return true
+		end
+		return ui.canvas {
+			absolute = true,
+			left = 0,
+			top = 0,
+			w = PAD + INSET + d * INDENT + 1,
+			h = ROW,
+			pointer_events = "none",
+			draw = function(c, _, h)
+				shape()
+				local cur = cursor:get()
+				local here = if cur > 0 and nodes[cur] then (if nodes[cur].dir and wants_open(cur) and false then cur else nodes[cur].parent) else 0
+				local i = id
+				local mid = h / 2
+				for level = d - 1, 0, -1 do
+					local p = nodes[i].parent
+					local x = PAD + INSET + level * INDENT + CHEV / 2
+					local ink = if p == here then "$zeron.files.guide" else "$zeron.tree"
+					local lastk = last_kid(i)
+					if i == id then
+						if lastk then
+							c:stroke(
+								ui.path():move(x, 0):line(x, mid - BEND):quad(x, mid, x + BEND, mid),
+								ink,
+								1
+							)
+						else
+							c:line(x, 0, x, h, ink, 1)
+						end
+					elseif not lastk then
+						c:line(x, 0, x, h, ink, 1)
+					end
+					i = p
+				end
+			end,
+		}
+	end
+	local function name_node(id: number, strong: () -> boolean): Node
+		local n = nodes[id]
+		local text_ref, clip_ref = ui.ref(), ui.ref()
+		local function ink(): string
+			-- (Its status can change with nothing else: git's, newly heard.)
+			if props.revision then
+				props.revision:get()
+			end
+			local st = if n.dir then nil else n.status
+			if st then
+				return `$zeron.git.{st}`
+			end
+			return if strong() then "$text.primary" else "$text.secondary"
+		end
+		local inner: Node
+		local where = if hits[id] and marking.mode ~= "path" then matched(n.lower, marking.q) else nil
+		if where and #where > 0 and applied:peek() ~= "" then
+			local spans: RichProps = {}
+			local mark: { [number]: boolean } = {}
+			for _, w in where do
+				mark[w] = true
+			end
+			local run, run_on = "", false
+			local function flush()
+				if run ~= "" then
+					-- (A span's weight takes a number, not a token: the theme's
+					-- medium, read as a number.)
+					spans[#spans + 1] = if run_on
+						then ui.span { run, literal = true, color = "$zeron.match.ink", bg = "$zeron.match.wash", weight = MATCH_WEIGHT }
+						else ui.span { run, literal = true }
+				end
+				run = ""
+			end
+			for i = 1, #n.name do
+				local on = mark[i] == true
+				if on ~= run_on then
+					flush()
+					run_on = on
+				end
+				run ..= string.sub(n.name, i, i)
+			end
+			flush()
+			spans.ref = text_ref
+			spans.shrink = 0
+			spans.text_size = "$font.size.md"
+			spans.color = ink
+			inner = ui.rich(spans)
+		else
+			inner = ui.text {
+				n.name,
+				literal = true,
+				ref = text_ref,
+				shrink = 0,
+				text_size = "$font.size.md",
+				color = ink,
+			}
+		end
+		-- Fading where it doesn't fit (FadeText's way, for runs too).
+		return ui.row {
+			ref = clip_ref,
+			grow = 1,
+			min_w = 0,
+			overflow = "hidden",
+			items = "center",
+			fade_x = function()
+				local over = (text_ref.width or 0) > (clip_ref.width or 0) + 0.5
+				return { 0, if over then 24 else 0 }
+			end,
+			inner,
+		}
+	end
+	-- Its git status at its end: a file's letter, a folder's dot.
+	local function status_node(id: number): Node?
+		local n = nodes[id]
+		if n.dir then
+			local r = n.roll
+			if not r then
+				return nil
+			end
+			return ui.div {
+				-- (Said, as it's shown: what's inside it.)
+				role = "img",
+				label = locale.t(HOLDS[r]),
+				w = 16,
+				h = 16,
+				shrink = 0,
+				items = "center",
+				justify = "center",
+				tooltip = locale.s(HOLDS[r]),
+				ui.div { w = 6, h = 6, rounded = "$radius.full", bg = `$zeron.git.{r}`, opacity = 0.9 },
+			}
+		end
+		local st = n.status
+		if not st then
+			return nil
+		end
+		return ui.text {
+			LETTER[st],
+			tooltip = locale.s(SAID[st]),
+			w = 16,
+			shrink = 0,
+			align = "center",
+			text_size = "$font.size.xs",
+			weight = "$font.weight.semibold",
+			color = `$zeron.git.{st}`,
+			tabular = true,
+		}
+	end
+	local function chevron(id: number): Node
+		local turned = motion.tween(
+			ui.computed(function(): number
+				version:get()
+				return if wants_open(id) then 90 else 0
+			end),
+			{ duration = OPEN, ease = "out(3)" }
+		)
+		return ui.div {
+			w = CHEV,
+			h = CHEV,
+			shrink = 0,
+			items = "center",
+			justify = "center",
+			color = "$text.tertiary",
+			rotate = turned,
+			Icon { name = "alt-arrow-right", size = 12 },
+		}
+	end
+	-- The inline field a name is typed into (renaming, or a new file).
+	local function rename_field(id: number): Node
+		local n = nodes[id]
+		local text = ui.use_state(n.name)
+		local field = ui.ref()
+		return ui.column {
+			grow = 1,
+			min_w = 0,
+			relative = true,
+			ui.input(EditorMenu.on({
+				ref = field,
+				value = text,
+				label = if id == creating
+					then locale.t(if n.dir then "ds.file_tree.new_folder_name" else "ds.file_tree.new_file_name")
+					else locale.t("ds.file_tree.rename_named", { name = n.name }),
+				placeholder = if id == creating then locale.t(if n.dir then "ds.file_tree.folder_name" else "ds.file_tree.file_name") else nil,
+				w_full = true,
+				h = ROW - 4,
+				px = "$space.1",
+				py = 0,
+				text_size = "$font.size.md",
+				rounded = "$radius.sm",
+				bg = "$surface.sunken",
+				border = 1,
+				border_color = function(): string
+					return if rename_error:get() ~= "" then "$danger" else "$focus.ring"
+				end,
+				on_mount = function(el)
+					ui.after(0, function()
+						el:focus()
+						-- The name without its extension, as Finder selects it.
+						local dot = string.find(n.name, "%.[^%.]*$")
+						local stop = if dot and dot > 1 and not n.dir then dot - 1 else #n.name
+						el:set_selection(0, utf8.len(string.sub(n.name, 1, stop)) or stop)
+					end)
+				end,
+				on_key = function(e): boolean?
+					if e.key == "Enter" then
+						end_rename(true, text:peek())
+						return true
+					elseif e.key == "Escape" then
+						end_rename(false)
+						return true
+					end
+					rename_error:set("")
+					return nil
+				end,
+				on_blur = function()
+					if renaming:peek() ~= id then
+						return
+					end
+					-- Left: kept if it's fine, else let go.
+					local t = text:peek()
+					if t ~= n.name and name_problem(m, n.parent, t, id) == nil then
+						end_rename(true, t)
+					else
+						end_rename(false)
+					end
+				end,
+			})),
+		}
+	end
+
+	-- The rows' drag: what it carries, and where it can land.
+	local function drop_target(id: number): number
+		-- A file's folder; the top is -1.
+		if id <= 0 then
+			return -1
+		end
+		local n = nodes[id]
+		if n.dir then
+			return id
+		end
+		return if n.parent > 0 then n.parent else -1
+	end
+	local function can_drop(payload: any, into: number): boolean
+		if type(payload) ~= "table" or not payload.tree_files then
+			return false
+		end
+		local folder = if into == -1 then 0 else into
+		for _, id in payload.tree_files do
+			if nodes[id].parent == folder then
+				return false
+			end
+			if folder > 0 and within(m, folder, id) then
+				return false
+			end
+		end
+		return true
+	end
+	-- Whether row `id` is inside where a drag would land (its rows washed).
+	local function in_drop(id: number): boolean
+		local d = drop_at:get()
+		if d <= 0 then
+			return false
+		end
+		return within(m, id, d)
+	end
+
+	local function row(id: number, index: State<number>): Node
+		if id == 0 then
+			return ui.div { w_full = true }
+		end
+		local n = nodes[id]
+		local hovered = ui.use_state(false)
+		local ref = ui.ref()
+		row_refs[id] = ref
+		local function sel(): boolean
+			return is_selected(id)
+		end
+		local function strong(): boolean
+			return sel() or active:get() == n.path
+		end
+		-- Its neighbours' selection, so one selection's washes run together.
+		local function sel_at(i: number): boolean
+			local s = shape()
+			local other = s.ids[i]
+			return other ~= nil and other > 0 and is_selected(other)
+		end
+		local function joined_up(): boolean
+			return sel() and sel_at(index:get() - 1)
+		end
+		local function joined_down(): boolean
+			return sel() and sel_at(index:get() + 1)
+		end
+		-- A row's wash: square-cornered, the look the user chose (Nov 1) over
+		-- the sidebar's rounded rows, so no corners to work out; a
+		-- selection's rows run together, their gaps closed.
+		local wash = ui.div {
+			absolute = true,
+			left = PAD,
+			right = PAD,
+			top = function(): number
+				return if joined_up() then 0 else 1
+			end,
+			bottom = function(): number
+				return if joined_down() then 0 else 1
+			end,
+			bg = function(): string
+				if drop_at:get() == id then
+					return "$zeron.files.drop"
+				end
+				if sel() then
+					return if focused:get() then "$zeron.selected.flat.bg" else "$hover"
+				end
+				if active:get() == n.path then
+					return "$hover"
+				end
+				if in_drop(id) then
+					return "$zeron.files.drop"
+				end
+				return if hovered:get() then "$hover" else "#00000000"
+			end,
+			pointer_events = "none",
+		}
+		local x0 = PAD + INSET + n.depth * INDENT
+		local content = ui.row {
+			absolute = true,
+			left = x0,
+			right = PAD + INSET,
+			top = 0,
+			h = ROW,
+			items = "center",
+			gap = "$zeron.space.tight",
+			opacity = if n.ignored then 0.5 else 1,
+			ui.row {
+				shrink = 0,
+				items = "center",
+				if n.dir then chevron(id) else ui.div { w = CHEV, shrink = 0 },
+				FileIcon { name = n.name, dir = n.dir, size = ICON },
+			},
+			-- (The field is built only while it's renamed.)
+			ui.presence(function(): string
+				return if renaming:get() == id then "rename" else "name"
+			end, function(mode: string): Node
+				return if mode == "rename" then rename_field(id) else name_node(id, strong)
+			end, { grow = 1, min_w = 0, h_full = true, items = "center" }),
+			-- Its git mark, as it stands (a status newly heard swaps it; nothing
+			-- else does).
+			ui.show(function(): boolean
+				return renaming:get() ~= id
+			end, ui.presence(function(): string
+				if props.revision then
+					props.revision:get()
+				end
+				local n2 = nodes[id]
+				if not n2 then
+					return ""
+				end
+				return if n2.dir then `d:{n2.roll or ""}` else `f:{n2.status or ""}`
+			end, function(_key: string): Node
+				return status_node(id) or ui.div {}
+			end, { shrink = 0, items = "center" })),
+		}
+		local body = ui.div {
+			ref = ref,
+			w_full = true,
+			h = ROW,
+			relative = true,
+			focusable = true,
+			role = "treeitem",
+			label = n.name,
+			-- (What plugins place by, and what's under them: the row's file,
+			-- by its path from the project's root.)
+			class = "file-row",
+			provide = { file = n.path },
+			focus = { border = 0 },
+			cursor = "default",
+			on_hover = function(inside: boolean)
+				hovered:set(inside)
+			end,
+			on_focus = function()
+				focused:set(true)
+				if cursor:peek() ~= id and not selected[id] then
+					select_only(id)
+				end
+			end,
+			on_blur = function()
+				focused:set(false)
+			end,
+			on_press = function(e)
+				if renaming:peek() == id then
+					return
+				end
+				if e.clicks and e.clicks >= 2 then
+					return
+				end
+				if e.cmd then
+					toggle_selected(id)
+				elseif e.shift then
+					select_range(id)
+				elseif not selected[id] then
+					select_only(id)
+				end
+			end,
+			-- (A middle click: a file in a tab of its own.)
+			on_aux_click = function(e)
+				if e.button == "middle" and renaming:peek() ~= id then
+					open_new(id)
+				end
+			end,
+			on_click = function(e)
+				if renaming:peek() == id or e.cmd or e.shift then
+					return
+				end
+				select_only(id)
+				if n.dir and e.alt then
+					set_open_deep(id, not wants_open(id))
+				else
+					open_file(id)
+				end
+			end,
+			-- Dragged: the selection, if it's in it.
+			on_drag = function()
+				if renaming:peek() == id then
+					return nil
+				end
+				dragging:set(true)
+				-- (Its paths too, for a drop elsewhere: the chat mentions them.)
+				local ids = targets(id)
+				return { tree_files = ids, paths = paths_of(ids), root = m.root }
+			end,
+			drag_preview = function(payload: any)
+				local count = #payload.tree_files
+				local first = nodes[payload.tree_files[1]]
+				-- A card of the menus' glass, a row's corner (the sidebar's
+				-- dragged rows are the same thing).
+				local card: ContainerProps = {
+					h = ROW,
+					px = "$space.2",
+					gap = "$zeron.space.tight",
+					items = "center",
+					rounded = "$radius.md",
+					FileIcon { name = first.name, dir = first.dir, size = ICON },
+					FadeText {
+						if count > 1 then `{count} items` else first.name,
+						literal = true,
+						text_size = "$font.size.md",
+						color = "$text.primary",
+						max_w = 220,
+					},
+				}
+				glass.style(card, "menu")
+				return ui.row(card)
+			end,
+			drag_preview_anchor = { 0, 0.5 },
+			drag_preview_offset = { 12, 0 },
+			drag_export = function(payload: any)
+				local files: { string } = {}
+				for _, i in payload.tree_files do
+					table.insert(files, absolute(nodes[i].path))
+				end
+				return { text = table.concat(files, "\n"), files = if m.root then files else nil }
+			end,
+			on_drag_end = function()
+				dragging:set(false)
+				drop_at:set(0)
+			end,
+			drop_when = function(payload: any): boolean
+				return can_drop(payload, drop_target(id))
+			end,
+			on_drag_over = function(payload: any, e)
+				drag_y = e.y
+				drop_at:set(drop_target(id))
+			end,
+			on_drag_leave = function()
+				if drop_at:peek() == drop_target(id) then
+					drop_at:set(0)
+				end
+			end,
+			on_drop = function(payload: any)
+				local into = drop_target(id)
+				drop_at:set(0)
+				local problem = move(payload.tree_files, if into == -1 then 0 else into)
+				if problem then
+					say(problem)
+				end
+			end,
+			-- Held over a closed folder, it opens.
+			on_drag_spring = if n.dir
+				then function(): boolean
+					if not wants_open(id) then
+						set_open(id, true)
+						return true
+					end
+					return false
+				end
+				else nil,
+			wash,
+			guides(id),
+			content,
+		}
+		return ContextMenu {
+			label = `{n.name} actions`,
+			ring = "$radius.md",
+			w_full = true,
+			h = function(): number
+				local s = shape()
+				local i = s.index[id]
+				return if i then heights:get()[i] or ROW else ROW
+			end,
+			overflow = function(): string
+				return if renaming:get() == id then "visible" else "hidden"
+			end,
+			opacity = function(): number
+				local s = shape()
+				local i = s.index[id]
+				local chain = if i then s.chain[i] else nil
+				if not chain then
+					return 1
+				end
+				local t = clock:get()
+				local o = 1
+				for _, f in chain do
+					o *= value(f.o, t)
+				end
+				return o
+			end,
+			items = function()
+				return menu_for(id)
+			end,
+			body,
+		}
+	end
+
+	-- The folders kept at the top: those whose rows have scrolled under
+	-- the stack, outermost first; each pushed up as its last row passes.
+	type Stuck = { id: number, row: number, y: number }
+	local stuck = ui.computed(function(): { Stuck }
+		local s = shape()
+		local o = list_offset:get()
+		heights:get()
+		local out: { Stuck } = {}
+		if #s.ids == 0 or o <= 0 then
+			return out
+		end
+		local chain: { number } = {}
+		while #chain < MAX_STICKY do
+			local r = row_at(o + #chain * ROW)
+			local id = s.ids[r]
+			-- (A rest row: the row before it says where it is.)
+			while id == 0 and r > 1 do
+				r -= 1
+				id = s.ids[r]
+			end
+			if id <= 0 then
+				break
+			end
+			-- Its folders, outermost first.
+			local up: { number } = {}
+			local p = nodes[id].parent
+			while p > 0 do
+				table.insert(up, 1, p)
+				p = nodes[p].parent
+			end
+			local nxt = up[#chain + 1]
+			if not nxt or not s.index[nxt] then
+				break
+			end
+			if top_of(s.index[nxt]) >= o + #chain * ROW then
+				break
+			end
+			table.insert(chain, nxt)
+		end
+		for k, id in chain do
+			local i = s.index[id]
+			local bottom = top_of(s.ends[id] or (#s.ids + 1)) - o
+			table.insert(out, { id = id, row = i, y = math.min((k - 1) * ROW, bottom - ROW) })
+		end
+		return out
+	end)
+	-- (A folder's row in the stack is its own for as long as it stays
+	-- there: `k`, its place in the stack, read as the stack stands.)
+	local function stuck_row(id: number): Node
+		local function k_of(): number
+			for k, st in stuck:get() do
+				if st.id == id then
+					return k
+				end
+			end
+			return 0
+		end
+		local n = nodes[id]
+		-- (Inset as a row's wash is; its words where the row's are.)
+		local x0 = INSET + n.depth * INDENT
+		return ui.div {
+			absolute = true,
+			left = PAD,
+			right = PAD,
+			h = ROW,
+			top = function(): number
+				local st = stuck:get()[k_of()]
+				return if st then st.y else -ROW
+			end,
+			-- No fill: the rows are cut away under the stack (the list's clip),
+			-- so the panel's own surface shows, whatever it is. One pushed up
+			-- under the one above it is cut where that one ends.
+			clip_inset = function(): { number }
+				local st = stuck:get()
+				local k = k_of()
+				local me, above = st[k], st[k - 1]
+				local cut = if me and above then math.max(0, above.y + ROW - me.y) else 0
+				return { cut, 0, 0, 0 }
+			end,
+			cursor = "pointer",
+			label = locale.t("ds.file_tree.go_to", { name = n.name }),
+			on_click = function()
+				local i = shape_peek().index[id]
+				if i then
+					list_offset:set(math.max(0, top_of(i) - (k_of() - 1) * ROW))
+				end
+				go_to(id)
+			end,
+			rounded = "$radius.md",
+			hover = { bg = "$hover" },
+			ui.row {
+				absolute = true,
+				left = x0,
+				right = INSET,
+				top = 0,
+				h = ROW,
+				items = "center",
+				gap = "$zeron.space.tight",
+				ui.row {
+					shrink = 0,
+					items = "center",
+					ui.div {
+						w = CHEV,
+						h = CHEV,
+						items = "center",
+						justify = "center",
+						color = "$text.tertiary",
+						rotate = 90,
+						Icon { name = "alt-arrow-right", size = 12 },
+					},
+					FileIcon { name = n.name, dir = true, size = ICON },
+				},
+				name_node(id, function(): boolean
+					return false
+				end),
+			},
+		}
+	end
+	-- The stack: each folder's row keyed by the folder, deepest first (one
+	-- pushed up slides under those above it), so a folder joining or leaving
+	-- as the list scrolls leaves the rest where they are.
+	local stack_ids = ui.computed(function(): { number }
+		local st = stuck:get()
+		local out: { number } = {}
+		for j = #st, 1, -1 do
+			table.insert(out, st[j].id)
+		end
+		return out
+	end)
+	local sticky = ui.div {
+		absolute = true,
+		left = 0,
+		right = 0,
+		top = 0,
+		pointer_events = "none",
+		ui.each(stack_ids, stuck_row, {
+			key = function(id: number): number
+				return id
+			end,
+		}),
+		-- Under the stack, a hairline where the rows pass under it.
+		ui.show(
+			function(): boolean
+				return #stuck:get() > 0
+			end,
+			ui.div {
+				absolute = true,
+				left = 0,
+				right = 0,
+				h = 1,
+				bg = "$border",
+				top = function(): number
+					local st = stuck:get()
+					local last = st[#st]
+					return if last then last.y + ROW else 0
+				end,
+			}
+		),
+	}
+
+	-- A drag near the list's top or bottom scrolls it.
+	local function step_scroll(): boolean
+		local view = list_view:peek()
+		local y = drag_y
+		if not view or not y then
+			return true
+		end
+		local top = view.y or 0
+		local bottom = top + (view.height or 0)
+		local d = 0
+		if y < top + SCROLL_BAND then
+			d = -SCROLL_MAX * math.clamp((top + SCROLL_BAND - y) / SCROLL_BAND, 0, 1)
+		elseif y > bottom - SCROLL_BAND then
+			d = SCROLL_MAX * math.clamp((y - (bottom - SCROLL_BAND)) / SCROLL_BAND, 0, 1)
+		end
+		if d ~= 0 then
+			local most = math.max(0, total() - (view.height or 0))
+			list_offset:set(math.clamp(list_offset:peek() + d, 0, most))
+		end
+		return true
+	end
+	ui.effect(function()
+		if dragging:get() then
+			ui.every(16, step_scroll)
+		end
+	end)
+
+	-- Where the stack at the top ends: the rows are cut away above it.
+	local function stack_bottom(): number
+		local st = stuck:get()
+		local last = st[#st]
+		return if last then math.max(0, last.y + ROW) else 0
+	end
+	local list = ui.list {
+		ref = list_view,
+		clip_inset = function(): { number }
+			-- (Past the hairline under the stack too: a guide running on under
+			-- it would cross it, and the two faint inks would add up.)
+			local bottom = stack_bottom()
+			return { if bottom > 0 then bottom + 1 else 0, 0, 0, 0 }
+		end,
+		w_full = true,
+		grow = 1,
+		h = 0,
+		offset = list_offset,
+		-- (Scrolled by hand: a place being held from before is let go.)
+		on_wheel = function(): boolean?
+			wanted = nil
+			return nil
+		end,
+		-- (Its scrollbar is the rail over it, below: the engine's bar is the
+		-- list's own child, so its fades and its clip under the stack would
+		-- take the bar with the rows.)
+		overscan = 4,
+		heights = function(): { number }
+			return heights:get()
+		end,
+		key = function(i: number): string
+			local s = shape_peek()
+			local id = s.ids[i]
+			if id == 0 then
+				return `rest:{i}`
+			end
+			return tostring(id)
+		end,
+		row = function(key: string, index: State<number>): Node
+			local id = tonumber(key) or 0
+			return row(id, index)
+		end,
+		row_text = function(i: number): string
+			local id = shape_peek().ids[i]
+			return if id and id > 0 then nodes[id].name else ""
+		end,
+		fade = function(): { number }
+			local o = list_offset:get()
+			heights:get()
+			local over = math.max(0, total() - (list_view.height or 0))
+			local top_fade = if #stuck:get() > 0 then 0 else math.min(o, 12)
+			return { top_fade, math.min(math.max(0, over - o), 12) }
+		end,
+		-- Dropped past the rows: the top.
+		drop_when = function(payload: any): boolean
+			return can_drop(payload, -1)
+		end,
+		on_drag_over = function(payload: any, e)
+			drag_y = e.y
+			local view = list_view:peek()
+			if view and e.y - (view.y or 0) + list_offset:peek() >= total() then
+				drop_at:set(-1)
+			end
+		end,
+		on_drop = function(payload: any)
+			-- (Only past the rows: over one that refused, nothing.)
+			local here = drop_at:peek()
+			drop_at:set(0)
+			if here ~= -1 then
+				return
+			end
+			local problem = move(payload.tree_files, 0)
+			if problem then
+				say(problem)
+			end
+		end,
+	}
+
+	-- The filter at the top.
+	local filter_ref = ui.ref()
+	-- Beside it, the tree's own actions: quiet until touched, a step
+	-- firmer while what they toggle is on.
+	-- (`key`: its name's message; the tooltip a string, read as it's built.)
+	local function tool(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), on: (() -> boolean)?): Node
+		local button: IconButtonModule.Props = {
+			label = locale.t(key),
+			tooltip = locale.s(key),
+			icon = icon,
+			size = "lg",
+			tone = (function(): string
+				return if on and on() then "normal" else "quiet"
+			end) :: any,
+			-- (Its tooltip under it: above is the pane's edge.)
+			tooltip_side = "bottom",
+			on_click = on_click,
+		}
+		if floating then
+			-- (By the panel's corner: concentric with it.)
+			button.rounded = ui.raw(control.nest(FLOAT_CORNER, 1, BAND_ROOM), "concentric with the floating panel's corner")
+		end
+		return IconButton(button)
+	end
+	-- Room kept at the head's start for a control laid over the pane.
+	local function lead(): number
+		local l = props.lead
+		return if type(l) == "function" then l() else (l or 0)
+	end
+	local as_band = props.head ~= nil
+	local field = ui.row {
+		-- (The files' part of the pane's band: what plugins place by.)
+		id = "files-header",
+		w_full = true,
+		h = props.head or 32,
+		-- The list's own inset, so the field and the rows' washes share
+		-- their edges, on both sides; at its start, the room kept.
+		pl = function(): any
+			return ui.raw(PAD + lead(), "the list's inset, past the room kept for the pane's control")
+		end,
+		-- (In the 40 band, as far from the end as from its top and foot.)
+		pr = ui.raw(if as_band then BAND_ROOM else PAD, "as far from the end as the field is from the band's top and foot"),
+		-- As a band, the hairline the file's header carries on runs under
+		-- it; on its own, a little air under instead.
+		pb = if as_band then nil else "$space.1",
+		-- (Cut under a control as it slides, the hairline stays whole: the
+		-- box round it draws it then.)
+		border_sides = if as_band and not props.head_cut then { 0, 0, 1, 0 } else nil,
+		border_color = "$border.subtle",
+		gap = "$space.1",
+		items = "center",
+		shrink = 0,
+		ui.row {
+			grow = 1,
+			min_w = 0,
+			-- (As tall as the tools beside it; on its own, the row less its
+			-- air.)
+			h = if as_band then "$zeron.icon_button.lg" else nil,
+			h_full = if as_band then nil else true,
+			px = "$space.2",
+			gap = "$space.2",
+			items = "center",
+			rounded = if as_band then ui.raw(control.nest(if floating then FLOAT_CORNER else "$radius.xl", 1, BAND_ROOM), "concentric with the pane: its corner less its edge and the band's room") else "$radius.md",
+			bg = "$zeron.secondary.bg",
+			color = "$text.tertiary",
+			Icon { name = "search", size = 14 },
+			ui.input(EditorMenu.on({
+				ref = filter_ref,
+				value = filter,
+				label = locale.t("ds.file_tree.filter"),
+				placeholder = locale.t("ds.file_tree.filter"),
+				grow = 1,
+				h = 28,
+				px = 0,
+				py = 0,
+				bg = "#00000000",
+				border = 0,
+				text_size = "$font.size.md",
+				focus = { border = 0 },
+				on_key = function(e): boolean?
+					if e.key == "Escape" then
+						if filter:peek() ~= "" then
+							filter:set("")
+						else
+							local c = cursor:peek()
+							local first = shape_peek().ids[1] or 0
+							go_to(if c > 0 and shape_peek().index[c] then c else first)
+						end
+						return true
+					elseif e.key == "ArrowDown" or e.key == "Enter" then
+						-- Into the rows: the first match.
+						local s = shape_peek()
+						for _, id in s.ids do
+							if id > 0 and (applied:peek() == "" or (hits[id] and not nodes[id].dir)) then
+								if e.key == "Enter" then
+									go_to(id)
+									open_file(id)
+								else
+									go_to(id)
+								end
+								break
+							end
+						end
+						return true
+					end
+					return nil
+				end,
+			})),
+			ui.show(function(): boolean
+				return filter:get() ~= ""
+			end, ui.row {
+				gap = "$space.1",
+				items = "center",
+				shrink = 0,
+				ui.text {
+					function(): string
+						local c = match_count:get()
+						return if c == 1 then "1 file" else `{c} files`
+					end,
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
+					tabular = true,
+				},
+				-- (Smaller than an icon button's least: it sits inside the
+				-- field, beside its count.)
+				IconButton {
+					label = locale.t("ds.file_tree.clear_filter"),
+					tooltip = locale.s("common.clear"),
+					tone = "quiet",
+					size = "sm",
+					w = 18,
+					h = 18,
+					rounded = ui.raw(control.nest("$radius.md", 5), "concentric with the field: its corner less the room round the ×"),
+					on_click = function()
+						filter:set("")
+					end,
+					Icon { name = "close", size = 12 },
+				},
+			}, ui.div {
+				shrink = 0,
+				Kbd { text = "/", tone = "quiet" },
+			}),
+		},
+		-- Its tools, a pair.
+		ui.row {
+			hook = if props.hooks then props.hooks.tools else nil,
+			gap = "$zeron.space.hair",
+			items = "center",
+			shrink = 0,
+			tool("ds.file_tree.show_ignored_files", function(): Icon.Name
+				return if show_ignored:get() then "eye" else "eye-closed"
+			end, function()
+				show_ignored:set(not show_ignored:peek())
+			end, function(): boolean
+				return show_ignored:get()
+			end),
+			tool("ds.file_tree.collapse_all_folders", "collapse-arrows", collapse_all),
+		},
+	}
+
+	-- With nothing to show: why, and the way out.
+	local empty = ui.show(function(): boolean
+		-- (Nothing said while the top is still being read.)
+		return #shape().ids == 0 and not (props.loading and props.loading())
+	end, ui.column {
+		absolute = true,
+		left = 0,
+		right = 0,
+		top = 24,
+		items = "center",
+		gap = "$space.2",
+		px = "$space.4",
+		ui.text {
+			function(): string
+				local q = applied:get()
+				if q ~= "" then
+					return locale.s("ds.file_tree.no_match", { q = q })
+				end
+				return locale.s("ds.file_tree.empty")
+			end,
+			literal = true,
+			text_size = "$font.size.md",
+			color = "$text.secondary",
+			align = "center",
+			wrap = true,
+		},
+		ui.show(function(): boolean
+			return filter:get() ~= ""
+		end, ui.button {
+			label = locale.t("ds.file_tree.clear_filter"),
+			h = 24,
+			px = "$space.2",
+			rounded = "$radius.lg",
+			bg = "$zeron.secondary.bg",
+			hover = { bg = "$zeron.secondary.hover" },
+			active = { bg = "$zeron.secondary.active" },
+			on_click = function()
+				filter:set("")
+			end,
+			ui.text { locale.t("ds.file_tree.clear_filter"), text_size = "$font.size.sm", color = "$text.secondary" },
+		}),
+	})
+
+	-- A name refused, under the field (over the rows below it).
+	local rename_err = ui.show(function(): boolean
+		return renaming:get() > 0 and rename_error:get() ~= ""
+	end, ui.div {
+		absolute = true,
+		left = function(): number
+			local id = renaming:get()
+			local n = nodes[id]
+			return if n then PAD + INSET + n.depth * INDENT + CHEV + ICON else 0
+		end,
+		right = PAD,
+		top = function(): number
+			heights:get()
+			local i = shape().index[renaming:get()]
+			return if i then top_of(i) + ROW - list_offset:get() else 0
+		end,
+		px = "$space.2",
+		py = "$space.1",
+		rounded = "$radius.sm",
+		bg = "$zeron.menu.solid",
+		border = 1,
+		border_color = "$danger",
+		shadow = "$shadow.md",
+		pointer_events = "none",
+		ui.text { function(): string
+			return rename_error:get()
+		end, text_size = "$font.size.sm", color = "$danger", literal = true, wrap = true },
+	})
+
+	-- The note at the foot: what's being typed, or what was just done.
+	local foot_note = ui.div {
+		absolute = true,
+		left = 0,
+		right = 0,
+		-- (Insets take points, not spacing tokens.)
+		bottom = 8,
+		items = "center",
+		pointer_events = "none",
+		-- One note while there is something to say, its words following what
+		-- is typed (keeping the last as it fades).
+		ui.presence(function(): string?
+			return if note:get() == "" then nil else "note"
+		end, function(): Node
+			local said = note:peek()
+			-- The menus' glass, with a closer shadow: a note, not a panel.
+			local note_props = glass.style({
+				h = 22,
+				px = "$space.2",
+				items = "center",
+				rounded = "$radius.md",
+				ui.text {
+					function(): string
+						local t = note:get()
+						if t ~= "" then
+							said = t
+						end
+						return said
+					end,
+					text_size = "$font.size.sm",
+					color = "$text.secondary",
+				},
+			}, "menu")
+			note_props.shadow = "$shadow.md"
+			return ui.row(note_props)
+		end, {
+			enter = motion.transition({ opacity = { 0, 1 }, y = { 4, 0 }, duration = 140 }),
+			exit = motion.transition({ opacity = 0, duration = 160 }),
+		}),
+	}
+
+	-- The box: other props are its own.
+	local box: { [any]: any } = {}
+	for k, v in props do
+		if not BOX_KEYS[k] then
+			box[k] = v
+		end
+	end
+	box.ref = root_ref
+	-- Under a control laid over the pane (its toggle) as the tree slides:
+	-- the head goes on sliding but is cut where that control's room ends,
+	-- fading out as it passes under it, so the control reads alone. (A
+	-- window over the head whose start stays at the cut, the head inside
+	-- it put back where it would be.)
+	local head_node: Node? = if props.search ~= false then field else nil
+	if head_node and props.head_cut then
+		local head_cut = props.head_cut
+		local band_w = ui.use_state(if type(props.w) == "number" then props.w else 0)
+		local function cut(): number
+			return math.clamp(head_cut(), 0, band_w:get())
+		end
+		head_node = ui.div {
+			relative = true,
+			w_full = true,
+			h = props.head or 32,
+			shrink = 0,
+			border_sides = if as_band then { 0, 0, 1, 0 } else nil,
+			border_color = "$border.subtle",
+			on_resize = function(size: { w: number, h: number })
+				band_w:set(size.w)
+			end,
+			ui.div {
+				absolute = true,
+				top = 0,
+				bottom = 0,
+				left = cut,
+				w = function(): number
+					return math.max(0, band_w:get() - cut())
+				end,
+				overflow = "hidden",
+				fade_x = { HEAD_FADE, 0 },
+				ui.div {
+					absolute = true,
+					top = 0,
+					bottom = 0,
+					left = function(): number
+						return -cut()
+					end,
+					w = function(): number
+						return band_w:get()
+					end,
+					field,
+				},
+			},
+		}
+	end
+	box[#box + 1] = head_node
+	box[#box + 1] = ContextMenu {
+		label = locale.t("ds.file_tree.actions") :: any,
+		w_full = true,
+		grow = 1,
+		h = 0,
+		items = function()
+			return area_menu()
+		end,
+		ui.column {
+			w_full = true,
+			h_full = true,
+			relative = true,
+			id = "file-tree",
+			role = "tree",
+			label = m.name,
+			-- One Tab stop: Tab lands on the row last moved to.
+			focus_group = "vertical",
+			on_key = function(e): boolean?
+				if (e.key == "/" or (e.cmd and e.key == "f")) and not e.editing then
+					local f = filter_ref:peek()
+					if f then
+						f:focus()
+						return true
+					end
+				end
+				return on_key(e)
+			end,
+			list,
+			sticky,
+			empty,
+			rename_err,
+			foot_note,
+			-- The scrollbar, over all of it, never faded.
+			Rail {
+				id = "file-tree-rail",
+				offset = list_offset,
+				extent = function(): number
+					heights:get()
+					return total()
+				end,
+				view = function(): number
+					return list_view.height or 0
+				end,
+			},
+		},
+	}
+	return ui.column(box)
+end
+
+local made = ui.component(component)
+return setmetatable(M, {
+	__call = function(_, props: Props): Node
+		return made(props)
+	end,
+})
+]=],
+		["apps/zgx/ui/ds/file_viewer.luau"] = [[
+-- A file, open: Zeron's preview (crates/ui/src/files/preview.rs), and a step
+-- past it. It lives in a sidebar, usually: a pane 360 to 520 points wide
+-- beside the chat. So its header is made for that, and more room only brings
+-- controls back out.
+--
+-- The header says what the file is, on one line (the band a files pane
+-- shares with its tree's head, ds/files_pane): its icon, the folders it is
+-- in (each a click away from the tree; too long, they fade at their start
+-- and give way before the name does), its name, a dot if it has unsaved
+-- changes, and its git status as the tree's letter. Two other shapes,
+-- `head = "stack"` (the name over its place and status, two lines) and
+-- `head = "path"` (the whole path in the code's face, its status letter
+-- leading, as the git pages' file cards), stand beside it for comparison.
+-- What stays at any width: Save, while there is something to save, Find,
+-- the switch a file's kind needs (Preview and Source; an image's zoom,
+-- down to its level), and the menu, which holds everything else. At 440
+-- points Wrap comes out of the menu, at 640 Copy Path, Reveal and Open.
+--
+-- Under the header, the file:
+--
+-- - Code in the design system's code editor (`ds/code_editor`): typed into,
+--   folded, undone; ⌘S saves, ⌘F finds, ⌃G goes to a line. What was typed
+--   is kept while another file is looked at, until it is saved. If the file
+--   changes on disk under unsaved edits, a banner asks which to keep.
+-- - Markdown, set for reading (the transcript's markdown), or its source to
+--   edit; what is typed shows in the preview.
+-- - An image, fitted (never past its own size), over a checkerboard where
+--   it's transparent. ⌘+ ⌘− zoom, ⌘0 fits, ⌘1 is its own size; a pinch or
+--   ⌘-scroll zooms about the pointer; scrolling pans; a double click
+--   toggles between fitted and its own size, there.
+-- - Or why it can't be shown: binary, too big, gone, unreadable; each with
+--   what can be done instead.
+--
+-- At the foot of a preview, quietly: its language, lines and size (an
+-- image's dimensions and zoom); the editor has a status bar of its own.
+-- Opening shows nothing for a beat, then the shape of lines (a quick file
+-- never flashes).
+--
+-- `FileViewer { doc = state, on_save = function(path, text) … end }`: a doc is
+-- { path, state, text?, image?, size?, status?, error? } (`state`: "loading",
+-- "ready", "binary", "large", "gone" or "error"). The handlers say what the
+-- actions do. Without `on_save`, or with `readonly`, nothing can be typed.
+
+local Icon = require("@self/icon")
+local FileIcon = require("@self/file_icons")
+local Kbd = require("@self/kbd")
+local Button = require("@self/button")
+local FadeText = require("@self/fade_text")
+local IconButtonModule = require("@self/icon_button")
+local IconButton = IconButtonModule.IconButton
+local ToggleButton = require("@self/toggle_button")
+local Segmented = require("@self/segmented")
+local Markdown = require("@self/markdown")
+local Menu = require("@self/menu")
+local banner = require("@self/banner")
+local badge = require("@self/badge")
+
+-- The code: the design system's editor, coloured by the highlighter.
+local CodeEditor = require("@self/code_editor")
+local Syntax = require("@self/syntax")
+local SelectionMenu = require("@self/selection_menu")
+-- (Zoom eases as the lightbox's does: one system.)
+local Motion = require("@self/motion")
+local locale = require("@self/locale")
+
+export type Status = "modified" | "added" | "untracked" | "renamed" | "deleted" | "conflict" | "ignored"
+export type Head = "line" | "stack" | "path"
+export type Doc = {
+	path: string,
+	-- "loading", "ready", or why it can't show: "binary", "large", "gone",
+	-- "error".
+	state: string,
+	text: string?,
+	-- An image's source (a path), and its size in pixels if known.
+	image: string?,
+	width: number?,
+	height: number?,
+	size: number?,
+	status: Status?,
+	error: string?,
+	-- Where it is on disk, for a copied path.
+	absolute: string?,
+	-- Its text is what's on disk after a save found it changed there: the
+	-- editor keeps what was typed and asks which to keep, as it does when
+	-- the file changes under unsaved edits.
+	conflict: boolean?,
+	-- Deleted on disk while it had unsaved edits: they're kept, and it
+	-- asks whether to save them (making the file again) or let them go.
+	deleted: boolean?,
+}
+export type Props = {
+	doc: State<Doc?> | () -> Doc?,
+	-- The project's name, leading the trail.
+	root: string?,
+	-- How big a file opens here (Zeron's 8 MB), for "too big"'s words.
+	limit: number?,
+	on_crumb: ((folder: string) -> ())?,
+	on_reveal: ((path: string) -> ())?,
+	on_open_editor: ((path: string) -> ())?,
+	-- A file it can't show, opened in the app the system gives it.
+	on_open_default: ((path: string) -> ())?,
+	-- Whether Reveal and the Opens apply now (the files are on this
+	-- machine): followed; without it, they apply whenever their handler is given.
+	openable: (() -> boolean)?,
+	-- Entries others add to its menu (plugins'), asked for as it opens: a
+	-- `label` and `on_select`, or a `heading`.
+	more_menu: ((path: string, kind: "file" | "folder") -> { any })?,
+	on_retry: ((path: string) -> ())?,
+	-- Saving: the file's new text. Without it, nothing can be typed.
+	on_save: ((path: string, text: string) -> ())?,
+	-- Unsaved edits let go of, for a file deleted on disk (the caller shows
+	-- it gone).
+	on_discard: ((path: string) -> ())?,
+	-- Whether a file has unsaved changes, as that changes (a tree's dot).
+	on_dirty: ((path: string, dirty: boolean) -> ())?,
+	-- Whether long lines wrap to begin with, and as that changes (Settings →
+	-- Files' Word wrap); the header's toggle (⌥Z) still turns it.
+	wrap_default: (() -> boolean)?,
+	-- Saving on its own: the milliseconds after the typing stops, or nil
+	-- while it's off (Settings → Files' Autosave).
+	autosave: (() -> number?)?,
+	-- The code's size in points, as that changes (Settings' code font
+	-- size); nil, the design system's. A change builds the editor again,
+	-- the edits and its place kept.
+	code_size: (() -> number?)?,
+	-- A line for the code's editor to go to (ds/code_editor's `reveal`).
+	reveal_line: State<any>?,
+	-- How the keyboard leaves the code (ds/code_editor's).
+	escape_hint: string?,
+	-- A Markdown preview's pictures and links, in the file at `path`: what
+	-- a picture (`src` as written) shows from, nil while it can't; and a
+	-- link that isn't the web's, followed. Without them, pictures are their
+	-- alt text and such links only styled.
+	picture: ((path: string, src: string) -> string?)?,
+	on_link: ((path: string, target: string) -> ())?,
+	readonly: boolean?,
+	-- What stands between a code file's lines (`ds/code_editor`'s).
+	blocks: any?,
+	block_view: CodeEditor.BlockView?,
+	on_add_block: ((line: number) -> ())?,
+	on_block_moved: ((key: string, line: number) -> ())?,
+	-- Unsaved edits by path, if the caller keeps them (the viewer's own by
+	-- default): a viewer made again (another folder and back) finds them.
+	drafts: State<{ [string]: { text: string, base: string } }>?,
+	-- Where each file's editor stood (scroll and selection), if the caller
+	-- keeps it: a viewer made again shows each file where it was.
+	places: State<{ [string]: CodeEditor.Spot }>?,
+	-- Its header's shape (above; `line` by default), and room kept at the
+	-- header's start for a control laid over it (a pane's tree toggle), in
+	-- points or a function of them.
+	head: Head?,
+	lead: (number | () -> number)?,
+	-- Declared hooks for plugins (zgx's `hook`): the header's actions.
+	hooks: { actions: string? }?,
+	[any]: any,
+}
+
+-- Geometry: the header's height (the pane's band, one line or two), the
+-- foot's, and the pane widths where more comes out of the menu: an image's
+-- zoom and Markdown's words, then Wrap, then the rest.
+local function head_height(head: Head?): number
+	return (ui.theme.get(if head == "stack" then "zeron.files.stack" else "zeron.files.head") :: number?) or 40
+end
+local FOOT = 26
+local ROOM_SWITCH, ROOM_TOOLS, ROOM_ALL = 440, 440, 640
+-- How long opening shows nothing before the shape of lines.
+local QUIET = 140
+-- Zoom: the steps ⌘+ and ⌘− walk, and the furthest out and in.
+local STEPS = { 0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16 }
+local MIN_ZOOM, MAX_ZOOM = 0.02, 32
+-- The checks behind a transparent image.
+local CHECK = 8
+
+-- Each status's name: its message's key.
+local SAID: { [string]: string } = {
+	modified = "ds.file_viewer.status.modified",
+	added = "ds.file_viewer.status.added",
+	untracked = "ds.file_viewer.status.untracked",
+	renamed = "ds.file_viewer.status.renamed",
+	deleted = "ds.file_viewer.status.deleted",
+	conflict = "ds.file_viewer.status.conflict",
+	ignored = "ds.file_viewer.status.ignored",
+}
+
+-- Sizes as people say them.
+local function bytes(n: number?): string
+	if not n then
+		return ""
+	end
+	if n < 1024 then
+		return locale.s("ds.file_viewer.bytes", { n = tostring(n) })
+	elseif n < 1024 * 1024 then
+		return string.format("%.0f KB", n / 1024)
+	elseif n < 1024 * 1024 * 1024 then
+		local mb = n / (1024 * 1024)
+		return if mb < 10 then string.format("%.1f MB", mb) else string.format("%.0f MB", mb)
+	end
+	return string.format("%.1f GB", n / (1024 * 1024 * 1024))
+end
+local function base_name(path: string): string
+	return string.match(path, "[^/]+$") or path
+end
+local function ext(path: string): string
+	return string.lower(string.match(base_name(path), "%.([^%.]+)$") or "")
+end
+-- `text` with its `k`th task (`- [ ]`, `1. [x]`, in a quote too; not in
+-- a fenced code block) ticked (`done`) or cleared: what a Markdown
+-- preview's box does. Unchanged when there's no such task.
+local function tick_task(text: string, k: number, done: boolean): string
+	local n = 0
+	local fence: string? = nil
+	local out: { string } = {}
+	local changed = false
+	for line, nl in string.gmatch(text, "([^\n]*)(\n?)") do
+		if line == "" and nl == "" then
+			break
+		end
+		local f = string.match(line, "^%s*([`~][`~][`~]+)")
+		if f then
+			if not fence then
+				fence = string.sub(f, 1, 1)
+			elseif string.sub(f, 1, 1) == fence then
+				fence = nil
+			end
+		elseif not fence and not changed then
+			local head, box, rest = string.match(line, "^([%s>]*[-*+]%s+)%[([ xX])%](.*)$")
+			if not head then
+				head, box, rest = string.match(line, "^([%s>]*%d+[.)]%s+)%[([ xX])%](.*)$")
+			end
+			if head and box then
+				n += 1
+				if n == k then
+					line = `{head}[{if done then "x" else " "}]{rest}`
+					changed = true
+				end
+			end
+		end
+		table.insert(out, line .. nl)
+	end
+	return if changed then table.concat(out) else text
+end
+
+local function is_markdown(path: string): boolean
+	local e = ext(path)
+	return e == "md" or e == "markdown" or e == "mdx"
+end
+local function lines_in(text: string): number
+	local _, n = string.gsub(text, "\n", "")
+	if text ~= "" and string.sub(text, -1) ~= "\n" then
+		n += 1
+	end
+	return n
+end
+
+-- A header's icon button: quiet until touched, the tree's tools' size
+-- (the two heads share the band); its keys in its tooltip, under it
+-- (above is the pane's edge).
+-- (`key`: the name's message; a tooltip is a string, read as it's built.)
+local function tip(key: string, keys: string?): string
+	local label = locale.s(key)
+	return if keys then `{label}  {ui.shortcut_text(keys)}` else label
+end
+local function action(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), keys: string?): Node
+	local button: IconButtonModule.Props = { label = locale.t(key), tooltip = tip(key, keys), tooltip_side = "bottom", icon = icon, size = "lg", tone = "quiet", on_click = on_click }
+	return IconButton(button)
+end
+-- A header's toggle (find, wrap): the same, holding the selection's wash
+-- while on.
+local function toggle(key: string, icon: Icon.Name, on: State<boolean>, keys: string?): Node
+	local button: ToggleButton.Props = { label = locale.t(key) :: any, tooltip = tip(key, keys), tooltip_side = "bottom", icon = icon, on = on, size = "lg", tone = "quiet" }
+	return ToggleButton(button)
+end
+
+-- What shows in place of a file that can't: a glyph, what happened, why,
+-- and what can be done instead.
+-- (Its words as functions, so they follow the locale; a way's label a
+-- message.)
+type Way = { label: Label, on_click: () -> (), primary: boolean? }
+local function notice(icon: Icon.Name, title: () -> string, body: () -> string, ways: { Way }?): Node
+	local buttons: ContainerProps = { gap = "$space.2", mt = "$space.2" }
+	local list: { Way } = ways or {}
+	for _, w in list do
+		table.insert(buttons, ui.button {
+			label = w.label,
+			h = 28,
+			px = "$space.3",
+			rounded = "$radius.lg",
+			bg = if w.primary then "$zeron.primary.bg" else "$zeron.secondary.bg",
+			color = if w.primary then "$zeron.primary.text" else "$text.primary",
+			hover = { bg = if w.primary then "$zeron.primary.hover" else "$zeron.secondary.hover" },
+			active = { bg = if w.primary then "$zeron.primary.active" else "$zeron.secondary.active" },
+			on_click = w.on_click,
+			ui.text { w.label, text_size = "$font.size.sm", weight = "$font.weight.medium" },
+		})
+	end
+	return ui.column {
+		w_full = true,
+		h_full = true,
+		items = "center",
+		justify = "center",
+		px = "$space.6",
+		gap = "$space.2",
+		ui.div { color = "$text.tertiary", mb = "$space.1", Icon { name = icon, size = 24 } },
+		ui.text { title, literal = true, text_size = "$font.size.lg", weight = "$font.weight.medium", color = "$text.primary", align = "center", wrap = true, max_w = 420 },
+		ui.text { body, literal = true, text_size = "$font.size.md", color = "$text.secondary", align = "center", wrap = true, max_w = 420 },
+		if ways and #ways > 0 then ui.row(buttons) else nil,
+	}
+end
+
+-- Opening: nothing for a beat, then lines' shapes, breathing.
+local WIDTHS = { 0.42, 0.66, 0.58, 0.3, 0, 0.72, 0.5, 0.62, 0.38, 0, 0.55, 0.46, 0.7, 0.34 }
+local function loading(): Node
+	local bars: ContainerProps = { w_full = true, gap = "$space.2", p = "$space.4", opacity = 0 }
+	for i, w in WIDTHS do
+		table.insert(bars, ui.div {
+			h = 12,
+			w = if w > 0 then `{math.floor(w * 100)}%` else 0,
+			ml = if i % 3 == 0 then "$space.5" else 0,
+			rounded = "$radius.sm",
+			bg = "$zeron.secondary.bg",
+		})
+	end
+	bars.on_mount = function(el)
+		anime.animate(el, Motion.params({ opacity = { to = 1, duration = 240, delay = QUIET } }))
+	end
+	return ui.column(bars)
+end
+
+-- An image: fitted (never past its own size) or zoomed, over the checks.
+local function image_view(doc: Doc, zoom_label: State<string>, commands: { [string]: () -> () }): Node
+	local frame = ui.ref()
+	-- Its own size: from the doc, else measured from a copy laid out at it.
+	local natural = ui.use_state({ w = doc.width or 0, h = doc.height or 0 })
+	-- The view: its scale (nil while fitted) and where its middle sits from
+	-- the frame's middle.
+	local fitted = ui.use_state(true)
+	local view = { s = 1, x = 0, y = 0 }
+	local tick = ui.use_state(0)
+	local motion: any = nil
+	local function redraw()
+		tick:set(tick:peek() + 1)
+	end
+	local function fit_scale(): number
+		local nat = natural:peek()
+		local fw, fh = frame.width or 0, frame.height or 0
+		if nat.w <= 0 or nat.h <= 0 or fw <= 0 or fh <= 0 then
+			return 1
+		end
+		return math.min(1, (fw - 48) / nat.w, (fh - 48) / nat.h)
+	end
+	local function say_zoom()
+		zoom_label:set(`{math.floor(view.s * 100 + 0.5)}%`)
+	end
+	-- Keeps the image from leaving the frame: smaller than it, centred;
+	-- larger, its edges never come inside the frame's.
+	local function clamp_view()
+		local nat = natural:peek()
+		local fw, fh = frame.width or 0, frame.height or 0
+		local iw, ih = nat.w * view.s, nat.h * view.s
+		local mx = math.max(0, (iw - fw) / 2)
+		local my = math.max(0, (ih - fh) / 2)
+		view.x = math.clamp(view.x, -mx, mx)
+		view.y = math.clamp(view.y, -my, my)
+	end
+	-- Where a zoom easing now ends, while one does.
+	local heading: number? = nil
+	-- To scale `s`, keeping the point at (px, py) from the frame's middle
+	-- where it is; `animate` eases there.
+	local function zoom_to(s: number, px: number?, py: number?, animate: boolean?)
+		s = math.clamp(s, MIN_ZOOM, MAX_ZOOM)
+		local ax, ay = px or 0, py or 0
+		local k = s / view.s
+		local target = { s = s, x = ax - (ax - view.x) * k, y = ay - (ay - view.y) * k }
+		if motion then
+			motion:cancel()
+			motion = nil
+		end
+		heading = nil
+		if animate then
+			local from = { s = view.s, x = view.x, y = view.y }
+			local probe = { s = view.s, x = view.x, y = view.y }
+			view.s, view.x, view.y = target.s, target.x, target.y
+			clamp_view()
+			local to = { s = view.s, x = view.x, y = view.y }
+			view.s, view.x, view.y = from.s, from.x, from.y
+			local params: TableParams = {
+				s = to.s,
+				x = to.x,
+				y = to.y,
+				duration = Motion.SNAPPY.zoom,
+				ease = Motion.SNAPPY.ease,
+				onUpdate = function()
+					view.s, view.x, view.y = probe.s, probe.x, probe.y
+					redraw()
+				end,
+				onComplete = function()
+					heading = nil
+				end,
+			}
+			heading = to.s
+			motion = anime.animate(probe, Motion.params(params))
+			view.s = to.s
+			say_zoom()
+			view.s = from.s
+		else
+			view.s, view.x, view.y = target.s, target.x, target.y
+			clamp_view()
+			redraw()
+			say_zoom()
+		end
+	end
+	local function fit(animate: boolean?)
+		fitted:set(true)
+		local s = fit_scale()
+		if animate then
+			zoom_to(s, 0, 0, true)
+			-- (Centred, as fitted is.)
+			view.x, view.y = 0, 0
+		else
+			view.s, view.x, view.y = s, 0, 0
+			redraw()
+			say_zoom()
+		end
+	end
+	local function step(dir: number)
+		fitted:set(false)
+		-- (From where a zoom on its way is going, not where it is midway:
+		-- quick presses each take a step, none repeated.)
+		local s = heading or view.s
+		local next_s = if dir > 0 then STEPS[#STEPS] else STEPS[1]
+		if dir > 0 then
+			for _, v in STEPS do
+				if v > s + 0.001 then
+					next_s = v
+					break
+				end
+			end
+		else
+			for i = #STEPS, 1, -1 do
+				if STEPS[i] < s - 0.001 then
+					next_s = STEPS[i]
+					break
+				end
+			end
+		end
+		zoom_to(next_s, 0, 0, true)
+	end
+	commands.zoom_in = function()
+		step(1)
+	end
+	commands.zoom_out = function()
+		step(-1)
+	end
+	commands.fit = function()
+		fit(true)
+	end
+	commands.actual = function()
+		fitted:set(false)
+		zoom_to(1, 0, 0, true)
+	end
+	commands.toggle = function()
+		if fitted:peek() then
+			commands.actual()
+		else
+			fit(true)
+		end
+	end
+	-- Laid out (or the frame resized) while fitted: fitted again.
+	local function relayout()
+		if fitted:peek() then
+			fit(false)
+		else
+			clamp_view()
+			redraw()
+		end
+	end
+
+	local function box(): (number, number, number, number)
+		tick:get()
+		natural:get()
+		local nat = natural:peek()
+		local fw, fh = frame.width or 0, frame.height or 0
+		local w, h = nat.w * view.s, nat.h * view.s
+		return (fw - w) / 2 + view.x, (fh - h) / 2 + view.y, w, h
+	end
+	local measure = if doc.width
+		then nil
+		else ui.image {
+			src = doc.image or "",
+			absolute = true,
+			left = 0,
+			top = 0,
+			opacity = 0,
+			pointer_events = "none",
+			on_resize = function(size)
+				if size.w > 0 and size.h > 0 then
+					natural:set({ w = size.w, h = size.h })
+					ui.after(0, relayout)
+				end
+			end,
+		}
+	return ui.div {
+		ref = frame,
+		w_full = true,
+		h_full = true,
+		relative = true,
+		overflow = "hidden",
+		focusable = true,
+		label = locale.t("ds.file_viewer.image_named", { name = base_name(doc.path) }),
+		focus = { border = 0 },
+		cursor = function(): Cursor
+			tick:get()
+			local nat = natural:get()
+			local over = nat.w * view.s > (frame.width or 0) or nat.h * view.s > (frame.height or 0)
+			return if over then "grab" else "default"
+		end,
+		on_resize = function()
+			relayout()
+		end,
+		on_mount = function()
+			ui.after(0, relayout)
+		end,
+		on_press = function(e)
+			if e.clicks == 2 then
+				local px = e.local_x - (frame.width or 0) / 2
+				local py = e.local_y - (frame.height or 0) / 2
+				if fitted:peek() then
+					fitted:set(false)
+					zoom_to(1, px, py, true)
+				else
+					fit(true)
+				end
+			end
+		end,
+		on_wheel = function(e): boolean?
+			if e.cmd or e.ctrl then
+				fitted:set(false)
+				local px = e.local_x - (frame.width or 0) / 2
+				local py = e.local_y - (frame.height or 0) / 2
+				zoom_to(view.s * math.exp(-e.dy * 0.01), px, py)
+				return true
+			end
+			view.x -= e.dx
+			view.y -= e.dy
+			clamp_view()
+			redraw()
+			return true
+		end,
+		on_pinch = function(e): boolean?
+			fitted:set(false)
+			local px = e.local_x - (frame.width or 0) / 2
+			local py = e.local_y - (frame.height or 0) / 2
+			zoom_to(view.s * (1 + e.scale), px, py)
+			return true
+		end,
+		on_key = function(e): boolean?
+			if not e.cmd then
+				return nil
+			end
+			if e.key == "=" or e.key == "+" then
+				commands.zoom_in()
+			elseif e.key == "-" then
+				commands.zoom_out()
+			elseif e.key == "0" then
+				commands.fit()
+			elseif e.key == "1" then
+				commands.actual()
+			else
+				return nil
+			end
+			return true
+		end,
+		measure,
+		-- The checks, under the image's box (only the part in the frame).
+		ui.canvas {
+			absolute = true,
+			left = 0,
+			top = 0,
+			w_full = true,
+			h_full = true,
+			pointer_events = "none",
+			draw = function(c, fw, fh)
+				local x, y, w, h = box()
+				local x0, y0 = math.max(0, x), math.max(0, y)
+				local x1, y1 = math.min(fw, x + w), math.min(fh, y + h)
+				if x1 <= x0 or y1 <= y0 then
+					return
+				end
+				local i0 = math.floor((x0 - x) / CHECK)
+				local j0 = math.floor((y0 - y) / CHECK)
+				local j = j0
+				while y + j * CHECK < y1 do
+					local i = i0
+					if (i + j) % 2 == 1 then
+						i += 1
+					end
+					local cy = y + j * CHECK
+					while x + i * CHECK < x1 do
+						local cx = x + i * CHECK
+						local l, t = math.max(cx, x0), math.max(cy, y0)
+						local r, b = math.min(cx + CHECK, x1), math.min(cy + CHECK, y1)
+						if r > l and b > t then
+							c:rect(l, t, r - l, b - t, "$zeron.files.checker")
+						end
+						i += 2
+					end
+					j += 1
+				end
+			end,
+		},
+		ui.image {
+			src = doc.image or "",
+			label = base_name(doc.path),
+			absolute = true,
+			-- (Its box is its own shape, zoomed; contained, never stretched.)
+			fit = "contain",
+			left = function(): number
+				local x = box()
+				return x
+			end,
+			top = function(): number
+				local _, y = box()
+				return y
+			end,
+			w = function(): number
+				local _, _, w = box()
+				return math.max(1, w)
+			end,
+			h = function(): number
+				local _, _, _, h = box()
+				return math.max(1, h)
+			end,
+		},
+	}
+end
+
+local function component(props: Props): Node
+	local doc_of = props.doc
+	local function doc(): Doc?
+		if type(doc_of) == "function" then
+			return doc_of()
+		end
+		return (doc_of :: State<Doc?>):get()
+	end
+	local function doc_peek(): Doc?
+		if type(doc_of) == "function" then
+			return doc_of()
+		end
+		return (doc_of :: State<Doc?>):peek()
+	end
+	local find_open = ui.use_state(false)
+	local wrap = ui.use_state(if props.wrap_default then props.wrap_default() else false)
+	-- (The setting changing: wrapping follows it; the toggle's choice stays
+	-- until then.)
+	if props.wrap_default then
+		local default = props.wrap_default
+		local said = default()
+		ui.effect(function()
+			local now = default()
+			if now ~= said then
+				said = now
+				wrap:set(now)
+			end
+		end)
+	end
+	local rendered: State<boolean> = ui.use_state(true)
+	local zoom_label = ui.use_state("100%")
+	local copied = ui.use_state(false)
+	local copied_v = 0
+	local image_commands: { [string]: () -> () } = {}
+	-- What the editor shows; what was last read or saved; whether they
+	-- differ; and whether the file moved on disk under them.
+	local text = ui.use_state("")
+	local base = ui.use_state("")
+	local dirty = ui.use_state(false)
+	local stale = ui.use_state(false)
+	local readonly = props.readonly == true or props.on_save == nil
+	local editor_commands: { [string]: () -> () } = {}
+	-- Edits kept while another file is looked at: by path, unsaved.
+	-- (The caller's, with `drafts`: kept when the viewer is made again, for
+	-- another folder and back.)
+	type Draft = { text: string, base: string }
+	local own_drafts: { [string]: Draft } = {}
+	local kept_drafts = props.drafts
+	local function draft_of(path: string): Draft?
+		if kept_drafts then
+			return (kept_drafts:peek() :: any)[path]
+		end
+		return own_drafts[path]
+	end
+	local function keep_draft(path: string, d: Draft?)
+		if kept_drafts then
+			kept_drafts:set_key(path, d)
+		else
+			own_drafts[path] = d
+		end
+	end
+	local opened: string? = nil
+	local focus_ref = ui.ref()
+	-- How wide the pane is, for what fits in the header.
+	local bar = ui.ref()
+	local function room(): number
+		return bar.width or ROOM_ALL
+	end
+
+	-- What it is now: its kind, from its state and its name.
+	local function kind(): string
+		local d = doc()
+		if not d then
+			return "none"
+		end
+		if d.state ~= "ready" then
+			return d.state
+		end
+		if d.image then
+			return "image"
+		end
+		if is_markdown(d.path) then
+			return "markdown"
+		end
+		return "code"
+	end
+	-- The editor's text follows the doc. Another file: what was typed here
+	-- is kept, and that file's own comes back. The same file read again: it
+	-- follows, unless there are edits to lose.
+	ui.effect(function()
+		local d = doc()
+		local path = if d then d.path else nil
+		local t = if d and d.state == "ready" then d.text or "" else ""
+		if path ~= opened then
+			if opened and dirty:peek() then
+				keep_draft(opened, { text = text:peek(), base = base:peek() })
+			end
+			opened = path
+			local draft = if path then draft_of(path) else nil
+			if path then
+				keep_draft(path, nil)
+			end
+			ui.batch(function()
+				base:set(if draft then draft.base else t)
+				text:set(if draft then draft.text else t)
+				-- (Edits kept from before, the file since changed on disk:
+				-- which to keep.)
+				-- (Deleted on disk is its own question, not this one.)
+				stale:set(draft ~= nil and d ~= nil and d.state == "ready" and not d.deleted and draft.base ~= t)
+			end)
+		elseif d and d.deleted then
+			-- (Gone from disk: what's typed stays, all of it unsaved now.)
+			if base:peek() ~= "" then
+				base:set("")
+			end
+		elseif d and d.state == "ready" and t ~= base:peek() then
+			if dirty:peek() or d.conflict then
+				stale:set(true)
+			else
+				ui.batch(function()
+					base:set(t)
+					text:set(t)
+				end)
+			end
+		end
+	end)
+	ui.effect(function()
+		local on = dirty:get()
+		if props.on_dirty and opened then
+			props.on_dirty(opened, on)
+		end
+	end)
+	-- Edits kept for when it's made again (the screen reloaded, another
+	-- folder and back): a beat after typing pauses, and as it goes. So a
+	-- reload never loses more than the last moment's, and usually nothing.
+	if kept_drafts then
+		local function stash()
+			if not opened then
+				return
+			end
+			-- (Asked which to keep, the edits are kept too: a save that found
+			-- the file changed left them unsaved, if not "dirty".)
+			if dirty:peek() or stale:peek() then
+				keep_draft(opened, { text = text:peek(), base = base:peek() })
+			elseif draft_of(opened) then
+				keep_draft(opened, nil)
+			end
+		end
+		ui.effect(function()
+			-- (Its length, tracked without copying the text.)
+			text:len()
+			-- Clean again (saved, reloaded): its draft goes at once, so a
+			-- stale one can't come back.
+			if not dirty:get() and not stale:get() then
+				if opened and draft_of(opened) then
+					keep_draft(opened, nil)
+				end
+				return
+			end
+			-- (A timer this run owns: the next run, a key later, ends it and
+			-- starts its own, so this is kept once typing pauses.)
+			ui.after(300, stash)
+		end)
+		ui.on_cleanup(stash)
+		-- A draft that arrives once the file is open (the viewer it was typed
+		-- in, made again just now, kept it as it went): taken up.
+		ui.effect(function()
+			local all = (kept_drafts :: any):get()
+			-- (And as the file comes in: a draft that came while it loaded.)
+			local now = doc()
+			local path = opened
+			local d = if path then all[path] else nil
+			if not d or dirty:peek() then
+				return
+			end
+			if not now or now.path ~= path or now.state ~= "ready" then
+				return
+			end
+			ui.batch(function()
+				base:set(d.base)
+				text:set(d.text)
+				stale:set(not now.deleted and d.base ~= (now.text or ""))
+			end)
+		end)
+	end
+	local function disk(): string
+		local d = doc_peek()
+		return if d then d.text or "" else ""
+	end
+
+	local function copy_path()
+		local d = doc_peek()
+		if not d then
+			return
+		end
+		ui.clipboard.write(d.absolute or d.path)
+		copied_v += 1
+		local v = copied_v
+		copied:set(true)
+		ui.after(1400, function()
+			if copied_v == v then
+				copied:set(false)
+			end
+		end)
+	end
+
+	-- The folders it is in: the project first, each a click away from the
+	-- tree, a slash between them (and after the last, with `trail`, where a
+	-- name follows on the same line). Too long on a line with the name, they
+	-- give way first (`shrink`, against the name's 1) and fade out at their
+	-- end before it; alone, they keep their end and fade at their start, so
+	-- the folder it is in always reads.
+	-- `size` is their type: the name's beside it, a step down under it.
+	-- (`path`: the open file's, read as it changes: each folder's crumb is
+	-- its own while the files opened share it.)
+	type Crumb = { label: string, folder: string, last: boolean }
+	local function folders(path: () -> string, size: string, trail: boolean?, shrink: number?): Node
+		-- A crumb's height: its line, with a touch of wash round it.
+		local tall = if size == "$font.size.md" then 20 else 16
+		local crumbs = ui.computed(function(): { Crumb }
+			local segs: { string } = {}
+			for seg in string.gmatch(path(), "[^/]+") do
+				table.insert(segs, seg)
+			end
+			local out: { Crumb } = {}
+			if props.root then
+				table.insert(out, { label = props.root, folder = "", last = #segs <= 1 })
+			end
+			local acc = ""
+			for i = 1, #segs - 1 do
+				acc = if acc == "" then segs[i] else acc .. "/" .. segs[i]
+				table.insert(out, { label = segs[i], folder = acc, last = i == #segs - 1 })
+			end
+			return out
+		end)
+		local function crumb(c: Crumb, _i: number, now: State<Crumb>): Node
+			return ui.row {
+				shrink = 0,
+				gap = 0,
+				items = "center",
+				ui.button {
+					label = locale.t("ds.file_viewer.show_in_tree", { name = c.label }),
+					h = tall,
+					px = "$zeron.space.hair",
+					py = 0,
+					shrink = 0,
+					rounded = "$radius.sm",
+					bg = "#00000000",
+					color = "$text.tertiary",
+					hover = { bg = "$hover", color = "$text.secondary" },
+					active = { bg = "$pressed", color = "$text.secondary" },
+					on_click = function()
+						if props.on_crumb then
+							props.on_crumb(c.folder)
+						end
+					end,
+					ui.text { c.label, literal = true, text_size = size },
+				},
+				-- A slash after it, but the last (unless a name follows).
+				ui.show(function(): boolean
+					return trail == true or not now:get().last
+				end, ui.text { "/", shrink = 0, text_size = size, color = "$text.disabled" }),
+			}
+		end
+		local row, clip = ui.ref(), ui.ref()
+		local function over(): boolean
+			return (row.width or 0) > (clip.width or 0) + 0.5
+		end
+		return ui.row {
+			ref = clip,
+			grow = if shrink then 0 else 1,
+			shrink = shrink or 1,
+			min_w = 0,
+			h = tall,
+			overflow = "hidden",
+			items = "center",
+			-- On a line with the name, the folders keep their start and fade
+			-- out at their end, just before the name, which stays whole
+			-- (zgx's own overflow test: it fades only while they run past).
+			-- Alone, they keep their end and fade at their start.
+			justify = if trail
+				then "start"
+				else function(): Justify
+					return if over() then "end" else "start"
+				end,
+			fade_x = if trail
+				then { 0, 24 }
+				else function()
+					return { if over() then 24 else 0, 0 }
+				end,
+			fade_overflow = if trail then true else nil,
+			ui.row {
+				ref = row,
+				shrink = 0,
+				gap = 0,
+				items = "center",
+				ui.each(crumbs, crumb, {
+					key = function(c: Crumb): string
+						return c.folder
+					end,
+					direction = "row",
+					items = "center",
+				}),
+			},
+		}
+	end
+	-- A dot after the name while it has unsaved changes.
+	local function unsaved(): Node
+		return ui.show(dirty, ui.div {
+			label = locale.t("ds.file_viewer.unsaved"),
+			w = 6,
+			h = 6,
+			shrink = 0,
+			rounded = "$radius.full",
+			bg = "$accent",
+		})
+	end
+	-- Its git status: the tree's letter in the status's ink (the git pages'
+	-- file rows), its name a tooltip; what git ignores, said quietly.
+	local function status_mark(st: string): Node
+		if st == "ignored" then
+			return ui.text { locale.t("ds.file_viewer.status.ignored"), shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" }
+		end
+		return badge.FileStatus { status = st :: any }
+	end
+
+	-- What it is. `line`: its icon, the folders it is in, its name, the dot
+	-- if it is unsaved, its status: one line, the folders giving way first.
+	-- `stack`: the name over its place and status. `path`: its status letter
+	-- and the whole path in the code's face, as a git page's file card.
+	-- One header while a file is open, each part reading the file as it
+	-- stands: another file opened keeps it (the crumbs it shares with the
+	-- last stay put), a status a mark of its own kind.
+	local function title(): Node
+		local function path(): string
+			local d = doc()
+			return if d then d.path else ""
+		end
+		local function name(): string
+			return base_name(path())
+		end
+		local function status(): string?
+			local d = doc()
+			return if d then d.status else nil
+		end
+		local function nested(): boolean
+			return props.root ~= nil or string.find(path(), "/", 1, true) ~= nil
+		end
+		local head: Head = props.head or "line"
+		return ui.presence(function(): string?
+			return if doc() then "file" else nil
+		end, function(): Node
+			if head == "path" then
+				return ui.row {
+					w_full = true,
+					min_w = 0,
+					h_full = true,
+					gap = "$space.2",
+					items = "center",
+					ui.presence(function(): string?
+						local st = status()
+						return if st and st ~= "ignored" then st else nil
+					end, function(st: string): Node
+						return badge.FileStatus { status = st :: any }
+					end),
+					FadeText {
+						function(): string
+							return if props.root then `{props.root}/{path()}` else path()
+						end,
+						min_w = 0,
+						font = "$font.mono",
+						text_size = "$font.size.md",
+						color = "$text.primary",
+					},
+					unsaved(),
+				}
+			elseif head == "stack" then
+				return ui.row {
+					w_full = true,
+					min_w = 0,
+					h_full = true,
+					gap = "$space.2",
+					items = "center",
+					ui.div { shrink = 0, FileIcon { name = name, size = 16 } },
+					ui.column {
+						grow = 1,
+						min_w = 0,
+						justify = "center",
+						ui.row {
+							w_full = true,
+							min_w = 0,
+							gap = "$space.2",
+							items = "center",
+							FadeText {
+								name,
+								min_w = 0,
+								text_size = "$font.size.md",
+								weight = "$font.weight.medium",
+								color = "$text.primary",
+							},
+							unsaved(),
+						},
+						ui.show(
+							function(): boolean
+								return status() ~= nil or nested()
+							end,
+							ui.row {
+								w_full = true,
+								min_w = 0,
+								gap = "$space.1",
+								items = "center",
+								ui.show(nested, folders(path, "$font.size.xs", false, 8)),
+								ui.show(function(): boolean
+									return status() ~= nil and nested()
+								end, ui.text { "·", shrink = 0, text_size = "$font.size.xs", color = "$text.disabled" }),
+								ui.presence(status, function(st: string): Node
+									return ui.text {
+										if SAID[st] then locale.t(SAID[st]) else st,
+										shrink = 0,
+										text_size = "$font.size.xs",
+										color = if st == "ignored" then "$text.tertiary" else `$zeron.git.{st}`,
+									}
+								end),
+							}
+						),
+					},
+				}
+			end
+			-- The place and the name as one run, the name a crumb's step from
+			-- the last slash. Short of room, the folders give way (they fade
+			-- out at their end, before the name) and the name keeps its
+			-- width; only a name too long for the whole line fades at its end.
+			local run, words = ui.ref(), ui.ref()
+			local function over(): boolean
+				return (words.width or 0) > (run.width or 0) + 0.5
+			end
+			return ui.row {
+				w_full = true,
+				min_w = 0,
+				h_full = true,
+				gap = "$space.2",
+				items = "center",
+				ui.div { shrink = 0, FileIcon { name = name, size = 16 } },
+				ui.row {
+					ref = run,
+					min_w = 0,
+					shrink = 1,
+					gap = 0,
+					items = "center",
+					overflow = "hidden",
+					fade_x = function()
+						return { 0, if over() then 24 else 0 }
+					end,
+					ui.show(nested, folders(path, "$font.size.md", true, 8)),
+					ui.text {
+						name,
+						ref = words,
+						shrink = 0,
+						ml = function(): any
+							return if nested() then "$zeron.space.hair" else 0
+						end,
+						text_size = "$font.size.md",
+						weight = "$font.weight.medium",
+						color = "$text.primary",
+					},
+				},
+				unsaved(),
+				ui.presence(status, status_mark),
+			}
+		end, { grow = 1, min_w = 0, h_full = true })
+	end
+
+	local function shows(kinds: { string }): () -> boolean
+		return function(): boolean
+			return table.find(kinds, kind()) ~= nil
+		end
+	end
+	local function editing(): boolean
+		local k = kind()
+		return k == "code" or (k == "markdown" and not rendered:get())
+	end
+	local function zoom(name: string): () -> ()
+		return function()
+			if image_commands[name] then
+				image_commands[name]()
+			end
+		end
+	end
+	local function on_path(run: ((string) -> ())?): (() -> ())?
+		if not run then
+			return nil
+		end
+		return function()
+			local d = doc_peek()
+			if d then
+				run(d.absolute or d.path)
+			end
+		end
+	end
+	local reveal_file = on_path(props.on_reveal)
+	local open_file = on_path(props.on_open_editor)
+	local function openable(): boolean
+		return props.openable == nil or props.openable()
+	end
+	local function and_openable(f: () -> boolean): () -> boolean
+		return function(): boolean
+			return openable() and f()
+		end
+	end
+	local function save()
+		if editor_commands.save then
+			editor_commands.save()
+		end
+	end
+	-- Autosave: a moment after the typing stops, the edits saved as ⌘S
+	-- would. Only for typing seen here: a viewer made again with unsaved
+	-- edits (a reload, a file come back to) waits for the next keystroke.
+	if props.autosave and not readonly then
+		local delay_of = props.autosave
+		local function path_now(): string?
+			local d = doc()
+			return if d then d.path else nil
+		end
+		local typed, typed_in = text:peek(), path_now()
+		local pending: (() -> ())? = nil
+		ui.effect(function()
+			local now = text:get()
+			local here = path_now()
+			local ms = delay_of()
+			if pending then
+				pending()
+				pending = nil
+			end
+			-- (Another file opened is its text arriving, not typing.)
+			if here ~= typed_in or now == typed then
+				typed, typed_in = now, here
+				return
+			end
+			typed = now
+			if ms then
+				pending = ui.after(ms, function()
+					pending = nil
+					if dirty:peek() and not stale:peek() then
+						save()
+					end
+				end)
+			end
+		end)
+	end
+	local function zoom_controls(): Node
+		return ui.row {
+			gap = "$zeron.space.hair",
+			items = "center",
+			ui.show(function(): boolean
+				return room() >= ROOM_SWITCH
+			end, action("ds.file_viewer.zoom_out", "minus", zoom("zoom_out"), "cmd+-")),
+			-- Its level, as an icon button's text: wider, the same states.
+			IconButton {
+				label = locale.t("ds.file_viewer.fit_or_actual"),
+				tooltip = locale.s("ds.file_viewer.fit_or_actual_tip"),
+				size = "lg",
+				w = 52,
+				on_click = zoom("toggle"),
+				ui.text { zoom_label, text_size = "$font.size.sm", tabular = true },
+			},
+			ui.show(function(): boolean
+				return room() >= ROOM_SWITCH
+			end, action("ds.file_viewer.zoom_in", "plus", zoom("zoom_in"), "cmd+=")),
+		}
+	end
+	-- Preview and Source: their words where there is room, else one glyph
+	-- for the way across.
+	local function source_switch(): Node
+		local either: IconButtonModule.Props = {
+			label = locale.t("ds.file_viewer.preview_or_source"),
+			tooltip = locale.s("ds.file_viewer.preview_or_source"),
+			icon = function(): Icon.Name
+				return if rendered:get() then "file-code" else "eye"
+			end,
+			size = "lg",
+			tone = "quiet",
+			on_click = function()
+				rendered:toggle()
+			end,
+		}
+		return ui.show(function(): boolean
+			return room() >= ROOM_SWITCH
+		end, Segmented {
+			value = rendered,
+			label = locale.t("ds.file_viewer.show") :: any,
+			options = {
+				{ value = true, label = locale.t("ds.file_viewer.preview") :: any },
+				{ value = false, label = locale.t("ds.file_viewer.source") :: any },
+			},
+		}, IconButton(either))
+	end
+
+	-- The menu: what isn't out in the header at this width. Its rows are all
+	-- made; each shows while it applies.
+	local menu_open = ui.use_state(false)
+	local menu_lit = ui.use_state(0)
+	local menu_els: { any } = {}
+	local menu_rows: { Node } = {}
+	-- (`label`: its name's message key, read as it's drawn.)
+	type Row = {
+		label: string,
+		icon: Icon.Name?,
+		keys: string?,
+		when: () -> boolean,
+		on_click: (() -> ())?,
+		checked: (() -> boolean)?,
+	}
+	local function row(r: Row)
+		local i = #menu_rows + 1
+		menu_rows[i] = ui.show(r.when, ui.menu_item(Menu.lights(Menu.look({
+			label = locale.t(r.label),
+			on_click = r.on_click,
+			if r.icon then Menu.glyph(r.icon) else Menu.glyph("check", "#00000000"),
+			FadeText { function(): string
+				return locale.s(r.label)
+			end, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
+			if r.checked
+				then ui.show(r.checked, ui.div { color = "$text.secondary", shrink = 0, Icon { name = "check", size = 14 } })
+				else nil,
+			if r.keys then Kbd { keys = r.keys, look = "plain", size = "md", tone = "quiet" } else nil,
+		}), i, menu_lit, menu_els)))
+	end
+	local function narrower(width: number, also: (() -> boolean)?): () -> boolean
+		return function(): boolean
+			return room() < width and (also == nil or also())
+		end
+	end
+	local function has_file(): boolean
+		return kind() ~= "none"
+	end
+	local function has_folds(): boolean
+		return editing()
+	end
+	row {
+		label = "ds.file_viewer.go_to_line",
+		keys = "ctrl+g",
+		when = editing,
+		on_click = function()
+			if editor_commands.go_to_line then
+				editor_commands.go_to_line()
+			end
+		end,
+	}
+	row {
+		label = "ds.file_viewer.wrap_lines",
+		icon = "wrap-text",
+		keys = "alt+z",
+		when = narrower(ROOM_TOOLS, editing),
+		checked = function(): boolean
+			return wrap:get()
+		end,
+		on_click = function()
+			wrap:toggle()
+		end,
+	}
+	row {
+		label = "ds.file_viewer.fold_all",
+		keys = "shift+alt+cmd+[",
+		when = has_folds,
+		on_click = function()
+			if editor_commands.fold_all then
+				editor_commands.fold_all()
+			end
+		end,
+	}
+	row {
+		label = "ds.file_viewer.unfold_all",
+		keys = "shift+alt+cmd+]",
+		when = has_folds,
+		on_click = function()
+			if editor_commands.unfold_all then
+				editor_commands.unfold_all()
+			end
+		end,
+	}
+	row { label = "ds.file_viewer.zoom_in", icon = "plus", keys = "cmd+=", when = narrower(ROOM_SWITCH, shows({ "image" })), on_click = zoom("zoom_in") }
+	row { label = "ds.file_viewer.zoom_out", icon = "minus", keys = "cmd+-", when = narrower(ROOM_SWITCH, shows({ "image" })), on_click = zoom("zoom_out") }
+	row { label = "ds.file_viewer.fit", keys = "cmd+0", when = shows({ "image" }), on_click = zoom("fit") }
+	row { label = "ds.file_viewer.actual_size", keys = "cmd+1", when = shows({ "image" }), on_click = zoom("actual") }
+	row { label = "ds.file_viewer.copy_path", icon = "copy", keys = "alt+cmd+c", when = narrower(ROOM_ALL, has_file), on_click = copy_path }
+	if reveal_file then
+		row { label = "ds.file_viewer.reveal", icon = "folder", keys = "alt+cmd+r", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = reveal_file }
+	end
+	if open_file then
+		row { label = "ds.file_viewer.open_in_editor", icon = "arrow-up-right", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = open_file }
+	end
+	-- What others add (plugins'), asked for each time the menu opens: kept
+	-- as words in a state (its rows keyed by them), their handlers here.
+	type Extra = { key: string, label: string?, heading: string? }
+	local extras = ui.use_state({} :: { Extra })
+	local extra_runs: { [string]: () -> () } = {}
+	if props.more_menu then
+		local more_menu = props.more_menu
+		ui.effect(function()
+			if not menu_open:get() then
+				return
+			end
+			local d = doc_peek()
+			local list: { Extra } = {}
+			local runs: { [string]: () -> () } = {}
+			if d then
+				for i, e in more_menu(d.path, "file") do
+					local key = `{i}\0{e.heading or e.label or ""}`
+					if e.heading then
+						table.insert(list, { key = key, heading = e.heading })
+					elseif e.label then
+						table.insert(list, { key = key, label = e.label })
+						runs[key] = e.on_select
+					end
+				end
+			end
+			extra_runs = runs
+			extras:set(list)
+		end)
+	end
+	local base_rows = #menu_rows
+	-- (As ds/menu lays a menu out: groups of rows, each inset evenly from
+	-- the panel's edge, a rule between them edge to edge. Plugins' rows a
+	-- group of their own, there only while there are any.)
+	local function has_extras(): boolean
+		return #extras:get() > 0
+	end
+	local own_group = Menu.Group(menu_rows :: any)
+	local extras_list = ui.each(extras, function(item: Extra, i: number): Node
+		if item.heading then
+			return Menu.Heading { item.heading }
+		end
+		local label = item.label or ""
+		return ui.menu_item(Menu.lights(Menu.look({
+			label = label,
+			on_click = function()
+				local run = extra_runs[item.key]
+				if run then
+					run()
+				end
+			end,
+			Menu.glyph("check", "#00000000"),
+			FadeText { label, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
+		}), base_rows + i, menu_lit, menu_els))
+	end, {
+		-- (Not keyed: each row's place, `i`, is built in (the keys' light),
+		-- so a row moved is a row built again. A few rows, at most.)
+		w_full = true,
+		gap = "$zeron.list.gap",
+	})
+	local menu_rows_and_more: { Node } = {
+		own_group,
+		ui.show(has_extras, Menu.Rule()),
+		ui.show(has_extras, Menu.Group { extras_list }),
+	}
+	local more = IconButton {
+		label = locale.t("common.more"),
+		tooltip = locale.s("common.more"),
+		icon = "more-horizontal",
+		size = "lg",
+		tone = "quiet",
+		tooltip_side = "bottom",
+		lit = function(): boolean
+			return menu_open:get()
+		end,
+		on_click = function()
+			menu_open:toggle()
+		end,
+	}
+
+	-- Room kept at the header's start for a control laid over it (a pane's
+	-- tree toggle): the header's own inset, or that if it is more.
+	local function lead(): number
+		local l = props.lead
+		return if type(l) == "function" then l() else (l or 0)
+	end
+	local header = ui.row {
+		id = "file-viewer-head",
+		ref = bar,
+		w_full = true,
+		h = head_height(props.head),
+		shrink = 0,
+		pl = function(): any
+			return ui.raw(math.max((ui.theme.get("space.3") :: number?) or 12, lead()), "past the room kept for the pane's control")
+		end,
+		pr = ui.raw((head_height(props.head) - 28) / 2, "a 28 control as far from the end as from the band's top and foot"),
+		gap = "$space.2",
+		items = "center",
+		border_sides = { 0, 0, 1, 0 },
+		border_color = "$border.subtle",
+		title(),
+		ui.row {
+			hook = if props.hooks then props.hooks.actions else nil,
+			shrink = 0,
+			gap = "$zeron.space.hair",
+			items = "center",
+			ui.show(function(): boolean
+				return dirty:get() and not readonly
+			end, ui.div {
+				mr = "$space.1",
+				Button { locale.t("common.save"), tone = "secondary", size = "sm", on_click = save, tooltip = tip("common.save", "cmd+s") },
+			}),
+			-- The editor's: Find, at any width (the one thing done most
+			-- here), and Wrap with room. Before Preview and Source, so going
+			-- from one to the other (these come and go with Source) never
+			-- moves the switch under the pointer.
+			ui.show(editing, ui.row {
+				gap = "$zeron.space.hair",
+				mr = function(): any
+					return if shows({ "markdown" })() then "$space.1" else 0
+				end,
+				toggle("ds.file_viewer.find", "search", find_open, "cmd+f"),
+				ui.show(function(): boolean
+					return room() >= ROOM_TOOLS
+				end, toggle("ds.file_viewer.wrap_lines", "wrap-text", wrap, "alt+z")),
+			}),
+			ui.show(shows({ "markdown" }), source_switch()),
+			ui.show(shows({ "image" }), zoom_controls()),
+			ui.show(function(): boolean
+				return has_file() and room() >= ROOM_ALL
+			end, ui.row {
+				gap = "$zeron.space.hair",
+				items = "center",
+				ui.div { w = 1, h = 16, mx = "$space.1", bg = "$border" },
+				action(
+					"ds.file_viewer.copy_path",
+					function(): Icon.Name
+						return if copied:get() then "check" else "copy"
+					end,
+					copy_path,
+					"alt+cmd+c"
+				),
+				if reveal_file then ui.show(openable, action("ds.file_viewer.reveal", "folder", reveal_file, "alt+cmd+r")) else nil,
+				if open_file then ui.show(openable, action("ds.file_viewer.open_in_editor", "arrow-up-right", open_file)) else nil,
+			}),
+			-- (The menu places its anchor, the ⋯ button.)
+			ui.show(has_file, ui.menu(Menu.panel {
+				open = menu_open,
+				anchor = more,
+				placement = { side = "bottom", align = "end", offset = 4 },
+				w = 264,
+				table.unpack(menu_rows_and_more),
+			})),
+		},
+	}
+
+	-- Its file deleted on disk under unsaved edits: save them (the file made
+	-- again) or let them go.
+	local deleted = ui.show(function(): boolean
+		local d = doc()
+		return d ~= nil and d.deleted == true
+	end, banner.Banner {
+		edge = true,
+		tone = "warning",
+		-- (A title alone, as the conflict's: a pane's width holds no more.)
+		title = function(): string
+			return locale.s("ds.file_viewer.deleted_on_disk")
+		end,
+		actions = {
+			{
+				label = locale.t("common.discard") :: any,
+				on_click = function()
+					local d = doc_peek()
+					if not d then
+						return
+					end
+					ui.batch(function()
+						base:set(text:peek())
+						stale:set(false)
+					end)
+					keep_draft(d.path, nil)
+					if props.on_discard then
+						props.on_discard(d.path)
+					end
+				end,
+			},
+			{
+				label = locale.t("common.save") :: any,
+				primary = true,
+				on_click = function()
+					if editor_commands.save then
+						editor_commands.save()
+					end
+				end,
+			},
+		},
+	})
+
+	-- Its file moved on disk under unsaved edits: which to keep.
+	local conflict = ui.show(stale, banner.Banner {
+		edge = true,
+		tone = "warning",
+		title = function(): string
+			return locale.s("ds.file_viewer.changed_on_disk")
+		end,
+		actions = {
+			{
+				label = locale.t("ds.file_viewer.keep_mine") :: any,
+				on_click = function()
+					base:set(disk())
+					stale:set(false)
+				end,
+			},
+			{
+				label = locale.t("common.reload") :: any,
+				primary = true,
+				on_click = function()
+					local t = disk()
+					ui.batch(function()
+						base:set(t)
+						text:set(t)
+						stale:set(false)
+					end)
+				end,
+			},
+		},
+	})
+
+	-- The code, in the editor.
+	local function code(language: string?, path: string): Node
+		return CodeEditor {
+			value = text,
+			saved = base,
+			dirty = dirty,
+			commands = editor_commands,
+			language = language,
+			readonly = readonly,
+			wrap = wrap,
+			find_open = find_open,
+			status = true,
+			blocks = props.blocks,
+			block_view = props.block_view,
+			on_add_block = props.on_add_block,
+			on_block_moved = props.on_block_moved,
+			on_save = function(t: string)
+				if props.on_save then
+					props.on_save(path, t)
+				end
+			end,
+			place = if props.places
+				then {
+					get = function(): CodeEditor.Spot?
+						return ((props.places :: any):peek() :: any)[path]
+					end,
+					set = function(spot: CodeEditor.Spot)
+						(props.places :: any):set_key(path, spot)
+					end,
+				}
+				else nil,
+			label = base_name(path),
+			text_size = if props.code_size then props.code_size() else nil,
+			reveal = props.reveal_line,
+			escape_hint = props.escape_hint,
+			w_full = true,
+			h_full = true,
+		}
+	end
+	local body = ui.presence(function(): string
+		local d = doc()
+		-- (Built again for each file, as its kind changes, and at another
+		-- code size.)
+		local size = if props.code_size then props.code_size() else nil
+		return if d then `{kind()}\0{d.path}\0{size or ""}` else "none"
+	end, function(key: string): Node
+		local d = doc_peek()
+		local k = kind()
+		if k == "none" or not d then
+			return ui.column {
+				w_full = true,
+				h_full = true,
+				items = "center",
+				justify = "center",
+				gap = "$space.3",
+				ui.text { locale.t("ds.file_viewer.choose"), text_size = "$font.size.md", color = "$text.tertiary" },
+				ui.row {
+					gap = "$space.4",
+					ui.row { gap = "$space.1", items = "center", Kbd { text = "/" }, ui.text { locale.t("ds.file_viewer.hint_filter"), text_size = "$font.size.sm", color = "$text.tertiary" } },
+					ui.row { gap = "$space.1", items = "center", Kbd { keys = "up" }, Kbd { keys = "down" }, ui.text { locale.t("ds.file_viewer.hint_move"), text_size = "$font.size.sm", color = "$text.tertiary" } },
+					ui.row { gap = "$space.1", items = "center", Kbd { keys = "enter" }, ui.text { locale.t("ds.file_viewer.hint_open"), text_size = "$font.size.sm", color = "$text.tertiary" } },
+				},
+			}
+		end
+		local doc_: Doc = d
+		local name = base_name(doc_.path)
+		if k == "loading" then
+			return loading()
+		elseif k == "binary" then
+			return notice(
+				"file-code",
+				function(): string
+					return locale.s("ds.file_viewer.binary.title", { name = name })
+				end,
+				function(): string
+					return if doc_.size
+						then locale.s("ds.file_viewer.binary.body_size", { size = bytes(doc_.size) })
+						else locale.s("ds.file_viewer.binary.body")
+				end,
+				{
+					if props.on_open_default and openable()
+						then { label = locale.t("ds.file_viewer.binary.open_default"), primary = true, on_click = function()
+							(props.on_open_default :: (string) -> ())(doc_.absolute or doc_.path)
+						end }
+						else nil :: any,
+					if props.on_reveal and openable()
+						then { label = locale.t("ds.file_viewer.reveal"), on_click = function()
+							(props.on_reveal :: (string) -> ())(doc_.absolute or doc_.path)
+						end }
+						else nil :: any,
+				}
+			)
+		elseif k == "large" then
+			return notice(
+				"info-circle",
+				function(): string
+					return locale.s("ds.file_viewer.large.title", { name = name })
+				end,
+				function(): string
+					return locale.s("ds.file_viewer.large.body", { size = bytes(doc_.size), limit = bytes(props.limit or 8 * 1024 * 1024) })
+				end,
+				{
+					if props.on_open_editor and openable()
+						then { label = locale.t("ds.file_viewer.open_in_editor"), primary = true, on_click = function()
+							(props.on_open_editor :: (string) -> ())(doc_.absolute or doc_.path)
+						end }
+						else nil :: any,
+				}
+			)
+		elseif k == "gone" then
+			return notice(
+				"trash-bin-minimalistic",
+				function(): string
+					return locale.s("ds.file_viewer.gone.title", { name = name })
+				end,
+				function(): string
+					return locale.s("ds.file_viewer.gone.body")
+				end
+			)
+		elseif k == "error" then
+			return notice(
+				"danger-triangle",
+				function(): string
+					return locale.s("ds.file_viewer.error.title", { name = name })
+				end,
+				function(): string
+					return doc_.error or locale.s("ds.file_viewer.error.body")
+				end,
+				{
+					if props.on_retry
+						then { label = locale.t("common.try_again"), on_click = function()
+							(props.on_retry :: (string) -> ())(doc_.path)
+						end }
+						else nil :: any,
+				}
+			)
+		elseif k == "image" then
+			return image_view(doc_, zoom_label, image_commands)
+		end
+		local language = Syntax.language(doc_.path)
+		if readonly and (doc_.text or "") == "" then
+			return notice("document", function(): string
+				return locale.s("ds.file_viewer.empty.title", { name = name })
+			end, function(): string
+				return locale.s("ds.file_viewer.empty.body")
+			end)
+		end
+		if k == "markdown" then
+			return ui.presence(rendered, function(on: boolean): Node
+				if on then
+					return SelectionMenu { w_full = true, h_full = true, ui.scroll {
+						w_full = true,
+						h_full = true,
+						scrollbar = true,
+						items = "center",
+						ui.column {
+							w_full = true,
+							-- (A theme number: max_w takes points.)
+							max_w = ui.theme.get("zeron.prose.measure") :: number?,
+							px = "$space.6",
+							py = "$space.5",
+							Markdown {
+								text = function(): string
+									return text:get()
+								end,
+								image = if props.picture
+									then function(src: string): string?
+										return (props.picture :: any)(doc_.path, src)
+									end
+									else nil,
+								open = if props.on_link
+									then function(target: string)
+										(props.on_link :: any)(doc_.path, target)
+									end
+									else nil,
+								-- A task's box: the text's own `[ ]` ticked, an edit
+								-- like any (saved as one is). Not in a file that
+								-- can't be saved.
+								task = if readonly
+									then nil
+									else function(k: number, done: boolean)
+										text:set(tick_task(text:peek(), k, done))
+									end,
+							},
+						},
+					} }
+				end
+				return code("markdown", doc_.path)
+			end, {
+				w_full = true,
+				h_full = true,
+				enter = Motion.transition({ opacity = { 0, 1 }, duration = 140 }),
+				exit = Motion.transition({ opacity = 0, duration = 80 }),
+				mode = "wait",
+			})
+		end
+		return code(language, doc_.path)
+	end, {
+		w_full = true,
+		grow = 1,
+		h = 0,
+		enter = Motion.transition({ opacity = { 0, 1 }, duration = 120 }),
+		exit = Motion.transition({ opacity = 0, duration = 60 }),
+		mode = "wait",
+	})
+
+	-- The foot: what it is, quietly; and the keys that matter here.
+	local foot = ui.row {
+		w_full = true,
+		h = FOOT,
+		shrink = 0,
+		px = "$space.3",
+		gap = "$space.3",
+		items = "center",
+		border_sides = { 1, 0, 0, 0 },
+		border_color = "$border.subtle",
+		ui.text {
+			function(): string
+				local d = doc()
+				local k = kind()
+				if not d then
+					return ""
+				end
+				local parts: { string } = {}
+				if k == "image" then
+					zoom_label:get()
+					if d.width and d.height then
+						table.insert(parts, `{d.width} × {d.height}`)
+					end
+					table.insert(parts, string.upper(ext(d.path)))
+				elseif k == "code" or k == "markdown" then
+					local lang = Syntax.name(Syntax.language(d.path))
+					if lang ~= "" then
+						table.insert(parts, lang)
+					end
+					local n = lines_in(d.text or "")
+					table.insert(parts, locale.s("ds.file_viewer.lines", { n = n }))
+				end
+				if d.size then
+					table.insert(parts, bytes(d.size))
+				end
+				return table.concat(parts, "  ·  ")
+			end,
+			literal = true,
+			grow = 1,
+			text_size = "$font.size.xs",
+			color = "$text.tertiary",
+			tabular = true,
+		},
+		ui.show(function(): boolean
+			return kind() == "image" and room() >= ROOM_SWITCH
+		end, ui.text { locale.t("ds.file_viewer.toggle_fit"), text_size = "$font.size.xs", color = "$text.tertiary" }),
+	}
+
+	local box: { [any]: any } = {}
+	for k, v in props do
+		if k ~= "doc" and k ~= "root" and k ~= "limit" and k ~= "readonly" and k ~= "blocks" and k ~= "block_view" and k ~= "head" and k ~= "lead" and k ~= "hooks" and k ~= "drafts" and k ~= "places" and k ~= "openable" and k ~= "more_menu" and k ~= "wrap_default" and k ~= "autosave" and k ~= "code_size" and k ~= "picture" and k ~= "reveal_line" and k ~= "escape_hint" and string.sub(tostring(k), 1, 3) ~= "on_" and k ~= "children" then
+			box[k] = v
+		end
+	end
+	box.ref = focus_ref
+	box[#box + 1] = header
+	box[#box + 1] = deleted
+	box[#box + 1] = conflict
+	box[#box + 1] = body
+	box[#box + 1] = ui.show(function(): boolean
+		local k = kind()
+		return k == "image" or (k == "markdown" and rendered:get())
+	end, foot)
+	return ui.column(box)
+end
+
+return ui.component(component)
+]],
+		["apps/zgx/ui/ds/files_pane.luau"] = [[
+-- A project's files and the one they show, as one pane: Zeron's files
+-- panel beside its editor (crates/ui/src/shell/files_panel.rs), here one
+-- surface. The tree at the left, the file beside it, and one band across
+-- the top of both: the tree's filter and tools in its first part, the
+-- file's name and actions in the rest, one hairline under the whole of it,
+-- the tree's divider starting under that; so the pane reads as one thing,
+-- not two glued together.
+--
+-- The tree hides and shows: a toggle at the band's start (the sidebar's
+-- glyph, its panel narrowing as the tree goes), ⇧⌘E while the pane has
+-- focus (an app binds it everywhere with `ui.command` and `commands.toggle`),
+-- or `shown` set from outside. The toggle never moves: it stands at the
+-- pane's edge, over the tree's head while the tree shows and over the
+-- file's while it doesn't, and the file's name slides to meet it. Hiding
+-- slides the tree away whole under the pane's edge, its ink going first,
+-- the file taking the room as it goes (the sidebar's motion); showing is
+-- the same back. `shown` is the caller's, so it can be remembered.
+--
+-- A pane too narrow to hold both (less than a file's least width beside
+-- the tree: Zeron's narrowest pane, 360) hides the tree; shown there, it
+-- floats over the file instead: a panel of the menus' glass (ds/glass),
+-- one inset in from the pane's start, the band and its foot, its corner
+-- the radius scale's and all in it concentric (FileTree's `float`). It
+-- slides in from the start, and goes as a file is picked, the toggle
+-- pressed, the file clicked or Esc.
+--
+-- `FilesPane { shown = state, tree = { FileTree's props }, viewer = { FileViewer's props }, head = "line" }`.
+
+local FileTree = require("@self/file_tree")
+local FileViewer = require("@self/file_viewer")
+local SidebarIcon = require("@self/sidebar_icon")
+local IconButton = require("@self/icon_button").IconButton
+local glass = require("@self/glass")
+local motion = require("@self/motion")
+local locale = require("@self/locale")
+
+export type Props = {
+	-- Whether the tree shows beside the file (the caller's, remembered).
+	shown: State<boolean>,
+	tree: FileTree.Props,
+	viewer: FileViewer.Props,
+	-- The file's header shape (ds/file_viewer): one line by default.
+	head: FileViewer.Head?,
+	-- The tree's width beside the file (the theme's).
+	width: number?,
+	-- The pane's last width and whether the drawer is out, if the caller
+	-- keeps them: a pane made again starts exactly as it was.
+	room: State<number>?,
+	drawer: State<boolean>?,
+	-- Whether the tree has room beside the file, as the window's layout
+	-- says (an app's fit, as Zeron's Files column): not docked, it floats.
+	-- Not given, the pane decides by its own width (below).
+	docked: (() -> boolean)?,
+	-- Filled with `toggle`, for a command bound outside (it knows which way
+	-- the tree shows here: beside the file, or over it).
+	commands: { [string]: () -> () }?,
+	[any]: any,
+}
+
+local OWN = { docked = true, shown = true, tree = true, viewer = true, head = true, width = true, commands = true, room = true, drawer = true, children = true }
+
+-- How the tree moves: the sidebar's slide, and its ink a beat quicker.
+local SLIDE = { duration = 260, ease = "out(3)" }
+local INK = { duration = 160 }
+-- The keys that hide and show it.
+local KEYS = "cmd+shift+e"
+
+local function num(token: string, fallback: number): number
+	return (ui.theme.get(token) :: number?) or fallback
+end
+
+local M = {}
+M.keys = KEYS
+
+local made = ui.component(function(props: Props): Node
+	local shown = props.shown
+	local tree_w = props.width or num("zeron.files.tree", 288)
+	local view_min = num("zeron.files.view", 360)
+	local head_h = num(if props.head == "stack" then "zeron.files.stack" else "zeron.files.head", 40)
+	local square = num("zeron.icon_button.lg", 28)
+	local pad = num("space.2", 8)
+	-- Room the heads keep at their start: the inset, the toggle, a step.
+	local lead_w = pad + square + pad
+
+	-- How wide the pane is, and so whether it holds the tree beside a file.
+	-- (Kept by the caller, with whether the drawer is out, a pane made again
+	-- — a reload, a template — knows both on its first frame, so nothing
+	-- opens, closes or fades that was at rest.)
+	local room = props.room or ui.use_state(0)
+	-- (Computed: a resize moves `room` every frame, and what follows only
+	-- cares when the answer flips.)
+	local docked = props.docked
+	local narrow_c = ui.computed(function(): boolean
+		local r = room:get()
+		-- (The window's layout decides when it says.)
+		if docked then
+			return r > 0 and not docked()
+		end
+		return r > 0 and r - tree_w < view_min
+	end)
+	local function narrow(): boolean
+		return narrow_c:get()
+	end
+	-- Over the file (narrow), whether the tree is out.
+	local drawer = props.drawer or ui.use_state(false)
+	-- Whether the tree is out at all, either way.
+	local out_c = ui.computed(function(): boolean
+		return if narrow() then drawer:get() else shown:get()
+	end)
+	local function out(): boolean
+		return out_c:get()
+	end
+	-- How far out it is: its width beside the file, or how far the drawer
+	-- has come. Eased, once the pane has been measured (before that, set:
+	-- a pane opens with its tree where it was, not sliding there).
+	local far = ui.use_state(if out() then tree_w else 0)
+	local settled = false
+	local easing: any = nil
+	ui.effect(function()
+		local to = if out() then tree_w else 0
+		if easing then
+			easing:cancel()
+			easing = nil
+		end
+		if settled then
+			easing = anime.animate(far, motion.params({ value = to, duration = SLIDE.duration, ease = SLIDE.ease }))
+		else
+			far:set(to)
+		end
+	end)
+	-- The tree's room beside the file: its width while it's out there, none
+	-- over it. Eased as it comes and goes, on the user's toggle by the
+	-- tree's own slide; when the window's layout docks or floats it, on the
+	-- columns' motion (ds/motion), which the panel's edge rides too, so the
+	-- file beside it holds still as one makes the room the other gives up.
+	local function dock_target(): number
+		return if not narrow() and shown:get() then tree_w else 0
+	end
+	local dock_w = ui.use_state(dock_target())
+	local dock_easing: any = nil
+	local was_narrow = narrow()
+	ui.effect(function()
+		local to = dock_target()
+		local flipped = narrow() ~= was_narrow
+		was_narrow = narrow()
+		if dock_easing then
+			dock_easing:cancel()
+			dock_easing = nil
+		end
+		if not settled then
+			dock_w:set(to)
+		elseif flipped then
+			dock_easing = anime.animate(dock_w, motion.column(dock_w:peek(), to))
+		else
+			dock_easing = anime.animate(dock_w, motion.params({ value = to, duration = SLIDE.duration, ease = SLIDE.ease }))
+		end
+	end)
+	-- Leaving narrow closes the drawer (once measured: before, the pane's
+	-- width isn't known, and an open drawer is kept as it was).
+	ui.effect(function()
+		if room:peek() > 0 and not narrow() and drawer:peek() then
+			drawer:set(false)
+		end
+	end)
+	-- Its ink (and the toggle's glyph): on while it is out; the ink eased
+	-- once the pane has been measured, set before (as `far` is).
+	local lit = ui.use_state(out())
+	local ink = ui.use_state(if out() then 1 else 0)
+	local fading: any = nil
+	ui.effect(function()
+		local on = out()
+		lit:set(on)
+		if fading then
+			fading:cancel()
+			fading = nil
+		end
+		local to = if on then 1 else 0
+		if settled then
+			fading = anime.animate(ink, motion.params({ value = to, duration = INK.duration }))
+		else
+			ink:set(to)
+		end
+	end)
+	local function toggle()
+		if narrow() then
+			drawer:set(not drawer:peek())
+		else
+			shown:set(not shown:peek())
+		end
+	end
+	if props.commands then
+		props.commands.toggle = toggle
+	end
+
+	-- The tree's props, beside the file or floating over it.
+	local function tree_props_for(floating: boolean): FileTree.Props
+		local tp: FileTree.Props = table.clone(props.tree)
+		local on_open = tp.on_open
+		tp.on_open = function(path: string)
+			-- A file picked from the floating tree: it goes.
+			if narrow() then
+				drawer:set(false)
+			end
+			if on_open then
+				on_open(path)
+			end
+		end
+		if floating then
+			tp.float = true
+			tp.head = FileTree.float_head()
+			tp.lead = 0
+			tp.w_full = true
+		else
+			tp.head = head_h
+			tp.lead = lead_w
+			-- The toggle's room, in the tree's own points as it slides (its
+			-- right edge less where the tree's start is): the head is cut
+			-- there, so it never shows under the toggle. At rest that's left
+			-- of the head's field (`lead`), so nothing changes there.
+			tp.head_cut = function(): number
+				return pad + square - (dock_w:get() - tree_w)
+			end
+			tp.w = tree_w
+		end
+		tp.h_full = true
+		return tp
+	end
+	-- Beside the file: at its full width, slid under the pane's edge as far
+	-- as it is in.
+	local function beside(): Node
+		return ui.column {
+			id = "files-tree-beside",
+			absolute = true,
+			left = 0,
+			top = 0,
+			bottom = 0,
+			w = tree_w,
+			x = function(): number
+				return dock_w:get() - tree_w
+			end,
+			-- (Its ink goes as the user hides it; leaving for the floating
+			-- one, it slides away whole with its room.)
+			opacity = function(): number
+				return if narrow() then 1 else ink:get()
+			end,
+			-- (Gone, its ink is out and nothing in it can be touched.)
+			pointer_events = function(): PointerEvents
+				return if not narrow() and dock_w:get() > 0.5 then "auto" else "none"
+			end,
+			FileTree(tree_props_for(false)),
+			-- Its edge, from under the band (the band's hairline runs across
+			-- both heads).
+			ui.div { absolute = true, right = 0, top = head_h, bottom = 0, w = 1, bg = "$border.subtle" },
+		}
+	end
+	-- Over the file (narrow): a floating panel, one inset in from the pane's
+	-- start, the band and its foot (the shipping app's floating card's 12:
+	-- crates/ui/src/shell/session_info.rs), as wide as the tree beside a
+	-- file (or the pane less that inset either side). It comes as that card
+	-- does: fading in as it slides the last 12 points from the start.
+	local inset = num("space.3", 12)
+	local function float_w(): number
+		return math.max(0, math.min(tree_w, room:get() - 2 * inset))
+	end
+	local function floating(): Node
+		local panel: ContainerProps = {
+			id = "files-tree-float",
+			absolute = true,
+			-- (Points: an absolute box's insets don't take tokens; `inset` is
+			-- the theme's space.3.)
+			left = ui.raw(inset, "the floating panel's inset (space.3)"),
+			top = ui.raw(head_h + inset, "one inset under the band"),
+			bottom = ui.raw(inset, "the floating panel's inset (space.3)"),
+			w = float_w,
+			rounded = FileTree.FLOAT_CORNER,
+			overflow = "hidden",
+			x = function(): number
+				return -inset * (1 - far:get() / tree_w)
+			end,
+			opacity = function(): number
+				return far:get() / tree_w
+			end,
+			pointer_events = function(): PointerEvents
+				return if far:get() > 0.5 then "auto" else "none"
+			end,
+			FileTree(tree_props_for(true)),
+		}
+		glass.style(panel :: any, "menu")
+		return ui.column(panel)
+	end
+	-- (A real swap: the tree beside the file and the floating one are made
+	-- differently; what they show is the caller's, kept.)
+	-- (Beside while its room is still going: it slides away with it.)
+	local tree = ui.presence(function(): string
+		return if narrow() and dock_w:get() < 0.5 then "float" else "beside"
+	end, function(which: string): Node
+		return if which == "float" then floating() else beside()
+	end, { absolute = true, left = 0, top = 0, right = 0, bottom = 0, pointer_events = "none", z = 2 })
+
+	-- The file, beside the tree's room; as the tree goes, its header keeps
+	-- room for the toggle instead, so its name comes to meet it.
+	local viewer_props: FileViewer.Props = table.clone(props.viewer)
+	viewer_props.head = props.head
+	viewer_props.lead = function(): number
+		return math.max(0, lead_w - dock_w:get())
+	end
+	viewer_props.grow = 1
+	viewer_props.min_w = 0
+	viewer_props.h_full = true
+
+	-- The toggle, at the band's start, over whichever head is under it.
+	local toggle_button = ui.div {
+		absolute = true,
+		z = 3,
+		left = pad,
+		top = (head_h - square) / 2,
+		IconButton {
+			label = locale.t("ds.files_pane.toggle_tree"),
+			tooltip = locale.s("ds.files_pane.toggle_tree_tip", { keys = ui.shortcut_text(KEYS) }),
+			tooltip_side = "bottom",
+			size = "lg",
+			tone = "quiet",
+			on_click = toggle,
+			SidebarIcon { open = lit, size = 16 },
+		},
+	}
+	-- While it floats over the file, a click anywhere else closes it: on
+	-- the band over it, the file beside it, or the room under it. (Each
+	-- part a box of its own, so none lies under the panel.)
+	local function close_float()
+		drawer:set(false)
+	end
+	local catcher = ui.show(function(): boolean
+		return narrow() and drawer:get()
+	end, ui.div {
+		-- (Where a click closes the panel: nothing to read or reach.)
+		aria_hidden = true,
+		absolute = true,
+		z = 1,
+		left = 0,
+		right = 0,
+		top = 0,
+		bottom = 0,
+		pointer_events = "none",
+		ui.div {
+			id = "files-tree-dismiss-band",
+			absolute = true,
+			left = 0,
+			right = 0,
+			top = 0,
+			h = ui.raw(head_h + inset, "the band and the inset under it"),
+			pointer_events = "auto",
+			on_press = close_float,
+		},
+		ui.div {
+			id = "files-tree-dismiss",
+			label = locale.t("ds.files_pane.close_tree"),
+			absolute = true,
+			left = function(): any
+				return ui.raw(inset + float_w(), "past the floating tree")
+			end,
+			right = 0,
+			top = 0,
+			bottom = 0,
+			pointer_events = "auto",
+			on_press = close_float,
+		},
+	})
+
+	local box: { [any]: any } = {}
+	for k, v in props :: any do
+		if not OWN[k] then
+			box[k] = v
+		end
+	end
+	box.relative = true
+	box.overflow = "hidden"
+	box.on_resize = function(size: { w: number, h: number })
+		if room:peek() ~= size.w then
+			room:set(size.w)
+		end
+		if not settled then
+			ui.after(0, function()
+				settled = true
+			end)
+		end
+	end
+	box.on_key = function(e): boolean?
+		if e.cmd and e.shift and not e.alt and not e.ctrl and string.lower(e.key) == "e" then
+			toggle()
+			return true
+		end
+		-- Esc closes the floating tree, as it would any floating panel.
+		if e.key == "Escape" and narrow() and drawer:peek() then
+			drawer:set(false)
+			return true
+		end
+		return nil
+	end
+	-- The tree's room beside the file (none over it).
+	box[#box + 1] = ui.div {
+		shrink = 0,
+		h_full = true,
+		w = dock_w,
+	}
+	-- (The toggle and the tree first, as they stand left of the file: Tab
+	-- reaches them before it. Drawn over it by `z`, the click-catcher
+	-- between.)
+	box[#box + 1] = toggle_button
+	box[#box + 1] = tree
+	box[#box + 1] = FileViewer(viewer_props)
+	box[#box + 1] = catcher
+	return ui.row(box)
+end)
+
+-- Typed as what it is, a table called as a function: through `__call` the
+-- checker would match a call's props exactly rather than as an argument.
+type FilesPane = typeof(M) & ((props: Props) -> Node)
+local FilesPane: FilesPane = setmetatable(M, {
+	__call = function(_, props: Props): Node
+		return made(props)
+	end,
+}) :: any -- (the checker doesn't see a `__call` table as a function)
+return FilesPane
+]],
+		["apps/zgx/ui/ds/hint.luau"] = [[
+-- A hint: a line of help under or beside what it is about (a field's
+-- note, an empty list's next step, a shortcut's reminder). Caption type in
+-- the tertiary ink, wrapping to its box.
+--
+-- `Hint { "Enter replaces, ⌘Enter replaces all." }`. `tone = "danger"`
+-- for a problem in place of the help (a field's error). Other props go to
+-- the text.
+
+local Text = require("@self/text")
+
+export type Props = Merge<TextProps, { tone: ("tertiary" | "secondary" | "danger")?, [number]: string | Message | () -> string }>
+
+return function(props: Props): Node
+	local p = table.clone(props) :: any
+	p.style = "caption"
+	p.tone = p.tone or "tertiary"
+	if p.wrap == nil then
+		p.wrap = true
+	end
+	return Text(p)
+end
+]],
+		["apps/zgx/ui/ds/init.luau"] = [[
+-- Zeron's design system, on zgx's primitives. Three layers, as zgx's
+-- design guide has them: the theme (tokens.luau, themes/*.json) holds every
+-- value; the components here turn tokens into styles with `ui.variants`;
+-- the design lint (`ui.theme.strict`, on in every entry but the intro)
+-- keeps screens from going around them.
+--
+-- Screens take what they need from here:
+--   local ds = require("@ds")
+--   ds.Text { "Welcome", style = "display" }
+
+-- (First: the words' catalog, before any module makes a message.)
+local locale = require("@self/locale")
+local tokens = require("@self/tokens")
+local mark = require("@self/mark")
+local surface = require("@self/surface")
+
+export type MarkName = mark.Name
+export type SurfaceKind = surface.Kind
+local member_card = require("@self/member_card")
+local composer = require("@self/composer")
+local model_picker = require("@self/model_picker")
+local status = require("@self/status")
+local sidebar = require("@self/sidebar")
+export type SidebarSession = sidebar.Session
+export type SidebarProject = sidebar.Project
+export type StatusKind = status.Kind
+export type Harness = model_picker.Harness
+export type Model = model_picker.Model
+export type ComposerDevice = composer.Device
+export type ComposerUsage = composer.Usage
+export type ComposerFixed = composer.Fixed
+export type CardLayer = member_card.Layer
+export type CardBadge = member_card.Badge
+local card_wall = require("@self/card_wall")
+local onboarding_frame = require("@self/onboarding_frame")
+export type OnboardingStep = onboarding_frame.StepProps
+export type OnboardingForward = onboarding_frame.Forward
+export type OnboardingQuiet = onboarding_frame.Quiet
+export type OnboardingForm = onboarding_frame.FormProps
+export type CardMember = card_wall.Member
+export type CardColumn = card_wall.Column
+-- The primitives' modules that export several pieces.
+local badge = require("@self/badge")
+local people = require("@self/people")
+local banner = require("@self/banner")
+local dialog = require("@self/dialog")
+local progress = require("@self/progress")
+local layout = require("@self/layout")
+local toolbar = require("@self/toolbar")
+local comment = require("@self/comment")
+local inline_block = require("@self/inline_block")
+local onboarding = require("@self/onboarding")
+local skeleton = require("@self/skeleton")
+
+return {
+	-- Loads the themes and declares the app's tokens: an entry calls it
+	-- first, before it builds anything.
+	setup = tokens.setup,
+	-- Dates and times in the locale's words (ds/locale).
+	Locale = locale,
+	Text = require("@self/text"),
+	Button = require("@self/button"),
+	Surface = surface,
+	Mark = mark,
+	Icon = require("@self/icon"),
+	MemberCard = member_card,
+	-- The ways to share a card, as one control (under a card, or beside one).
+	CardActions = require("@self/card_actions"),
+	-- A card from a seed (a user id): its scene, foil and sky, as the
+	-- backend and the web compute them; and the scenes a seed picks among.
+	CardSeed = require("@self/card_seed"),
+	-- Columns of member cards drifting beside a screen's words.
+	CardWall = card_wall,
+	CardScenes = require("@self/card_scenes"),
+	Steps = require("@self/steps"),
+	Switch = require("@self/switch"),
+	Segmented = require("@self/segmented"),
+	Dropdown = require("@self/dropdown"),
+	Composer = composer,
+	-- What shows as the pointer rests on something: every node tooltip's
+	-- frame (`HoverCard.Card`, `HoverCard.Tip`).
+	HoverCard = require("@self/hover_card"),
+	-- How full a model's context is: the composer ring's card and its words.
+	context_usage = require("@self/context_usage"),
+	ModelPicker = model_picker,
+	EffortSlider = require("@self/effort_slider"),
+	RollText = require("@self/roll_text"),
+	SidebarIcon = require("@self/sidebar_icon"),
+	Sidebar = sidebar,
+	-- A session's hover card (the sidebar's rest on a row; the shell places it).
+	SessionCard = require("@self/session_card"),
+	FadeText = require("@self/fade_text"),
+	-- An email address that can be hidden, blurred (Settings → General).
+	PrivateText = require("@self/private_text"),
+	Tooltip = require("@self/tooltip"),
+	AccountRow = require("@self/account_row"),
+	Avatar = require("@self/avatar"),
+	Tile = require("@self/tile"),
+	TitleBar = require("@self/title_bar"),
+	-- Controls and pieces every surface shares.
+	IconButton = require("@self/icon_button").IconButton,
+	ToggleButton = require("@self/toggle_button"),
+	Menu = require("@self/menu"),
+	Glass = require("@self/glass").Panel,
+	glass = require("@self/glass").style,
+	SectionTitle = require("@self/section_title"),
+	Hint = require("@self/hint"),
+	-- Primitives: fields, choices, notices, overlays, and the pieces
+	-- settings, onboarding and the git pages are built from.
+	Kbd = require("@self/kbd"),
+	TextField = require("@self/text_field"),
+	TextArea = require("@self/text_area"),
+	SearchField = require("@self/search_field"),
+	TokenField = require("@self/token_field"),
+	Checkbox = require("@self/checkbox"),
+	RadioGroup = require("@self/radio"),
+	Select = require("@self/select"),
+	Slider = require("@self/slider"),
+	NumberStepper = require("@self/stepper"),
+	Tabs = require("@self/tabs"),
+	Badge = badge.Badge,
+	Tag = badge.Tag,
+	Count = badge.Count,
+	Dot = badge.Dot,
+	PullRequestBadge = badge.PullRequest,
+	ReviewBadge = badge.Review,
+	ChecksBadge = badge.Checks,
+	FileStatus = badge.FileStatus,
+	DiffStat = badge.DiffStat,
+	AvatarStack = people.AvatarStack,
+	Person = people.Person,
+	Timestamp = people.Timestamp,
+	Callout = banner.Callout,
+	Banner = banner.Banner,
+	toast = require("@self/toast"),
+	Dialog = dialog.Dialog,
+	Sheet = dialog.Sheet,
+	EmptyState = require("@self/empty_state"),
+	Skeleton = skeleton.Bar,
+	SkeletonRow = skeleton.Row,
+	ProgressBar = progress.ProgressBar,
+	ProgressRing = progress.ProgressRing,
+	Divider = layout.Divider,
+	Link = layout.Link,
+	Breadcrumbs = layout.Breadcrumbs,
+	KeyValue = layout.KeyValue,
+	SplitButton = require("@self/split_button"),
+	Toolbar = toolbar.Toolbar,
+	ToolbarGroup = toolbar.Group,
+	ToolbarSpacer = toolbar.Spacer,
+	CommentCard = comment.CommentCard,
+	CommentThread = comment.Thread,
+	-- What stands between two lines of code.
+	InlineBlock = inline_block.InlineBlock,
+	InlineComposer = inline_block.Composer,
+	InlineThread = inline_block.Thread,
+	InlineNote = inline_block.Note,
+	InlineAdd = inline_block.Add,
+	ReplyComposer = comment.ReplyComposer,
+	Settings = require("@self/settings"),
+	-- A new chat's wallpaper: a picture, or a plugin's, under an effect.
+	Wallpaper = require("@self/wallpaper").Wallpaper,
+	wallpaper = require("@self/wallpaper"),
+	-- A project's files beside the one they show, the tree hideable.
+	FilesPane = require("@self/files_pane"),
+	-- The app's scrollbar, floating over a scroll view's trailing edge.
+	Rail = require("@self/rail"),
+	Hero = onboarding.Hero,
+	StepHeader = onboarding.StepHeader,
+	OptionCards = onboarding.OptionCards,
+	-- Setup's window and its steps: the frame, a step with its footer, the
+	-- footer's pills, a step's form.
+	Onboarding = onboarding_frame,
+	-- Make it yours: the scheme, the window's material and the accent.
+	AppearancePicker = require("@self/appearance_picker"),
+	-- The organizations someone is in, and invitations, to choose one.
+	OrgList = require("@self/org_list"),
+	-- The address a name makes, and whether it's free.
+	AddressLine = require("@self/address_line"),
+	-- GitHub for Cloud agents: Settings → Cloud's block, in setup too.
+	GitHubBlock = require("@self/github_block"),
+	-- An agent on a device and its accounts (Settings → Providers' cards).
+	ProviderCard = require("@self/provider_card"),
+	-- An agent's mark: Zeron's own, a registry agent's icon, or its initial.
+	AgentMark = require("@self/agent_mark"),
+	-- The accent the app is drawn in, as the material is (ds.material).
+	look = require("@self/look"),
+	Status = status.Status,
+	StatusDot = status.StatusDot,
+	StatusIcon = status.StatusIcon,
+	StatusTag = status.StatusTag,
+	-- Effects.
+	decode = require("@self/decode"),
+	effects = require("@self/effects"),
+	island = require("@self/island"),
+	-- Frosted or opaque, for the whole app.
+	material = require("@self/material"),
+}
+]],
+		["apps/zgx/ui/ds/layout.luau"] = [[
+-- Small pieces of a page's structure: a divider, a link, breadcrumbs and a
+-- key–value list.
+--
+--   Divider {}                         a hairline across
+--   Divider { label = "or" }           with a word in it
+--   Divider { vertical = true }        between a bar's groups
+--   Link { "Learn more", on_click = … } inline, the accent's ink
+--   Breadcrumbs { items = { { label = "zeron" }, { label = "ds" }, { label = "badge.luau" } } }
+--   KeyValue { items = { { key = "Branch", value = "main" }, … } }
+
+local Icon = require("@self/icon")
+local FadeText = require("@self/fade_text")
+local control = require("@self/control")
+local SelectionMenu = require("@self/selection_menu")
+local locale = require("@self/locale")
+-- (By the alias the shell mounts the menus' host by: one instance per path.)
+local Links = require("@ds/links")
+
+local M = {}
+
+-- A hairline: across, or down (a bar's groups apart). `strong` for the
+-- one rule that divides a whole page. With a label, the word sits in a
+-- gap in it.
+-- (Each piece's words may be messages, `ui.t`, drawn as they are; a
+-- KeyValue's value stays a string or a node: it is copied as text.)
+export type DividerProps = { vertical: boolean?, label: (string | Message)?, strong: boolean? }
+
+function M.Divider(props: DividerProps?): Node
+	local p: DividerProps = props or {}
+	local ink = if p.strong then "$border" else "$border.subtle"
+	if p.vertical then
+		return ui.div { w = 1, h = 16, shrink = 0, self = "center", bg = ink, aria_hidden = true }
+	end
+	if p.label then
+		return ui.row {
+			w_full = true,
+			gap = "$space.3",
+			items = "center",
+			ui.div { h = 1, grow = 1, bg = ink },
+			ui.text { p.label, shrink = 0, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.tertiary" },
+			ui.div { h = 1, grow = 1, bg = ink },
+		}
+	end
+	return ui.div { h = 1, w_full = true, shrink = 0, bg = ink, aria_hidden = true }
+end
+
+-- A link: text that goes somewhere, in the accent's ink, underlined under
+-- the pointer. `external` adds the arrow out (it opens in the browser);
+-- `tone = "quiet"` for a link among quiet text (a hint's), in its ink
+-- until touched. Where it goes is its `on_click`'s to say (the host
+-- opens URLs).
+export type LinkProps = {
+	[number]: string | Message,
+	on_click: (() -> ())?,
+	external: boolean?,
+	-- Where it goes, a web address its click opens outside: its context
+	-- menu is a link's (ds/links: Open, Copy link).
+	href: string?,
+	tone: ("accent" | "quiet")?,
+	size: ("sm" | "md")?,
+}
+
+function M.Link(props: LinkProps): Node
+	local quiet = props.tone == "quiet"
+	local href = props.href
+	return ui.row {
+		role = "link",
+		label = props[1],
+		focusable = true,
+		cursor = "pointer",
+		gap = "$zeron.space.hair",
+		items = "center",
+		shrink = 0,
+		rounded = "$radius.sm",
+		color = if quiet then "$text.secondary" else "$zeron.tone.accent.ink",
+		hover = { underline = true, color = if quiet then "$text.primary" else "$zeron.tone.accent.ink" },
+		underline_offset = 3,
+		focus = control.ring,
+		on_click = props.on_click,
+		context_menu = if href
+			then Links.outside_menu(function(): string?
+				return href
+			end, props.on_click)
+			else nil,
+		ui.text { props[1], text_size = if props.size == "sm" then "$font.size.sm" else "$font.size.md" },
+		if props.external then ui.div { y = -0.5, Icon { name = "arrow-up-right", size = 12 } } else nil,
+	}
+end
+
+-- Breadcrumbs: where something is, its parents before it, each a link
+-- but the last (where you are), a quiet chevron between. A long middle
+-- fades, never cut to "…".
+export type Crumb = { label: string | Message, icon: Icon.Name?, on_click: (() -> ())? }
+export type BreadcrumbsProps = { items: { Crumb }, size: ("sm" | "md")? }
+
+function M.Breadcrumbs(props: BreadcrumbsProps): Node
+	local size = if props.size == "sm" then "$font.size.sm" else "$font.size.md"
+	local out: { Node } = {}
+	for i, c in props.items do
+		local last = i == #props.items
+		if i > 1 then
+			table.insert(out, ui.div { shrink = 0, color = "$text.tertiary", aria_hidden = true, Icon { name = "alt-arrow-right", size = 12 } })
+		end
+		local crumb = ui.row {
+			role = if last then nil else "link",
+			label = c.label,
+			focusable = not last and c.on_click ~= nil,
+			cursor = if last or not c.on_click then nil else "pointer",
+			gap = "$space.1",
+			items = "center",
+			min_w = 0,
+			shrink = if last then 0 else 1,
+			px = "$space.1",
+			h = 22,
+			rounded = "$radius.sm",
+			color = if last then "$text.primary" else "$text.secondary",
+			hover = if last then nil else { bg = "$hover", color = "$text.primary" },
+			focus = if last then nil else control.ring,
+			on_click = c.on_click,
+			if c.icon then ui.div { shrink = 0, y = -0.5, Icon { name = c.icon, size = 14 } } else nil,
+			FadeText { c.label, text_size = size, weight = if last then "$font.weight.medium" else nil },
+		}
+		table.insert(out, crumb)
+	end
+	return ui.row { role = "group", label = locale.t("ds.layout.breadcrumbs"), gap = "$zeron.space.hair", items = "center", min_w = 0, table.unpack(out) }
+end
+
+-- A key–value list: what something is, a fact a line (a commit's author,
+-- a branch's upstream, a device's address). Keys in a column of their own
+-- in the tertiary ink, values beside them; a value may be a node (a badge,
+-- a person). `copy` puts a copy button at a value's end, shown under the
+-- pointer.
+export type Pair = { key: string | Message, value: string | Node, mono: boolean?, copy: boolean? }
+export type KeyValueProps = { items: { Pair }, key_width: number?, dense: boolean? }
+
+local Pair = ui.component(function(props: { pair: Pair, key_width: number, dense: boolean? }): Node
+	local pair = props.pair
+	local over = ui.use_state(false)
+	local copied = ui.use_state(false)
+	local value: Node
+	if type(pair.value) == "string" then
+		value = SelectionMenu { grow = 1, min_w = 0, FadeText {
+			pair.value,
+			w_full = true,
+			text_size = if pair.mono then "$font.size.sm" else "$font.size.md",
+			font = if pair.mono then "$font.mono" else nil,
+			color = "$text.primary",
+		} }
+	else
+		value = ui.row { grow = 1, min_w = 0, items = "center", pair.value :: Node }
+	end
+	return ui.row {
+		w_full = true,
+		min_h = if props.dense then 28 else 32,
+		gap = "$space.3",
+		items = "center",
+		on_hover = function(inside: boolean)
+			over:set(inside)
+		end,
+		ui.text { pair.key, w = props.key_width, shrink = 0, text_size = "$font.size.md", color = "$text.tertiary" },
+		value,
+		if pair.copy and type(pair.value) == "string"
+			then ui.div {
+				shrink = 0,
+				opacity = ui.tween(over, { duration = 120 }),
+				ui.button {
+					label = locale.t("common.copy"),
+					w = 22,
+					h = 22,
+					px = 0,
+					py = 0,
+					justify = "center",
+					rounded = "$radius.md",
+					bg = "#00000000",
+					color = "$text.tertiary",
+					cursor = "pointer",
+					hover = { bg = "$hover", color = "$text.primary" },
+					focus = control.ring,
+					on_click = function()
+						ui.clipboard.write(pair.value :: string)
+						copied:set(true)
+						ui.after(1600, function()
+							copied:set(false)
+						end)
+					end,
+					Icon {
+						name = function()
+							return if copied:get() then "check" else "copy"
+						end,
+						size = 14,
+					},
+				},
+			}
+			else nil,
+	}
+end)
+
+function M.KeyValue(props: KeyValueProps): Node
+	local rows: { Node } = {}
+	for _, pair in props.items do
+		table.insert(rows, Pair { pair = pair, key_width = props.key_width or 96, dense = props.dense })
+	end
+	return ui.column { w_full = true, role = "list", table.unpack(rows) }
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/look.luau"] = [[
+-- The accent Zeron is drawn in: the theme's own, or one of Zeron's presets
+-- (crates/theme AccentPreset), each the theme's (`zeron.accents`, lighter
+-- on dark, deeper on light, as AccentPreset::color has them). One setting
+-- for the whole app, kept across launches, as the material is
+-- (ds/material); a window takes it through `theme` (`look.theme()`).
+
+local palettes = require("@self/palettes")
+local locale = require("@self/locale")
+
+local M = {}
+
+export type Accent = { value: string, label: string, preset: boolean? }
+
+-- An accent, its name read as a string in the locale shown (`a.label`,
+-- through its message as it's asked for: read in a function, it follows).
+-- Zeron's own is its name in every language.
+local function accent(value: string, preset: boolean?): Accent
+	return setmetatable({ value = value, preset = preset }, {
+		__index = function(_, field: string): string?
+			if field == "label" then
+				return if value == "zeron" then "Zeron" else locale.s(`ds.look.accent.{value}`)
+			end
+			return nil
+		end,
+	}) :: any
+end
+
+-- In Zeron's order: the theme's own, then the presets.
+M.ACCENTS = {
+	accent("default"),
+	accent("zeron", true),
+	accent("orange", true),
+	accent("amber", true),
+	accent("green", true),
+	accent("cyan", true),
+	accent("blue", true),
+	accent("pink", true),
+} :: { Accent }
+
+M.accent = ui.persist("accent", "default")
+
+function M.find(value: string): Accent
+	for _, a in M.ACCENTS do
+		if a.value == value then
+			return a
+		end
+	end
+	return M.ACCENTS[1]
+end
+
+-- An accent's ink, in whichever scheme draws it. The theme's own is its
+-- own token (`zeron.accents.default`, the theme's `accent` as written), so
+-- it keeps its colour inside a window that wears another.
+function M.ink(a: Accent): string
+	return `$zeron.accents.{a.value}`
+end
+
+-- The tokens a window overrides to wear `value` (the chosen accent by
+-- default): its `accent`, and what's derived from it follows. Nothing for
+-- the theme's own.
+function M.theme(value: string?): { [string]: any }?
+	local a = M.find(value or M.accent:get())
+	if not a.preset then
+		return nil
+	end
+	return { accent = `$zeron.accents.{a.value}` }
+end
+
+-- The interface's text size: its body size in points (the theme's
+-- `font.size.md`, 13, by default), every other text size and line height
+-- scaled with it, the conversation's too (`zeron.prose.*`). Code has its
+-- own (Settings → Appearance). Kept across launches, for the main window.
+M.TEXT_SIZES = { 12, 13, 14, 15, 16 }
+M.text_size = ui.persist("text_size", 13)
+
+-- The tokens text is sized by, each with its line height beside it.
+local SIZED = {
+	"font.size.xs", "font.size.sm", "font.size.md", "font.size.lg", "font.size.xl", "font.size.xxl",
+	"font.line.xs", "font.line.sm", "font.line.md", "font.line.lg", "font.line.xl", "font.line.xxl",
+	"zeron.prose.size", "zeron.prose.line",
+	"zeron.prose.h1.size", "zeron.prose.h1.line",
+	"zeron.prose.h2.size", "zeron.prose.h2.line",
+	"zeron.prose.h3.size", "zeron.prose.h3.line",
+	"zeron.prose.small.size", "zeron.prose.small.line",
+}
+
+-- The text tokens a window overrides for `size` (the chosen one by
+-- default): each scaled from the theme's own by size / 13, sizes to half
+-- a point, line heights to whole points. Nothing at the theme's own size.
+function M.text_theme(size: number?): { [string]: any }?
+	local body = size or M.text_size:get()
+	local base = (ui.theme.get("font.size.md") :: number?) or 13
+	if body == base then
+		return nil
+	end
+	local scale = body / base
+	local out: { [string]: any } = {}
+	for _, token in SIZED do
+		local v = ui.theme.get(token) :: number?
+		if type(v) == "number" then
+			local line = string.find(token, "line", 1, true) ~= nil
+			out[token] = if line then math.floor(v * scale + 0.5) else math.floor(v * scale * 2 + 0.5) / 2
+		end
+	end
+	return out
+end
+
+-- The palette each scheme wears (ds/palettes; Zeron's own by default):
+-- one for light, one for dark, as the shipping app keeps them.
+M.palette = {
+	light = ui.persist("palette_light", "zeron-light"),
+	dark = ui.persist("palette_dark", "zeron-dark"),
+}
+
+-- The palette's tokens for the scheme showing.
+function M.palette_theme(): { [string]: any }?
+	local kind = ui.theme.kind()
+	local light = kind == "light" or kind == "high-contrast-light"
+	local p = palettes.find((if light then M.palette.light else M.palette.dark):get())
+	return if p then palettes.tokens(p) else nil
+end
+
+-- What the main window wears over its template's theme: the text size, and
+-- an accent chosen over the theme's own.
+function M.window_theme(): { [string]: any }?
+	-- (No palette over the theme: a template brings its own, so a palette
+	-- chosen before the pickers went never applies.)
+	local palette = nil
+	local out: { [string]: any }? = nil
+	for _, part in { palette, M.text_theme(), M.theme() } do
+		if part then
+			out = out or {}
+			for k, v in part do
+				(out :: any)[k] = v
+			end
+		end
+	end
+	return out
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/material.luau"] = [[
+-- How Zeron's surfaces stand: frosted (the window's glass; menus over the
+-- platform's frosted material) or opaque (solid colours throughout). One
+-- setting for the whole app, kept across launches; components read it.
+
+local M = {}
+
+M.frosted = ui.persist("frosted", true)
+
+return M
+]],
+		["apps/zgx/ui/ds/menu.luau"] = [[
+-- A menu's pieces: one row, heading, rule and group for every menu in
+-- the app (the sidebar's view and section menus, the dropdown, the
+-- composer's panels, the context menu), so they are one design.
+--
+-- A panel (`Menu.Panel`, the menus' glass) holds groups (`Menu.Group`:
+-- its rows inset from the panel's edge, the list's gap between them, a
+-- `heading` over them if it has one) with rules between them, edge to edge
+-- (`Menu.Rule`). A row (`Menu.Row`) is compact and full width: a glyph in
+-- its box (kept empty without one, so every name lines up), its name
+-- (fading at its end if it runs long), and at its end its keys, a check
+-- while it is on, or a chevron to a submenu.
+--
+--   Menu.Panel { w = 232,
+--     Menu.Group { heading = "Sort",
+--       Menu.Row { icon = "clock-circle", label = "Last updated", checked = by_updated, on_click = … },
+--     },
+--     Menu.Rule {},
+--     Menu.Group { Menu.Row { icon = "trash-bin-minimalistic", label = "Delete", danger = true, on_click = … } },
+--   }
+--
+-- A row washes under the pointer. A menu that moves a highlight with the
+-- keys passes `lit` (a function) instead: the wash then follows it alone,
+-- so the pointer's and the keys' never disagree. Other props go to the
+-- row (its role, its handlers, a `bg` of its own).
+
+local Icon = require("@self/icon")
+local FadeText = require("@self/fade_text")
+local Kbd = require("@self/kbd")
+local glass = require("@self/glass")
+
+local M = {}
+
+export type RowProps = {
+	icon: (Icon.Name | () -> Icon.Name)?,
+	-- In the glyph's place: anything a line high (a tile, a mark).
+	lead: Node?,
+	-- No glyph box at all (a menu with no glyphs anywhere).
+	bare: boolean?,
+	-- (A message, `ui.t`, too: its name and what it's called.)
+	label: (string | Message | () -> string)?,
+	-- A line under the name; the row grows to hold it.
+	description: (string | Message)?,
+	shortcut: string?,
+	checked: (State<boolean> | () -> boolean)?,
+	submenu: boolean?,
+	danger: boolean?,
+	disabled: boolean?,
+	lit: (() -> boolean)?,
+	-- Anything else at the row's end, before its keys or check.
+	trail: { Node }?,
+	[any]: any,
+}
+
+local OWN = {
+	icon = true,
+	lead = true,
+	bare = true,
+	label = true,
+	description = true,
+	shortcut = true,
+	checked = true,
+	submenu = true,
+	danger = true,
+	disabled = true,
+	lit = true,
+	trail = true,
+}
+
+-- The box a row's glyph sits in (a tile's size): every name starts at the
+-- same place, with a glyph or without.
+function M.glyph(name: Icon.Name | () -> Icon.Name, ink: string?): Node
+	return ui.div {
+		w = "$zeron.menu.glyph.box",
+		h = "$zeron.menu.glyph.box",
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		color = ink or "$text.secondary",
+		Icon { name = name, size = (ui.theme.get("zeron.menu.glyph.size") :: number?) or 16 },
+	}
+end
+
+local function empty_glyph(): Node
+	return ui.div { w = "$zeron.menu.glyph.box", h = "$zeron.menu.glyph.box", shrink = 0 }
+end
+
+-- A glyph's box, empty: a row without a glyph among rows with them.
+M.glyph_space = empty_glyph
+
+-- A check at a row's end while `on`.
+function M.check(on: State<boolean> | () -> boolean): Node
+	return ui.div {
+		w = 14,
+		shrink = 0,
+		items = "center",
+		color = "$text.secondary",
+		ui.show(on, Icon { name = "check", size = 14 }),
+	}
+end
+
+-- A row's chevron to its submenu.
+function M.chevron(): Node
+	return ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "alt-arrow-right", size = 14 } }
+end
+
+-- A row's corner: concentric with the panel, through its edge and its
+-- group's inset (the token ds/tokens makes of them).
+function M.row_radius(): string
+	return "$zeron.menu.row_radius"
+end
+
+-- A row's look without its content: for a row built by hand (a
+-- dropdown's trigger, a context menu's submenu item) that should still be
+-- a menu row. `tall`: it grows past a row (a description under it).
+function M.look(props: { [any]: any }, tall: boolean?): { [any]: any }
+	props.w_full = true
+	props.px = "$space.2"
+	props.gap = "$space.2"
+	props.rounded = M.row_radius()
+	if tall then
+		props.min_h = "$zeron.menu.row"
+		props.py = "$space.2"
+		props.items = props.items or "start"
+	else
+		props.h = props.h or "$zeron.menu.row"
+		props.items = props.items or "center"
+	end
+	if props.cursor == nil then
+		props.cursor = "pointer"
+	end
+	if props.hover == nil then
+		props.hover = { bg = "$hover" }
+	end
+	if props.active == nil then
+		props.active = { bg = "$pressed" }
+	end
+	return props
+end
+
+-- What a `ui.menu_item` row needs to light as zgx's own items do, for a menu
+-- with rows of its own look: one highlight, the keys' and the pointer's
+-- alike (the row under the pointer takes the focus, so the keys go on from
+-- it), a press on it. `lit` holds the lit row's place in the menu, `els` the
+-- rows' elements; added to `props`, which it returns.
+function M.lights(props: { [any]: any }, i: number, lit: State<number>, els: { any }): { [any]: any }
+	local enabled = not props.disabled
+	props.bg = function()
+		return if lit:get() == i then "$hover" else "#00000000"
+	end
+	props.hover = {}
+	props.active = if enabled then { bg = "$pressed" } else {}
+	props.focus = { outline = 0, border = 0 }
+	props.cursor = if enabled then "pointer" else "default"
+	props.on_mount = function(el: Element)
+		els[i] = el
+	end
+	props.on_focus = function()
+		lit:set(i)
+	end
+	props.on_blur = function()
+		if lit:peek() == i then
+			lit:set(0)
+		end
+	end
+	props.on_hover = function(inside: boolean)
+		if inside and enabled and els[i] then
+			els[i]:focus()
+			-- (Set here too: zgx skips this row's `on_focus`, its listener being
+			-- the one running.)
+			lit:set(i)
+		end
+	end
+	return props
+end
+
+function M.Row(props: RowProps): Node
+	local p: { [any]: any } = {}
+	for k, v in props do
+		if not OWN[k] and type(k) ~= "number" then
+			p[k] = v
+		end
+	end
+	local enabled = not props.disabled
+	local ink = if not enabled then "$text.disabled" elseif props.danger then "$danger" else "$text.primary"
+	local glyph_ink = if not enabled then "$text.disabled" elseif props.danger then "$danger" else nil
+	local tall = props.description ~= nil
+	M.look(p, tall)
+	if not enabled then
+		p.cursor = "default"
+		p.hover = {}
+		p.active = {}
+	end
+	local hover: Styles? = p.hover
+	if props.danger and enabled and hover and hover.bg == "$hover" then
+		p.hover = { bg = "$zeron.menu.danger" }
+		p.active = { bg = "$zeron.menu.danger" }
+	end
+	local lit = props.lit
+	if lit then
+		local wash = if props.danger then "$zeron.menu.danger" else "$hover"
+		local rest: (Color | () -> Color)? = p.bg
+		p.bg = function(): Color
+			if lit() then
+				return wash
+			end
+			if type(rest) == "function" then
+				return rest()
+			end
+			return rest or "#00000000"
+		end
+		p.hover = {}
+	end
+	p.label = p.label or (if type(props.label) == "string" or typeof(props.label) == "MessageUd" then props.label else nil)
+	if props.checked then
+		p.role = p.role or "checkbox"
+		p.checked = props.checked
+	end
+	p.disabled = props.disabled
+
+	if props.lead then
+		table.insert(p, props.lead)
+	elseif props.icon then
+		table.insert(p, M.glyph(props.icon, glyph_ink))
+	elseif not props.bare then
+		table.insert(p, empty_glyph())
+	end
+	-- Its name: the children given, or its label.
+	local own = 0
+	for i, c in ipairs(props :: any) do
+		own = i
+		table.insert(p, c)
+	end
+	if own == 0 and props.label then
+		local name = FadeText { props.label, text_size = "$font.size.md", color = ink, grow = 1 }
+		if props.description then
+			table.insert(
+				p,
+				ui.column {
+					grow = 1,
+					min_w = 0,
+					gap = "$zeron.space.hair",
+					name,
+					ui.text {
+						props.description,
+						text_size = "$font.size.sm",
+						line_height = "$font.line.sm",
+						color = "$text.tertiary",
+						wrap = true,
+					},
+				}
+			)
+		else
+			table.insert(p, name)
+		end
+	end
+	for _, t in props.trail or {} do
+		table.insert(p, t)
+	end
+	if props.shortcut then
+		table.insert(p, Kbd { keys = props.shortcut, look = "plain", size = "md", tone = if enabled then "quiet" else "disabled" })
+	end
+	if props.checked then
+		table.insert(p, M.check(props.checked))
+	end
+	if props.submenu then
+		table.insert(p, M.chevron())
+	end
+	return ui.row(p)
+end
+
+-- A group's title, over its rows: small, quiet, a short row of its own so
+-- the gap under it is the rows'.
+function M.Heading(props: { [any]: any }): Node
+	return ui.row {
+		w_full = true,
+		h = "$zeron.menu.heading",
+		px = "$space.2",
+		items = "center",
+		shrink = 0,
+		aria_hidden = true,
+		ui.text {
+			props[1],
+			text_size = "$font.size.xs",
+			weight = "$font.weight.medium",
+			color = "$text.tertiary",
+		},
+	}
+end
+
+-- A rule between groups, edge to edge (the groups inset themselves).
+function M.Rule(_props: { [any]: any }?): Node
+	return ui.div { h = 1, w_full = true, shrink = 0, bg = "$border.subtle", aria_hidden = true }
+end
+
+-- A group of rows: inset from the panel's edge, the list's gap between
+-- them, a `heading` over them if it has one.
+function M.Group(props: { heading: (string | Message)?, [any]: any }): Node
+	local p = table.clone(props) :: any
+	local heading = p.heading
+	p.heading = nil
+	p.w_full = true
+	p.p = p.p or "$space.1"
+	p.gap = p.gap or "$zeron.list.gap"
+	p.shrink = 0
+	if heading then
+		p.role = p.role or "group"
+		p.label = p.label or heading
+		table.insert(p, 1, M.Heading { heading })
+	end
+	return ui.column(p)
+end
+
+-- A panel of the menus' glass, its groups and rules edge to edge.
+function M.Panel(props: ContainerProps): Node
+	local p = table.clone(props)
+	p.p = p.p or 0
+	p.gap = p.gap or 0
+	glass.style(p, "menu")
+	return ui.column(p)
+end
+
+-- The panel's props for zgx's own popovers (`ui.popover`, `ui.submenu`):
+-- the glass and the edge-to-edge layout, added to `props`.
+function M.panel(props: { [any]: any }): { [any]: any }
+	props.p = props.p or 0
+	props.gap = props.gap or 0
+	return glass.style(props, "menu")
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/onboarding.luau"] = [[
+-- Onboarding's building blocks: a hero (a screen's opening, centred),
+-- a step header (where in the flow this is, and what it asks), and option
+-- cards (a choice made by picking a card: one of them, or several).
+--
+--   Hero { title = "Welcome to Zeron", body = "…", art = Mark { … }, …actions }
+--   StepHeader { step = 2, count = 4, title = "Which agents do you use?", body = "…" }
+--   OptionCards { value = state, options = { { value = "claude", title = "Claude", mark = "claude" }, … } }
+--   OptionCards { value = list_state, multiple = true, options = … }
+--
+-- An option card is a quiet card with a hairline edge; under the pointer
+-- it washes; chosen, it wears the accent's ring inside its edge (a ring,
+-- never a fill or a shadow), and its corner mark (a radio's dot, or a
+-- check for several) fills.
+
+local Icon = require("@self/icon")
+local Mark = require("@self/mark")
+local Steps = require("@self/steps")
+local Text = require("@self/text")
+local control = require("@self/control")
+
+local M = {}
+
+-- (Words here may be messages, `ui.t`, drawn as they are.)
+export type HeroProps = {
+	title: string | Message,
+	body: (string | Message)?,
+	-- Over the title: a mark, an illustration.
+	art: Node?,
+	-- A small line over the title ("Step 1", "Welcome back").
+	eyebrow: (string | Message)?,
+	-- Under the actions: a quiet line (terms, a sign-in link).
+	foot: Node?,
+	[number]: Child,
+}
+
+function M.Hero(props: HeroProps): Node
+	local actions: { any } = {}
+	for _, c in ipairs(props :: any) do
+		table.insert(actions, c)
+	end
+	return ui.column {
+		items = "center",
+		justify = "center",
+		w_full = true,
+		grow = 1,
+		gap = "$space.6",
+		ui.column {
+			items = "center",
+			gap = "$space.5",
+			max_w = ui.theme.get("zeron.hero.measure") :: number?,
+			props.art,
+			ui.column {
+				items = "center",
+				gap = "$space.3",
+				if props.eyebrow then Text { props.eyebrow, style = "label", tone = "accent" } else nil,
+				Text { props.title, style = "display", align = "center", wrap = true, heading = 1 },
+				if props.body
+					then ui.text { props.body, align = "center", wrap = true, text_size = "$font.size.lg", line_height = 24, color = "$text.secondary" }
+					else nil,
+			},
+		},
+		if #actions > 0 then ui.column { items = "center", gap = "$space.3", table.unpack(actions) } else nil,
+		props.foot,
+	}
+end
+
+export type StepHeaderProps = {
+	step: number | () -> number,
+	count: number,
+	title: string | Message,
+	body: (string | Message)?,
+}
+
+function M.StepHeader(props: StepHeaderProps): Node
+	local step = props.step
+	local function at(): number
+		return if type(step) == "function" then step() else step
+	end
+	return ui.column {
+		gap = "$space.4",
+		w_full = true,
+		ui.row {
+			gap = "$space.3",
+			items = "center",
+			Steps { count = props.count, current = at },
+			ui.text {
+				function()
+					return `{at()} of {props.count}`
+				end,
+				tabular = true,
+				text_size = "$font.size.xs",
+				weight = "$font.weight.medium",
+				color = "$text.tertiary",
+			},
+		},
+		ui.column {
+			gap = "$space.2",
+			Text { props.title, style = "title", wrap = true, heading = 1 },
+			if props.body
+				then ui.text { props.body, wrap = true, text_size = "$font.size.lg", line_height = 24, color = "$text.secondary" }
+				else nil,
+		},
+	}
+end
+
+export type Option = {
+	value: any,
+	title: string | Message,
+	description: (string | Message)?,
+	icon: Icon.Name?,
+	mark: Mark.Name?,
+	-- Anything in the glyph's place.
+	art: Node?,
+	-- A small badge at the title's end ("Recommended").
+	badge: Node?,
+	disabled: boolean?,
+}
+
+-- One card. `on` says whether it is chosen; `round` draws a radio's dot,
+-- else a check.
+local Card = ui.component(function(props: { option: Option, on: () -> boolean, round: boolean, pick: () -> (), layout: string }): Node
+	local o = props.option
+	local hovered = ui.use_state(false)
+	local on = props.on
+	local wide = props.layout == "row"
+	local glyph: Node? = o.art
+	if not glyph and o.mark then
+		glyph = Mark { name = o.mark, size = 32 }
+	elseif not glyph and o.icon then
+		glyph = ui.row {
+			w = 32,
+			h = 32,
+			shrink = 0,
+			items = "center",
+			justify = "center",
+			rounded = "$radius.lg",
+			bg = "$zeron.secondary.bg",
+			color = function()
+				return if on() then "$text.primary" else "$text.secondary"
+			end,
+			Icon { name = o.icon, size = 18 },
+		}
+	end
+	-- The corner mark: empty, then filled with the accent.
+	local mark = ui.row {
+		w = 16,
+		h = 16,
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		rounded = if props.round then "$radius.full" else "$radius.sm",
+		border = 1,
+		bg = function()
+			return if on() then "$zeron.check.on" else "$zeron.check.bg"
+		end,
+		border_color = function()
+			if on() then
+				return "$zeron.check.on"
+			end
+			return if hovered:get() then "$text.tertiary" else "$zeron.check.edge"
+		end,
+		color = "$zeron.check.mark",
+		if props.round
+			then ui.div {
+				w = 6,
+				h = 6,
+				rounded = "$radius.full",
+				bg = "$zeron.check.mark",
+				scale = ui.spring(ui.computed(function(): number
+					return if on() then 1 else 0
+				end), { stiffness = 520, damping = 26 }),
+			}
+			else ui.div {
+				opacity = ui.tween(ui.computed(function(): number
+					return if on() then 1 else 0
+				end), { duration = 120 }),
+				ui.svg { src = "assets/icons/ui/check.svg", w = 12, h = 12, tint = "currentColor" },
+			},
+	}
+	local text = ui.column {
+		grow = 1,
+		min_w = 0,
+		gap = "$zeron.space.hair",
+		ui.row {
+			gap = "$space.2",
+			items = "center",
+			ui.text { o.title, text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary" },
+			o.badge,
+		},
+		if o.description
+			then ui.text { o.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true }
+			else nil,
+	}
+	return ui.row {
+		role = if props.round then "radio" else "checkbox",
+		checked = on,
+		label = o.title,
+		focusable = not o.disabled,
+		disabled = o.disabled,
+		opacity = if o.disabled then "$zeron.disabled" else nil,
+		cursor = if o.disabled then nil else "pointer",
+		relative = true,
+		w_full = true,
+		direction = if wide then "row" else "column",
+		items = if wide then "center" else "start",
+		gap = "$space.3",
+		p = "$space.4",
+		rounded = "$radius.xl",
+		border = 1,
+		bg = function()
+			return if hovered:get() and not on() then "$hover" else "$zeron.option.bg"
+		end,
+		border_color = "$zeron.option.edge",
+		focus = control.ring,
+		on_hover = function(inside: boolean)
+			hovered:set(inside)
+		end,
+		on_click = props.pick,
+		on_key = function(e)
+			if e.key == " " or e.key == "Enter" then
+				props.pick()
+				return true
+			end
+			return false
+		end,
+		-- Chosen: the accent's ring, two points, over the edge, easing in.
+		ui.div {
+			absolute = true,
+			left = -1,
+			top = -1,
+			right = -1,
+			bottom = -1,
+			rounded = "$radius.xl",
+			border = 2,
+			border_color = "$zeron.option.ring",
+			pointer_events = "none",
+			opacity = ui.tween(ui.computed(function(): number
+				return if on() then 1 else 0
+			end), { duration = 140 }),
+		},
+		if wide then glyph else ui.row { w_full = true, items = "start", justify = "between", glyph or ui.div {}, mark },
+		text,
+		if wide then mark else nil,
+	}
+end)
+
+export type CardsProps = {
+	-- One chosen (a value), or several (`multiple`: a list of values).
+	value: State<any>,
+	options: { Option },
+	multiple: boolean?,
+	-- How many across (a grid of tiles), or 1 for a list of wide rows.
+	columns: number?,
+	label: Label?,
+	on_change: ((value: any) -> ())?,
+}
+
+function M.OptionCards(props: CardsProps): Node
+	local value = props.value
+	local columns = props.columns or 2
+	local layout = if columns == 1 then "row" else "column"
+	local cards: { Node } = {}
+	for _, o in props.options do
+		local function on(): boolean
+			local v = value:get()
+			if props.multiple then
+				for _, x in v or {} do
+					if x == o.value then
+						return true
+					end
+				end
+				return false
+			end
+			return v == o.value
+		end
+		local function pick()
+			if o.disabled then
+				return
+			end
+			if props.multiple then
+				local list = table.clone(value:peek() or {})
+				local found = table.find(list, o.value)
+				if found then
+					table.remove(list, found)
+				else
+					table.insert(list, o.value)
+				end
+				value:set(list)
+			else
+				value:set(o.value)
+			end
+			if props.on_change then
+				props.on_change(value:peek())
+			end
+		end
+		table.insert(cards, Card { option = o, on = on, round = not props.multiple, pick = pick, layout = layout })
+	end
+	return ui.column {
+		role = if props.multiple then "group" else "radiogroup",
+		label = props.label,
+		w_full = true,
+		grid = true,
+		cols = columns,
+		gap = "$space.3",
+		table.unpack(cards),
+	}
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/prefers.luau"] = [[
+-- The system's display settings, as states: `prefers.reduced_motion:get()`
+-- (tracked) or `:peek()`, as zgx's docs read `ui.prefers` (scripting.md,
+-- Theming: "each is a tracked state that follows the system").
+--
+-- Read them here rather than from `ui.prefers`: zgx's type definitions give
+-- each a `Readable<boolean>`, whose `get` takes `self: never` and which has
+-- no `peek`, so neither call type-checks though both work. This module is
+-- the one place that says what they are, until the definitions do.
+
+export type Pref = {
+	get: (self: Pref) -> boolean,
+	peek: (self: Pref) -> boolean,
+}
+
+-- (The definitions' type is wrong for reading, so it's restated here.)
+local system = ui.prefers :: any
+
+return {
+	reduced_motion = system.reduced_motion :: Pref,
+	more_contrast = system.more_contrast :: Pref,
+	reduced_transparency = system.reduced_transparency :: Pref,
+}
+]],
+		["apps/zgx/ui/ds/radio.luau"] = [[
+-- A radio group: one of a few options, each a round well beside its label
+-- (a line under it saying more), the chosen one filled with the accent
+-- round a dot that springs in. One Tab stop for the group; the arrows move
+-- the choice, as a native group's do.
+--
+-- `RadioGroup { value = state, options = { { value = "merge", label = "Merge commit" }, … } }`.
+-- `direction = "row"` lays them across (a few short ones).
+
+local control = require("@self/control")
+
+-- (An option's words may be messages, `ui.t`, drawn as they are.)
+export type Option = { value: any, label: string | Message, description: (string | Message)?, disabled: boolean? }
+export type Props = {
+	value: State<any>,
+	options: { Option },
+	direction: ("column" | "row")?,
+	-- What assistive technology calls the group.
+	label: Label?,
+	disabled: boolean?,
+	on_change: ((value: any) -> ())?,
+}
+
+local DOT = 16
+
+local Radio = ui.component(function(props: { option: Option, value: State<any>, on_choose: (v: any) -> () }): Node
+	local option = props.option
+	local hovered = ui.use_state(false)
+	local function chosen(): boolean
+		return props.value:get() == option.value
+	end
+	return ui.row {
+		role = "radio",
+		checked = chosen,
+		label = option.label,
+		focusable = not option.disabled,
+		disabled = option.disabled,
+		opacity = if option.disabled then "$zeron.disabled" else nil,
+		cursor = if option.disabled then nil else "pointer",
+		gap = "$space.2",
+		items = "start",
+		rounded = "$radius.sm",
+		focus = control.ring,
+		on_hover = function(inside: boolean)
+			hovered:set(inside)
+		end,
+		on_click = function()
+			props.on_choose(option.value)
+		end,
+		on_focus = function()
+			-- Arrowing onto an option chooses it, as a native group does.
+			if not chosen() then
+				props.on_choose(option.value)
+			end
+		end,
+		ui.div {
+			pt = ui.raw(1, "centres the 16 dot on an 18 line"),
+			shrink = 0,
+			ui.div {
+				w = DOT,
+				h = DOT,
+				rounded = "$radius.full",
+				border = 1,
+				items = "center",
+				justify = "center",
+				bg = function()
+					return if chosen() then "$zeron.check.on" else "$zeron.check.bg"
+				end,
+				border_color = function()
+					if chosen() then
+						return "$zeron.check.on"
+					end
+					return if hovered:get() then "$text.tertiary" else "$zeron.check.edge"
+				end,
+				ui.div {
+					w = 6,
+					h = 6,
+					rounded = "$radius.full",
+					bg = "$zeron.check.mark",
+					scale = ui.spring(ui.computed(function(): number
+						return if chosen() then 1 else 0
+					end), { stiffness = 520, damping = 26 }),
+				},
+			},
+		},
+		ui.column {
+			gap = "$zeron.space.hair",
+			min_w = 0,
+			grow = 1,
+			ui.text {
+				option.label,
+				text_size = "$font.size.md",
+				line_height = "$font.line.md",
+				color = "$text.primary",
+				wrap = true,
+			},
+			if option.description
+				then ui.text {
+					option.description,
+					text_size = "$font.size.sm",
+					line_height = "$font.line.sm",
+					color = "$text.tertiary",
+					wrap = true,
+				}
+				else nil,
+		},
+	}
+end)
+
+return function(props: Props): Node
+	local function choose(v: any)
+		if props.value:peek() == v then
+			return
+		end
+		props.value:set(v)
+		if props.on_change then
+			props.on_change(v)
+		end
+	end
+	local items: { Node } = {}
+	for _, option in props.options do
+		table.insert(items, Radio { option = option, value = props.value, on_choose = choose })
+	end
+	local row = props.direction == "row"
+	return ui.column {
+		role = "radiogroup",
+		label = props.label,
+		focus_group = if row then "horizontal" else "vertical",
+		direction = if row then "row" else "column",
+		gap = if row then "$space.5" else "$space.3",
+		disabled = props.disabled,
+		opacity = if props.disabled then "$zeron.disabled" else nil,
+		table.unpack(items),
+	}
+end
+]],
+		["apps/zgx/ui/ds/section_title.luau"] = [[
+-- A section's title: the small, quiet label over a group of things (a
+-- page's run of examples, a settings group, a sidebar's group, a panel's
+-- part). One look everywhere: the label style in the tertiary ink.
+--
+-- `SectionTitle { "Appearance" }`. `trail`: something at its end (a count,
+-- a small action), pushed to the far edge. Other props go to the text (or,
+-- with a trail, to the row round it).
+
+local Text = require("@self/text")
+
+export type Props = Merge<TextProps, { trail: Node?, [number]: string | Message | () -> string }>
+
+return function(props: Props): Node
+	local p = table.clone(props) :: any
+	local trail = p.trail
+	p.trail = nil
+	p.style = "label"
+	p.tone = "tertiary"
+	if not trail then
+		return Text(p)
+	end
+	local title = p[1]
+	p[1] = nil
+	p.items = p.items or "center"
+	p.gap = p.gap or "$space.2"
+	return ui.row {
+		w_full = true,
+		items = p.items,
+		gap = p.gap,
+		Text { title, style = "label", tone = "tertiary", grow = 1 },
+		trail,
+	}
+end
+]],
+		["apps/zgx/ui/ds/session_card.luau"] = [[
+-- A session's card, as Zeron's hover card (crates/ui shell/session_hover_card.rs):
+-- its title (three lines at most), how long ago it moved, where it runs
+-- (this device's glyph, or a remote one), its project and its branch. One
+-- surface, the menus' glass (ds/glass): what floats over the page. It takes
+-- no pointer; whoever places it shows and hides it (the sidebar, on a rest).
+--
+--   SessionCard { title = fn, time = fn, device = fn, here = fn,
+--                 project = fn, branch = fn, session = id }
+--
+-- Plugins add rows under its details (the GitHub plugin's pull request, as
+-- Zeron's card has it): `zeron.place { at = ".session-card-end", after = … }`,
+-- reading `zeron.need("session")`, the card's session (`session`).
+--
+-- Each prop a value or a function of state: `time` a time (`os.time()`
+-- seconds) or text; `device`, `project`, `branch` nil when there's none
+-- (the project then reads "No project").
+
+local Glass = require("@self/glass")
+local Icon = require("@self/icon")
+local status = require("@self/status")
+local locale = require("@self/locale")
+
+export type Props = {
+	title: string | () -> string,
+	time: (number | string)? | () -> (number | string)?,
+	device: string? | () -> string?,
+	here: boolean? | () -> boolean?,
+	project: string? | () -> string?,
+	branch: string? | () -> string?,
+	-- The session it's of, for what plugins add to it.
+	session: string?,
+}
+
+local W = 284
+
+local function read<T>(v: T | () -> T): T
+	return if type(v) == "function" then (v :: any)() else v :: T
+end
+
+local function line(icon: Icon.Name | () -> Icon.Name, text: () -> string): Node
+	return ui.row {
+		w_full = true,
+		gap = "$space.2",
+		items = "center",
+		ui.div {
+			shrink = 0,
+			color = "$text.tertiary",
+			if type(icon) == "function"
+				then ui.presence(icon :: any, function(name: string): Node
+					return Icon { name = name :: Icon.Name, size = 12 }
+				end)
+				else Icon { name = icon :: Icon.Name, size = 12 },
+		},
+		ui.text { text, grow = 1, min_w = 0, truncate = true, text_size = "$font.size.xs", color = "$text.secondary" },
+	}
+end
+
+return function(props: Props): Node
+	return Glass.Panel {
+		kind = "menu",
+		class = "session-card",
+		provide = if props.session then { session = props.session } else nil,
+		w = W,
+		p = "$space.3",
+		gap = "$space.2",
+		pointer_events = "none",
+		ui.text {
+			function(): string
+				return read(props.title)
+			end,
+			w_full = true,
+			wrap = true,
+			lines = 3,
+			text_size = "$font.size.md",
+			weight = "$font.weight.medium",
+			color = "$text.primary",
+		},
+		ui.column {
+			w_full = true,
+			gap = "$space.1",
+			line("clock-circle", function(): string
+				local t = read(props.time)
+				if type(t) ~= "number" then
+					return t or ""
+				end
+				local secs = os.time() - t
+				return if secs < 60 then locale.s("time.just_now") else locale.s("ds.session_card.ago", { when = status.ago(secs) })
+			end),
+			ui.show(function(): boolean
+				return read(props.device) ~= nil
+			end, line(function(): Icon.Name
+				return if read(props.here) then "laptop" else "remote-server"
+			end, function(): string
+				return read(props.device) or ""
+			end)),
+			line("folder", function(): string
+				return read(props.project) or locale.s("ds.session_card.no_project")
+			end),
+			ui.show(function(): boolean
+				return read(props.branch) ~= nil
+			end, line("git-branch", function(): string
+				return read(props.branch) or ""
+			end)),
+			-- Where plugins' rows go, after the details (no size of its own).
+			ui.div { class = "session-card-end", w_full = true, h = 0 },
+		},
+	}
+end
+]],
+		["apps/zgx/ui/ds/skeleton.luau"] = [[
+-- A skeleton: where something is still on its way, its shape held in a
+-- quiet wash that breathes, so a page keeps its layout as it loads and
+-- nothing jumps when the real thing arrives.
+--
+-- `Skeleton { w = 120 }` a line of text; `h`, `rounded` for anything else;
+-- `Skeleton.Row {}` a list row's shape, its lead and two lines.
+
+local M = {}
+
+export type Props = { w: any?, h: number?, w_full: boolean?, grow: number?, rounded: string? }
+
+function M.Bar(props: Props): Node
+	return ui.div {
+		w = props.w,
+		w_full = props.w_full,
+		grow = props.grow,
+		h = props.h or 10,
+		shrink = 0,
+		rounded = props.rounded or "$radius.sm",
+		bg = "$zeron.secondary.hover",
+		aria_hidden = true,
+		opacity = ui.loop { from = 0.55, to = 1, duration = 900, yoyo = true, ease = "inOut(2)", fps = 30 },
+	}
+end
+
+-- A row of a settings group or a list: `lead` (points) for its tile, the
+-- lines' widths (`line = 0` for a row with one line), and something at its
+-- end. Each bar stands in its line's own height (a Settings.Row's name on
+-- its line, its description on the next), so the row is as tall as the one
+-- that replaces it and nothing moves when it does.
+function M.Row(props: { lead: number?, title: number?, line: number?, trail: number? }): Node
+	local lead = props.lead or 32
+	return ui.row {
+		w_full = true,
+		min_h = "$zeron.settings.row",
+		px = "$space.4",
+		py = "$space.3",
+		gap = "$space.3",
+		items = "center",
+		M.Bar { w = lead, h = lead, rounded = "$radius.md" },
+		ui.column {
+			grow = 1,
+			min_w = 0,
+			gap = "$zeron.space.hair",
+			ui.div { h = "$font.line.md", justify = "center", M.Bar { w = props.title or 140 } },
+			if props.line ~= 0 then ui.div { h = "$font.line.sm", justify = "center", M.Bar { w = props.line or 240, h = 8 } } else nil,
+		},
+		if props.trail then M.Bar { w = props.trail, h = 24, rounded = "$radius.lg" } else nil,
+	}
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/status.luau"] = [=[
+-- What an agent is doing, at a glance: a state's glyph in its hue with its
+-- name (in a chat's header; working, it counts the time), or a list row's
+-- dot (pulsing while it works), its name a tooltip. A first pass, to iterate
+-- from.
+--
+-- `Status { kind = "working", since = os.time() }`, `StatusDot { kind =
+-- "input" }`, `StatusIcon { kind = "done" }`.
+
+local motion = require("@self/motion")
+local Icon = require("@self/icon")
+local prefers = require("@self/prefers")
+local locale = require("@self/locale")
+
+local M = {}
+
+export type Kind = "working" | "connecting" | "waiting" | "input" | "approval" | "plan" | "done" | "failed" | "limited"
+
+-- Each state's glyph (none: its name alone) and its names: short, in a
+-- header; long, on a list's dot. The names are read as strings in the
+-- locale shown (`k.label`, `k.long`: a tooltip takes a string), each read
+-- through its message as it's asked for.
+type KindInfo = { glyph: Icon.Name?, label: string, long: string, pulse: boolean? }
+local NAMES: { [Kind]: { string } } = {
+	working = { "ds.status.working", "ds.status.working" },
+	connecting = { "ds.status.connecting", "ds.status.connecting" },
+	waiting = { "ds.status.waiting", "ds.status.waiting" },
+	input = { "ds.status.input", "ds.status.input_long" },
+	approval = { "ds.status.approval", "ds.status.approval_long" },
+	plan = { "ds.status.plan", "ds.status.plan_long" },
+	done = { "ds.status.done", "ds.status.done_long" },
+	failed = { "ds.status.failed", "ds.status.failed" },
+	limited = { "ds.status.limited", "ds.status.limited" },
+}
+local function kind(name: Kind, glyph: Icon.Name?, pulse: boolean?): KindInfo
+	local names = NAMES[name]
+	return setmetatable({ glyph = glyph, pulse = pulse }, {
+		__index = function(_, field: string): string?
+			if field == "label" then
+				return locale.s(names[1])
+			elseif field == "long" then
+				return locale.s(names[2])
+			end
+			return nil
+		end,
+	}) :: any
+end
+local KINDS: { [Kind]: KindInfo } = {
+	working = kind("working", "status-working", true),
+	connecting = kind("connecting", "status-working", true),
+	waiting = kind("waiting"),
+	input = kind("input", "status-input"),
+	approval = kind("approval", "status-approval"),
+	plan = kind("plan"),
+	done = kind("done", "status-done"),
+	failed = kind("failed", "status-failed"),
+	limited = kind("limited", "status-failed"),
+}
+M.KINDS = KINDS
+
+-- How long it has worked ("42s", "5m", "1h 5m"), and how long ago in a
+-- corner's room ("now", "5m", "3d"), in the locale's words (ds/locale).
+local elapsed = locale.elapsed
+M.elapsed = elapsed
+local ago = locale.ago_short
+M.ago = ago
+
+-- Working: the dashed ring (the glyph's eight dashes, on its 24-unit grid:
+-- radius 10, stroke 2, round ends), drawn along. An unseen lead runs the
+-- ring twice in one eased sweep (slow away, quick round, slow home); the
+-- dashes near it stretch and lean toward it, most just behind it (its pull
+-- trails it the faster it goes), so neighbours reach into one another and
+-- let go as it passes. Home again it lets them settle to eight even dashes
+-- (the glyph exactly), and the ring rests before it runs again. The dashes
+-- keep their shape throughout: only their lengths and places move, and a
+-- stretched dash grows stronger with its stretch (lighter on dark, darker on
+-- light). All from
+-- the time, on the GPU, at 30 frames a second (smooth at an icon's size, a
+-- quarter of a 120 Hz display's), and none while it rests.
+-- params[0]: ink. A stretched dash leans away from the middle grey its ink
+-- sits nearest: a light ink (a dark theme's) toward white, a dark one
+-- toward black. (Worked out here: zgx resolves a theme token only in a
+-- shader's first parameter.)
+local RING = ui.shader([[
+// Distance to a round-ended arc on the ring (radius R) centred at angle c
+// (degrees, clockwise from the top), `ha` degrees either way, hw thick.
+fn zr_arc(d:vec2<f32>,R:f32,c:f32,ha:f32,hw:f32)->f32 {
+ var th=degrees(atan2(d.x,-d.y));
+ var da=th-c; da=da-360.*round(da/360.);
+ if abs(da)<=ha { return abs(length(d)-R)-hw; }
+ let e=radians(c+sign(da)*ha);
+ return length(d-vec2(sin(e),-cos(e))*R)-hw;
+}
+fn fill(input:FillInput)->vec4<f32> {
+ let ink=input.params[0];
+ let u=min(input.size.x,input.size.y)/24.;
+ let d=input.p-input.size*.5;
+ let R=10.*u; let hw=u;
+ // One run: the lead sets off, runs two laps, comes home (its rest is the
+ // animation's pause between runs, at the run's end: even dashes).
+ let RUN=3.9;
+ let ph=clamp(input.time,0.,RUN);
+ let amp=smoothstep(0.,.55,ph)*(1.-smoothstep(RUN-.75,RUN,ph));
+ let tau=clamp(ph/RUN,0.,1.);
+ let lead=720.*(.5-.5*cos(3.14159265*tau));
+ let speed=sin(3.14159265*tau);
+ // Where it pulls from: behind the lead, the more so the faster.
+ let pull=lead-14.*speed;
+ // Each dash's coverage here, and how stretched the most stretched one
+ // covering it is (it lightens as it stretches).
+ var a=0.;
+ var lit=0.;
+ for (var i=0;i<8;i++) {
+  let c=45.*f32(i);
+  var dl=pull-c; dl=dl-360.*round(dl/360.);
+  // Ahead of the pull it reaches a little; behind it, further.
+  let sig=select(40.,26.,dl<0.);
+  let g=amp*exp(-(dl*dl)/(sig*sig));
+  let cov=clamp(.5-zr_arc(d,R,c+sign(dl)*9.*g,10.95*(1.+1.3*g),hw)*input.scale,0.,1.);
+  a=max(a,cov);
+  lit=max(lit,g*cov);
+ }
+ // Stretched, stronger: lighter if its ink is light, darker if dark, by as
+ // much as 60% at the full stretch.
+ let t=.6*lit/max(a,.001);
+ let toward=select(vec3(0.),vec3(1.),dot(ink.rgb,vec3(.2126,.7152,.0722))>.5);
+ return vec4(mix(ink.rgb,toward,t),ink.a*a);
+}
+]])
+
+-- The ring's run (seconds, as the shader has it), its rest between runs
+-- (milliseconds) and its frame rate; the dots pulse at the same rate, so
+-- the frames that draw one draw them all.
+local RUN, REST, FPS = 3.9, 900, 30
+
+-- A node whose loop (`start(el)`'s animation) plays only while it can be
+-- seen: out of sight (in a collapsed sidebar, a closed panel) it stops,
+-- and starts again as it shows.
+-- Left looping there, it would be all the animation engine had to play,
+-- and the engine, seeing only unseen loops, looks just four times a second:
+-- an animation starting then would wait for that look, and leap. Still
+-- when motion is reduced.
+local function looping(props: ContainerProps, start: (el: Element) -> Animation): Node
+	-- The loop, held weakly: the engine holds it while it plays. Held here
+	-- strongly, it would hold its element, the element this node, and this
+	-- node this function: a cycle through Rust that no collector sees, and
+	-- every row with a loop would stay alive after it leaves.
+	local held = setmetatable({}, { __mode = "v" }) :: { anim: Animation? }
+	props.on_visible = function(visible: boolean, el: Element)
+		if visible then
+			if not held.anim and not motion.reduced_now() then
+				held.anim = start(el)
+			end
+		elseif held.anim then
+			held.anim:cancel()
+			held.anim = nil
+		end
+	end
+	return ui.div(props)
+end
+
+-- The working ring, `size` points, in `ink` (a token).
+local function ring(ink: string, size: number): Node
+	return looping({
+		w = size,
+		h = size,
+		shrink = 0,
+		bg_shader = RING,
+		-- (A token: its colour follows the theme.)
+		shader_params = { ink, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
+	}, function(el)
+		-- A run, then a rest that draws nothing (the loop's pause), and again.
+		return anime.animate(el, {
+			shaderTime = { 0, RUN },
+			duration = RUN * 1000,
+			loop = true,
+			loopDelay = REST,
+			ease = "linear",
+			frameRate = FPS,
+		})
+	end)
+end
+
+-- The working ring alone, as a spinner: `size` points, in `ink` (a token;
+-- a button's busy state draws it in the button's own text colour).
+function M.Spinner(props: { size: number?, ink: string? }): Node
+	return ring(props.ink or "$zeron.status.working", props.size or 14)
+end
+
+-- A state's glyph, `size` points: working and connecting their ring.
+local function glyph(kind: Kind, size: number): Node?
+	local k = KINDS[kind]
+	if kind == "working" or kind == "connecting" then
+		return ring(`$zeron.status.{kind}`, size)
+	end
+	return if k.glyph then Icon { name = k.glyph, size = size } else nil
+end
+
+-- A state's glyph alone, in its hue. `kind` may be a function: the glyph
+-- and its hue follow it in place, and only a move between the working ring
+-- and a glyph (or between the ring's two kinds) swaps what's drawn.
+function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
+	local size = props.size or 16
+	local given = props.kind
+	if type(given) ~= "function" then
+		local kind = given :: Kind
+		return ui.div { shrink = 0, color = `$zeron.status.{kind}`, glyph(kind, size) }
+	end
+	local kind = given :: () -> Kind
+	local function drawn(): string
+		local k = kind()
+		return if k == "working" or k == "connecting" then k else "glyph"
+	end
+	return ui.div {
+		shrink = 0,
+		color = function(): string
+			return `$zeron.status.{kind()}`
+		end,
+		ui.switch(drawn, {
+			working = ring("$zeron.status.working", size),
+			connecting = ring("$zeron.status.connecting", size),
+			glyph = ui.show(function(): boolean
+				return KINDS[kind()].glyph ~= nil
+			end, Icon {
+				name = function(): Icon.Name
+					return KINDS[kind()].glyph or "status-done"
+				end,
+				size = size,
+			}),
+		}),
+	}
+end
+
+-- A state's glyph and its name, in its hue; working, the time it has taken
+-- (from `since`, in `os.time()` seconds) after it.
+M.Status = ui.component(function(props: { kind: Kind, label: string?, since: number? }): Node
+	local k = KINDS[props.kind]
+	local now = ui.use_state(os.time())
+	if props.since and props.kind == "working" then
+		ui.every(1000, function()
+			now:set(os.time())
+		end)
+	end
+	return ui.row {
+		gap = "$space.1",
+		items = "center",
+		color = `$zeron.status.{props.kind}`,
+		text_size = "$font.size.sm",
+		weight = "$font.weight.medium",
+		glyph(props.kind, 16),
+		ui.text { props.label or locale.t(NAMES[props.kind][1]) },
+		if props.since and props.kind == "working"
+			then ui.text {
+				function(): string
+					return elapsed(now:get() - (props.since :: number))
+				end,
+			}
+			else nil,
+	}
+end)
+
+-- A list row's dot: 9 points, its state's hue, its long name a tooltip;
+-- working or connecting, it pulses (dimming to half and back every two
+-- seconds, in six steps each way).
+function M.StatusDot(props: { kind: Kind, size: number? }): Node
+	local k = KINDS[props.kind]
+	local size = props.size or 9
+	local dot: ContainerProps = {
+		w = size,
+		h = size,
+		shrink = 0,
+		rounded = "$radius.full",
+		bg = `$zeron.status.dot.{props.kind}`,
+		tooltip = k.long,
+		label = k.long,
+	}
+	if not k.pulse then
+		return ui.div(dot)
+	end
+	return looping(dot, function(el)
+		-- The dimming and the brightening alone, each held for the loop's
+		-- pause (which draws nothing) before the next.
+		return anime.animate(el, {
+			opacity = { 1, 0.5 },
+			duration = 200,
+			ease = "steps(6)",
+			loop = true,
+			alternate = true,
+			loopDelay = 800,
+			frameRate = FPS,
+		})
+	end)
+end
+
+-- A state's dot and its long name beside it, small, in its hue (a list
+-- row with room for it).
+function M.StatusTag(props: { kind: Kind }): Node
+	local k = KINDS[props.kind]
+	return ui.row {
+		gap = "$space.1",
+		items = "center",
+		color = `$zeron.status.{props.kind}`,
+		M.StatusDot { kind = props.kind, size = 6 },
+		ui.text { locale.t(NAMES[props.kind][2]), text_size = "$font.size.xs" },
+	}
+end
+
+return M
+]=],
+		["apps/zgx/ui/ds/syntax/code.luau"] = [[
+-- The C-like languages: each one a table of rules for the shared lexer
+-- (lex.luau), its words written out here and nothing else.
+
+local lex = require("@self/lex")
+
+local set = lex.set
+
+-- The usual string kinds.
+local DOUBLE = { open = '"' }
+local SINGLE = { open = "'" }
+local function multi(open: string, interp: string?): { [string]: any }
+	return { open = open, multi = true, interp = interp }
+end
+
+local SLASHES = { "//" }
+local BLOCK = { "/*", "*/" }
+
+local JS_KEYWORDS = "async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static switch throw try typeof var void while with yield as satisfies"
+local TS_KEYWORDS = JS_KEYWORDS
+	.. " abstract declare enum implements interface keyof namespace private protected public readonly type infer is asserts override unique module"
+local JS_CONSTANTS = "true false null undefined NaN Infinity"
+local TS_TYPES = "string number boolean any unknown never void object symbol bigint"
+
+local function js(ts: boolean, jsx: boolean): { [string]: any }
+	return {
+		line = SLASHES,
+		block = BLOCK,
+		strings = { DOUBLE, SINGLE, multi("`", "${") },
+		keywords = set(if ts then TS_KEYWORDS else JS_KEYWORDS),
+		constants = set(JS_CONSTANTS),
+		variables = set("this super arguments globalThis"),
+		types = if ts then set(TS_TYPES) else nil,
+		defs = set("function"),
+		decls = set("class interface type enum namespace"),
+		caps_type = true,
+		decorators = true,
+		regex = true,
+		jsx = jsx,
+	}
+end
+
+local C_KEYWORDS = "auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while _Alignas _Alignof _Atomic _Generic _Noreturn _Static_assert _Thread_local"
+local C_TYPES = "char double float int long short signed unsigned void bool size_t ssize_t ptrdiff_t intptr_t uintptr_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t FILE"
+local CPP_KEYWORDS = C_KEYWORDS
+	.. " alignas alignof and asm catch class co_await co_return co_yield concept consteval constexpr constinit decltype delete explicit export friend mutable namespace new noexcept not operator or override private protected public requires static_assert static_cast dynamic_cast reinterpret_cast const_cast template this thread_local throw try typeid typename using virtual final xor"
+
+local specs: { [string]: { [string]: any } } = {
+	rust = {
+		line = SLASHES,
+		block = BLOCK,
+		nest = true,
+		strings = { multi('"') },
+		keywords = set(
+			"as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct super trait type union unsafe use where while yield macro_rules"
+		),
+		constants = set("true false None Some Ok Err"),
+		variables = set("self Self"),
+		types = set(
+			"i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64 bool char str String Vec Option Result Box Rc Arc"
+		),
+		defs = set("fn"),
+		decls = set("struct enum trait type union mod"),
+		caps_type = true,
+		chars = true,
+		lifetimes = true,
+		macros = true,
+		attributes = true,
+		rust_raw = true,
+		format = true,
+	},
+	typescript = js(true, false),
+	tsx = js(true, true),
+	javascript = js(false, true),
+	jsx = js(false, true),
+	luau = {
+		line = { "--" },
+		long = true,
+		strings = { DOUBLE, SINGLE, { open = "`", interp = "{" } },
+		keywords = set(
+			"and break continue do else elseif end for function if in local not or repeat return then until while export type typeof"
+		),
+		constants = set("true false nil"),
+		variables = set("self"),
+		types = set("number string boolean any unknown never thread buffer vector"),
+		defs = set("function"),
+		decls = set("type"),
+		decorators = true,
+	},
+	lua = {
+		line = { "--" },
+		long = true,
+		strings = { DOUBLE, SINGLE },
+		keywords = set("and break do else elseif end for function goto if in local not or repeat return then until while"),
+		constants = set("true false nil"),
+		variables = set("self _G _ENV"),
+		defs = set("function"),
+	},
+	python = {
+		line = { "#" },
+		strings = { multi('"""'), multi("'''"), DOUBLE, SINGLE },
+		prefixes = set("r u b f rb br fr rf"),
+		keywords = set(
+			"and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case type"
+		),
+		constants = set("True False None NotImplemented Ellipsis __name__ __file__"),
+		variables = set("self cls"),
+		types = set("int float str bool bytes list dict set tuple object type complex frozenset bytearray"),
+		defs = set("def"),
+		decls = set("class"),
+		caps_type = true,
+		decorators = true,
+	},
+	go = {
+		line = SLASHES,
+		block = BLOCK,
+		strings = { DOUBLE, { open = "`", escape = false, multi = true } },
+		keywords = set(
+			"break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var"
+		),
+		constants = set("true false nil iota"),
+		types = set(
+			"bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any comparable"
+		),
+		defs = set("func"),
+		decls = set("type"),
+		caps_type = true,
+		chars = true,
+	},
+	swift = {
+		line = SLASHES,
+		block = BLOCK,
+		nest = true,
+		strings = { multi('"""', "\\("), { open = '"', interp = "\\(" } },
+		keywords = set(
+			"actor associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough fileprivate final for func guard if import in indirect init inout internal is lazy let mutating nonmutating open operator override private protocol public repeat rethrows return some any static struct subscript super switch throw throws try typealias var weak where while unowned convenience required dynamic optional get set willSet didSet consume borrowing consuming"
+		),
+		constants = set("true false nil"),
+		variables = set("self Self super"),
+		types = set("Int Int8 Int16 Int32 Int64 UInt UInt8 UInt16 UInt32 UInt64 Double Float Bool String Character Void Any AnyObject"),
+		defs = set("func"),
+		decls = set("class struct enum protocol extension actor typealias"),
+		caps_type = true,
+		decorators = true,
+		preprocessor = true,
+	},
+	kotlin = {
+		line = SLASHES,
+		block = BLOCK,
+		nest = true,
+		strings = { { open = '"""', escape = false, multi = true, interp = "$" }, { open = '"', interp = "$" } },
+		keywords = set(
+			"abstract actual annotation as break by catch class companion const constructor continue crossinline data do else enum expect external final finally for fun get if import in infix init inline inner interface internal is lateinit noinline object open operator out override package private protected public reified return sealed set super suspend tailrec throw try typealias val value var vararg when where while"
+		),
+		constants = set("true false null"),
+		variables = set("this it"),
+		types = set("Int Long Short Byte Double Float Boolean Char String Unit Any Nothing Array List Map Set"),
+		defs = set("fun"),
+		decls = set("class interface object typealias"),
+		caps_type = true,
+		chars = true,
+		decorators = true,
+	},
+	java = {
+		line = SLASHES,
+		block = BLOCK,
+		strings = { multi('"""'), DOUBLE },
+		keywords = set(
+			"abstract assert break case catch class const continue default do else enum extends final finally for goto if implements import instanceof interface native new package private protected public return static strictfp super switch synchronized throw throws transient try var volatile while record sealed permits yield"
+		),
+		constants = set("true false null"),
+		variables = set("this super"),
+		types = set("boolean byte char double float int long short void String Object"),
+		decls = set("class interface enum record"),
+		caps_type = true,
+		chars = true,
+		decorators = true,
+	},
+	csharp = {
+		line = SLASHES,
+		block = BLOCK,
+		strings = { multi('"""'), DOUBLE },
+		prefixes = set("@ $"),
+		keywords = set(
+			"abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach get goto if implicit in init interface internal is lock namespace new operator out override params partial private protected public readonly record ref required return sealed set sizeof stackalloc static struct switch throw try typeof unchecked unsafe using var virtual volatile when where while yield"
+		),
+		constants = set("true false null"),
+		variables = set("this base value"),
+		types = set("bool byte char decimal double dynamic float int long nint nuint object sbyte short string uint ulong ushort void"),
+		decls = set("class interface enum struct record namespace"),
+		caps_type = true,
+		chars = true,
+		preprocessor = true,
+	},
+	c = {
+		line = SLASHES,
+		block = BLOCK,
+		strings = { DOUBLE },
+		keywords = set(C_KEYWORDS),
+		constants = set("true false NULL"),
+		types = set(C_TYPES),
+		decls = set("struct union enum"),
+		chars = true,
+		preprocessor = true,
+	},
+	cpp = {
+		line = SLASHES,
+		block = BLOCK,
+		strings = { DOUBLE },
+		keywords = set(CPP_KEYWORDS),
+		constants = set("true false NULL nullptr"),
+		variables = set("this"),
+		types = set(C_TYPES .. " wchar_t char8_t char16_t char32_t std string vector map unique_ptr shared_ptr"),
+		decls = set("struct union enum class namespace"),
+		chars = true,
+		preprocessor = true,
+		cpp_raw = true,
+	},
+	ruby = {
+		line = { "#" },
+		strings = { { open = '"', multi = true, interp = "#{" }, { open = "'", multi = true } },
+		keywords = set(
+			"alias and begin break case class def defined? do else elsif end ensure for if in module next not or redo rescue retry return then undef unless until when while yield require require_relative attr_reader attr_writer attr_accessor private protected public"
+		),
+		constants = set("true false nil"),
+		variables = set("self super"),
+		defs = set("def"),
+		decls = set("class module"),
+		caps_type = true,
+		ident = "^[%a_][%w_]*[%?!]?",
+	},
+	json = {
+		line = SLASHES,
+		block = BLOCK,
+		strings = { DOUBLE },
+		constants = set("true false null"),
+		key = ":",
+	},
+	toml = {
+		line = { "#" },
+		strings = { multi('"""'), { open = "'''", escape = false, multi = true }, DOUBLE, { open = "'", escape = false } },
+		constants = set("true false inf nan"),
+		ident = "^[%a_][%w_%-]*",
+		key = "=",
+		headers = true,
+		number = "^[%d][%w%-%:%.%+_]*",
+	},
+	sql = {
+		line = { "--" },
+		block = BLOCK,
+		strings = { { open = "'", escape = false, multi = true }, { open = "`", escape = false } },
+		fold = true,
+		keywords = set(
+			"select from where and or not in is null like ilike between exists as on join inner left right full outer cross natural using group by order asc desc having limit offset union all distinct insert into values update set delete create alter drop table index view trigger function procedure database schema if replace primary key foreign references unique check default constraint cascade begin commit rollback transaction case when then else end with recursive returning conflict do nothing explain analyze vacuum grant revoke over partition window filter lateral"
+		),
+		constants = set("true false null current_date current_time current_timestamp"),
+		types = set(
+			"int integer bigint smallint tinyint serial bigserial real double precision float decimal numeric boolean bool char varchar text blob bytea date time timestamp timestamptz interval json jsonb uuid"
+		),
+		ident = "^[%a_][%w_$]*",
+	},
+	wgsl = {
+		line = SLASHES,
+		block = BLOCK,
+		nest = true,
+		strings = {},
+		keywords = set(
+			"alias break case const const_assert continue continuing default diagnostic discard else enable fn for if let loop override requires return struct switch var while private function workgroup uniform storage read write read_write"
+		),
+		constants = set("true false"),
+		types = set(
+			"bool f16 f32 i32 u32 vec2 vec3 vec4 vec2f vec3f vec4f vec2i vec3i vec4i vec2u vec3u vec4u mat2x2 mat2x3 mat2x4 mat3x2 mat3x3 mat3x4 mat4x2 mat4x3 mat4x4 mat2x2f mat3x3f mat4x4f array atomic ptr sampler sampler_comparison texture_1d texture_2d texture_2d_array texture_3d texture_cube texture_cube_array texture_multisampled_2d texture_storage_2d texture_depth_2d texture_external"
+		),
+		defs = set("fn"),
+		decls = set("struct alias"),
+		caps_type = true,
+		decorators = true,
+	},
+}
+
+local M = {}
+for id, spec in specs do
+	M[id] = lex.code(spec)
+end
+return M
+]],
+		["apps/zgx/ui/ds/text_area.luau"] = [[
+-- A multi-line text field: the field's frame round a textarea that grows
+-- with what is written, from `rows` lines to `max_rows`, and scrolls past
+-- that. The height eases as it grows, measured from the wrapped text (as
+-- the composer measures its draft).
+--
+-- `TextArea { value = state, label = "Description", rows = 3, max_rows = 8 }`.
+-- `subject = { soft = 50, max = 72, body = 72 }` holds a commit message to
+-- git's rules: the first line, the subject, wants 50 characters and has to
+-- stop by 72; every line after it wraps by 72. What runs past a line's limit
+-- takes the warning's ink (past a subject's hard limit, the danger's), on
+-- whichever line it is, and the count says which line is over.
+
+local locale = require("@self/locale")
+local control = require("@self/control")
+local field = require("@self/field")
+
+export type Props = {
+	value: State<string>,
+	-- (Each takes a message, `ui.t`.)
+	label: Label?,
+	placeholder: (string | Message)?,
+	hint: Label?,
+	error: Props_error,
+	count: field.Count?,
+	-- A commit message's subject line: its length counted against these.
+	subject: { soft: number, max: number?, body: number? }?,
+	rows: number?,
+	max_rows: number?,
+	size: control.Size?,
+	disabled: boolean?,
+	name: (string | Message)?,
+	autofocus: boolean?,
+	-- ⌘Enter (a form's submit from a multi-line field).
+	on_submit: ((text: string) -> ())?,
+	on_key: ((e: any) -> boolean?)?,
+	-- Markdown as it is typed, or a code editor's: a textarea `highlight`.
+	highlight: any?,
+	mono: boolean?,
+	w: number?,
+	w_full: boolean?,
+	grow: number?,
+}
+
+-- Padding above and below the text inside the frame (zeron.space.tight,
+-- in points for the height's sum).
+local PAD_Y = 6
+
+local function first_line(s: string): string
+	return string.match(s, "^[^\n]*") or ""
+end
+
+return ui.component(function(props: Props): Node
+	local size: control.Size = props.size or "md"
+	local value = props.value
+	local focused = ui.use_state(false)
+	local hovered = ui.use_state(false)
+	local measure = ui.ref()
+	local input_ref = ui.ref()
+	local line = ui.theme.get("zeron.field.line") :: number? or 20
+	local rows, max_rows = props.rows or 3, props.max_rows or 10
+	local font = if props.mono then "$font.mono" else nil
+
+	local height = ui.computed(function(): number
+		local h = measure.height or line
+		return math.clamp(h, line * rows, line * max_rows) + PAD_Y * 2 + 2
+	end)
+
+	local count: field.Count? = props.count
+	local subject = props.subject
+	local body_limit = if subject then subject.body or 72 else 0
+	-- The first body line past its limit: its number, and its length.
+	local function long_line(): (number?, number)
+		local n = 0
+		for line in string.gmatch(value:get() .. "\n", "([^\n]*)\n") do
+			n += 1
+			local len = utf8.len(line) or #line
+			if n > 1 and len > body_limit then
+				return n, len
+			end
+		end
+		return nil, 0
+	end
+	if subject and not count then
+		local subject_count: field.Count = {
+			of = function()
+				return utf8.len(first_line(value:get())) or 0
+			end,
+			soft = subject.soft,
+			max = subject.max,
+			-- A subject over its limit speaks first; a good one gives way to
+			-- a long line further down, named, or nothing would explain its ink.
+			say = function(n: number): (string?, boolean?)
+				local at, len = long_line()
+				if at and n <= subject.soft then
+					return locale.s("ds.text_area.line_over", { line = tostring(at), length = tostring(len), limit = tostring(body_limit) }), true
+				end
+				return nil, nil
+			end,
+		}
+		count = subject_count
+	end
+	-- Past a line's limit: the characters beyond it in amber (past a
+	-- subject's hard one, red). Mid steps of the palette, the same in both
+	-- themes: a textarea keeps a line's colours until the line changes, so
+	-- a theme's own ink would stay the theme it was typed in.
+	local highlight = props.highlight
+	if subject and not highlight then
+		highlight = function(text: string, state: number)
+			-- The first line is the subject; every other is held to the body's.
+			local is_subject = state == 0
+			local soft = if is_subject then subject.soft else body_limit
+			local spans = {}
+			local n = utf8.len(text) or #text
+			if n > soft then
+				local soft_at = utf8.offset(text, soft + 1) or (#text + 1)
+				local hard = if is_subject then subject.max else nil
+				local hard_at = if hard and n > hard then utf8.offset(text, hard + 1) else nil
+				table.insert(spans, { soft_at, (hard_at or (#text + 1)) - 1, "$palette.amber.500" })
+				if hard_at then
+					table.insert(spans, { hard_at, #text, "$palette.red.500" })
+				end
+			end
+			return spans, 1
+		end
+	end
+
+	local area = ui.textarea(field.input({
+		ref = input_ref,
+		value = value,
+		label = props.label or props.name or props.placeholder or "",
+		placeholder = props.placeholder,
+		error = props.error,
+		wrap = true,
+		highlight = highlight,
+		font = font,
+		line_height = line,
+		on_mount = if props.autofocus
+			then function(el)
+				el:focus()
+			end
+			else nil,
+		on_key = function(e)
+			if props.on_key and props.on_key(e) then
+				return true
+			end
+			if e.key == "Enter" and e.cmd and props.on_submit then
+				props.on_submit(value:peek())
+				return true
+			end
+			return false
+		end,
+	}, size, focused))
+
+	local box = field.frame {
+		size = size,
+		focused = focused,
+		hovered = hovered,
+		error = props.error,
+		h = ui.tween(height, { duration = 160, ease = "out(3)" }),
+		py = "$zeron.space.tight",
+		items = "stretch",
+		relative = true,
+		overflow = "hidden",
+		w_full = true,
+		on_click = function()
+			local el = input_ref:peek()
+			if el then
+				el:focus()
+			end
+		end,
+		area,
+		-- The measure: the text wrapped as the field wraps it (a mark after
+		-- it, so a last empty line counts), unseen.
+		ui.text {
+			ref = measure,
+			absolute = true,
+			left = control.PAD_PT[size],
+			right = control.PAD_PT[size],
+			top = 0,
+			opacity = 0,
+			pointer_events = "none",
+			aria_hidden = true,
+			wrap = true,
+			font = font,
+			text_size = control.TEXT[size],
+			line_height = line,
+			function()
+				return value:get() .. "\u{200B}"
+			end,
+		},
+	}
+	return field.wrap {
+		label = props.label,
+		hint = props.hint,
+		error = props.error,
+		count = count,
+		size = size,
+		box = box,
+		disabled = props.disabled,
+		w = if props.w_full then nil else (props.w or 320),
+		w_full = props.w_full,
+		grow = props.grow,
+	}
+end)
+]],
+		["apps/zgx/ui/ds/tile.luau"] = [[
+-- A project's tile: its initial on its hue (the palette's 500, inked in its
+-- 50). One tile wherever a project shows: the sidebar, a dropdown, the
+-- composer's project.
+--
+-- `Tile { label = "Zeron", hue = "violet", size = 18 }`; `inside` puts a
+-- glyph where the initial goes (pinned's pin), and `hue` may be nil for a
+-- neutral tile (a quiet wash, the glyph in secondary ink). `src` is the
+-- project's own artwork (an image its people chose, else its favicon, as
+-- Zeron finds it in the checkout): shown whole in the tile's place, clipped
+-- to its corner. `emoji` is a picture its people chose: the emoji in the
+-- middle, an even inset all round, on a soft wash of its hue (none: the
+-- neutral wash). Artwork wins over an emoji, an emoji over the initial.
+-- `label`, `hue`, `src` and `emoji` may be functions (the tile of a choice
+-- that changes): the tile follows them in place.
+
+export type Props = {
+	label: (string | Message | () -> string?)?,
+	hue: (string | () -> string?)?,
+	size: number?,
+	inside: Node?,
+	src: (string | () -> string?)?,
+	emoji: (string | () -> string?)?,
+}
+
+-- Its corner grows a step with it: a sidebar's 18 takes the small radius,
+-- a list row's 32 the next, a preview's 64 the large, so a big tile isn't a
+-- square with chipped corners.
+local control = require("@self/control")
+
+local function corner(size: number): string
+	return if size >= 56 then "$radius.xl" elseif size >= 32 then "$radius.md" else "$radius.sm"
+end
+
+-- An emoji's share of the tile: an even inset of about a fifth each side
+-- on a big tile; a small one's emoji takes more of it (a glyph carries its
+-- own side bearing, which at 7 points leaves a speck).
+local EMOJI = 0.62
+local EMOJI_SMALL = 0.8
+-- How strongly an emoji tile's hue washes it: a tint under the emoji, not
+-- the initial's solid fill (an emoji is in colour already).
+local WASH = 0.22
+
+local function read(v: (string | () -> string?)?): string?
+	if type(v) == "function" then
+		return v()
+	end
+	return v :: string?
+end
+
+return function(props: Props): Node
+	local size = props.size or 18
+	local radius = corner(size)
+	local function artwork(): Node
+		return ui.div {
+			w = size,
+			h = size,
+			shrink = 0,
+			rounded = radius,
+			overflow = "hidden",
+			ui.image {
+				src = if type(props.src) == "function"
+					then function(): string
+						return (props.src :: () -> string?)() or ""
+					end
+					else props.src :: string,
+				w_full = true,
+				h_full = true,
+				fit = "contain",
+			},
+		}
+	end
+	local function emoji(): Node
+		local hue = props.hue
+		return ui.div {
+			w = size,
+			h = size,
+			shrink = 0,
+			rounded = radius,
+			overflow = "hidden",
+			relative = true,
+			items = "center",
+			justify = "center",
+			bg = "$zeron.secondary.bg",
+			-- (The hue's own wash over the neutral one, so either theme's
+			-- page shows through the same.)
+			ui.div {
+				absolute = true,
+				left = 0,
+				top = 0,
+				w = size,
+				h = size,
+				bg = if type(hue) == "function"
+					then function(): string
+						local h = hue()
+						return if h then `$palette.{h}.500` else "#00000000"
+					end
+					elseif hue then `$palette.{hue}.500`
+					else "#00000000",
+				opacity = WASH,
+			},
+			ui.text {
+				if type(props.emoji) == "function"
+					then function(): string
+						return (props.emoji :: () -> string?)() or ""
+					end
+					else props.emoji :: string,
+				text_size = ui.raw(math.floor(size * (if size < 32 then EMOJI_SMALL else EMOJI) + 0.5), "an emoji's glyph, in proportion to its tile"),
+				line_height = size,
+				h = size,
+				align = "center",
+				aria_hidden = true,
+			},
+		}
+	end
+	local function hued(): Node
+		local hue = props.hue
+		local function initial(): string
+			-- (Its first character, whole: a name may start past ASCII.)
+			local name = control.text(props.label) or ""
+			local first = string.match(name, "^" .. utf8.charpattern) or ""
+			return string.upper(first)
+		end
+		return ui.div {
+			w = size,
+			h = size,
+			shrink = 0,
+			rounded = radius,
+			bg = if type(hue) == "function"
+				then function(): string
+					local h = hue()
+					return if h then `$palette.{h}.500` else "$zeron.secondary.bg"
+				end
+				elseif hue then `$palette.{hue}.500`
+				else "$zeron.secondary.bg",
+			color = if type(hue) == "function"
+				then function(): string
+					local h = hue()
+					return if h then `$palette.{h}.50` else "$text.secondary"
+				end
+				elseif hue then `$palette.{hue}.50`
+				else "$text.secondary",
+			items = "center",
+			justify = "center",
+			props.inside or ui.text {
+				if type(props.label) == "function" or control.is_message(props.label) then initial else initial(),
+				-- (A big tile's initial grows with it: half its side.)
+				text_size = if size >= 32
+					then ui.raw(math.floor(size * 0.46 + 0.5), "a big tile's initial, in proportion to it")
+					else "$font.size.xs",
+				weight = "$font.weight.semibold",
+			},
+		}
+	end
+	local src, glyph = props.src, props.emoji
+	if type(src) == "function" or type(glyph) == "function" then
+		-- (Which one shows is a real swap: each kind built once, kept while
+		-- it shows, its values followed in place.)
+		return ui.switch(function(): string
+			local s, e = read(src), read(glyph)
+			return if s and s ~= "" then "artwork" elseif e and e ~= "" then "emoji" else "hued"
+		end, {
+			artwork = if src then artwork() else ui.div {},
+			emoji = if glyph then emoji() else ui.div {},
+			hued = hued(),
+		})
+	end
+	if src and src ~= "" then
+		return artwork()
+	end
+	if glyph and glyph ~= "" then
+		return emoji()
+	end
+	return hued()
+end
+]],
+		["apps/zgx/ui/ds/token_field.luau"] = [[
+-- A token field: a list of short things typed one at a time (emails to
+-- invite, labels), each turning into a chip as it is finished: Enter, a
+-- comma, a space or leaving the field. Backspace in an empty field takes the
+-- last one back to edit. A pasted list splits into chips. `valid` says
+-- whether a chip is good; one that isn't reads in the danger's ink, and stays
+-- so it can be fixed. The field's frame, label, hint and error are a text
+-- field's.
+--
+-- `TokenField { value = emails, label = "Invite by email", placeholder = "name@company.com",
+--   valid = function(s) return string.find(s, "@", 1, true) ~= nil end }`
+
+local Tag = require("@self/badge").Tag
+local control = require("@self/control")
+local field = require("@self/field")
+
+export type Props = {
+	value: State<{ string }>,
+	-- (Each takes a message, `ui.t`.)
+	label: Label?,
+	placeholder: (string | Message)?,
+	hint: Label?,
+	error: Props_error,
+	valid: ((s: string) -> boolean)?,
+	size: control.Size?,
+	-- Its accessible name when it has no label.
+	name: (string | Message)?,
+	disabled: boolean?,
+	w: number?,
+	w_full: boolean?,
+	autofocus: boolean?,
+}
+
+-- Where a list breaks into chips.
+local BREAK = "[,;%s]+"
+
+return ui.component(function(props: Props): Node
+	local size: control.Size = props.size or "md"
+	local value = props.value
+	local draft = ui.use_state("")
+	local focused = ui.use_state(false)
+	local hovered = ui.use_state(false)
+	local input_ref = ui.ref()
+
+	local function take()
+		local list = table.clone(value:peek())
+		local changed = false
+		for part in string.gmatch(draft:peek() .. ",", "(.-)" .. BREAK) do
+			if part ~= "" and not table.find(list, part) then
+				table.insert(list, part)
+				changed = true
+			end
+		end
+		draft:set("")
+		if changed then
+			value:set(list)
+		end
+	end
+	local function drop(token: string)
+		local list = table.clone(value:peek())
+		local at = table.find(list, token)
+		if at then
+			table.remove(list, at)
+			value:set(list)
+		end
+	end
+
+	-- The chips and, last among them, the input, so it wraps with them.
+	local items = ui.computed(function(): { string }
+		local out = table.clone(value:get())
+		table.insert(out, "\0input")
+		return out
+	end)
+	local input = ui.input(field.input({
+		ref = input_ref,
+		value = draft,
+		label = props.label or props.name or props.placeholder or "",
+		placeholder = function()
+			return if #value:get() == 0 then control.text(props.placeholder) or "" else ""
+		end,
+		on_mount = if props.autofocus
+			then function(el)
+				el:focus()
+			end
+			else nil,
+		on_commit = take,
+		on_blur = take,
+		on_key = function(e)
+			if e.key == "Enter" or e.key == "," or e.key == " " or e.key == ";" then
+				take()
+				return true
+			elseif e.key == "Backspace" and draft:peek() == "" then
+				local list = value:peek()
+				if #list > 0 then
+					local last = list[#list]
+					drop(last)
+					draft:set(last)
+					return true
+				end
+			end
+			return false
+		end,
+	}, size, focused))
+
+	-- One row of chips is a single-line field: the chips' height (a Tag's),
+	-- the frame's (a control's) and the inset between them are one sum, the
+	-- inset being what is left of the frame's height past its edge and a
+	-- chip, halved. A chip's gap from the next is that inset too, so the
+	-- chips sit in the frame as evenly as they sit beside each other. The
+	-- frame grows only once the chips really wrap.
+	local CHIP = if size == "sm" then 20 else 24
+	local INSET = ui.raw((control.H[size] - 2 - CHIP) / 2, "the frame's height less its edge and a chip, halved")
+	-- The chips and, last among them, the input, which asks for as much
+	-- room as what is being typed (a hidden copy of the draft, measured) and
+	-- a caret's worth more, a few characters' worth at least, and grows into
+	-- whatever its line has left. So the caret stays on the chips' line
+	-- until the typing truly runs out of room there, then takes a line of
+	-- its own; a bare input would ask for its 240 whatever it held and wrap
+	-- at once.
+	local AT_LEAST, CARET = 32, 12
+	local ghost = ui.ref()
+	local box = field.frame {
+		size = size,
+		focused = focused,
+		hovered = hovered,
+		error = props.error,
+		grows = true,
+		w_full = true,
+		px = INSET,
+		py = INSET,
+		gap = INSET,
+		flex_wrap = true,
+		items = "center",
+		on_click = function()
+			local el = input_ref:peek()
+			if el then
+				el:focus()
+			end
+		end,
+		ui.each(items, function(token: string): Node
+			if token == "\0input" then
+				return ui.div {
+					w = AT_LEAST,
+					grow = 1,
+					min_w = function()
+						return math.max(AT_LEAST, (ghost.width or 0) + CARET)
+					end,
+					h = CHIP,
+					justify = "center",
+					input,
+					ui.text {
+						function()
+							return draft:get()
+						end,
+						ref = ghost,
+						absolute = true,
+						opacity = 0,
+						text_size = control.TEXT[size],
+						aria_hidden = true,
+						pointer_events = "none",
+					},
+				}
+			end
+			return Tag {
+				token,
+				invalid = props.valid ~= nil and not props.valid(token),
+				on_remove = function()
+					drop(token)
+				end,
+			}
+		end, {
+			key = function(token: string)
+				return token
+			end,
+			direction = "row",
+			flex_wrap = true,
+			items = "center",
+			gap = INSET,
+			grow = 1,
+			min_w = 0,
+		}),
+	}
+	return field.wrap {
+		label = props.label,
+		hint = props.hint,
+		error = props.error,
+		size = size,
+		box = box,
+		disabled = props.disabled,
+		w = if props.w_full then nil else (props.w or 320),
+		w_full = props.w_full,
+	}
+end)
+]],
+		["apps/zgx/ui/ds/tree_line.luau"] = [[
+-- A tree's branch: a trunk down a row and an arm curving off it to the row's
+-- mark, drawn in one even tone. The lines are the text's ink, faint, so two
+-- strokes laid over each other go darker where they cross: a trunk and an
+-- arm stroked apart double along the curve, where it leaves the trunk. So
+-- the two are one outline, filled once (as Zeron's `activity_rail` unions
+-- them), and the tone holds through the joint.
+--
+-- `c:fill(tree_line.branch { x = 12, mid = 13, tip = 24, h = 28, bend = 6, on = true }, "$zeron.tree")`
+-- `on`: the trunk goes on below the arm; `h` is where it stops.
+
+local M = {}
+
+local HALF = 0.5
+
+export type Branch = { x: number, mid: number, tip: number, h: number, bend: number, on: boolean }
+
+function M.branch(b: Branch): any
+	local x, mid, tip, h, bend = b.x, b.mid, b.tip, b.h, b.bend
+	local path = ui.path():move(x - HALF, 0)
+	if b.on then
+		-- The arm's foot runs as a curve from the arm into the trunk's left
+		-- side; only the part of it outside the trunk is an edge. Where it
+		-- crosses the trunk's right side, it stops.
+		local t = 1 - math.sqrt(2 * HALF / (bend + HALF))
+		local cx, cy = x + bend + (x - HALF - (x + bend)) * t, mid + HALF
+		local y2 = mid + HALF + (mid - bend - (mid + HALF)) * t * t
+		path = path:line(x - HALF, h):line(x + HALF, h):line(x + HALF, y2):quad(cx, cy, x + bend, mid + HALF)
+	else
+		path = path:line(x - HALF, mid - bend):quad(x - HALF, mid + HALF, x + bend, mid + HALF)
+	end
+	return path:line(tip, mid + HALF)
+		:line(tip, mid - HALF)
+		:line(x + bend, mid - HALF)
+		:quad(x + HALF, mid - HALF, x + HALF, mid - bend)
+		:line(x + HALF, 0)
+		:close()
+end
+
+-- A trunk going on down a row without a branch off it (an outer group's,
+-- past an inner group's rows): from its top to `h`.
+function M.trunk(x: number, h: number): any
+	return ui.path():move(x - HALF, 0):line(x - HALF, h):line(x + HALF, h):line(x + HALF, 0):close()
+end
+
+return M
+]],
+		["apps/zgx/ui/ds/working.luau"] = [[
+-- That an agent is working on a reply, as Zeron's transcript says it under
+-- the turn: the working loader, a word for it ("Noodling…") that rolls to
+-- another every seven seconds, and how long it has been at it.
+--
+-- `Working { since = seconds }`: `since` in `ui.now() / 1000` seconds, when
+-- the turn began (or a function of it); `seed` picks where the words start
+-- (a chat's own). `sending`: the message is on its way, its turn not yet
+-- begun: "Sending…" and no clock, as Zeron's trailer bridges that gap
+-- (transcript.rs `sending_bridge`); the word and the clock start with the
+-- turn.
+
+local RollText = require("@self/roll_text")
+local status = require("@self/status")
+local locale = require("@self/locale")
+
+export type Props = { since: number | () -> number, seed: number?, sending: (() -> boolean)? }
+
+-- Zeron's words (transcript.rs, `FLAVOUR_WORDS`, their keys), each held
+-- this long.
+local WORDS = {
+	"ds.working.words.zeroning",
+	"ds.working.words.thinking",
+	"ds.working.words.pondering",
+	"ds.working.words.scheming",
+	"ds.working.words.brewing",
+	"ds.working.words.weaving",
+	"ds.working.words.tinkering",
+	"ds.working.words.musing",
+	"ds.working.words.composing",
+	"ds.working.words.sifting",
+	"ds.working.words.untangling",
+	"ds.working.words.distilling",
+	"ds.working.words.sketching",
+	"ds.working.words.plotting",
+	"ds.working.words.riffing",
+	"ds.working.words.combobulating",
+	"ds.working.words.percolating",
+	"ds.working.words.marinating",
+	"ds.working.words.noodling",
+	"ds.working.words.puzzling",
+	"ds.working.words.conjuring",
+}
+local ROTATE = 7
+
+return ui.component(function(props: Props): Node
+	local now = ui.use_state(ui.now() / 1000)
+	-- Once a second: the clock shows whole seconds, and the word turns on
+	-- one of them.
+	ui.every(1000, function()
+		now:set(ui.now() / 1000)
+	end)
+	local seed = props.seed or 0
+	local function since(): number
+		local given: any = props.since
+		if type(given) == "function" then
+			local call: () -> number = given
+			return call()
+		end
+		return given
+	end
+	local function sending(): boolean
+		return props.sending ~= nil and props.sending()
+	end
+	local function seconds(): number
+		return math.max(0, math.floor(now:get() - since()))
+	end
+	return ui.row {
+		h = 26,
+		gap = "$space.2",
+		items = "center",
+		selectable = false,
+		label = locale.t("ds.working.label"),
+		status.StatusIcon { kind = "working", size = 16 },
+		RollText {
+			function(): string
+				if sending() then
+					return locale.s("ds.working.sending")
+				end
+				local word = WORDS[(seed + seconds() // ROTATE) % #WORDS + 1]
+				return locale.s("ds.working.word", { word = locale.s(word) })
+			end,
+			text_size = "$font.size.md",
+			color = "$text.secondary",
+		},
+		ui.text {
+			function(): string
+				return if sending() then "" else status.elapsed(seconds())
+			end,
+			tabular = true,
+			text_size = "$font.size.md",
+			color = "$text.tertiary",
+		},
+	}
+end)
+]],
 		["apps/zgx/ui/files_stub.luau"] = [[
 -- The files pane's host, made up for tests (no engine in a test host): a
 -- disk in memory, the host's calls (screens/files/api) stubbed to read and

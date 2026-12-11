@@ -194,7 +194,7 @@ function M.Held(props: Props): Node
 				tone = "primary",
 				wrap = true,
 			},
-			FadeText { where, literal = true, style = "caption", color = "$text.tertiary", min_w = 0 },
+			FadeText { where, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", min_w = 0 },
 		},
 		-- Cut short: Show all, before it can be approved.
 		ui.show(function(): boolean

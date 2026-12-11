@@ -1,7 +1,5 @@
 local ds = require("@ds")
 local ContextMenu = require("@ds/context_menu")
-local SessionRow = require("@ds/session_row")
-local ListRow = require("@ds/list_row").ListRow
 
 type Entry = ContextMenu.Entry
 local function add(menu: { Entry }, entry: Entry)
@@ -247,8 +245,20 @@ local function file_menu(f: File): { Entry }
 	}
 end
 
--- A session's row, the sidebar's own, its pin at its end, ringed while a
--- menu opened from the keys is open.
+local SESSION_ROW = ui.variants {
+	base = { bg = "#00000000", hover = { bg = "$hover" }, active = { bg = "$pressed" } },
+	variants = { selected = { [true] = {}, [false] = {} } },
+	compound = {
+		{
+			selected = true,
+			bg = "$zeron.selected.flat.bg",
+			hover = { bg = "$zeron.selected.flat.bg" },
+			active = { bg = "$zeron.selected.flat.bg" },
+		},
+	},
+	defaults = { selected = false },
+}
+
 local function session_row(s: Session): Node
 	return ContextMenu {
 		label = "Session actions",
@@ -258,28 +268,29 @@ local function session_row(s: Session): Node
 		items = function()
 			return session_menu(s)
 		end,
-		ui.row {
+		ui.button {
+			label = s.title,
 			w_full = true,
-			gap = "$space.1",
+			h = 32,
+			px = "$space.2",
+			gap = "$space.2",
 			items = "center",
-			ui.div {
-				grow = 1,
-				min_w = 0,
-				SessionRow.Row {
-					cur = function(): any
-						return { id = s.id, title = s.title, status = s.status, agent = "claude" }
-					end,
-					selected = function(): boolean
-						return selected:get() == s.id
-					end,
-					on_click = function()
-						selected:set(s.id)
-					end,
-				},
+			rounded = "$radius.md",
+			variants = SESSION_ROW {
+				selected = function(): boolean
+					return selected:get() == s.id
+				end,
 			},
+			on_click = function()
+				selected:set(s.id)
+			end,
+			ds.Mark { name = "claude", size = 14, bare = true },
+			ds.FadeText { s.title, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
 			ui.show(function(): boolean
 				return pinned:get()[s.id] == true
-			end, ui.div { shrink = 0, color = "$text.tertiary", ds.Icon { name = "pin", size = 12 } }),
+			end, ui.div { color = "$text.tertiary", ds.Icon { name = "pin", size = 12 } }),
+			if s.status then ds.StatusDot { kind = s.status, size = 8 } else nil,
+			ui.text { s.time, shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" },
 		},
 	}
 end
@@ -303,7 +314,7 @@ local function message(m: Message): Node
 				px = if user then "$space.3" else "$space.1",
 				py = "$space.2",
 				rounded = "$radius.lg",
-				bg = if user then "$zeron.secondary.bg" else "transparent",
+				bg = if user then "$zeron.secondary.bg" else "#00000000",
 				ds.Text { m.text, wrap = true, tone = if m.streaming then "secondary" else "primary" },
 			},
 		},
@@ -321,26 +332,26 @@ local function file_row(f: File): Node
 		items = function()
 			return file_menu(f)
 		end,
-		ListRow {
+		ui.button {
 			label = f.path,
-			h = "$zeron.menu.row",
+			w_full = true,
+			h = 28,
+			px = "$space.2",
+			gap = "$space.2",
+			items = "center",
 			rounded = "$radius.sm",
-			on_click = function() end,
-			ui.row {
-				w_full = true,
-				h_full = true,
-				px = "$space.2",
-				gap = "$space.2",
-				items = "center",
-				ui.div { color = "$text.tertiary", ds.Icon { name = "document", size = 14 } },
-				ds.Text { name, shrink = 0 },
-				ds.FadeText { dir, style = "caption", tone = "tertiary", grow = 1 },
-				ds.Text {
-					f.change or "",
-					style = "mono_small",
-					shrink = 0,
-					color = if f.change == "A" then "$success" else "$warning",
-				},
+			bg = "#00000000",
+			hover = { bg = "$hover" },
+			active = { bg = "$pressed" },
+			ui.div { color = "$text.tertiary", ds.Icon { name = "document", size = 14 } },
+			ui.text { name, shrink = 0, text_size = "$font.size.md", color = "$text.primary" },
+			ds.FadeText { dir, grow = 1, text_size = "$font.size.sm", color = "$text.tertiary" },
+			ui.text {
+				f.change or "",
+				shrink = 0,
+				font = "$font.mono",
+				text_size = "$font.size.xs",
+				color = if f.change == "A" then "$success" else "$warning",
 			},
 		},
 	}
@@ -350,8 +361,13 @@ local function none(): { Entry }?
 	return nil
 end
 
--- (The gallery's titled block: demos/kit.)
-local block = require("@demos/kit").block
+local function block(title: string, ...: Child): Node
+	return ui.column {
+		gap = "$space.3",
+		ds.SectionTitle { title },
+		...,
+	}
+end
 
 return {
 	id = "context-menu",
@@ -377,8 +393,7 @@ return {
 				items = "start",
 				flex_wrap = true,
 				block(
-					"Sessions",
-					-- The list and the room under it: the empty list's own menu.
+					"SESSIONS",
 					ContextMenu {
 						label = "Session list",
 						open = opened("area"),
@@ -399,14 +414,13 @@ return {
 					}
 				),
 				block(
-					"Files",
+					"FILES",
 					ui.column { w = 320, gap = "$zeron.list.gap", table.unpack(files) }
 				),
 			},
-			block("Messages", ui.column { w = 664, gap = "$space.3", table.unpack(messages) }),
-			-- The panels as they open, in place: to see them without a click.
+			block("MESSAGES", ui.column { w = 664, gap = "$space.3", table.unpack(messages) }),
 			block(
-				"Panels",
+				"PANELS",
 				ui.row {
 					gap = "$space.6",
 					items = "start",

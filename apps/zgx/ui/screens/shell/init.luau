@@ -20,7 +20,7 @@ local host = require("@app/screens/settings/host")
 local appearance = require("@app/screens/shell/appearance")
 local motion = require("@ds/motion")
 
-local TITLE_H = require("@app/screens/chat/dock").TITLE_H
+local TITLE_H = 38
 
 for _, module in {
 	"@app/screens/shell/sidebar",
@@ -461,12 +461,7 @@ return function(): Node
 				(panel.focus_moved :: any)()
 			end
 		end,
-		-- The window's glass, or (opaque) its colour.
-		bg = ui.tween(frosted, motion.timed({ from = "$zeron.window", to = "$background" }, "page", "enter")),
-		-- The chats: the sidebar, the page (its composer, a session's files),
-		-- the rail and the title bar. Kept while settings shows, out of
-		-- sight and out of the way, so they come back as they were (scroll,
-		-- draft, files and all).
+		bg = ui.tween(frosted, { from = "$zeron.window", to = "$background", duration = 320, ease = "outQuad" }),
 		ui.column {
 			id = "shell-chats",
 			w_full = true,
@@ -617,8 +612,8 @@ return function(): Node
 			end, {
 				w_full = true,
 				h_full = true,
-				enter = motion.transition(motion.timed({ opacity = { 0, 1 } }, "fast")),
-				exit = motion.transition(motion.timed({ opacity = 0 }, "instant")),
+				enter = motion.transition({ opacity = { 0, 1 }, duration = 140 }),
+				exit = motion.transition({ opacity = 0, duration = 100 }),
 			}),
 		},
 		ds.toast.Host {},

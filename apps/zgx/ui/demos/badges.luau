@@ -40,9 +40,9 @@ return {
 		end
 		local now = os.time()
 		return kit.page(
-			kit.block("Tones", kit.row(table.unpack(tones)), kit.row(table.unpack(tones_md))),
+			kit.block("TONES", kit.row(table.unpack(tones)), kit.row(table.unpack(tones_md))),
 			kit.block(
-				"Looks and shapes",
+				"LOOKS AND SHAPES",
 				kit.row(
 					badge.Badge { "Soft", tone = "accent", size = "md" },
 					badge.Badge { "Solid", tone = "accent", size = "md", look = "solid" },
@@ -54,7 +54,7 @@ return {
 				)
 			),
 			kit.block(
-				"Counts and dots",
+				"COUNTS AND DOTS",
 				kit.row(
 					badge.Count { n = 3 },
 					badge.Count { n = 12, tone = "accent" },
@@ -67,7 +67,7 @@ return {
 				)
 			),
 			kit.block(
-				"Tags",
+				"TAGS",
 				kit.row(
 					badge.Tag { "frontend", hue = "violet", on_remove = function() end },
 					badge.Tag { "design-system", hue = "emerald", on_remove = function() end },
@@ -78,7 +78,7 @@ return {
 				kit.row(table.unpack(filter_tags))
 			),
 			kit.block(
-				"Pull requests",
+				"PULL REQUESTS",
 				kit.row(
 					badge.PullRequest { state = "open", number = 1142, title = "Primitives" },
 					badge.PullRequest { state = "merged", number = 1089 },
@@ -93,7 +93,7 @@ return {
 				)
 			),
 			kit.block(
-				"Reviews and checks",
+				"REVIEWS AND CHECKS",
 				kit.row(
 					badge.Review { state = "approved" },
 					badge.Review { state = "changes" },
@@ -108,7 +108,7 @@ return {
 				)
 			),
 			kit.block(
-				"Files and diffs",
+				"FILES AND DIFFS",
 				kit.row(
 					badge.FileStatus { status = "added" },
 					badge.FileStatus { status = "modified" },
@@ -127,7 +127,7 @@ return {
 				)
 			),
 			kit.block(
-				"People and time",
+				"PEOPLE AND TIME",
 				kit.row(
 					people.AvatarStack { people = TEAM, max = 3 },
 					people.AvatarStack { people = { TEAM[1], TEAM[2] }, size = 24 },

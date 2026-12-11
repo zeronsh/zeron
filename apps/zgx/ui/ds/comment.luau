@@ -1,25 +1,11 @@
 local Button = require("@self/button")
 local material = require("@self/material")
-local control = require("@self/control")
 local IconButton = require("@self/icon_button").IconButton
 local Icon = require("@self/icon")
-local toolbar = require("@self/toolbar")
 local TextArea = require("@self/text_area")
 local people = require("@self/people")
 local SelectionMenu = require("@self/selection_menu")
 local locale = require("@self/locale")
-local Text = require("@self/text")
-local Kbd = require("@self/kbd")
-local motion = require("@self/motion")
-
--- The words either side of the key in "⌘↵ to send" (1 before, 2 after).
-local function send_words(side: number): string
-	local parts = string.split(locale.s("ds.comment.send_hint", { key = "\0" }), "\0")
-	return (string.gsub(parts[side] or "", "^%s*(.-)%s*$", "%1"))
-end
-
--- A location's chip.
-local LOCATION_H = 22
 
 local M = {}
 
@@ -68,20 +54,20 @@ function M.Actions(list: { Action | Node }, focused: ((inside: boolean) -> ())?,
 			table.insert(buttons, a :: Node)
 		end
 	end
-	local place: { [any]: any } = {
+	local group: { [any]: any } = {
 		class = "comment-actions",
-		rounded = "$zeron.icon_button.radius",
-		bg = "$zeron.secondary.bg",
-	}
-	for k, v in box or {} do
-		place[k] = v
-	end
-	return toolbar.Toolbar {
+		role = "toolbar",
 		label = locale.t("ds.comment.actions"),
 		gap = 0,
-		box = place,
+		items = "center",
+		rounded = "$zeron.icon_button.radius",
+		bg = "$zeron.secondary.bg",
 		table.unpack(buttons),
 	}
+	for k, v in box or {} do
+		group[k] = v
+	end
+	return ui.row(group)
 end
 
 M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, on_delete: (() -> ())?, compact: boolean? }): Node
@@ -124,14 +110,16 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 				items = "center",
 				people.name(props.author, "$font.size.md"),
 				if props.at then people.Timestamp { at = props.at } else nil,
-				if props.edited then Text { "· edited", style = "caption", tone = "tertiary", shrink = 0 } else nil,
+				if props.edited then ui.text { "· edited", shrink = 0, text_size = "$font.size.sm", color = "$text.tertiary" } else nil,
 				props.badge,
 			},
-			props.content or SelectionMenu { w_full = true, Text {
+			props.content or SelectionMenu { w_full = true, ui.text {
 				props.body,
 				literal = true,
-				style = "paragraph",
 				wrap = true,
+				text_size = "$font.size.md",
+				line_height = 20,
+				color = "$text.primary",
 			} },
 		},
 		if #actions > 0
@@ -143,7 +131,7 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 				right = 0,
 				opacity = ui.tween(ui.computed(function(): number
 					return if shown() then 1 else 0
-				end), motion.step("fast")),
+				end), { duration = 120 }),
 			})
 			else nil,
 	}
@@ -217,24 +205,7 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 				ui.row {
 					gap = "$space.2",
 					items = "center",
-					-- ("⌘↵ to send", the key where the locale's sentence has it.)
-					ui.row {
-						grow = 1,
-						min_w = 0,
-						gap = "$space.1",
-						items = "center",
-						ui.show(function(): boolean
-							return send_words(1) ~= ""
-						end, Text { function(): string
-							return send_words(1)
-						end, style = "footnote", tone = "tertiary" }),
-						Kbd { keys = "cmd+enter", tone = "quiet" },
-						ui.show(function(): boolean
-							return send_words(2) ~= ""
-						end, Text { function(): string
-							return send_words(2)
-						end, style = "footnote", tone = "tertiary" }),
-					},
+					ui.text { locale.t("ds.comment.send_hint", { key = ui.shortcut_text("cmd+enter") }), grow = 1, text_size = "$font.size.xs", color = "$text.tertiary" },
 					Button { locale.t("common.cancel"), tone = "ghost", size = "sm", on_click = cancel },
 					if props.secondary then Button { props.secondary.label, tone = "secondary", size = "sm", on_click = props.secondary.on_click } else nil,
 					Button {
@@ -249,12 +220,12 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 			},
 			ui.row {
 				grow = 1,
-				h = control.SCALE.md,
+				h = 32,
 				px = "$zeron.space.snug",
 				gap = "$space.2",
 				items = "center",
 				rounded = "$radius.lg",
-				border = control.HAIRLINE,
+				border = 1,
 				bg = material.pick("$zeron.field.glass", "$zeron.field.bg"),
 				border_color = "$zeron.field.edge",
 				role = "button",
@@ -262,11 +233,11 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 				focusable = true,
 				cursor = "text",
 				hover = { border_color = "$zeron.field.edge_hover" },
-				focus = control.ring_over,
+				focus = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = "$zeron.focus.offset" },
 				on_click = function()
 					open:set(true)
 				end,
-				Text { props.placeholder or locale.t("ds.comment.reply_placeholder"), style = "body", color = "$zeron.field.placeholder" },
+				ui.text { props.placeholder or locale.t("ds.comment.reply_placeholder"), text_size = "$font.size.md", color = "$zeron.field.placeholder" },
 			}
 		),
 	}
@@ -278,7 +249,7 @@ function M.Location(text: string): Node
 		return (words.width or 0) > (clip.width or 0) + 0.5
 	end
 	return ui.row {
-		h = LOCATION_H,
+		h = 22,
 		px = "$space.2",
 		gap = "$space.1",
 		min_w = 0,
@@ -286,7 +257,7 @@ function M.Location(text: string): Node
 		rounded = "$radius.md",
 		bg = "$zeron.secondary.bg",
 		color = "$text.secondary",
-		ui.div { y = control.NUDGE, shrink = 0, Icon { name = "document", size = "xs" } },
+		ui.div { y = -0.5, shrink = 0, Icon { name = "document", size = 12 } },
 		ui.row {
 			ref = clip,
 			min_w = 0,
@@ -298,7 +269,7 @@ function M.Location(text: string): Node
 			fade_x = function()
 				return { if over() then 16 else 0, 0 }
 			end,
-			Text { text, style = "mono_small", tone = "inherit", ref = words, literal = true, shrink = 0 },
+			ui.text { text, ref = words, literal = true, shrink = 0, font = "$font.mono", text_size = "$font.size.xs" },
 		},
 	}
 end
@@ -331,8 +302,7 @@ function M.Thread(props: ThreadProps): Node
 				then Button {
 					tone = "ghost",
 					size = "sm",
-					-- Its label on the thread's edge, its wash past it.
-					mr = control.PULL.small_button_on_text,
+					mr = ui.raw(-10, "a small button's padding"),
 					on_click = function()
 						if props.on_resolve then
 							props.on_resolve(not resolved:peek())
@@ -341,12 +311,12 @@ function M.Thread(props: ThreadProps): Node
 						end
 					end,
 					ui.div {
-						y = control.NUDGE,
+						y = -0.5,
 						Icon {
 							name = function()
 								return if resolved:get() then "check-circle" else "check"
 							end,
-							size = "sm",
+							size = 14,
 						},
 					},
 					function()

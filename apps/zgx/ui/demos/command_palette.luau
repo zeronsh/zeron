@@ -3,7 +3,6 @@ local Button = require("@ds/button")
 local Text = require("@ds/text")
 local Icon = require("@ds/icon")
 local Kbd = require("@ds/kbd")
-local Tag = require("@ds/badge").Tag
 local material = require("@ds/material")
 
 type Item = CommandPalette.Item
@@ -11,9 +10,7 @@ type Item = CommandPalette.Item
 local open = ui.state("palette_open", false)
 local recent = ui.state("palette_recent", { "s-onboarding", "a-model", "s-rebase" } :: { string })
 local did = ui.state("palette_did", "")
--- Whether the page shows: ⌘K is its own only then (the styleguide's Find a
--- page gives it up).
-local showing = ui.shared("styleguide.palette_shows", false)
+local page = ui.ref()
 
 local compact = ui.state("palette_compact", false)
 local branches = ui.state("palette_branches", true)
@@ -296,18 +293,13 @@ for _, item in SESSIONS do
 end
 local ROOT: CommandPalette.Page = { id = "root", title = "Zeron", items = ITEMS }
 
--- The app's command: ⌘K while this page shows, and nothing on any other.
 ui.command {
 	id = "command-palette",
 	title = "Command Palette…",
 	menu = "View",
-	key = function(): string?
-		return if showing:get() then "cmd+k" else nil
-	end,
-	reserved = true,
 	run = function()
-		if showing:peek() then
-			open:set(not open:peek())
+		if page.mounted then
+			open:set(true)
 		end
 	end,
 }
@@ -329,7 +321,14 @@ local function tries(): { Node }
 			ui.row {
 				gap = "$space.3",
 				items = "center",
-				Tag { t[1], size = "sm" },
+				ui.row {
+					h = 22,
+					px = "$space.2",
+					items = "center",
+					rounded = "$radius.sm",
+					bg = "$zeron.secondary.bg",
+					ui.text { t[1], literal = true, font = "$font.mono", text_size = "$font.size.sm", color = "$text.primary" },
+				},
 				Text { t[2], style = "caption", tone = "secondary" },
 			}
 		)
@@ -342,13 +341,31 @@ return {
 	title = "Command palette",
 	about = "⌘K: go anywhere, do anything. One fuzzy search over sessions, actions, places and settings.",
 	demo = function(): Node
-		ui.on_cleanup(function()
-			showing:set(false)
-		end)
 		return ui.column {
+			ref = page,
 			gap = "$space.5",
-			on_mount = function()
-				showing:set(true)
+			focusable = true,
+			focus = { outline = 0 },
+			on_key = function(e): boolean
+				if (e.meta or e.cmd) and (e.key == "k" or e.key == "K") then
+					open:set(not open:peek())
+					return true
+				end
+				return false
+			end,
+			on_mount = function(el)
+				ui.after(0, function()
+					el:focus()
+				end)
+				ui.effect(function()
+					if not open:get() then
+						ui.after(0, function()
+							if page.mounted then
+								el:focus()
+							end
+						end)
+					end
+				end)
 			end,
 			ui.row {
 				gap = "$space.3",
@@ -375,7 +392,7 @@ return {
 			},
 			ui.column {
 				gap = "$space.2",
-				Text { "Try", style = "caption_strong", tone = "tertiary" },
+				Text { "TRY", style = "label", tone = "tertiary" },
 				table.unpack(tries()),
 			},
 			CommandPalette { open = open, root = ROOT, recent = recent },

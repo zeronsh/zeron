@@ -18,8 +18,6 @@ local status = require("@self/status")
 local control = require("@self/control")
 local locale = require("@self/locale")
 local hue = require("@self/orch_hue")
-local FadeText = require("@self/fade_text")
-local Text = require("@self/text")
 
 export type Report = {
 	id: string,
@@ -99,10 +97,9 @@ return ui.component(function(props: Props): Node
 			items = "center",
 			rounded = ROW_RADIUS,
 			bg = function(): string
-				return if hovered:get() then "$hover" else "transparent"
+				return if hovered:get() then "$hover" else "#00000000"
 			end,
 			hover = {},
-			focus = control.ring,
 			active = { bg = "$pressed" },
 			on_hover = function(inside: boolean)
 				hovered:set(inside)
@@ -112,14 +109,16 @@ return ui.component(function(props: Props): Node
 					props.on_open(now:peek().from_chat)
 				end
 			end,
-			FadeText {
+			ui.text {
 				function(): string
 					return title(now:get().from_chat)
 				end,
 				shrink = 1,
 				min_w = 0,
 				max_w = 200,
-				style = "caption_strong",
+				truncate = true,
+				text_size = "$font.size.sm",
+				weight = "$font.weight.medium",
 				color = "$text.primary",
 			},
 			-- (Its tone is fixed as a badge is made: a state that moves
@@ -137,23 +136,24 @@ return ui.component(function(props: Props): Node
 					class = "orch-report-state",
 				}
 			end, { shrink = 0 }),
-			FadeText {
+			ui.text {
 				function(): string
 					return now:get().summary or ""
 				end,
 				grow = 1,
 				min_w = 0,
-				style = "caption",
+				truncate = true,
+				text_size = "$font.size.sm",
 				color = "$text.secondary",
 			},
-			Text {
+			ui.text {
 				function(): string
 					local at = now:get().at
 					return if at then status.ago(status.since(at)) else ""
 				end,
 				shrink = 0,
 				tabular = true,
-				style = "footnote",
+				text_size = "$font.size.xs",
 				color = "$text.tertiary",
 			},
 		}
@@ -175,23 +175,24 @@ return ui.component(function(props: Props): Node
 			gap = "$zeron.list.gap",
 			ui.row {
 				w_full = true,
-				h = control.SCALE.xs,
+				h = 24,
 				px = "$space.2",
 				gap = "$space.2",
 				items = "center",
 				color = "$text.tertiary",
-				Icon { name = "users-group-rounded", size = "sm" },
-				Text {
+				Icon { name = "users-group-rounded", size = 14 },
+				ui.text {
 					locale.t("orch.reports.title"),
-					style = "label",
+					text_size = "$font.size.xs",
+					weight = "$font.weight.medium",
 					color = "$text.tertiary",
 				},
-				Text {
+				ui.text {
 					function(): string
 						return tostring(#all())
 					end,
 					tabular = true,
-					style = "footnote",
+					text_size = "$font.size.xs",
 					color = "$text.tertiary",
 				},
 			},
@@ -209,27 +210,26 @@ return ui.component(function(props: Props): Node
 					return open:get()
 				end,
 				w_full = true,
-				h = control.SCALE.sm,
+				h = 28,
 				px = "$space.2",
 				gap = "$space.2",
 				items = "center",
 				rounded = ROW_RADIUS,
-				bg = "transparent",
-				hover = control.wash(),
-				focus = control.ring,
+				bg = "#00000000",
+				hover = { bg = "$hover" },
 				on_click = function()
 					open:set(not open:peek())
 				end,
 				ui.div {
 					color = "$text.tertiary",
 					rotate = ui.spring(open, { from = 0, to = 90, stiffness = 380, damping = 30 }),
-					Icon { name = "alt-arrow-right", size = "sm" },
+					Icon { name = "alt-arrow-right", size = 14 },
 				},
-				Text {
+				ui.text {
 					function(): string
 						return if open:get() then locale.s("orch.reports.show_less") else locale.s("orch.reports.show_more", { n = more() })
 					end,
-					style = "caption",
+					text_size = "$font.size.sm",
 					color = "$text.secondary",
 				},
 			}),

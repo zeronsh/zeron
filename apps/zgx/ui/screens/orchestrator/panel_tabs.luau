@@ -954,7 +954,7 @@ local Profile = ui.component(function(props: { bot: string }): Node
 			end, function(kind: string): Node
 				if kind == "paused" then
 					return ds.Button {
-						ds.Icon { name = "action-play", size = "sm" },
+						ds.Icon { name = "action-play", size = 14 },
 						ui.t("orch.page.resume") :: any,
 						id = "orch-pause",
 						tone = "secondary",
@@ -986,8 +986,8 @@ local Profile = ui.component(function(props: { bot: string }): Node
 		w_full = true,
 		px = "$space.3",
 		rounded = "$radius.xl",
-		bg = material.card(),
-		border = control.HAIRLINE,
+		bg = material.pick("$zeron.settings.tint", "$zeron.settings.card"),
+		border = 1,
 		border_color = "$border.subtle",
 		hidden = function(): boolean
 			return crewed(id) or needs:get() == 0
@@ -1326,8 +1326,10 @@ local function Opened(id: string, d: { [string]: any }?): Node
 					end
 					return M.title(d.kind, d) or locale.s(KINDS[d.kind].title)
 				end,
-				style = "heading",
-				tone = "primary",
+				text_size = "$font.size.lg",
+				line_height = "$font.line.lg",
+				weight = "$font.weight.medium",
+				color = "$text.primary",
 				grow = 1,
 				shrink = 1,
 				min_w = 0,

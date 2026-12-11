@@ -43,7 +43,6 @@ local function about(e: state.Entry): string
 	return ui.t(`themes.page.about.{key}`):get()
 end
 
--- Where it came from, leading the line under its name.
 local function byline(e: state.Entry): string
 	if e.source == "template" then
 		return ui.t("themes.page.byline.template", { name = template_name(e.template) }):get()
@@ -222,7 +221,7 @@ local function controls(e: state.Entry, now: State<any>): Node
 	if #groups == 0 then
 		more = ui.div { w = "$zeron.icon_button.sm", h = "$zeron.icon_button.sm", shrink = 0 }
 	else
-		local anchor = ds.IconButton(Menu.trigger {
+		local anchor = ds.IconButton {
 			icon = "more-horizontal",
 			label = function(): string
 				return ui.t("themes.page.more_for", { name = now:get().name }):get()
@@ -232,16 +231,15 @@ local function controls(e: state.Entry, now: State<any>): Node
 			on_click = function()
 				menu_open:set(not menu_open:peek())
 			end,
-		})
-		local panel: { [any]: any } = { open = menu_open, anchor = anchor }
+		}
+		local panel: { [any]: any } = { open = menu_open, anchor = anchor, placement = { side = "bottom", align = "end", offset = 4 }, w = 220 }
 		for i, g in groups do
 			if i > 1 then
 				table.insert(panel, Menu.Rule {})
 			end
 			table.insert(panel, g)
 		end
-		-- (The menu draws its anchor, the ⋯, in place.)
-		more = ui.menu(Menu.more(panel))
+		more = ui.menu(Menu.panel(panel))
 	end
 	return ui.row {
 		gap = "$space.2",
@@ -277,10 +275,8 @@ local function row(e: state.Entry, _i: number, now: State<any>): Node
 			description = function(): string
 				return about(now:get())
 			end,
-			-- (The line left whole to what's wrong, when something is.)
 			byline = function(): string
-				local it = now:get()
-				return if it.status and it.status.ok == false then "" else byline(it)
+				return byline(now:get())
 			end,
 			lead = ThemeSwatch.Swatch {
 				themes = function(): { string }

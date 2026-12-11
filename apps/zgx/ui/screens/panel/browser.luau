@@ -1,7 +1,6 @@
 -- A browser tab: a web page beside the chat, as Zeron's right panel has it (crates/ui/src/browser: the address bar, back and forward, reload, open in the default
 
 local ds = require("@ds")
-local control = require("@ds/control")
 local Icon = require("@ds/icon")
 local IconButton = require("@ds/icon_button").IconButton
 local FileIcon = require("@ds/file_icons")
@@ -16,9 +15,6 @@ local Suggest = require("@app/screens/panel/browser_suggest")
 local ContextMenu = require("@ds/context_menu")
 local SCRIPT = require("@app/screens/panel/annotate_script")
 local FIND_SCRIPT = require("@app/screens/panel/find_script")
-local Text = require("@ds/text")
--- The composer's cargo (screens/chat/shared), if the chat page is here (a
--- fixture mounts the panel alone).
 local shared: any = nil
 do
 	local ok, found = pcall(function(): any
@@ -48,8 +44,7 @@ local focused_once = ui.state("panel_browser_focused", {} :: { [string]: boolean
 local webs: { [string]: any } = {}
 local nonces = ui.state("panel_browser_nonces", {} :: { [string]: number })
 local last_chips = ui.state("panel_browser_last_chip", {} :: { [string]: string })
--- Most picks one mode takes (a page's own script answers; it could
--- otherwise stream chips in without a click).
+local FIND_FIELD, FIND_TALLY = 360, 96
 local MOST_PICKS = 24
 
 local DOTS = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5.25" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="18.75" cy="12" r="1.75"/></svg>'
@@ -251,7 +246,7 @@ end
 
 local function page_theme(): { [string]: any }
 	local function colour(name: string): string?
-		local v = ds.look.worn(name)
+		local v = ui.theme.get(name)
 		return if type(v) == "string" and string.sub(v, 1, 1) == "#" then v else nil
 	end
 	local kind = ui.theme.kind()
@@ -667,7 +662,6 @@ Page = ui.component(function(props: Props): Node
 	local more_menu = ContextMenu {
 		open = menu_open,
 		label = ui.t("panel.browser.more"),
-		ring = "$zeron.icon_button.radius",
 		shrink = 0,
 		items = function(): { any }
 			local page = can_leave()
@@ -779,24 +773,25 @@ Page = ui.component(function(props: Props): Node
 					end,
 					-- zgx-lint: allow(untracked-get)
 					tooltip = ui.t("panel.browser.zoom.reset"):get(),
-					h = control.SCALE.xs,
+					h = 20,
 					px = "$space.2",
 					rounded = "$radius.full",
 					bg = "$zeron.secondary.bg",
-					hover = control.WASH_FILL,
+					hover = { bg = "$zeron.secondary.hover" },
 					active = { bg = "$zeron.secondary.active" },
 					cursor = "pointer",
 					on_click = function()
 						zoom(0)
 					end,
-					Text {
+					ui.text {
 						function(): string
 							return data.percent(zoom_now())
 						end,
-						style = "label",
-						tone = "secondary",
 						literal = true,
 						tabular = true,
+						text_size = "$font.size.xs",
+						weight = "$font.weight.medium",
+						color = "$text.secondary",
 					},
 				}),
 				ui.show(loading, ds.ProgressRing {
@@ -832,19 +827,21 @@ Page = ui.component(function(props: Props): Node
 		},
 	}
 
-	-- The bar: back, forward and reload (stop while loading), the address,
-	-- annotate, and the rest under ⋯ (open in the default browser among it).
-	-- (Three Tab stops: the history pair, the address, the page's controls;
-	-- each pair or trio a toolbar of its own, so the arrows move within it
-	-- and the field keeps its own arrows for the caret.)
-	local bar = ds.Toolbar {
-		look = "bar",
-		roving = false,
+	local bar = ui.row {
+		id = `panel-browser-bar-{id}`,
 		label = ui.t("panel.browser.bar"),
-		box = { id = `panel-browser-bar-{id}` },
-		ds.ToolbarGroup {
-		label = ui.t("panel.browser.navigation"),
+		w_full = true,
+		h = 40,
+		shrink = 0,
+		px = "$space.2",
 		gap = "$space.1",
+		items = "center",
+		ui.row {
+		role = "toolbar",
+		label = ui.t("panel.browser.navigation"),
+		shrink = 0,
+		gap = "$space.1",
+		items = "center",
 		IconButton {
 			icon = "arrow-left",
 			label = ui.t("common.back"),
@@ -891,19 +888,20 @@ Page = ui.component(function(props: Props): Node
 		}),
 		},
 		field_row,
-		ds.ToolbarGroup {
+		ui.row {
+		role = "toolbar",
 		label = ui.t("panel.browser.page_controls"),
+		shrink = 0,
 		gap = "$space.1",
+		items = "center",
 		ds.ToggleButton {
 			id = `panel-browser-annotate-{id}`,
 			on = mode,
 			icon = "cursor",
 			tone = "quiet",
 			label = ui.t("panel.browser.annotate"),
-			tooltip = ds.Tooltip {
-				ui.t("panel.browser.annotate_tooltip"),
-				keys = if shell_keys then shell_keys.combo("panel.annotate") else "cmd+shift+i",
-			} :: any,
+			-- zgx-lint: allow(untracked-get)
+			tooltip = ui.t("panel.browser.annotate_tooltip", { key = ui.shortcut_text(if shell_keys then shell_keys.combo("panel.annotate") else "cmd+shift+i") }):get(),
 			tooltip_side = "bottom",
 			disabled = function(): boolean
 				return not can_leave() or failed()
@@ -932,14 +930,14 @@ Page = ui.component(function(props: Props): Node
 		items = "center",
 		color = "$zeron.tone.danger.ink",
 		live = "polite",
-		ui.div { y = control.NUDGE, aria_hidden = true, Icon { name = "danger-triangle", size = "xs" } },
-		Text {
+		ui.div { y = -0.5, aria_hidden = true, Icon { name = "danger-triangle", size = 12 } },
+		ui.text {
 			function(): string
 				local why = problem:get()
 				return if why then ui.t(why):get() else ""
 			end,
-			style = "caption",
-			tone = "inherit",
+			text_size = "$font.size.sm",
+			line_height = "$font.line.sm",
 			wrap = true,
 		},
 	})
@@ -952,10 +950,7 @@ Page = ui.component(function(props: Props): Node
 	end
 	local function find_theme(): string
 		local t = page_theme()
-		-- (A hex colour: its first seven characters, at 35%.)
-		local accent: string? = t.accent
-		local wash = if accent then string.sub(accent, 1, 7) .. "59" else nil
-		return js({ wash = wash, accent = t.accent, ink = t.on_accent })
+		return js({ wash = "rgba(146,119,176,.35)", accent = t.accent or "#9277b0", ink = t.on_accent or "#ffffff" })
 	end
 	local function took(value: any)
 		if type(value) == "table" and type(value.count) == "number" then
@@ -1017,6 +1012,18 @@ Page = ui.component(function(props: Props): Node
 			end
 		end
 	end)
+	local function tally(): string
+		if query:get() == "" then
+			return ""
+		end
+		local f = found:get()
+		if f.count == 0 then
+			return ui.t("panel.browser.find.no_results"):get()
+		end
+		return if f.current > 0
+			then ui.t("panel.browser.find.tally", { current = tostring(f.current), count = tostring(f.count) }):get()
+			else tostring(f.count)
+	end
 	local function none(): boolean
 		return found:get().count == 0
 	end
@@ -1120,27 +1127,21 @@ Page = ui.component(function(props: Props): Node
 				return `{it().name}, {says(it())}`
 			end,
 			w_full = true,
-			h = control.SCALE.md,
+			h = 32,
 			gap = "$space.2",
 			items = "center",
 			ui.div { w = "$zeron.icon_button.sm", shrink = 0, items = "center", justify = "center", aria_hidden = true, FileIcon { name = one.name, size = 16 } },
-			FadeText {
-				function(): string
+			FadeText { function(): string
 				return it().name
-			end,
-				style = "caption",
-				literal = true,
-				shrink = 1,
-				color = "$text.primary",
-			},
-			Text {
+			end, literal = true, shrink = 1, text_size = "$font.size.sm", color = "$text.primary" },
+			ui.text {
 				function(): string
 					return says(it())
 				end,
-				style = "caption",
 				literal = true,
 				shrink = 0,
 				tabular = true,
+				text_size = "$font.size.sm",
 				color = function(): string
 					return if phase() == "failed" then "$zeron.tone.danger.ink" else "$text.tertiary"
 				end,
@@ -1204,20 +1205,85 @@ Page = ui.component(function(props: Props): Node
 		download_rows,
 	})
 
-	local find_bar = ui.show(find_open, ds.FindBar {
+	local find_bar = ui.show(find_open, ui.row {
 		id = `panel-browser-find-{id}`,
+		role = "toolbar",
 		label = ui.t("panel.browser.find.label"),
-		name = ui.t("panel.browser.find.label"),
-		query = query,
-		input_ref = find_input,
-		autofocus = true,
-		tally = function(): string
-			local f = found:get()
-			return ds.FindBarTally { query = query:get(), count = f.count, current = f.current }
-		end,
-		none = none,
-		on_step = step,
-		on_close = close_find,
+		w_full = true,
+		shrink = 0,
+		p = "$space.1",
+		gap = "$space.1",
+		items = "center",
+		border_sides = { 0, 0, 1, 0 },
+		border_color = "$border.subtle",
+		ui.div { w = "$zeron.icon_button.sm", shrink = 0, items = "center", justify = "center", color = "$text.tertiary", Icon { name = "search", size = 14 } },
+		ds.TextField {
+			input_ref = find_input,
+			value = query,
+			name = ui.t("panel.browser.find.label") :: any,
+			placeholder = ui.t("panel.browser.find.placeholder") :: any,
+			size = "sm",
+			grow = 1,
+			max_w = FIND_FIELD,
+			select_on_focus = true,
+			autofocus = true,
+			trailing = ui.row {
+				pr = "$space.1",
+				FadeText {
+					tally,
+					literal = true,
+					max_w = FIND_TALLY,
+					tabular = true,
+					text_size = "$font.size.xs",
+					color = "$text.tertiary",
+				},
+			},
+			on_key = function(e: any): boolean?
+				local k = string.lower(e.key)
+				if k == "enter" then
+					step(if e.shift then -1 else 1)
+					return true
+				end
+				if k == "escape" then
+					close_find()
+					return true
+				end
+				return nil
+			end,
+		},
+		ui.div { grow = 0.001 },
+		ui.row {
+			shrink = 0,
+			gap = "$zeron.space.hair",
+			items = "center",
+			IconButton {
+				icon = "arrow-up",
+				label = ui.t("panel.browser.find.previous"),
+				size = "sm",
+				tooltip_side = "bottom",
+				disabled = none,
+				on_click = function()
+					step(-1)
+				end,
+			},
+			IconButton {
+				icon = "arrow-down",
+				label = ui.t("panel.browser.find.next"),
+				size = "sm",
+				tooltip_side = "bottom",
+				disabled = none,
+				on_click = function()
+					step(1)
+				end,
+			},
+			IconButton {
+				icon = "close",
+				label = ui.t("common.close"),
+				size = "sm",
+				tooltip_side = "bottom",
+				on_click = close_find,
+			},
+		},
 	})
 
 	local chat_id = ui.computed(function(): string?

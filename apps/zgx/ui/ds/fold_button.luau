@@ -1,5 +1,4 @@
 local control = require("@self/control")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -24,16 +23,16 @@ function M.FoldButton(props: Props): Node
 		rounded = "$radius.sm",
 		bg = "$zeron.secondary.bg",
 		color = "$text.secondary",
-		hover = control.WASH_FIRM,
+		hover = { bg = "$zeron.secondary.hover", color = "$text.primary" },
 		active = { bg = "$zeron.secondary.active", color = "$text.primary" },
 		focus = control.ring,
 		cursor = "pointer",
 		selectable = false,
 		on_click = props.on_click,
-		Text {
+		ui.text {
 			props.label,
-			style = "label",
-			tone = "inherit",
+			text_size = "$font.size.xs",
+			weight = "$font.weight.medium",
 		},
 	}
 	for k, v in props.place or {} do

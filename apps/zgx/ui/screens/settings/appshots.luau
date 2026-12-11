@@ -3,7 +3,6 @@
 local ds = require("@ds")
 local search = require("@app/screens/settings/search")
 local Appshots = require("@app/screens/chat/appshots")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -19,7 +18,9 @@ search.index(M.ID, ui.t("settings.appshots.title"), ui.t("settings.appshots.term
 	{ key = "text", title = ui.t("settings.appshots.text.label"), terms = ui.t("settings.appshots.text.terms") },
 })
 
-local row = search.row
+local function row(key: string, props: any): Node
+	return search.anchor(key, ds.Settings.Row(props))
+end
 
 local function state(): any
 	return Appshots.state:get() or {}
@@ -89,8 +90,7 @@ local Recorder = ui.component(function(_: {}): Node
 		Appshots.set_recording(false)
 	end
 	return ds.Button {
-		-- (Ghost: its caps are the control's face.)
-		tone = "ghost",
+		tone = "secondary",
 		size = "sm",
 		label = function(): string
 			return if listening:get() then ui.t("settings.appshots.press"):get() else ui.t("settings.appshots.change_shortcut", { keys = shown(Appshots.shortcut:get()) }):get()
@@ -119,11 +119,11 @@ local Recorder = ui.component(function(_: {}): Node
 			end
 			return true
 		end,
-		ui.show(listening, ui.text { ui.t("settings.appshots.press_now") }, ui.presence(function(): string
-			return Appshots.shortcut:get()
-		end, function(combo: string): Node
-			return ds.Kbd { keys = combo }
-		end)),
+		ui.text {
+			function(): string
+				return if listening:get() then ui.t("settings.appshots.press_now"):get() else shown(Appshots.shortcut:get())
+			end,
+		},
 	} :: any
 end)
 
@@ -189,11 +189,10 @@ M.view = ui.component(function(_: {}): Node
 						end
 						return ui.t("settings.appshots.destination.automatic_description"):get()
 					end,
-					control_width = "sm",
 					control = ds.Select {
 						value = Appshots.destination,
 						name = ui.t("settings.appshots.destination.label"),
-						-- (Read in the locale shown: they follow it.)
+						w = 148,
 						options = function(): { any }
 							return {
 								{ value = "automatic", label = ui.t("settings.appshots.destination.automatic"):get() },
@@ -239,7 +238,7 @@ M.view = ui.component(function(_: {}): Node
 			gap = "$space.3",
 			items = "center",
 			pl = ds.Settings.inset(),
-			Text { ui.t("settings.appshots.changed"), style = "caption", tone = "secondary" },
+			ui.text { ui.t("settings.appshots.changed"), text_size = "$font.size.sm", color = "$text.secondary" },
 			ds.Button { tone = "ghost", size = "sm", on_click = Appshots.refresh, ui.t("settings.appshots.check_again") },
 		},
 	}

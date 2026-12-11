@@ -629,7 +629,7 @@ test("an agent's completion settings decide what $ and / open", function()
 	open(app, "s2")
 	local function popup(): boolean
 		for line in app:tree():gmatch("[^\n]+") do
-			if line:find("mention-tray", 1, true) and not line:find(" hidden", 1, true) then
+			if line:find("mention-popover", 1, true) and not line:find(" hidden", 1, true) then
 				return true
 			end
 		end

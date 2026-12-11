@@ -12,11 +12,10 @@ M.LIFT = 48
 function M.hero_offset(): number
 	return M.TITLE_H / 2 - M.LIFT
 end
--- Its sides' room from the page's edges.
-M.SIDES = "$space.6"
+M.SIDES = ui.raw(32, "the composer's room from the page's edges")
 
 function M.head(): number
-	return (ui.theme.get("zeron.files.head") :: number)
+	return (ui.theme.get("zeron.files.head") :: number?) or 40
 end
 
 function M.page_pad(): any

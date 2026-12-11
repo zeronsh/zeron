@@ -7,34 +7,22 @@ local Menu = require("@ds/menu")
 local toast = require("@ds/toast")
 local status = require("@ds/status")
 local route = require("@app/screens/shell/route")
-local Text = require("@ds/text")
-local control = require("@ds/control")
 
 local M = {}
 
--- The bar's tab height and its tile, as a session's tab (shell/session_tabs).
--- The gap between circles is cut out of the one behind, not painted: what's
--- under the button shows through it, whatever the button's state or the theme.
-local BUTTON_H, TILE, GAP_CUT = control.SCALE.sm, control.ICON.xl, 2.5
--- How far along each circle stands: enough of the one behind shows to know it.
+local BUTTON_H, TILE, GAP_CUT = 28, 20, 2.5
 local STEP = 15
 local MARK_SIDE = 11
 local MOST = 3
-local GLYPH = require("@ds/control").ICON.md
--- The button's insets: its circles as far in as they are from its top, its
--- glyph clear of its end.
-local INSET_L, INSET_R = ui.theme.get("space.1") :: number, ui.theme.get("zeron.space.tight") :: number
-local GAP = 5
-local WIDTH, MARK = 340, 28
--- The most the list stands, Update all's strip included; past that it scrolls.
+local GLYPH = 16
+local INSET_L, INSET_R, GAP = 4, 6, 5
+local WIDTH, MARK, ACTION_H = 340, 28, 26
 local MOST_LIST_H = 240
 local ROW_H = 52
 local HEAD_H = 44
 local EDGE_FADE = 20
--- The room over the first row with nothing else up there.
-local TOP_ROOM = ui.theme.get("space.2") :: number
--- Update all's list: its lines, and how tall before it scrolls.
-local REVIEW_ROW_H, REVIEW_MARK = control.SCALE.lg, 24
+local TOP_ROOM = 8
+local REVIEW_ROW_H, REVIEW_MARK = 40, 24
 local REVIEW_LIST_H = 6 * REVIEW_ROW_H
 local DIALOG_GONE_MS = 150
 
@@ -210,7 +198,22 @@ end
 
 local function mark_of(r: any, size: number, bare: boolean?): Node
 	if r.kind == "zeron" then
-		return ds.Mark { name = "zeron", size = size, bare = bare, label = false }
+		if bare then
+			return ui.svg { src = "assets/icons/zeron-mark.svg", w = size, h = size, shrink = 0 }
+		end
+		return ui.row {
+			w = size,
+			h = size,
+			shrink = 0,
+			items = "center",
+			justify = "center",
+			rounded = ui.raw(size * 0.25, "as a mark's tile"),
+			bg = "$zeron.mark.bg",
+			border = 1,
+			border_color = "$zeron.mark.border",
+			shadow = "$shadow.sm",
+			ui.svg { src = "assets/icons/zeron-mark.svg", w = size * 0.62, h = size * 0.62, shrink = 0 },
+		}
 	end
 	return ds.AgentMark {
 		label = r.name or "",
@@ -353,20 +356,25 @@ end
 local function action_button(r: any, close: () -> ()): Node
 	local primary = r.action == "restart" or (#rows:peek() == 1 and (r.action == "update" or r.action == "retry"))
 	local enabled = r.connected or r.action == "steps" or r.action == "copy"
-	return ds.Button {
-		function(): string
-			return label_of(r)
-		end,
+	return ui.button {
 		id = `update-action-{r.id}`,
 		label = `{label_of(r)} · {name_of(r)}`,
-		tone = if primary then "primary" else "secondary",
-		size = "sm",
-		shape = "pill",
-		shrink = 0,
 		disabled = not enabled,
+		h = ACTION_H,
+		px = ui.raw(10, "an action's inset"),
+		shrink = 0,
+		items = "center",
+		justify = "center",
+		rounded = "$radius.full",
+		bg = if primary then "$text.primary" else "$hover",
+		color = if primary then "$background" else "$text.secondary",
+		opacity = if enabled then 1 else 0.45,
+		hover = if not enabled then nil elseif primary then { opacity = 0.85 } else { color = "$text.primary" },
+		cursor = if enabled then "pointer" else nil,
 		on_click = function()
 			act(r, close)
 		end,
+		ui.text { label_of(r), literal = true, text_size = "$font.size.xs", weight = "$font.weight.medium" },
 	}
 end
 
@@ -374,18 +382,23 @@ local function skip_button(r: any): Node?
 	if skip_token(r) == nil then
 		return nil
 	end
-	return ds.Button {
-		ui.t("shell.updates.skip"),
+	return ui.button {
 		id = `update-skip-{r.id}`,
 		label = `{locale.s("shell.updates.skip")} · {name_of(r)}`,
 		tooltip = locale.s("shell.updates.skip_hint"),
-		tone = "ghost",
-		size = "sm",
-		shape = "pill",
+		h = ACTION_H,
+		px = ui.raw(4, "words, close by what's beside them"),
 		shrink = 0,
+		items = "center",
+		bg = "#00000000",
+		color = "$text.tertiary",
+		hover = { color = "$text.primary", bg = "#00000000" },
+		active = { bg = "#00000000" },
+		cursor = "pointer",
 		on_click = function()
 			skip({ r })
 		end,
+		ui.text { ui.t("shell.updates.skip"), text_size = "$font.size.xs", weight = "$font.weight.medium" },
 	}
 end
 
@@ -393,7 +406,7 @@ local function row(r: any, close: () -> ()): Node
 	return ui.row {
 		id = `update-row-{r.id}`,
 		w_full = true,
-		min_h = ROW_H,
+		min_h = ui.raw(ROW_H, "a row of two lines and its room"),
 		px = "$space.3",
 		py = "$space.2",
 		gap = "$space.3",
@@ -402,19 +415,19 @@ local function row(r: any, close: () -> ()): Node
 		ui.column {
 			grow = 1,
 			min_w = 0,
-			gap = ui.raw(control.HAIRLINE, "a name and its line, one thing"),
-			ds.FadeText { name_of(r), style = "caption_strong", literal = true, w_full = true, color = "$text.primary", truncate = true },
+			gap = ui.raw(1, "a name and its line, one thing"),
+			ds.FadeText { name_of(r), literal = true, w_full = true, text_size = "$font.size.sm", weight = "$font.weight.medium", color = "$text.primary", truncate = true },
 			ds.FadeText {
 				line_of(r),
-				style = "footnote",
 				literal = true,
 				w_full = true,
+				text_size = "$font.size.xs",
 				color = if r.phase == "failed" and r.connected then "$danger" else "$text.secondary",
 				tabular = true,
 			},
 		},
 		if r.active then ui.div { shrink = 0, status.StatusIcon { kind = "working", size = 14 } } else nil,
-		if r.phase == "updated" then ui.div { shrink = 0, color = "$success", ds.Icon { name = "check", size = "sm" } } else nil,
+		if r.phase == "updated" then ui.div { shrink = 0, color = "$success", ds.Icon { name = "check", size = 14 } } else nil,
 		skip_button(r),
 		if r.action then action_button(r, close) else nil,
 	}
@@ -497,25 +510,26 @@ end
 local function review_row(r: any, side: string, out: boolean?): Node
 	return ui.row {
 		w_full = true,
-		h = REVIEW_ROW_H,
+		h = ui.raw(REVIEW_ROW_H, "a line of the list and its room"),
 		gap = "$space.3",
 		items = "center",
 		opacity = if out then 0.55 else 1,
 		ui.div { shrink = 0, mark_of(r, REVIEW_MARK) },
 		ds.FadeText {
 			name_of(r),
-			style = "caption_strong",
 			literal = true,
 			grow = 1,
+			text_size = "$font.size.sm",
+			weight = "$font.weight.medium",
 			color = "$text.primary",
 		},
 		ds.FadeText {
 			side,
-			style = "footnote",
 			literal = true,
 			shrink = 1,
 			max_w = "60%",
 			tabular = true,
+			text_size = "$font.size.xs",
 			color = "$text.secondary",
 		},
 	}
@@ -524,11 +538,11 @@ end
 local function review_caption(words: string): Node
 	return ds.FadeText {
 		words,
-		style = "footnote",
 		literal = true,
 		w_full = true,
 		pt = "$space.2",
 		pb = "$space.1",
+		text_size = "$font.size.xs",
 		color = "$text.tertiary",
 	}
 end
@@ -570,12 +584,13 @@ local function review_list(): Node
 	end
 	local notes: { any } = { w_full = true, gap = "$space.1" }
 	local function note(words: string, ink: string?)
-		table.insert(notes, Text {
+		table.insert(notes, ui.text {
 			words,
-			style = "footnote",
 			literal = true,
 			wrap = true,
 			w_full = true,
+			text_size = "$font.size.xs",
+			line_height = "$font.line.xs",
 			color = ink or "$text.secondary",
 		})
 	end
@@ -594,7 +609,7 @@ local function review_list(): Node
 		gap = "$space.3",
 		ui.scroll {
 			w_full = true,
-			max_h = REVIEW_LIST_H,
+			max_h = ui.raw(REVIEW_LIST_H, "six lines, then it scrolls"),
 			fade = { EDGE_FADE, EDGE_FADE },
 			fade_overflow = true,
 			ui.column(parts),
@@ -681,7 +696,7 @@ local function panel(open: any, anchor: any, reviewing: any): Node
 							return ui.raw(above(), "the room over the first row")
 						end,
 						pb = function(): any
-							return if can_update_all() then "$space.1" else "$space.2"
+							return if can_update_all() then "$space.1" else ui.raw(TOP_ROOM, "as much as over them")
 						end,
 						on_resize = function(size: { w: number, h: number })
 							if math.abs(size.h - content_h:peek()) >= 0.5 then
@@ -695,11 +710,11 @@ local function panel(open: any, anchor: any, reviewing: any): Node
 								if #groups > 1 then
 									table.insert(parts, ds.FadeText {
 										g.name,
-										style = "footnote",
 										literal = true,
 										w_full = true,
 										px = "$space.3",
 										pt = "$space.2",
+										text_size = "$font.size.xs",
 										color = "$text.tertiary",
 									})
 								end
@@ -718,23 +733,28 @@ local function panel(open: any, anchor: any, reviewing: any): Node
 						left = 0,
 						right = 0,
 						top = 0,
-						h = HEAD_H,
+						h = ui.raw(HEAD_H, "Update all's strip"),
 						on_press = function() end,
 						pl = "$space.3",
 						pr = "$space.2",
 						items = "center",
 						justify = "end",
-						ds.Button {
-							ui.t("shell.updates.update_all"),
+						ui.button {
 							id = "updates-all",
 							label = ui.t("shell.updates.update_all"),
-							tone = "primary",
-							size = "sm",
-							shape = "pill",
+							h = ACTION_H,
+							px = ui.raw(10, "an action's inset"),
+							items = "center",
+							rounded = "$radius.full",
+							bg = "$text.primary",
+							color = "$background",
+							hover = { opacity = 0.85 },
+							cursor = "pointer",
 							on_click = function()
 								close()
 								reviewing:set(true)
 							end,
+							ui.text { ui.t("shell.updates.update_all"), text_size = "$font.size.xs", weight = "$font.weight.medium" },
 						},
 					}
 				),
@@ -774,7 +794,7 @@ local function tile(at: number): Node
 			h = TILE,
 			items = "center",
 			justify = "center",
-			color = "$zeron.mark.ink",
+			color = "#000000",
 			ui.presence(function(): string
 				local r = marks:get()[at]
 				return if r then r.id else ""
@@ -811,8 +831,8 @@ M.Button = ui.component(function(): Node
 			end,
 			expanded = open,
 			h = BUTTON_H,
-			pl = "$space.1",
-			pr = "$zeron.space.tight",
+			pl = ui.raw(INSET_L, "as far in as they are from its top"),
+			pr = ui.raw(INSET_R, "clear of its end"),
 			gap = ui.raw(GAP, "its marks and its glyph"),
 			items = "center",
 			rounded = "$radius.lg",
@@ -822,7 +842,7 @@ M.Button = ui.component(function(): Node
 				if open:get() then
 					return "$zeron.selected.flat.bg"
 				end
-				return if hovered:get() then "$hover" else "transparent"
+				return if hovered:get() then "$hover" else "#00000000"
 			end,
 			color = function(): string
 				return if open:get() or hovered:get() then "$text.primary" else "$text.secondary"

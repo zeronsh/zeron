@@ -5,7 +5,6 @@ local IconButton = require("@ds/icon_button").IconButton
 local prefs = require("@app/screens/settings/prefs")
 local search = require("@app/screens/settings/search")
 local data = require("@app/screens/panel/browser_data")
-local Text = require("@ds/text")
 
 local M = {}
 
@@ -19,10 +18,12 @@ search.index(M.ID, ui.t("settings.browser.page_title"), ui.t("settings.browser.t
 	{ key = "inspectable", title = ui.t("settings.browser.inspectable.label"), section = ui.t("settings.browser.developer"), terms = ui.t("settings.browser.inspectable.terms") },
 })
 
-local row = search.row
+local function row(key: string, props: any): Node
+	return search.anchor(key, ds.Settings.Row(props))
+end
 
--- A small button's side padding (ds/button `sm`).
-local SNUG = (ui.theme.get("zeron.space.snug") :: number)
+local SELECT_W = 168
+local SNUG = (ui.theme.get("zeron.space.snug") :: number?) or 8
 
 local custom_text = ui.state("settings_browser_custom_text", data.custom_engine:peek())
 
@@ -45,14 +46,14 @@ local function site_row(item: { host: string, zoom: number }, _i: number, now: S
 		control = ui.row {
 			items = "center",
 			gap = "$space.2",
-			Text {
+			ui.text {
 				function(): string
 					return data.percent((now:get() :: any).zoom)
 				end,
-				style = "caption",
-				tone = "secondary",
 				literal = true,
 				tabular = true,
+				text_size = "$font.size.sm",
+				color = "$text.secondary",
 			},
 			IconButton {
 				icon = "close",
@@ -82,18 +83,16 @@ function M.view(): Node
 						end
 						return ui.t("settings.general.links_in.tab"):get()
 					end,
-					control_width = "md",
-					control = ds.Select { value = prefs.open_links, name = ui.t("settings.general.open_links.label"), options = prefs.OPEN_LINKS },
+					control = ds.Select { value = prefs.open_links, name = ui.t("settings.general.open_links.label"), w = SELECT_W, options = prefs.OPEN_LINKS },
 				}),
 				ui.column {
 					w_full = true,
 					row("search_engine", {
 						label = ui.t("settings.browser.search_engine.label"),
 						description = ui.t("settings.browser.search_engine.description"),
-						control_width = "md",
 						control = ui.div {
 							id = "settings-browser-engine",
-							ds.Select { value = data.engine, name = ui.t("settings.browser.search_engine.label"), options = data.engine_options },
+							ds.Select { value = data.engine, name = ui.t("settings.browser.search_engine.label"), w = SELECT_W, options = data.engine_options },
 						},
 					}),
 					ui.show(function(): boolean
@@ -133,8 +132,7 @@ function M.view(): Node
 				row("default_zoom", {
 					label = ui.t("settings.browser.default_zoom.label"),
 					description = ui.t("settings.browser.default_zoom.description", { zoom_in = ui.shortcut_text("cmd+="), zoom_out = ui.shortcut_text("cmd+-") }),
-					control_width = "md",
-					control = ds.Select { value = data.default_zoom, name = ui.t("settings.browser.default_zoom.label"), options = data.zoom_options },
+					control = ds.Select { value = data.default_zoom, name = ui.t("settings.browser.default_zoom.label"), w = SELECT_W, options = data.zoom_options },
 				}),
 			},
 			ui.show(function(): boolean

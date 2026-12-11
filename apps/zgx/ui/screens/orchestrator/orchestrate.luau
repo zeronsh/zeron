@@ -392,6 +392,11 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 		return s("orch.orchestrate.off")
 	end
 
+	-- The switch's own state, as its chat stands (moved only by on_switch).
+	local switch_state = ui.use_state(false)
+	ui.effect(function()
+		switch_state:set(switch_on())
+	end)
 	-- The row: its words, how its crew stands, its switch.
 	local head = PanelHome.Row {
 		id = "orch-orchestrate-row",
@@ -414,7 +419,14 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 					tabular = true,
 				}
 			),
-			ds.Switch { value = switch_on, label = label, on_change = on_switch, size = "sm" },
+			ds.Switch {
+				value = switch_state,
+				label = label,
+				on_change = function(on: boolean)
+					on_switch(on)
+					switch_state:set(switch_on())
+				end,
+			},
 		},
 	}
 

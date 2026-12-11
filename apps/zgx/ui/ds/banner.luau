@@ -4,7 +4,6 @@ local Icon = require("@self/icon")
 local FadeText = require("@self/fade_text")
 local control = require("@self/control")
 local locale = require("@self/locale")
-local Text = require("@self/text")
 
 local M = {}
 
@@ -78,18 +77,22 @@ function M.Callout(props: Props): Node
 		grow = 1,
 		min_w = 0,
 		gap = "$zeron.space.hair",
-		Text {
+		ui.text {
 			props.title,
 			literal = true,
-			style = "body_strong",
+			text_size = "$font.size.md",
+			line_height = "$font.line.md",
+			weight = "$font.weight.medium",
+			color = "$text.primary",
 			wrap = true,
 		},
 		if props.body
-			then Text {
+			then ui.text {
 				props.body,
 				literal = true,
-				style = "body",
-				tone = "secondary",
+				text_size = "$font.size.md",
+				line_height = "$font.line.md",
+				color = "$text.secondary",
 				wrap = true,
 			}
 			else nil,
@@ -104,8 +107,7 @@ function M.Callout(props: Props): Node
 		pl = "$space.4",
 		pr = if dismiss then "$space.2" else "$space.4",
 		py = "$space.3",
-		-- The glyph on the title's first line (18 high: centred on it).
-		ui.div { pt = if has_body then control.GLYPH_DROP else 0, glyph(props, 16) },
+		ui.div { pt = if has_body then ui.raw(1, "centres the 16 glyph on an 18 line") else 0, glyph(props, 16) },
 		ui.column {
 			grow = 1,
 			min_w = 0,
@@ -113,12 +115,11 @@ function M.Callout(props: Props): Node
 			if has_body
 				then text
 				else ui.row { gap = "$space.3", items = "center", text, table.unpack(acts) },
-			if has_body and #acts > 0 then ui.row { gap = "$space.2", items = "center", ml = control.PULL.button_on_text, table.unpack(acts) } else nil,
+			if has_body and #acts > 0 then ui.row { gap = "$space.2", items = "center", ml = ui.raw(-6, "lines a button's label up with the text over it"), table.unpack(acts) } else nil,
 		},
 		if dismiss
 			then ui.div {
-				-- In the corner: as far from the top as from the end, concentric.
-				mt = control.PULL.close_to_top,
+				mt = ui.raw(-4, "as far from the top as from the end"),
 				theme = { zeron = { icon_button = { radius = control.nest("$radius.xl", 1, "$space.2") } } },
 				dismiss,
 			}
@@ -129,24 +130,21 @@ end
 function M.Banner(props: Props): Node
 	local tone: Tone = props.tone or "info"
 	return frame({
-		min_h = control.SCALE.lg,
+		min_h = 40,
 		px = "$space.4",
-		-- Its buttons as far from the end as from its top and foot.
-		pr = "$zeron.space.tight",
+		pr = ui.raw(6, "a 28 button's room in the 40 strip"),
 		py = "$space.1",
 		gap = "$space.2",
 		items = "center",
-		ui.div { y = control.NUDGE, glyph(props, 16) },
+		ui.div { y = -0.5, glyph(props, 16) },
 		ui.row {
 			grow = 1,
 			min_w = 0,
 			gap = "$space.2",
 			items = "center",
-			-- (A long title gives way, fading where the line runs out, rather
-			-- than pushing the actions past the window's edge.)
-			FadeText { props.title, style = "body_strong", shrink = 1, min_w = 0, color = "$text.primary" },
+			ui.text { props.title, literal = true, shrink = 0, text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.primary" },
 			if props.body
-				then FadeText { props.body, style = "body", grow = 1, color = "$text.secondary" }
+				then FadeText { props.body, grow = 1, text_size = "$font.size.md", color = "$text.secondary" }
 				else nil,
 		},
 		table.unpack(actions(props, "sm")),

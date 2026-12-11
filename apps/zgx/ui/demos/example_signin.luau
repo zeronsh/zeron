@@ -5,9 +5,7 @@ local signin = require("@screens/onboarding/signin")
 local shown = ui.state("ex_si_state", "ready")
 local direction = ui.state("ex_si_direction", "one")
 
--- A card's own height, and the gap between cards in a column (space.3, in
--- points for the sums).
-local H = ds.CardSize.H
+local H = 420
 local GAP = 12
 local WIN_W, WIN_H = 680, 500
 
@@ -85,16 +83,14 @@ return {
 			},
 			w = WIN_W,
 			h = WIN_H,
-			kit.real(function(): Node
-				return signin.screen {
-					status = shown,
-					direction = direction,
-					walls = { one = signin.wall, columns = columns_direction, wall = wall_direction },
-					on_create = function()
-						shown:set(if shown:peek() == "ready" then "waiting" else "ready")
-					end,
-				}
-			end),
+			signin.screen {
+				status = shown,
+				direction = direction,
+				walls = { one = signin.wall, columns = columns_direction, wall = wall_direction },
+				on_create = function()
+					shown:set(if shown:peek() == "ready" then "waiting" else "ready")
+				end,
+			},
 		}
 	end,
 }

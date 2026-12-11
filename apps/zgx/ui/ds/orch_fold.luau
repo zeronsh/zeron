@@ -16,8 +16,6 @@
 --   }
 
 local Icon = require("@self/icon")
-local control = require("@self/control")
-local Text = require("@self/text")
 
 export type Props = {
 	id: string?,
@@ -34,14 +32,13 @@ return function(props: Props): Node
 	local head = ui.button {
 		class = "orch-fold-head",
 		w_full = true,
-		h = control.SCALE.md,
+		h = 32,
 		px = "$space.2",
 		gap = "$space.2",
 		items = "center",
 		rounded = "$radius.md",
-		bg = "transparent",
-		hover = control.wash(),
-		focus = control.ring,
+		bg = "#00000000",
+		hover = { bg = "$hover" },
 		active = { bg = "$pressed" },
 		expanded = props.open,
 		label = props.title,
@@ -55,7 +52,7 @@ return function(props: Props): Node
 				name = function(): Icon.Name
 					return if props.open() then "alt-arrow-down" else "alt-arrow-right"
 				end,
-				size = "sm",
+				size = 14,
 			},
 		},
 		props.icon,
@@ -70,14 +67,14 @@ return function(props: Props): Node
 		if props.count
 			then ui.show(function(): boolean
 				return (props.count :: () -> number)() > 0
-			end, Text {
+			end, ui.text {
 				function(): string
 					return tostring((props.count :: () -> number)())
 				end,
 				class = "orch-fold-count",
 				shrink = 0,
 				tabular = true,
-				style = "caption",
+				text_size = "$font.size.sm",
 				color = "$text.tertiary",
 			})
 			else nil,

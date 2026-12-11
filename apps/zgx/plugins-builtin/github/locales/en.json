@@ -34,7 +34,6 @@
     "choose_project": "Choose a project",
     "search_projects": "Search projects…",
     "hint": "Open pull requests in a project's repository on GitHub.",
-    "on_github": "{repo} on GitHub",
     "filter": "Filter",
     "filters": {
       "authored": "Authored",
@@ -82,7 +81,6 @@
     "unavailable_body": "Check details are unavailable. Open this pull request on GitHub."
   },
   "viewer": {
-    "actions": "Pull request actions",
     "tabs": {
       "summary": "Summary",
       "code": "Code",

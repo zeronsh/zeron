@@ -1,26 +1,3 @@
--- A wall of member cards beside a screen's words: columns of cards drifting
--- up, each at its own pace, held still under the pointer. The wall runs the
--- window's full height, under the title bar's strip, and ends above the
--- footer's buttons, dissolving into the window as it goes, so it is cut by
--- nothing. Each card stands under a scrim of the window's colour
--- (`zeron.wall.scrim`: in the dark, a printed card is dimmed to the room's
--- light and no brighter than the way on; in light the paper is near the
--- window's own white and the scrim is clear), lifted from the one card under
--- the pointer, which then tilts and shows its foil as a card does.
---
---   CardWall {
---   	z = 0.78, over = 36,
---   	columns = { { members = { … }, cycle = 104000, start = 40 } },
---   }
---
--- It lays itself over its nearest positioned box (setup's Frame, the
--- gallery's stage), taking no room in the column it is put in. Its last
--- column runs past that box's right edge by `over`, cropped as a wall that
--- goes on would be. `CardWall.width(z, columns)` is how wide it is.
---
--- Reduce motion: nothing drifts, nothing rises in; the wall stands.
-
-local card_size = require("@self/card_size")
 local motion = require("@self/motion")
 local MemberCard = require("@self/member_card")
 local prefers = require("@self/prefers")
@@ -46,9 +23,7 @@ export type Props = {
 	glint: (() -> boolean)?,
 }
 
--- A card's own size, and the gap between cards in a column (space.3, in
--- points for the loop's sum).
-local W, H = card_size.W, card_size.H
+local W, H = 300, 420
 local GAP = 12
 
 local function reduced(): boolean
@@ -123,12 +98,12 @@ local Card = ui.component(function(p: CardProps): Node
 			overflow = "hidden",
 			fade = if p.veiled then nil else { 0, ART_FADE },
 			pointer_events = "none",
-			opacity = motion.tween(settle, { duration = SETTLE, ease = motion.CURVES.enter }),
+			opacity = ui.tween(settle, { duration = SETTLE, ease = "outQuad" }),
 			ui.div {
 				w_full = true,
 				h_full = true,
 				bg = if p.veiled then "$zeron.wall.veil" else "$zeron.wall.scrim",
-				opacity = motion.tween(lift, { duration = LIFT, ease = motion.CURVES.enter }),
+				opacity = ui.tween(lift, { duration = LIFT, ease = "outQuad" }),
 			},
 		},
 	}
@@ -241,7 +216,7 @@ function M.Wall(props: Props): Node
 		opacity = if rises then 0 else 1,
 		on_mount = function(el)
 			if rises then
-				anime.animate(el, { opacity = { 0, 1 }, y = { 28, 0 }, duration = motion.AMBIENT.arrive, ease = motion.CURVES.enter })
+				anime.animate(el, { opacity = { 0, 1 }, y = { 28, 0 }, duration = 900, ease = "out(3)" })
 			end
 		end,
 		ui.div {
