@@ -586,6 +586,10 @@ fn next_free_seq(dir: &Path) -> Result<u64, EngineError> {
 }
 
 fn sanitize(file_name: &str) -> String {
+    sanitize_keeping(file_name, 80)
+}
+
+fn sanitize_keeping(file_name: &str, keep: usize) -> String {
     let base = Path::new(file_name)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -603,7 +607,7 @@ fn sanitize(file_name: &str) -> String {
     let tail: String = cleaned
         .chars()
         .rev()
-        .take(80)
+        .take(keep)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
@@ -664,6 +668,21 @@ mod tests {
             .write_to(&mut bytes, format)
             .unwrap();
         bytes.into_inner()
+    }
+
+    #[test]
+    fn shown_image_keeps_an_86_character_tool_id_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = Uploads::from_root(dir.path());
+        let id = format!("tool-{}-{}", "a".repeat(16), "b".repeat(64));
+        let image = uploads
+            .store_shown_image(&id, "x.png", &encoded(3, 2, image::ImageFormat::Png))
+            .unwrap();
+        assert!(
+            image.path.ends_with(&format!("{id}-image.png")),
+            "{}",
+            image.path
+        );
     }
 
     #[test]
@@ -1381,7 +1400,9 @@ impl Uploads {
             )));
         }
         std::fs::create_dir_all(self.dir())?;
-        let destination = self.dir().join(format!("{}-image.{ext}", sanitize(id)));
+        let destination = self
+            .dir()
+            .join(format!("{}-image.{ext}", sanitize_keeping(id, 120)));
         let mut temporary = tempfile::NamedTempFile::new_in(self.dir())?;
         temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
