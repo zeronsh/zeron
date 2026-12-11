@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -1316,14 +1316,14 @@ fn parse_call_arguments(
 ) -> anyhow::Result<Value> {
     let raw = if let Some(inline) = inline {
         inline.to_owned()
+    } else if !use_stdin {
+        return Ok(json!({}));
     } else if let Some(mock) = stdin_override {
         mock.to_owned()
-    } else if use_stdin || !std::io::stdin().is_terminal() {
+    } else {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
         buf
-    } else {
-        return Ok(json!({}));
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1935,5 +1935,35 @@ mod tests {
             assert!(!err.contains("secret=abc"), "error leaked query: {err}");
             assert!(!err.contains("/p"), "error leaked path: {err}");
         }
+    }
+
+    #[test]
+    fn call_arguments_ignore_stdin_without_the_flag() {
+        assert_eq!(
+            parse_call_arguments(None, false, Some(r#"{"a":1}"#)).unwrap(),
+            json!({})
+        );
+        assert_eq!(parse_call_arguments(None, false, None).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn call_arguments_read_stdin_with_the_flag() {
+        assert_eq!(
+            parse_call_arguments(None, true, Some(r#"{"a":1}"#)).unwrap(),
+            json!({"a": 1})
+        );
+        assert_eq!(
+            parse_call_arguments(None, true, Some("  ")).unwrap(),
+            json!({})
+        );
+        assert!(parse_call_arguments(None, true, Some("[1]")).is_err());
+    }
+
+    #[test]
+    fn call_arguments_prefer_inline_json() {
+        assert_eq!(
+            parse_call_arguments(Some(r#"{"b":2}"#), true, Some(r#"{"a":1}"#)).unwrap(),
+            json!({"b": 2})
+        );
     }
 }
