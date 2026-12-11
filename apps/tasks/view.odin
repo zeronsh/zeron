@@ -18,7 +18,6 @@ views: map[zc.Id]^Task_View
 shown: [dynamic]^Task_View
 shown_count: ui.Int
 shown_order: ui.Int
-open_count: ui.Int
 done_count: ui.Int
 progress: ui.Num
 progress_width: ui.Num
@@ -29,6 +28,7 @@ empty_text: ui.Str
 link: ui.Int
 link_text: ui.Str
 draft: ui.Str
+composer: ui.Ref
 device_name: string
 
 node: Node
@@ -93,7 +93,6 @@ apply_snapshot :: proc(snapshot: ^Snapshot) {
 		ui.set(shown_count, len(shown))
 		ui.add(shown_order, 1)
 	}
-	ui.set(open_count, len(snapshot.tasks) - done)
 	ui.set(done_count, done)
 	ui.set(progress, f64(done) / f64(max(len(snapshot.tasks), 1)))
 	title, text := empty_of(snapshot.status)
@@ -132,6 +131,12 @@ submit :: proc(text: string) {
 		send(&node, Add_Task{title = strings.clone(title)})
 	}
 	ui.set(draft, "")
+	ui.focus(composer)
+}
+
+focus_composer :: proc(e: ui.Event) -> bool {
+	ui.focus(composer)
+	return false
 }
 
 add_draft :: proc() {
@@ -149,7 +154,7 @@ arrive :: proc(view: ^Task_View) {
 remove_task :: proc(view: ^Task_View) {
 	ui.set(view.present, false)
 	ui.stop(view.timer)
-	view.timer = ui.after(MOTION, depart, view)
+	view.timer = ui.after(MOTION_ROW, depart, view)
 }
 
 depart :: proc(view: ^Task_View) {
@@ -161,24 +166,38 @@ task_key :: proc(r: ui.Row) -> u64 {
 	return shown[r.index].key
 }
 
+row_key :: proc(e: ui.Event, data: rawptr) -> bool {
+	view := (^Task_View)(data)
+	switch e.key {
+	case " ", "Enter":
+		toggle_done(view)
+		return true
+	case "Backspace", "Delete":
+		remove_task(view)
+		return true
+	}
+	return false
+}
+
 task_row :: proc(r: ui.Row) -> ui.Node {
 	view := shown[r.index]
 	return appear(view.present, ROW_HEIGHT, ui.row({
-		ui.w_full(), ui.h(ROW_HEIGHT), ui.shrink(0), ui.px(.Space_3), ui.gap(.Space_3), ui.items(.Center), ui.rounded(.MD),
-		ui.hover({ui.bg(tokens[.Wash])}),
+		ui.w_full(), ui.h(ROW_HEIGHT), ui.shrink(0), ui.pl(12), ui.pr(8), ui.gap(10), ui.items(.Center), ui.rounded(.MD),
+		ui.focusable(), ui.on_key(row_key, view), ui.aria_label(view.title),
+		ui.hover({ui.bg(.Hover)}), ui.active({ui.bg(.Pressed)}), selected_ring(),
 		check(view.done, view.title, ui.on_click(toggle_done, view)),
 		struck(view.title, view.done),
-		ui.button({ui.variant(button_style, Button.Icon), ui.aria_label("Remove"), ui.tooltip("Remove"), ui.on_click(remove_task, view), "×"}),
+		ui.button({ui.variant(button_style, Button.Icon), ui.focusable(false), ui.aria_label("Remove"), ui.tooltip("Remove"), ui.on_click(remove_task, view), "×"}),
 	}))
 }
 
 empty_view :: proc() -> ui.Node {
 	return ui.column({
-		ui.w_full(), ui.pt(64), ui.gap(.Space_2), ui.items(.Center),
+		ui.w_full(), ui.pt(56), ui.gap(4), ui.items(.Center),
 		ui.row({
-			ui.w(44), ui.h(44), ui.mb(.Space_2), ui.rounded(.Full), ui.items(.Center), ui.justify(.Center),
-			ui.bg(tokens[.Wash]), ui.border(1), ui.border_color(tokens[.Field_Line]),
-			ui.text({"✓", ui.text_size(.XL), ui.color(tokens[.Ink_Faint])}),
+			ui.w(36), ui.h(36), ui.mb(8), ui.rounded(10), ui.items(.Center), ui.justify(.Center),
+			ui.bg(tokens[.Well]), ui.border(1), ui.border_color(.Border_Subtle),
+			ui.svg({ui.svg_code(CHECK_MARK), ui.w(16), ui.h(16), ui.tint(ui.Color_Token.Text_Tertiary)}),
 		}),
 		ui.text({ui.variant(text_style, Text.Title), empty_title}),
 		ui.text({ui.variant(text_style, Text.Body), empty_text}),
@@ -189,7 +208,6 @@ app :: proc() -> ui.Node {
 	design()
 	shown_count = ui.state(0)
 	shown_order = ui.state(0)
-	open_count = ui.state(0)
 	done_count = ui.state(0)
 	progress = ui.state(f64(0))
 	empty_title = ui.state("Loading")
@@ -197,34 +215,36 @@ app :: proc() -> ui.Node {
 	link = ui.state(0)
 	link_text = ui.state("Offline")
 	draft = ui.state("")
+	composer = ui.ref()
 	nothing_shown = ui.computed(proc() -> bool {return ui.get(shown_count) == 0})
-	progress_width = ui.computed(proc() -> f64 {
-		width, _ := ui.window_size()
-		return f64(ui.get(width)) * ui.get(progress)
-	})
+	progress_width = ui.computed(proc() -> f64 {return METER_WIDTH * ui.get(progress)})
 	draft_empty = ui.computed(proc() -> bool {return len(strings.trim_space(ui.get(draft))) == 0})
 	return ui.column({
-		ui.w_full(), ui.h_full(), ui.bg(tokens[.Canvas]),
+		ui.theme(metal), ui.w_full(), ui.h_full(), ui.bg(.Background), ui.on_mount(focus_composer),
 		title_bar(ui.text({ui.variant(text_style, Text.Title), "Tasks"}), status_pill(link, link_text)),
-		ui.row({
-			ui.w_full(), ui.px(.Space_4), ui.pt(.Space_4), ui.pb(.Space_3), ui.gap(.Space_2), ui.items(.Center), ui.shrink(0),
-			field(draft, "New task", "What needs doing?", submit),
-			ui.button({ui.variant(button_style, Button.Primary), ui.disabled(draft_empty), ui.on_click(add_draft), "Add"}),
-		}),
-		ui.scroll_view({
-			ui.w_full(), ui.grow(1),
-			ui.column({
-				ui.w_full(), ui.px(.Space_2), ui.pb(.Space_3),
-				ui.show(nothing_shown, empty_view),
-				ui.each({count = shown_count, row = task_row, key = task_key}),
+		pane(
+			ui.row({
+				ui.w_full(), ui.p(10), ui.gap(8), ui.items(.Center), ui.shrink(0),
+				ui.border_sides(0, 0, 1, 0), ui.border_color(.Border_Subtle),
+				field(draft, composer, "New task", "What needs doing?", submit),
+				ui.button({ui.variant(button_style, Button.Primary), ui.disabled(draft_empty), ui.on_click(add_draft), "Add"}),
 			}),
-		}),
-		meter(progress_width),
-		ui.row({
-			ui.w_full(), ui.h(36), ui.px(.Space_4), ui.items(.Center), ui.shrink(0),
-			ui.text({ui.variant(text_style, Text.Caption), open_count, " open · ", done_count, " done"}),
-			ui.div({ui.grow(1)}),
-			ui.text({ui.variant(text_style, Text.Caption), ui.font(.Mono), device_name}),
-		}),
+			ui.scroll_view({
+				ui.w_full(), ui.grow(1),
+				ui.column({
+					ui.w_full(), ui.p(6), ui.focus_group(.Vertical),
+					ui.show(nothing_shown, empty_view),
+					ui.each({count = shown_count, row = task_row, key = task_key}),
+				}),
+			}),
+			ui.row({
+				ui.w_full(), ui.h(36), ui.px(12), ui.gap(8), ui.items(.Center), ui.shrink(0),
+				ui.border_sides(1, 0, 0, 0), ui.border_color(.Border_Subtle),
+				meter(progress_width, METER_WIDTH),
+				ui.text({ui.variant(text_style, Text.Caption), done_count, " of ", shown_count, " done"}),
+				ui.div({ui.grow(1)}),
+				ui.text({ui.variant(text_style, Text.Caption), ui.font(.Mono), device_name}),
+			}),
+		),
 	})
 }
