@@ -3,7 +3,7 @@
  * engine of its own) shows in a Cloud chat's model picker. Kept by hand, so a
  * new model ships with an edge deploy, not an app release. Match it to the
  * CLIs Cloud machines install (last checked: Claude Code 2.1.307, Codex
- * 0.169.0). Each agent's first model is its default.
+ * 0.177.1). Each agent's first model is its default.
  */
 
 export interface ModelOption {
@@ -90,6 +90,7 @@ export const CLOUD_MODELS: Readonly<Record<CloudHarness, readonly CloudModel[]>>
     model("claude-haiku-4-5", "Haiku 4.5", "Previous generation Haiku", [], [toggle("thinking", "Thinking")]),
   ],
   codex: [
+    model("gpt-6.3-astra", "GPT-6.3-Astra", "Our most capable model for complex coding and professional work.", CODEX_ULTRA, [serviceTier]),
     model("gpt-6.2-sol", "GPT-6.2-Sol", "Fast, go-to model for coding and everyday work.", CODEX_ULTRA, [serviceTierUltrafast]),
     model("gpt-6.2-astra", "GPT-6.2-Astra", "Our most capable model for complex coding and professional work.", CODEX_ULTRA, [serviceTier]),
     model("gpt-6.1-terra", "GPT-6.1 Terra", "Efficient model that excels at visual understanding and computer use.", CODEX_ULTRA, [serviceTier]),
