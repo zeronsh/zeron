@@ -1533,6 +1533,8 @@ enum RoomPeer {
 struct RelayRoomState {
     peers: HashMap<String, RoomPeer>,
     lose_host_frames: bool,
+    stored_row: Option<Vec<u8>>,
+    host_pulls_by_join: Vec<usize>,
     host_woken_at: Option<std::time::Instant>,
     wakes: usize,
 }
@@ -1595,7 +1597,7 @@ impl RelayRoom {
             }
         });
         let reply = |kind, header: serde_json::Value| Message::from(encode(kind, &header, &[]));
-        let mut device: Option<String> = None;
+        let mut joined = None;
         while let Some(Ok(message)) = reader.next().await {
             if let Message::Text(text) = &message {
                 if text.as_str() == "ping" {
@@ -1607,31 +1609,46 @@ impl RelayRoom {
             match frame.kind {
                 frame_type::HELLO => {
                     let from = frame.header["device"].as_str().unwrap_or_default().to_owned();
-                    let _ = tx.send(reply(frame_type::STATE, serde_json::json!({
-                        "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0, "checkpointSize": 0,
-                        "rowCount": 0, "rowBytes": 0, "relay": 1, "legacyPeers": 0,
-                    })));
                     let mut state = lock(&self.state);
+                    let head = u64::from(state.stored_row.is_some());
+                    let _ = tx.send(reply(frame_type::STATE, serde_json::json!({
+                        "headSeq": head, "seqFloor": 0, "checkpointSeq": 0, "checkpointSize": 0,
+                        "rowCount": head, "rowBytes": 0, "relay": 1, "legacyPeers": 0,
+                    })));
+                    let join = state.host_pulls_by_join.len();
+                    state.host_pulls_by_join.push(0);
                     state.peers.insert(from.clone(), RoomPeer::Socket(tx.clone()));
                     if frame.header["gen"].as_u64() == Some(3) {
                         self.wake_host(&mut state);
                     }
-                    device = Some(from);
+                    joined = Some((from, join));
                 }
                 frame_type::ROWS_REQ => {
-                    let _ = tx.send(reply(frame_type::ROWS_DONE, serde_json::json!({ "headSeq": 0 })));
+                    let state = lock(&self.state);
+                    if let Some(row) = &state.stored_row
+                        && frame.header["after"].as_u64() == Some(0)
+                    {
+                        let header = serde_json::json!({ "seq": 1, "device": ROOM_HOST, "batchId": "initial" });
+                        let _ = tx.send(Message::from(encode(frame_type::ROW, &header, row)));
+                    }
+                    let head = u64::from(state.stored_row.is_some());
+                    let _ = tx.send(reply(frame_type::ROWS_DONE, serde_json::json!({ "headSeq": head })));
                 }
                 frame_type::PROBE => {
-                    let _ = tx.send(reply(frame_type::PROBE_OK, serde_json::json!({ "headSeq": 0 })));
+                    let head = u64::from(lock(&self.state).stored_row.is_some());
+                    let _ = tx.send(reply(frame_type::PROBE_OK, serde_json::json!({ "headSeq": head })));
                 }
                 _ => {
-                    if let Some(from) = &device {
+                    if let Some((from, join)) = &joined {
+                        if frame.kind == frame_type::SYNC_REQ && frame.header["to"] == ROOM_HOST {
+                            lock(&self.state).host_pulls_by_join[*join] += 1;
+                        }
                         self.route(from, frame);
                     }
                 }
             }
         }
-        if let Some(from) = device {
+        if let Some((from, _)) = joined {
             let mut state = lock(&self.state);
             if matches!(state.peers.get(&from), Some(RoomPeer::Socket(peer)) if peer.same_channel(&tx)) {
                 state.peers.remove(&from);
@@ -1745,17 +1762,7 @@ fn entry_ids(handle: &ChatDocHandle) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reopening_a_stale_relayed_chat_brings_what_its_host_finished_meanwhile() {
-    use zeron_doc::MessageRole::{Assistant, User};
-    let _budget_guard = SYNC_TEST_LOCK.lock().await;
-    let room = RelayRoom::open().await;
-    room.join_host();
-    room.host.say("u1", User, "do the thing");
-    room.host.say("a1", Assistant, "working on it");
-
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+fn relay_viewer(room: &RelayRoom, store: Arc<DocsStore>, generation: u32) -> DocHost {
     let viewer = DocHost::new(
         store.clone(),
         DocHostConfig {
@@ -1765,7 +1772,7 @@ async fn reopening_a_stale_relayed_chat_brings_what_its_host_finished_meanwhile(
         },
     );
     let workspace = WorkspaceHost::open(
-        store.clone(),
+        store,
         crate::workspace_host::WorkspaceHostConfig {
             device_id: "viewer".into(),
             device_name: "viewer".into(),
@@ -1787,9 +1794,23 @@ async fn reopening_a_stale_relayed_chat_brings_what_its_host_finished_meanwhile(
         cursor_sdk_version: None,
         capabilities: vec![zeron_proto::relay_gen::CHAT_RELAY_CAPABILITY.into()],
     });
-    legacy_chat(&workspace, "chat", ROOM_HOST, Some(zeron_proto::relay_gen::RELAY_ROOM_GEN));
+    legacy_chat(&workspace, "chat", ROOM_HOST, Some(generation));
     viewer.set_workspace(workspace);
+    viewer
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopening_a_stale_relayed_chat_brings_what_its_host_finished_meanwhile() {
+    use zeron_doc::MessageRole::{Assistant, User};
+    let _budget_guard = SYNC_TEST_LOCK.lock().await;
+    let room = RelayRoom::open().await;
+    room.join_host();
+    room.host.say("u1", User, "do the thing");
+    room.host.say("a1", Assistant, "working on it");
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+    let viewer = relay_viewer(&room, store, zeron_proto::relay_gen::RELAY_ROOM_GEN);
     let handle = viewer.open("chat").unwrap();
     let _view = handle.watch_messages();
     let caught_up = || lock(&handle.chat2).as_ref().is_some_and(|c| c.caught_up());
@@ -1838,5 +1859,116 @@ async fn reopening_a_stale_relayed_chat_brings_what_its_host_finished_meanwhile(
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(lock(&handle.reopen).asked_at, asked_at);
     assert!(lock(&handle.reopen).pending.is_none());
+    viewer.shutdown_workers().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_first_turn_reconnect_recovers_past_the_stored_row() {
+    use zeron_proto::relay_gen::RELAY_ROOM_GEN;
+    remote_first_turn_after(RELAY_ROOM_GEN).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_first_turn_promotion_recovers_on_the_original_socket() {
+    use zeron_proto::relay_gen::STORED_ROOM_GEN;
+    remote_first_turn_after(STORED_ROOM_GEN).await;
+}
+
+async fn remote_first_turn_after(initial_gen: u32) {
+    use zeron_doc::MessageRole::{Assistant, User};
+    use zeron_proto::relay_gen::RELAY_ROOM_GEN;
+
+    let _budget_guard = SYNC_TEST_LOCK.lock().await;
+    let room = RelayRoom::open().await;
+    room.host.say("u1", User, "do the thing");
+    room.host.say("a1", Assistant, "working on it");
+    let row = room.host.doc.doc().export(loro::ExportMode::all_updates()).unwrap();
+    {
+        let mut state = lock(&room.state);
+        state.stored_row = Some(row);
+        state.lose_host_frames = true;
+        // Keep the host offline until the desktop has read the only stored row.
+        state.host_woken_at = Some(std::time::Instant::now());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let viewer = relay_viewer(&room, Arc::new(DocsStore::open(dir.path()).unwrap()), initial_gen);
+    let handle = viewer.open("chat").unwrap();
+    let _view = handle.watch_messages();
+    let caught_up_at_one = || lock(&handle.chat2).as_ref().is_some_and(|client| {
+        client.caught_up() && client.stats().cursor == 1 && client.stats().head_seq == 1
+    });
+    until(|| caught_up_at_one() && entry_ids(&handle) == ["u1", "a1"]).await;
+    assert!(!lock(&room.state).peers.contains_key(ROOM_HOST));
+
+    room.join_host();
+    {
+        // Close the old socket before it can route any answer containing the final reply.
+        let state = lock(&room.state);
+        room.host.say("a2", Assistant, "done: here is the rest");
+        if initial_gen == RELAY_ROOM_GEN {
+            let Some(RoomPeer::Socket(tx)) = state.peers.get("viewer") else { panic!("viewer offline") };
+            tx.send(tokio_tungstenite::tungstenite::Message::Close(None)).unwrap();
+        }
+    }
+    if initial_gen != RELAY_ROOM_GEN {
+        viewer.workspace().unwrap().set_chat_room_gen("chat", RELAY_ROOM_GEN).unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while entry_ids(&handle) != ["u1", "a1", "a2"] || !caught_up_at_one() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the open chat never received the final reply past headSeq 1");
+    let pulls = lock(&room.state).host_pulls_by_join.clone();
+    if initial_gen == RELAY_ROOM_GEN {
+        assert_eq!(pulls.len(), 2, "one reconnect");
+        assert_eq!(pulls[1], 1, "the new socket pulled from the host once");
+    } else {
+        assert_eq!(pulls.as_slice(), [1], "the original socket pulled after promotion");
+    }
+    viewer.shutdown_workers().await;
+}
+
+#[tokio::test]
+async fn remote_first_turn_mode_excludes_the_local_device_and_a_legacy_host() {
+    use zeron_proto::relay_gen::RELAY_ROOM_GEN;
+    use zeron_sync::chat_relay::{RelayHandle, RelayPolicy};
+
+    let room = RelayRoom::open().await;
+    let dir = tempfile::tempdir().unwrap();
+    let viewer = relay_viewer(&room, Arc::new(DocsStore::open(dir.path()).unwrap()), RELAY_ROOM_GEN);
+    let workspace = viewer.workspace().unwrap();
+    let mut device = workspace.read_devices().unwrap().into_iter().find(|d| d.id == ROOM_HOST).unwrap();
+    device.id = "viewer".into();
+    workspace.upsert_device_row(&device);
+    device.id = "legacy".into();
+    device.capabilities.clear();
+    workspace.upsert_device_row(&device);
+    let handle = viewer.open_local("chat").unwrap();
+    let relay = RelayHandle::spawn("viewer", Arc::new(PeerDoc(loro::LoroDoc::new())), RelayPolicy::default());
+    let state = relay::ChatRelayState::new(relay.clone());
+
+    for (id, expected) in [(ROOM_HOST, 1), ("viewer", 0), ("legacy", 0)] {
+        workspace.set_chat_host("chat", id).unwrap();
+        viewer.refresh_relay_mode(&handle, &state);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        relay.room_up(tx);
+        // This frame follows every request emitted while processing RoomUp.
+        relay.local_update(vec![1], true);
+        let mut pulls = 0;
+        loop {
+            let frame = decode(&rx.recv().await.unwrap()).unwrap();
+            if frame.kind == frame_type::RELAY {
+                break;
+            }
+            if frame.kind == frame_type::SYNC_REQ {
+                assert_eq!(frame.header["to"], id);
+                pulls += 1;
+            }
+        }
+        assert_eq!(pulls, expected, "host {id}");
+    }
     viewer.shutdown_workers().await;
 }

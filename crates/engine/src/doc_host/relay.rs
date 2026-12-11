@@ -418,10 +418,12 @@ impl DocHost {
 
     pub(super) fn refresh_relay_mode(&self, handle: &Arc<ChatDocHandle>, state: &ChatRelayState) {
         let Some(workspace) = self.workspace() else {
+            state.relay.set_host(None);
             return;
         };
         let chat_id = &handle.chat_id;
         let Ok(Some(chat)) = workspace.chat(chat_id) else {
+            state.relay.set_host(None);
             return;
         };
         let (answer, socketless, room_dirty) = lock(&handle.chat2).as_ref().map_or(
@@ -434,7 +436,7 @@ impl DocHost {
             state.room_offered.store(false, Ordering::Release);
         }
         let offered = state.room_offered.load(Ordering::Acquire);
-        let is_host = workspace.is_host(chat_id);
+        let is_host = chat.device_id == workspace.device_id();
         let mut generation = chat.room_gen.unwrap_or(1);
         let size = handle_size(handle);
         let small_enough = size.is_none_or(|bytes| bytes <= relay_snapshot_limit());
@@ -492,16 +494,17 @@ impl DocHost {
             }
         }
 
-        let host_reads_queue = workspace.read_devices().is_ok_and(|devices| {
-            devices.iter().any(|device| {
-                device.id == chat.device_id && device.supports(zeron_proto::relay_gen::CHAT_RELAY_CAPABILITY)
-            })
-        });
-        state
-            .relay
-            .set_queue_pushes(!is_host && offered && generation >= RELAY_ROOM_GEN && host_reads_queue);
+        let remote_relay_host = !is_host
+            && generation >= RELAY_ROOM_GEN
+            && workspace.read_devices().is_ok_and(|devices| {
+                devices.iter().any(|device| {
+                    device.id == chat.device_id
+                        && device.supports(zeron_proto::relay_gen::CHAT_RELAY_CAPABILITY)
+                })
+            });
+        state.relay.set_queue_pushes(offered && remote_relay_host);
         state.relay.set_policy(RelayPolicy { confirm_queue: is_host });
-        state.relay.set_host(Some(chat.device_id));
+        state.relay.set_host_mode(Some(chat.device_id), remote_relay_host);
     }
 
     fn cloud_checkpoint_due(

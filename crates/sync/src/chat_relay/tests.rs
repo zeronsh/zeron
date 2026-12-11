@@ -73,6 +73,7 @@ struct RoomState {
     sockets: HashMap<String, RelayHandle>,
     queue: Vec<(String, String, Vec<u8>)>,
     drop_relay: usize,
+    drop_announce: bool,
     drop_sync: bool,
     sync_budget: Option<usize>,
     slow_sync: Option<Duration>,
@@ -113,6 +114,9 @@ impl Room {
         let mut room = self.0.lock().unwrap();
         match frame.kind {
             frame_type::RELAY | frame_type::ANNOUNCE => {
+                if frame.kind == frame_type::ANNOUNCE && room.drop_announce {
+                    return;
+                }
                 if frame.kind == frame_type::RELAY {
                     room.relayed_frames += 1;
                     if room.drop_relay > 0 {
@@ -903,4 +907,110 @@ async fn an_ask_of_a_host_that_has_left_is_answered_when_it_joins() {
     converged(&[&host, &viewer]).await;
     until("the host's answer", || viewer.relay.host_answered(ticket)).await;
     assert!(joined.elapsed() < Duration::from_secs(5), "took {:?}", joined.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_first_turn_promotion_pulls_the_host_once_on_the_open_socket() {
+    let room = Room::default();
+    room.0.lock().unwrap().drop_announce = true;
+    let host = Device::host("host");
+    let viewer = Device::viewer("viewer");
+    viewer.relay.set_host_mode(Some("host".into()), false);
+    let _host = room.join("host", &host.relay);
+    let _viewer = room.join("viewer", &viewer.relay);
+    host.stream("partial");
+    converged(&[&host, &viewer]).await;
+    host.commit(" and final");
+    assert_eq!(viewer.relay.stats().sync_rounds, 0);
+
+    viewer.relay.set_host_mode(Some("host".into()), true);
+    converged(&[&host, &viewer]).await;
+    viewer.relay.set_host_mode(Some("host".into()), true);
+    tokio::task::yield_now().await;
+    assert_eq!(viewer.relay.stats().sync_rounds, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_first_turn_reconnect_pulls_once_per_socket_and_host() {
+    let room = Room::default();
+    room.0.lock().unwrap().drop_announce = true;
+    let host = Device::host("host");
+    let viewer = Device::viewer("viewer");
+    let _host = room.join("host", &host.relay);
+    viewer.relay.set_host_mode(Some("host".into()), true);
+    host.commit("first");
+    let socket = room.join("viewer", &viewer.relay);
+    converged(&[&host, &viewer]).await;
+    socket.cancel();
+    until("the viewer to disconnect", || !room.0.lock().unwrap().sockets.contains_key("viewer")).await;
+
+    host.commit(" and final");
+    let _viewer = room.join("viewer", &viewer.relay);
+    converged(&[&host, &viewer]).await;
+    assert_eq!(viewer.relay.stats().sync_rounds, 2);
+
+    let replacement = Device::host("replacement");
+    let _replacement = room.join("replacement", &replacement.relay);
+    replacement.commit("replacement history");
+    viewer.relay.set_host_mode(Some("replacement".into()), true);
+    until("the new host to answer", || viewer.body().contains("replacement history")).await;
+    viewer.relay.set_host_mode(Some("host".into()), true);
+    tokio::task::yield_now().await;
+    assert_eq!(viewer.relay.stats().sync_rounds, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_first_turn_promotion_shares_an_outstanding_host_request() {
+    for ask_first in [true, false] {
+        let room = Room::default();
+        room.0.lock().unwrap().drop_announce = true;
+        let host = Device::host("host");
+        let viewer = Device::viewer("viewer");
+        viewer.relay.set_host(Some("host".into()));
+        let _host = room.join("host", &host.relay);
+        let _viewer = room.join("viewer", &viewer.relay);
+        host.commit("final");
+        let promote = || viewer.relay.set_host_mode(Some("host".into()), true);
+        let ticket = if ask_first {
+            let ticket = viewer.relay.ask_host();
+            promote();
+            ticket
+        } else {
+            promote();
+            viewer.relay.ask_host()
+        };
+        until("the explicit request to be answered", || viewer.relay.host_answered(ticket)).await;
+        assert_eq!(viewer.body(), "final");
+        assert_eq!(viewer.relay.stats().sync_rounds, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_first_turn_requires_a_remote_target_and_a_relay_socket() {
+    let viewer = Device::viewer("viewer");
+    // ChatClient only calls room_up when STATE offers relay.
+    viewer.relay.set_host_mode(Some("host".into()), true);
+    tokio::task::yield_now().await;
+    assert_eq!(viewer.relay.stats().sync_rounds, 0);
+
+    let room = Room::default();
+    viewer.relay.set_host_mode(None, false);
+    let _viewer = room.join("viewer", &viewer.relay);
+    viewer.relay.set_host_mode(Some("legacy".into()), false);
+    viewer.relay.set_host_mode(Some("viewer".into()), false);
+    until("the queue read to finish", || viewer.relay.queue_settled()).await;
+    assert_eq!(viewer.relay.stats().sync_rounds, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_first_turn_offline_host_does_not_hold_the_queue_or_repeat_the_probe() {
+    let room = Room::default();
+    let viewer = Device::viewer("viewer");
+    viewer.relay.set_host_mode(Some("offline".into()), true);
+    let _viewer = room.join("viewer", &viewer.relay);
+    until("the queue read to finish", || viewer.relay.queue_settled()).await;
+    tokio::time::sleep(super::SYNC_STALL * 4).await;
+    viewer.relay.set_host_mode(Some("offline".into()), true);
+    tokio::task::yield_now().await;
+    assert_eq!(viewer.relay.stats().sync_rounds, 1);
 }
