@@ -1,7 +1,9 @@
 import type { Verified } from "./auth";
 import type { Env } from "./env";
 import { json } from "./http";
-import { runnerChatGate } from "./runner-access";
+import { callOrgRoom } from "./org-room";
+import { gatedChat, runnerChatGate } from "./runner-access";
+import type { ResolvedChatAccess } from "./share-types";
 
 export const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 
@@ -11,10 +13,20 @@ export const SHA256_HEADER = "x-zeron-sha256";
 export const attachmentKey = (userId: string, chatId: string, uploadId: string): string =>
   `attachments/${userId}/${chatId}/${uploadId}`;
 
+export const sharedAttachmentKey = (chatId: string, uploadId: string): string =>
+  `attachments/chat/${chatId}/${uploadId}`;
+
+export const sidecarKey = (userId: string, chatId: string, partId: string): string =>
+  `blob/${userId}/${chatId}/${partId}`;
+
+export const sharedSidecarKey = (chatId: string, partId: string): string =>
+  `blob/chat/${chatId}/${partId}`;
+
 export const DEFAULT_QUOTA_BYTES = 1024 * 1024 * 1024;
 export const DEFAULT_QUOTA_OBJECTS = 500;
 
 type QuotaEnv = Pick<Env, "ATTACHMENT_QUOTA_BYTES" | "ATTACHMENT_QUOTA_OBJECTS">;
+type BlobGateEnv = Pick<Env, "BLOBS" | "REGISTRY_ROOMS"> & Partial<Pick<Env, "ORG_ROOMS">> & QuotaEnv;
 
 const positive = (value: string | undefined, fallback: number): number => {
   const n = Number(value);
@@ -28,41 +40,90 @@ export const quotaOf = (env: QuotaEnv) => ({
 
 const usageOf = async (
   bucket: R2Bucket,
-  userId: string,
+  prefixes: readonly string[],
   except: string,
   stopAfter: number
 ): Promise<{ bytes: number; objects: number }> => {
   let bytes = 0;
   let objects = 0;
-  let cursor: string | undefined;
-  do {
-    const page = await bucket.list({ prefix: `attachments/${userId}/`, cursor, limit: 1000 });
-    for (const object of page.objects) {
-      if (object.key === except) continue;
-      bytes += object.size;
-      objects += 1;
-    }
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor && objects <= stopAfter);
+  for (const prefix of prefixes) {
+    let cursor: string | undefined;
+    do {
+      const page = await bucket.list({ prefix, cursor, limit: 1000 });
+      for (const object of page.objects) {
+        if (object.key === except) continue;
+        bytes += object.size;
+        objects += 1;
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor && objects <= stopAfter);
+    if (objects > stopAfter) break;
+  }
   return { bytes, objects };
 };
 
 const hex = (bytes: ArrayBuffer): string =>
   [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
+const resolveBlobGate = async (
+  env: BlobGateEnv,
+  auth: Verified,
+  chatId: string
+): Promise<
+  | { readonly refused: Response; readonly shared?: undefined }
+  | { readonly refused?: undefined; readonly shared: ResolvedChatAccess | null }
+> => {
+  const admission = await runnerChatGate(env, auth, chatId);
+  if (admission.refused) return { refused: admission.refused };
+  if (env.ORG_ROOMS && auth.orgId) {
+    const gated = gatedChat(chatId);
+    const detail = await callOrgRoom(
+      env as Pick<Env, "ORG_ROOMS">,
+      auth.orgId,
+      (room) => room.resolveChatAccessDetail(gated, auth.userId),
+      { safeToRetry: true }
+    );
+    if (detail.revoked) {
+      return { refused: json({ error: "membership_revoked" }, 403) };
+    }
+    if (detail.shareExists && !detail.access) {
+      return { refused: json({ error: "forbidden" }, 403) };
+    }
+    return { shared: detail.access };
+  }
+  return { shared: null };
+};
+
+const readWithFallback = async (
+  bucket: R2Bucket,
+  method: "GET" | "HEAD",
+  primaryKey: string,
+  fallbackKey?: string
+): Promise<R2ObjectBody | R2Object | null> => {
+  const fetchOne = (key: string) => (method === "GET" ? bucket.get(key) : bucket.head(key));
+  const primary = await fetchOne(primaryKey);
+  if (primary || !fallbackKey || fallbackKey === primaryKey) return primary;
+  return fetchOne(fallbackKey);
+};
+
 export const handleAttachmentBlob = async (
   request: Request,
-  env: Pick<Env, "BLOBS" | "REGISTRY_ROOMS"> & QuotaEnv,
+  env: BlobGateEnv,
   auth: Verified,
   chatId: string,
   uploadId: string
 ): Promise<Response> => {
-  const admission = await runnerChatGate(env, auth, chatId);
-  if (admission.refused) return admission.refused;
-  const key = attachmentKey(auth.userId, chatId, uploadId);
+  const gate = await resolveBlobGate(env, auth, chatId);
+  if (gate.refused) return gate.refused;
+  const shared = gate.shared;
+  const key = shared ? sharedAttachmentKey(chatId, uploadId) : attachmentKey(auth.userId, chatId, uploadId);
+  const legacyKey = shared ? attachmentKey(shared.ownerUserId, chatId, uploadId) : undefined;
 
   switch (request.method) {
     case "PUT": {
+      if (shared && (shared.role === "viewer" || shared.frozen)) {
+        return json({ error: "forbidden", message: "Read-only access to shared session." }, 403);
+      }
       const declared = request.headers.get("content-length");
       if (declared === null) return json({ error: "length_required" }, 411);
       const length = Number(declared);
@@ -71,7 +132,11 @@ export const handleAttachmentBlob = async (
       const sha256 = request.headers.get(SHA256_HEADER)?.toLowerCase();
       if (sha256 !== undefined && !SHA256_RE.test(sha256)) return json({ error: "bad_checksum" }, 400);
       const quota = quotaOf(env);
-      const used = await usageOf(env.BLOBS, auth.userId, key, quota.objects);
+      const prefixes =
+        shared && auth.userId !== "chat"
+          ? [`attachments/${auth.userId}/`, `attachments/chat/${chatId}/`]
+          : [`attachments/${auth.userId}/`];
+      const used = await usageOf(env.BLOBS, prefixes, key, quota.objects);
       if (used.objects + 1 > quota.objects || used.bytes + length > quota.bytes) {
         return json(
           {
@@ -98,7 +163,7 @@ export const handleAttachmentBlob = async (
     }
     case "GET":
     case "HEAD": {
-      const object = request.method === "GET" ? await env.BLOBS.get(key) : await env.BLOBS.head(key);
+      const object = await readWithFallback(env.BLOBS, request.method, key, legacyKey);
       if (!object) return json({ error: "not_found" }, 404);
       const headers = new Headers({
         "content-type": "application/octet-stream",
@@ -111,9 +176,13 @@ export const handleAttachmentBlob = async (
       const body = request.method === "GET" && "body" in object ? (object as R2ObjectBody).body : null;
       return new Response(body, { headers });
     }
-    case "DELETE":
-      await env.BLOBS.delete(key);
+    case "DELETE": {
+      if (shared && shared.role !== "owner") {
+        return json({ error: "forbidden", message: "Only the session owner can delete shared attachments." }, 403);
+      }
+      await env.BLOBS.delete(legacyKey && legacyKey !== key ? [key, legacyKey] : key);
       return json({ ok: true });
+    }
     default:
       return json({ error: "method_not_allowed" }, 405);
   }
@@ -148,16 +217,22 @@ const unwrapRevisionedBlob = (raw: Uint8Array): Uint8Array => {
 
 export const handleToolSidecarBlob = async (
   request: Request,
-  env: Env,
+  env: BlobGateEnv,
   auth: Verified,
   chatId: string,
   partId: string,
   maxBytes: number
 ): Promise<Response> => {
-  const admission = await runnerChatGate(env, auth, chatId);
-  if (admission.refused) return admission.refused;
-  const key = `blob/${auth.userId}/${chatId}/${partId}`;
+  const gate = await resolveBlobGate(env, auth, chatId);
+  if (gate.refused) return gate.refused;
+  const shared = gate.shared;
+  const key = shared ? sharedSidecarKey(chatId, partId) : sidecarKey(auth.userId, chatId, partId);
+  const legacyKey = shared ? sidecarKey(shared.ownerUserId, chatId, partId) : undefined;
+
   if (request.method === "PUT") {
+    if (shared && (shared.role === "viewer" || shared.frozen)) {
+      return json({ error: "forbidden", message: "Read-only access to shared session." }, 403);
+    }
     const revHeader = request.headers.get("x-zeron-blob-rev");
     let incomingRev: bigint | undefined;
     if (revHeader !== null) {
@@ -194,7 +269,7 @@ export const handleToolSidecarBlob = async (
     return json({ error: "concurrent_conflict", retryable: true }, 503);
   }
   if (request.method === "GET" || request.method === "HEAD") {
-    const object = request.method === "GET" ? await env.BLOBS.get(key) : await env.BLOBS.head(key);
+    const object = await readWithFallback(env.BLOBS, request.method, key, legacyKey);
     if (!object) return json({ error: "not_found" }, 404);
     const headers = new Headers();
     object.writeHttpMetadata(headers);
@@ -217,6 +292,9 @@ export const handleToolSidecarBlob = async (
     }
     const body = "body" in object ? (object as R2ObjectBody).body : null;
     return new Response(body, { headers });
+  }
+  if (request.method === "DELETE" && shared && shared.role !== "owner") {
+    return json({ error: "forbidden", message: "Only the session owner can delete shared blobs." }, 403);
   }
   return json({ error: "method_not_allowed" }, 405);
 };

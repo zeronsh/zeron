@@ -430,7 +430,7 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
       if (admission.refused) return admission.refused;
       if (admission.epoch !== undefined && auth.deviceId) chatRunner = { device: auth.deviceId, epoch: admission.epoch };
     }
-    const chat = chatRoute(request, env, auth.userId, undefined, chatRunner);
+    const chat = chatRoute(request, env, auth.userId, auth.orgId, chatRunner);
     if (chat) return chat;
     if (parts[0] === "blob" && parts.length === 4 && parts[2] === "attachments" && id.test(parts[1]) && id.test(parts[3])) {
       return handleAttachmentBlob(request, env, auth, parts[1], parts[3]);

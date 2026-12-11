@@ -44,6 +44,9 @@ export const runnerRefusal = (auth: Verified, method: string, url: URL): string 
       if (parts[2] === "device" && parts.length >= 4) {
         return deviceRouteRefusal(auth, method, url, parts.slice(3));
       }
+      if (parts[2] === "shares" && parts[3] === "children" && parts.length === 4 && method === "POST") {
+        return undefined;
+      }
       return "runner tokens cannot use this route";
     case "registry":
       if (parts[2] === "ws" || (parts[2] === "rows" && method === "GET") || (parts[2] === "push" && method === "POST")) {

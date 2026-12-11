@@ -1,5 +1,14 @@
 import type { Verified } from "./auth";
-import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, ROOM_KIND_HEADER, RUNNER_ACCOUNT_HEADER, RUNNER_DEVICE_HEADER, RUNNER_EPOCH_HEADER } from "./env";
+import {
+  AUTH_ORG_ADMIN_HEADER,
+  AUTH_ORG_HEADER,
+  AUTH_USER_HEADER,
+  CALLER_DEVICE_HEADER,
+  ROOM_KIND_HEADER,
+  RUNNER_ACCOUNT_HEADER,
+  RUNNER_DEVICE_HEADER,
+  RUNNER_EPOCH_HEADER
+} from "./env";
 import {
   CloudflareInternalDurableObjectError,
   isCloudflareInternalDurableObjectError,
@@ -149,18 +158,22 @@ export const forward = async (
   roomKind?: "workspace",
   callerDevice?: string,
   runnerEpoch?: number,
-  options?: { readonly safeToRetry?: boolean }
+  options?: { readonly safeToRetry?: boolean; readonly orgId?: string; readonly isOrgAdmin?: boolean }
 ): Promise<Response> => {
   const url = new URL(request.url);
   url.pathname = path;
   if (search !== undefined) url.search = search;
   const headers = new Headers(request.headers);
+  headers.delete(AUTH_ORG_HEADER);
+  headers.delete(AUTH_ORG_ADMIN_HEADER);
   headers.delete(ROOM_KIND_HEADER);
   headers.delete(RUNNER_DEVICE_HEADER);
   headers.delete(RUNNER_ACCOUNT_HEADER);
   headers.delete(RUNNER_EPOCH_HEADER);
   headers.delete(CALLER_DEVICE_HEADER);
   headers.set(AUTH_USER_HEADER, auth.userId);
+  if (options?.orgId) headers.set(AUTH_ORG_HEADER, options.orgId);
+  if (options?.isOrgAdmin !== undefined) headers.set(AUTH_ORG_ADMIN_HEADER, options.isOrgAdmin ? "1" : "0");
   if (callerDevice) headers.set(CALLER_DEVICE_HEADER, callerDevice);
   if (roomKind) headers.set(ROOM_KIND_HEADER, roomKind);
   if (auth.kind === "runner") {

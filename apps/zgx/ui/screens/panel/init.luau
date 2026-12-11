@@ -225,6 +225,14 @@ function M.show_files(): boolean
 	return show_kind("files")
 end
 
+function M.show_notes(): boolean
+	return show_kind("notes")
+end
+
+function M.toggle_notes(): boolean
+	return toggle_kind("notes")
+end
+
 function M.show_terminal(): boolean
 	local k = route_key() or (if shown_key then shown_key() else nil)
 	if not k then
@@ -482,6 +490,9 @@ local function title_of(tab: Tab): (string, boolean)
 	if tab.kind == "plugin" then
 		return tab.title or ui.t("panel.tab.plugin"):get(), false
 	end
+	if tab.kind == "notes" then
+		return ui.t("panel.tab.notes"):get(), false
+	end
 	if tab.kind == "browser" then
 		local t = if Browser then Browser.title(tab) else nil
 		return if t and t ~= "" then t else ui.t("panel.tab.browser"):get(), false
@@ -654,6 +665,7 @@ M.Panel = ui.component(function(props: Props): Node
 					return ui.image { src = path, w = 14, h = 14, fit = "contain", rounded = "$radius.sm" }
 				end)
 			elseif tab.kind == "plugin" then Icon { name = (tab.icon or "widget") :: any, size = 14 }
+			elseif tab.kind == "notes" then Icon { name = "chat-round-line", size = 14 }
 			elseif (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then Icon { name = Lanes.icon(tab) :: any, size = 14 }
 			else ui.presence(function(): string
 				if tab.kind == "files" then
@@ -1120,6 +1132,19 @@ M.Panel = ui.component(function(props: Props): Node
 	local function body(k: string, tab: Tab): Node
 		if (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then
 			return Lanes.Tab { tab = tab }
+		end
+		if tab.kind == "notes" then
+			local TeamNotes: any = (require :: any)("@app/screens/shell/boundary").load("@app/screens/panel/team_notes")
+			if TeamNotes and TeamNotes.Tab then
+				return TeamNotes.Tab { session = session, key = k, tab = tab }
+			end
+			return ds.EmptyState {
+				icon = "chat-round-line",
+				size = "sm",
+				fill = true,
+				title = ui.t("panel.tab.notes") :: any,
+				body = ui.t("multiplayer.notes.private_notice") :: any,
+			}
 		end
 		if tab.kind == "plugin" then
 			local plugin = tab.plugin or ""

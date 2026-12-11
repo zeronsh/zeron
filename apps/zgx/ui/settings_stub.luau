@@ -81,9 +81,9 @@ local card: api.Card = {
 	sky = 0,
 }
 local members = {
-	{ id = "om_ada", name = "Ada Lovelace", email = "ada@example.net", role = "admin", you = true, username = "ada" },
-	{ id = "om_grace", name = "Grace Hopper", email = "grace@example.net", role = "member" },
-	{ id = "om_alan", name = "Alan Turing", email = "alan@example.net", role = "member" },
+	{ id = "om_ada", user_id = "user_ada", name = "Ada Lovelace", email = "ada@example.net", role = "admin", you = true, username = "ada" },
+	{ id = "om_grace", user_id = "user_grace", name = "Grace Hopper", email = "grace@example.net", role = "member", username = "grace" },
+	{ id = "om_alan", user_id = "user_alan", name = "Alan Turing", email = "alan@example.net", role = "member", username = "alan" },
 }
 local invitations = {
 	{ id = "inv_1", email = "edsger@example.net", state = "pending", created_at = "2026-10-30T10:00:00Z" },
@@ -807,5 +807,6 @@ ui.command {
 
 require("./cloud_stub")
 require("./registry_stub")
+require("./multiplayer_stub")
 
 return M

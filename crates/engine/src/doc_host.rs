@@ -177,6 +177,17 @@ impl zeron_sync::UrlProvider for EdgeRoomUrl {
             if !device.is_empty() {
                 url.push_str(&format!("&device={device}"));
             }
+            if let Some(chat_id) = base
+                .split('/')
+                .skip_while(|seg| *seg != "chat2")
+                .nth(1)
+                .filter(|seg| !seg.is_empty())
+            {
+                let mut parsed = reqwest::Url::parse(&url)
+                    .map_err(|e| zeron_sync::SyncError::Protocol(e.to_string()))?;
+                parsed.query_pairs_mut().append_pair("chatId", chat_id);
+                url = parsed.into();
+            }
             if let Some(host) = host {
                 let mut parsed = reqwest::Url::parse(&url)
                     .map_err(|e| zeron_sync::SyncError::Protocol(e.to_string()))?;
@@ -289,6 +300,8 @@ struct DocHostInner {
     wake_checks: AtomicUsize,
     dispatching: Arc<AtomicUsize>,
     workspace: OnceLock<WorkspaceHost>,
+    org_sync: Mutex<Option<crate::org_sync::OrgSync>>,
+    chat2_read_only: Mutex<HashSet<String>>,
     repos: OnceLock<crate::repos::Repos>,
     project_action_runtime: OnceLock<(ProjectActionsStore, Terminals)>,
     shutdown: CancellationToken,
@@ -593,6 +606,8 @@ pub struct ChatDocHandle {
     checkpointing: Arc<AtomicBool>,
     retired: AtomicBool,
     chat2: Mutex<Option<zeron_sync::ChatClient>>,
+    chat2_attached: Arc<tokio::sync::Notify>,
+    desired_presence: Mutex<Option<zeron_proto::PresenceState>>,
     sync_started: AtomicBool,
     sync_requested: AtomicBool,
     sync_background: AtomicBool,
@@ -759,8 +774,65 @@ impl ChatDocHandle {
         lock(&self.relay).as_ref().is_some_and(|state| state.republishes_queue_rows())
     }
 
-    pub(crate) fn is_relay_host(&self) -> bool {
+    pub fn is_relay_host(&self) -> bool {
         lock(&self.relay).as_ref().is_some_and(|state| state.is_hosting())
+    }
+
+    pub fn chat2_presence_snapshot(&self) -> Vec<zeron_proto::PresenceMember> {
+        lock(&self.chat2)
+            .as_ref()
+            .map(zeron_sync::ChatClient::presence_snapshot)
+            .unwrap_or_default()
+    }
+
+    pub fn chat2_send_presence_state(&self, state: zeron_proto::PresenceState) {
+        *lock(&self.desired_presence) = Some(state);
+        if let Some(client) = lock(&self.chat2).as_ref() {
+            client.send_presence_state(state);
+        }
+    }
+
+    pub fn chat2_comments_snapshot(&self) -> (u64, Vec<zeron_proto::SessionComment>) {
+        lock(&self.chat2)
+            .as_ref()
+            .map(zeron_sync::ChatClient::comments_snapshot)
+            .unwrap_or((0, Vec::new()))
+    }
+
+    pub fn chat2_merge_comments(&self, head_seq: u64, comments: Vec<zeron_proto::SessionComment>) {
+        if let Some(client) = lock(&self.chat2).as_ref() {
+            client.merge_comments(head_seq, comments);
+        }
+    }
+
+    pub fn chat2_request_comments(&self, after_seq: u64) {
+        if let Some(client) = lock(&self.chat2).as_ref() {
+            let _ = client.request_comments(after_seq);
+        }
+    }
+
+    pub fn subscribe_chat2_events(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<zeron_sync::ChatEvent>> {
+        lock(&self.chat2).as_ref().map(zeron_sync::ChatClient::events)
+    }
+
+    pub fn chat2_attached_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.chat2_attached.clone()
+    }
+
+    pub async fn wait_chat2_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<zeron_sync::ChatEvent> {
+        loop {
+            let notified = self.chat2_attached.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(rx) = self.subscribe_chat2_events() {
+                return rx;
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn has_checkpoint_barrier(&self) -> bool {
@@ -1693,6 +1765,8 @@ impl DocHost {
                 wake_checks: AtomicUsize::new(0),
                 dispatching: Arc::new(AtomicUsize::new(0)),
                 workspace: OnceLock::new(),
+                org_sync: Mutex::new(None),
+                chat2_read_only: Mutex::new(HashSet::new()),
                 repos: OnceLock::new(),
                 project_action_runtime: OnceLock::new(),
                 shutdown: CancellationToken::new(),
@@ -1991,6 +2065,84 @@ impl DocHost {
 
     pub fn set_repos(&self, repos: crate::repos::Repos) {
         let _ = self.inner.repos.set(repos);
+    }
+
+    pub fn set_org_sync(&self, org_sync: crate::org_sync::OrgSync) {
+        let mut rx = org_sync.watch_shares();
+        *lock(&self.inner.org_sync) = Some(org_sync);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let weak_host = self.downgrade();
+            self.spawn_worker(async move {
+                while rx.changed().await.is_ok() {
+                    let Some(host) = weak_host.upgrade() else {
+                        return;
+                    };
+                    let handles: Vec<_> = lock(&host.inner.handles).values().cloned().collect();
+                    for handle in handles {
+                        if let Some(ro) = host.org_read_only_override(&handle.chat_id) {
+                            if let Some(client) = lock(&handle.chat2).as_ref() {
+                                client.set_read_only(ro);
+                            }
+                            host.set_chat2_read_only_cached(&handle.chat_id, ro);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn org_sync(&self) -> Option<crate::org_sync::OrgSync> {
+        lock(&self.inner.org_sync).clone()
+    }
+
+    pub fn edge_config(&self) -> Option<EdgeConfig> {
+        self.inner.config.edge.clone()
+    }
+
+    fn org_read_only_override(&self, chat_id: &str) -> Option<bool> {
+        let org_sync = self.org_sync()?;
+        if let Some(share) = org_sync.share_for(chat_id) {
+            return Some(share.is_read_only());
+        }
+        if let Some(ws) = self.workspace()
+            && let Ok(Some(chat)) = ws.chat(chat_id)
+            && let Some(parent) = chat.parent_chat_id.as_deref()
+            && let Some(parent_share) = org_sync.share_for(parent)
+        {
+            return Some(parent_share.is_read_only());
+        }
+        None
+    }
+
+    fn set_chat2_read_only_cached(&self, chat_id: &str, read_only: bool) {
+        let mut guard = lock(&self.inner.chat2_read_only);
+        if read_only {
+            guard.insert(chat_id.to_string());
+        } else {
+            guard.remove(chat_id);
+        }
+    }
+
+    pub fn is_read_only(&self, chat_id: &str) -> bool {
+        if let Some(ro) = self.org_read_only_override(chat_id) {
+            return ro;
+        }
+        // Check the cached ChatClient read-only flag instead of locking `inner.handles`,
+        // because eviction (`pinned` -> `is_host` -> `is_read_only`) holds `inner.handles`.
+        lock(&self.inner.chat2_read_only).contains(chat_id)
+    }
+
+    pub fn ensure_writable(&self, chat_id: &str) -> Result<(), EngineError> {
+        if self.is_read_only(chat_id) {
+            return Err(EngineError::PermissionDenied("read_only".into()));
+        }
+        Ok(())
+    }
+
+    pub fn merge_comment_if_open(&self, chat_id: &str, comment: zeron_proto::SessionComment) {
+        if let Some(handle) = lock(&self.inner.handles).get(chat_id).cloned() {
+            handle.chat2_merge_comments(comment.seq, vec![comment]);
+        }
     }
 
     pub fn set_project_action_runtime(
@@ -2476,6 +2628,8 @@ impl DocHost {
             retired: AtomicBool::new(false),
             checkpointing: Arc::new(AtomicBool::new(false)),
             chat2: Mutex::new(None),
+            chat2_attached: Arc::new(tokio::sync::Notify::new()),
+            desired_presence: Mutex::new(None),
             sync_started: AtomicBool::new(false),
             sync_requested: AtomicBool::new(false),
             sync_background: AtomicBool::new(false),
@@ -2512,8 +2666,9 @@ impl DocHost {
         self.arm_existing_queue_edit_expiries(&handle);
 
         if self.inner.config.edge.is_some() {
+            let read_only = self.is_read_only(chat_id);
             if room_gen >= 2 {
-                if !self.inner.store.chat_outbox_initialized(chat_id)? {
+                if !read_only && !self.inner.store.chat_outbox_initialized(chat_id)? {
                     match crate::chat2_host::publication_updates(doc.doc())
                         .map_err(EngineError::Other)?
                     {
@@ -2534,12 +2689,19 @@ impl DocHost {
                     }
                 }
                 let weak_push = Arc::downgrade(&handle);
+                let weak_host = self.downgrade();
                 let publication_store = self.inner.store.clone();
                 let own_order = Mutex::new(crate::chat2_host::OwnOpsOrder::new(doc.doc()));
                 let sub = doc
                     .doc()
                     .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
                         if let Some(handle) = weak_push.upgrade() {
+                            if weak_host
+                                .upgrade()
+                                .is_some_and(|host| host.is_read_only(&handle.chat_id))
+                            {
+                                return true;
+                            }
                             handle.wake_checkpoint_if_parked_for_size();
                             let exported = {
                                 let mut order = lock(&own_order);
@@ -3171,9 +3333,10 @@ impl DocHost {
                     chat.clone(),
                     device.clone(),
                 ).with_host_device(remote_host.clone()).with_priority(priority).with_relay(relay.is_some()));
+                let read_only = host.is_read_only(&chat);
                 let dial = tokio::time::timeout(
                     std::time::Duration::from_secs(60),
-                    zeron_sync::ChatClient::connect_via_relay(
+                    zeron_sync::ChatClient::connect_via_relay_with_options(
                         url.clone(),
                         sink.clone(),
                         fetcher.clone(),
@@ -3181,6 +3344,7 @@ impl DocHost {
                         cursor,
                         transport,
                         relay.clone(),
+                        read_only,
                     ),
                 )
                 .await;
@@ -3194,11 +3358,16 @@ impl DocHost {
                         };
                         let mut events = client.events();
                         let mut lifecycle_events = client.events();
-                        {
+                        let initial_client_read_only = {
                             let mut client_slot = lock(&handle.chat2);
                             if host.inner.edge_disconnected.load(Ordering::Acquire) || cancel.is_cancelled() { return; }
+                            if let Some(desired) = *lock(&handle.desired_presence) {
+                                client.send_presence_state(desired);
+                            }
+                            let ro = client.is_read_only();
                             *client_slot = Some(client);
                             let client_ref = client_slot.as_ref().unwrap();
+                            handle.chat2_attached.notify_waiters();
                             let promoted_oversized = handle.release_checkpoint_barrier_with_client(
                                 &host.inner.store,
                                 Some(client_ref),
@@ -3217,7 +3386,9 @@ impl DocHost {
                                     client_ref.notify_checkpoint_needed();
                                 }
                             }
-                        }
+                            ro
+                        };
+                        host.set_chat2_read_only_cached(&chat, initial_client_read_only);
                         tracing::info!(chat = %chat, "chat2 client admitted (catch-up pending)");
                         match relay_state.clone() {
                             Some(state) => host.spawn_relay_maintenance(&handle, state, cancel.clone()),
@@ -3333,12 +3504,23 @@ impl DocHost {
                                         }
                                         Ok(ChatEvent::PushRejected) => {
                                             let Some(handle) = weak.upgrade() else { return };
+                                            let ro = lock(&handle.chat2)
+                                                .as_ref()
+                                                .is_some_and(zeron_sync::ChatClient::is_read_only);
+                                            host.set_chat2_read_only_cached(&chat, ro);
                                             if host.can_post_checkpoint(&handle, "push-rejected") {
                                                 tracing::warn!(chat = %chat, "chat2 push rejected; compensating via checkpoint");
                                                 host.spawn_chat2_checkpoint(&handle, "push-rejected");
                                             }
                                         }
-                                        Ok(_) => {}
+                                        Ok(_) => {
+                                            if let Some(handle) = weak.upgrade() {
+                                                let ro = lock(&handle.chat2)
+                                                    .as_ref()
+                                                    .is_some_and(zeron_sync::ChatClient::is_read_only);
+                                                host.set_chat2_read_only_cached(&chat, ro);
+                                            }
+                                        }
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                                     }
@@ -3720,7 +3902,10 @@ impl DocHost {
     }
 
     async fn chat2_maintenance(&self, handle: &Arc<ChatDocHandle>) {
-        if handle.retired.load(Ordering::Relaxed) {
+        if handle.retired.load(Ordering::Relaxed)
+            || self.is_read_only(&handle.chat_id)
+            || !self.is_host(&handle.chat_id)
+        {
             return;
         }
         if lock(&handle.relay).as_ref().is_some_and(|state| state.relaying()) {
@@ -3781,17 +3966,20 @@ impl DocHost {
         self.spawn_chat2_checkpoint(handle, "threshold");
     }
 
-    fn can_post_checkpoint(&self, handle: &ChatDocHandle, reason: &str) -> bool {
+    pub(crate) fn can_post_checkpoint(&self, handle: &ChatDocHandle, reason: &str) -> bool {
+        if self.is_read_only(&handle.chat_id) || !self.is_host(&handle.chat_id) {
+            return false;
+        }
         if let Some(workspace) = self.workspace()
             && let Ok(Some(chat)) = workspace.chat(&handle.chat_id)
         {
             return relay::posts_checkpoint(
                 reason,
                 chat.room_gen.unwrap_or(1),
-                workspace.is_host(&handle.chat_id),
+                true,
             );
         }
-        true
+        relay::posts_checkpoint(reason, 1, true)
     }
 
     async fn poll_host_checkpoint_for_rejection(&self, handle: &Arc<ChatDocHandle>) {
@@ -4417,6 +4605,7 @@ impl DocHost {
         payload: SessionCommandPayload,
         transfers: Vec<crate::uploads::AttachmentTransfer>,
     ) -> Result<String, EngineError> {
+        self.ensure_writable(chat_id)?;
         tracing::debug!(target: "first_word", chat = %chat_id, "queue command");
         let handle = self.open(chat_id)?;
         if matches!(
@@ -4522,6 +4711,7 @@ impl DocHost {
         transfers: Vec<crate::uploads::AttachmentTransfer>,
         config: Option<zeron_proto::ChatConfig>,
     ) -> Result<String, EngineError> {
+        self.ensure_writable(chat_id)?;
         let handle = self.open(chat_id)?;
         let id = new_id();
         let item = QueuedMessage {
@@ -4553,6 +4743,7 @@ impl DocHost {
         id: &str,
         text: &str,
     ) -> Result<bool, EngineError> {
+        self.ensure_writable(chat_id)?;
         let handle = self.open(chat_id)?;
         let changed = handle.doc.set_queued_text(id, text, now_ms())?;
         if changed {
@@ -4567,6 +4758,7 @@ impl DocHost {
         id: &str,
         to_index: usize,
     ) -> Result<bool, EngineError> {
+        self.ensure_writable(chat_id)?;
         let handle = self.open(chat_id)?;
         let changed = handle.doc.move_queued(id, to_index)?;
         if changed {
@@ -4580,6 +4772,7 @@ impl DocHost {
         chat_id: &str,
         id: &str,
     ) -> Result<bool, EngineError> {
+        self.ensure_writable(chat_id)?;
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
                 "device {} does not host chat {chat_id}",
@@ -4602,6 +4795,7 @@ impl DocHost {
         owner_device_id: &str,
         owner_instance_id: &str,
     ) -> Result<BeginQueueEditOutcome, EngineError> {
+        self.ensure_writable(chat_id)?;
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
                 "device {} does not host chat {chat_id}",
@@ -4666,6 +4860,7 @@ impl DocHost {
         id: &str,
         lease_id: &str,
     ) -> Result<RenewQueueEditOutcome, EngineError> {
+        self.ensure_writable(chat_id)?;
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
                 "device {} does not host chat {chat_id}",
@@ -4763,6 +4958,7 @@ impl DocHost {
         expected_text_hash: Option<&str>,
         attachments: Option<&[String]>,
     ) -> Result<FinishQueueEditOutcome, EngineError> {
+        self.ensure_writable(chat_id)?;
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
                 "device {} does not host chat {chat_id}",
@@ -4932,6 +5128,7 @@ impl DocHost {
     }
 
     pub async fn send_queued_now(&self, chat_id: &str, id: &str) -> Result<bool, EngineError> {
+        self.ensure_writable(chat_id)?;
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
                 "device {} does not host chat {chat_id}",
@@ -4973,6 +5170,7 @@ impl DocHost {
     }
 
     pub async fn steer_queued_now(&self, chat_id: &str, id: &str) -> Result<bool, EngineError> {
+        self.ensure_writable(chat_id)?;
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
                 "device {} does not host chat {chat_id}",
@@ -5353,13 +5551,15 @@ impl DocHost {
         }
     }
 
-    fn remote_host_for(&self, chat_id: &str) -> Option<String> {
-        let workspace = self.workspace()?;
-        let host_device = match workspace.chat(chat_id) {
-            Ok(Some(chat)) => chat.device_id,
-            _ => return None,
-        };
-        (host_device != self.inner.config.device_id).then_some(host_device)
+    pub(crate) fn remote_host_for(&self, chat_id: &str) -> Option<String> {
+        if let Some(workspace) = self.workspace()
+            && let Ok(Some(chat)) = workspace.chat(chat_id)
+        {
+            return (chat.device_id != self.inner.config.device_id).then_some(chat.device_id);
+        }
+        let share = self.org_sync()?.share_for(chat_id)?;
+        (!share.host_device_id.is_empty() && share.host_device_id != self.inner.config.device_id)
+            .then_some(share.host_device_id)
     }
 
     fn spawn_command_delivery(
@@ -5677,6 +5877,7 @@ impl DocHost {
         chat_id: &str,
         entry: SessionCommandEntry,
     ) -> Result<&'static str, EngineError> {
+        self.ensure_writable(chat_id)?;
         let handle = self.open(chat_id)?;
         let missing = self.missing_attachments(&entry);
         if !missing.is_empty() {
@@ -6201,8 +6402,27 @@ impl DocHost {
         })
     }
 
-    fn is_host(&self, chat_id: &str) -> bool {
-        self.workspace().is_none_or(|ws| ws.is_host(chat_id))
+    pub(crate) fn is_host(&self, chat_id: &str) -> bool {
+        if self.is_read_only(chat_id) {
+            return false;
+        }
+        if let Some(ws) = self.workspace() {
+            if let Ok(Some(chat)) = ws.chat(chat_id) {
+                return chat.device_id == self.inner.config.device_id;
+            }
+            if let Some(org_sync) = self.org_sync()
+                && let Some(share) = org_sync.share_for(chat_id)
+            {
+                return share.host_device_id == self.inner.config.device_id;
+            }
+            return ws.is_host(chat_id);
+        }
+        if let Some(org_sync) = self.org_sync()
+            && let Some(share) = org_sync.share_for(chat_id)
+        {
+            return share.host_device_id == self.inner.config.device_id;
+        }
+        true
     }
 
     pub(crate) fn harness_for(&self, chat_id: &str) -> HarnessId {

@@ -1,6 +1,7 @@
 -- The main window's title bar: the design system's (ds.TitleBar: the window's buttons, the sidebar's toggle, back and forward, at Zeron's places), over the window
 
 local ds = require("@ds")
+local auth = require("@account/auth")
 local route = require("@app/screens/shell/route")
 local fit = require("@app/screens/shell/fit")
 local boundary = require("@app/screens/shell/boundary")
@@ -61,6 +62,12 @@ return function(props: Props): Node
 		id = "titlebar-actions",
 		items = "center",
 		gap = "$zeron.island.gap",
+		ui.show(function(): boolean
+			return auth.signed_in:get() and route.current:get().name == "session"
+		end, function(): Node?
+			local controls: any = boundary.load("@app/screens/chat/share_controls")
+			return if controls then controls.View() else nil
+		end),
 		ui.show(
 			function(): boolean
 				local l = lanes()

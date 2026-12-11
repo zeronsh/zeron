@@ -7,6 +7,7 @@ import {
   OverloadedDurableObjectError
 } from "./errors";
 import { json } from "./http";
+import { callOrgRoom } from "./org-room";
 
 const OWN_TTL_MS = 5 * 60_000;
 const MAX_CACHE = 10_000;
@@ -18,8 +19,41 @@ export type RunnerAdmission = { readonly refused: Response } | { readonly refuse
 
 const ADMITTED: RunnerAdmission = {};
 
-const admit = async (
+const unavailable = () =>
+  json(
+    {
+      error: "unavailable",
+      message: "Couldn't check what this Cloud chat reaches; retry."
+    },
+    503
+  );
+
+const rethrowIfDurableObjectError = (e: unknown): void => {
+  if (isOverloadedDurableObjectError(e)) {
+    throw new OverloadedDurableObjectError(e);
+  }
+  if (isCloudflareInternalDurableObjectError(e)) {
+    throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
+  }
+};
+
+const queryRegistryAdmit = async (
   env: Pick<Env, "REGISTRY_ROOMS">,
+  auth: Verified,
+  ask: { chat: string } | { target: string }
+): Promise<{ ok?: unknown; epoch?: unknown }> => {
+  const [param, value] = "chat" in ask ? ["chat", ask.chat] : ["target", ask.target];
+  const room = env.REGISTRY_ROOMS.get(env.REGISTRY_ROOMS.idFromName(`reg1/${auth.orgId}/${auth.userId}`));
+  const query = `device=${encodeURIComponent(auth.deviceId!)}&${param}=${encodeURIComponent(value)}`;
+  const reply = await room.fetch(`https://registry/runner-admit?${query}`, {
+    headers: { [AUTH_USER_HEADER]: auth.userId }
+  });
+  if (!reply.ok) throw new Error(`registry ${reply.status}`);
+  return (await reply.json()) as { ok?: unknown; epoch?: unknown };
+};
+
+const admit = async (
+  env: Pick<Env, "REGISTRY_ROOMS"> & Partial<Pick<Env, "ORG_ROOMS">>,
   auth: Verified,
   ask: { chat: string } | { target: string },
   refusal: () => Response,
@@ -32,42 +66,65 @@ const admit = async (
   if (until !== undefined && until > now) return ADMITTED;
   own.delete(key);
 
-  const room = env.REGISTRY_ROOMS.get(env.REGISTRY_ROOMS.idFromName(`reg1/${auth.orgId}/${auth.userId}`));
   let answer: { ok?: unknown; epoch?: unknown };
   try {
-    const query = `device=${encodeURIComponent(auth.deviceId)}&${param}=${encodeURIComponent(value)}`;
-    const reply = await room.fetch(`https://registry/runner-admit?${query}`, {
-      headers: { [AUTH_USER_HEADER]: auth.userId }
-    });
-    if (!reply.ok) throw new Error(`registry ${reply.status}`);
-    answer = (await reply.json()) as typeof answer;
+    answer = await queryRegistryAdmit(env, auth, ask);
   } catch (e) {
-    if (isOverloadedDurableObjectError(e)) {
-      throw new OverloadedDurableObjectError(e);
-    }
-    if (isCloudflareInternalDurableObjectError(e)) {
-      throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
-    }
+    rethrowIfDurableObjectError(e);
     console.warn("runner gate: registry unavailable", String(e));
-    return {
-      refused: json(
-        {
-          error: "unavailable",
-          message: "Couldn't check what this Cloud chat reaches; retry."
-        },
-        503
-      )
-    };
+    return { refused: unavailable() };
   }
-  if (answer.ok !== true) return { refused: refusal() };
-  if (typeof answer.epoch === "number") return { epoch: answer.epoch };
-  if (own.size >= MAX_CACHE) own.clear();
-  own.set(key, now + OWN_TTL_MS);
-  return ADMITTED;
+
+  if (answer.ok === true) {
+    if (typeof answer.epoch === "number") return { epoch: answer.epoch };
+    if (own.size >= MAX_CACHE) own.clear();
+    own.set(key, now + OWN_TTL_MS);
+    return ADMITTED;
+  }
+
+  if ("chat" in ask && env.ORG_ROOMS) {
+    try {
+      const rootChatId = await callOrgRoom(
+        env as Pick<Env, "ORG_ROOMS">,
+        auth.orgId,
+        (room) => room.resolveChildRoot(ask.chat),
+        { safeToRetry: true }
+      );
+      if (rootChatId && rootChatId !== ask.chat) {
+        const rootAnswer = await queryRegistryAdmit(env, auth, { chat: rootChatId });
+        if (rootAnswer.ok === true) {
+          if (typeof rootAnswer.epoch === "number") return { epoch: rootAnswer.epoch };
+          if (own.size >= MAX_CACHE) own.clear();
+          own.set(key, now + OWN_TTL_MS);
+          return ADMITTED;
+        }
+      }
+      const shareAccess = await callOrgRoom(
+        env as Pick<Env, "ORG_ROOMS">,
+        auth.orgId,
+        (room) => room.resolveChatAccess(ask.chat, auth.userId),
+        { safeToRetry: true }
+      );
+      if (
+        shareAccess &&
+        !shareAccess.frozen &&
+        (shareAccess.role === "owner" || shareAccess.role === "driver") &&
+        shareAccess.hostDeviceId === auth.deviceId
+      ) {
+        return ADMITTED;
+      }
+    } catch (e) {
+      rethrowIfDurableObjectError(e);
+      console.warn("runner gate: org room unavailable", String(e));
+      return { refused: unavailable() };
+    }
+  }
+
+  return { refused: refusal() };
 };
 
 export const runnerChatGate = (
-  env: Pick<Env, "REGISTRY_ROOMS">,
+  env: Pick<Env, "REGISTRY_ROOMS"> & Partial<Pick<Env, "ORG_ROOMS">>,
   auth: Verified,
   chatId: string,
   now = Date.now()

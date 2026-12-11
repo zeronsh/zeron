@@ -1,6 +1,7 @@
 -- The window's one composer, wired: it travels between a new chat (lifted to a little over the page's middle, opened out, its menus below) and a session (docked a
 
 local ds = require("@ds")
+local multiplayer = require("@account/multiplayer")
 local Draft = require("@ds/draft_text")
 local Dictation = require("@app/screens/chat/dictation")
 local motion = require("@ds/motion")
@@ -768,6 +769,17 @@ local function Composer(): Node
 	end)
 
 	local function send(text: string)
+		local sid = session_id:peek()
+		if sid then
+			local sh = multiplayer.peek_share_for(sid)
+			if sh and (sh.role == "viewer" or sh.frozen == true) then
+				return
+			end
+			local s = store.session:peek()
+			if s and s.id == sid and (s.role == "viewer" or s.frozen == true) then
+				return
+			end
+		end
 		if editing:peek() then
 			end_edit("commit")
 			return
@@ -1320,7 +1332,10 @@ local function Composer(): Node
 			disabled = function(): boolean
 				local s = store.session:get()
 				local id = session_id:get()
-				return id ~= nil and s ~= nil and s.id == id and (s.state == "missing" or s.state == "offline")
+				if id and multiplayer.is_read_only(id) then
+					return true
+				end
+				return id ~= nil and s ~= nil and s.id == id and (s.state == "missing" or s.state == "offline" or s.role == "viewer" or s.frozen == true)
 			end,
 			focus = shared.focus,
 			mentions = completions.lists,

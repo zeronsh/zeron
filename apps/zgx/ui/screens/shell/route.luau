@@ -1,6 +1,7 @@
 -- Where the main window is: a new chat (`home`), a session (`session/:id`) or a page of settings (`settings/:page`), in one `ui.router` with the history behind an
 
 local sessions = require("@account/sessions")
+local multiplayer = require("@account/multiplayer")
 local look = require("@app/screens/shell/project_look")
 
 local M = {}
@@ -257,11 +258,22 @@ M.project = steady(function(): Project?
 end)
 
 M.session = steady(function(): Session?
-	local c = chat_of(M.chat:get().session)
-	if not c then
+	local id = M.chat:get().session
+	local c = chat_of(id)
+	if c then
+		return { id = c.id, device = c.device, cwd = c.cwd, title = c.title, project = c.project }
+	end
+	local share = multiplayer.share_for(id)
+	if not share then
 		return nil
 	end
-	return { id = c.id, device = c.device, cwd = c.cwd, title = c.title, project = c.project }
+	return {
+		id = share.chat_id,
+		device = share.host_device_id or "",
+		cwd = "",
+		title = share.title or "",
+		project = share.space_id,
+	}
 end)
 
 M.device = steady(function(): string?
@@ -342,6 +354,10 @@ ui.effect(function()
 	end
 	if r.name == "session" then
 		local id = r.params.id
+		if multiplayer.share_for(id) ~= nil then
+			M.launched:set(true)
+			return
+		end
 		for _, c in now.chats do
 			if c.id == id then
 				M.launched:set(true)

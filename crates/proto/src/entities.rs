@@ -1720,6 +1720,161 @@ pub struct ChatConnectivity {
     pub pending_pushes: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionHostKind {
+    Local,
+    PersonalCloud,
+    OrgCloud,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareRole {
+    Owner,
+    Driver,
+    Viewer,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl ShareRole {
+    pub fn can_drive(self) -> bool {
+        matches!(self, Self::Owner | Self::Driver)
+    }
+
+    pub fn is_read_only(self) -> bool {
+        !self.can_drive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OrgShareRole {
+    #[default]
+    None,
+    Viewer,
+    Driver,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShareMember {
+    pub user_id: String,
+    pub role: ShareRole,
+    pub invited_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShareSummary {
+    pub chat_id: String,
+    pub root_chat_id: String,
+    pub org_id: String,
+    pub owner_user_id: String,
+    pub host_device_id: String,
+    pub host_kind: SessionHostKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub title: String,
+    pub org_role: OrgShareRole,
+    pub local_terminal_opt_in: bool,
+    pub local_write_opt_in: bool,
+    pub owner_only_approvals: bool,
+    pub frozen: bool,
+    pub acl_version: u64,
+    pub updated_at: i64,
+    pub role: ShareRole,
+    pub members: Vec<ShareMember>,
+}
+
+impl ShareSummary {
+    pub fn is_read_only(&self) -> bool {
+        self.frozen || self.role.is_read_only()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SessionComment {
+    pub seq: u64,
+    pub id: String,
+    pub chat_id: String,
+    pub author_user_id: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_message_id: Option<String>,
+    pub mentions: Vec<String>,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PresenceState {
+    Viewing,
+    Typing,
+    Commenting,
+    Left,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl PresenceState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewing => "viewing",
+            Self::Typing => "typing",
+            Self::Commenting => "commenting",
+            Self::Left => "left",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PresenceMember {
+    pub user_id: String,
+    pub device_id: String,
+    pub state: PresenceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ShareRole>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OrgNotification {
+    pub id: String,
+    pub recipient_user_id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    pub actor_user_id: String,
+    pub payload: serde_json::Value,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2275,7 +2430,7 @@ mod child_kind_tests {
 
 #[cfg(test)]
 mod org_policy_tests {
-    use super::{OrgLeaveError, OrgPolicies, PendingInvitation};
+    use super::*;
 
     #[test]
     fn org_policies_defaults_and_preserves_backwards_compatibility() {
@@ -2343,5 +2498,116 @@ mod org_policy_tests {
             serde_json::from_str::<OrgLeaveError>(r#""future_error""#).unwrap(),
             OrgLeaveError::Other
         );
+    }
+
+    #[test]
+    fn milestone2_multiplayer_entities_round_trip_and_handle_unknown_variants() {
+        let share = ShareSummary {
+            chat_id: "chat-1".to_string(),
+            root_chat_id: "chat-1".to_string(),
+            org_id: "org-1".to_string(),
+            owner_user_id: "user-1".to_string(),
+            host_device_id: "dev-1".to_string(),
+            host_kind: SessionHostKind::PersonalCloud,
+            space_id: Some("space-1".to_string()),
+            repo_id: None,
+            github_repo: Some("zeron/core".to_string()),
+            branch: Some("main".to_string()),
+            title: "Multiplayer test".to_string(),
+            org_role: OrgShareRole::Driver,
+            local_terminal_opt_in: true,
+            local_write_opt_in: false,
+            owner_only_approvals: true,
+            frozen: false,
+            acl_version: 3,
+            updated_at: 1_700_000_000_000,
+            role: ShareRole::Owner,
+            members: vec![ShareMember {
+                user_id: "user-2".to_string(),
+                role: ShareRole::Viewer,
+                invited_by: "user-1".to_string(),
+                created_at: 1_700_000_000_000,
+            }],
+        };
+        let encoded = serde_json::to_value(&share).unwrap();
+        assert_eq!(encoded["chatId"], "chat-1");
+        assert_eq!(encoded["hostKind"], "personal_cloud");
+        assert_eq!(encoded["orgRole"], "driver");
+        assert_eq!(encoded["role"], "owner");
+        assert!(encoded.get("repoId").is_none());
+        let decoded: ShareSummary = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, share);
+        assert!(!decoded.is_read_only());
+
+        // Additive safety & unknown enum variants
+        let partial: ShareSummary = serde_json::from_value(serde_json::json!({
+            "chatId": "chat-2",
+            "hostKind": "future_cloud",
+            "orgRole": "maintainer",
+            "role": "auditor",
+            "futureField": 123
+        }))
+        .unwrap();
+        assert_eq!(partial.chat_id, "chat-2");
+        assert_eq!(partial.host_kind, SessionHostKind::Unknown);
+        assert_eq!(partial.org_role, OrgShareRole::Unknown);
+        assert_eq!(partial.role, ShareRole::Unknown);
+        assert!(partial.is_read_only());
+
+        let comment = SessionComment {
+            seq: 7,
+            id: "c-1".to_string(),
+            chat_id: "chat-1".to_string(),
+            author_user_id: "user-2".to_string(),
+            body: "looks good".to_string(),
+            reply_to_message_id: Some("msg-9".to_string()),
+            mentions: vec!["user-1".to_string()],
+            created_at: 1_700_000_001_000,
+            edited_at: None,
+            deleted_at: None,
+        };
+        let comment_json = serde_json::to_value(&comment).unwrap();
+        assert_eq!(comment_json["replyToMessageId"], "msg-9");
+        assert!(comment_json.get("editedAt").is_none());
+        let comment_decoded: SessionComment = serde_json::from_value(comment_json).unwrap();
+        assert_eq!(comment_decoded, comment);
+
+        let presence = PresenceMember {
+            user_id: "user-2".to_string(),
+            device_id: "dev-2".to_string(),
+            state: PresenceState::Commenting,
+            role: Some(ShareRole::Driver),
+            updated_at: 1_700_000_002_000,
+        };
+        let presence_json = serde_json::to_value(&presence).unwrap();
+        assert_eq!(presence_json["state"], "commenting");
+        let presence_decoded: PresenceMember = serde_json::from_value(presence_json).unwrap();
+        assert_eq!(presence_decoded, presence);
+
+        let unknown_presence: PresenceMember = serde_json::from_value(serde_json::json!({
+            "userId": "user-3",
+            "deviceId": "dev-3",
+            "state": "screen_sharing",
+            "updatedAt": 1
+        }))
+        .unwrap();
+        assert_eq!(unknown_presence.state, PresenceState::Unknown);
+        assert_eq!(unknown_presence.role, None);
+
+        let notification = OrgNotification {
+            id: "n-1".to_string(),
+            recipient_user_id: "user-1".to_string(),
+            kind: "comment_mention".to_string(),
+            chat_id: Some("chat-1".to_string()),
+            actor_user_id: "user-2".to_string(),
+            payload: serde_json::json!({ "commentId": "c-1" }),
+            created_at: 1_700_000_003_000,
+            read_at: None,
+        };
+        let notif_json = serde_json::to_value(&notification).unwrap();
+        assert_eq!(notif_json["recipientUserId"], "user-1");
+        assert!(notif_json.get("readAt").is_none());
+        let notif_decoded: OrgNotification = serde_json::from_value(notif_json).unwrap();
+        assert_eq!(notif_decoded, notification);
     }
 }

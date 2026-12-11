@@ -4,6 +4,7 @@ import { autoWakeCloudDevice } from "./cloud/routes";
 import type { Env } from "./env";
 import { forward } from "./forward";
 import { json } from "./http";
+import { callOrgRoom } from "./org-room";
 import { runnerDeviceGate } from "./runner-access";
 import { userDirectoryStub } from "./user-directory";
 
@@ -84,9 +85,11 @@ export const handleDeviceRoute = async (
   let sub: string | undefined;
   let extra: string | undefined;
 
+  let orgIdForCheck: string | undefined;
   if (parts[0] === "org" && parts[1] && ID_RE.test(parts[1]) && parts[2] === "device" && parts[3] && ID_RE.test(parts[3])) {
     const orgId = parts[1];
     if (auth.orgId !== orgId) return json({ error: "forbidden" }, 403);
+    orgIdForCheck = orgId;
     deviceId = parts[3];
     roomName = `d3/${orgId}/${deviceId}`;
     action = parts[4];
@@ -94,6 +97,7 @@ export const handleDeviceRoute = async (
     extra = parts[6];
   } else if (parts[0] === "device" && parts[1] && ID_RE.test(parts[1])) {
     deviceId = parts[1];
+    orgIdForCheck = auth.orgId;
     const wantsOrgScope =
       request.headers.get("x-zeron-device-v3") === "1" || url.searchParams.get("scope") === "org";
     if (wantsOrgScope) {
@@ -108,6 +112,36 @@ export const handleDeviceRoute = async (
   }
 
   if (!deviceId || !roomName || !action) return undefined;
+
+  if (env.ORG_ROOMS && orgIdForCheck) {
+    const chatIdParam = url.searchParams.get("chatId");
+    if (chatIdParam && ID_RE.test(chatIdParam)) {
+      const detail = await callOrgRoom(
+        env,
+        orgIdForCheck,
+        (room) => room.resolveChatAccessDetail(chatIdParam, auth.userId),
+        { safeToRetry: true }
+      );
+      if (detail.revoked) return json({ error: "membership_revoked" }, 403);
+      if (detail.shareExists && !detail.access) return json({ error: "forbidden" }, 403);
+      if (detail.access?.role === "viewer") return json({ error: "forbidden" }, 403);
+      if (
+        action === "ws" &&
+        url.searchParams.get("role") === "host" &&
+        detail.access &&
+        detail.access.role !== "owner"
+      ) {
+        return json({ error: "forbidden" }, 403);
+      }
+    }
+    const blocked = await callOrgRoom(
+      env,
+      orgIdForCheck,
+      (room) => room.isDeviceBlockedForUser(deviceId!, auth.userId),
+      { safeToRetry: true }
+    );
+    if (blocked) return json({ error: "forbidden" }, 403);
+  }
 
   let runnerEpoch: number | undefined;
   if (action === "ws" || action === "nudge") {

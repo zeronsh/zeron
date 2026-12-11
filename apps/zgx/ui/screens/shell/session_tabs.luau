@@ -9,6 +9,7 @@ local TabStrip = require("@ds/tab_strip")
 local look = require("@app/screens/shell/project_look")
 local route = require("@app/screens/shell/route")
 local sessions = require("@account/sessions")
+local multiplayer = require("@account/multiplayer")
 local splits = require("@app/screens/shell/split")
 
 local M = {}
@@ -31,6 +32,16 @@ local function chat_of(id: string): any
 		if c.id == id then
 			return c
 		end
+	end
+	local share = multiplayer.share_for(id)
+	if share then
+		return {
+			id = share.chat_id,
+			title = share.title or "",
+			device = share.host_device_id or "",
+			project = share.space_id,
+			cloud = share.host_kind ~= "local",
+		}
 	end
 	return nil
 end

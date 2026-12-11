@@ -202,6 +202,9 @@ export const AUTH_USER_HEADER = "x-zeron-auth-user";
 /** Worker-controlled, like the user header: the caller's org, for a chat room
  * that has to ask the registry who hosts its chat. */
 export const AUTH_ORG_HEADER = "x-zeron-auth-org";
+/** Worker-controlled: whether the authenticated org member holds admin role.
+ * Stripped on inbound forwards so only Worker routes may assert it. */
+export const AUTH_ORG_ADMIN_HEADER = "x-zeron-auth-org-admin";
 
 /** Header the Worker stamps on requests forwarded into workspace-doc rooms
  * (`ws/{orgId}`). Membership (JWT org claim == orgId) is enforced at the

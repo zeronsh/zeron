@@ -342,6 +342,8 @@ fn wire_error(error: String) -> RpcError {
         RpcError::UnknownMethod(method.to_owned())
     } else if let Some(code) = error.strip_prefix("capability error: ") {
         RpcError::Capability(code.to_owned())
+    } else if let Some(code) = error.strip_prefix("permission denied: ") {
+        RpcError::PermissionDenied(code.to_owned())
     } else {
         RpcError::Failed(error)
     }

@@ -377,10 +377,11 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
         let priority = self.priority;
         let http = self.http.clone();
         let edge = self.edge.clone();
+        let chat_id = self.chat_id.clone();
         let url = format!(
             "{}/chat2/{}/checkpoint",
             edge.url.trim_end_matches('/'),
-            self.chat_id
+            chat_id
         );
         Box::pin(async move {
             let mut got: Vec<u8> = Vec::new();
@@ -391,6 +392,7 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
                 let bearer = edge.bearer().await.map_err(SyncError::from)?;
                 let mut req = http
                     .get(&url)
+                    .query(&[("chatId", &chat_id)])
                     .bearer_auth(&bearer)
                     .timeout(std::time::Duration::from_secs(300));
                 if !got.is_empty() {
@@ -522,6 +524,7 @@ impl EdgeChatTransport {
         let http = self.http.clone();
         let edge = self.edge.clone();
         let url = self.rows_url();
+        let chat_id = self.chat_id.clone();
         let device = self.device_id.clone();
         let relay = self.relay;
         Box::pin(async move {
@@ -529,7 +532,11 @@ impl EdgeChatTransport {
             let bearer = edge.bearer().await.map_err(SyncError::from)?;
             let mut request = http
                 .get(&url)
-                .query(&[("after", after.to_string()), ("device", device)])
+                .query(&[
+                    ("after", after.to_string()),
+                    ("device", device),
+                    ("chatId", chat_id),
+                ])
                 .bearer_auth(&bearer);
             if relay {
                 request = request.query(&[("relay", "1")]);
@@ -575,6 +582,7 @@ impl zeron_sync::chat_client::ChatTransport for EdgeChatTransport {
         let http = self.http.clone();
         let edge = self.edge.clone();
         let url = self.rows_url();
+        let chat_id = self.chat_id.clone();
         let device = self.device_id.clone();
         let host = self.host_device.clone();
         Box::pin(async move {
@@ -582,7 +590,11 @@ impl zeron_sync::chat_client::ChatTransport for EdgeChatTransport {
             let bearer = edge.bearer().await.map_err(SyncError::from)?;
             let mut request = http
                 .post(&url)
-                .query(&[("batchId", batch_id), ("device", device)])
+                .query(&[
+                    ("batchId", batch_id),
+                    ("device", device),
+                    ("chatId", chat_id),
+                ])
                 .bearer_auth(&bearer)
                 .body(bytes);
             if let Some(host) = host {

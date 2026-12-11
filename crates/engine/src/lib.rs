@@ -61,6 +61,7 @@ pub mod mcp_servers;
 mod hosted_models;
 mod model_catalogs;
 pub mod model_publish;
+pub mod org_sync;
 mod plugin_agents;
 pub mod plugins;
 pub mod profile;
@@ -103,6 +104,7 @@ pub use diff_sync::{
 pub use doc_host::{ChatDocHandle, DocHost, DocHostConfig, EdgeConfig};
 pub use instance_lock::InstanceLock;
 pub use mcp_servers::McpServers;
+pub use org_sync::OrgSync;
 pub use profile::EngineProfile;
 pub use project_actions::ProjectActionsStore;
 pub use registry::{HarnessDescriptor, HarnessRegistry, default_registry};
@@ -142,6 +144,8 @@ pub enum EngineError {
     Harness(#[from] zeron_harness::HarnessError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     #[error("{0}")]
     Other(String),
 }
@@ -181,6 +185,7 @@ pub struct EngineCore {
     pub change_requests: CheckoutChangeRequests,
     pub diff_sync: CheckoutDiffSync,
     pub spaces_sync: SpacesSync,
+    pub org_sync: OrgSync,
     pub uploads: Uploads,
     pub agent_accounts: AgentAccounts,
     pub harness_updates: harness_updates::HarnessUpdateCoordinator,
@@ -446,6 +451,8 @@ impl EngineCore {
             registry.clone(),
             repos.clone(),
         ));
+        let org_sync = OrgSync::new(profile.scope(), edge.clone(), device_id.clone());
+        doc_host.set_org_sync(org_sync.clone());
         let diff_sync = CheckoutDiffSync::start(repos.clone(), workspace.clone(), &device_id, edge);
         let turn_diff = diff_sync.clone();
         sessions.set_turn_listener(Arc::new(move |chat_id, cwd| {
@@ -468,6 +475,7 @@ impl EngineCore {
             change_requests,
             diff_sync,
             spaces_sync,
+            org_sync,
             uploads,
             agent_accounts,
             harness_updates,
@@ -517,6 +525,7 @@ impl EngineCore {
     pub fn set_auth(&self, auth: Auth) {
         self.plugins.attach_auth(auth.clone());
         self.mcp_servers.attach_auth(auth.clone());
+        self.org_sync.attach_auth(auth.clone());
         *self
             .auth
             .lock()
@@ -644,7 +653,8 @@ impl EngineCore {
         .with_harness_updates(self.harness_updates.clone())
         .with_viewport_focus(self.viewport_focus.clone())
         .with_plugins(self.plugins.clone())
-        .with_mcp_servers(self.mcp_servers.clone());
+        .with_mcp_servers(self.mcp_servers.clone())
+        .with_org_sync(self.org_sync.clone());
         if let Some(links) = self.links() {
             rpc = rpc.with_links(links);
         }
@@ -661,6 +671,7 @@ impl EngineCore {
     }
 
     pub fn disconnect_edge(&self) {
+        self.org_sync.disconnect();
         self.previews.stop();
         if let Some(links) = self.links() {
             links.disconnect_all();
@@ -736,6 +747,7 @@ impl EngineCore {
         self.diff_sync.shutdown().await;
         self.workspace_files.shutdown().await;
         self.spaces_sync.shutdown().await;
+        self.org_sync.shutdown();
         self.doc_host.shutdown_workers().await;
         self.doc_host.flush_all();
         self.workspace.shutdown();

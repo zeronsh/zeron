@@ -3458,6 +3458,7 @@
   "panel": {
     "tab": {
       "plugin": "插件",
+      "notes": "团队备注",
       "browser": "浏览器",
       "files": "文件",
       "terminal": "终端 {n}",
@@ -4290,6 +4291,84 @@
       "skipped": "部分主题未能导入：{names}",
       "imported_toast": "{count, plural, one {已导入主题} other {已导入 # 个主题}}",
       "imported_body": "它在“你的”中。"
+    }
+  },
+  "multiplayer": {
+    "shared": {
+      "title": "已共享",
+      "untitled": "未命名会话",
+      "frozen_pill": "已冻结",
+      "empty_filter": "没有符合此筛选条件的共享会话"
+    },
+    "filter": {
+      "all": "全部",
+      "direct": "与我共享",
+      "org": "全组织"
+    },
+    "host": {
+      "org_cloud": "组织云",
+      "personal_cloud": "个人云",
+      "local": "本地"
+    },
+    "role": {
+      "owner": "拥有者",
+      "driver": "驾驶者",
+      "viewer": "查看者"
+    },
+    "presence": {
+      "active_label": "活跃成员",
+      "stack_label": "活跃成员",
+      "typing": "{name} 正在输入...",
+      "commenting": "{name} 正在编写备注..."
+    },
+    "notes": {
+      "button": "团队备注",
+      "private_notice": "对编程助手不可见",
+      "empty_title": "暂无团队备注",
+      "empty_body": "记录团队备注或 @提及 队友，不会影响编程助手上下文。",
+      "input_label": "添加团队备注",
+      "placeholder": "编写团队备注（输入 @ 可提及队友）...",
+      "edit_placeholder": "编辑团队备注...",
+      "mention_btn": "@提及",
+      "post": "发布备注",
+      "edit": "编辑",
+      "delete": "删除",
+      "save": "保存",
+      "cancel": "取消"
+    },
+    "share": {
+      "button": "共享",
+      "org_access": "组织访问权限",
+      "org_none": "私密",
+      "org_none_desc": "仅受邀成员可访问",
+      "org_viewer": "全组织可查看",
+      "org_viewer_desc": "组织内所有成员均可查看",
+      "org_driver": "全组织可操作",
+      "org_driver_desc": "组织内所有成员均可发送消息",
+      "people_heading": "特定成员",
+      "make_viewer": "查看者",
+      "make_driver": "驾驶者",
+      "remove_member": "移除成员",
+      "local_safety": "本地主机安全设置",
+      "local_write_opt_in": "允许驾驶者编辑本地文件",
+      "local_terminal_opt_in": "允许驾驶者运行终端命令",
+      "owner_only_approvals": "仅拥有者审批",
+      "stop_sharing": "停止共享"
+    },
+    "policy": {
+      "whole_org_disabled": "已被组织策略禁用",
+      "local_drivers_disabled": "组织策略已禁止本地会话的驾驶者权限"
+    },
+    "readonly": {
+      "viewer_banner": "当前为只读模式 — 可发布团队备注或等待驾驶者权限",
+      "frozen_banner": "此会话已冻结 — 仅可查看历史记录和团队备注"
+    },
+    "error": {
+      "policy_denied": "被组织策略阻止",
+      "forbidden": "您无权更改此共享设置",
+      "frozen": "此共享会话已冻结",
+      "offline": "离线时不可用",
+      "generic": "无法更新多人协作状态"
     }
   }
 }

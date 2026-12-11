@@ -951,7 +951,9 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     let v = view.clone();
     host.action("chat.open", move |id| {
         let id = text(&id);
-        v.open_chat((!id.is_empty()).then_some(id));
+        let id = (!id.is_empty()).then_some(id);
+        crate::multiplayer::on_chat_open(id.as_deref());
+        v.open_chat(id);
     });
     let lanes: Rc<RefCell<HashMap<String, Rc<View>>>> = Rc::default();
     {
@@ -1510,6 +1512,13 @@ impl Chats {
             view.publish_session();
         }
     }
+}
+
+pub(crate) fn refresh_sessions() {
+    CHATS.with(|c| c.publish_views());
+}
+
+impl Chats {
 
     fn advance_connect_turn(&self) -> u64 {
         let conn = self.connect_turn.get().wrapping_add(1);
@@ -3266,7 +3275,11 @@ impl View {
         self.follow_held(&held);
         self.publish_messages();
         self.publish_session();
-        if let Some(id) = self.open_id().filter(|id| chats.marks_seen(id)) {
+        let open_id = self.open_id();
+        crate::multiplayer::on_chat_open(open_id.as_deref());
+        if let Some(id) = open_id
+            .filter(|id| chats.marks_seen(id) && !crate::multiplayer::share_for(id).is_some_and(|s| s.role == "viewer" || s.frozen))
+        {
             engine::get().spawn(async move {
                 let _ = engine::get().call("Mutate", json!({ "op": "markChatSeen", "chatId": id })).await;
             });
@@ -3756,7 +3769,24 @@ impl View {
         let chats = CHATS.with(Rc::clone);
         let id = req.field("session").map(text).filter(|s| !s.is_empty()).ok_or("missing")?;
         let fresh = req.field("fresh").is_some_and(Value::truthy);
-        let chat = chats.chat(&id).unwrap_or(Json::Null);
+        let share = crate::multiplayer::share_for(&id);
+        if let Some(ref share) = share {
+            if share.role == "viewer" || share.frozen {
+                return Err("forbidden");
+            }
+        }
+        let chat = chats.chat(&id).unwrap_or_else(|| match &share {
+            Some(share) => json!({
+                "id": share.chat_id,
+                "deviceId": share.host_device_id,
+                "spaceId": share.space_id,
+                "branch": share.branch,
+                "title": share.title,
+                "cloud": share.host_kind != "local",
+                "cloudKind": share.host_kind,
+            }),
+            None => Json::Null,
+        });
         if chat.is_null() && !fresh {
             return Err("missing");
         }
@@ -7001,16 +7031,27 @@ fn chat_offline(no_connection: bool, unreachable: bool) -> bool {
 
 fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     let chat = chats.chat(&open.id);
-    let state = if open.heard && (chat.is_some() || !open.entries.is_empty() || !chats.chats_heard.get()) {
+    let share = crate::multiplayer::share_for(&open.id);
+    let state = if open.heard && (chat.is_some() || share.is_some() || !open.entries.is_empty() || !chats.chats_heard.get()) {
         "ready"
-    } else if chats.chats_heard.get() && chat.is_none() {
+    } else if chats.chats_heard.get() && chat.is_none() && share.is_none() {
         "missing"
     } else if offline {
         "offline"
     } else {
         "loading"
     };
-    let chat = chat.unwrap_or(Json::Null);
+    let chat = chat.unwrap_or_else(|| match &share {
+        Some(share) => json!({
+            "id": share.chat_id,
+            "title": share.title,
+            "spaceId": share.space_id,
+            "deviceId": share.host_device_id,
+            "branch": share.branch,
+            "cloud": share.host_kind != "local",
+        }),
+        None => Json::Null,
+    });
     let config = &chats.shown_config(&open.id, &chat);
     let s = |j: &Json| j.as_str().map(Value::from).unwrap_or(Value::Nil);
     let harness = config["harness"].as_str().unwrap_or("claude-code");
@@ -7085,9 +7126,18 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         ("queue", Value::List(queue.into())),
         ("waiting", waiting_value(&open.waiting)),
         ("cloud", Value::Bool(chat["cloud"].as_bool() == Some(true))),
+        ("shared", Value::Bool(share.is_some())),
+        ("role", Value::from(share.as_ref().map_or("owner", |s| s.role.as_str()))),
+        ("frozen", Value::Bool(share.as_ref().is_some_and(|s| s.frozen))),
         ("todos", todos(open)),
         ("tasks", Value::List(tasks.into())),
     ];
+    if let Some(owner_user_id) = share.as_ref().map(|s| s.owner_user_id.as_str()).filter(|s| !s.is_empty()) {
+        fields.push(("owner_user_id", Value::from(owner_user_id)));
+    }
+    if let Some(host_kind) = share.as_ref().map(|s| s.host_kind.as_str()).filter(|s| !s.is_empty()) {
+        fields.push(("host_kind", Value::from(host_kind)));
+    }
     if let Some(branch) = chat["branch"].as_str() {
         fields.push(("branch", Value::from(branch)));
     }

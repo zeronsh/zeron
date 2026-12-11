@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { decodeFrame, encodeFrame, FRAME, MAX_HEADER_BYTES } from "./chat-frames";
+import { decodeFrame, encodeFrame, FRAME, MAX_HEADER_BYTES, RELAY_FRAME_TYPES } from "./chat-frames";
 
 const bytesOf = (len: number, seed: number): Uint8Array => {
   const out = new Uint8Array(len);
@@ -60,5 +60,55 @@ describe("chat2 frame codec", () => {
   it("rejects oversized headers (payloads are unbounded here; the DO caps frames)", () => {
     const fat = encodeFrame(FRAME.hello, { pad: "x".repeat(MAX_HEADER_BYTES) });
     expect(decodeFrame(fat)).toBeUndefined();
+  });
+
+  it("pins comment frame codes 0x16..0x18 and keeps them out of the agent relay lane", () => {
+    expect(FRAME.commentPost).toBe(0x16);
+    expect(FRAME.commentEvent).toBe(0x17);
+    expect(FRAME.commentsSync).toBe(0x18);
+
+    expect(RELAY_FRAME_TYPES.has(FRAME.relay)).toBe(true);
+    expect(RELAY_FRAME_TYPES.has(FRAME.commentPost)).toBe(false);
+    expect(RELAY_FRAME_TYPES.has(FRAME.commentEvent)).toBe(false);
+    expect(RELAY_FRAME_TYPES.has(FRAME.commentsSync)).toBe(false);
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const commentPayload = enc.encode(
+      JSON.stringify({
+        op: "add",
+        comment: {
+          seq: 1,
+          id: "c-1",
+          chatId: "chat-1",
+          authorUserId: "u-1",
+          body: "hello @u-2",
+          replyToMessageId: null,
+          mentions: ["u-2"],
+          createdAt: 1700000000000,
+          editedAt: null,
+          deletedAt: null
+        }
+      })
+    );
+    const decodedEvent = decodeFrame(
+      encodeFrame(FRAME.commentEvent, { op: "add", seq: 1, id: "c-1", clientId: "cl-1" }, commentPayload)
+    );
+    expect(decodedEvent?.type).toBe(FRAME.commentEvent);
+    expect(decodedEvent?.header).toEqual({ op: "add", seq: 1, id: "c-1", clientId: "cl-1" });
+    expect(JSON.parse(dec.decode(decodedEvent?.payload))).toMatchObject({
+      op: "add",
+      comment: { id: "c-1", authorUserId: "u-1", mentions: ["u-2"] }
+    });
+
+    const decodedSync = decodeFrame(
+      encodeFrame(
+        FRAME.commentsSync,
+        { headSeq: 1, afterSeq: 0, count: 1 },
+        enc.encode(JSON.stringify({ comments: [], headSeq: 1 }))
+      )
+    );
+    expect(decodedSync?.type).toBe(FRAME.commentsSync);
+    expect(decodedSync?.header).toEqual({ headSeq: 1, afterSeq: 0, count: 1 });
   });
 });

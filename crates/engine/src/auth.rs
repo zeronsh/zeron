@@ -541,6 +541,13 @@ impl Auth {
         self.state().user().map(|u| u.id.clone())
     }
 
+    pub(crate) async fn force_refresh_access_token(&self) -> Result<String, TokenError> {
+        if self.inner.workos.is_some() || self.inner.runner.is_some() {
+            *lock(&self.inner.access) = None;
+        }
+        self.access_token().await
+    }
+
     pub async fn access_token(&self) -> Result<String, TokenError> {
         if self.inner.runner.is_some() {
             return self.runner_access_token().await;

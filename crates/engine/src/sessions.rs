@@ -7183,7 +7183,12 @@ async fn drive_run(
             }
             if opens_sink {
                 let opened = inner.doc_host().and_then(|host| match host.open(&sub_id) {
-                    Ok(handle) => Some(handle.writer()),
+                    Ok(handle) => {
+                        if let Some(org_sync) = host.org_sync() {
+                            org_sync.register_share_child(&sub_id, &chat_id, None);
+                        }
+                        Some(handle.writer())
+                    }
                     Err(err) => {
                         tracing::warn!(doc = %sub_id, error = %err, "subagent doc open failed (chip-only)");
                         None

@@ -313,6 +313,18 @@ pub mod methods {
     pub const CANCEL_MCP_AUTH: &str = "CancelMcpAuth";
     pub const DISCONNECT_MCP_AUTH: &str = "DisconnectMcpAuth";
     pub const REFRESH_MCP_SERVERS: &str = "RefreshMcpServers";
+    pub const WATCH_SHARED_CHATS: &str = "WatchSharedChats";
+    pub const GET_CHAT_SHARE: &str = "GetChatShare";
+    pub const UPDATE_CHAT_SHARE: &str = "UpdateChatShare";
+    pub const DELETE_CHAT_SHARE: &str = "DeleteChatShare";
+    pub const ADD_CHAT_SHARE_MEMBER: &str = "AddChatShareMember";
+    pub const REMOVE_CHAT_SHARE_MEMBER: &str = "RemoveChatShareMember";
+    pub const WATCH_CHAT_PRESENCE: &str = "WatchChatPresence";
+    pub const SET_CHAT_PRESENCE: &str = "SetChatPresence";
+    pub const WATCH_CHAT_COMMENTS: &str = "WatchChatComments";
+    pub const POST_CHAT_COMMENT: &str = "PostChatComment";
+    pub const EDIT_CHAT_COMMENT: &str = "EditChatComment";
+    pub const DELETE_CHAT_COMMENT: &str = "DeleteChatComment";
 }
 
 pub fn local_only(method: &str) -> bool {
@@ -473,6 +485,8 @@ pub enum RpcError {
     BadParams(String),
     #[error("capability error: {0}")]
     Capability(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     #[error("{0}")]
     Failed(String),
     #[error("transport: {0}")]

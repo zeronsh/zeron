@@ -8,6 +8,7 @@ local route = require("@app/screens/shell/route")
 local shell_view = require("@app/screens/shell/view")
 local fit = require("@app/screens/shell/fit")
 local sessions = require("@account/sessions")
+local multiplayer = require("@account/multiplayer")
 local appearance = require("@app/screens/shell/appearance")
 local art = require("@app/screens/shell/art")
 local boundary = require("@app/screens/shell/boundary")
@@ -242,6 +243,16 @@ return function(props: Props): Node
 				return c
 			end
 		end
+		local share = multiplayer.share_for(s.id)
+		if share then
+			return ({
+				id = share.chat_id,
+				title = share.title or "",
+				device = share.host_device_id or "",
+				project = share.space_id,
+				cloud = share.host_kind ~= "local",
+			} :: any) :: sessions.Chat
+		end
 		return nil
 	end)
 	local has_chat = ui.computed(function(): boolean
@@ -277,6 +288,12 @@ return function(props: Props): Node
 		for _, c in sessions.now:peek().chats do
 			if c.id == id then
 				title = c.title
+			end
+		end
+		if title == "" then
+			local share = multiplayer.peek_share_for(id)
+			if share and share.title then
+				title = share.title
 			end
 		end
 		local card_props: { [any]: any } = {

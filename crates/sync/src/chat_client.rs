@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -38,7 +38,7 @@ impl Default for ChatTuning {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatEvent {
     Connected,
     CaughtUp { head_seq: u64 },
@@ -47,6 +47,14 @@ pub enum ChatEvent {
     Presence,
     ServerReset,
     PushRejected,
+    CommentEvent {
+        op: String,
+        comment: zeron_proto::SessionComment,
+    },
+    CommentsSync {
+        head_seq: u64,
+        comments: Vec<zeron_proto::SessionComment>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +257,9 @@ struct Shared {
     rejecting: usize,
     replay_requested: bool,
     closed: bool,
+    presence: HashMap<(String, String), zeron_proto::PresenceMember>,
+    comments: HashMap<String, zeron_proto::SessionComment>,
+    comments_head_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,7 +447,7 @@ fn apply_remote_row(
         RowImportOutcome::PendingDependencies
             if shared.parked_checkpoint_tried
                 || (shared.relay_session
-                    && shared.server.is_none_or(|server| server.checkpoint_size == 0)) =>
+                    && shared.server.as_ref().is_none_or(|server| server.checkpoint_size == 0)) =>
         {
             shared.relay_parked = true;
             tracing::info!(seq, cursor = shared.cursor, "chat2: row waits on history no checkpoint holds");
@@ -490,7 +501,8 @@ pub struct ChatClient {
     nudge: mpsc::Sender<()>,
     probe: mpsc::Sender<()>,
     redial: mpsc::Sender<()>,
-    presence_out: mpsc::Sender<(i64, Vec<u8>)>,
+    presence_out: mpsc::Sender<(wire::PresenceOutHeader, Vec<u8>)>,
+    ctrl_out: mpsc::Sender<Vec<u8>>,
     flags: Arc<Flags>,
     task: Option<tokio::task::JoinHandle<()>>,
     offline_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -526,6 +538,17 @@ struct Flags {
     room_answer: std::sync::atomic::AtomicU8,
     socketless: std::sync::atomic::AtomicBool,
     room_relay_dirty: std::sync::atomic::AtomicBool,
+    explicit_read_only: std::sync::atomic::AtomicBool,
+    server_read_only: std::sync::atomic::AtomicBool,
+}
+
+fn state_is_read_only(state: &wire::StateHeader) -> bool {
+    state.frozen == Some(true) || state.role.as_deref() == Some("viewer")
+}
+
+fn flags_read_only(flags: &Flags) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    flags.explicit_read_only.load(Acquire) || flags.server_read_only.load(Acquire)
 }
 
 fn note_throttle(backoff: &Mutex<ThrottleBackoff>, retry_after: Option<Duration>) -> Duration {
@@ -640,8 +663,32 @@ impl ChatClient {
         transport: Arc<dyn ChatTransport>,
         relay: Option<crate::chat_relay::RelayHandle>,
     ) -> Result<Self, SyncError> {
+        Self::connect_via_relay_with_options(
+            provider,
+            sink,
+            fetcher,
+            device_id,
+            initial_cursor,
+            transport,
+            relay,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_via_relay_with_options(
+        provider: Arc<dyn UrlProvider>,
+        sink: Arc<dyn ChatDocSink>,
+        fetcher: Arc<dyn CheckpointFetcher>,
+        device_id: &str,
+        initial_cursor: u64,
+        transport: Arc<dyn ChatTransport>,
+        relay: Option<crate::chat_relay::RelayHandle>,
+        read_only: bool,
+    ) -> Result<Self, SyncError> {
         let connector = Arc::new(WsBinConnector { url: provider });
-        Self::connect_full(
+        Self::connect_full_with_read_only(
             connector,
             sink,
             fetcher,
@@ -650,6 +697,7 @@ impl ChatClient {
             ChatTuning::default(),
             Some(transport),
             relay,
+            read_only,
         )
         .await
     }
@@ -697,6 +745,32 @@ impl ChatClient {
         transport: Option<Arc<dyn ChatTransport>>,
         relay: Option<crate::chat_relay::RelayHandle>,
     ) -> Result<Self, SyncError> {
+        Self::connect_full_with_read_only(
+            connector,
+            sink,
+            fetcher,
+            device_id,
+            initial_cursor,
+            tuning,
+            transport,
+            relay,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_full_with_read_only(
+        connector: Arc<dyn BinConnector>,
+        sink: Arc<dyn ChatDocSink>,
+        fetcher: Arc<dyn CheckpointFetcher>,
+        device_id: &str,
+        initial_cursor: u64,
+        tuning: ChatTuning,
+        transport: Option<Arc<dyn ChatTransport>>,
+        relay: Option<crate::chat_relay::RelayHandle>,
+        initial_read_only: bool,
+    ) -> Result<Self, SyncError> {
         let (events, _) = broadcast::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -704,6 +778,7 @@ impl ChatClient {
         let (probe_tx, probe_rx) = mpsc::channel(1);
         let (redial_tx, redial_rx) = mpsc::channel(1);
         let (presence_tx, presence_rx) = mpsc::channel(4);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(128);
         let shared = Arc::new(Mutex::new(Shared {
             cursor: initial_cursor,
             pending: sink
@@ -719,6 +794,9 @@ impl ChatClient {
             ..Shared::default()
         }));
         let flags = Arc::new(Flags::default());
+        flags
+            .explicit_read_only
+            .store(initial_read_only, std::sync::atomic::Ordering::Release);
         let offline_task = Arc::new(Mutex::new(None));
         let rejection_done = Arc::new(Condvar::new());
 
@@ -732,10 +810,12 @@ impl ChatClient {
             tuning,
             events: events.clone(),
             shutdown: shutdown_rx,
+            nudge: nudge_tx.clone(),
             nudge_rx,
             probe_rx,
             redial_rx,
             presence_rx,
+            ctrl_rx,
             flags: flags.clone(),
             resumed: false,
             cursor_amnesty_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -757,6 +837,7 @@ impl ChatClient {
             probe: probe_tx,
             redial: redial_tx,
             presence_out: presence_tx,
+            ctrl_out: ctrl_tx,
             flags,
             task: Some(task),
             offline_task,
@@ -1005,8 +1086,131 @@ impl ChatClient {
         let _ = self.events.send(ChatEvent::PushRejected);
     }
 
+    pub fn set_read_only(&self, read_only: bool) {
+        self.flags
+            .explicit_read_only
+            .store(read_only, std::sync::atomic::Ordering::Release);
+        if !read_only
+            && !self
+                .flags
+                .server_read_only
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !lock(&self.shared).pending.is_empty()
+        {
+            let _ = self.nudge.try_send(());
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        flags_read_only(&self.flags)
+    }
+
     pub fn send_presence(&self, at: i64, payload: Vec<u8>) {
-        let _ = self.presence_out.try_send((at, payload));
+        let _ = self
+            .presence_out
+            .try_send((wire::PresenceOutHeader { at, state: None }, payload));
+    }
+
+    pub fn send_presence_state(&self, state: zeron_proto::PresenceState) {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let _ = self.presence_out.try_send((
+            wire::PresenceOutHeader {
+                at,
+                state: Some(state.as_str().to_string()),
+            },
+            Vec::new(),
+        ));
+    }
+
+    pub fn presence_snapshot(&self) -> Vec<zeron_proto::PresenceMember> {
+        let shared = lock(&self.shared);
+        let mut members: Vec<_> = shared.presence.values().cloned().collect();
+        members.sort_by(|a, b| {
+            a.user_id
+                .cmp(&b.user_id)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        members
+    }
+
+    pub fn post_comment(
+        &self,
+        body: impl Into<String>,
+        reply_to_message_id: Option<String>,
+        mentions: Vec<String>,
+    ) -> Result<(), SyncError> {
+        let client_id = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::to_vec(&wire::CommentPostPayload {
+            body: body.into(),
+            reply_to_message_id,
+            mentions,
+        })
+        .map_err(|err| SyncError::Protocol(err.to_string()))?;
+        let frame = wire::encode(
+            frame_type::COMMENT_POST,
+            &wire::CommentPostHeader {
+                client_id: Some(client_id),
+                op: Some("add".to_string()),
+            },
+            &payload,
+        );
+        self.ctrl_out.try_send(frame).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                SyncError::Protocol("outbound comment queue full".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => SyncError::Closed,
+        })
+    }
+
+    pub fn request_comments(&self, after_seq: u64) -> Result<(), SyncError> {
+        let frame = wire::encode(
+            frame_type::COMMENTS_SYNC,
+            &wire::CommentsSyncReqHeader { after_seq },
+            &[],
+        );
+        self.ctrl_out.try_send(frame).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                SyncError::Protocol("outbound comment queue full".into())
+            }
+            mpsc::error::TrySendError::Closed(_) => SyncError::Closed,
+        })
+    }
+
+    pub fn comments_snapshot(&self) -> (u64, Vec<zeron_proto::SessionComment>) {
+        let shared = lock(&self.shared);
+        let mut comments: Vec<_> = shared.comments.values().cloned().collect();
+        comments.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+        (shared.comments_head_seq, comments)
+    }
+
+    pub fn merge_comments(&self, head_seq: u64, comments: Vec<zeron_proto::SessionComment>) {
+        if comments.is_empty() && head_seq == 0 {
+            return;
+        }
+        let mut changed = false;
+        let mut shared = lock(&self.shared);
+        if head_seq > shared.comments_head_seq {
+            shared.comments_head_seq = head_seq;
+        }
+        for comment in &comments {
+            shared.comments_head_seq = shared.comments_head_seq.max(comment.seq);
+            let same = shared.comments.get(&comment.id) == Some(comment);
+            if !same {
+                shared.comments.insert(comment.id.clone(), comment.clone());
+                changed = true;
+            }
+        }
+        let merged_head = shared.comments_head_seq;
+        drop(shared);
+        if changed {
+            let _ = self.events.send(ChatEvent::CommentsSync {
+                head_seq: merged_head,
+                comments,
+            });
+        }
     }
 
     pub fn probe(&self) {
@@ -1084,14 +1288,7 @@ impl ChatClient {
     pub fn stats(&self) -> ChatStatsSnapshot {
         use std::sync::atomic::Ordering::Relaxed;
         let shared = lock(&self.shared);
-        let server = shared.server.unwrap_or(wire::StateHeader {
-            head_seq: 0,
-            seq_floor: 0,
-            checkpoint_seq: 0,
-            checkpoint_size: 0,
-            row_count: 0,
-            row_bytes: 0,
-        });
+        let server = shared.server.clone().unwrap_or_default();
         ChatStatsSnapshot {
             connected: self.flags.connected.load(Relaxed),
             server_known: shared.server.is_some(),
@@ -1145,10 +1342,12 @@ struct Actor {
     tuning: ChatTuning,
     events: broadcast::Sender<ChatEvent>,
     shutdown: watch::Receiver<bool>,
+    nudge: mpsc::Sender<()>,
     nudge_rx: mpsc::Receiver<()>,
     probe_rx: mpsc::Receiver<()>,
     redial_rx: mpsc::Receiver<()>,
-    presence_rx: mpsc::Receiver<(i64, Vec<u8>)>,
+    presence_rx: mpsc::Receiver<(wire::PresenceOutHeader, Vec<u8>)>,
+    ctrl_rx: mpsc::Receiver<Vec<u8>>,
     flags: Arc<Flags>,
     cursor_amnesty_done: Arc<std::sync::atomic::AtomicBool>,
     transport: Option<Arc<dyn ChatTransport>>,
@@ -1390,11 +1589,16 @@ impl Actor {
             tracing::warn!("chat2: malformed state header");
             return SessionEnd::Reconnect;
         };
-        lock(&self.shared).server = Some(state);
+        self.flags.server_read_only.store(
+            state_is_read_only(&state),
+            std::sync::atomic::Ordering::Release,
+        );
         {
             let mut shared = lock(&self.shared);
+            shared.server = Some(state.clone());
             shared.replaying_gap = false;
             shared.rows_req_outstanding = false;
+            shared.presence.clear();
         }
         self.flags.failed_dials.store(0, Relaxed);
         self.flags.socketless.store(false, Relaxed);
@@ -1783,15 +1987,22 @@ impl Actor {
                     lock(&self.shared).park_wait = Some(park_wait);
                 }
                 beat = self.presence_rx.recv() => {
-                    if let Some((at, payload)) = beat {
+                    if let Some((header, payload)) = beat {
                         let frame = wire::encode(
                             frame_type::PRESENCE,
-                            &wire::PresenceOutHeader { at },
+                            &header,
                             &payload,
                         );
                         if pipe.tx.send(frame).await.is_err() {
                             return SessionEnd::Reconnect;
                         }
+                    }
+                }
+                ctrl = self.ctrl_rx.recv() => {
+                    if let Some(frame) = ctrl
+                        && pipe.tx.send(frame).await.is_err()
+                    {
+                        return SessionEnd::Reconnect;
                     }
                 }
                 _ = self.probe_rx.recv() => {
@@ -1848,6 +2059,9 @@ impl Actor {
     }
 
     async fn push_head(&self, pipe: &mut BinPipe) -> bool {
+        if flags_read_only(&self.flags) {
+            return true;
+        }
         let push = {
             let shared = lock(&self.shared);
             if shared.rejecting > 0 || shared.closed {
@@ -1919,7 +2133,8 @@ impl Actor {
         let flags = self.flags.clone();
         let task = tokio::spawn(async move {
             let _busy_guard = busy_guard;
-            let batches: Vec<PendingPush> = if hold_for_queue {
+            let read_only = flags_read_only(&flags);
+            let batches: Vec<PendingPush> = if hold_for_queue || read_only {
                 Vec::new()
             } else {
                 let sh = lock(&shared);
@@ -2040,9 +2255,13 @@ impl Actor {
                 if let Ok(state) =
                     serde_json::from_value::<wire::StateHeader>(state_frame.header.clone())
                 {
+                    flags.server_read_only.store(
+                        state_is_read_only(&state),
+                        std::sync::atomic::Ordering::Release,
+                    );
                     {
                         let mut sh = lock(&shared);
-                        sh.server = Some(state);
+                        sh.server = Some(state.clone());
                         if !state_frame.payload.is_empty()
                             && sh.room_frontier != state_frame.payload
                         {
@@ -2222,6 +2441,9 @@ impl Actor {
     }
 
     async fn push_pending(&self, pipe: &mut BinPipe, in_flight: &mut HashSet<String>) -> bool {
+        if flags_read_only(&self.flags) {
+            return true;
+        }
         let batches: Vec<PendingPush> = {
             let shared = lock(&self.shared);
             in_flight.retain(|id| shared.pending.iter().any(|p| &p.batch_id == id));
@@ -2342,7 +2564,97 @@ impl Actor {
                 }
             }
             frame_type::PRESENCE => {
+                if let Ok(header) =
+                    serde_json::from_value::<wire::PresenceInHeader>(frame.header.clone())
+                {
+                    let payload_json = serde_json::from_slice::<serde_json::Value>(&frame.payload)
+                        .ok();
+                    let payload_str = |key: &str| {
+                        payload_json
+                            .as_ref()
+                            .and_then(|v| v.get(key))
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned)
+                    };
+                    let user_id = header
+                        .user_id
+                        .clone()
+                        .or_else(|| payload_str("userId"))
+                        .unwrap_or_default();
+                    let device_id = if header.device.is_empty() {
+                        payload_str("deviceId").unwrap_or_default()
+                    } else {
+                        header.device
+                    };
+                    let state_raw = header.state.clone().or_else(|| payload_str("state"));
+                    let state = match state_raw {
+                        Some(raw) => serde_json::from_value::<zeron_proto::PresenceState>(
+                            serde_json::Value::String(raw),
+                        )
+                        .unwrap_or(zeron_proto::PresenceState::Unknown),
+                        None => zeron_proto::PresenceState::Viewing,
+                    };
+                    let role = header
+                        .role
+                        .clone()
+                        .or_else(|| payload_str("role"))
+                        .map(|raw| {
+                            serde_json::from_value::<zeron_proto::ShareRole>(
+                                serde_json::Value::String(raw),
+                            )
+                            .unwrap_or(zeron_proto::ShareRole::Unknown)
+                        });
+                    let key_user = if user_id.is_empty() {
+                        device_id.clone()
+                    } else {
+                        user_id.clone()
+                    };
+                    let mut shared = lock(&self.shared);
+                    if state == zeron_proto::PresenceState::Left {
+                        shared.presence.remove(&(key_user, device_id));
+                    } else {
+                        shared.presence.insert(
+                            (key_user, device_id.clone()),
+                            zeron_proto::PresenceMember {
+                                user_id,
+                                device_id,
+                                state,
+                                role,
+                                updated_at: header.at,
+                            },
+                        );
+                    }
+                }
                 let _ = self.events.send(ChatEvent::Presence);
+            }
+            frame_type::COMMENT_EVENT => {
+                if let Some(ev) = wire::parse_comment_event(&frame) {
+                    let mut shared = lock(&self.shared);
+                    shared.comments_head_seq = shared.comments_head_seq.max(ev.comment.seq);
+                    shared
+                        .comments
+                        .insert(ev.comment.id.clone(), ev.comment.clone());
+                    drop(shared);
+                    let _ = self.events.send(ChatEvent::CommentEvent {
+                        op: ev.op,
+                        comment: ev.comment,
+                    });
+                }
+            }
+            frame_type::COMMENTS_SYNC => {
+                if let Some(sync) = wire::parse_comments_sync(&frame) {
+                    let mut shared = lock(&self.shared);
+                    shared.comments_head_seq = shared.comments_head_seq.max(sync.head_seq);
+                    for comment in &sync.comments {
+                        shared.comments_head_seq = shared.comments_head_seq.max(comment.seq);
+                        shared.comments.insert(comment.id.clone(), comment.clone());
+                    }
+                    drop(shared);
+                    let _ = self.events.send(ChatEvent::CommentsSync {
+                        head_seq: sync.head_seq,
+                        comments: sync.comments,
+                    });
+                }
             }
             frame_type::ROWS_DONE => {
                 let mut shared = lock(&self.shared);
@@ -2358,11 +2670,27 @@ impl Actor {
             }
             frame_type::STATE => {
                 if let Ok(state) = serde_json::from_value::<wire::StateHeader>(frame.header) {
+                    let ro = state_is_read_only(&state);
+                    let was_ro = self
+                        .flags
+                        .server_read_only
+                        .swap(ro, std::sync::atomic::Ordering::Release);
                     let mut shared = lock(&self.shared);
                     shared.server = Some(state);
                     if !frame.payload.is_empty() && shared.room_frontier != frame.payload {
                         shared.room_frontier = frame.payload.to_vec();
                         shared.parked_checkpoint_tried = false;
+                    }
+                    let should_nudge = was_ro
+                        && !ro
+                        && !self
+                            .flags
+                            .explicit_read_only
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        && !shared.pending.is_empty();
+                    drop(shared);
+                    if should_nudge {
+                        let _ = self.nudge.try_send(());
                     }
                 }
                 if !frame.payload.is_empty() {
@@ -2435,6 +2763,11 @@ impl Actor {
                         let mut shared = lock(&self.shared);
                         shared.quota_blocked = true;
                         shared.retry_at = Some(tokio::time::Instant::now() + QUOTA_RETRY);
+                    }
+                    "read_only" | "frozen" => {
+                        self.flags
+                            .server_read_only
+                            .store(true, std::sync::atomic::Ordering::Release);
                     }
                     _ => {}
                 }

@@ -3458,6 +3458,7 @@
   "panel": {
     "tab": {
       "plugin": "Plugin",
+      "notes": "Team Notes",
       "browser": "Browser",
       "files": "Files",
       "terminal": "Terminal {n}",
@@ -4290,6 +4291,84 @@
       "skipped": "Some of its themes didn't import: {names}",
       "imported_toast": "{count, plural, one {Theme imported} other {# themes imported}}",
       "imported_body": "It's under Yours."
+    }
+  },
+  "multiplayer": {
+    "shared": {
+      "title": "Shared",
+      "untitled": "Untitled session",
+      "frozen_pill": "Frozen",
+      "empty_filter": "No shared sessions match this filter"
+    },
+    "filter": {
+      "all": "All",
+      "direct": "Shared with me",
+      "org": "Org-wide"
+    },
+    "host": {
+      "org_cloud": "Org Cloud",
+      "personal_cloud": "Personal Cloud",
+      "local": "Local"
+    },
+    "role": {
+      "owner": "Owner",
+      "driver": "Driver",
+      "viewer": "Viewer"
+    },
+    "presence": {
+      "active_label": "Active teammates",
+      "stack_label": "Active teammates",
+      "typing": "{name} typing...",
+      "commenting": "{name} writing a note..."
+    },
+    "notes": {
+      "button": "Team Notes",
+      "private_notice": "Not visible to the coding agent",
+      "empty_title": "No team notes yet",
+      "empty_body": "Leave notes or @mention a teammate without affecting the coding agent context.",
+      "input_label": "Add a team note",
+      "placeholder": "Write a team note (use @ to mention a teammate)...",
+      "edit_placeholder": "Edit team note...",
+      "mention_btn": "@mention",
+      "post": "Post note",
+      "edit": "Edit",
+      "delete": "Delete",
+      "save": "Save",
+      "cancel": "Cancel"
+    },
+    "share": {
+      "button": "Share",
+      "org_access": "Organization access",
+      "org_none": "Private",
+      "org_none_desc": "Only invited people can access",
+      "org_viewer": "Org Viewers",
+      "org_viewer_desc": "Anyone in the organization can view",
+      "org_driver": "Org Drivers",
+      "org_driver_desc": "Anyone in the organization can send turns",
+      "people_heading": "Specific people",
+      "make_viewer": "Viewer",
+      "make_driver": "Driver",
+      "remove_member": "Remove member",
+      "local_safety": "Local-host safety",
+      "local_write_opt_in": "Allow drivers to edit local files",
+      "local_terminal_opt_in": "Allow drivers to run terminal commands",
+      "owner_only_approvals": "Owner-only approvals",
+      "stop_sharing": "Stop sharing"
+    },
+    "policy": {
+      "whole_org_disabled": "Disabled by organization policy",
+      "local_drivers_disabled": "Local-host drivers are disabled by organization policy"
+    },
+    "readonly": {
+      "viewer_banner": "Viewing read-only — post a Team Note or wait for Driver access",
+      "frozen_banner": "This session is frozen — reading history and Team Notes only"
+    },
+    "error": {
+      "policy_denied": "Blocked by organization policy",
+      "forbidden": "You do not have permission to change this share",
+      "frozen": "This shared session is frozen",
+      "offline": "Unavailable while offline",
+      "generic": "Could not update multiplayer state"
     }
   }
 }

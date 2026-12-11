@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 zeron-doc.workspace = true
+zeron-proto.workspace = true
 loro.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
@@ -30,7 +31,6 @@ mock-server = []
 
 [dev-dependencies]
 chrono.workspace = true
-zeron-proto.workspace = true
 tempfile.workspace = true
 base64 = "0.22"
 tokio = { workspace = true, features = ["test-util"] }

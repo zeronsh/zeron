@@ -1,6 +1,8 @@
 -- A session's page: its conversation, virtualized (ds/transcript), a reply streaming into it in place, and room at its foot for the composer, which docks there (s
 
 local ds = require("@ds")
+local locale = require("@ds/locale")
+local multiplayer = require("@account/multiplayer")
 local T = require("@ds/transcript")
 local store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
@@ -214,6 +216,44 @@ local function Session(id: Id?): Node
 				h_full = true,
 				min_h = 0,
 				pb = Dock.page_pad(),
+				ui.presence(function(): string?
+					local id = which()
+					if not id then
+						return nil
+					end
+					local s = store.session:get()
+					local share = multiplayer.share_for(id)
+					local ro = multiplayer.is_read_only(id) or (s ~= nil and s.id == id and (s.role == "viewer" or s.frozen == true))
+					if not ro then
+						return nil
+					end
+					local is_frozen = (share ~= nil and share.frozen == true) or (s ~= nil and s.id == id and s.frozen == true)
+					return if is_frozen then `frozen:{id}` else `viewer:{id}`
+				end, function(mode: string): Node
+					local is_frozen = string.sub(mode, 1, 6) == "frozen"
+					return ui.div {
+						id = "session-readonly-banner",
+						w_full = true,
+						px = "$space.4",
+						pt = "$space.2",
+						ds.Banner {
+							tone = if is_frozen then "warning" else "info",
+							icon = if is_frozen then "shield-check" else "eye",
+							title = if is_frozen
+								then locale.t("multiplayer.readonly.frozen_banner")
+								else locale.t("multiplayer.readonly.viewer_banner"),
+							action = {
+								label = locale.t("multiplayer.notes.button"),
+								on_click = function()
+									local panel: any = boundary.load("@app/screens/panel")
+									if panel and panel.show_notes then
+										panel.show_notes()
+									end
+								end,
+							},
+						},
+					}
+				end),
 				ui.column {
 					w_full = true,
 					grow = 1,

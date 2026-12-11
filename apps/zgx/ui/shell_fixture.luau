@@ -13,10 +13,33 @@ local store = require("@app/screens/chat/store")
 local lanes = require("@app/screens/chat/lanes")
 local split_lanes = ui.state("split_lanes", {} :: { [string]: string })
 local fixture_chats = ui.shared("fixture.chats", {} :: { [string]: any })
+local multiplayer = require("@account/multiplayer")
 local open_chat = ui.state("fixture_open_chat", "")
 local function project(view: any, id: string, lane: boolean)
 	local c = fixture_chats:peek()[id]
 	if not c then
+		if not lane then
+			local sh = multiplayer.peek_share_for(id)
+			if sh then
+				view.messages:set({ { id = `{id}-m`, role = "assistant", text = `Shared session {sh.title or id}` } })
+				view.draft:set({ id = "", text = "" })
+				view.session:set({
+					id = id,
+					state = "ready",
+					title = sh.title or id,
+					project = sh.space_id,
+					device = sh.host_device_id,
+					branch = sh.branch,
+					cloud = sh.host_kind ~= "local",
+					shared = true,
+					role = sh.role,
+					frozen = sh.frozen,
+					owner_user_id = sh.owner_user_id,
+					host_kind = sh.host_kind,
+				})
+				return
+			end
+		end
 		if lane then
 			local first = view.messages:peek()[1]
 			if not (first and first.id == `{id}-m`) then
