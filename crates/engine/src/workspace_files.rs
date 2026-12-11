@@ -22,7 +22,7 @@ use zeron_proto::{
 use zeron_rpc::RpcError;
 
 use crate::workspace_search::{IndexState, NameKinds, normalize_name_query};
-use crate::{Repos, WorkspaceHost, WorkspaceSearch};
+use crate::{CheckoutIdentity, Repos, WorkspaceHost, WorkspaceSearch};
 
 mod mutations;
 
@@ -282,16 +282,15 @@ impl WorkspaceFiles {
         (session_project.as_deref() == Some(space.id.as_str())).then(|| checkout.path.clone())
     }
 
-    pub(crate) async fn resolve_target(
+    /// The authorized working directory can be a project below its Git checkout root.
+    pub(crate) async fn resolve_target_folder(
         &self,
         target: &WorkspaceTarget,
-    ) -> Result<ResolvedWorkspace, WorkspaceFilesError> {
-        let (root, identity) = match (&target.chat_id, &target.space_id) {
-            (Some(_), Some(_)) | (None, None) => {
-                return Err(WorkspaceFilesError::BadParams(
-                    "workspace target needs exactly one of chatId or spaceId".into(),
-                ));
-            }
+    ) -> Result<(PathBuf, Option<CheckoutIdentity>), WorkspaceFilesError> {
+        match (&target.chat_id, &target.space_id) {
+            (Some(_), Some(_)) | (None, None) => Err(WorkspaceFilesError::BadParams(
+                "workspace target needs exactly one of chatId or spaceId".into(),
+            )),
             (Some(chat_id), None) => {
                 if target.checkout_path.is_some() {
                     return Err(WorkspaceFilesError::BadParams(
@@ -330,10 +329,7 @@ impl WorkspaceFiles {
                             "chat folder is not a directory".into(),
                         ));
                     }
-                    return Ok(ResolvedWorkspace {
-                        checkout_id: plain_folder_identity(&self.inner.device_id, &root),
-                        root,
-                    });
+                    return Ok((root, None));
                 };
                 let cwd = chat.cwd.map(PathBuf::from).ok_or_else(|| {
                     WorkspaceFilesError::NotFound("chat has no workspace folder".into())
@@ -360,7 +356,7 @@ impl WorkspaceFiles {
                         "chat folder is not a workspace checkout".into(),
                     )
                 })?;
-                (root, identity)
+                Ok((root, identity.ok()))
             }
             (None, Some(space_id)) => {
                 let space = self
@@ -387,16 +383,22 @@ impl WorkspaceFiles {
                         )
                     })?;
                 let identity = self.inner.repos.checkout_identity(&root).await;
-                (root, identity)
+                Ok((root, identity.ok()))
             }
-        };
+        }
+    }
 
+    pub(crate) async fn resolve_target(
+        &self,
+        target: &WorkspaceTarget,
+    ) -> Result<ResolvedWorkspace, WorkspaceFilesError> {
+        let (root, identity) = self.resolve_target_folder(target).await?;
         match identity {
-            Ok(identity) => Ok(ResolvedWorkspace {
+            Some(identity) => Ok(ResolvedWorkspace {
                 checkout_id: identity.id,
                 root: identity.root,
             }),
-            Err(_) => Ok(ResolvedWorkspace {
+            None => Ok(ResolvedWorkspace {
                 checkout_id: plain_folder_identity(&self.inner.device_id, &root),
                 root,
             }),
