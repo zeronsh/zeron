@@ -238,6 +238,15 @@ impl Engine {
         self.data_dir().is_some_and(|dir| zeron_proto::keeps_chats_local(&dir))
     }
 
+    pub fn shows_secrets(&self) -> bool {
+        self.data_dir().is_some_and(|dir| zeron_proto::redact::shows_secrets(&dir))
+    }
+
+    pub fn show_secrets(&self, on: bool) -> Result<(), String> {
+        let dir = self.data_dir().ok_or("offline")?;
+        zeron_proto::redact::set_show_secrets(&dir, on).map_err(|error| error.to_string())
+    }
+
     pub fn keep_chats_local(&self, on: bool) -> Result<(), String> {
         let dir = self.data_dir().ok_or("offline")?;
         zeron_proto::set_keep_chats_local(&dir, on).map_err(|error| error.to_string())?;

@@ -23,6 +23,7 @@ search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"
 	{ key = "keep_running", title = ui.t("settings.general.keep_running.label"), terms = ui.t("settings.general.keep_running.terms") },
 	{ key = "hide_emails", title = ui.t("settings.general.hide_emails.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.hide_emails.terms") },
 	{ key = "keep_chats_local", title = ui.t("settings.general.keep_chats_local.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.keep_chats_local.terms") },
+	{ key = "hide_secrets", title = ui.t("settings.general.hide_secrets.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.hide_secrets.terms") },
 	{ key = "error_reporting", title = ui.t("settings.general.error_reporting.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.error_reporting.terms") },
 	{ key = "thread_naming", title = ui.t("settings.general.thread_naming.label"), terms = ui.t("settings.general.thread_naming.terms") },
 	{ key = "worktrees", title = ui.t("settings.general.worktrees.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.worktrees.terms") },
@@ -67,6 +68,7 @@ local function load(name: string, method: string, into: State<any>)
 end
 
 local keep_local = ui.state("settings_keep_chats_local", nil :: boolean?)
+local hide_secrets = ui.state("settings_hide_secrets", nil :: boolean?)
 type ErrorReporting = { enabled: boolean, envDisabled: boolean? }
 local error_reporting = ui.state("settings_error_reporting", nil :: ErrorReporting?)
 
@@ -75,6 +77,15 @@ local function set_keep_local(on: boolean)
 	keep_local:set(on)
 	host.call("account.keep_chats_local", on):after(function() end, function(err: any)
 		keep_local:set(before)
+		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
+	end)
+end
+
+local function set_hide_secrets(on: boolean)
+	local before = hide_secrets:peek()
+	hide_secrets:set(on)
+	host.call("account.show_secrets", not on):after(function() end, function(err: any)
+		hide_secrets:set(before)
 		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
 	end)
 end
@@ -95,6 +106,9 @@ end
 local function load_all()
 	host.call("account.keeps_chats_local"):after(function(on: any)
 		keep_local:set(on == true)
+	end, function() end)
+	host.call("account.shows_secrets"):after(function(on: any)
+		hide_secrets:set(on ~= true)
 	end, function() end)
 	host.call("errors.get"):after(function(v: any)
 		if type(v) == "table" then
@@ -310,6 +324,13 @@ function M.view(): Node
 					control = engine_switch(ui.t("settings.general.keep_chats_local.label"), function(): boolean?
 						return keep_local:get()
 					end, set_keep_local),
+				}),
+				row("hide_secrets", {
+					label = ui.t("settings.general.hide_secrets.label"),
+					description = ui.t("settings.general.hide_secrets.description"),
+					control = engine_switch(ui.t("settings.general.hide_secrets.label"), function(): boolean?
+						return hide_secrets:get()
+					end, set_hide_secrets),
 				}),
 				row("error_reporting", {
 					label = ui.t("settings.general.error_reporting.label"),

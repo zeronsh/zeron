@@ -1195,6 +1195,11 @@
         "description": "Stay signed in, but this device's chats, chat list and projects aren't synced to Zeron's servers. Your other devices won't see them, and this one won't see theirs. Zeron restarts its engine to switch.",
         "terms": "sync synced local only offline private privacy server cloud upload chats transcripts devices"
       },
+      "hide_secrets": {
+        "label": "Hide secrets in command output",
+        "description": "Keys and passwords in what commands print are replaced with [redacted] before it's saved, and reading files like .env shows nothing. Turn off to keep output exactly as printed.",
+        "terms": "secret secrets redact redacted hide password token key env credentials output privacy"
+      },
       "error_reporting": {
         "label": "Send crash and error reports",
         "description": "Automatically send scrubbed crash and error reports to Zeron to help fix bugs. Applies to this app and its engine, including when signed out.",
