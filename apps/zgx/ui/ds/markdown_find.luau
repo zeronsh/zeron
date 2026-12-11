@@ -1,4 +1,5 @@
 local Source = require("./math_source")
+local Footnotes = require("./footnote_source")
 local prepare = Source.prepare
 
 local M = {}
@@ -76,9 +77,12 @@ type Stream = {
 	together: { MarkdownBlock },
 	carry: { MarkdownBlock },
 	grouped: number,
+	has_footnotes: boolean,
+	fn_blocks: { MarkdownBlock }?,
 }
 local streams: { [string]: Stream } = {}
 local settled_of: { [any]: number } = setmetatable({}, { __mode = "k" }) :: any
+local task_map_of: { [any]: { number } } = setmetatable({}, { __mode = "k" }) :: any
 local stream_count = 0
 
 local function stream_of(key: string, breaks: boolean): Stream
@@ -101,13 +105,81 @@ local function stream_of(key: string, breaks: boolean): Stream
 		together = {},
 		carry = {},
 		grouped = 0,
+		has_footnotes = false,
+		fn_blocks = nil,
 	}
 	streams[key] = made
 	return made
 end
 
+local function reset_stream(s: Stream)
+	s.scan = Source.scan()
+	s.cut, s.head, s.tried, s.together, s.carry, s.grouped = 0, {}, 0, {}, {}, 0
+	s.fn_blocks = nil
+end
+
+local function parse_with_footnotes(text: string, opts: MarkdownOptions): { MarkdownBlock }?
+	local extracted = Footnotes.extract(text)
+	if not extracted then
+		return nil
+	end
+	local body_opts: MarkdownOptions = { breaks = opts.breaks }
+	local parsed_body = Footnotes.hydrate(together(ui.markdown(prepare(extracted.body), body_opts)), extracted.sentinel)
+	local out = if #extracted.notes > 0 then table.clone(parsed_body) else parsed_body
+	if #extracted.notes > 0 then
+		local note_opts: MarkdownOptions = { breaks = opts.breaks }
+		local suffix = if extracted.link_defs ~= "" then `\n\n{extracted.link_defs}` else ""
+		for i, note in extracted.notes do
+			local note_src = prepare(note.body) .. suffix
+			local parsed = Footnotes.hydrate(together(ui.markdown(note_src, note_opts)), extracted.sentinel)
+			table.insert(out, {
+				t = "footnote",
+				n = note.n,
+				label = note.label,
+				first = i == 1,
+				refs = note.refs,
+				blocks = parsed,
+				tasks = note.tasks,
+			} :: any)
+		end
+	end
+	if extracted.body_tasks then
+		task_map_of[out] = extracted.body_tasks
+	end
+	return out
+end
+
 local function streamed(text: string, o: MarkdownOptions): { MarkdownBlock }
 	local s = stream_of(o.key :: string, o.breaks == true)
+	if string.find(text, "[^", 1, true) then
+		local fn_blocks = parse_with_footnotes(text, o)
+		if fn_blocks then
+			local prev = if s.has_footnotes then s.fn_blocks else nil
+			if prev then
+				local kept = 0
+				for i = 1, math.min(#prev, #fn_blocks) do
+					if alike(prev[i], fn_blocks[i]) then
+						fn_blocks[i] = prev[i]
+						if kept == i - 1 then
+							kept = i
+						end
+					end
+				end
+				if kept > 0 then
+					settled_of[fn_blocks] = kept
+				end
+			else
+				reset_stream(s)
+			end
+			s.has_footnotes = true
+			s.fn_blocks = fn_blocks
+			return fn_blocks
+		end
+	end
+	if s.has_footnotes then
+		reset_stream(s)
+		s.has_footnotes = false
+	end
 	local sc = s.scan
 	local over = Source.feed(sc, text)
 	if over or sc.cut < s.cut then
@@ -187,10 +259,18 @@ function M.settled(list: { MarkdownBlock }): number
 	return settled_of[list] or 0
 end
 
+function M.task_map(list: { MarkdownBlock }): { number }?
+	return task_map_of[list]
+end
+
 function M.parse(text: string, opts: (boolean | MarkdownOptions)?): { MarkdownBlock }
 	local o: MarkdownOptions = if type(opts) == "table" then opts else { breaks = opts == true }
 	if o.key then
 		return streamed(text, o)
+	end
+	local fn_blocks = parse_with_footnotes(text, o)
+	if fn_blocks then
+		return fn_blocks
 	end
 	return together(ui.markdown(prepare(text), o))
 end
@@ -238,6 +318,10 @@ function M.parts(b: MarkdownBlock, out: { string }?): { string }
 		end
 	elseif b.t == "quote" then
 		for _, child in b.b do
+			M.parts(child, list)
+		end
+	elseif (b :: any).t == "footnote" then
+		for _, child in (b :: any).blocks do
 			M.parts(child, list)
 		end
 	elseif b.t == "table" then

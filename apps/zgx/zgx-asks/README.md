@@ -26,6 +26,7 @@ which reports its SHA when it lands. Ranked by what users of Zeron would notice.
 | [atomic-selection](atomic-selection/ASK.md) | A selection that starts inside a formula copies half its TeX. |
 | [web-snapshot](web-snapshot/ASK.md) | The browser panel can't attach a picture of the page. |
 | [markdown-offsets](markdown-offsets/ASK.md) | Review comments on a Markdown preview can't anchor to the block that holds their line. |
+| [markdown-footnotes](markdown-footnotes/ASK.md) | `ui.markdown` doesn't enable `ENABLE_FOOTNOTES` and `ui.span` lacks baseline shift / hover tooltips; Zeron preprocesses GFM footnotes in `ds/footnote_source.luau` with `Geist` superscripts and click-to-jump meanwhile. |
 
 ## Developers of Zeron (and of any zgx app)
 
