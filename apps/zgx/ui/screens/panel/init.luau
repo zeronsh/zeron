@@ -1048,7 +1048,8 @@ M.Panel = ui.component(function(props: Props): Node
 			key = k,
 			session = sid,
 			showing = visible,
-			above = BAND_H + CARD_EDGE,
+			-- (The band over it only while a tab's there.)
+			above = (if #(state.sessions:peek()[k] or state.of(nil)).tabs > 0 then BAND_H else 0) + CARD_EDGE,
 			open_kind = function(kind: string)
 				open_kind(kind :: state.Kind)
 			end,
@@ -1179,6 +1180,9 @@ M.Panel = ui.component(function(props: Props): Node
 	end
 	local function closed(): boolean
 		return not showing()
+	end
+	local function no_band(): boolean
+		return closed() or #tabs() == 0
 	end
 	ui.effect(function()
 		local l = leaving:get()
@@ -1358,7 +1362,9 @@ M.Panel = ui.component(function(props: Props): Node
 		w_full = true,
 		grow = 1,
 		min_h = 0,
-		ui.column { w_full = true, shrink = 0, hidden = closed, strip_row },
+		-- (No tab, nothing for its band to hold: the home starts at the
+		-- card's top, its edge fading there.)
+		ui.column { w_full = true, shrink = 0, hidden = no_band, strip_row },
 		panes,
 	}
 	for k, v in props.content or {} do
