@@ -129,7 +129,7 @@ pub struct Orchestrator {
     pub stands_down: Option<StandsDown>,
     /// What it asks the person before doing, in their words ("publishing or
     /// merging"): told to it with its instructions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient::strings")]
     pub ask_before: Vec<String>,
 }
 
@@ -198,7 +198,7 @@ pub enum OrchestratorKind {
 #[serde(rename_all = "camelCase")]
 pub struct CrewPolicy {
     /// Devices crew threads may run on; empty = the orchestrator's own.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient::strings")]
     pub devices: Vec<String>,
     /// Crew threads working at once; `None` = no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -994,7 +994,7 @@ pub enum Proposal {
         /// Where they run and how many at once.
         #[serde(default)]
         crew: CrewPolicy,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient::strings")]
         ask_before: Vec<String>,
         /// It stops orchestrating by itself when all of them are done.
         #[serde(default)]
@@ -1422,6 +1422,24 @@ mod lenient {
         Ok(match Value::deserialize(d)? {
             Value::Object(map) => map.into_iter().filter_map(|(k, v)| text(v).map(|v| (k, v))).collect(),
             _ => BTreeMap::new(),
+        })
+    }
+
+    /// Words: an array's strings; nothing for `null` or an object (an empty
+    /// table).
+    pub fn strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        Ok(match Value::deserialize(d)? {
+            Value::Array(items) => items.into_iter().filter_map(text).collect(),
+            _ => Vec::new(),
+        })
+    }
+
+    /// Words to set: as `strings`, `null` leaving them as they were.
+    pub fn some_strings<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+        Ok(match Value::deserialize(d)? {
+            Value::Null => None,
+            Value::Array(items) => Some(items.into_iter().filter_map(text).collect()),
+            _ => Some(Vec::new()),
         })
     }
 
@@ -2526,7 +2544,7 @@ pub enum OrchestrateOp {
         /// It stands down by itself once all its work is done.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until_done: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient::some_strings")]
         ask_before: Option<Vec<String>>,
         /// The orchestrate proposal (an ask of this chat's) this answers,
         /// its limits adjusted: closed as accepted.
