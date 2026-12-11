@@ -35,7 +35,7 @@ jobs:
     environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain
         run: |
           rustup update stable --no-self-update
@@ -43,7 +43,7 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
@@ -74,7 +74,7 @@ jobs:
         run: sccache --show-stats || true
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-macos-native
@@ -85,13 +85,13 @@ jobs:
     environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: ./.github/actions/setup-sccache
         with:
           write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
@@ -113,7 +113,7 @@ jobs:
         run: sccache --show-stats || true
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-ios-core
@@ -124,7 +124,7 @@ jobs:
     environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Select an available iPhone simulator
         run: |
           xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)
@@ -149,7 +149,7 @@ jobs:
       - uses: ./.github/actions/setup-sccache
         with:
           write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
@@ -172,7 +172,7 @@ jobs:
             -only-testing:ZeronTests CODE_SIGNING_ALLOWED=NO test
       - name: Upload iOS test results
         if: always() && !inputs.build-only
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-test-results
           path: ${{ runner.temp }}/ios-tests.xcresult
@@ -191,7 +191,7 @@ jobs:
         run: sccache --show-stats || true
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-ios-tests
