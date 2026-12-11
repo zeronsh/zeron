@@ -35,8 +35,10 @@ pub(super) const ANSWER_ASK: &str = "answer_ask";
 pub(super) const SCRATCHPAD_READ: &str = "scratchpad_read";
 pub(super) const SCRATCHPAD_WRITE: &str = "scratchpad_write";
 pub(super) const SCRATCHPAD_APPEND: &str = "scratchpad_append";
+pub(super) const SUGGEST_ORCHESTRATING: &str = "suggest_orchestrating";
+pub(super) const SUGGEST_BOT: &str = "suggest_bot";
 
-pub(super) const NAMES: [&str; 17] = [
+pub(super) const NAMES: [&str; 19] = [
     REPORT,
     ASK,
     BOARD,
@@ -54,6 +56,8 @@ pub(super) const NAMES: [&str; 17] = [
     SCRATCHPAD_READ,
     SCRATCHPAD_WRITE,
     SCRATCHPAD_APPEND,
+    SUGGEST_ORCHESTRATING,
+    SUGGEST_BOT,
 ];
 
 /// What the calling chat is to orchestration.
@@ -113,6 +117,10 @@ impl Role {
             // orchestrator and its crew read it.
             SCRATCHPAD_READ => !matches!(self, Role::Plain),
             SCRATCHPAD_WRITE | SCRATCHPAD_APPEND => matches!(self, Role::BrainDump { .. }),
+            // A chat that doesn't orchestrate may propose to; a plain chat, a
+            // bot for what it keeps being asked.
+            SUGGEST_ORCHESTRATING => matches!(self, Role::Plain | Role::Bot { .. }),
+            SUGGEST_BOT => matches!(self, Role::Plain),
             _ => true,
         }
     }
@@ -411,6 +419,55 @@ pub(super) fn catalog() -> Vec<ToolDef> {
                 "required": ["text"]
             }),
         },
+        ToolDef {
+            name: SUGGEST_ORCHESTRATING,
+            description: "When the person hands you several independent jobs that could run side by side (\"ship the build: installer, signing, release notes\"), propose orchestrating this chat instead of doing them one after another. It shows in this conversation as \"Orchestrate this chat with a crew of N?\" with the threads you plan, where they run and what you'll ask before. The person answers Start (Zeron gives this chat a crew and a board with those limits, and you run each job as a crew thread), Adjust limits (they change them, then start), or \"No, do them here\" (do them yourself, in this chat). The answer comes back as a message; end your turn after proposing, and start nothing until it does. Not for one job, nor for jobs that touch the same files in order.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "threads": { "type": "array", "items": { "type": "string" }, "description": "The jobs, one crew thread each, a few words each (\"Windows installer\")." },
+                    "devices": { "type": "array", "items": { "type": "string" }, "description": "The machines its threads may run on (id or name). Omit: this chat's." },
+                    "max_running": { "type": "integer", "minimum": 1, "description": "Threads at work at once. Omit: no limit." },
+                    "ask_before": { "type": "array", "items": { "type": "string" }, "description": "What you'll ask the person before doing, in a few words each (\"publishing or merging\")." },
+                    "until_done": { "type": "boolean", "default": true, "description": "It stops orchestrating by itself once all of them are done." },
+                    "why": s("One or two sentences the person reads: why a crew helps here.")
+                },
+                "required": ["threads"]
+            }),
+        },
+        ToolDef {
+            name: SUGGEST_BOT,
+            description: "When the person keeps asking you the same standing question (\"is CI green yet?\", \"anything new in the queue?\", a report they want every morning), propose a bot that does it on its own and tells them, instead of answering again and again. It shows in this conversation as \"Create a bot: <name>\" with its purpose, its routines, where it runs and what it uses. The person answers Create bot (Zeron makes it, with those routines), Edit first (they change it, then create it) or No thanks. The answer comes back as a message. Only for a recurring job, never for a one-off task.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": s("Short name, 1 to 3 words (\"PR watch\")."),
+                    "purpose": s("What it does and tells the person, one sentence."),
+                    "routines": {
+                        "type": "array",
+                        "description": "When it runs by itself, and what it does then.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "when": {
+                                    "type": "object",
+                                    "description": "{kind: schedule, everyMinutes (>= 5) or at [\"HH:MM\"], weekdaysOnly}, {kind: github, repo: \"owner/name\", event: \"pull_request.opened\" | \"issue.opened\" | \"check.failed\"}, or {kind: mention}.",
+                                    "properties": { "kind": { "type": "string", "enum": ["schedule", "github", "mention"] } },
+                                    "required": ["kind"]
+                                },
+                                "prompt": s("What it does each time (\"check CI on the open pull requests\").")
+                            },
+                            "required": ["when", "prompt"]
+                        }
+                    },
+                    "project": s("The project it works in (id, name or path). Omit: this chat's."),
+                    "device": s("The machine it runs on (id or name). Omit: this chat's."),
+                    "connectors": { "type": "array", "items": { "type": "string" }, "description": "The connectors it would use (server ids)." },
+                    "why": s("One or two sentences the person reads: why a bot helps here.")
+                },
+                "required": ["name", "purpose"]
+            }),
+        },
     ]
 }
 
@@ -588,6 +645,58 @@ struct RouteArgs {
 struct DumpDoneArgs {
     dump: String,
     summary: String,
+}
+
+#[derive(Deserialize)]
+struct SuggestOrchestratingArgs {
+    #[serde(default)]
+    threads: Vec<String>,
+    /// Resolved before the op (see `orchestration_tool`).
+    #[serde(default)]
+    #[allow(dead_code)]
+    devices: Vec<String>,
+    max_running: Option<u32>,
+    #[serde(default)]
+    ask_before: Vec<String>,
+    until_done: Option<bool>,
+    why: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RoutineArgs {
+    when: Value,
+    #[serde(default)]
+    prompt: String,
+}
+
+#[derive(Deserialize)]
+struct SuggestBotArgs {
+    name: String,
+    purpose: String,
+    #[serde(default)]
+    routines: Vec<RoutineArgs>,
+    #[serde(default)]
+    connectors: Vec<String>,
+    why: Option<String>,
+    /// Resolved before the op (see `orchestration_tool`).
+    #[serde(default)]
+    #[allow(dead_code)]
+    project: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    device: Option<String>,
+}
+
+/// A proposal as the `ask` op that raises it, with the agent's why.
+fn proposal_op(proposal: Value, why: Option<String>) -> Value {
+    json!({
+        "op": "ask", "kind": "proposal", "proposal": proposal,
+        "context": why.map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()),
+    })
+}
+
+fn trimmed(lines: Vec<String>) -> Vec<String> {
+    lines.into_iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()
 }
 
 #[derive(Deserialize)]
@@ -891,6 +1000,47 @@ pub(super) fn op_for(tool: &str, args: Value, role: &Role) -> Result<Value, Stri
             let a: ScratchpadAppendArgs = parse(args)?;
             Ok(json!({ "op": "append", "text": nonempty("text", &a.text)? }))
         }
+        SUGGEST_ORCHESTRATING => {
+            let a: SuggestOrchestratingArgs = parse(args)?;
+            let threads = trimmed(a.threads);
+            if threads.is_empty() {
+                return Err("threads is empty: name the jobs, one thread each".into());
+            }
+            if a.max_running == Some(0) {
+                return Err("max_running is at least 1".into());
+            }
+            let mut crew = json!({});
+            if let Some(max) = a.max_running {
+                crew["maxRunning"] = json!(max);
+            }
+            let proposal = json!({
+                "kind": "orchestrate", "threads": threads, "crew": crew,
+                "askBefore": trimmed(a.ask_before), "untilDone": a.until_done.unwrap_or(true),
+            });
+            Ok(proposal_op(proposal, a.why))
+        }
+        SUGGEST_BOT => {
+            let a: SuggestBotArgs = parse(args)?;
+            let mut routines = Vec::new();
+            for r in a.routines {
+                let source: zeron_proto::orchestration::TriggerSource =
+                    serde_json::from_value(r.when).map_err(|e| format!("a routine's when: {e}"))?;
+                if !matches!(
+                    source,
+                    zeron_proto::orchestration::TriggerSource::Schedule { .. }
+                        | zeron_proto::orchestration::TriggerSource::Github { .. }
+                        | zeron_proto::orchestration::TriggerSource::Mention
+                ) {
+                    return Err("a routine's when is a schedule, a github event or a mention".into());
+                }
+                routines.push(json!({ "source": source, "prompt": nonempty("a routine's prompt", &r.prompt)? }));
+            }
+            let proposal = json!({
+                "kind": "bot", "name": nonempty("name", &a.name)?, "purpose": nonempty("purpose", &a.purpose)?,
+                "routines": routines, "connectors": trimmed(a.connectors),
+            });
+            Ok(proposal_op(proposal, a.why))
+        }
         DUMP_DONE => {
             let a: DumpDoneArgs = parse(args)?;
             Ok(json!({ "op": "dumpDone", "dumpId": nonempty("dump", &a.dump)?, "summary": nonempty("summary", &a.summary)? }))
@@ -1177,6 +1327,35 @@ impl Tools {
             }
             REPORT | ASK | ITEM_UPSERT | ITEM_CLOSE | NOTES_SET | DUMP_DONE | ANSWER_ASK => {
                 let op = op_for(tool, args, &role)?;
+                self.orchestrate(op).await
+            }
+            SUGGEST_ORCHESTRATING => {
+                // Its machines, by id.
+                let names: Vec<String> = args.get("devices").cloned().and_then(|d| serde_json::from_value(d).ok()).unwrap_or_default();
+                let mut op = op_for(tool, args, &role)?;
+                let mut devices = Vec::new();
+                for name in names.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+                    let (_, device) = self.zeron.resolve_target(None, Some(name)).await.map_err(|e| format!("{e:#}"))?;
+                    if !devices.contains(&device) {
+                        devices.push(device);
+                    }
+                }
+                if !devices.is_empty() {
+                    op["proposal"]["crew"]["devices"] = json!(devices);
+                }
+                self.orchestrate(op).await
+            }
+            SUGGEST_BOT => {
+                // Where it runs, by id.
+                let project = args.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned);
+                let device = args.get("device").and_then(Value::as_str).map(str::trim).filter(|d| !d.is_empty()).map(str::to_owned);
+                let mut op = op_for(tool, args, &role)?;
+                if project.is_some() || device.is_some() {
+                    let (space, device) =
+                        self.zeron.resolve_target(project.as_deref(), device.as_deref()).await.map_err(|e| format!("{e:#}"))?;
+                    op["proposal"]["spaceId"] = json!(space.map(|s| s.id));
+                    op["proposal"]["deviceId"] = json!(device);
+                }
                 self.orchestrate(op).await
             }
             SCRATCHPAD_READ | SCRATCHPAD_WRITE | SCRATCHPAD_APPEND => {
@@ -1734,7 +1913,7 @@ mod tests {
     #[test]
     fn each_role_sees_its_tools() {
         let offered = |role: &Role| NAMES.iter().copied().filter(|t| role.offers(t)).collect::<Vec<_>>();
-        assert_eq!(offered(&Role::Plain), vec![ASK, PROGRESS]);
+        assert_eq!(offered(&Role::Plain), vec![ASK, PROGRESS, SUGGEST_ORCHESTRATING, SUGGEST_BOT]);
         assert_eq!(offered(&Role::Crew { orchestrator_id: "o".into() }), vec![REPORT, ASK, PROGRESS, SCRATCHPAD_READ]);
         assert_eq!(
             offered(&Role::Orchestrator { id: "o".into() }),
@@ -1742,7 +1921,7 @@ mod tests {
         );
         assert_eq!(
             offered(&Role::Bot { id: "o".into() }),
-            vec![REPORT, ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, NOTES_SET, PROGRESS, SCRATCHPAD_READ]
+            vec![REPORT, ASK, BOARD, ITEM_UPSERT, ITEM_CLOSE, NOTES_SET, PROGRESS, SCRATCHPAD_READ, SUGGEST_ORCHESTRATING]
         );
         assert_eq!(
             offered(&Role::BrainDump { id: "b".into() }),
