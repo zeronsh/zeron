@@ -1,5 +1,6 @@
 node_modules
 .opm/
+.try/
 target/
 .alchemy/
 
@@ -9,6 +10,3 @@ target/
 .DS_Store
 .claude
 CLAUDE.md
-apps/board/web/public/zsp/
-apps/board/web/dist/
-apps/board/web/.build/
