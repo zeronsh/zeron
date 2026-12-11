@@ -1936,4 +1936,34 @@ mod tests {
             assert!(!err.contains("/p"), "error leaked path: {err}");
         }
     }
+
+    #[test]
+    fn call_arguments_ignore_stdin_without_the_flag() {
+        assert_eq!(
+            parse_call_arguments(None, false, Some(r#"{"a":1}"#)).unwrap(),
+            json!({})
+        );
+        assert_eq!(parse_call_arguments(None, false, None).unwrap(), json!({}));
+    }
+
+    #[test]
+    fn call_arguments_read_stdin_with_the_flag() {
+        assert_eq!(
+            parse_call_arguments(None, true, Some(r#"{"a":1}"#)).unwrap(),
+            json!({"a": 1})
+        );
+        assert_eq!(
+            parse_call_arguments(None, true, Some("  ")).unwrap(),
+            json!({})
+        );
+        assert!(parse_call_arguments(None, true, Some("[1]")).is_err());
+    }
+
+    #[test]
+    fn call_arguments_prefer_inline_json() {
+        assert_eq!(
+            parse_call_arguments(Some(r#"{"b":2}"#), true, Some(r#"{"a":1}"#)).unwrap(),
+            json!({"b": 2})
+        );
+    }
 }
