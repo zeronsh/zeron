@@ -6,10 +6,17 @@ pub(crate) async fn connect(
     ipc_port: u16,
     data_dir: &std::path::Path,
 ) -> anyhow::Result<zeron_rpc::RpcClient> {
-    zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
+    let (port, token_file, token_dir) = crate::resolve_ipc_target(ipc_port, data_dir)?;
+    zeron_rpc::connect_ipc_with_token_file(port, token_file.as_deref(), Some(&token_dir))
         .await
         .map_err(|_| {
-            anyhow::anyhow!("Zeron isn't running here. Open it, or start it with `zeron headless`.")
+            if let Some(org) = zeron_cli::selected_org() {
+                anyhow::anyhow!("Zeron isn't running for organization '{org}' on 127.0.0.1:{port}.")
+            } else {
+                anyhow::anyhow!(
+                    "Zeron isn't running here. Open it, or start it with `zeron headless`."
+                )
+            }
         })
 }
 

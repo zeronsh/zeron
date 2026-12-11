@@ -43,8 +43,9 @@ fn fail(data_dir: &Path, why: &str) -> ! {
     std::process::exit(TRIAL_FAILED_EXIT)
 }
 
-async fn answers_on_its_port(port: u16, data_dir: &Path) -> Result<(), String> {
-    let client = zeron_rpc::connect_ipc(port, Some(data_dir))
+async fn answers_on_its_port(port: u16, token_dir: &Path, data_dir: &Path) -> Result<(), String> {
+    let token_file = zeron_rpc::ipc_auth::token_path(token_dir);
+    let client = zeron_rpc::connect_ipc_with_token_file(port, Some(&token_file), Some(data_dir))
         .await
         .map_err(|err| format!("it isn't answering on its port ({err})"))?;
     for method in [zeron_rpc::methods::ENGINE_INFO, zeron_rpc::methods::ENGINE_READY] {
@@ -72,6 +73,7 @@ struct Proof {
     auth: crate::Auth,
     scope: WorkspaceScope,
     port: u16,
+    token_dir: PathBuf,
     data_dir: PathBuf,
     edge_url: String,
 }
@@ -81,7 +83,7 @@ impl Proof {
         self.workspace
             .read_chats()
             .map_err(|err| format!("it couldn't read its data ({err})"))?;
-        answers_on_its_port(self.port, &self.data_dir).await?;
+        answers_on_its_port(self.port, &self.token_dir, &self.data_dir).await?;
         if self.scope != WorkspaceScope::Synced {
             return Ok(());
         }
@@ -105,7 +107,12 @@ impl Proof {
     }
 }
 
-pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
+pub(crate) fn prove_and_commit(
+    core: &EngineCore,
+    config: &EngineConfig,
+    actual_port: u16,
+    token_dir: &Path,
+) {
     let Some(trial) = transaction::current_trial() else {
         return;
     };
@@ -113,7 +120,8 @@ pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
         workspace: core.workspace.clone(),
         auth: core.auth(),
         scope: core.workspace_scope(),
-        port: config.ipc_port,
+        port: actual_port,
+        token_dir: token_dir.to_path_buf(),
         data_dir: config.data_dir.clone(),
         edge_url: config.edge_url.clone(),
     };
@@ -148,13 +156,23 @@ pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
     });
 }
 
-pub(crate) fn commit_without_a_profile(config: &EngineConfig) {
+pub(crate) fn commit_without_a_profile(
+    config: &EngineConfig,
+    actual_port: u16,
+    token_dir: &Path,
+) {
     if !transaction::in_trial() {
         return;
     }
-    let (port, data_dir) = (config.ipc_port, config.data_dir.clone());
+    let (port, token_dir, data_dir) = (
+        actual_port,
+        token_dir.to_path_buf(),
+        config.data_dir.clone(),
+    );
     tokio::spawn(async move {
-        let client = zeron_rpc::connect_ipc(port, Some(&data_dir)).await;
+        let token_file = zeron_rpc::ipc_auth::token_path(&token_dir);
+        let client =
+            zeron_rpc::connect_ipc_with_token_file(port, Some(&token_file), Some(&data_dir)).await;
         let answered = match client {
             Ok(client) => client
                 .call(zeron_rpc::methods::ENGINE_INFO, serde_json::json!({}))

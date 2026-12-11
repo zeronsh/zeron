@@ -15,6 +15,42 @@ pub use logging::{
     set_error_log_sink, should_capture_error_log,
 };
 
+pub use zeron_launch::{EngineDescriptor, any_profile_held, list_active_descriptors};
+
+static SELECTED_ORG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// `--org <ORG_ID>` passed on the CLI, if any.
+pub fn selected_org() -> Option<&'static str> {
+    SELECTED_ORG.get().and_then(|value| value.as_deref())
+}
+
+/// Find an active (flock-held) daemon descriptor matching `org_id` (or its sanitized folder name).
+pub fn find_org_descriptor(
+    data_dir: &std::path::Path,
+    org_id: &str,
+) -> Option<zeron_launch::EngineDescriptor> {
+    let active = zeron_launch::list_active_descriptors(data_dir);
+    if let Some(exact) = active
+        .iter()
+        .find(|desc| desc.org_id.as_deref() == Some(org_id))
+    {
+        return Some(exact.clone());
+    }
+    let sanitized = zeron_launch::sanitize_path_id(org_id);
+    active.into_iter().find(|desc| {
+        desc.org_id
+            .as_deref()
+            .is_some_and(|id| zeron_launch::sanitize_path_id(id) == sanitized)
+            || desc.ipc_token_file.parent().is_some_and(|profile_dir| {
+                profile_dir
+                    .parent()
+                    .and_then(|org_dir| org_dir.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some(sanitized.as_str())
+            })
+    })
+}
+
 #[derive(Parser)]
 #[command(
     name = "zeron",
@@ -24,6 +60,14 @@ pub use logging::{
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "ORG_ID",
+        value_parser = non_empty,
+        help = "Target a specific organization engine."
+    )]
+    org: Option<String>,
     #[arg(value_name = "URL", help = "Open a Zeron conversation URL.")]
     open_url: Option<String>,
     #[arg(
@@ -428,6 +472,7 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
+    let _ = SELECTED_ORG.set(cli.org);
     if engines == Engines::Helper && cli.command.as_ref().is_some_and(Command::runs_engine) {
         #[cfg(windows)]
         if matches!(&cli.command, Some(Command::Headless) | Some(Command::Engine)) {
@@ -810,5 +855,70 @@ mod tests {
     fn the_version_is_the_build_s() {
         let version = command("0.2.136-beta.1").render_version();
         assert_eq!(version.trim(), "zeron 0.2.136-beta.1");
+    }
+
+    #[test]
+    fn org_flag_parses_before_and_after_subcommands() {
+        let before = Cli::from_arg_matches(
+            &command("0.1.0")
+                .try_get_matches_from(["zeron", "--org", "org_a", "status"])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(before.org.as_deref(), Some("org_a"));
+        assert!(matches!(before.command, Some(Command::Status)));
+
+        let after = Cli::from_arg_matches(
+            &command("0.1.0")
+                .try_get_matches_from(["zeron", "status", "--org", "org_b"])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after.org.as_deref(), Some("org_b"));
+        assert!(matches!(after.command, Some(Command::Status)));
+
+        assert!(
+            command("0.1.0")
+                .try_get_matches_from(["zeron", "--org", "   ", "status"])
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_org_descriptor_matches_active_held_profile_only() {
+        use std::fs::File;
+        use std::os::unix::io::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = zeron_launch::synced_profile_root(dir.path(), "org:a/1", "user_1");
+        std::fs::create_dir_all(&profile).unwrap();
+        let desc = zeron_launch::EngineDescriptor {
+            pid: std::process::id(),
+            port: 49999,
+            build_id: None,
+            org_id: Some("org:a/1".into()),
+            user_id: Some("user_1".into()),
+            scope: "synced".into(),
+            ipc_token_file: profile.join("ipc-token"),
+            started_at_ms: 123,
+        };
+        zeron_launch::write_descriptor_atomic(&profile, &desc).unwrap();
+
+        assert!(find_org_descriptor(dir.path(), "org:a/1").is_none());
+        let lock_file = File::create(profile.join("engine.lock")).unwrap();
+        let rc = unsafe { libc_flock(lock_file.as_raw_fd(), 2 | 4) };
+        assert_eq!(rc, 0, "flock lock_file should succeed");
+        let found_exact = find_org_descriptor(dir.path(), "org:a/1");
+        assert_eq!(found_exact.as_ref().map(|d| d.port), Some(49999));
+        let found_sanitized = find_org_descriptor(dir.path(), "org_a_1");
+        assert_eq!(found_sanitized.as_ref().map(|d| d.port), Some(49999));
+        assert!(find_org_descriptor(dir.path(), "org_other").is_none());
+        drop(lock_file);
+
+        unsafe extern "C" {
+            #[link_name = "flock"]
+            fn libc_flock(fd: i32, op: i32) -> i32;
+        }
     }
 }

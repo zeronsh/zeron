@@ -1995,12 +1995,21 @@
         "invalid": "内容似乎有误。",
         "too_large": "图片太大。请尝试较小的图片。",
         "last_admin": "你是组织中唯一的管理员。请先将其他人设为管理员。",
+        "sole_member": "你是该组织仅存的成员。请删除组织，而不是退出。",
+        "org_limit": "你已达到最多 10 个组织的上限。",
+        "expired": "此邀请已过期。",
         "busy": "你的组织中有人正在更改角色。请稍后再试。",
         "try_again": "暂时无法删除你的账户，所有内容均未删除。请稍后再试。",
         "timed_out": "重新登录超时，所有内容均未删除。请重试。"
       },
       "couldnt_save_name": "无法保存你的名称",
       "couldnt_rename_org": "无法重命名组织",
+      "couldnt_switch_org": "无法切换组织",
+      "couldnt_create_org": "无法创建组织",
+      "couldnt_save_policies": "无法保存安全策略",
+      "couldnt_leave_org": "无法退出组织",
+      "couldnt_accept_invitation": "无法接受邀请",
+      "couldnt_decline_invitation": "无法拒绝邀请",
       "couldnt_remove": "无法移除 {name}",
       "couldnt_remove_them": "无法移除该成员",
       "couldnt_change_role": "无法更改其角色",
@@ -2010,6 +2019,68 @@
       "couldnt_save_title": "无法保存你的职位",
       "couldnt_change_photo": "无法更改你的头像",
       "couldnt_remove_photo": "无法移除你的头像"
+    },
+    "organization": {
+      "title": "组织",
+      "terms": "组织 名称 安全 共享 策略 驱动 凭据 审批 退出 删除 organization name security sharing policies drivers vault approval leave delete",
+      "description": "管理 {org} 的详情、安全策略与成员资格。",
+      "description_empty": "管理当前组织的设置与策略。",
+      "no_org": "当前没有组织",
+      "no_org_body": "从侧边栏创建组织或接受邀请后，即可在此进行管理。",
+      "couldnt_load": "无法加载组织设置",
+      "couldnt_load_body": "无法连接 Zeron 服务器以加载组织信息。",
+      "overview_section": "基本信息",
+      "name_label": "组织名称",
+      "name_admin": "此组织的所有成员均可见。",
+      "name_member": "仅组织管理员可以重命名组织。",
+      "role_label": "你的角色",
+      "id_label": "组织 ID",
+      "policies_section": "安全与共享策略",
+      "policies_description": "控制成员共享会话、委托本地工具以及访问组织凭据的方式。",
+      "policies_admin_hint": "只读 — 仅组织管理员可以更改安全策略。",
+      "policies_failed": "无法加载安全策略",
+      "policies_failed_body": "请重试加载此组织的安全策略。",
+      "allow_whole_org_share": {
+        "label": "允许全组织范围共享会话",
+        "description": "允许会话所有者向组织内的所有成员共享会话。"
+      },
+      "allow_local_host_drivers": {
+        "label": "允许协作者操作本地设备会话",
+        "description": "允许队友在成员电脑托管的会话中担任操作者。"
+      },
+      "allow_local_vault_leases": {
+        "label": "允许本地设备租用组织凭据",
+        "description": "允许已登记的个人设备拉取组织凭据库的短期租约。"
+      },
+      "default_local_approval_owner_only": {
+        "label": "本地工具审批默认仅限设备所有者",
+        "description": "新建共享本地会话时，默认仅限主机所有者批准工具权限。"
+      },
+      "danger_section": "危险操作",
+      "leave": {
+        "label": "退出组织",
+        "description": "将自己从此组织移除，并停止在此设备上同步其工作区。",
+        "confirm_title": "要退出 {org} 吗？",
+        "confirm_body": "你将失去访问 {org} 中共享会话与工作区的权限。",
+        "confirm": "退出组织",
+        "last_admin": "你是此组织的最后一位管理员。请先在“成员”中将另一位成员设为管理员，或者改为删除该组织。",
+        "sole_member": "你是此组织仅存的成员。请删除该组织，而不是退出。",
+        "left": "已退出 {org}"
+      },
+      "delete": {
+        "label": "删除组织",
+        "description": "永久删除此组织、所有成员的访问权限及全部共享工作区数据。此操作无法撤销。",
+        "busy": "正在删除组织…",
+        "confirm_title": "要删除 {org} 吗？",
+        "confirm_body": "这将永久删除 {org} 并移除所有成员的访问权限，且无法撤销。",
+        "confirm": "删除组织",
+        "failed": "无法删除组织",
+        "deleted": "已删除 {org}",
+        "step_up": {
+          "title": "请先完成登录以确认",
+          "body": "请在刚打开的浏览器窗口中确认是你的本人操作，完成后将删除 {org}。"
+        }
+      }
     },
     "cloud": {
       "title": "Cloud",
@@ -2630,6 +2701,24 @@
     "edit": "编辑"
   },
   "shell": {
+    "org_switcher": {
+      "label": "切换组织",
+      "no_org": "选择组织",
+      "organizations": "组织",
+      "pending_invitations": "待处理邀请",
+      "accept": "接受",
+      "decline": "拒绝",
+      "create_org": "创建组织…",
+      "create_title": "创建组织",
+      "create_body": "组织为团队提供共享的工作区、设备和设置。",
+      "create_confirm": "创建",
+      "create_name_label": "组织名称",
+      "create_placeholder": "Acme Labs",
+      "name_empty": "请输入组织名称。",
+      "name_too_long": "名称请保持在 80 个字符以内。",
+      "invited_as": "受邀身份：{role}",
+      "joined": "已加入组织"
+    },
     "sidebar": {
       "unknown_device": "未知设备",
       "chats": "对话",
@@ -3654,6 +3743,9 @@
         "not_ready": "你的账户仍在设置中。请稍后重试。",
         "rate_limited": "尝试次数过多。请等待一分钟后重试。",
         "refused": "你无法访问此组织。",
+        "org_limit": "你已达到 10 个组织的上限。",
+        "sole_member": "你是该组织仅存的成员。请删除组织，而不是退出。",
+        "expired": "此邀请已过期。",
         "failed": "出错了。"
       }
     },

@@ -1344,6 +1344,61 @@ pub struct UserProfile {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OrgPolicies {
+    pub allow_whole_org_share: bool,
+    pub allow_local_host_drivers: bool,
+    pub allow_local_vault_leases: bool,
+    pub default_local_approval_owner_only: bool,
+    pub org_cloud_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_cloud_member_monthly_credit_cap: Option<u64>,
+}
+
+impl Default for OrgPolicies {
+    fn default() -> Self {
+        Self {
+            allow_whole_org_share: true,
+            allow_local_host_drivers: true,
+            allow_local_vault_leases: false,
+            default_local_approval_owner_only: true,
+            org_cloud_enabled: false,
+            org_cloud_member_monthly_credit_cap: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PendingInvitation {
+    pub id: String,
+    pub organization_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrgLeaveError {
+    LastAdmin,
+    SoleMember,
+    Busy,
+    Forbidden,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum AuthState {
@@ -2215,5 +2270,78 @@ mod child_kind_tests {
             assert_eq!(chat.child_kind, None);
             assert!(serde_json::to_value(&chat).unwrap().get("childKind").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod org_policy_tests {
+    use super::{OrgLeaveError, OrgPolicies, PendingInvitation};
+
+    #[test]
+    fn org_policies_defaults_and_preserves_backwards_compatibility() {
+        let empty: OrgPolicies = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            empty,
+            OrgPolicies {
+                allow_whole_org_share: true,
+                allow_local_host_drivers: true,
+                allow_local_vault_leases: false,
+                default_local_approval_owner_only: true,
+                org_cloud_enabled: false,
+                org_cloud_member_monthly_credit_cap: None,
+            }
+        );
+
+        let partial: OrgPolicies = serde_json::from_value(serde_json::json!({
+            "orgCloudEnabled": true,
+            "orgCloudMemberMonthlyCreditCap": 5000
+        }))
+        .unwrap();
+        assert!(partial.allow_whole_org_share);
+        assert!(partial.allow_local_host_drivers);
+        assert!(!partial.allow_local_vault_leases);
+        assert!(partial.default_local_approval_owner_only);
+        assert!(partial.org_cloud_enabled);
+        assert_eq!(partial.org_cloud_member_monthly_credit_cap, Some(5000));
+
+        let encoded = serde_json::to_value(&empty).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "allowWholeOrgShare": true,
+                "allowLocalHostDrivers": true,
+                "allowLocalVaultLeases": false,
+                "defaultLocalApprovalOwnerOnly": true,
+                "orgCloudEnabled": false,
+            })
+        );
+    }
+
+    #[test]
+    fn pending_invitation_and_leave_error_round_trip() {
+        let invite: PendingInvitation = serde_json::from_value(serde_json::json!({
+            "id": "inv_1",
+            "organizationId": "org_1",
+            "organizationName": "Acme",
+            "role": "member"
+        }))
+        .unwrap();
+        assert_eq!(invite.id, "inv_1");
+        assert_eq!(invite.organization_id, "org_1");
+        assert_eq!(invite.organization_name.as_deref(), Some("Acme"));
+        assert_eq!(invite.email, None);
+
+        assert_eq!(
+            serde_json::from_str::<OrgLeaveError>(r#""last_admin""#).unwrap(),
+            OrgLeaveError::LastAdmin
+        );
+        assert_eq!(
+            serde_json::from_str::<OrgLeaveError>(r#""sole_member""#).unwrap(),
+            OrgLeaveError::SoleMember
+        );
+        assert_eq!(
+            serde_json::from_str::<OrgLeaveError>(r#""future_error""#).unwrap(),
+            OrgLeaveError::Other
+        );
     }
 }

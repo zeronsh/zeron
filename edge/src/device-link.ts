@@ -1,7 +1,10 @@
 import type { Verified } from "./auth";
 import { parseEd25519PublicKey, verifyEd25519 } from "./cloud/crypto";
+import { autoWakeCloudDevice } from "./cloud/routes";
 import type { Env } from "./env";
 import { forward } from "./forward";
+import { json } from "./http";
+import { runnerDeviceGate } from "./runner-access";
 import { userDirectoryStub } from "./user-directory";
 
 export const DEVICE_LINK_PREFIX = "zeron-device-link:v1:";
@@ -45,7 +48,8 @@ export const dialDeviceRoom = async (
   request: Request,
   url: URL,
   deviceId: string,
-  runnerEpoch?: number
+  runnerEpoch?: number,
+  roomName = `d2/${deviceId}`
 ): Promise<Response> => {
   const role = url.searchParams.get("role") === "host" ? "host" : "client";
   const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
@@ -53,7 +57,7 @@ export const dialDeviceRoom = async (
   const caller = role === "client" ? await callerDevice(env, auth, url, deviceId, connId) : undefined;
   return forward(
     env.DEVICE_ROOMS,
-    `d2/${deviceId}`,
+    roomName,
     request,
     auth,
     "/ws",
@@ -62,4 +66,72 @@ export const dialDeviceRoom = async (
     caller,
     runnerEpoch
   );
+};
+
+const SIDECAR_RE = /^[a-z0-9-]{1,64}$/;
+
+export const handleDeviceRoute = async (
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  auth: Verified,
+  url: URL
+): Promise<Response | undefined> => {
+  const parts = url.pathname.split("/").filter(Boolean);
+  let deviceId: string | undefined;
+  let roomName: string | undefined;
+  let action: string | undefined;
+  let sub: string | undefined;
+  let extra: string | undefined;
+
+  if (parts[0] === "org" && parts[1] && ID_RE.test(parts[1]) && parts[2] === "device" && parts[3] && ID_RE.test(parts[3])) {
+    const orgId = parts[1];
+    if (auth.orgId !== orgId) return json({ error: "forbidden" }, 403);
+    deviceId = parts[3];
+    roomName = `d3/${orgId}/${deviceId}`;
+    action = parts[4];
+    sub = parts[5];
+    extra = parts[6];
+  } else if (parts[0] === "device" && parts[1] && ID_RE.test(parts[1])) {
+    deviceId = parts[1];
+    const wantsOrgScope =
+      request.headers.get("x-zeron-device-v3") === "1" || url.searchParams.get("scope") === "org";
+    if (wantsOrgScope) {
+      if (!auth.orgId) return json({ error: "forbidden", message: "Organization scope required." }, 403);
+      roomName = `d3/${auth.orgId}/${deviceId}`;
+    } else {
+      roomName = `d2/${deviceId}`;
+    }
+    action = parts[2];
+    sub = parts[3];
+    extra = parts[4];
+  }
+
+  if (!deviceId || !roomName || !action) return undefined;
+
+  let runnerEpoch: number | undefined;
+  if (action === "ws" || action === "nudge") {
+    const admission = await runnerDeviceGate(env, auth, deviceId);
+    if (admission.refused) return admission.refused;
+    runnerEpoch = admission.epoch;
+  }
+
+  if (action === "ws" && !sub) {
+    if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+      return json({ error: "expected websocket" }, 426);
+    }
+    return dialDeviceRoom(env, auth, request, url, deviceId, runnerEpoch, roomName);
+  }
+  if (action === "sidecar" && sub && !extra && SIDECAR_RE.test(sub)) {
+    return forward(env.DEVICE_ROOMS, roomName, request, auth, `/sidecar/${sub}`, "");
+  }
+  if (action === "status" && !sub) {
+    return forward(env.DEVICE_ROOMS, roomName, request, auth, "/status", "");
+  }
+  if (action === "nudge" && !sub && request.method === "POST") {
+    autoWakeCloudDevice(env, ctx, auth, deviceId, env.CLOUD_EDGE_URL ?? url.origin);
+    return forward(env.DEVICE_ROOMS, roomName, request, auth, "/nudge", "");
+  }
+
+  return undefined;
 };

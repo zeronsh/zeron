@@ -7,6 +7,8 @@ use zeron_proto::WorkspaceScope;
 
 use crate::EngineError;
 
+pub use zeron_launch::{local_profile_root, sanitize_path_id, synced_profile_root};
+
 const LOCAL_PROFILE_FILE: &str = "local-profile.json";
 const LOCAL_ORG_ID: &str = "local";
 const LEGACY_UPLOADS_DIR: &str = "uploads";
@@ -25,7 +27,7 @@ pub struct EngineProfile {
 impl EngineProfile {
     pub fn local(data_dir: &Path) -> Result<Self, EngineError> {
         let profile_id = load_or_create_local_profile_id(data_dir)?;
-        let store_root = data_dir.join("profiles").join("local");
+        let store_root = local_profile_root(data_dir);
         Ok(Self {
             scope: WorkspaceScope::Local,
             device_root: data_dir.to_path_buf(),
@@ -45,10 +47,7 @@ impl EngineProfile {
     }
 
     fn account_scoped(data_dir: &Path, org_id: &str, user_id: &str, scope: WorkspaceScope) -> Self {
-        let store_root = data_dir
-            .join("orgs")
-            .join(sanitize_path_id(org_id))
-            .join(sanitize_path_id(user_id));
+        let store_root = synced_profile_root(data_dir, org_id, user_id);
         Self {
             scope,
             device_root: data_dir.to_path_buf(),
@@ -266,18 +265,6 @@ fn publish_legacy_uploads_owner(
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(err) => Err(err.into()),
     }
-}
-
-fn sanitize_path_id(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -462,6 +462,14 @@ async fn delete_account(confirm: &str) -> Result<(), Outcome> {
 }
 
 async fn delete_signed_in(confirm: &str) -> Result<(), Outcome> {
+    retry_with_step_up(|| delete_account(confirm)).await
+}
+
+pub(crate) async fn retry_with_step_up<F, Fut>(mut try_once: F) -> Result<(), Outcome>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), Outcome>>,
+{
     let live = STEP_UP.with(|n| {
         n.set(n.get() + 1);
         n.get()
@@ -481,7 +489,7 @@ async fn delete_signed_in(confirm: &str) -> Result<(), Outcome> {
         if STEP_UP.with(std::cell::Cell::get) != live {
             return Err("cancelled");
         }
-        match delete_account(confirm).await {
+        match try_once().await {
             Err("step_up_required") if std::time::Instant::now() < until => {}
             Err("step_up_required") => return Err("timed_out"),
             other => return other,

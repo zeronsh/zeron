@@ -1,6 +1,6 @@
 import { authenticate } from "./auth";
 import { chatRoute } from "./chat-route";
-import { dialDeviceRoom } from "./device-link";
+import { handleDeviceRoute } from "./device-link";
 import { deviceParam, forward, isRegistryRowsSafeToRetry } from "./forward";
 import { handleAuthRoute } from "./auth-routes";
 import { handlePublicCardRoute, handleUsernameRoute } from "./card-routes";
@@ -14,12 +14,13 @@ import { PreviewRoom } from "./preview-room";
 import { DeviceRoom } from "./device-room";
 import { RegistryRoom } from "./registry-room";
 import { ChatRoom } from "./chat-room";
+import { OrgRoom } from "./org-room";
+import { handleOrgRoute } from "./org-route";
 import { CloudAccount } from "./cloud/cloud-account";
 import { CloudIndex } from "./cloud/cloud-index";
 import { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "./cloud/workflows";
-import { AccountPurgeWorkflow } from "./account-purge";
+import { AccountPurgeWorkflow, OrgPurgeWorkflow } from "./account-purge";
 import {
-  autoWakeCloudDevice,
   handleBillingPublicRoute,
   handleCloudRoute,
   handleRunnerPublicRoute
@@ -29,7 +30,7 @@ import { cleanupExpiredMcpLoginStates } from "./admin-auth";
 import { sandboxProvider } from "./cloud/providers";
 import { FakeProvider } from "./cloud/providers/fake";
 import { handleAttachmentBlob, handleToolSidecarBlob } from "./attachment-blobs";
-import { runnerChatGate, runnerDeviceGate } from "./runner-access";
+import { runnerChatGate } from "./runner-access";
 import type { RunnerDrop } from "./runner-revocation";
 import { runnerRefusal } from "./runner-policy";
 import { handleOnboardingRoute } from "./onboarding-routes";
@@ -42,8 +43,8 @@ import { PrReviewer } from "./pr-reviewer-do";
 import { captureWorkerError, handleErrorIngest, runErrorRetentionCron, withEdgeFetchErrorHandling } from "./errors";
 import installSh from "./install.sh";
 
-export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory, PrReviewer };
-export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow, AccountPurgeWorkflow };
+export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, OrgRoom, CloudAccount, CloudIndex, UserDirectory, PrReviewer };
+export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow, AccountPurgeWorkflow, OrgPurgeWorkflow };
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -129,6 +130,9 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
     if (cloudRouted) return cloudRouted;
     const vaultRouted = await handleVaultRoute(request, env, auth, url);
     if (vaultRouted) return vaultRouted;
+
+    const orgRouted = await handleOrgRoute(request, env, auth, url);
+    if (orgRouted) return orgRouted;
 
     const preview = previewRoute(request, env, auth);
     if (preview) return preview;
@@ -245,31 +249,8 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
       }
     }
 
-    if (parts[0] === "device" && parts[1] && ID_RE.test(parts[1])) {
-      const deviceId = parts[1];
-      let runnerEpoch: number | undefined;
-      if (parts[2] === "ws" || parts[2] === "nudge") {
-        const admission = await runnerDeviceGate(env, auth, deviceId);
-        if (admission.refused) return admission.refused;
-        runnerEpoch = admission.epoch;
-      }
-      if (parts[2] === "ws") {
-        if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
-          return json({ error: "expected websocket" }, 426);
-        }
-        return dialDeviceRoom(env, auth, request, url, deviceId, runnerEpoch);
-      }
-      if (parts[2] === "sidecar" && parts[3] && /^[a-z0-9-]{1,64}$/.test(parts[3])) {
-        return forward(env.DEVICE_ROOMS, `d2/${deviceId}`, request, auth, `/sidecar/${parts[3]}`, "");
-      }
-      if (parts[2] === "status") {
-        return forward(env.DEVICE_ROOMS, `d2/${deviceId}`, request, auth, "/status", "");
-      }
-      if (parts[2] === "nudge" && request.method === "POST") {
-        autoWakeCloudDevice(env, ctx, auth, deviceId, env.CLOUD_EDGE_URL ?? url.origin);
-        return forward(env.DEVICE_ROOMS, `d2/${deviceId}`, request, auth, "/nudge", "");
-      }
-    }
+    const deviceRouted = await handleDeviceRoute(request, env, ctx, auth, url);
+    if (deviceRouted) return deviceRouted;
 
     if (parts[0] === "blob" && parts.length === 4 && parts[2] === "attachments" && ID_RE.test(parts[1]) && ID_RE.test(parts[3])) {
       return handleAttachmentBlob(request, env, auth, parts[1], parts[3]);

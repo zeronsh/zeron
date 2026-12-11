@@ -167,6 +167,44 @@ async fn respond(
     }
 }
 
+#[derive(Default)]
+pub struct IpcActivity {
+    active_clients: std::sync::atomic::AtomicUsize,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl IpcActivity {
+    pub fn active_clients(&self) -> usize {
+        self.active_clients.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn note_activity(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn enter_client(self: &Arc<Self>) -> ClientGuard {
+        self.active_clients
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.note_activity();
+        ClientGuard(Arc::clone(self))
+    }
+}
+
+struct ClientGuard(Arc<IpcActivity>);
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.0
+            .active_clients
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.note_activity();
+    }
+}
+
 pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcService>, token: String) {
     let tokens = match crate::ipc_auth::generate_token() {
         Ok(agent) => IpcTokens { full: token, agent },
@@ -179,12 +217,26 @@ pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcServic
 }
 
 pub async fn serve_ws_listener_scoped(listener: TcpListener, service: Arc<dyn RpcService>, tokens: IpcTokens) {
+    serve_ws_listener_scoped_tracked(listener, service, tokens, None).await
+}
+
+pub async fn serve_ws_listener_scoped_tracked(
+    listener: TcpListener,
+    service: Arc<dyn RpcService>,
+    tokens: IpcTokens,
+    activity: Option<Arc<IpcActivity>>,
+) {
     let tokens = Arc::new(tokens);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 tracing::debug!(%peer, "rpc: connection accepted");
-                tokio::spawn(serve_ws_socket(stream, service.clone(), tokens.clone()));
+                tokio::spawn(serve_ws_socket(
+                    stream,
+                    service.clone(),
+                    tokens.clone(),
+                    activity.clone(),
+                ));
             }
             Err(err) => {
                 tracing::warn!(error = %err, "rpc: accept failed");
@@ -241,7 +293,12 @@ impl RpcService for AgentGuard {
     }
 }
 
-async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, tokens: Arc<IpcTokens>) {
+async fn serve_ws_socket(
+    stream: TcpStream,
+    service: Arc<dyn RpcService>,
+    tokens: Arc<IpcTokens>,
+    activity: Option<Arc<IpcActivity>>,
+) {
     let scope: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
     #[allow(clippy::result_large_err)]
     let authorize = |req: &HandshakeRequest, resp: HandshakeResponse| {
@@ -302,7 +359,13 @@ async fn serve_ws_socket(stream: TcpStream, service: Arc<dyn RpcService>, tokens
         }
     });
 
-    let service: Arc<dyn RpcService> = match scope.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    let scope = scope.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _client_guard = if scope.is_none() {
+        activity.as_ref().map(IpcActivity::enter_client)
+    } else {
+        None
+    };
+    let service: Arc<dyn RpcService> = match scope {
         Some(chat) => Arc::new(AgentGuard { inner: service, chat, pinned: false }),
         None => service,
     };

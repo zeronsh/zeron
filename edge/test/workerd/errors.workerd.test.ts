@@ -937,12 +937,14 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect((directErr as TransientDurableObjectError).afterRetry).toBe(true);
     }
 
-    // 12. POST /auth/orgs existing-admin branch releases its claim outside WorkOS try/catch:
+    // 12. POST /auth/orgs org_limit branch releases its claim outside WorkOS try/catch:
     //     a DO disconnect during release runs once and returns 503 (never retried twice or 401).
     {
       const { ctx, flush } = makeCtx();
       await workosControl("__users", { id: "user_org_existing", email: "org@zeron.sh", first_name: "Org", last_name: "Admin" });
-      await workosControl("__memberships", { user_id: "user_org_existing", organization_id: "org_existing_1", role: "admin" });
+      for (let i = 1; i <= 10; i++) {
+        await workosControl("__memberships", { user_id: "user_org_existing", organization_id: `org_existing_${i}`, role: "admin" });
+      }
       let releaseCalls = 0;
       const testEnv = {
         ...env,

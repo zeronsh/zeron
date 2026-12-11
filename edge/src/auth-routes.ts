@@ -11,7 +11,14 @@ import {
 import { cleanImage } from "./image-check";
 import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
-import { callUserDirectory, userDirectoryStub, type MemberProfile, type UserDirectory } from "./user-directory";
+import {
+  MAX_CREATED_ORGS_PER_USER,
+  callUserDirectory,
+  userDirectoryStub,
+  type MemberProfile,
+  type UserDirectory
+} from "./user-directory";
+import { callOrgRoom } from "./org-room";
 import { deleteUserBlobs } from "./user-images";
 import { ensureAccountPurge } from "./account-purge";
 import {
@@ -19,11 +26,14 @@ import {
   createOrg,
   deleteOrg,
   deleteUser,
+  ensureMembership,
   exchange,
   getInvitation,
   getMembership,
+  getOrganization,
   getUser,
   listInvitations,
+  listInvitationsByEmail,
   listOrgMembers,
   listOrgs,
   refresh,
@@ -36,6 +46,7 @@ import {
   updateUserName,
   type MembershipRef,
   type OrgMember,
+  type OrgMembership,
   type WireInvitation,
   type WireProfile
 } from "./workos";
@@ -48,7 +59,7 @@ const json = (value: unknown, status = 200): Response =>
 
 const notConfigured = (): Response => json({ error: "workos not configured" }, 501);
 
-const orgExists = (organizationId: string | null): Response => json({ error: "org_exists", organizationId }, 409);
+const orgLimit = (limit: number): Response => json({ error: "org_limit", limit }, 409);
 
 const authFailed = (e: unknown): Response =>
   json({ error: e instanceof WorkOsAuthFailed ? e.message : "authentication failed" }, 401);
@@ -140,13 +151,15 @@ export const handleAuthRoute = async (
       }
       const problem = orgNameProblem(trimmed);
       if (problem) return invalidName(problem);
-      // Each user creates one org; invitations to others are unaffected. The
-      // claim is taken before WorkOS is called, so concurrent requests (a
-      // double-submit, a retry) can't both create.
+      // Each user may administer up to MAX_CREATED_ORGS_PER_USER active orgs;
+      // invitations to others as member are unaffected. The in-flight claim lock
+      // ensures concurrent double-submits cannot exceed the quota or double-create.
       const claim = env.USER_DIRECTORY
         ? await callUserDirectory(env, (d) => d.claimOrgCreation(caller.userId), { safeToRetry: false })
         : undefined;
-      if (claim && "organizationId" in claim) return orgExists(claim.organizationId);
+      if (claim && "error" in claim) {
+        return claim.error === "org_limit" ? orgLimit(claim.limit) : busy();
+      }
       const release = async () => {
         if (claim && env.USER_DIRECTORY) {
           await callUserDirectory(env, (d) => d.releaseOrgCreation(caller.userId, claim.claimId), {
@@ -154,20 +167,18 @@ export const handleAuthRoute = async (
           });
         }
       };
-      let existingAdmin: { organizationId: string } | undefined;
+      let adminCount = 0;
       try {
-        // An admin membership counts as having created one: creators from
-        // before the claims, and a create that died after WorkOS made the org.
-        existingAdmin = (await listOrgs(apiKey, caller.userId)).find((m) => m.role === "admin");
+        adminCount = (await listOrgs(apiKey, caller.userId)).filter((m) => m.role === "admin").length;
       } catch (e) {
         await release().catch((re: unknown) =>
           console.warn("auth/orgs: releasing creation claim after listOrgs failed", String(re))
         );
         return authFailed(e);
       }
-      if (existingAdmin) {
+      if (adminCount >= MAX_CREATED_ORGS_PER_USER) {
         await release();
-        return orgExists(existingAdmin.organizationId);
+        return orgLimit(MAX_CREATED_ORGS_PER_USER);
       }
       let created: { organizationId: string };
       try {
@@ -179,13 +190,27 @@ export const handleAuthRoute = async (
         return authFailed(e);
       }
       if (claim && env.USER_DIRECTORY) {
-        // Unrecorded, the claim goes stale and the admin membership still counts.
         await callUserDirectory(env, (d) => d.finishOrgCreation(caller.userId, claim.claimId, created.organizationId), {
           safeToRetry: false
         }).catch((e: unknown) => console.error("auth/orgs: recording a creation failed", String(e)));
       }
       return json(created);
     }
+  }
+
+  if (parts[1] === "invitations" && parts.length === 2 && request.method === "GET") {
+    if (!apiKey) return notConfigured();
+    const caller = await settingsCaller(request, env);
+    if (caller instanceof Response) return caller;
+    return listUserInvitations(env, apiKey, caller.userId);
+  }
+
+  if (parts[1] === "invitations" && parts.length === 4 && request.method === "POST") {
+    if (!apiKey) return notConfigured();
+    const caller = await settingsCaller(request, env);
+    if (caller instanceof Response) return caller;
+    if (parts[3] === "accept") return acceptUserInvitation(env, apiKey, caller.userId, parts[2]!);
+    if (parts[3] === "decline") return declineUserInvitation(apiKey, caller.userId, parts[2]!);
   }
 
   if (parts[1] === "orgs" && parts.length === 4 && parts[3] === "invitations" && request.method === "POST") {
@@ -543,6 +568,30 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
     } catch (e) {
       return upstream(e, "me");
     }
+    const deletedAt = new Date().toISOString();
+    for (const organizationId of alone) {
+      if (env.USER_DIRECTORY) {
+        await callUserDirectory(
+          env,
+          (d) =>
+            d.removeOrganization(
+              {
+                id: organizationId,
+                name: "",
+                external_id: null,
+                domains: [],
+                created_at: deletedAt,
+                updated_at: deletedAt
+              },
+              deletedAt
+            ),
+          { safeToRetry: false }
+        ).catch(() => undefined);
+      }
+      if (env.ORG_ROOMS) {
+        await callOrgRoom(env, organizationId, (r) => r.purgeOrg(), { safeToRetry: false }).catch(() => undefined);
+      }
+    }
     await tombstone(env, user, photoKey);
     await ensureAccountPurge(env, {
       userId,
@@ -695,6 +744,8 @@ type OrgHandler = (ctx: OrgContext) => Promise<Response>;
 const orgSettingsRoute = (parts: readonly string[], method: string): OrgHandler | undefined => {
   const [, , , kind, , action] = parts;
   if (parts.length === 3 && method === "PATCH") return patchOrg;
+  if (parts.length === 3 && method === "DELETE") return deleteOrgRoute;
+  if (kind === "leave" && parts.length === 4 && method === "POST") return leaveOrg;
   if (kind === "members") {
     if (parts.length === 4 && method === "GET") return listMembers;
     if (parts.length === 5 && method === "PATCH") return patchMember;
@@ -786,7 +837,7 @@ const listMembers: OrgHandler = async (ctx) => {
   });
 };
 
-const otherMembership = async (ctx: OrgContext): Promise<Response | undefined> => {
+const otherMembership = async (ctx: OrgContext): Promise<MembershipRef | Response> => {
   let membership: MembershipRef | undefined;
   try {
     membership = await getMembership(ctx.apiKey, ctx.itemId!);
@@ -795,15 +846,59 @@ const otherMembership = async (ctx: OrgContext): Promise<Response | undefined> =
   }
   if (!membership || membership.organizationId !== ctx.orgId) return notFound();
   if (membership.userId === ctx.userId) return json({ error: "self" }, 400);
-  return undefined;
+  return membership;
 };
 
-const adminChange = async (ctx: OrgContext, demotes: boolean, change: () => Promise<void>): Promise<Response> => {
+const tombstoneMembership = async (
+  env: Env,
+  membership: {
+    readonly membershipId: string;
+    readonly organizationId: string;
+    readonly userId: string;
+    readonly role: string | null;
+    readonly status: string;
+    readonly createdAt: string;
+  }
+): Promise<void> => {
+  const now = new Date().toISOString();
+  if (env.USER_DIRECTORY) {
+    await callUserDirectory(
+      env,
+      (d) =>
+        d.removeMembership(
+          {
+            id: membership.membershipId,
+            organization_id: membership.organizationId,
+            user_id: membership.userId,
+            role: membership.role,
+            status: membership.status,
+            created_at: membership.createdAt,
+            updated_at: now
+          },
+          now
+        ),
+      { safeToRetry: false }
+    ).catch((e: unknown) => console.warn("auth/orgs: membership tombstone failed", String(e)));
+  }
+  if (env.ORG_ROOMS) {
+    await callOrgRoom(env, membership.organizationId, (r) => r.onMemberRevoked(membership.userId), {
+      safeToRetry: false
+    }).catch((e: unknown) => console.warn("auth/orgs: org room revocation failed", String(e)));
+  }
+};
+
+const adminChange = async (
+  ctx: OrgContext,
+  demotes: boolean,
+  change: (membership: MembershipRef) => Promise<void>
+): Promise<Response> => {
   const locked = await lockOrgs(ctx.env, [ctx.orgId]);
   if (!locked) return busy();
   try {
-    const refused = (await gate(ctx, true)) ?? (await otherMembership(ctx));
+    const refused = await gate(ctx, true);
     if (refused) return refused;
+    const target = await otherMembership(ctx);
+    if (target instanceof Response) return target;
     if (demotes) {
       let members: OrgMember[];
       try {
@@ -815,7 +910,7 @@ const adminChange = async (ctx: OrgContext, demotes: boolean, change: () => Prom
       if (left.length === 0) return json({ error: "last_admin" }, 409);
     }
     try {
-      await change();
+      await change(target);
     } catch (e) {
       if (e instanceof WorkOsAuthFailed && e.code === "invalid_role") return json({ error: "invalid_role" }, 400);
       return upstream(e, "members");
@@ -826,7 +921,11 @@ const adminChange = async (ctx: OrgContext, demotes: boolean, change: () => Prom
   }
 };
 
-const removeMember: OrgHandler = (ctx) => adminChange(ctx, true, () => removeMembership(ctx.apiKey, ctx.itemId!));
+const removeMember: OrgHandler = (ctx) =>
+  adminChange(ctx, true, async (membership) => {
+    await removeMembership(ctx.apiKey, ctx.itemId!);
+    await tombstoneMembership(ctx.env, membership);
+  });
 
 const ROLES = new Set(["admin", "member"]);
 
@@ -834,6 +933,260 @@ const patchMember: OrgHandler = async (ctx) => {
   const role = (await bodyJson<{ role?: unknown }>(ctx.request))?.role;
   if (typeof role !== "string" || !ROLES.has(role)) return invalid();
   return adminChange(ctx, role !== "admin", () => setMembershipRole(ctx.apiKey, ctx.itemId!, role));
+};
+
+const leaveOrg: OrgHandler = async (ctx) => {
+  const locked = await lockOrgs(ctx.env, [ctx.orgId]);
+  if (!locked) return busy();
+  try {
+    const refused = await gate(ctx, false);
+    if (refused) return refused;
+    let members: OrgMember[];
+    try {
+      members = await listOrgMembers(ctx.apiKey, ctx.orgId);
+    } catch (e) {
+      return upstream(e, "members");
+    }
+    const self = members.find((m) => m.userId === ctx.userId);
+    if (!self) return forbidden();
+    const others = members.filter((m) => m.userId !== ctx.userId);
+    if (others.length === 0) return json({ error: "sole_member" }, 409);
+    if (self.role === "admin" && !others.some((m) => m.role === "admin")) {
+      return json({ error: "last_admin" }, 409);
+    }
+    try {
+      await removeMembership(ctx.apiKey, self.membershipId);
+    } catch (e) {
+      return upstream(e, "leave");
+    }
+    await tombstoneMembership(ctx.env, {
+      membershipId: self.membershipId,
+      organizationId: ctx.orgId,
+      userId: ctx.userId,
+      role: self.role,
+      status: self.status,
+      createdAt: self.createdAt
+    });
+    return json({ ok: true });
+  } finally {
+    await locked.release();
+  }
+};
+
+const deleteOrgRoute: OrgHandler = async (ctx) => {
+  const body = await bodyJson<{ confirm?: unknown; stepUp?: unknown }>(ctx.request);
+  let membership: OrgMembership | undefined;
+  try {
+    membership = (await listOrgs(ctx.apiKey, ctx.userId)).find((m) => m.organizationId === ctx.orgId);
+  } catch (e) {
+    return authFailed(e);
+  }
+  if (!membership || membership.role !== "admin") return forbidden();
+
+  let orgName = membership.name;
+  try {
+    const org = await getOrganization(ctx.apiKey, ctx.orgId);
+    if (org?.name) orgName = org.name;
+  } catch (e) {
+    return upstream(e, "orgs");
+  }
+  const confirm = body?.confirm;
+  if (typeof confirm !== "string" || confirm.trim() === "" || !confirms(confirm, orgName)) {
+    return invalid();
+  }
+  if (!ctx.env.USER_DIRECTORY) return unavailable();
+  const stepUp = await stepUpHash(body?.stepUp);
+  if (!(await callUserDirectory(ctx.env, (d) => d.hasStepUp(ctx.userId, stepUp), { safeToRetry: true }))) {
+    return stepUpRequired();
+  }
+
+  const locked = await lockOrgs(ctx.env, [ctx.orgId]);
+  if (!locked) return busy();
+  try {
+    const refused = await gate(ctx, true);
+    if (refused) return refused;
+    let memberUserIds: string[] = [ctx.userId];
+    try {
+      const members = await listOrgMembers(ctx.apiKey, ctx.orgId);
+      memberUserIds = [...new Set([ctx.userId, ...members.map((m) => m.userId)])];
+    } catch {
+    }
+    try {
+      await deleteOrg(ctx.apiKey, ctx.orgId);
+    } catch (e) {
+      return upstream(e, "orgs");
+    }
+    await callUserDirectory(ctx.env, (d) => d.useStepUp(ctx.userId, stepUp), { safeToRetry: false }).catch(() => undefined);
+    const now = new Date().toISOString();
+    await callUserDirectory(
+      ctx.env,
+      (d) =>
+        d.removeOrganization(
+          {
+            id: ctx.orgId,
+            name: orgName,
+            external_id: null,
+            domains: [],
+            created_at: now,
+            updated_at: now
+          },
+          now
+        ),
+      { safeToRetry: false }
+    );
+    if (ctx.env.ORG_ROOMS) {
+      await callOrgRoom(ctx.env, ctx.orgId, (r) => r.purgeOrg(), { safeToRetry: false }).catch((e: unknown) =>
+        console.warn("auth/orgs/delete: purging OrgRoom failed", String(e))
+      );
+    }
+    if (ctx.env.ORG_PURGE) {
+      await ctx.env.ORG_PURGE.create({
+        id: `orgdel_${crypto.randomUUID().replace(/-/g, "")}`,
+        params: {
+          orgId: ctx.orgId,
+          memberUserIds,
+          requestedBy: ctx.userId
+        }
+      }).catch((e: unknown) => console.warn("auth/orgs/delete: starting ORG_PURGE failed", String(e)));
+    }
+    return json({ ok: true });
+  } finally {
+    await locked.release();
+  }
+};
+
+const listUserInvitations = async (env: Env, apiKey: string, userId: string): Promise<Response> => {
+  let user: WireProfile;
+  try {
+    user = await getUser(apiKey, userId);
+  } catch (e) {
+    return upstream(e, "invitations");
+  }
+  if (user.email_verified !== true) return json({ invitations: [] });
+  let all: WireInvitation[];
+  try {
+    all = await listInvitationsByEmail(apiKey, user.email);
+  } catch (e) {
+    return upstream(e, "invitations");
+  }
+  const now = Date.now();
+  const targetEmail = user.email.toLowerCase();
+  const pending = all.filter((i) => {
+    if (!i.organization_id || i.state !== "pending") return false;
+    if (i.email.toLowerCase() !== targetEmail) return false;
+    const expiresAt = Date.parse(i.expires_at);
+    return Number.isFinite(expiresAt) && expiresAt > now;
+  });
+  const orgIds = [...new Set(pending.map((i) => i.organization_id!))];
+  let knownNames: Record<string, string> = {};
+  if (env.USER_DIRECTORY && orgIds.length > 0) {
+    try {
+      knownNames = await callUserDirectory(env, (d) => d.orgNames(orgIds), { safeToRetry: true });
+    } catch {
+    }
+  }
+  const missingNames = orgIds.filter((id) => !knownNames[id]);
+  if (missingNames.length > 0) {
+    const fetched = await Promise.allSettled(missingNames.map((id) => getOrganization(apiKey, id)));
+    fetched.forEach((result, i) => {
+      if (result.status === "fulfilled" && result.value?.name) {
+        knownNames[missingNames[i]!] = result.value.name;
+      }
+    });
+  }
+  return json({
+    invitations: pending.map((i) => ({
+      id: i.id,
+      organizationId: i.organization_id!,
+      organizationName: knownNames[i.organization_id!] ?? i.organization_id!,
+      email: i.email,
+      role: i.role_slug ?? "member",
+      state: i.state,
+      expiresAt: i.expires_at,
+      createdAt: i.created_at
+    }))
+  });
+};
+
+const verifyCallableInvitation = async (
+  apiKey: string,
+  userId: string,
+  invitationId: string
+): Promise<{ invitation: WireInvitation & { organization_id: string }; user: WireProfile } | Response> => {
+  let invitation: WireInvitation | undefined;
+  let user: WireProfile;
+  try {
+    [invitation, user] = await Promise.all([getInvitation(apiKey, invitationId), getUser(apiKey, userId)]);
+  } catch (e) {
+    return upstream(e, "invitations");
+  }
+  if (!invitation || !invitation.organization_id) return notFound();
+  if (user.email_verified !== true || invitation.email.toLowerCase() !== user.email.toLowerCase()) {
+    return forbidden();
+  }
+  if (invitation.state !== "pending") return json({ error: "not_pending" }, 409);
+  const expiresAt = Date.parse(invitation.expires_at);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    return json({ error: "expired" }, 409);
+  }
+  return { invitation: invitation as WireInvitation & { organization_id: string }, user };
+};
+
+const acceptUserInvitation = async (
+  env: Env,
+  apiKey: string,
+  userId: string,
+  invitationId: string
+): Promise<Response> => {
+  const verified = await verifyCallableInvitation(apiKey, userId, invitationId);
+  if (verified instanceof Response) return verified;
+  const { invitation, user } = verified;
+  const orgId = invitation.organization_id;
+  const role = invitation.role_slug === "admin" ? "admin" : "member";
+  const locked = await lockOrgs(env, [orgId]);
+  if (!locked) return busy();
+  try {
+    let membership: Awaited<ReturnType<typeof ensureMembership>>;
+    try {
+      membership = await ensureMembership(apiKey, orgId, userId, role);
+    } catch (e) {
+      return upstream(e, "invitations");
+    }
+    await revokeInvitation(apiKey, invitation.id).catch((e: unknown) => {
+      if (!(e instanceof WorkOsAuthFailed && (e.status === 404 || e.status === 409))) {
+        console.warn("auth/invitations/accept: revoke invitation failed", String(e));
+      }
+    });
+    if (env.USER_DIRECTORY) {
+      await callUserDirectory(
+        env,
+        async (d) => {
+          await d.upsert(user);
+          await d.upsertMembership(membership);
+        },
+        { safeToRetry: false }
+      ).catch((e: unknown) => console.warn("auth/invitations/accept: directory update failed", String(e)));
+    }
+    if (env.ORG_ROOMS) {
+      await callOrgRoom(env, orgId, (r) => r.clearRevocation(userId), { safeToRetry: false }).catch((e: unknown) =>
+        console.warn("auth/invitations/accept: clearing revocation failed", String(e))
+      );
+    }
+    return json({ ok: true, organizationId: orgId, role });
+  } finally {
+    await locked.release();
+  }
+};
+
+const declineUserInvitation = async (apiKey: string, userId: string, invitationId: string): Promise<Response> => {
+  const verified = await verifyCallableInvitation(apiKey, userId, invitationId);
+  if (verified instanceof Response) return verified;
+  try {
+    await revokeInvitation(apiKey, verified.invitation.id);
+  } catch (e) {
+    return upstream(e, "invitations");
+  }
+  return json({ ok: true });
 };
 
 const listOrgInvitations: OrgHandler = async (ctx) => {

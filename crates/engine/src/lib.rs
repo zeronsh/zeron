@@ -163,6 +163,7 @@ pub struct EngineConfig {
     pub default_harness: HarnessId,
     pub org_id: Option<String>,
     pub workos_client_id: Option<String>,
+    pub idle_exit_secs: Option<u64>,
 }
 
 pub struct EngineCore {
@@ -189,6 +190,7 @@ pub struct EngineCore {
     pub plugins: plugins::Plugins,
     pub mcp_servers: Arc<mcp_servers::McpServers>,
     workspace_scope: WorkspaceScope,
+    device_room_org: std::sync::Mutex<Option<String>>,
     auth: std::sync::Mutex<Option<Auth>>,
     links: std::sync::Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     updater: std::sync::Mutex<Option<zeron_update::Updater>>,
@@ -229,9 +231,9 @@ impl EngineCore {
         default_harness: HarnessId,
         edge: Option<EdgeConfig>,
     ) -> Result<Self, EngineError> {
-        let data_dir = profile.device_root();
-        std::fs::create_dir_all(data_dir)?;
-        let lock = InstanceLock::acquire(data_dir)?;
+        let lock_dir = profile.store_root();
+        std::fs::create_dir_all(lock_dir)?;
+        let lock = InstanceLock::acquire(lock_dir)?;
         Self::assemble_with_profile_locked(profile, registry, default_harness, edge, lock)
     }
 
@@ -474,6 +476,7 @@ impl EngineCore {
             plugins,
             mcp_servers,
             workspace_scope: profile.scope(),
+            device_room_org: std::sync::Mutex::new(None),
             auth: std::sync::Mutex::new(None),
             links: std::sync::Mutex::new(None),
             updater: std::sync::Mutex::new(None),
@@ -500,6 +503,15 @@ impl EngineCore {
                 && commands.running() == 0
                 && !doc_host.as_ref().is_some_and(DocHost::has_waiting_commands)
         })
+    }
+
+    pub fn set_device_room_org(&self, org_id: Option<String>) {
+        *self
+            .device_room_org
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = org_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 
     pub fn set_auth(&self, auth: Auth) {
@@ -582,6 +594,11 @@ impl EngineCore {
         let auth = self.auth();
         let mut config =
             zeron_rpc::HostRelayConfig::new(edge_url, self.device_id.clone(), Arc::new(auth));
+        config.org_id = self
+            .device_room_org
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if runner::is_cloud_platform() {
             config.max_jitter = std::time::Duration::from_millis(100);
             config.on_connected = Some(Arc::new(|| wake_trace::mark(wake_trace::Stage::Relay)));
@@ -742,11 +759,15 @@ struct HeadlessRpc {
     doc_host: DocHost,
     stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
     data_dir: PathBuf,
+    activity: Arc<zeron_rpc::IpcActivity>,
 }
 
 #[async_trait]
 impl RpcService for HeadlessRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        if zeron_rpc::caller().is_local() {
+            self.activity.note_activity();
+        }
         if method == methods::QUIESCE_FOR_SLEEP {
             return RpcReply::value(&match self.doc_host.quiesce_for_sleep().await {
                 Ok(()) => {
@@ -841,6 +862,12 @@ impl Engine {
         }
         let mut auth_config = AuthConfig::new(config.edge_url.clone(), config.data_dir.clone());
         auth_config.workos_client_id = config.workos_client_id.clone();
+        auth_config.pinned_org_id = config
+            .org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if let Ok(base) = std::env::var("ZERON_WORKOS_API_BASE")
             && !base.trim().is_empty()
         {
@@ -903,7 +930,12 @@ impl Engine {
                         "captured synced session no longer exposes its user identity".into(),
                     ));
                 };
-                let Some(org_id) = state.org_id() else {
+                let pinned = config
+                    .org_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|org| !org.is_empty());
+                let Some(org_id) = pinned.or_else(|| state.org_id()) else {
                     return Ok(None);
                 };
                 Ok(Some(EngineProfile::synced(
@@ -962,6 +994,9 @@ impl Engine {
         let edge_enabled = match profile.scope() {
             WorkspaceScope::Local => false,
             WorkspaceScope::Synced => {
+                if !auth.is_runner() {
+                    auth.pin_runtime_org(profile.org_id());
+                }
                 let auth_probe = auth.clone();
                 tokio::spawn(async move {
                     let _ = auth_probe.access_token().await;
@@ -976,9 +1011,26 @@ impl Engine {
         if edge_enabled {
             zeron_sync::net_path::spawn_path_monitor();
         }
+        let device_room_org = match profile.scope() {
+            WorkspaceScope::Local => None,
+            WorkspaceScope::Synced => {
+                (!profile.org_id().trim().is_empty()).then(|| profile.org_id().to_string())
+            }
+            WorkspaceScope::Development => {
+                let has_dev_org = auth.is_runner()
+                    || config
+                        .edge_token
+                        .as_deref()
+                        .is_some_and(|token| token.contains('@'));
+                (has_dev_org && !profile.org_id().trim().is_empty())
+                    .then(|| profile.org_id().to_string())
+            }
+        };
         let device_id = load_or_create_device_id(profile.device_root())?;
         let edge = edge_enabled.then(|| {
-            EdgeConfig::new(config.edge_url.clone(), Arc::new(auth.clone())).with_device(device_id)
+            EdgeConfig::new(config.edge_url.clone(), Arc::new(auth.clone()))
+                .with_device(device_id)
+                .with_org(device_room_org.clone())
         });
 
         let preview_org = profile.org_id().to_string();
@@ -1002,6 +1054,7 @@ impl Engine {
                 edge.clone(),
             )?,
         };
+        core.set_device_room_org(device_room_org.clone());
         core.set_auth(auth.clone());
         core.registry
             .set_commit_credit(Arc::new(commit_credit::CommitCredit::open(
@@ -1163,6 +1216,7 @@ impl Engine {
         let host_relay = edge.as_ref().map(|edge| {
             let mut link_config =
                 zeron_rpc::LinkCacheConfig::new(edge.url.clone(), Arc::new(auth.clone()));
+            link_config.org_id = device_room_org.clone();
             let workspace_for_liveness = core.workspace.clone();
             link_config.liveness = Some(Arc::new(move |device_id: &str| {
                 workspace_for_liveness.peer_liveness(device_id)
@@ -1228,23 +1282,34 @@ impl Engine {
         let profile = profile
             .ok_or_else(|| EngineError::Other("synced workspace profile is not ready".into()))?;
 
-        let runtime = Self::assemble_runtime(&config, auth, profile).await?;
+        let runtime = Self::assemble_runtime(&config, auth, profile.clone()).await?;
         if let Some(updater) = runtime.core().updater() {
             updater.restart_when_superseded();
         }
 
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
+        let activity = Arc::new(zeron_rpc::IpcActivity::default());
         let service: Arc<dyn RpcService> = Arc::new(HeadlessRpc {
             inner: runtime.core().rpc_service(),
             doc_host: runtime.core().doc_host.clone(),
             stop_tx,
             data_dir: config.data_dir.clone(),
+            activity: activity.clone(),
         });
-        let server = serve_ipc(config.ipc_port, &config.data_dir, service).await?;
+        let (server, actual_port, token_dir, _tokens) = serve_ipc_with(
+            config.ipc_port,
+            profile.store_root(),
+            Some(&config.data_dir),
+            Some(activity.clone()),
+            service,
+        )
+        .await?;
+        let descriptor = build_descriptor(&profile, actual_port, &token_dir);
+        zeron_launch::write_descriptor_atomic(profile.store_root(), &descriptor)?;
         runtime
             .core()
             .sessions
-            .set_ipc_token_file(zeron_rpc::ipc_auth::agent_token_path(&config.data_dir));
+            .set_ipc_token_file(zeron_rpc::ipc_auth::agent_token_path(&token_dir));
         if let Err(err) = runtime
             .core()
             .sessions
@@ -1253,13 +1318,14 @@ impl Engine {
         {
             tracing::warn!(error = %err, "agent MCP endpoint not served; agents get `zeron mcp`");
         }
-        runtime.core().sessions.set_ipc_port(config.ipc_port);
-        update_trial::prove_and_commit(runtime.core(), &config);
+        runtime.core().sessions.set_ipc_port(actual_port);
+        update_trial::prove_and_commit(runtime.core(), &config, actual_port, &token_dir);
         wake_update::start(runtime.core());
         let corruption_watch = watch_store_corruption(
             runtime.core().doc_host.store().path().to_path_buf(),
             runner::session().is_some(),
         );
+        let idle_exit_secs = effective_idle_exit_secs(&config);
 
         tokio::select! {
             result = shutdown_signal() => {
@@ -1271,6 +1337,19 @@ impl Engine {
                     tracing::info!("headless shutdown requested over IPC");
                 }
             }
+            () = wait_for_idle_exit(
+                idle_exit_secs.unwrap_or(1),
+                activity.clone(),
+                || {
+                    runtime.core().sessions.active_count() == 0
+                        && !runtime.core().terminals.any_open()
+                },
+            ), if idle_exit_secs.is_some() => {
+                tracing::info!(
+                    secs = idle_exit_secs.unwrap_or_default(),
+                    "headless engine idle timeout reached; shutting down"
+                );
+            }
             _ = wait_for_signed_out(&mut auth_state), if workspace_scope == WorkspaceScope::Synced => {
                 runtime.disconnect_edge();
                 tracing::info!("headless authentication revoked; stopping synced runtime");
@@ -1280,12 +1359,14 @@ impl Engine {
         tracing::info!("shutting down");
         corruption_watch.abort();
         server.abort();
+        zeron_launch::remove_descriptor(profile.store_root());
         runtime
             .core()
             .auth()
             .quiesce_refresh(std::time::Duration::from_secs(10))
             .await;
         runtime.shutdown().await;
+        drop(runtime);
         Ok(())
     }
 }
@@ -1340,17 +1421,112 @@ async fn shutdown_signal() -> std::io::Result<()> {
     }
 }
 
+pub(crate) fn effective_idle_exit_secs(config: &EngineConfig) -> Option<u64> {
+    config
+        .idle_exit_secs
+        .or_else(|| {
+            std::env::var("ZERON_IDLE_EXIT_SECS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+        })
+        .filter(|&secs| secs > 0)
+}
+
+pub(crate) async fn wait_for_idle_exit(
+    idle_exit_secs: u64,
+    activity: Arc<zeron_rpc::IpcActivity>,
+    is_idle: impl Fn() -> bool,
+) {
+    let limit = std::time::Duration::from_secs(idle_exit_secs);
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_epoch = activity.epoch();
+    let mut idle_since: Option<tokio::time::Instant> = None;
+    loop {
+        tick.tick().await;
+        let epoch = activity.epoch();
+        if epoch != last_epoch {
+            last_epoch = epoch;
+            idle_since = None;
+        }
+        if activity.active_clients() > 0 || !is_idle() {
+            idle_since = None;
+            continue;
+        }
+        let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+        if since.elapsed() >= limit {
+            return;
+        }
+    }
+}
+
+pub(crate) fn build_descriptor(
+    profile: &EngineProfile,
+    port: u16,
+    token_dir: &Path,
+) -> zeron_launch::EngineDescriptor {
+    let scope = match profile.scope() {
+        WorkspaceScope::Local => "local",
+        WorkspaceScope::Synced => "synced",
+        WorkspaceScope::Development => "development",
+    };
+    zeron_launch::EngineDescriptor {
+        pid: std::process::id(),
+        port,
+        build_id: Some(crate::build_id().to_owned()),
+        org_id: (profile.scope() != WorkspaceScope::Local).then(|| profile.org_id().to_string()),
+        user_id: Some(profile.user_id().to_string()),
+        scope: scope.to_string(),
+        ipc_token_file: zeron_rpc::ipc_auth::token_path(token_dir),
+        started_at_ms: crate::now_ms(),
+    }
+}
+
 pub async fn serve_ipc(
     port: u16,
-    data_dir: &Path,
+    token_dir: &Path,
     service: std::sync::Arc<dyn zeron_rpc::RpcService>,
-) -> std::io::Result<tokio::task::JoinHandle<()>> {
-    let tokens = zeron_rpc::ipc_auth::issue_tokens(data_dir)?;
+) -> std::io::Result<(tokio::task::JoinHandle<()>, u16, PathBuf)> {
+    serve_ipc_with(port, token_dir, None, None, service)
+        .await
+        .map(|(handle, actual_port, dir, _)| (handle, actual_port, dir))
+}
+
+pub(crate) async fn serve_ipc_with(
+    port: u16,
+    token_dir: &Path,
+    mirror_dir: Option<&Path>,
+    activity: Option<Arc<zeron_rpc::IpcActivity>>,
+    service: std::sync::Arc<dyn zeron_rpc::RpcService>,
+) -> std::io::Result<(
+    tokio::task::JoinHandle<()>,
+    u16,
+    PathBuf,
+    zeron_rpc::ipc_auth::IpcTokens,
+)> {
+    std::fs::create_dir_all(token_dir)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    tracing::info!(port, "IPC server listening");
-    Ok(tokio::spawn(zeron_rpc::serve_ws_listener_scoped(
-        listener, service, tokens,
-    )))
+    let actual_port = listener.local_addr()?.port();
+    let tokens = zeron_rpc::ipc_auth::issue_tokens(token_dir)?;
+    if port != 0
+        && let Some(mirror) = mirror_dir
+        && mirror != token_dir
+        && !zeron_launch::data_dir_held(mirror)
+    {
+        zeron_rpc::ipc_auth::write_token(&zeron_rpc::ipc_auth::token_path(mirror), &tokens.full)?;
+        zeron_rpc::ipc_auth::write_token(
+            &zeron_rpc::ipc_auth::agent_token_path(mirror),
+            &tokens.agent,
+        )?;
+    }
+    tracing::info!(port = actual_port, token_dir = %token_dir.display(), "IPC server listening");
+    let handle = tokio::spawn(zeron_rpc::serve_ws_listener_scoped_tracked(
+        listener,
+        service,
+        tokens.clone(),
+        activity,
+    ));
+    Ok((handle, actual_port, token_dir.to_path_buf(), tokens))
 }
 
 pub async fn terminal_sign_in(auth: &Auth) -> Result<(), EngineError> {

@@ -3014,6 +3014,7 @@ impl AuthRpc {
                 | methods::ACCESS_TOKEN
                 | methods::STEP_UP
                 | methods::DELETE_ACCOUNT
+                | methods::DELETE_ORG
                 | methods::LIST_ORGS
                 | methods::CREATE_ORG
                 | methods::SELECT_ORG
@@ -3074,6 +3075,23 @@ impl RpcService for AuthRpc {
                         }
                         RpcReply::value(&reply)
                     }
+                }
+            }
+            methods::DELETE_ORG => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct P {
+                    organization_id: String,
+                    confirm: String,
+                }
+                let p: P = parse_params(params)?;
+                match self.auth.delete_org(&p.organization_id, &p.confirm).await {
+                    Ok(()) => RpcReply::value(&serde_json::json!({ "ok": true })),
+                    Err(error) => RpcReply::value(&serde_json::json!({
+                        "ok": false,
+                        "error": error.code(),
+                        "message": error.to_string(),
+                    })),
                 }
             }
             methods::SIGN_IN_HEADLESS => {

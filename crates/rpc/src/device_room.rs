@@ -171,6 +171,21 @@ pub fn device_room_ws_url(
     format!("{ws_base}/device/{device_id}/ws?role={role}{conn}&token={token}")
 }
 
+pub fn device_room_ws_url_for_org(
+    edge_url: &str,
+    device_id: &str,
+    role: &str,
+    conn_id: Option<&str>,
+    token: &str,
+    org_id: Option<&str>,
+) -> String {
+    let mut url = device_room_ws_url(edge_url, device_id, role, conn_id, token);
+    if org_id.map(str::trim).is_some_and(|org| !org.is_empty()) {
+        url.push_str("&scope=org");
+    }
+    url
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TokenError {
     #[error("signed out")]
@@ -220,6 +235,7 @@ pub type NudgeHandler = Arc<dyn Fn(String) -> bool + Send + Sync>;
 pub struct HostRelayConfig {
     pub edge_url: String,
     pub device_id: String,
+    pub org_id: Option<String>,
     pub token: Arc<dyn TokenSource>,
     pub retry: Duration,
     pub max_jitter: Duration,
@@ -235,6 +251,7 @@ impl HostRelayConfig {
         Self {
             edge_url: edge_url.into(),
             device_id: device_id.into(),
+            org_id: None,
             token,
             retry: Duration::from_secs(5),
             max_jitter: Duration::from_secs(2),
@@ -285,12 +302,13 @@ impl HostRelay {
             loop {
                 match config.token.token().await {
                     Ok(token) => {
-                        let url = device_room_ws_url(
+                        let url = device_room_ws_url_for_org(
                             &config.edge_url,
                             &config.device_id,
                             "host",
                             None,
                             &token,
+                            config.org_id.as_deref(),
                         );
                         let url = format!("{url}&nudgeAck=1");
                         let started = tokio::time::Instant::now();
@@ -756,6 +774,7 @@ pub type PeerLivenessProbe = Arc<dyn Fn(&str) -> PeerLiveness + Send + Sync>;
 
 pub struct LinkCacheConfig {
     pub edge_url: String,
+    pub org_id: Option<String>,
     pub token: Arc<dyn TokenSource>,
     pub cooldown_base: Duration,
     pub cooldown_max: Duration,
@@ -792,6 +811,7 @@ impl LinkCacheConfig {
     pub fn new(edge_url: impl Into<String>, token: Arc<dyn TokenSource>) -> Self {
         Self {
             edge_url: edge_url.into(),
+            org_id: None,
             token,
             cooldown_base: Duration::from_secs(5),
             cooldown_max: Duration::from_secs(60),
@@ -1048,12 +1068,13 @@ impl LinkCache {
             .await
             .map_err(|e| RpcError::Transport(e.to_string()))?;
         let conn_id = uuid::Uuid::new_v4().to_string();
-        let mut url = device_room_ws_url(
+        let mut url = device_room_ws_url_for_org(
             &self.config.edge_url,
             device_id,
             "client",
             Some(&conn_id),
             &token,
+            self.config.org_id.as_deref(),
         );
         let mut proved = false;
         if let Some(prove) = &self.config.caller_proof {
@@ -1421,5 +1442,17 @@ mod tests {
         );
         let host = device_room_ws_url("http://localhost:26640", "d", "host", None, "t");
         assert_eq!(host, "ws://localhost:26640/device/d/ws?role=host&token=t");
+        assert_eq!(
+            device_room_ws_url_for_org("https://edge.example", "dev-1", "host", None, "tok", Some("org_1")),
+            "wss://edge.example/device/dev-1/ws?role=host&token=tok&scope=org"
+        );
+        assert_eq!(
+            device_room_ws_url_for_org("https://edge.example", "dev-1", "host", None, "tok", None),
+            "wss://edge.example/device/dev-1/ws?role=host&token=tok"
+        );
+        assert_eq!(
+            device_room_ws_url_for_org("https://edge.example", "dev-1", "host", None, "tok", Some("  ")),
+            "wss://edge.example/device/dev-1/ws?role=host&token=tok"
+        );
     }
 }

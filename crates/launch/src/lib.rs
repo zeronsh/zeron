@@ -1,6 +1,10 @@
 use std::ffi::OsString;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
 
 pub const ENGINE_SUBCOMMAND: &str = "engine";
 
@@ -13,6 +17,9 @@ pub const ENGINE_EXECUTABLES: &[&str] = &["zeron-engine"];
 
 pub const MANAGED_ENV: &str = "ZERON_MANAGED_ENGINE";
 pub const APP_ENV: &str = "ZERON_APP";
+pub const DESCRIPTOR_FILE: &str = "engine.json";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 static FULL_APP_ENGINE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -59,7 +66,7 @@ pub fn app_path(app_exe: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchConfig {
     pub data_dir: PathBuf,
     pub ipc_port: u16,
@@ -67,6 +74,7 @@ pub struct LaunchConfig {
     pub workos_client_id: Option<String>,
     pub edge_token: Option<String>,
     pub org_id: Option<String>,
+    pub idle_exit_secs: Option<u64>,
 }
 
 pub fn launch(config: &LaunchConfig, app_exe: &Path) -> std::io::Result<Child> {
@@ -88,7 +96,158 @@ pub fn launch(config: &LaunchConfig, app_exe: &Path) -> std::io::Result<Child> {
     if let Some(org) = &config.org_id {
         command.env("ZERON_ORG_ID", org);
     }
+    match config.idle_exit_secs {
+        Some(secs) => command.env("ZERON_IDLE_EXIT_SECS", secs.to_string()),
+        None => command.env_remove("ZERON_IDLE_EXIT_SECS"),
+    };
     spawn_detached(&mut command)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineDescriptor {
+    pub pid: u32,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    pub scope: String,
+    pub ipc_token_file: PathBuf,
+    pub started_at_ms: i64,
+}
+
+pub fn sanitize_path_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn local_profile_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("profiles").join("local")
+}
+
+pub fn synced_profile_root(data_dir: &Path, org_id: &str, user_id: &str) -> PathBuf {
+    data_dir
+        .join("orgs")
+        .join(sanitize_path_id(org_id))
+        .join(sanitize_path_id(user_id))
+}
+
+pub fn descriptor_path(profile_root: &Path) -> PathBuf {
+    profile_root.join(DESCRIPTOR_FILE)
+}
+
+pub fn read_descriptor(profile_root: &Path) -> Option<EngineDescriptor> {
+    let raw = std::fs::read(descriptor_path(profile_root)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub fn write_descriptor_atomic(
+    profile_root: &Path,
+    desc: &EngineDescriptor,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(profile_root)?;
+    let mut bytes = serde_json::to_vec_pretty(desc).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = profile_root.join(format!(
+        ".{DESCRIPTOR_FILE}.tmp-{}-{seq}",
+        std::process::id()
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, descriptor_path(profile_root))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+pub fn remove_descriptor(profile_root: &Path) {
+    let _ = std::fs::remove_file(descriptor_path(profile_root));
+}
+
+pub fn profile_held(profile_root: &Path) -> bool {
+    let Ok(lock) = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(profile_root.join("engine.lock"))
+    else {
+        return false;
+    };
+    matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+pub fn list_active_descriptors(data_dir: &Path) -> Vec<EngineDescriptor> {
+    let mut out = Vec::new();
+    for root in candidate_profile_roots(data_dir) {
+        if profile_held(&root)
+            && let Some(desc) = read_descriptor(&root)
+        {
+            out.push(desc);
+        }
+    }
+    out.sort_by(|a, b| {
+        a.started_at_ms
+            .cmp(&b.started_at_ms)
+            .then_with(|| a.scope.cmp(&b.scope))
+            .then_with(|| a.org_id.cmp(&b.org_id))
+            .then_with(|| a.user_id.cmp(&b.user_id))
+            .then_with(|| a.port.cmp(&b.port))
+    });
+    out
+}
+
+pub fn any_profile_held(data_dir: &Path) -> Option<PathBuf> {
+    candidate_profile_roots(data_dir)
+        .into_iter()
+        .find(|root| profile_held(root))
+}
+
+fn candidate_profile_roots(data_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let local = local_profile_root(data_dir);
+    if local.is_dir() {
+        roots.push(local);
+    }
+    let orgs_dir = data_dir.join("orgs");
+    if let Ok(orgs) = std::fs::read_dir(&orgs_dir) {
+        for org_entry in orgs.flatten() {
+            let org_path = org_entry.path();
+            if !org_path.is_dir() {
+                continue;
+            }
+            if let Ok(users) = std::fs::read_dir(&org_path) {
+                for user_entry in users.flatten() {
+                    let user_path = user_entry.path();
+                    if user_path.is_dir() {
+                        roots.push(user_path);
+                    }
+                }
+            }
+        }
+    }
+    roots
 }
 
 pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
@@ -130,14 +289,7 @@ pub fn spawn_detached(command: &mut Command) -> std::io::Result<Child> {
 }
 
 pub fn data_dir_held(data_dir: &Path) -> bool {
-    let Ok(lock) = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .open(data_dir.join("engine.lock"))
-    else {
-        return false;
-    };
-    matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    profile_held(data_dir)
 }
 
 pub fn reap(mut child: Child) {
@@ -267,5 +419,83 @@ mod tests {
         let app = dir.path().join("zeron");
         let error = exec_helper(&app, [OsString::from("headless")]);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn engine_descriptor_serializes_camel_case_and_lists_only_held_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = local_profile_root(dir.path());
+        let org_a = synced_profile_root(dir.path(), "org/a", "user@a.com");
+        let stale = synced_profile_root(dir.path(), "org_stale", "user_stale");
+
+        assert_eq!(org_a, dir.path().join("orgs/org_a/user_a_com"));
+
+        let desc_local = EngineDescriptor {
+            pid: 101,
+            port: 27654,
+            build_id: None,
+            org_id: None,
+            user_id: Some("local-u".into()),
+            scope: "local".into(),
+            ipc_token_file: local.join("ipc-token"),
+            started_at_ms: 1000,
+        };
+        let encoded = serde_json::to_value(&desc_local).unwrap();
+        assert_eq!(encoded["pid"], 101);
+        assert_eq!(encoded["port"], 27654);
+        assert_eq!(encoded["scope"], "local");
+        assert_eq!(encoded["userId"], "local-u");
+        assert_eq!(encoded["startedAtMs"], 1000);
+        assert!(encoded.get("buildId").is_none());
+        assert!(encoded.get("orgId").is_none());
+
+        let desc_a = EngineDescriptor {
+            pid: 102,
+            port: 41001,
+            build_id: Some("abc.1".into()),
+            org_id: Some("org/a".into()),
+            user_id: Some("user@a.com".into()),
+            scope: "synced".into(),
+            ipc_token_file: org_a.join("ipc-token"),
+            started_at_ms: 2000,
+        };
+        let desc_stale = EngineDescriptor {
+            pid: 103,
+            port: 41002,
+            build_id: None,
+            org_id: Some("org_stale".into()),
+            user_id: Some("user_stale".into()),
+            scope: "synced".into(),
+            ipc_token_file: stale.join("ipc-token"),
+            started_at_ms: 3000,
+        };
+
+        write_descriptor_atomic(&local, &desc_local).unwrap();
+        write_descriptor_atomic(&org_a, &desc_a).unwrap();
+        write_descriptor_atomic(&stale, &desc_stale).unwrap();
+
+        assert_eq!(read_descriptor(&org_a), Some(desc_a.clone()));
+        assert!(!profile_held(&local));
+        assert!(list_active_descriptors(dir.path()).is_empty());
+
+        let lock_local = std::fs::File::create(local.join("engine.lock")).unwrap();
+        lock_local.try_lock().unwrap();
+        let lock_a = std::fs::File::create(org_a.join("engine.lock")).unwrap();
+        lock_a.try_lock().unwrap();
+        let _unlocked_stale = std::fs::File::create(stale.join("engine.lock")).unwrap();
+
+        assert!(profile_held(&local));
+        assert!(profile_held(&org_a));
+        assert!(!profile_held(&stale));
+
+        let active = list_active_descriptors(dir.path());
+        assert_eq!(active, vec![desc_local, desc_a.clone()]);
+
+        remove_descriptor(&local);
+        assert_eq!(read_descriptor(&local), None);
+        assert_eq!(list_active_descriptors(dir.path()), vec![desc_a]);
+
+        drop(lock_a);
+        assert!(list_active_descriptors(dir.path()).is_empty());
     }
 }

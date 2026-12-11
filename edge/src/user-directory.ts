@@ -10,6 +10,7 @@ import { adminAuthorized } from "./cloud/billing";
 import { foldUsername } from "./username";
 import { deleteUserBlobs } from "./user-images";
 import { ensureAccountPurge } from "./account-purge";
+import { orgRoomStub } from "./org-room";
 
 export const USER_DIRECTORY_NAME = "users1";
 
@@ -18,6 +19,7 @@ const LEADING_BADGE = "maintainer";
 const NEXT_USER_NUMBER = "(SELECT COALESCE(MAX(user_number), 0) + 1 FROM users)";
 
 export const ORG_CLAIM_STALE_MS = 5 * 60_000;
+export const MAX_CREATED_ORGS_PER_USER = 10;
 
 export const INVITES_PER_HOUR = 20;
 export const INVITES_PER_DAY = 50;
@@ -111,7 +113,19 @@ export interface WorkOsMembership {
   readonly updated_at: string;
 }
 
-export type OrgCreationClaim = { readonly claimId: string } | { readonly organizationId: string | null };
+export type OrgCreationClaim =
+  | { readonly claimId: string }
+  | { readonly error: "org_limit"; readonly limit: number }
+  | { readonly error: "busy" };
+
+export interface OrgMembershipStatus {
+  readonly orgKnown: boolean;
+  readonly orgDeleted: boolean;
+  readonly memberRole: string | null;
+  readonly memberStatus: string | null;
+  readonly memberDeleted: boolean;
+  readonly anyMembersRecorded: boolean;
+}
 
 export interface OrganizationMember {
   readonly membershipId: string;
@@ -241,8 +255,35 @@ export class UserDirectory extends DurableObject<Env> {
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS organization_memberships (
       membership_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, user_id TEXT NOT NULL, role TEXT, status TEXT NOT NULL,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, recorded_at INTEGER NOT NULL)`);
-    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS org_creations (
-      user_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL, claimed_at INTEGER NOT NULL, org_id TEXT, created_at INTEGER)`);
+    this.ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS org_memberships_org_user ON organization_memberships(org_id, user_id)"
+    );
+    this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS org_creation_claims (
+      user_id TEXT PRIMARY KEY, claim_id TEXT NOT NULL, claimed_at INTEGER NOT NULL)`);
+    const orgCreationsCols = [...this.ctx.storage.sql.exec("SELECT name, pk FROM pragma_table_info('org_creations')")];
+    if (orgCreationsCols.length === 0) {
+      this.ctx.storage.sql.exec(`CREATE TABLE org_creations (
+        org_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, claim_id TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS org_creations_user ON org_creations(user_id, created_at)");
+    } else if (orgCreationsCols.some((c) => c.name === "user_id" && c.pk === 1)) {
+      this.ctx.storage.transactionSync(() => {
+        this.ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO org_creation_claims (user_id, claim_id, claimed_at)
+           SELECT user_id, claim_id, claimed_at FROM org_creations WHERE org_id IS NULL`
+        );
+        this.ctx.storage.sql.exec(`CREATE TABLE org_creations_v2 (
+          org_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, claim_id TEXT NOT NULL, created_at INTEGER NOT NULL)`);
+        this.ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO org_creations_v2 (org_id, user_id, claim_id, created_at)
+           SELECT org_id, user_id, claim_id, COALESCE(created_at, claimed_at) FROM org_creations WHERE org_id IS NOT NULL`
+        );
+        this.ctx.storage.sql.exec("DROP TABLE org_creations");
+        this.ctx.storage.sql.exec("ALTER TABLE org_creations_v2 RENAME TO org_creations");
+        this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS org_creations_user ON org_creations(user_id, created_at)");
+      });
+    } else {
+      this.ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS org_creations_user ON org_creations(user_id, created_at)");
+    }
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS invite_quota (
       user_id TEXT PRIMARY KEY, window_start INTEGER NOT NULL, sent INTEGER NOT NULL)`);
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS onboarding_done (
@@ -721,13 +762,36 @@ export class UserDirectory extends DurableObject<Env> {
   claimOrgCreation(userId: string): OrgCreationClaim {
     return this.ctx.storage.transactionSync((): OrgCreationClaim => {
       const now = Date.now();
-      const [row] = this.ctx.storage.sql.exec("SELECT org_id, claimed_at FROM org_creations WHERE user_id = ?", userId).toArray();
-      if (row && (row.org_id !== null || now - (row.claimed_at as number) < ORG_CLAIM_STALE_MS)) {
-        return { organizationId: row.org_id as string | null };
+      const [inFlight] = this.ctx.storage.sql
+        .exec("SELECT claim_id, claimed_at FROM org_creation_claims WHERE user_id = ?", userId)
+        .toArray();
+      if (inFlight && now - (inFlight.claimed_at as number) < ORG_CLAIM_STALE_MS) {
+        return { error: "busy" };
+      }
+      const createdCount = this.ctx.storage.sql
+        .exec(
+          `SELECT COUNT(*) AS n
+           FROM org_creations c
+           LEFT JOIN organizations o ON o.org_id = c.org_id
+           WHERE c.user_id = ?
+             AND o.deleted_at IS NULL
+             AND NOT EXISTS (
+               SELECT 1 FROM organization_memberships m
+               WHERE m.org_id = c.org_id AND m.user_id = c.user_id AND m.deleted_at IS NOT NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM organization_memberships m2
+                   WHERE m2.org_id = c.org_id AND m2.user_id = c.user_id AND m2.deleted_at IS NULL
+                 )
+             )`,
+          userId
+        )
+        .one().n as number;
+      if (createdCount >= MAX_CREATED_ORGS_PER_USER) {
+        return { error: "org_limit", limit: MAX_CREATED_ORGS_PER_USER };
       }
       const claimId = crypto.randomUUID();
       this.ctx.storage.sql.exec(
-        `INSERT INTO org_creations (user_id, claim_id, claimed_at) VALUES (?, ?, ?)
+        `INSERT INTO org_creation_claims (user_id, claim_id, claimed_at) VALUES (?, ?, ?)
          ON CONFLICT (user_id) DO UPDATE SET claim_id = excluded.claim_id, claimed_at = excluded.claimed_at`,
         userId,
         claimId,
@@ -738,17 +802,27 @@ export class UserDirectory extends DurableObject<Env> {
   }
 
   finishOrgCreation(userId: string, claimId: string, orgId: string): void {
-    this.ctx.storage.sql.exec(
-      "UPDATE org_creations SET org_id = ?, created_at = ? WHERE user_id = ? AND claim_id = ? AND org_id IS NULL",
-      orgId,
-      Date.now(),
-      userId,
-      claimId
-    );
+    this.ctx.storage.transactionSync(() => {
+      const released = this.ctx.storage.sql
+        .exec(
+          "DELETE FROM org_creation_claims WHERE user_id = ? AND claim_id = ? RETURNING claim_id",
+          userId,
+          claimId
+        )
+        .toArray();
+      if (released.length === 0) return;
+      this.ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO org_creations (org_id, user_id, claim_id, created_at) VALUES (?, ?, ?, ?)",
+        orgId,
+        userId,
+        claimId,
+        Date.now()
+      );
+    });
   }
 
   releaseOrgCreation(userId: string, claimId: string): void {
-    this.ctx.storage.sql.exec("DELETE FROM org_creations WHERE user_id = ? AND claim_id = ? AND org_id IS NULL", userId, claimId);
+    this.ctx.storage.sql.exec("DELETE FROM org_creation_claims WHERE user_id = ? AND claim_id = ?", userId, claimId);
   }
 
   takeInviteQuota(userId: string, count: number): boolean {
@@ -1011,9 +1085,13 @@ export class UserDirectory extends DurableObject<Env> {
     }
     return [
       ...this.ctx.storage.sql.exec(
-        `SELECT u.*, n.username, c.org_id AS created_org_id FROM users u
+        `SELECT u.*, n.username,
+          (SELECT c.org_id FROM org_creations c
+           LEFT JOIN organizations o ON o.org_id = c.org_id
+           WHERE c.user_id = u.user_id AND o.deleted_at IS NULL
+           ORDER BY c.created_at ASC, c.org_id ASC LIMIT 1) AS created_org_id
+         FROM users u
          LEFT JOIN usernames n ON n.user_id = u.user_id AND n.retired_at IS NULL
-         LEFT JOIN org_creations c ON c.user_id = u.user_id
          ORDER BY u.created_at`
       )
     ].map((row) => {
@@ -1155,6 +1233,50 @@ export class UserDirectory extends DurableObject<Env> {
         members: held
       };
     });
+  }
+
+  orgMembershipStatus(orgId: string, userId: string): OrgMembershipStatus {
+    const [org] = this.ctx.storage.sql
+      .exec("SELECT deleted_at FROM organizations WHERE org_id = ?", orgId)
+      .toArray();
+    const [anyMember] = this.ctx.storage.sql
+      .exec("SELECT 1 AS ok FROM organization_memberships WHERE org_id = ? LIMIT 1", orgId)
+      .toArray();
+    const [member] = this.ctx.storage.sql
+      .exec(
+        `SELECT role, status, deleted_at FROM organization_memberships
+         WHERE org_id = ? AND user_id = ?
+         ORDER BY (deleted_at IS NOT NULL) ASC, updated_at DESC, recorded_at DESC
+         LIMIT 1`,
+        orgId,
+        userId
+      )
+      .toArray();
+    return {
+      orgKnown: org !== undefined,
+      orgDeleted: org !== undefined && org.deleted_at !== null,
+      memberRole: (member?.role as string | null | undefined) ?? null,
+      memberStatus: (member?.status as string | null | undefined) ?? null,
+      memberDeleted: member !== undefined && member.deleted_at !== null,
+      anyMembersRecorded: anyMember !== undefined
+    };
+  }
+
+  orgNames(orgIds: readonly string[]): Record<string, string> {
+    const names: Record<string, string> = {};
+    for (const orgId of new Set(orgIds)) {
+      const [row] = this.ctx.storage.sql
+        .exec("SELECT name FROM organizations WHERE org_id = ? AND deleted_at IS NULL AND name IS NOT NULL", orgId)
+        .toArray();
+      if (row?.name) names[orgId] = row.name as string;
+    }
+    return names;
+  }
+
+  orgMemberIds(orgId: string): string[] {
+    return [
+      ...this.ctx.storage.sql.exec("SELECT DISTINCT user_id FROM organization_memberships WHERE org_id = ?", orgId)
+    ].map((row) => row.user_id as string);
   }
 }
 
@@ -1567,20 +1689,36 @@ export const handleUserDirectoryRoute = async (
     case "organization.deleted": {
       const org = parseOrganization(event.data);
       if (!org) return jsonError(400, "bad_request", "Event data must be a WorkOS organization.");
-      return apply(() =>
-        event.event === "organization.deleted" ? directory.removeOrganization(org, deletedAt) : directory.upsertOrganization(org)
-      );
+      return apply(async () => {
+        if (event.event === "organization.deleted") {
+          await directory.removeOrganization(org, deletedAt);
+          await orgRoomStub(env, org.id)?.purgeOrg();
+          return;
+        }
+        return directory.upsertOrganization(org);
+      });
     }
     case "organization_membership.created":
     case "organization_membership.updated":
     case "organization_membership.deleted": {
       const membership = parseMembership(event.data);
       if (!membership) return jsonError(400, "bad_request", "Event data must be a WorkOS organization membership.");
-      return apply(() =>
-        event.event === "organization_membership.deleted"
-          ? directory.removeMembership(membership, deletedAt)
-          : directory.upsertMembership(membership)
-      );
+      return apply(async () => {
+        if (event.event === "organization_membership.deleted") {
+          await directory.removeMembership(membership, deletedAt);
+          await orgRoomStub(env, membership.organization_id)?.onMemberRevoked(membership.user_id);
+          return;
+        }
+        const applied = await directory.upsertMembership(membership);
+        if (applied) {
+          if (membership.status === "active") {
+            await orgRoomStub(env, membership.organization_id)?.clearRevocation(membership.user_id);
+          } else {
+            await orgRoomStub(env, membership.organization_id)?.onMemberRevoked(membership.user_id);
+          }
+        }
+        return applied;
+      });
     }
     default:
       return json({ received: true });

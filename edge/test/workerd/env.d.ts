@@ -10,11 +10,13 @@ declare module "cloudflare:test" {
     CLOUD_ACCOUNTS: DurableObjectNamespace<import("../../src/cloud/cloud-account").CloudAccount>;
     CLOUD_INDEX: DurableObjectNamespace<import("../../src/cloud/cloud-index").CloudIndex>;
     USER_DIRECTORY?: DurableObjectNamespace<import("../../src/user-directory").UserDirectory>;
+    ORG_ROOMS: DurableObjectNamespace<import("../../src/org-room").OrgRoom>;
     CLOUD_PROVISION: Workflow;
     CLOUD_WAKE: Workflow;
     CLOUD_SLEEP: Workflow;
     CLOUD_DELETE: Workflow;
     ACCOUNT_PURGE: Workflow;
+    ORG_PURGE: Workflow;
     VAULT: { calls(): Promise<{ method: string; args: unknown[] }[]> };
     BLOBS: R2Bucket;
     RELEASES: R2Bucket;

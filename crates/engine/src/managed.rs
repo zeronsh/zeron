@@ -24,6 +24,7 @@ pub fn launch(config: &EngineConfig, app_exe: &Path) -> std::io::Result<Child> {
             workos_client_id: config.workos_client_id.clone(),
             edge_token: config.edge_token.clone(),
             org_id: config.org_id.clone(),
+            idle_exit_secs: config.idle_exit_secs,
         },
         app_exe,
     )
@@ -35,6 +36,7 @@ struct ManagedRpc {
     data_dir: PathBuf,
     runtime: Arc<tokio::sync::Mutex<Option<crate::EngineRuntime>>>,
     quit: crate::keep_running::QuitWhenIdle,
+    activity: Arc<zeron_rpc::IpcActivity>,
 }
 
 impl ManagedRpc {
@@ -59,11 +61,13 @@ impl ManagedRpc {
 impl RpcService for ManagedRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         use crate::keep_running as keep;
-        if zeron_rpc::caller().is_local()
-            && !matches!(method, methods::APP_QUITTING | methods::QUIT_CHECK)
-            && self.quit.disarm()
-        {
-            tracing::info!(method, "the app is back: the engine keeps running");
+        if zeron_rpc::caller().is_local() {
+            self.activity.note_activity();
+            if !matches!(method, methods::APP_QUITTING | methods::QUIT_CHECK)
+                && self.quit.disarm()
+            {
+                tracing::info!(method, "the app is back: the engine keeps running");
+            }
         }
         match method {
             methods::STOP_ENGINE => {
@@ -144,7 +148,8 @@ async fn stop_after_quit(
     .await;
 }
 
-async fn acquire_lock(data_dir: &Path) -> anyhow::Result<InstanceLock> {
+pub(crate) async fn acquire_lock(data_dir: &Path) -> anyhow::Result<InstanceLock> {
+    std::fs::create_dir_all(data_dir)?;
     let deadline = std::time::Instant::now() + HANDOFF;
     loop {
         match InstanceLock::acquire(data_dir) {
@@ -1285,30 +1290,58 @@ impl Engine {
         tracing::info!(data_dir = %config.data_dir.display(), port = config.ipc_port, "background engine starting");
         std::fs::create_dir_all(&config.data_dir)?;
         crate::update_trial::boot(&config.data_dir)?;
-        let lock = acquire_lock(&config.data_dir).await?;
         desktop_notify::enable();
         crate::sessions::expect_ipc_port(true);
 
         let mut engine = deferred::DeferredEngine::prepare(&config).await?;
+        let initial_profile = engine.initial_profile().cloned();
+        let (lock, token_dir, mirror_dir) = match initial_profile.as_ref() {
+            Some(profile) => {
+                let store_root = profile.store_root().to_path_buf();
+                let lock = acquire_lock(&store_root).await?;
+                (Some(lock), store_root, Some(config.data_dir.clone()))
+            }
+            None => (None, config.data_dir.clone(), None),
+        };
         let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel();
         let quit = crate::keep_running::QuitWhenIdle::default();
+        let activity = Arc::new(zeron_rpc::IpcActivity::default());
         let service: Arc<dyn RpcService> = Arc::new(ManagedRpc {
             inner: engine.service.clone(),
             stop_tx: stop_tx.clone(),
             data_dir: config.data_dir.clone(),
             runtime: engine.runtime.clone(),
             quit: quit.clone(),
+            activity: activity.clone(),
         });
-        let server = {
+        let (server, actual_port, token_dir, tokens) = {
             let deadline = std::time::Instant::now() + HANDOFF;
             loop {
-                match crate::serve_ipc(config.ipc_port, &config.data_dir, service.clone()).await {
+                match crate::serve_ipc_with(
+                    config.ipc_port,
+                    &token_dir,
+                    mirror_dir.as_deref(),
+                    Some(activity.clone()),
+                    service.clone(),
+                )
+                .await
+                {
                     Ok(server) => break server,
                     Err(err) if std::time::Instant::now() >= deadline => return Err(err.into()),
                     Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
                 }
             }
         };
+
+        let descriptor_dir = Arc::new(std::sync::Mutex::new(None));
+        if let Some(profile) = &initial_profile {
+            let descriptor = crate::build_descriptor(profile, actual_port, &token_dir);
+            zeron_launch::write_descriptor_atomic(profile.store_root(), &descriptor)?;
+            *descriptor_dir
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(profile.store_root().to_path_buf());
+        }
 
         let restart_stop = stop_tx.clone();
         let stopped_for_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1322,22 +1355,41 @@ impl Engine {
         ));
         let uninstalled_stop = stop_tx.clone();
         if !engine.profile_is_resolved {
-            crate::update_trial::commit_without_a_profile(&config);
+            crate::update_trial::commit_without_a_profile(&config, actual_port, &token_dir);
         }
         let trial_config = config.clone();
+        let trial_token_dir = token_dir.clone();
+        let idle_probes = Arc::new(std::sync::Mutex::new(None::<(
+            crate::sessions::SessionsEngine,
+            crate::terminals::Terminals,
+        )>));
+        let boot_idle_probes = idle_probes.clone();
         let boot = engine.spawn_boot(
             config.clone(),
             lock,
-            Some(config.ipc_port),
+            Some((actual_port, tokens)),
+            descriptor_dir.clone(),
             move |runtime| {
+                *boot_idle_probes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                    runtime.core().sessions.clone(),
+                    runtime.core().terminals.clone(),
+                ));
                 if let Some(updater) = runtime.core().updater() {
                     updater.restart_when_superseded();
                 }
                 stop_when_uninstalled(runtime, uninstalled_stop);
-                crate::update_trial::prove_and_commit(runtime.core(), &trial_config);
+                crate::update_trial::prove_and_commit(
+                    runtime.core(),
+                    &trial_config,
+                    actual_port,
+                    &trial_token_dir,
+                );
             },
         );
 
+        let idle_exit_secs = crate::effective_idle_exit_secs(&config);
         let mut auth_state = engine.auth.watch_state();
         let mut assembly = engine.state();
         let synced = engine.workspace_scope == WorkspaceScope::Synced;
@@ -1347,6 +1399,27 @@ impl Engine {
             _ = stop_rx.recv() => {
                 tracing::info!("background engine stop requested");
                 stop_requested = true;
+                Ok(())
+            }
+            () = crate::wait_for_idle_exit(
+                idle_exit_secs.unwrap_or(1),
+                activity.clone(),
+                move || {
+                    let guard = idle_probes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.as_ref() {
+                        Some((sessions, terminals)) => {
+                            sessions.active_count() == 0 && !terminals.any_open()
+                        }
+                        None => false,
+                    }
+                },
+            ), if idle_exit_secs.is_some() => {
+                tracing::info!(
+                    secs = idle_exit_secs.unwrap_or_default(),
+                    "background engine idle timeout reached; stopping"
+                );
                 Ok(())
             }
             () = stop_after_quit(engine.runtime.clone(), quit.clone()) => {
@@ -1370,10 +1443,18 @@ impl Engine {
         boot.abort();
         engine.refresh_task.abort();
         let _ = tokio::time::timeout(Duration::from_secs(5), boot).await;
+        if let Some(dir) = descriptor_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            zeron_launch::remove_descriptor(&dir);
+        }
         engine.auth.quiesce_refresh(Duration::from_secs(10)).await;
         let runtime = engine.runtime.lock().await.take();
         if let Some(runtime) = runtime {
             runtime.shutdown().await;
+            drop(runtime);
         }
         #[cfg(target_os = "macos")]
         {

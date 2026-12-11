@@ -79,11 +79,11 @@ pub fn decide(check: &Json, ask: impl FnOnce(usize) -> Choice) -> Option<Json> {
 }
 
 pub fn after_quit() {
-    let Some((port, data_dir)) = crate::engine::get().ipc_endpoint() else {
+    let Some((port, data_dir, token_file)) = crate::engine::get().ipc_target() else {
         return;
     };
     let call = |method: &str, params: Json| {
-        crate::engine::rpc::call_blocking(port, &data_dir, method, params, Duration::from_secs(5))
+        crate::engine::rpc::call_blocking_with_token(port, &data_dir, token_file.as_deref(), method, params, Duration::from_secs(5))
     };
     let check = match call("QuitCheck", json!({})) {
         Ok(check) => check,

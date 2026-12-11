@@ -1629,12 +1629,14 @@ async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
                 edge.url.trim_end_matches('/'),
                 device_id
             );
-            let response = client
+            let mut req = client
                 .get(&url)
                 .bearer_auth(&bearer)
-                .timeout(RELAY_PROBE_TIMEOUT)
-                .send()
-                .await;
+                .timeout(RELAY_PROBE_TIMEOUT);
+            if edge.org_id.as_deref().is_some_and(|o| !o.is_empty()) {
+                req = req.header("x-zeron-device-v3", "1");
+            }
+            let response = req.send().await;
             let Ok(response) = response else { continue };
             if !response.status().is_success() {
                 continue;

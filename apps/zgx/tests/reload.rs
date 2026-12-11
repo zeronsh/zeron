@@ -15,6 +15,15 @@ const CALLS: &[&str] = &[
     "account.card",
     "account.check_username",
     "account.choose_org",
+    "account.switch_org",
+    "account.leave_org",
+    "account.delete_org",
+    "account.delete_org_signed_in",
+    "account.pending_invitations",
+    "account.accept_invitation",
+    "account.decline_invitation",
+    "account.org_policies",
+    "account.update_org_policies",
     "account.claim_username",
     "account.create_org",
     "account.invite",
@@ -148,6 +157,8 @@ fn fetches(name: &str) -> bool {
                 | "account.me"
                 | "account.members"
                 | "account.invitations"
+                | "account.pending_invitations"
+                | "account.org_policies"
                 | "notifications.get"
                 | "errors.get"
                 | "settings.engine"
@@ -161,6 +172,8 @@ const ANSWERS: &[(&str, &str)] = &[
     ("account.username", r#""ada""#),
     ("errors.get", r#"{"enabled":true,"envDisabled":false}"#),
     ("account.orgs", "[]"),
+    ("account.pending_invitations", "[]"),
+    ("account.org_policies", r#"{"allowWholeOrgShare":true,"allowLocalHostDrivers":true,"allowLocalVaultLeases":false,"defaultLocalApprovalOwnerOnly":true,"orgCloudEnabled":false,"orgCloudMemberMonthlyCreditCap":null}"#),
     ("account.onboarding", "[]"),
     (
         "account.card",

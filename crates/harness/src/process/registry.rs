@@ -459,8 +459,14 @@ pub async fn sweep(data_dir: &Path) -> Vec<(i32, Verdict)> {
             {
                 continue;
             }
-            if name.ends_with(".json.tmp") {
-                let _ = std::fs::remove_file(&path);
+            if let Some(stem) = name.strip_suffix(".json.tmp") {
+                let alive = stem
+                    .split_once('-')
+                    .and_then(|(pid, start)| Some((pid.parse::<i32>().ok()?, start.parse::<u64>().ok()?)))
+                    .is_some_and(|(pid, start)| super::still_same(pid, Some(start)));
+                if !alive {
+                    let _ = std::fs::remove_file(&path);
+                }
                 continue;
             }
             if !name.ends_with(".json") {

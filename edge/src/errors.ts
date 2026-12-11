@@ -157,6 +157,9 @@ export const normalizeMessageForFingerprint = (message: string): string => {
  * cleanly without a later generic pattern clobbering literal segments (e.g.
  * `/blob/:id/attachments/:uploadId`). */
 const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^\/org\/[^/]+\/device\/cloud-[^/]+(\/.*)?$/, "/org/:orgId/device/cloud-:id$1"],
+  [/^\/org\/[^/]+\/device\/[^/]+(\/.*)?$/, "/org/:orgId/device/:id$1"],
+  [/^\/org\/[^/]+(\/.*)?$/, "/org/:orgId$1"],
   [/^\/device\/cloud-[^/]+(\/.*)?$/, "/device/cloud-:id$1"],
   [/^\/device\/[^/]+(\/.*)?$/, "/device/:id$1"],
   [/^\/preview\/[^/]+\/ws$/, "/preview/:orgId/ws"],
@@ -175,6 +178,7 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/attachments\/[^/]+$/, "/attachments/:id"],
   [/^\/auth\/me\/images\/[^/]+$/, "/auth/me/images/:key"],
   [/^\/auth\/avatars\/[^/]+$/, "/auth/avatars/:key"],
+  [/^\/auth\/invitations\/[^/]+(\/.*)?$/, "/auth/invitations/:id$1"],
   [/^\/auth\/orgs\/[^/]+\/(members|invitations)\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId/$1/:id$2"],
   [/^\/auth\/orgs\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId$1"],
   [/^\/(cards|c)\/[^/]+(\/.*)?$/, "/$1/:username$2"],

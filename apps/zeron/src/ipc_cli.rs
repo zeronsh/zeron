@@ -1,9 +1,7 @@
 const QUIESCE_BUSY_EXIT: i32 = 75;
 
 pub async fn quiesce_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<()> {
-    let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
-        .await
-        .map_err(|e| anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e})"))?;
+    let client = crate::connect_configured_ipc(ipc_port, data_dir).await?;
     let reply = client
         .call(zeron_rpc::methods::QUIESCE_FOR_SLEEP, serde_json::json!({}))
         .await
@@ -20,11 +18,9 @@ pub async fn quiesce_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::R
 }
 
 pub async fn sync_cli(ipc_port: u16, data_dir: &std::path::Path) -> anyhow::Result<()> {
-    let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
+    let client = crate::connect_configured_ipc(ipc_port, data_dir)
         .await
-        .map_err(|e| {
-            anyhow::anyhow!("no engine listening on 127.0.0.1:{ipc_port} ({e}) — is zeron running?")
-        })?;
+        .map_err(|e| anyhow::anyhow!("{e} — is zeron running?"))?;
     let status = client
         .call(zeron_rpc::methods::SYNC_STATUS, serde_json::json!({}))
         .await

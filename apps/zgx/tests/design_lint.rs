@@ -40,7 +40,12 @@ fn actions() -> BTreeSet<String> {
     names
 }
 
-const ANSWERS: &[(&str, &str)] = &[("account.orgs", "[]"), ("account.onboarding", "[]")];
+const ANSWERS: &[(&str, &str)] = &[
+    ("account.orgs", "[]"),
+    ("account.pending_invitations", "[]"),
+    ("account.org_policies", r#"{"allowWholeOrgShare":true,"allowLocalHostDrivers":true,"allowLocalVaultLeases":false,"defaultLocalApprovalOwnerOnly":true,"orgCloudEnabled":false,"orgCloudMemberMonthlyCreditCap":null}"#),
+    ("account.onboarding", "[]"),
+];
 
 fn mount(entry: &str, shared: &[(&'static str, &'static str)]) -> TestApp {
     let entry = entry.to_owned();

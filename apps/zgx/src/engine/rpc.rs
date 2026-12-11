@@ -7,7 +7,11 @@ use std::{
     path::Path,
     pin::Pin,
     rc::Rc,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     task::{Poll, Waker},
     time::Duration,
 };
@@ -23,15 +27,37 @@ pub enum DialError {
     Other(String),
 }
 
-pub fn read_token(data_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(data_dir.join("ipc-token")).ok()?;
+pub fn read_token_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
     let token = raw.trim();
     (!token.is_empty()).then(|| token.to_string())
 }
 
+pub fn read_token(data_dir: &Path) -> Option<String> {
+    read_token_file(&data_dir.join("ipc-token"))
+}
+
+pub fn read_token_or_file(data_dir: &Path, token_file: Option<&Path>) -> Option<String> {
+    token_file
+        .and_then(read_token_file)
+        .or_else(|| read_token(data_dir))
+}
+
+#[allow(dead_code)]
 pub fn ask_now(port: u16, data_dir: &Path, method: &str, params: Value, within: Duration) -> Option<Value> {
+    ask_now_with_token(port, data_dir, None, method, params, within)
+}
+
+pub fn ask_now_with_token(
+    port: u16,
+    data_dir: &Path,
+    token_file: Option<&Path>,
+    method: &str,
+    params: Value,
+    within: Duration,
+) -> Option<Value> {
     let until = std::time::Instant::now() + within;
-    let token = read_token(data_dir);
+    let token = read_token_or_file(data_dir, token_file);
     let mut socket = dial_within(port, token.as_deref(), within).ok()?;
     let request = json!({ "id": 1, "method": method, "params": params }).to_string();
     socket.send(tungstenite::Message::text(request)).ok()?;
@@ -138,6 +164,7 @@ fn dial_within(port: u16, token: Option<&str>, within: Duration) -> Result<Socke
     }
 }
 
+#[allow(dead_code)]
 pub fn call_blocking(
     port: u16,
     data_dir: &Path,
@@ -145,7 +172,18 @@ pub fn call_blocking(
     params: Value,
     timeout: std::time::Duration,
 ) -> Result<Value, String> {
-    let token = read_token(data_dir);
+    call_blocking_with_token(port, data_dir, None, method, params, timeout)
+}
+
+pub fn call_blocking_with_token(
+    port: u16,
+    data_dir: &Path,
+    token_file: Option<&Path>,
+    method: &str,
+    params: Value,
+    timeout: std::time::Duration,
+) -> Result<Value, String> {
+    let token = read_token_or_file(data_dir, token_file);
     let mut socket = dial(port, token.as_deref()).map_err(|error| match error {
         DialError::Refused => "offline".to_string(),
         DialError::Unauthorized => "unauthorized".to_string(),
@@ -234,7 +272,13 @@ pub(crate) fn poll_fd(fd: &impl AsRawFd, events: libc::c_short) -> libc::pollfd 
 #[cfg(unix)]
 const QUIET_MS: libc::c_int = 2000;
 
-fn serve(mut socket: Socket, rx: mpsc::Receiver<String>, frames: Frames, #[cfg(unix)] heard: OwnedFd) {
+fn serve(
+    mut socket: Socket,
+    rx: mpsc::Receiver<String>,
+    frames: Frames,
+    closing: Arc<AtomicBool>,
+    #[cfg(unix)] heard: OwnedFd,
+) {
     #[cfg(unix)]
     let _ = socket.get_ref().set_nonblocking(true);
     #[cfg(not(unix))]
@@ -243,6 +287,12 @@ fn serve(mut socket: Socket, rx: mpsc::Receiver<String>, frames: Frames, #[cfg(u
     #[cfg(unix)]
     let mut read_some = false;
     loop {
+        if closing.load(Ordering::Acquire) {
+            let _ = socket.close(None);
+            let _ = socket.flush();
+            frames.push(None, Some("closed".into()));
+            return;
+        }
         loop {
             match rx.try_recv() {
                 Ok(text) => match socket.write(tungstenite::Message::text(text)) {
@@ -322,6 +372,8 @@ pub fn connect(port: u16, token: Option<String>) -> impl Future<Output = Result<
         }
     };
     let (thread_frames, thread_opened) = (frames.clone(), opened.clone());
+    let closing = Arc::new(AtomicBool::new(false));
+    let thread_closing = closing.clone();
     let open = move |result: Result<(), DialError>| {
         let waker = {
             let mut state = thread_opened.lock().unwrap();
@@ -348,29 +400,30 @@ pub fn connect(port: u16, token: Option<String>) -> impl Future<Output = Result<
             open(Ok(()));
             #[cfg(unix)]
             if let Some(heard) = heard {
-                serve(socket, rx, thread_frames, heard);
+                serve(socket, rx, thread_frames, thread_closing, heard);
             }
             #[cfg(not(unix))]
-            serve(socket, rx, thread_frames);
+            serve(socket, rx, thread_frames, thread_closing);
         })
     });
     if let Some(Err(error)) = spawned {
         let mut state = opened.lock().unwrap();
         state.0 = Some(Err(DialError::Other(error.to_string())));
     }
-    let mut client = Some((tx, frames));
+    let mut client = Some((tx, frames, closing));
     #[cfg(unix)]
     let mut bell = bell;
     std::future::poll_fn(move |cx| {
         let mut state = opened.lock().unwrap();
         match state.0.take() {
             Some(Ok(())) => {
-                let (tx, frames) = client.take().expect("polled after completion");
+                let (tx, frames, closing) = client.take().expect("polled after completion");
                 Poll::Ready(Ok(Rpc(Rc::new(Inner {
                     tx,
                     #[cfg(unix)]
                     bell: bell.take().expect("a bell, as the thread was started"),
                     frames,
+                    closing,
                     next_id: Cell::new(1),
                     pending: RefCell::default(),
                     closed: Cell::new(false),
@@ -402,6 +455,7 @@ struct Inner {
     #[cfg(unix)]
     bell: Arc<OwnedFd>,
     frames: Frames,
+    closing: Arc<AtomicBool>,
     next_id: Cell<u64>,
     pending: RefCell<HashMap<u64, Pending>>,
     closed: Cell<bool>,
@@ -450,6 +504,13 @@ impl Rpc {
 
     pub fn is_closed(&self) -> bool {
         self.0.closed.get()
+    }
+
+    pub fn close(&self) {
+        self.0.closed.set(true);
+        self.0.closing.store(true, Ordering::Release);
+        #[cfg(unix)]
+        ring(&self.0.bell);
     }
 
     pub fn call(&self, method: &str, params: Value) -> Pin<Box<dyn Future<Output = Result<Value, String>>>> {
@@ -734,6 +795,7 @@ mod tests {
             tx,
             bell: Arc::new(bell),
             frames: frames.clone(),
+            closing: Arc::default(),
             next_id: Cell::new(1),
             pending: RefCell::default(),
             closed: Cell::new(false),
@@ -829,5 +891,25 @@ mod tests {
         };
         assert_eq!(outcome, Err("timed out".into()));
         assert!(rpc.0.pending.borrow().is_empty(), "timed-out call must unregister pending id");
+    }
+
+    #[test]
+    fn explicit_token_file_overrides_default_and_falls_back_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ipc-token"), "primary-token\n").unwrap();
+        let org_dir = dir.path().join("orgs/org_b/user_1");
+        std::fs::create_dir_all(&org_dir).unwrap();
+        let org_token = org_dir.join("ipc-token");
+        std::fs::write(&org_token, "secondary-token\n").unwrap();
+
+        assert_eq!(read_token_or_file(dir.path(), None).as_deref(), Some("primary-token"));
+        assert_eq!(
+            read_token_or_file(dir.path(), Some(&org_token)).as_deref(),
+            Some("secondary-token")
+        );
+        assert_eq!(
+            read_token_or_file(dir.path(), Some(&org_dir.join("missing"))).as_deref(),
+            Some("primary-token")
+        );
     }
 }

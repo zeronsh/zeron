@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -161,6 +162,7 @@ pub struct AuthConfig {
     pub workos_api_base: String,
     pub dev_user_id: String,
     pub callback_port: Option<u16>,
+    pub pinned_org_id: Option<String>,
 }
 
 impl AuthConfig {
@@ -172,6 +174,7 @@ impl AuthConfig {
             workos_api_base: "https://api.workos.com".into(),
             dev_user_id: "dev-user".into(),
             callback_port: None,
+            pinned_org_id: None,
         }
     }
 }
@@ -231,6 +234,8 @@ impl AccessEntry {
 struct AuthInner {
     config: AuthConfig,
     workos: Option<String>,
+    pinned_org_id: Option<String>,
+    runtime_org: Mutex<Option<String>>,
     loaded_workos_session: bool,
     http: reqwest::Client,
     state_tx: watch::Sender<AuthState>,
@@ -293,6 +298,47 @@ impl std::fmt::Display for DeleteAccountError {
     }
 }
 
+#[derive(Debug)]
+pub enum DeleteOrgError {
+    StepUpRequired,
+    SignedOut,
+    Offline(String),
+    Refused { code: String },
+}
+
+impl DeleteOrgError {
+    pub fn code(&self) -> &str {
+        match self {
+            DeleteOrgError::StepUpRequired => "step_up_required",
+            DeleteOrgError::SignedOut => "signed_out",
+            DeleteOrgError::Offline(_) => "offline",
+            DeleteOrgError::Refused { code } => code,
+        }
+    }
+}
+
+impl std::fmt::Display for DeleteOrgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeleteOrgError::StepUpRequired => {
+                write!(f, "Sign in again to confirm it's you, then delete the organization")
+            }
+            DeleteOrgError::SignedOut => write!(f, "Sign in first"),
+            DeleteOrgError::Offline(why) => write!(f, "Zeron couldn't reach its server: {why}"),
+            DeleteOrgError::Refused { code } => match code.as_str() {
+                "invalid" => write!(f, "That doesn't match the organization's name"),
+                "forbidden" => write!(f, "Only an organization admin can delete it"),
+                "not_found" => write!(f, "That organization wasn't found"),
+                "busy" => write!(
+                    f,
+                    "Another change to this organization is under way; try again in a moment"
+                ),
+                _ => write!(f, "The organization couldn't be deleted right now; try again later"),
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct SignInLifecycle {
     generation: u64,
@@ -310,6 +356,12 @@ impl Auth {
             .workos_client_id
             .clone()
             .filter(|s| !s.trim().is_empty());
+        let pinned_org_id = config
+            .pinned_org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let session_file = config.data_dir.join("session.json");
         let stored: Option<StoredSession> = if workos.is_some() {
             std::fs::read_to_string(&session_file)
@@ -325,13 +377,24 @@ impl Auth {
                     email: config.dev_user_id.clone(),
                     name: None,
                 },
-                org_id: None,
+                org_id: pinned_org_id.clone(),
             },
-            (Some(_), Some(session)) => state_for(session.user.clone(), session.org_id.clone()),
+            (Some(_), Some(session)) => {
+                let effective_org = pinned_org_id.clone().or_else(|| session.org_id.clone());
+                state_for(session.user.clone(), effective_org)
+            }
             (Some(_), None) => AuthState::SignedOut,
         };
         let loaded_workos_session = workos.is_some() && stored.is_some();
-        Self::assemble(config, workos, loaded_workos_session, stored, initial, None)
+        Self::assemble(
+            config,
+            workos,
+            pinned_org_id,
+            loaded_workos_session,
+            stored,
+            initial,
+            None,
+        )
     }
 
     pub fn new_runner(config: AuthConfig, identity: Arc<crate::runner::RunnerIdentity>) -> Self {
@@ -343,12 +406,13 @@ impl Auth {
             },
             org_id: Some(identity.org_id().to_string()),
         };
-        Self::assemble(config, None, false, None, initial, Some(identity))
+        Self::assemble(config, None, None, false, None, initial, Some(identity))
     }
 
     fn assemble(
         config: AuthConfig,
         workos: Option<String>,
+        pinned_org_id: Option<String>,
         loaded_workos_session: bool,
         stored: Option<StoredSession>,
         initial: AuthState,
@@ -366,6 +430,8 @@ impl Auth {
             inner: Arc::new(AuthInner {
                 config,
                 workos,
+                pinned_org_id,
+                runtime_org: Mutex::new(None),
                 loaded_workos_session,
                 http,
                 state_tx,
@@ -390,6 +456,16 @@ impl Auth {
 
     pub fn is_runner(&self) -> bool {
         self.inner.runner.is_some()
+    }
+
+    /// Lock this process's runtime token refreshes to the already-opened
+    /// `EngineProfile` org without modifying sibling daemons' `session.json`
+    /// default org selection.
+    pub fn pin_runtime_org(&self, org_id: &str) {
+        let trimmed = org_id.trim();
+        if !trimmed.is_empty() {
+            *lock(&self.inner.runtime_org) = Some(trimmed.to_owned());
+        }
     }
 
     pub fn runner_identity(&self) -> Option<Arc<crate::runner::RunnerIdentity>> {
@@ -681,6 +757,59 @@ impl Auth {
         }
     }
 
+    pub async fn delete_org(
+        &self,
+        organization_id: &str,
+        confirm: &str,
+    ) -> Result<(), DeleteOrgError> {
+        if self.user_id().is_none() {
+            return Err(DeleteOrgError::SignedOut);
+        }
+        let org_id = organization_id.trim();
+        if org_id.is_empty() {
+            return Err(DeleteOrgError::Refused {
+                code: "invalid".into(),
+            });
+        }
+        let Some(ticket) = self.step_up() else {
+            return Err(DeleteOrgError::StepUpRequired);
+        };
+        let path = format!("/auth/orgs/{}", url_encode(org_id));
+        let res = self
+            .authed_send(
+                reqwest::Method::DELETE,
+                &path,
+                Some(serde_json::json!({ "confirm": confirm, "stepUp": ticket })),
+            )
+            .await
+            .map_err(|e| DeleteOrgError::Offline(e.to_string()))?;
+        let status = res.status().as_u16();
+        if (200..300).contains(&status) {
+            *lock(&self.inner.step_up) = None;
+            return Ok(());
+        }
+        let body: serde_json::Value = res.json().await.unwrap_or_default();
+        let error_code = body["error"].as_str().unwrap_or_default();
+        if status == 403 && error_code == "step_up_required" {
+            *lock(&self.inner.step_up) = None;
+            return Err(DeleteOrgError::StepUpRequired);
+        }
+        let code = if status == 400 || error_code == "invalid" {
+            "invalid"
+        } else if status == 403 {
+            "forbidden"
+        } else if status == 404 {
+            "not_found"
+        } else if status == 409 {
+            "busy"
+        } else {
+            "upstream"
+        };
+        Err(DeleteOrgError::Refused {
+            code: code.to_owned(),
+        })
+    }
+
     async fn finish_exchange(&self, state: &str, result: SignInResult, generation: u64) -> Result<(), EngineError> {
         if lock(&self.inner.step_up_states).remove(state) {
             if self.user_id().as_deref() != Some(result.user.id.as_str()) {
@@ -712,6 +841,11 @@ impl Auth {
     }
 
     fn clear_session(&self, sign_in: &mut SignInLifecycle) {
+        self.clear_session_in_memory(sign_in);
+        self.persist::<&StoredSession>(None);
+    }
+
+    fn clear_session_in_memory(&self, sign_in: &mut SignInLifecycle) {
         sign_in.generation = sign_in.generation.wrapping_add(1);
         sign_in.pending.clear();
         *lock(&self.inner.step_up) = None;
@@ -719,7 +853,6 @@ impl Auth {
         *lock(&self.inner.stored) = None;
         *lock(&self.inner.access) = None;
         self.retry_refresh();
-        self.persist::<&StoredSession>(None);
         self.inner.state_tx.send_replace(AuthState::SignedOut);
         self.inner
             .token_tx
@@ -1058,16 +1191,44 @@ impl Auth {
         if let Some(runner) = self.inner.runner.clone() {
             return self.refresh_runner_locked(&runner).await;
         }
-        let (generation, refresh_token) = {
+        if lock(&self.inner.stored).is_none() {
+            return Ok(None);
+        }
+        let data_dir = self.inner.config.data_dir.clone();
+        let _file_lock = tokio::task::spawn_blocking(move || SessionFileLock::acquire(&data_dir))
+            .await
+            .map_err(|e| EngineError::Other(format!("session lock task failed: {e}")))??;
+
+        let disk_session: StoredSession = match std::fs::read_to_string(self.session_file()) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+                EngineError::Other(format!("malformed session.json during refresh: {e}"))
+            })?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut sign_in = lock(&self.inner.sign_in);
+                self.clear_session_in_memory(&mut sign_in);
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let (generation, refresh_token, disk_org_id) = {
             let sign_in = lock(&self.inner.sign_in);
-            let Some(refresh_token) = lock(&self.inner.stored)
-                .as_ref()
-                .map(|s| s.refresh_token.clone())
-            else {
+            let mut stored = lock(&self.inner.stored);
+            let Some(local) = stored.as_mut() else {
                 return Ok(None);
             };
-            (sign_in.generation, refresh_token)
+            local.refresh_token = disk_session.refresh_token.clone();
+            (
+                sign_in.generation,
+                disk_session.refresh_token,
+                disk_session.org_id,
+            )
         };
+        let runtime_pin = lock(&self.inner.runtime_org).clone();
+        let active_pin = self.inner.pinned_org_id.clone().or(runtime_pin);
+        let effective_org = organization_id
+            .or(active_pin.as_deref())
+            .or(disk_org_id.as_deref());
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct RefreshBody<'a> {
@@ -1085,7 +1246,7 @@ impl Auth {
             .post(&url)
             .json(&RefreshBody {
                 refresh_token: &refresh_token,
-                organization_id,
+                organization_id: effective_org,
             })
             .send()
             .await;
@@ -1099,8 +1260,12 @@ impl Auth {
             }
         };
         let status = res.status().as_u16();
-        if (400..500).contains(&status) && !matches!(status, 408 | 429) && organization_id.is_none()
-        {
+        let switching_or_pinned = organization_id.is_some()
+            || self.inner.pinned_org_id.is_some()
+            || active_pin
+                .as_deref()
+                .is_some_and(|pin| disk_org_id.as_deref() != Some(pin));
+        if (400..500).contains(&status) && !matches!(status, 408 | 429) && !switching_or_pinned {
             let mut sign_in = lock(&self.inner.sign_in);
             if sign_in.generation != generation
                 || lock(&self.inner.stored)
@@ -1136,28 +1301,48 @@ impl Auth {
             || lock(&self.inner.stored)
                 .as_ref()
                 .is_none_or(|s| s.refresh_token != refresh_token)
+            || !self.session_file().exists()
         {
             return Ok(None);
         }
-        let org_id = jwt_claims(&tokens.access_token).and_then(|c| c.org_id);
+        drop(sign_in);
+        let jwt_org = jwt_claims(&tokens.access_token).and_then(|c| c.org_id);
+        let (persisted_org_id, runtime_org_id) = if organization_id.is_some() {
+            (jwt_org.clone(), jwt_org)
+        } else if let Some(pinned) = active_pin {
+            let persisted = disk_org_id.clone().or_else(|| jwt_org.clone());
+            let runtime = jwt_org.or(Some(pinned));
+            (persisted, runtime)
+        } else {
+            let resolved = jwt_org.or(disk_org_id);
+            (resolved.clone(), resolved)
+        };
         let entry = AccessEntry::fresh(tokens.access_token.clone());
         tracing::info!(ttl_s = entry.ttl.as_secs(), "auth: access token refreshed");
         *lock(&self.inner.access) = Some(entry);
+        let persisted_session = StoredSession {
+            refresh_token: tokens.refresh_token.clone(),
+            user: disk_session.user.clone(),
+            org_id: persisted_org_id,
+        };
         let (user, org_changed) = {
             let mut stored = lock(&self.inner.stored);
             match stored.as_mut() {
                 Some(session) => {
-                    let changed = session.org_id != org_id;
+                    let changed = session.org_id != runtime_org_id;
                     session.refresh_token = tokens.refresh_token;
-                    session.org_id = org_id.clone();
+                    session.user = disk_session.user;
+                    session.org_id = runtime_org_id.clone();
                     (session.user.clone(), changed)
                 }
                 None => return Ok(None),
             }
         };
-        self.persist(lock(&self.inner.stored).as_ref());
+        self.persist(Some(&persisted_session));
         if org_changed {
-            self.inner.state_tx.send_replace(state_for(user, org_id));
+            self.inner
+                .state_tx
+                .send_replace(state_for(user, runtime_org_id));
         }
         self.inner
             .token_tx
@@ -1594,24 +1779,92 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
+static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct SessionFileLock {
+    _file: std::fs::File,
+}
+
+impl SessionFileLock {
+    fn acquire(data_dir: &Path) -> Result<Self, EngineError> {
+        std::fs::create_dir_all(data_dir)?;
+        let path = data_dir.join("session.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-        file.write_all(bytes)
+            .truncate(false)
+            .open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    return Err(EngineError::Io(err));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            file.lock()?;
+        }
+        Ok(Self { _file: file })
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, bytes)
+}
+
+#[cfg(unix)]
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let rc = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+            if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
     }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("session.json");
+    let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -1750,6 +2003,285 @@ mod tests {
                 "user": {"id": "u1", "email": "u@x", "name": null},
             })
         );
+    }
+
+    fn test_jwt(org_id: Option<&str>) -> String {
+        use base64::Engine as _;
+        let now = chrono::Utc::now().timestamp();
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+        let payload = serde_json::json!({
+            "exp": now + 600,
+            "iat": now,
+            "org_id": org_id,
+        });
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&payload).unwrap());
+        format!("{header}.{claims}.sig")
+    }
+
+    #[tokio::test]
+    async fn two_auth_instances_serialize_rotating_refresh_tokens_across_session_lock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("session.json"),
+            r#"{"refreshToken":"rt-0","user":{"id":"u1","email":"u@x.com"},"orgId":"org_a"}"#,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_rt = Arc::new(std::sync::Mutex::new("rt-0".to_string()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+
+        let server = tokio::spawn({
+            let expected_rt = Arc::clone(&expected_rt);
+            let seen = Arc::clone(&seen);
+            async move {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let expected_rt = Arc::clone(&expected_rt);
+                    let seen = Arc::clone(&seen);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).await.unwrap();
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        let body: serde_json::Value = serde_json::from_str(body_str).unwrap();
+                        let rt = body["refreshToken"].as_str().unwrap_or_default().to_string();
+                        let org = body["organizationId"].as_str().map(str::to_string);
+
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+
+                        let (status, resp_body) = {
+                            let mut expected = expected_rt.lock().unwrap();
+                            if rt != *expected {
+                                (
+                                    "401 Unauthorized",
+                                    serde_json::json!({"error": "invalid_grant"}).to_string(),
+                                )
+                            } else {
+                                let mut log = seen.lock().unwrap();
+                                log.push((rt, org.clone()));
+                                let next_rt = format!("rt-{}", log.len());
+                                *expected = next_rt.clone();
+                                (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "accessToken": test_jwt(org.as_deref()),
+                                        "refreshToken": next_rt,
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        stream.write_all(reply.as_bytes()).await.unwrap();
+                    });
+                }
+            }
+        });
+
+        let mut cfg_a = AuthConfig::new(format!("http://127.0.0.1:{port}"), dir.path());
+        cfg_a.workos_client_id = Some("client_test".into());
+        cfg_a.pinned_org_id = Some("org_a".into());
+        let mut cfg_b = AuthConfig::new(format!("http://127.0.0.1:{port}"), dir.path());
+        cfg_b.workos_client_id = Some("client_test".into());
+        cfg_b.pinned_org_id = Some("org_b".into());
+
+        let auth_a = Auth::new(cfg_a);
+        let auth_b = Auth::new(cfg_b);
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (res_a, res_b) = tokio::join!(
+            {
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    barrier.wait().await;
+                    auth_a.access_token().await
+                }
+            },
+            {
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    barrier.wait().await;
+                    auth_b.access_token().await
+                }
+            }
+        );
+
+        server.await.unwrap();
+        let tok_a = res_a.expect("org_a refresh should succeed");
+        let tok_b = res_b.expect("org_b refresh should succeed");
+        assert_eq!(jwt_claims(&tok_a).and_then(|c| c.org_id).as_deref(), Some("org_a"));
+        assert_eq!(jwt_claims(&tok_b).and_then(|c| c.org_id).as_deref(), Some("org_b"));
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, "rt-0");
+        assert_eq!(seen[1].0, "rt-1");
+
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("session.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted["refreshToken"], "rt-2");
+        assert_eq!(persisted["orgId"], "org_a");
+    }
+
+    #[tokio::test]
+    async fn pinned_org_records_org_when_session_has_none_and_delete_org_maps_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("session.json"),
+            r#"{"refreshToken":"rt-0","user":{"id":"u1","email":"u@x.com"}}"#,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "accessToken": test_jwt(Some("org_b")),
+                        "refreshToken": "rt-1",
+                    })
+                    .to_string(),
+                ),
+                ("403 Forbidden", serde_json::json!({"error": "step_up_required"}).to_string()),
+                ("400 Bad Request", serde_json::json!({"error": "invalid"}).to_string()),
+                ("403 Forbidden", serde_json::json!({"error": "forbidden"}).to_string()),
+                ("404 Not Found", serde_json::json!({"error": "not_found"}).to_string()),
+                ("409 Conflict", serde_json::json!({"error": "busy"}).to_string()),
+                ("200 OK", serde_json::json!({"ok": true}).to_string()),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = stream.read(&mut buf).await.unwrap();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let signed_out_dir = tempfile::tempdir().unwrap();
+        let mut so_cfg = AuthConfig::new(format!("http://127.0.0.1:{port}"), signed_out_dir.path());
+        so_cfg.workos_client_id = Some("client_test".into());
+        let signed_out_auth = Auth::new(so_cfg);
+        assert!(matches!(
+            signed_out_auth.delete_org("org_b", "Delete org_b").await,
+            Err(DeleteOrgError::SignedOut)
+        ));
+
+        let mut cfg = AuthConfig::new(format!("http://127.0.0.1:{port}"), dir.path());
+        cfg.workos_client_id = Some("client_test".into());
+        cfg.pinned_org_id = Some("org_b".into());
+        let auth = Auth::new(cfg);
+
+        // Refreshes using rt-0 and fills missing orgId in session.json with org_b.
+        let tok = auth.access_token().await.unwrap();
+        assert_eq!(jwt_claims(&tok).and_then(|c| c.org_id).as_deref(), Some("org_b"));
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("session.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted["orgId"], "org_b");
+
+        assert!(matches!(
+            auth.delete_org("   ", "x").await,
+            Err(DeleteOrgError::Refused { code }) if code == "invalid"
+        ));
+        assert!(matches!(
+            auth.delete_org("org_b", "x").await,
+            Err(DeleteOrgError::StepUpRequired)
+        ));
+
+        auth.keep_step_up(Some(("ticket-1".into(), Duration::from_secs(60))));
+        assert!(matches!(
+            auth.delete_org("org_b", "x").await,
+            Err(DeleteOrgError::StepUpRequired)
+        ));
+        assert!(auth.step_up().is_none(), "step_up_required clears stale ticket");
+
+        for expected in ["invalid", "forbidden", "not_found", "busy"] {
+            auth.keep_step_up(Some(("ticket-2".into(), Duration::from_secs(60))));
+            assert!(matches!(
+                auth.delete_org("org_b", "x").await,
+                Err(DeleteOrgError::Refused { code }) if code == expected
+            ));
+        }
+
+        auth.delete_org("org_b", "org_b").await.unwrap();
+        assert!(auth.step_up().is_none(), "successful delete consumes step-up ticket");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_pinned_org_survives_sibling_org_switch_in_session_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("session.json"),
+            r#"{"refreshToken":"rt-0","user":{"id":"u1","email":"u@x.com"},"orgId":"org_a"}"#,
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(parsed["organizationId"], "org_a");
+            let resp = serde_json::json!({
+                "accessToken": test_jwt(Some("org_a")),
+                "refreshToken": "rt-1",
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AuthConfig::new(format!("http://127.0.0.1:{port}"), dir.path());
+        cfg.workos_client_id = Some("client_test".into());
+        let auth = Auth::new(cfg);
+        auth.pin_runtime_org("org_a");
+
+        // Simulate a sibling org daemon switching session.json's default orgId to org_b.
+        std::fs::write(
+            dir.path().join("session.json"),
+            r#"{"refreshToken":"rt-0","user":{"id":"u1","email":"u@x.com"},"orgId":"org_b"}"#,
+        )
+        .unwrap();
+
+        let tok = auth.access_token().await.unwrap();
+        assert_eq!(jwt_claims(&tok).and_then(|c| c.org_id).as_deref(), Some("org_a"));
+        let persisted: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("session.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted["refreshToken"], "rt-1");
+        assert_eq!(persisted["orgId"], "org_b", "sibling org preference preserved");
+        server.await.unwrap();
     }
 }
 

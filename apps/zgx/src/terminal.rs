@@ -105,19 +105,23 @@ fn claims_dir() -> PathBuf {
 async fn start(arg: Value) -> Result<Value, String> {
     let target = arg.field("target").ok_or("no target")?;
     let params = open_params(target).await?;
-    let (port, data) = engine::get().ipc_endpoint().ok_or("Zeron isn't available here")?;
+    let (port, data, token_file) = engine::get().ipc_target().ok_or("Zeron isn't available here")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = claims_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let claim = dir.join(format!("{}-{}", std::process::id(), operation_nonce()));
     let open = base64::engine::general_purpose::STANDARD.encode(Json::Object(params).to_string());
-    let line = runnable(format!(
+    let mut cmd = format!(
         "{} terminal-bridge --port {port} --data {} --open {} --claim {}",
         quote(&exe.to_string_lossy()),
         quote(&data.to_string_lossy()),
         quote(&open),
         quote(&claim.to_string_lossy()),
-    ));
+    );
+    if let Some(tf) = token_file {
+        cmd.push_str(&format!(" --token-file {}", quote(&tf.to_string_lossy())));
+    }
+    let line = runnable(cmd);
     note_issued(&line);
     Ok(Value::record([("command", Value::from(line.as_str())), ("claim", Value::from(claim.to_string_lossy().as_ref()))]))
 }
@@ -202,7 +206,7 @@ fn quote_windows(word: &str) -> String {
 }
 
 fn command(arg: Value, device: Option<String>) -> Result<Value, String> {
-    let (port, data) = engine::get().ipc_endpoint().ok_or("Zeron isn't available here")?;
+    let (port, data, token_file) = engine::get().ipc_target().ok_or("Zeron isn't available here")?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let id = text(arg.field("id"));
     if id.is_empty() {
@@ -214,6 +218,9 @@ fn command(arg: Value, device: Option<String>) -> Result<Value, String> {
         quote(&data.to_string_lossy()),
         quote(&id),
     );
+    if let Some(tf) = token_file {
+        line.push_str(&format!(" --token-file {}", quote(&tf.to_string_lossy())));
+    }
     if let Some(device) = device {
         line.push_str(&format!(" --device {}", quote(&device)));
     }
@@ -250,6 +257,7 @@ struct Args {
     open: Option<Map<String, Json>>,
     claim: Option<PathBuf>,
     device: Option<String>,
+    token_file: Option<PathBuf>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -259,6 +267,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut open = None;
     let mut claim = None;
     let mut device = None;
+    let mut token_file = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -275,6 +284,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--claim" => claim = Some(PathBuf::from(value)),
             "--device" => device = Some(value.clone()),
+            "--token-file" => token_file = Some(PathBuf::from(value)),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -288,6 +298,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         open,
         claim,
         device,
+        token_file,
     })
 }
 
@@ -526,7 +537,7 @@ pub fn bridge(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let token = rpc::read_token(&args.data);
+    let token = rpc::read_token_or_file(&args.data, args.token_file.as_deref());
     let mut socket = match dial(args.port, token.as_deref()) {
         Ok(socket) => socket,
         Err(why) => {

@@ -1,20 +1,24 @@
+pub mod descriptor;
 pub mod lists;
 pub mod manager;
 pub mod rpc;
 
 use std::{
     cell::{Cell, RefCell},
+    path::{Path, PathBuf},
     rc::Rc,
+    task::{Poll, Waker},
     time::{Duration, Instant},
 };
 
 use serde_json::{Value as Json, json};
 use zgx_desktop::{TaskSpawner, WindowContext};
 
-use manager::{Config, Spawner};
+use manager::{Config, SECONDARY_IDLE_EXIT_SECS, Spawner};
 use rpc::{DialError, Rpc};
 
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
+const SWITCH_WAIT: Duration = Duration::from_secs(15);
 
 type Listener = Rc<dyn Fn(&Rpc)>;
 
@@ -51,10 +55,23 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OrgTarget {
+    org_id: String,
+    user_id: String,
+    profile_root: PathBuf,
+    port: u16,
+    token_file: PathBuf,
+}
+
 pub struct Engine {
     config: Result<Config, manager::Refusal>,
     rpc: RefCell<Option<Rpc>>,
     scope: RefCell<Option<String>>,
+    target: RefCell<Option<OrgTarget>>,
+    observed_org: RefCell<Option<String>>,
+    target_gen: Cell<u64>,
+    conn_gen: Cell<u64>,
     signed_in: Cell<bool>,
     restarting: Cell<bool>,
     listeners: RefCell<Vec<Listener>>,
@@ -63,6 +80,8 @@ pub struct Engine {
     unreachable_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
     tasks: RefCell<Option<TaskSpawner>>,
     supervising: Cell<bool>,
+    supervisor_seq: Cell<u64>,
+    supervisor_waker: RefCell<Option<Waker>>,
     spawner: RefCell<Spawner>,
 }
 
@@ -90,7 +109,7 @@ pub fn install(cx: &mut WindowContext) {
 pub fn start_ahead() {
     let engine = get();
     if let Ok(config) = &engine.config
-        && !zeron_launch::data_dir_held(&config.data_dir)
+        && !descriptor::primary_profile_held(&config.data_dir, config.port)
     {
         engine.spawner.borrow_mut().start_if_due(config);
     }
@@ -118,6 +137,10 @@ impl Engine {
             config,
             rpc: RefCell::default(),
             scope: RefCell::default(),
+            target: RefCell::default(),
+            observed_org: RefCell::default(),
+            target_gen: Cell::new(0),
+            conn_gen: Cell::new(0),
             signed_in: Cell::new(false),
             restarting: Cell::new(false),
             listeners: RefCell::default(),
@@ -126,6 +149,32 @@ impl Engine {
             unreachable_listeners: RefCell::default(),
             tasks: RefCell::default(),
             supervising: Cell::new(false),
+            supervisor_seq: Cell::new(0),
+            supervisor_waker: RefCell::default(),
+            spawner: RefCell::new(Spawner::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn test_engine(config: Config) -> Self {
+        Self {
+            config: Ok(config),
+            rpc: RefCell::default(),
+            scope: RefCell::default(),
+            target: RefCell::default(),
+            observed_org: RefCell::default(),
+            target_gen: Cell::new(0),
+            conn_gen: Cell::new(0),
+            signed_in: Cell::new(true),
+            restarting: Cell::new(false),
+            listeners: RefCell::default(),
+            answered: Cell::new(false),
+            down_since: Cell::new(Instant::now()),
+            unreachable_listeners: RefCell::default(),
+            tasks: RefCell::default(),
+            supervising: Cell::new(false),
+            supervisor_seq: Cell::new(0),
+            supervisor_waker: RefCell::default(),
             spawner: RefCell::new(Spawner::new()),
         }
     }
@@ -134,8 +183,35 @@ impl Engine {
         self.spawner.borrow().starting()
     }
 
+    pub fn active_org(&self) -> Option<String> {
+        self.target
+            .borrow()
+            .as_ref()
+            .map(|t| t.org_id.clone())
+            .or_else(|| self.observed_org.borrow().clone())
+    }
+
+    pub fn set_observed_org(&self, org_id: Option<String>) {
+        *self.observed_org.borrow_mut() = org_id;
+    }
+
     pub fn ipc_endpoint(&self) -> Option<(u16, std::path::PathBuf)> {
-        self.config.as_ref().ok().map(|c| (c.port, c.data_dir.clone()))
+        let config = self.config.as_ref().ok()?;
+        let port = self
+            .target
+            .borrow()
+            .as_ref()
+            .map_or(config.port, |t| t.port);
+        Some((port, config.data_dir.clone()))
+    }
+
+    pub fn ipc_token_file(&self) -> Option<PathBuf> {
+        self.target.borrow().as_ref().map(|t| t.token_file.clone())
+    }
+
+    pub fn ipc_target(&self) -> Option<(u16, PathBuf, Option<PathBuf>)> {
+        let (port, data_dir) = self.ipc_endpoint()?;
+        Some((port, data_dir, self.ipc_token_file()))
     }
 
     pub fn config(&self) -> Option<&Config> {
@@ -241,11 +317,166 @@ impl Engine {
     pub fn keep_chats_local(&self, on: bool) -> Result<(), String> {
         let dir = self.data_dir().ok_or("offline")?;
         zeron_proto::set_keep_chats_local(&dir, on).map_err(|error| error.to_string())?;
+        if on && self.target.borrow().is_some() {
+            // Leaving a secondary org daemon: drop only the client socket so the org
+            // daemon keeps running until its idle exit, and reconnect primary local.
+            *self.target.borrow_mut() = None;
+            self.target_gen.set(self.target_gen.get().wrapping_add(1));
+            self.conn_gen.set(self.conn_gen.get().wrapping_add(1));
+            if let Some(old) = self.rpc.borrow_mut().take() {
+                old.close();
+            }
+            self.scope.borrow_mut().take();
+            self.wake_supervisor();
+            return Ok(());
+        }
         self.follow_session();
         Ok(())
     }
 
+    fn wake_supervisor(&self) {
+        self.supervisor_seq.set(self.supervisor_seq.get().wrapping_add(1));
+        if let Some(waker) = self.supervisor_waker.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
+    async fn sleep_or_wake(&self, wait: Duration) {
+        let seen = self.supervisor_seq.get();
+        let mut timer = Box::pin(zgx::timer::sleep(wait));
+        std::future::poll_fn(|cx| {
+            if self.supervisor_seq.get() != seen {
+                return Poll::Ready(());
+            }
+            *self.supervisor_waker.borrow_mut() = Some(cx.waker().clone());
+            timer.as_mut().poll(cx)
+        })
+        .await;
+    }
+
+    fn attach_rpc(self: &Rc<Self>, rpc: Rpc) {
+        let my_gen = self.conn_gen.get().wrapping_add(1);
+        self.conn_gen.set(my_gen);
+        self.answered.set(true);
+        eprintln!("zeron-zgx: engine: connected");
+        let old = self.rpc.borrow_mut().replace(rpc.clone());
+        if let Some(old) = old {
+            old.close();
+        }
+        self.scope.borrow_mut().take();
+        self.restarting.set(false);
+        let (me, info) = (self.clone(), rpc.clone());
+        self.spawn(async move {
+            if let Ok(answer) = info.call("EngineInfo", json!({})).await
+                && me.conn_gen.get() == my_gen
+            {
+                *me.scope.borrow_mut() = answer["workspaceScope"].as_str().map(Into::into);
+                me.follow_session();
+            }
+        });
+        let (me, pump_rpc) = (self.clone(), rpc.clone());
+        self.spawn(async move {
+            let reason = pump_rpc.pump().await;
+            if me.conn_gen.get() == my_gen {
+                me.rpc.borrow_mut().take();
+                me.down_since.set(Instant::now());
+                eprintln!("zeron-zgx: engine: connection ended ({reason})");
+                me.wake_supervisor();
+            }
+        });
+        let listeners = self.listeners.borrow().clone();
+        for listener in listeners {
+            listener(&rpc);
+        }
+        self.wake_supervisor();
+    }
+
+    /// Connect to or spawn the detached engine daemon for `(org_id, user_id)` and
+    /// retarget all ZGX subscriptions to it without stopping sibling org daemons.
+    pub async fn switch_org(self: &Rc<Self>, org_id: &str, user_id: &str) -> Result<(), String> {
+        if !descriptor::valid_profile_id(org_id) || !descriptor::valid_profile_id(user_id) {
+            return Err("invalid".into());
+        }
+        let config = self.config.as_ref().map_err(|_| "offline".to_string())?.clone();
+        if self.active_org().as_deref() == Some(org_id)
+            && self.target.borrow().as_ref().is_some_and(|t| t.org_id == org_id && t.user_id == user_id)
+            && self.rpc.borrow().as_ref().is_some_and(|r| !r.is_closed())
+        {
+            return Ok(());
+        }
+
+        let switch_id = self.target_gen.get().wrapping_add(1);
+        self.target_gen.set(switch_id);
+        let profile_root = descriptor::synced_profile_root(&config.data_dir, org_id, user_id);
+
+        let (rpc, port, token_file) = self
+            .connect_or_spawn_org(&config, &profile_root, org_id, switch_id)
+            .await?;
+
+        if self.target_gen.get() != switch_id {
+            rpc.close();
+            return Err("cancelled".into());
+        }
+
+        *self.target.borrow_mut() = Some(OrgTarget {
+            org_id: org_id.to_string(),
+            user_id: user_id.to_string(),
+            profile_root,
+            port,
+            token_file,
+        });
+        *self.observed_org.borrow_mut() = Some(org_id.to_string());
+        self.attach_rpc(rpc);
+        Ok(())
+    }
+
+    async fn connect_or_spawn_org(
+        &self,
+        config: &Config,
+        profile_root: &Path,
+        org_id: &str,
+        switch_id: u64,
+    ) -> Result<(Rpc, u16, PathBuf), String> {
+        if let Some((rpc, port, token_file)) = try_connect_profile(config, profile_root).await {
+            return Ok((rpc, port, token_file));
+        }
+
+        if !descriptor::profile_held(profile_root) {
+            if zeron_launch::data_dir_held(&config.data_dir) {
+                // Pre-merge fallback: a legacy single daemon still holds data_dir/engine.lock
+                // without per-profile engine.json, so switch active org on it instead of
+                // spawning a conflicting legacy lock holder.
+                if let Some(current) = self.rpc.borrow().clone().filter(|r| !r.is_closed()) {
+                    current
+                        .call("SelectOrg", json!({ "organizationId": org_id }))
+                        .await?;
+                    return Ok((current, config.port, config.data_dir.join("ipc-token")));
+                }
+            } else {
+                manager::spawn_org(config, org_id, SECONDARY_IDLE_EXIT_SECS)?;
+            }
+        }
+
+        let deadline = Instant::now() + SWITCH_WAIT;
+        loop {
+            if self.target_gen.get() != switch_id {
+                return Err("cancelled".into());
+            }
+            if let Some((rpc, port, token_file)) = try_connect_profile(config, profile_root).await {
+                return Ok((rpc, port, token_file));
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out".into());
+            }
+            zgx::timer::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     fn follow_session(&self) {
+        if !self.signed_in.get() && self.target.borrow().is_some() {
+            *self.target.borrow_mut() = None;
+            *self.observed_org.borrow_mut() = None;
+        }
         let scope = self.scope.borrow().clone();
         let keep_local = self.keeps_chats_local();
         if self.restarting.get() || !manager::needs_restart(scope.as_deref(), self.signed_in.get(), keep_local) {
@@ -279,43 +510,73 @@ impl Engine {
         let mut said_unreachable = false;
         let mut refused = None::<Option<String>>;
         loop {
-            let token = rpc::read_token(&config.data_dir);
+            if self.rpc.borrow().is_some() {
+                delay = Duration::from_millis(250);
+                said = None;
+                said_unreachable = false;
+                refused = None;
+                self.sleep_or_wake(Duration::from_secs(60)).await;
+                continue;
+            }
+            let target = self.target.borrow().clone();
+            let (port, token_path, token) = match &target {
+                Some(t) => {
+                    if let Some(desc) = descriptor::read_descriptor(&t.profile_root)
+                        && desc.port > 0
+                    {
+                        let file = descriptor::token_file_for(&desc, &t.profile_root);
+                        let tok = rpc::read_token_or_file(&config.data_dir, Some(&file));
+                        if let Some(slot) = &mut *self.target.borrow_mut()
+                            && slot.org_id == t.org_id
+                        {
+                            slot.port = desc.port;
+                            slot.token_file = file.clone();
+                        }
+                        (desc.port, file, tok)
+                    } else {
+                        let tok = rpc::read_token_or_file(&config.data_dir, Some(&t.token_file));
+                        (t.port, t.token_file.clone(), tok)
+                    }
+                }
+                None => (
+                    config.port,
+                    config.data_dir.join("ipc-token"),
+                    rpc::read_token(&config.data_dir),
+                ),
+            };
             let stale = refused.as_ref() == Some(&token);
             let mut refused_now = false;
-            if !zeron_launch::data_dir_held(&config.data_dir) {
-                self.spawner.borrow_mut().start_if_due(config);
+            match &target {
+                Some(t) => {
+                    if !descriptor::profile_held(&t.profile_root)
+                        && !zeron_launch::data_dir_held(&config.data_dir)
+                    {
+                        let _ = manager::spawn_org(config, &t.org_id, SECONDARY_IDLE_EXIT_SECS);
+                    }
+                }
+                None => {
+                    if !descriptor::primary_profile_held(&config.data_dir, config.port) {
+                        self.spawner.borrow_mut().start_if_due(config);
+                    }
+                }
             }
-            match rpc::connect(config.port, token.clone()).await {
+            match rpc::connect(port, token.clone()).await {
                 Ok(rpc) => {
                     delay = Duration::from_millis(250);
                     said = None;
                     said_unreachable = false;
                     refused = None;
-                    self.answered.set(true);
-                    eprintln!("zeron-zgx: engine: connected");
-                    *self.rpc.borrow_mut() = Some(rpc.clone());
-                    self.scope.borrow_mut().take();
-                    self.restarting.set(false);
-                    let (me, info) = (self.clone(), rpc.clone());
-                    self.spawn(async move {
-                        if let Ok(answer) = info.call("EngineInfo", json!({})).await {
-                            *me.scope.borrow_mut() = answer["workspaceScope"].as_str().map(Into::into);
-                            me.follow_session();
-                        }
-                    });
-                    let listeners = self.listeners.borrow().clone();
-                    for listener in listeners {
-                        listener(&rpc);
-                    }
-                    let reason = rpc.pump().await;
-                    self.rpc.borrow_mut().take();
-                    self.down_since.set(Instant::now());
-                    eprintln!("zeron-zgx: engine: connection ended ({reason})");
+                    self.attach_rpc(rpc);
+                    continue;
                 }
                 Err(DialError::Refused) => {
                     refused = None;
-                    let mut spawner = self.spawner.borrow_mut();
-                    if spawner.start_if_due(config) || spawner.held() || spawner.starting() {
+                    if target.is_none() {
+                        let mut spawner = self.spawner.borrow_mut();
+                        if spawner.start_if_due(config) || spawner.held() || spawner.starting() {
+                            delay = Duration::from_millis(100);
+                        }
+                    } else {
                         delay = Duration::from_millis(100);
                     }
                 }
@@ -323,7 +584,7 @@ impl Engine {
                     if stale && said.as_deref() != Some(STALE_TOKEN) {
                         eprintln!(
                             "zeron-zgx: engine: {STALE_TOKEN} ({}): trying it again less often",
-                            config.data_dir.join("ipc-token").display()
+                            token_path.display()
                         );
                         said = Some(STALE_TOKEN.to_string());
                     }
@@ -347,15 +608,31 @@ impl Engine {
             }
             let waited = Instant::now();
             loop {
-                zgx::timer::sleep(delay.min(TOKEN_LOOK)).await;
-                let changed = refused.as_ref().is_some_and(|was| *was != rpc::read_token(&config.data_dir));
-                if changed || waited.elapsed() >= delay {
+                let seq = self.supervisor_seq.get();
+                self.sleep_or_wake(delay.min(TOKEN_LOOK)).await;
+                let current_tok = match &*self.target.borrow() {
+                    Some(t) => rpc::read_token_or_file(&config.data_dir, Some(&t.token_file)),
+                    None => rpc::read_token(&config.data_dir),
+                };
+                let changed = refused.as_ref().is_some_and(|was| *was != current_tok);
+                if self.supervisor_seq.get() != seq || changed || waited.elapsed() >= delay {
                     break;
                 }
             }
             delay = next_delay(delay, stale && refused_now);
         }
     }
+}
+
+async fn try_connect_profile(config: &Config, profile_root: &Path) -> Option<(Rpc, u16, PathBuf)> {
+    let desc = descriptor::read_descriptor(profile_root)?;
+    if desc.port == 0 || !descriptor::profile_held(profile_root) {
+        return None;
+    }
+    let token_file = descriptor::token_file_for(&desc, profile_root);
+    let token = rpc::read_token_or_file(&config.data_dir, Some(&token_file));
+    let rpc = rpc::connect(desc.port, token).await.ok()?;
+    Some((rpc, desc.port, token_file))
 }
 
 const STALE_TOKEN: &str = "the engine refuses this window's token";
@@ -473,5 +750,124 @@ mod tests {
         assert!(!keeps_waiting(true, true));
         assert!(!says_unreachable(false, true, true, Duration::from_secs(1)));
         assert!(says_unreachable(false, true, true, CONNECT_WAIT));
+    }
+
+    fn mock_ws_daemon(expected_token: String, stop_seen: std::sync::Arc<std::sync::atomic::AtomicBool>) -> u16 {
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let expected = expected_token.clone();
+                let stop_seen = stop_seen.clone();
+                std::thread::spawn(move || {
+                    let mut got_auth = None::<String>;
+                    let Ok(mut socket) = tungstenite::accept_hdr(stream, |req: &tungstenite::handshake::server::Request, resp| {
+                        got_auth = req
+                            .headers()
+                            .get(tungstenite::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        if got_auth.as_deref() != Some(format!("Bearer {expected}").as_str()) {
+                            return Err(tungstenite::http::Response::builder().status(401).body(None).unwrap());
+                        }
+                        Ok(resp)
+                    }) else {
+                        return;
+                    };
+                    while let Ok(msg) = socket.read() {
+                        if let tungstenite::Message::Text(text) = msg {
+                            let req: Json = serde_json::from_str(&text).unwrap_or_default();
+                            let method = req["method"].as_str().unwrap_or_default();
+                            if method == "StopEngine" {
+                                stop_seen.store(true, Ordering::Release);
+                            }
+                            let reply = json!({ "id": req["id"], "ok": { "workspaceScope": "synced" } }).to_string();
+                            let _ = socket.send(tungstenite::Message::text(reply));
+                        } else if matches!(msg, tungstenite::Message::Close(_)) {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn switch_org_targets_profile_descriptor_and_never_stops_previous_daemon() {
+        use std::fs::File;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let port_a = mock_ws_daemon("tok-a".into(), stop_a.clone());
+        let port_b = mock_ws_daemon("tok-b".into(), stop_b.clone());
+
+        let write_profile = |org_id: &str, user_id: &str, port: u16, token: &str| {
+            let root = descriptor::synced_profile_root(&data_dir, org_id, user_id);
+            std::fs::create_dir_all(&root).unwrap();
+            let lock = File::options().create(true).read(true).write(true).open(root.join("engine.lock")).unwrap();
+            lock.try_lock().unwrap();
+            let token_file = root.join("ipc-token");
+            std::fs::write(&token_file, token).unwrap();
+            let desc = descriptor::EngineDescriptor {
+                pid: 1000 + u32::from(port % 100),
+                port,
+                build_id: None,
+                org_id: Some(org_id.into()),
+                user_id: Some(user_id.into()),
+                scope: "synced".into(),
+                ipc_token_file: token_file,
+                started_at_ms: 1_700_000_000_000,
+            };
+            std::fs::write(descriptor::descriptor_path(&root), serde_json::to_string(&desc).unwrap()).unwrap();
+            lock
+        };
+
+        let _lock_a = write_profile("org_a", "user_1", port_a, "tok-a");
+        let _lock_b = write_profile("org_b", "user_1", port_b, "tok-b");
+
+        let config = Config::test_config(port_a, &data_dir);
+        let engine = Rc::new(Engine::test_engine(config));
+        let connected = Rc::new(Cell::new(0usize));
+        let seen = connected.clone();
+        engine.on_connect(move |_| seen.set(seen.get() + 1));
+
+        // Connect Org A
+        run(engine.switch_org("org_a", "user_1")).expect("switch to org_a");
+        assert_eq!(engine.active_org().as_deref(), Some("org_a"));
+        assert_eq!(engine.ipc_endpoint().map(|(p, _)| p), Some(port_a));
+        assert_eq!(
+            engine.ipc_token_file(),
+            Some(descriptor::synced_profile_root(&data_dir, "org_a", "user_1").join("ipc-token"))
+        );
+        assert_eq!(connected.get(), 1);
+
+        // Switch to Org B: must dial port_b + tok-b and NEVER call StopEngine on Org A
+        run(engine.switch_org("org_b", "user_1")).expect("switch to org_b");
+        assert_eq!(engine.active_org().as_deref(), Some("org_b"));
+        assert_eq!(engine.ipc_endpoint().map(|(p, _)| p), Some(port_b));
+        assert_eq!(
+            engine.ipc_token_file(),
+            Some(descriptor::synced_profile_root(&data_dir, "org_b", "user_1").join("ipc-token"))
+        );
+        assert_eq!(connected.get(), 2);
+        assert!(!stop_a.load(Ordering::Acquire), "previous org daemon must never be stopped");
+        assert!(!stop_b.load(Ordering::Acquire));
+
+        // Switching back to Org A still works cleanly
+        run(engine.switch_org("org_a", "user_1")).expect("switch back to org_a");
+        assert_eq!(engine.active_org().as_deref(), Some("org_a"));
+        assert_eq!(connected.get(), 3);
+        assert!(!stop_b.load(Ordering::Acquire));
+
+        // Invalid path traversal IDs are rejected
+        assert_eq!(run(engine.switch_org("../evil", "user_1")), Err("invalid".into()));
     }
 }

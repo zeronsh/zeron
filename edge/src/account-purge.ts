@@ -21,11 +21,18 @@ import { AUTH_USER_HEADER, ROOM_KIND_HEADER, type Env } from "./env";
 import { deletePrefix, PURGE_INVENTORY_PATH, PURGE_PATH } from "./room-purge";
 import { userDirectoryStub, type AccountDeletionSource } from "./user-directory";
 import { deleteUserBlobs } from "./user-images";
+import { orgRoomName } from "./org-room";
 
 export interface AccountPurgeParams {
   readonly deletionId: string;
   readonly userId: string;
   readonly orgIds: readonly string[];
+}
+
+export interface OrgPurgeParams {
+  readonly orgId: string;
+  readonly memberUserIds: readonly string[];
+  readonly requestedBy: string;
 }
 
 export interface PurgeInventory {
@@ -53,6 +60,7 @@ type PurgeEnv = Pick<
   | "DEVICE_ROOMS"
   | "PREVIEW_ROOMS"
   | "REGISTRY_ROOMS"
+  | "ORG_ROOMS"
   | "CLOUD_ACCOUNTS"
   | "USER_DIRECTORY"
   | "VAULT"
@@ -117,12 +125,30 @@ export const purgeChats = async (env: PurgeEnv, userId: string, chatIds: readonl
   return { purged, skipped };
 };
 
-export const purgeDevices = async (env: PurgeEnv, userId: string, deviceIds: readonly string[]) => {
+export const purgeDevices = async (
+  env: PurgeEnv,
+  userId: string,
+  deviceIds: readonly string[],
+  orgIds: readonly string[] = [],
+  includeLegacy = true
+) => {
   let purged = 0;
   let skipped = 0;
   for (const deviceId of deviceIds) {
-    if ((await purgeRoom(env.DEVICE_ROOMS, `d2/${deviceId}`, userId)) === "foreign") skipped++;
-    else purged++;
+    let deviceForeign = false;
+    let anyPurged = false;
+    if (includeLegacy) {
+      const legacy = await purgeRoom(env.DEVICE_ROOMS, `d2/${deviceId}`, userId);
+      if (legacy === "foreign") deviceForeign = true;
+      else if (legacy === "purged") anyPurged = true;
+    }
+    for (const orgId of orgIds) {
+      const scoped = await purgeRoom(env.DEVICE_ROOMS, `d3/${orgId}/${deviceId}`, userId);
+      if (scoped === "foreign") deviceForeign = true;
+      else if (scoped === "purged") anyPurged = true;
+    }
+    if (deviceForeign) skipped++;
+    else if (anyPurged) purged++;
   }
   return { purged, skipped };
 };
@@ -233,7 +259,7 @@ export class AccountPurgeWorkflow extends WorkflowEntrypoint<Env, AccountPurgePa
         report.chats += done.purged;
         report.chatsSkipped += done.skipped;
       }
-      const devices = await step.do("devices", STEP, () => purgeDevices(env, userId, inventory.devices));
+      const devices = await step.do("devices", STEP, () => purgeDevices(env, userId, inventory.devices, orgIds));
       report.devices = devices.purged;
       report.devicesSkipped = devices.skipped;
 
@@ -308,3 +334,71 @@ export const startAccountPurge = async (
   });
   return { deletionId };
 };
+
+export interface OrgPurgeReport {
+  readonly orgId: string;
+  readonly orgRoomPurged: boolean;
+  readonly membersProcessed: number;
+  readonly chats: number;
+  readonly devices: number;
+  readonly cloudSessionsLeft: number;
+}
+
+export class OrgPurgeWorkflow extends WorkflowEntrypoint<Env, OrgPurgeParams> {
+  async run(event: WorkflowEvent<OrgPurgeParams>, step: WorkflowStep): Promise<OrgPurgeReport> {
+    const { orgId } = event.payload;
+    const env = this.env;
+
+    const orgRoomPurged = await step.do("org-room", STEP, async () => {
+      if (!env.ORG_ROOMS) return false;
+      const stub = env.ORG_ROOMS.get(env.ORG_ROOMS.idFromName(orgRoomName(orgId)));
+      await stub.purgeOrg();
+      return true;
+    });
+
+    const memberUserIds = await step.do("members", STEP, async () => {
+      const known = (await userDirectoryStub(env)?.orgMemberIds(orgId)) ?? [];
+      return [...new Set([...event.payload.memberUserIds, ...known])].sort();
+    });
+
+    let chats = 0;
+    let devices = 0;
+    let cloudSessionsLeft = 0;
+
+    for (let idx = 0; idx < memberUserIds.length; idx++) {
+      const userId = memberUserIds[idx]!;
+      const inventory = await step.do(`inventory-${idx}`, STEP, () => purgeInventory(env, userId, [orgId]));
+      let left = await step.do(`cloud-${idx}`, STEP, () => destroyCloud(env, userId, [orgId]));
+      for (let round = 1; left > 0 && round <= CLOUD_WAIT_ROUNDS; round++) {
+        await step.sleep(`cloud-wait-${idx}-${round}`, "30 seconds");
+        left = await step.do(`cloud-${idx}-${round}`, STEP, () => destroyCloud(env, userId, [orgId]));
+      }
+      cloudSessionsLeft += left;
+
+      for (let i = 0; i < inventory.chats.length; i += CHAT_CHUNK) {
+        const chunk = inventory.chats.slice(i, i + CHAT_CHUNK);
+        const done = await step.do(`chats-${idx}-${i / CHAT_CHUNK}`, STEP, () => purgeChats(env, userId, chunk));
+        chats += done.purged;
+      }
+
+      const devDone = await step.do(`devices-${idx}`, STEP, () =>
+        purgeDevices(env, userId, inventory.devices, [orgId], false)
+      );
+      devices += devDone.purged;
+
+      await step.do(`user-rooms-${idx}`, STEP, async () => {
+        await purgeUserRooms(env, userId, [orgId]);
+        return true;
+      });
+    }
+
+    return {
+      orgId,
+      orgRoomPurged,
+      membersProcessed: memberUserIds.length,
+      chats,
+      devices,
+      cloudSessionsLeft
+    };
+  }
+}

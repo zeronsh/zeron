@@ -1,7 +1,8 @@
 import type { VaultRpc } from "../vault/src/api";
-import type { AccountPurgeParams } from "./account-purge";
+import type { AccountPurgeParams, OrgPurgeParams } from "./account-purge";
 import type { CloudAccount, LifecycleParams, ProvisionParams } from "./cloud/cloud-account";
 import type { CloudIndex } from "./cloud/cloud-index";
+import type { OrgRoom } from "./org-room";
 
 export interface Env {
   SESSION_ROOMS: DurableObjectNamespace;
@@ -13,6 +14,8 @@ export interface Env {
   /** chat2 session rooms (`chat2/{chatId}`) — dumb authenticated log relays
    * replacing SessionRoom's loro-aware s2 rooms (docs/chat2-sync.md). */
   CHAT_ROOMS: DurableObjectNamespace;
+  /** Per-organization control plane (`org1/{orgId}`; org-room.ts). */
+  ORG_ROOMS: DurableObjectNamespace<OrgRoom>;
   BLOBS: R2Bucket;
   /** Per-user limits on attachment bytes stored and not yet collected by a
    * Cloud machine (attachment-blobs.ts). Unset ⇒ 1 GiB and 500 files. */
@@ -74,6 +77,7 @@ export interface Env {
   CLOUD_SLEEP?: Workflow<LifecycleParams>;
   CLOUD_DELETE?: Workflow<LifecycleParams>;
   ACCOUNT_PURGE?: Workflow<AccountPurgeParams>;
+  ORG_PURGE?: Workflow<OrgPurgeParams>;
   /** zeron-vault's `VaultApi` entrypoint (service binding; no HTTP). */
   VAULT?: VaultRpc;
   /** Provider for NEW Cloud sandboxes (cloud/providers): "boat" (default)

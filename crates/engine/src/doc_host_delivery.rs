@@ -130,13 +130,17 @@ async fn deliver(weak: std::sync::Weak<DocHostInner>, chat: &str) {
         let sent = async {
             let bearer = edge.bearer().await?;
             let url = format!("{}/device/{target}/nudge", edge.url.trim_end_matches('/'));
-            host.inner
+            let mut req = host
+                .inner
                 .http
                 .post(url)
                 .bearer_auth(bearer)
                 .json(&serde_json::json!({ "chatId": chat }))
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
+                .timeout(std::time::Duration::from_secs(10));
+            if edge.org_id.as_deref().is_some_and(|o| !o.is_empty()) {
+                req = req.header("x-zeron-device-v3", "1");
+            }
+            req.send()
                 .await
                 .map_err(|err| EngineError::Other(describe_http_error(err)))
         }

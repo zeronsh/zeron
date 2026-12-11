@@ -20,6 +20,7 @@ const STAGING_DATA: &str = ".zeron-staging";
 const BETA: bool = cfg!(feature = "beta");
 
 const SPAWN_SPACING: Duration = Duration::from_secs(10);
+pub const SECONDARY_IDLE_EXIT_SECS: u64 = 900;
 
 #[derive(Clone)]
 pub struct Config {
@@ -41,6 +42,21 @@ const STARTED: &str = "zgx-started-build";
 impl Config {
     pub fn startable(&self) -> Option<&Path> {
         if self.spawn { self.bin.as_deref() } else { None }
+    }
+
+    #[cfg(test)]
+    pub fn test_config(port: u16, data_dir: &Path) -> Self {
+        Self {
+            port,
+            data_dir: data_dir.to_path_buf(),
+            bin: None,
+            home: None,
+            spawn: false,
+            edge: String::new(),
+            client: String::new(),
+            callback_port: 0,
+            managed: false,
+        }
     }
 
     pub fn follows_bundle(&self) -> bool {
@@ -238,7 +254,7 @@ impl Spawner {
             }
             return false;
         };
-        if zeron_launch::data_dir_held(&config.data_dir) {
+        if crate::engine::descriptor::primary_profile_held(&config.data_dir, config.port) {
             if !self.said_held {
                 self.said_held = true;
                 eprintln!("zeron-zgx: engine: another holds {} and isn't serving; waiting for it", config.data_dir.display());
@@ -264,16 +280,22 @@ impl Spawner {
     }
 }
 
-fn launch(config: &Config) -> std::io::Result<()> {
+fn launch_detached(
+    config: &Config,
+    port: u16,
+    org_id: Option<&str>,
+    idle_exit_secs: Option<u64>,
+) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let child = zeron_launch::launch(
         &zeron_launch::LaunchConfig {
             data_dir: config.data_dir.clone(),
-            ipc_port: config.port,
+            ipc_port: port,
             edge_url: config.edge.clone(),
             workos_client_id: Some(config.client.clone()),
             edge_token: None,
-            org_id: None,
+            org_id: org_id.map(str::to_owned),
+            idle_exit_secs,
         },
         &exe,
     )?;
@@ -281,14 +303,18 @@ fn launch(config: &Config) -> std::io::Result<()> {
     Ok(())
 }
 
-fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
+fn dev_engine_command(
+    config: &Config,
+    bin: &Path,
+    port: u16,
+    org_id: Option<&str>,
+    idle_exit_secs: Option<u64>,
+) -> std::io::Result<std::process::Command> {
     std::fs::create_dir_all(&config.data_dir)?;
-    let started = config.data_dir.join(STARTED);
-    let _ = std::fs::remove_file(&started);
     let mut command = std::process::Command::new(bin);
     command
         .env("ZERON_DATA_DIR", &config.data_dir)
-        .env("ZERON_IPC_PORT", config.port.to_string())
+        .env("ZERON_IPC_PORT", port.to_string())
         .env("ZERON_EDGE_URL", &config.edge)
         .env("ZERON_WORKOS_CLIENT_ID", &config.client)
         .env("ZERON_CALLBACK_PORT", config.callback_port.to_string())
@@ -297,6 +323,14 @@ fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
         .env_remove("ZERON_EDGE_TOKEN")
         .env_remove("ZERON_IPC_TOKEN")
         .env_remove("ZERON_IPC_TOKEN_FILE");
+    match org_id {
+        Some(org) => command.env("ZERON_ORG_ID", org),
+        None => command.env_remove("ZERON_ORG_ID"),
+    };
+    match idle_exit_secs {
+        Some(secs) => command.env("ZERON_IDLE_EXIT_SECS", secs.to_string()),
+        None => command.env_remove("ZERON_IDLE_EXIT_SECS"),
+    };
     // Unpackaged non-beta checkout builds (both debug and `--release`) opt the
     // spawned development engine into checkout built-in plugin registration so
     // `SetBuiltinPlugins { dev: true }` works across build profiles while
@@ -324,6 +358,13 @@ fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    Ok(command)
+}
+
+fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
+    let started = config.data_dir.join(STARTED);
+    let _ = std::fs::remove_file(&started);
+    let mut command = dev_engine_command(config, bin, config.port, None, None)?;
     let child = command.spawn()?;
     let bin = bin.to_path_buf();
     std::thread::spawn(move || {
@@ -334,6 +375,35 @@ fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+pub fn spawn_org(config: &Config, org_id: &str, idle_exit_secs: u64) -> Result<(), String> {
+    let Some(bin) = config.startable() else {
+        return Err("offline".into());
+    };
+    let res = if config.managed {
+        launch_detached(config, 0, Some(org_id), Some(idle_exit_secs))
+    } else {
+        let mut command = dev_engine_command(config, bin, 0, Some(org_id), Some(idle_exit_secs))
+            .map_err(|error| error.to_string())?;
+        let child = command.spawn().map_err(|error| error.to_string())?;
+        zeron_launch::reap(child);
+        Ok(())
+    };
+    match res {
+        Ok(()) => {
+            eprintln!("zeron-zgx: engine: started detached org daemon ({org_id})");
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("zeron-zgx: engine: failed to start org daemon ({org_id}): {error}");
+            Err("failed".into())
+        }
+    }
+}
+
+fn launch(config: &Config) -> std::io::Result<()> {
+    launch_detached(config, config.port, None, None)
 }
 
 pub fn needs_restart(scope: Option<&str>, signed_in: bool, keep_local: bool) -> bool {
@@ -510,5 +580,31 @@ mod tests {
         let home = Path::new("/Users/someone");
         assert_eq!(expand("~/.zeron-staging", home), home.join(".zeron-staging"));
         assert_eq!(expand("/tmp/x", home), PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn org_daemon_command_sets_ephemeral_port_org_id_and_idle_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("zeron-engine");
+        let config = Config {
+            port: 27871,
+            data_dir: dir.path().join("data"),
+            bin: Some(bin.clone()),
+            home: None,
+            spawn: true,
+            edge: "https://staging.zeron.sh".into(),
+            client: "client_1".into(),
+            callback_port: 27872,
+            managed: false,
+        };
+        let cmd = dev_engine_command(&config, &bin, 0, Some("org_01B"), Some(SECONDARY_IDLE_EXIT_SECS)).unwrap();
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v.and_then(|s| s.to_str()).map(str::to_string))))
+            .collect();
+        assert_eq!(envs.get("ZERON_IPC_PORT").and_then(|v| v.as_deref()), Some("0"));
+        assert_eq!(envs.get("ZERON_ORG_ID").and_then(|v| v.as_deref()), Some("org_01B"));
+        assert_eq!(envs.get("ZERON_IDLE_EXIT_SECS").and_then(|v| v.as_deref()), Some("900"));
+        assert_eq!(envs.get("ZERON_DATA_DIR").and_then(|v| v.as_deref()), Some(config.data_dir.to_string_lossy().as_ref()));
     }
 }

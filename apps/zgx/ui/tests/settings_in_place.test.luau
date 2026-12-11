@@ -209,8 +209,10 @@ test("each heading shows once, its pages under it, ahead of Archived", function(
 	local function at(label: string): number
 		return (tree:find(`"{label}"`, 1, true)) or 0
 	end
-	local _, headings = tree:gsub('"Organization"', "")
+	local _, headings = tree:gsub('"Personal"', "")
 	expect(headings).to_be(1)
+	local _, orgs = tree:gsub('"Organization"', "")
+	expect(orgs).to_be(2)
 	expect(at("Personal") < at("General")).to_be(true)
 	expect(at("Account") < at("Devices")).to_be(true)
 	expect(at("Providers") < at("Organization")).to_be(true)

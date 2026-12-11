@@ -353,19 +353,40 @@ pub async fn connect_ipc(
     port: u16,
     data_dir: Option<&std::path::Path>,
 ) -> Result<RpcClient, RpcError> {
-    connect_ipc_with(port, data_dir, crate::ipc_auth::client_tokens(data_dir)).await
+    connect_ipc_with(port, data_dir, None, crate::ipc_auth::client_tokens(data_dir)).await
+}
+
+pub async fn connect_ipc_with_token_file(
+    port: u16,
+    token_file: Option<&std::path::Path>,
+    data_dir: Option<&std::path::Path>,
+) -> Result<RpcClient, RpcError> {
+    let Some(path) = token_file else {
+        return connect_ipc(port, data_dir).await;
+    };
+    let token = crate::ipc_auth::read_token(path).map_err(|err| {
+        RpcError::Transport(format!("cannot read IPC token file {}: {err}", path.display()))
+    })?;
+    let Some(token) = token else {
+        return Err(RpcError::Transport(format!(
+            "missing or empty IPC token file {}",
+            path.display()
+        )));
+    };
+    connect_ipc_with(port, data_dir, Some(path), vec![token]).await
 }
 
 pub async fn connect_ipc_as_agent(
     port: u16,
     data_dir: Option<&std::path::Path>,
 ) -> Result<RpcClient, RpcError> {
-    connect_ipc_with(port, data_dir, crate::ipc_auth::agent_client_tokens(data_dir)).await
+    connect_ipc_with(port, data_dir, None, crate::ipc_auth::agent_client_tokens(data_dir)).await
 }
 
 async fn connect_ipc_with(
     port: u16,
     data_dir: Option<&std::path::Path>,
+    token_file: Option<&std::path::Path>,
     tokens: Vec<String>,
 ) -> Result<RpcClient, RpcError> {
     let url = format!("ws://127.0.0.1:{port}");
@@ -379,8 +400,9 @@ async fn connect_ipc_with(
             Ok(client) => return Ok(client),
         }
     }
-    let file = data_dir
-        .map(|dir| crate::ipc_auth::token_path(dir).display().to_string())
+    let file = token_file
+        .map(|path| path.display().to_string())
+        .or_else(|| data_dir.map(|dir| crate::ipc_auth::token_path(dir).display().to_string()))
         .unwrap_or_else(|| "the engine's ipc-token file".into());
     Err(RpcError::Transport(format!(
         "the engine on 127.0.0.1:{port} rejected this client's IPC token (401) — \

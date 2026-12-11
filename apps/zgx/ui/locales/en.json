@@ -1995,12 +1995,21 @@
         "invalid": "That doesn't look right.",
         "too_large": "That picture is too large. Try a smaller one.",
         "last_admin": "You're the only admin of your organization. Make someone else an admin first.",
+        "sole_member": "You're the only member left in this organization. Delete the organization instead of leaving it.",
+        "org_limit": "You've reached the maximum of 10 organizations.",
+        "expired": "This invitation has expired.",
         "busy": "Someone in your organization is changing roles right now. Try again in a moment.",
         "try_again": "Your account couldn't be deleted just now. Nothing was removed. Try again in a moment.",
         "timed_out": "Signing in again took too long, so nothing was deleted. Try again."
       },
       "couldnt_save_name": "Couldn't save your name",
       "couldnt_rename_org": "Couldn't rename the organization",
+      "couldnt_switch_org": "Couldn't switch organization",
+      "couldnt_create_org": "Couldn't create organization",
+      "couldnt_save_policies": "Couldn't save security policies",
+      "couldnt_leave_org": "Couldn't leave organization",
+      "couldnt_accept_invitation": "Couldn't accept invitation",
+      "couldnt_decline_invitation": "Couldn't decline invitation",
       "couldnt_remove": "Couldn't remove {name}",
       "couldnt_remove_them": "Couldn't remove them",
       "couldnt_change_role": "Couldn't change their role",
@@ -2010,6 +2019,68 @@
       "couldnt_save_title": "Couldn't save your title",
       "couldnt_change_photo": "Couldn't change your photo",
       "couldnt_remove_photo": "Couldn't remove your photo"
+    },
+    "organization": {
+      "title": "Organization",
+      "terms": "organization name security sharing policies drivers vault approval leave delete",
+      "description": "Manage {org} details, security policies, and membership.",
+      "description_empty": "Manage your active organization's settings and policies.",
+      "no_org": "No active organization",
+      "no_org_body": "Create or accept an invitation to an organization from the sidebar to manage it here.",
+      "couldnt_load": "Couldn't load organization settings",
+      "couldnt_load_body": "We couldn't reach Zeron's servers to load your organization.",
+      "overview_section": "Details",
+      "name_label": "Organization name",
+      "name_admin": "Visible to every member of this organization.",
+      "name_member": "Only an organization admin can rename the organization.",
+      "role_label": "Your role",
+      "id_label": "Organization ID",
+      "policies_section": "Security & sharing policies",
+      "policies_description": "Control how members share sessions, delegate local tools, and access org credentials.",
+      "policies_admin_hint": "Read-only — only organization admins can change security policies.",
+      "policies_failed": "Couldn't load security policies",
+      "policies_failed_body": "Try loading the organization's security policies again.",
+      "allow_whole_org_share": {
+        "label": "Allow org-wide session sharing",
+        "description": "Let session owners share sessions with everyone in the organization."
+      },
+      "allow_local_host_drivers": {
+        "label": "Allow remote drivers on local devices",
+        "description": "Let teammates act as drivers on sessions hosted on a member's computer."
+      },
+      "allow_local_vault_leases": {
+        "label": "Allow local org credential leases",
+        "description": "Allow enrolled personal devices to pull short-lived leases for org vault keys."
+      },
+      "default_local_approval_owner_only": {
+        "label": "Require device owner for local approvals",
+        "description": "Default new shared local sessions so only the host owner can approve tool permissions."
+      },
+      "danger_section": "Danger zone",
+      "leave": {
+        "label": "Leave organization",
+        "description": "Remove yourself from this organization and stop syncing its workspaces here.",
+        "confirm_title": "Leave {org}?",
+        "confirm_body": "You will lose access to shared sessions and workspaces in {org}.",
+        "confirm": "Leave organization",
+        "last_admin": "You're the last admin in this organization. Promote another member to admin in Members first, or delete the organization instead.",
+        "sole_member": "You're the only member left in this organization. Delete the organization instead of leaving it.",
+        "left": "Left {org}"
+      },
+      "delete": {
+        "label": "Delete organization",
+        "description": "Permanently delete this organization, its members' access, and all shared workspace data. This can't be undone.",
+        "busy": "Deleting organization…",
+        "confirm_title": "Delete {org}?",
+        "confirm_body": "This permanently deletes {org} and removes access for all members. This cannot be undone.",
+        "confirm": "Delete organization",
+        "failed": "Couldn't delete organization",
+        "deleted": "Deleted {org}",
+        "step_up": {
+          "title": "Finish signing in to confirm",
+          "body": "Confirm it's you in the browser window that just opened — {org} will be deleted once you do."
+        }
+      }
     },
     "cloud": {
       "title": "Cloud",
@@ -2630,6 +2701,24 @@
     "edit": "Edit"
   },
   "shell": {
+    "org_switcher": {
+      "label": "Switch organization",
+      "no_org": "Select organization",
+      "organizations": "Organizations",
+      "pending_invitations": "Pending invitations",
+      "accept": "Accept",
+      "decline": "Decline",
+      "create_org": "Create organization…",
+      "create_title": "Create an organization",
+      "create_body": "Organizations give your team a shared workspace, devices, and settings.",
+      "create_confirm": "Create",
+      "create_name_label": "Organization name",
+      "create_placeholder": "Acme Labs",
+      "name_empty": "Enter an organization name.",
+      "name_too_long": "Keep the name under 80 characters.",
+      "invited_as": "Invited as {role}",
+      "joined": "Joined organization"
+    },
     "sidebar": {
       "unknown_device": "Unknown device",
       "chats": "Chats",
@@ -3654,6 +3743,9 @@
         "not_ready": "Your account is still being set up. Try again in a moment.",
         "rate_limited": "Too many tries. Wait a minute, then try again.",
         "refused": "That organization isn't open to you.",
+        "org_limit": "You have reached the 10-organization limit.",
+        "sole_member": "You are the only member left. Delete the organization instead of leaving it.",
+        "expired": "This invitation has expired.",
         "failed": "Something went wrong."
       }
     },

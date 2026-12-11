@@ -6,15 +6,14 @@ import { handlePublicCardRoute, handleUsernameRoute } from "../../src/card-route
 import { publicCardGate } from "../../src/card-gate";
 import { handleAdminRoute } from "../../src/cloud/billing";
 import {
-  autoWakeCloudDevice,
   handleBillingPublicRoute,
   handleCloudRoute,
   handleRunnerPublicRoute
 } from "../../src/cloud/routes";
 import type { Env } from "../../src/env";
-import { dialDeviceRoom } from "../../src/device-link";
+import { handleDeviceRoute } from "../../src/device-link";
 import { deviceParam, forward, isRegistryRowsSafeToRetry } from "../../src/forward";
-import { runnerChatGate, runnerDeviceGate } from "../../src/runner-access";
+import { runnerChatGate } from "../../src/runner-access";
 import type { RunnerDrop } from "../../src/runner-revocation";
 import { previewRoute } from "../../src/preview-route";
 import { releaseRoute } from "../../src/releases";
@@ -26,17 +25,19 @@ import { handleOnboardingRoute } from "../../src/onboarding-routes";
 import { handlePluginKeyRoute } from "../../src/plugin-keys";
 import { handleAdminDashboard, isAdminHost } from "../../src/admin-ui";
 import { handleAuthRoute } from "../../src/auth-routes";
+import { handleOrgRoute } from "../../src/org-route";
 import { handleErrorIngest, withEdgeFetchErrorHandling } from "../../src/errors";
 export { DeviceRoom } from "../../src/device-room";
 export { ChatRoom } from "../../src/chat-room";
 export { PreviewRoom } from "../../src/preview-room";
 export { RegistryRoom } from "../../src/registry-room";
+export { OrgRoom } from "../../src/org-room";
 export { CloudAccount } from "../../src/cloud/cloud-account";
 export { CloudIndex } from "../../src/cloud/cloud-index";
 export { UserDirectory } from "../../src/user-directory";
 export { PrReviewer } from "../../src/pr-reviewer-do";
 export { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "../../src/cloud/workflows";
-export { AccountPurgeWorkflow } from "../../src/account-purge";
+export { AccountPurgeWorkflow, OrgPurgeWorkflow } from "../../src/account-purge";
 
 export class TestLogRoom extends DurableObject {}
 
@@ -395,29 +396,14 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
     if (cloud) return cloud;
     const vault = await handleVaultRoute(request, env, auth, url);
     if (vault) return vault;
+    const orgRouted = await handleOrgRoute(request, env, auth, url);
+    if (orgRouted) return orgRouted;
     const preview = previewRoute(request, env, auth);
     if (preview) return preview;
     const parts = url.pathname.split("/").filter(Boolean);
     const id = /^[A-Za-z0-9_-]{1,128}$/;
-    if (parts[0] === "device" && parts[1] && id.test(parts[1])) {
-      const deviceId = parts[1];
-      const room = `d2/${deviceId}`;
-      let runnerEpoch: number | undefined;
-      if (parts[2] === "ws" || parts[2] === "nudge") {
-        const admission = await runnerDeviceGate(env, auth, deviceId);
-        if (admission.refused) return admission.refused;
-        runnerEpoch = admission.epoch;
-      }
-      if (parts[2] === "ws") {
-        return dialDeviceRoom(env, auth, request, url, deviceId, runnerEpoch);
-      }
-      if (parts[2] === "nudge" && request.method === "POST") {
-        autoWakeCloudDevice(env, ctx, auth, deviceId, env.CLOUD_EDGE_URL ?? url.origin);
-        return forward(env.DEVICE_ROOMS, room, request, auth, "/nudge", "");
-      }
-      if (parts[2] === "status") return forward(env.DEVICE_ROOMS, room, request, auth, "/status", "");
-      if (parts[2] === "sidecar" && parts[3]) return forward(env.DEVICE_ROOMS, room, request, auth, `/sidecar/${parts[3]}`, "");
-    }
+    const deviceRouted = await handleDeviceRoute(request, env, ctx, auth, url);
+    if (deviceRouted) return deviceRouted;
     if (parts[0] === "registry" && parts[1] === auth.orgId) {
       const room = `reg1/${parts[1]}/${auth.userId}`;
       if (parts[2] === "ws") return forward(env.REGISTRY_ROOMS, room, request, auth, "/ws", `?${deviceParam(url).replace(/^&/, "")}`);

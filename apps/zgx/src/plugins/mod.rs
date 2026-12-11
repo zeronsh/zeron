@@ -259,11 +259,11 @@ pub fn expose_own(host: &ScriptHost, id: &str) {
 const PRELOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 fn preload(b: &Rc<Bridge>) {
-    let Some((port, data_dir)) = engine::get().ipc_endpoint() else { return };
+    let Some((port, data_dir, token_file)) = engine::get().ipc_target() else { return };
     if engine::get().started_engine() || !zeron_launch::data_dir_held(&data_dir) {
         return;
     }
-    let Some(list) = crate::engine::rpc::ask_now(port, &data_dir, "WatchPlugins", json!({}), PRELOAD_WAIT) else {
+    let Some(list) = crate::engine::rpc::ask_now_with_token(port, &data_dir, token_file.as_deref(), "WatchPlugins", json!({}), PRELOAD_WAIT) else {
         return;
     };
     if list.get("plugins").is_some_and(Json::is_array) {

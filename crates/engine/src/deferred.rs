@@ -128,6 +128,10 @@ impl DeferredEngine {
         })
     }
 
+    pub fn initial_profile(&self) -> Option<&EngineProfile> {
+        self.initial_profile.as_ref().and_then(Option::as_ref)
+    }
+
     pub fn state(&self) -> watch::Receiver<DeferredState> {
         self.state.clone()
     }
@@ -135,8 +139,9 @@ impl DeferredEngine {
     pub fn spawn_boot(
         &mut self,
         config: EngineConfig,
-        lock: InstanceLock,
-        served_ipc_port: Option<u16>,
+        lock: Option<InstanceLock>,
+        served_ipc: Option<(u16, zeron_rpc::ipc_auth::IpcTokens)>,
+        descriptor_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
         on_ready: impl FnOnce(&EngineRuntime) + Send + 'static,
     ) -> JoinHandle<()> {
         let state_tx = self.state_tx.take().expect("spawn_boot called twice");
@@ -148,7 +153,6 @@ impl DeferredEngine {
         let workspace_scope = self.workspace_scope;
         let runtime_slot = self.runtime.clone();
         let assembled = self.assembled.clone();
-        let ipc_token_file = zeron_rpc::ipc_auth::agent_token_path(&config.data_dir);
         tokio::spawn(async move {
             let profile = match initial_profile {
                 Some(profile) => profile,
@@ -181,10 +185,46 @@ impl DeferredEngine {
                 }
             };
 
+            let store_root = profile.store_root().to_path_buf();
+            let lock = match lock {
+                Some(lock) => lock,
+                None => match crate::managed::acquire_lock(&store_root).await {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        tracing::error!(error = %err, "engine lock acquisition failed");
+                        state_tx.send_replace(DeferredState::Failed(format!("{err:#}")));
+                        return;
+                    }
+                },
+            };
+
+            if let Some((port, ref tokens)) = served_ipc
+                && store_root != config.data_dir
+            {
+                let _ = zeron_rpc::ipc_auth::write_token(
+                    &zeron_rpc::ipc_auth::token_path(&store_root),
+                    &tokens.full,
+                );
+                let _ = zeron_rpc::ipc_auth::write_token(
+                    &zeron_rpc::ipc_auth::agent_token_path(&store_root),
+                    &tokens.agent,
+                );
+                let descriptor = crate::build_descriptor(&profile, port, &store_root);
+                if let Err(err) = zeron_launch::write_descriptor_atomic(&store_root, &descriptor) {
+                    tracing::warn!(error = %err, "failed to write engine descriptor");
+                } else {
+                    *descriptor_dir
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(store_root.clone());
+                }
+            }
+            let ipc_token_file = zeron_rpc::ipc_auth::agent_token_path(&store_root);
+
             match Engine::assemble_runtime_with_lock(&config, auth, profile, lock).await {
                 Ok(runtime) => {
                     let service: Arc<dyn RpcService> = runtime.core().rpc_service();
-                    if let Some(port) = served_ipc_port {
+                    if let Some((port, _)) = served_ipc {
                         runtime.core().sessions.set_ipc_token_file(ipc_token_file);
                         if let Err(err) = runtime.core().sessions.serve_mcp_endpoint(service.clone()).await {
                             tracing::warn!(error = %err, "agent MCP endpoint not served; agents get `zeron mcp`");

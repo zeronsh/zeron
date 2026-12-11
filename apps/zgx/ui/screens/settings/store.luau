@@ -29,13 +29,18 @@ export type Member = {
 }
 export type Invitation = { id: string, email: string, state: string?, expires_at: string?, created_at: string? }
 export type Org = { organization_id: string, name: string, role: string? }
+export type PendingInvitation = api.PendingInvitation
+export type OrgPolicies = api.OrgPolicies
 
 M.me = ui.state("settings_me", nil :: Me?)
 M.card = ui.state("settings_card", nil :: api.Card?)
 M.username = ui.state("settings_username", nil :: string?)
 M.org = ui.state("settings_org", nil :: Org?)
+M.orgs = ui.state("settings_orgs", {} :: { Org })
 M.members = ui.state("settings_members", {} :: { Member })
 M.invitations = ui.state("settings_invitations", {} :: { Invitation })
+M.pending_invitations = ui.state("settings_pending_invitations", {} :: { PendingInvitation })
+M.policies = ui.state("settings_org_policies", nil :: OrgPolicies?)
 M.status = ui.state("settings_status", {} :: { [string]: string })
 local photo_cache = ui.persist("account_photo", { user = "", avatar = "" })
 
@@ -50,6 +55,18 @@ end
 local function org_id(): string?
 	local a = auth.account:peek() :: any
 	return a.organization_id
+end
+local function current_org_from_list(orgs: { api.Org }, id: string?): ({ Org }, Org?)
+	local list: { Org } = {}
+	local found: Org? = nil
+	for _, o in orgs do
+		local entry: Org = { organization_id = o.organization_id, name = o.name, role = o.role }
+		table.insert(list, entry)
+		if entry.organization_id == id or (id == nil and found == nil) then
+			found = entry
+		end
+	end
+	return list, found
 end
 M.admin = ui.computed(function(): boolean
 	local o = M.org:get()
@@ -76,6 +93,9 @@ local SAYS: { [string]: string } = {
 	invalid = "settings.store.says.invalid",
 	too_large = "settings.store.says.too_large",
 	last_admin = "settings.store.says.last_admin",
+	sole_member = "settings.store.says.sole_member",
+	org_limit = "settings.store.says.org_limit",
+	expired = "settings.store.says.expired",
 	busy = "settings.store.says.busy",
 	try_again = "settings.store.says.try_again",
 	timed_out = "settings.store.says.timed_out",
@@ -184,7 +204,91 @@ function M.load_card()
 	end)
 end
 
-function M.load_org()
+function M.load_orgs(done: ((ok: boolean) -> ())?)
+	local current = ask("orgs")
+	if #M.orgs:peek() == 0 then
+		set_status("orgs", "loading")
+	end
+	api.orgs():after(function(orgs: { api.Org })
+		if not current() then
+			return
+		end
+		local list, found = current_org_from_list(orgs, org_id())
+		ui.batch(function()
+			M.orgs:set(list)
+			M.org:set(found)
+			set_status("org", "ready")
+			set_status("orgs", "ready")
+		end)
+		if done then
+			done(true)
+		end
+	end, function()
+		if current() then
+			set_status("orgs", "failed")
+			if done then
+				done(false)
+			end
+		end
+	end)
+end
+
+function M.load_pending_invitations()
+	local current = ask("pending_invitations")
+	set_status("pending_invitations", "loading")
+	api.pending_invitations():after(function(list: any)
+		if current() then
+			M.pending_invitations:set(if type(list) == "table" then list else {})
+			set_status("pending_invitations", "ready")
+		end
+	end, function()
+		if current() then
+			set_status("pending_invitations", "failed")
+		end
+	end)
+end
+
+function M.load_policies(target_org_id: string?)
+	local id = target_org_id
+	if not id then
+		local o = M.org:peek()
+		id = if o then o.organization_id else org_id()
+	end
+	if not id then
+		M.policies:set(nil)
+		set_status("policies", "ready")
+		return
+	end
+	local current = ask("policies")
+	if M.policies:peek() == nil then
+		set_status("policies", "loading")
+	end
+	api.org_policies(id):after(function(p: any)
+		if current() then
+			M.policies:set(p)
+			set_status("policies", "ready")
+		end
+	end, function()
+		if current() then
+			set_status("policies", "failed")
+		end
+	end)
+end
+
+function M.load_org(force: boolean?)
+	local existing = M.org:peek()
+	if not force and M.state("org") == "ready" and existing and existing.organization_id == org_id() then
+		if M.state("members") ~= "ready" then
+			M.load_members()
+			if existing.role == "admin" then
+				M.load_invitations()
+			else
+				M.invitations:set({})
+				set_status("invitations", "ready")
+			end
+		end
+		return
+	end
 	local current = ask("org")
 	if M.org:peek() == nil then
 		set_status("org", "loading")
@@ -193,15 +297,13 @@ function M.load_org()
 		if not current() then
 			return
 		end
-		local id = org_id()
-		local found: Org? = nil
-		for _, o in orgs do
-			if o.organization_id == id or (id == nil and found == nil) then
-				found = { organization_id = o.organization_id, name = o.name, role = o.role }
-			end
-		end
-		M.org:set(found)
-		set_status("org", "ready")
+		local list, found = current_org_from_list(orgs, org_id())
+		ui.batch(function()
+			M.orgs:set(list)
+			M.org:set(found)
+			set_status("org", "ready")
+			set_status("orgs", "ready")
+		end)
 		if found then
 			M.load_members()
 			if found.role == "admin" then
@@ -457,6 +559,213 @@ function M.delete_account(confirm: string, done: (word: string?) -> (), signing_
 	end)
 end
 
+local function clear_org_scope()
+	ui.batch(function()
+		M.members:set({})
+		M.invitations:set({})
+		M.policies:set(nil)
+		set_status("members", "loading")
+		set_status("invitations", "loading")
+		set_status("policies", "loading")
+	end)
+end
+
+function M.switch_org(id: string, done: ((ok: boolean, word: string?) -> ())?)
+	local current = ask("switch_org")
+	api.switch_org(id):after(function()
+		if not current() then
+			return
+		end
+		clear_org_scope()
+		local list, found = current_org_from_list(M.orgs:peek(), id)
+		if found then
+			ui.batch(function()
+				M.orgs:set(list)
+				M.org:set(found)
+			end)
+		end
+		M.load_org(true)
+		M.load_policies(id)
+		if done then
+			done(true, nil)
+		end
+	end, function(err: any)
+		if not current() then
+			return
+		end
+		local word = said(err)
+		failed(ui.t("settings.store.couldnt_switch_org"), err)
+		if done then
+			done(false, word)
+		end
+	end)
+end
+
+function M.create_org(name: string, done: ((ok: boolean, word: string?) -> ())?)
+	api.create_org(name):after(function(created: any)
+		local new_id = if type(created) == "table" then created.organization_id else nil
+		if type(new_id) == "string" and new_id ~= "" then
+			M.switch_org(new_id, function(ok: boolean, word: string?)
+				if done then
+					done(ok, word)
+				end
+			end)
+		else
+			M.load_orgs(function(ok: boolean)
+				if done then
+					done(ok, if ok then nil else "failed")
+				end
+			end)
+		end
+	end, function(err: any)
+		local word = said(err)
+		if done then
+			done(false, word)
+		else
+			failed(ui.t("settings.store.couldnt_create_org"), err)
+		end
+	end)
+end
+
+function M.update_policy(patch: { [string]: any }, done: ((ok: boolean) -> ())?)
+	local o = M.org:peek()
+	local id = if o then o.organization_id else org_id()
+	if not id then
+		if done then
+			done(false)
+		end
+		return
+	end
+	local before = M.policies:peek()
+	if before then
+		local next = table.clone(before) :: any
+		for k, v in patch do
+			next[k] = v
+		end
+		M.policies:set(next)
+	end
+	api.update_org_policies(id, patch):after(function(updated: any)
+		M.policies:set(updated)
+		if done then
+			done(true)
+		end
+	end, function(err: any)
+		M.policies:set(before)
+		failed(ui.t("settings.store.couldnt_save_policies"), err)
+		if done then
+			done(false)
+		end
+	end)
+end
+
+local function after_org_removed(id: string, done: () -> ())
+	local remaining: { Org } = {}
+	for _, o in M.orgs:peek() do
+		if o.organization_id ~= id then
+			table.insert(remaining, o)
+		end
+	end
+	M.orgs:set(remaining)
+	if remaining[1] then
+		M.switch_org(remaining[1].organization_id, function()
+			done()
+		end)
+	else
+		clear_org_scope()
+		M.org:set(nil)
+		done()
+	end
+end
+
+function M.leave_org(id: string, done: ((ok: boolean, word: string?) -> ())?)
+	api.leave_org(id):after(function()
+		after_org_removed(id, function()
+			if done then
+				done(true, nil)
+			end
+		end)
+	end, function(err: any)
+		local word = said(err)
+		if done then
+			done(false, word)
+		else
+			failed(ui.t("settings.store.couldnt_leave_org"), err)
+		end
+	end)
+end
+
+function M.delete_org(id: string, confirm: string, done: (word: string?) -> (), signing_in: (() -> ())?)
+	local function finished()
+		after_org_removed(id, function()
+			done(nil)
+		end)
+	end
+	api.delete_org(id, confirm):after(finished, function(err: any)
+		local word = said(err)
+		if word ~= "step_up_required" then
+			done(word)
+			return
+		end
+		if signing_in then
+			signing_in()
+		end
+		api.delete_org_signed_in(id, confirm):after(finished, function(again: any)
+			done(said(again))
+		end)
+	end)
+end
+
+function M.accept_invitation(id: string, done: ((ok: boolean, word: string?) -> ())?)
+	local prev = M.pending_invitations:peek()
+	local kept: { PendingInvitation } = {}
+	for _, inv in prev do
+		if inv.id ~= id then
+			table.insert(kept, inv)
+		end
+	end
+	M.pending_invitations:set(kept)
+	api.accept_invitation(id):after(function(res: any)
+		local next_org = if type(res) == "table" then res.organization_id else nil
+		M.load_orgs(function()
+			if type(next_org) == "string" and next_org ~= "" then
+				M.switch_org(next_org, done)
+			elseif done then
+				done(true, nil)
+			end
+		end)
+	end, function(err: any)
+		M.pending_invitations:set(prev)
+		local word = said(err)
+		failed(ui.t("settings.store.couldnt_accept_invitation"), err)
+		if done then
+			done(false, word)
+		end
+	end)
+end
+
+function M.decline_invitation(id: string, done: ((ok: boolean, word: string?) -> ())?)
+	local prev = M.pending_invitations:peek()
+	local kept: { PendingInvitation } = {}
+	for _, inv in prev do
+		if inv.id ~= id then
+			table.insert(kept, inv)
+		end
+	end
+	M.pending_invitations:set(kept)
+	api.decline_invitation(id):after(function()
+		if done then
+			done(true, nil)
+		end
+	end, function(err: any)
+		M.pending_invitations:set(prev)
+		local word = said(err)
+		failed(ui.t("settings.store.couldnt_decline_invitation"), err)
+		if done then
+			done(false, word)
+		end
+	end)
+end
+
 function M.cancel_delete()
 	host.invoke("account.cancel_step_up")
 end
@@ -467,8 +776,11 @@ function M.forget()
 		M.card:set(nil)
 		M.username:set(nil)
 		M.org:set(nil)
+		M.orgs:set({})
 		M.members:set({})
 		M.invitations:set({})
+		M.pending_invitations:set({})
+		M.policies:set(nil)
 		M.status:set({})
 		photo_cache:set({ user = "", avatar = "" })
 	end)

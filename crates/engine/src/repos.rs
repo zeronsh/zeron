@@ -210,7 +210,17 @@ impl Repos {
         let json = serde_json::to_string_pretty(&deduped)
             .map_err(|e| EngineError::Other(format!("repos registry serialize: {e}")))?;
         std::fs::create_dir_all(&self.inner.data_dir)?;
-        std::fs::write(self.registry_path(), json)?;
+        let path = self.registry_path();
+        let tmp = self.inner.data_dir.join(format!(
+            ".repos.json.tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let written = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written?;
         Ok(())
     }
 

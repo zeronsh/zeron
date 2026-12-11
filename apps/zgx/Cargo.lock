@@ -6642,6 +6642,8 @@ name = "zeron-launch"
 version = "0.3.30"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

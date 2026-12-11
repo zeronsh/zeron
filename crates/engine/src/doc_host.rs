@@ -93,6 +93,7 @@ pub struct EdgeConfig {
     pub url: String,
     pub token: Arc<dyn zeron_rpc::TokenSource>,
     pub device_id: String,
+    pub org_id: Option<String>,
 }
 
 impl std::fmt::Debug for EdgeConfig {
@@ -110,11 +111,19 @@ impl EdgeConfig {
             url: url.into(),
             token,
             device_id: String::new(),
+            org_id: None,
         }
     }
 
     pub fn with_device(mut self, device_id: impl Into<String>) -> Self {
         self.device_id = device_id.into();
+        self
+    }
+
+    pub fn with_org(mut self, org_id: Option<String>) -> Self {
+        self.org_id = org_id
+            .map(|org| org.trim().to_string())
+            .filter(|org| !org.is_empty());
         self
     }
 

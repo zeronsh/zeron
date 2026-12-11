@@ -10253,6 +10253,7 @@ sys.exit(0)
             created_at: None,
             store_key: None,
             source_fingerprint: None,
+            credentials_verified: true,
         };
         let outcome = accounts.antigravity_usage(&slot).await;
         assert!(

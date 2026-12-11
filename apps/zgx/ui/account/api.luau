@@ -32,6 +32,24 @@ function M.card(name: string): any
 end
 
 export type Org = { id: string, organization_id: string, name: string, role: string? }
+export type PendingInvitation = {
+	id: string,
+	organization_id: string,
+	organization_name: string?,
+	email: string,
+	role: string?,
+	state: string?,
+	expires_at: string?,
+	created_at: string?,
+}
+export type OrgPolicies = {
+	allowWholeOrgShare: boolean,
+	allowLocalHostDrivers: boolean,
+	allowLocalVaultLeases: boolean,
+	defaultLocalApprovalOwnerOnly: boolean,
+	orgCloudEnabled: boolean,
+	orgCloudMemberMonthlyCreditCap: number?,
+}
 
 function M.orgs(): any
 	return ui.call("account.orgs")
@@ -43,6 +61,42 @@ end
 
 function M.choose_org(organization_id: string): any
 	return ui.call("account.choose_org", organization_id)
+end
+
+function M.switch_org(organization_id: string): any
+	return ui.call("account.switch_org", { organization_id = organization_id })
+end
+
+function M.leave_org(organization_id: string): any
+	return ui.call("account.leave_org", { organization_id = organization_id })
+end
+
+function M.delete_org(organization_id: string, confirm: string): any
+	return ui.call("account.delete_org", { organization_id = organization_id, confirm = confirm })
+end
+
+function M.delete_org_signed_in(organization_id: string, confirm: string): any
+	return ui.call("account.delete_org_signed_in", { organization_id = organization_id, confirm = confirm })
+end
+
+function M.pending_invitations(): any
+	return ui.call("account.pending_invitations")
+end
+
+function M.accept_invitation(id: string): any
+	return ui.call("account.accept_invitation", { id = id })
+end
+
+function M.decline_invitation(id: string): any
+	return ui.call("account.decline_invitation", { id = id })
+end
+
+function M.org_policies(organization_id: string): any
+	return ui.call("account.org_policies", { organization_id = organization_id })
+end
+
+function M.update_org_policies(organization_id: string, policies: { [string]: any }): any
+	return ui.call("account.update_org_policies", { organization_id = organization_id, policies = policies })
 end
 
 function M.onboarding(): any
@@ -130,6 +184,9 @@ local SAYS: { [string]: string } = {
 	not_ready = "account.api.says.not_ready",
 	rate_limited = "account.api.says.rate_limited",
 	refused = "account.api.says.refused",
+	org_limit = "account.api.says.org_limit",
+	sole_member = "account.api.says.sole_member",
+	expired = "account.api.says.expired",
 	failed = "account.api.says.failed",
 }
 

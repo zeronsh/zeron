@@ -156,9 +156,30 @@ pub async fn logout(config: EngineConfig) -> anyhow::Result<()> {
 pub async fn status(config: EngineConfig) -> anyhow::Result<()> {
     let auth = Engine::build_auth(&config).await;
     let next_scope = Engine::initial_workspace_scope(&auth);
-    let scope = live_engine_scope(config.ipc_port, &config.data_dir)
-        .await
-        .unwrap_or(next_scope);
+    let active = zeron_cli::list_active_descriptors(&config.data_dir);
+    let target_org = config
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_desc = target_org
+        .and_then(|org| zeron_cli::find_org_descriptor(&config.data_dir, org))
+        .or_else(|| {
+            target_org.is_none().then(|| {
+                active
+                    .iter()
+                    .find(|d| d.port == config.ipc_port)
+                    .or_else(|| (active.len() == 1).then(|| &active[0]))
+                    .cloned()
+            })?
+        });
+    let scope = if target_org.is_none() || target_desc.is_some() {
+        live_engine_scope(config.ipc_port, &config.data_dir)
+            .await
+            .unwrap_or(next_scope)
+    } else {
+        next_scope
+    };
     let account = account_status(scope, &auth.state());
     println!("Data dir: {}", config.data_dir.display());
     println!("Edge:     {}", config.edge_url);
@@ -172,21 +193,40 @@ pub async fn status(config: EngineConfig) -> anyhow::Result<()> {
     }
     println!("Mode:     {}", account.mode);
     println!("Auth:     {}", account.auth);
-    match InstanceLock::holder(&config.data_dir) {
+    let pid = target_desc
+        .as_ref()
+        .map(|d| d.pid.to_string())
+        .or_else(|| target_org.is_none().then(|| InstanceLock::holder(&config.data_dir)).flatten());
+    match pid {
         Some(pid) => println!("Engine:   running (pid {pid})"),
         None => println!("Engine:   not running"),
     }
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], config.ipc_port));
-    let ipc = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500));
-    println!(
-        "IPC:      {} 127.0.0.1:{}",
-        if ipc.is_ok() {
-            "listening on"
-        } else {
-            "not listening on"
-        },
-        config.ipc_port
-    );
+    if target_org.is_some() && target_desc.is_none() {
+        println!("IPC:      not listening (no active daemon for org {})", target_org.unwrap());
+    } else {
+        let port = target_desc.as_ref().map(|d| d.port).unwrap_or(config.ipc_port);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let ipc = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500));
+        println!(
+            "IPC:      {} 127.0.0.1:{}",
+            if ipc.is_ok() {
+                "listening on"
+            } else {
+                "not listening on"
+            },
+            port
+        );
+    }
+    if !active.is_empty() {
+        println!("Daemons:  {} active", active.len());
+        for desc in &active {
+            let org = desc.org_id.as_deref().unwrap_or("-");
+            println!(
+                "  - {} (org: {org}, pid: {}, port: {})",
+                desc.scope, desc.pid, desc.port
+            );
+        }
+    }
     if !account.healthy {
         std::process::exit(1);
     }
@@ -194,7 +234,7 @@ pub async fn status(config: EngineConfig) -> anyhow::Result<()> {
 }
 
 async fn live_engine_scope(ipc_port: u16, data_dir: &std::path::Path) -> Option<WorkspaceScope> {
-    let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
+    let client = crate::connect_configured_ipc(ipc_port, data_dir)
         .await
         .ok()?;
     let value = client
@@ -207,6 +247,28 @@ async fn live_engine_scope(ipc_port: u16, data_dir: &std::path::Path) -> Option<
 }
 
 fn engine_lock(config: &EngineConfig, verb: &str) -> anyhow::Result<InstanceLock> {
+    let active = zeron_cli::list_active_descriptors(&config.data_dir);
+    if !active.is_empty() {
+        let summary = active
+            .iter()
+            .map(|d| match d.org_id.as_deref() {
+                Some(org) => format!("pid {} (org {org})", d.pid),
+                None => format!("pid {} ({})", d.pid, d.scope),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "Active engine(s): {summary}\nCannot {verb} while an engine is running — stop it first \
+             (`zeron daemon stop`, or quit the Zeron app), or use the running UI instead."
+        );
+    }
+    if let Some(held) = zeron_cli::any_profile_held(&config.data_dir) {
+        anyhow::bail!(
+            "A profile engine lock is held at {}\nCannot {verb} while an engine is running — stop it first \
+             (`zeron daemon stop`, or quit the Zeron app), or use the running UI instead.",
+            held.display()
+        );
+    }
     InstanceLock::acquire(&config.data_dir).map_err(|err| {
         anyhow::anyhow!(
             "{err}\nCannot {verb} while an engine is running — stop it first \
@@ -229,6 +291,7 @@ mod tests {
             default_harness: HarnessId::Mock,
             org_id: None,
             workos_client_id: Some("client_test".into()),
+            idle_exit_secs: None,
         }
     }
 
@@ -278,6 +341,39 @@ mod tests {
             assert!(error.contains("while an engine is running"));
             assert!(error.contains("stop it first"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_and_logout_lock_out_a_held_synced_org_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let profile = zeron_engine::EngineProfile::synced(dir.path(), "org_a", "user_1");
+        std::fs::create_dir_all(profile.store_root()).unwrap();
+        let _org_lock = InstanceLock::acquire(profile.store_root()).unwrap();
+
+        for verb in ["sign in", "sign out"] {
+            let error = engine_lock(&config, verb).unwrap_err().to_string();
+            assert!(error.contains("while an engine is running"), "{error}");
+        }
+
+        let desc = zeron_cli::EngineDescriptor {
+            pid: std::process::id(),
+            port: 49901,
+            build_id: None,
+            org_id: Some("org_a".into()),
+            user_id: Some("user_1".into()),
+            scope: "synced".into(),
+            ipc_token_file: profile.store_root().join("ipc-token"),
+            started_at_ms: 1,
+        };
+        std::fs::write(
+            profile.store_root().join("engine.json"),
+            serde_json::to_vec(&desc).unwrap(),
+        )
+        .unwrap();
+        let error = engine_lock(&config, "sign in").unwrap_err().to_string();
+        assert!(error.contains("org_a"), "{error}");
     }
 
     #[tokio::test]

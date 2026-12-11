@@ -12,10 +12,14 @@ export const PURGED_CLOSE_CODE = 4410;
 export const isPurged = (sql: SqlStorage): boolean =>
   sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'purge_marker'").toArray().length > 0;
 
-export const wipeRoom = async (ctx: DurableObjectState, reason = "account deleted"): Promise<void> => {
+export const wipeRoom = async (
+  ctx: DurableObjectState,
+  reason = "account deleted",
+  closeCode = PURGED_CLOSE_CODE
+): Promise<void> => {
   for (const ws of ctx.getWebSockets()) {
     try {
-      ws.close(PURGED_CLOSE_CODE, reason);
+      ws.close(closeCode, reason);
     } catch {
     }
   }

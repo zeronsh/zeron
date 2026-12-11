@@ -228,6 +228,9 @@ export interface MembershipRef {
   readonly membershipId: string;
   readonly organizationId: string;
   readonly userId: string;
+  readonly role: string | null;
+  readonly status: string;
+  readonly createdAt: string;
 }
 
 export interface WireInvitation {
@@ -235,8 +238,19 @@ export interface WireInvitation {
   readonly email: string;
   readonly state: string;
   readonly organization_id: string | null;
+  readonly role_slug?: string | null;
   readonly expires_at: string;
   readonly created_at: string;
+}
+
+export interface CreatedMembership {
+  readonly id: string;
+  readonly organization_id: string;
+  readonly user_id: string;
+  readonly role: string | null;
+  readonly status: string;
+  readonly created_at: string;
+  readonly updated_at: string;
 }
 
 export const SETTINGS_LIST_CAP = 200;
@@ -327,8 +341,65 @@ export const listOrgMembers = async (apiKey: string, organizationId: string): Pr
 export const getMembership = async (apiKey: string, membershipId: string): Promise<MembershipRef | undefined> => {
   const res = await call(apiKey, "GET", `/user_management/organization_memberships/${encodeURIComponent(membershipId)}`);
   if (res.status === 404) return undefined;
-  const m = await ok<{ id: string; organization_id: string; user_id: string }>(res);
-  return { membershipId: m.id, organizationId: m.organization_id, userId: m.user_id };
+  const m = await ok<
+    WireMembership & { user_id: string; status?: string; created_at?: string }
+  >(res);
+  return {
+    membershipId: m.id,
+    organizationId: m.organization_id,
+    userId: m.user_id,
+    role: m.role?.slug ?? null,
+    status: m.status ?? "active",
+    createdAt: m.created_at ?? new Date().toISOString()
+  };
+};
+
+export const ensureMembership = async (
+  apiKey: string,
+  organizationId: string,
+  userId: string,
+  roleSlug = "member"
+): Promise<CreatedMembership> => {
+  const create = (slug?: string) =>
+    post(apiKey, "/user_management/organization_memberships", {
+      user_id: userId,
+      organization_id: organizationId,
+      ...(slug ? { role_slug: slug } : {})
+    });
+  let res = await create(roleSlug);
+  if (!res.ok) {
+    const code = await errorCode(res);
+    if (code === "invalid_role") {
+      res = await create();
+    } else if (code === "user_already_organization_member") {
+      const existing = (await listOrgMembers(apiKey, organizationId)).find((m) => m.userId === userId);
+      if (existing) {
+        const now = new Date().toISOString();
+        return {
+          id: existing.membershipId,
+          organization_id: organizationId,
+          user_id: userId,
+          role: existing.role,
+          status: existing.status,
+          created_at: existing.createdAt,
+          updated_at: now
+        };
+      }
+    }
+  }
+  const m = await ok<
+    WireMembership & { user_id: string; status?: string; created_at?: string; updated_at?: string }
+  >(res);
+  const now = new Date().toISOString();
+  return {
+    id: m.id,
+    organization_id: m.organization_id,
+    user_id: m.user_id,
+    role: m.role?.slug ?? roleSlug,
+    status: m.status ?? "active",
+    created_at: m.created_at ?? now,
+    updated_at: m.updated_at ?? m.created_at ?? now
+  };
 };
 
 export const removeMembership = async (apiKey: string, membershipId: string): Promise<void> => {
@@ -345,6 +416,19 @@ export const setMembershipRole = async (apiKey: string, membershipId: string, ro
 
 export const listInvitations = async (apiKey: string, organizationId: string): Promise<WireInvitation[]> =>
   listAll<WireInvitation>(apiKey, "/user_management/invitations", { organization_id: organizationId, order: "desc" });
+
+export const listInvitationsByEmail = async (apiKey: string, email: string): Promise<WireInvitation[]> =>
+  listAll<WireInvitation>(apiKey, "/user_management/invitations", { email: email.trim().toLowerCase(), order: "desc" });
+
+export const getOrganization = async (
+  apiKey: string,
+  organizationId: string
+): Promise<{ id: string; name: string } | undefined> => {
+  const res = await call(apiKey, "GET", `/organizations/${encodeURIComponent(organizationId)}`);
+  if (res.status === 404) return undefined;
+  const org = await ok<{ id: string; name: string }>(res);
+  return { id: org.id, name: org.name };
+};
 
 export const getInvitation = async (apiKey: string, invitationId: string): Promise<WireInvitation | undefined> => {
   const res = await call(apiKey, "GET", `/user_management/invitations/${encodeURIComponent(invitationId)}`);

@@ -75,6 +75,8 @@
       { "name": "CLOUD_INDEX", "class_name": "CloudIndex" },
       // users1 — every WorkOS user and organization (user-directory.ts).
       { "name": "USER_DIRECTORY", "class_name": "UserDirectory" },
+      // org1/{orgId} — organization policies, revocations, control plane (org-room.ts).
+      { "name": "ORG_ROOMS", "class_name": "OrgRoom" },
       // rev/{reviewId} — PR review harness DO with on-demand Boat.dev VM (pr-reviewer-do.ts).
       { "name": "PR_REVIEWERS", "class_name": "PrReviewer" }
     ]
@@ -99,7 +101,8 @@
     { "tag": "v4", "new_sqlite_classes": ["PreviewRoom"] },
     { "tag": "v5", "new_sqlite_classes": ["CloudAccount", "CloudIndex"] },
     { "tag": "v6", "new_sqlite_classes": ["UserDirectory"] },
-    { "tag": "v7", "new_sqlite_classes": ["PrReviewer"] }
+    { "tag": "v7", "new_sqlite_classes": ["PrReviewer"] },
+    { "tag": "v8", "new_sqlite_classes": ["OrgRoom"] }
   ],
   // Cloud device lifecycle (src/cloud/workflows.ts). Workflow names are
   // account-wide: the dev/test wrangler configs must never reuse them.
@@ -109,7 +112,8 @@
     { "name": "zeron-cloud-sleep", "binding": "CLOUD_SLEEP", "class_name": "SleepWorkflow" },
     // Explicit delete: stop → final usage read → DELETE (billing-exact).
     { "name": "zeron-cloud-delete", "binding": "CLOUD_DELETE", "class_name": "DeleteWorkflow" },
-    { "name": "zeron-account-purge", "binding": "ACCOUNT_PURGE", "class_name": "AccountPurgeWorkflow" }
+    { "name": "zeron-account-purge", "binding": "ACCOUNT_PURGE", "class_name": "AccountPurgeWorkflow" },
+    { "name": "zeron-org-purge", "binding": "ORG_PURGE", "class_name": "OrgPurgeWorkflow" }
   ],
   // The credential vault (edge/vault, deployed by its own job BEFORE this
   // worker: a service binding to a missing worker fails the deploy). It has
@@ -291,6 +295,7 @@
           { "name": "CLOUD_ACCOUNTS", "class_name": "CloudAccount" },
           { "name": "CLOUD_INDEX", "class_name": "CloudIndex" },
           { "name": "USER_DIRECTORY", "class_name": "UserDirectory" },
+          { "name": "ORG_ROOMS", "class_name": "OrgRoom" },
           { "name": "PR_REVIEWERS", "class_name": "PrReviewer" }
         ]
       },
@@ -299,7 +304,8 @@
         { "name": "zeron-staging-cloud-wake", "binding": "CLOUD_WAKE", "class_name": "WakeWorkflow" },
         { "name": "zeron-staging-cloud-sleep", "binding": "CLOUD_SLEEP", "class_name": "SleepWorkflow" },
         { "name": "zeron-staging-cloud-delete", "binding": "CLOUD_DELETE", "class_name": "DeleteWorkflow" },
-        { "name": "zeron-staging-account-purge", "binding": "ACCOUNT_PURGE", "class_name": "AccountPurgeWorkflow" }
+        { "name": "zeron-staging-account-purge", "binding": "ACCOUNT_PURGE", "class_name": "AccountPurgeWorkflow" },
+        { "name": "zeron-staging-org-purge", "binding": "ORG_PURGE", "class_name": "OrgPurgeWorkflow" }
       ],
       "services": [{ "binding": "VAULT", "service": "zeron-vault-staging", "entrypoint": "VaultApi" }],
       "triggers": { "crons": ["17 * * * *"] },

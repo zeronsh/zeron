@@ -89,6 +89,18 @@ local invitations = {
 	{ id = "inv_1", email = "edsger@example.net", state = "pending", created_at = "2026-10-30T10:00:00Z" },
 	{ id = "inv_2", email = "barbara@example.net", state = "expired", created_at = "2026-10-01T10:00:00Z" },
 }
+local orgs = {
+	{ id = "om_ada", organization_id = "org_1", name = "Analytical Engines", role = "admin" },
+}
+local policies = {
+	allowWholeOrgShare = true,
+	allowLocalHostDrivers = true,
+	allowLocalVaultLeases = false,
+	defaultLocalApprovalOwnerOnly = true,
+	orgCloudEnabled = false,
+	orgCloudMemberMonthlyCreditCap = nil,
+}
+local pending_invitations: { any } = {}
 local engine: { [string]: any } = {
 	GetCommitCredit = { enabled = false, cloud = false },
 	GetWorktreeSettings = {
@@ -420,7 +432,124 @@ apis.card = function(name: string): any
 end
 apis.orgs = function(): any
 	log("account.orgs")
-	return settled({ { id = "om_ada", organization_id = "org_1", name = "Analytical Engines", role = role:peek() } })
+	local out = {}
+	for _, o in orgs do
+		local entry = table.clone(o)
+		if entry.organization_id == "org_1" then
+			entry.role = role:peek()
+		end
+		table.insert(out, entry)
+	end
+	return settled(out)
+end
+apis.create_org = function(name: string): any
+	log(`account.create_org:{name}`)
+	local r = change(nil)
+	if r.error then
+		return r
+	end
+	local id = `org_{#orgs + 1}`
+	table.insert(orgs, { id = `om_{#orgs + 1}`, organization_id = id, name = name, role = "admin" })
+	return settled({ organization_id = id })
+end
+apis.switch_org = function(id: string): any
+	log(`account.switch_org:{id}`)
+	local r = change(nil)
+	if r.error then
+		return r
+	end
+	local cur = table.clone(auth.account:peek() :: any)
+	cur.organization_id = id
+	auth.account:set(cur)
+	return settled({ organization_id = id })
+end
+apis.leave_org = function(id: string): any
+	log(`account.leave_org:{id}`)
+	local r = change(true)
+	if r.error then
+		return r
+	end
+	for i, o in orgs do
+		if o.organization_id == id then
+			table.remove(orgs, i)
+			break
+		end
+	end
+	return r
+end
+apis.delete_org = function(id: string, confirm: string): any
+	log(`account.delete_org:{id}`)
+	local word = delete_word:peek()
+	if confirm ~= "Analytical Engines" then
+		return settled(nil, "invalid")
+	elseif word ~= "ok" then
+		return settled(nil, word)
+	end
+	return settled(true)
+end
+apis.delete_org_signed_in = function(id: string, confirm: string): any
+	log(`account.delete_org_signed_in:{id}`)
+	local word = step_up_word:peek()
+	if confirm ~= "Analytical Engines" then
+		return settled(nil, "invalid")
+	elseif word == "wait" then
+		return waiting()
+	elseif word ~= "ok" then
+		return settled(nil, word)
+	end
+	return settled(true)
+end
+apis.pending_invitations = function(): any
+	log("account.pending_invitations")
+	local out = {}
+	for _, i in pending_invitations do
+		table.insert(out, table.clone(i))
+	end
+	return settled(out)
+end
+apis.accept_invitation = function(id: string): any
+	log(`account.accept_invitation:{id}`)
+	local r = change(nil)
+	if r.error then
+		return r
+	end
+	for idx, inv in pending_invitations do
+		if inv.id == id then
+			table.insert(orgs, { id = `om_{#orgs + 1}`, organization_id = inv.organization_id, name = inv.organization_name or inv.organization_id, role = inv.role or "member" })
+			table.remove(pending_invitations, idx)
+			return settled({ ok = true, organization_id = inv.organization_id, role = inv.role or "member" })
+		end
+	end
+	return settled({ ok = true, organization_id = "org_2", role = "member" })
+end
+apis.decline_invitation = function(id: string): any
+	log(`account.decline_invitation:{id}`)
+	local r = change(true)
+	if r.error then
+		return r
+	end
+	for idx, inv in pending_invitations do
+		if inv.id == id then
+			table.remove(pending_invitations, idx)
+			break
+		end
+	end
+	return r
+end
+apis.org_policies = function(id: string): any
+	log(`account.org_policies:{id}`)
+	return settled(table.clone(policies))
+end
+apis.update_org_policies = function(id: string, patch: { [string]: any }): any
+	log(`account.update_org_policies:{id}`)
+	local r = change(nil)
+	if r.error then
+		return r
+	end
+	for k, v in patch do
+		(policies :: any)[k] = v
+	end
+	return settled(table.clone(policies))
 end
 apis.invite = function(_org: string, emails: { string }): any
 	log(`account.invite:{#emails}`)
@@ -652,6 +781,20 @@ ui.command {
 	title = "Error reporting disabled by env",
 	run = function()
 		error_reporting.envDisabled = true
+	end,
+}
+ui.command {
+	id = "settings_stub.add_pending_invite",
+	title = "Add a pending org invitation",
+	run = function()
+		table.insert(pending_invitations, {
+			id = "pinv_2",
+			organization_id = "org_invited",
+			organization_name = "Babbage Foundry",
+			email = "ada@example.net",
+			role = "member",
+			state = "pending",
+		})
 	end,
 }
 ui.command {

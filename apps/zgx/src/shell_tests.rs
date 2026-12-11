@@ -799,3 +799,23 @@ fn a_tab_carried_near_an_end_of_its_strip_scrolls_it() {
     app.frames(60);
     assert_eq!(app.error(), None);
 }
+
+#[test]
+fn multi_org_switcher_and_settings_luau_suites_pass() {
+    let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+    for filter in [
+        "multi-org:",
+        "each heading shows once, its pages under it, ahead of Archived",
+        "opening a page asks once a visit, not again as it builds again",
+        "a member who isn't an admin sees roles, not the ways to change them",
+    ] {
+        let report = zgx_script::test_runner::run(&ui, Some(filter), |outcome| {
+            if let Some(failure) = &outcome.failure {
+                eprintln!("{}: {failure}", outcome.name);
+            }
+        })
+        .expect("luau tests run");
+        assert!(!report.outcomes.is_empty(), "no test matched {filter:?}");
+        assert_eq!(report.failed(), 0, "{filter}: {report:?}");
+    }
+}

@@ -274,6 +274,58 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         { let allowed = crate::plugins::preview::refuse("account.choose_org"); async move { allowed?; a.choose_org(text(&id)).await.map_err(String::from) } }
     });
     let a = auth.clone();
+    host.async_action("account.switch_org", move |args| {
+        let a = a.clone();
+        let id = org_arg(&args);
+        { let allowed = crate::plugins::preview::refuse("account.switch_org"); async move { allowed?; a.switch_org(id).await.map_err(String::from) } }
+    });
+    let a = auth.clone();
+    host.async_action("account.leave_org", move |args| {
+        let a = a.clone();
+        let id = org_arg(&args);
+        { let allowed = crate::plugins::preview::refuse("account.leave_org"); async move { allowed?; a.leave_org(id).await.map_err(String::from) } }
+    });
+    host.async_action("account.delete_org", move |args| {
+        let id = org_arg(&args);
+        let confirm = args.field("confirm").map(text).unwrap_or_default();
+        { let allowed = crate::plugins::preview::refuse("account.delete_org"); async move { allowed?; delete_org(&id, &confirm).await.map(|()| Value::Bool(true)).map_err(String::from) } }
+    });
+    host.async_action("account.delete_org_signed_in", move |args| {
+        let id = org_arg(&args);
+        let confirm = args.field("confirm").map(text).unwrap_or_default();
+        { let allowed = crate::plugins::preview::refuse("account.delete_org_signed_in"); async move { allowed?; crate::settings::retry_with_step_up(|| delete_org(&id, &confirm)).await.map(|()| Value::Bool(true)).map_err(String::from) } }
+    });
+    let a = auth.clone();
+    host.async_action("account.pending_invitations", move |_| {
+        let a = a.clone();
+        { let allowed = crate::plugins::preview::refuse("account.pending_invitations"); async move { allowed?; a.pending_invitations().await.map_err(String::from) } }
+    });
+    let a = auth.clone();
+    host.async_action("account.accept_invitation", move |args| {
+        let a = a.clone();
+        let id = id_arg(&args);
+        { let allowed = crate::plugins::preview::refuse("account.accept_invitation"); async move { allowed?; a.accept_invitation(id).await.map_err(String::from) } }
+    });
+    let a = auth.clone();
+    host.async_action("account.decline_invitation", move |args| {
+        let a = a.clone();
+        let id = id_arg(&args);
+        { let allowed = crate::plugins::preview::refuse("account.decline_invitation"); async move { allowed?; a.decline_invitation(id).await.map_err(String::from) } }
+    });
+    let a = auth.clone();
+    host.async_action("account.org_policies", move |args| {
+        let a = a.clone();
+        let id = org_arg(&args);
+        { let allowed = crate::plugins::preview::refuse("account.org_policies"); async move { allowed?; a.org_policies(id).await.map_err(String::from) } }
+    });
+    let a = auth.clone();
+    host.async_action("account.update_org_policies", move |args| {
+        let a = a.clone();
+        let id = org_arg(&args);
+        let patch = args.field("policies").map(crate::plugins::value_json).unwrap_or_else(|| json!({}));
+        { let allowed = crate::plugins::preview::refuse("account.update_org_policies"); async move { allowed?; a.update_org_policies(id, patch).await.map_err(String::from) } }
+    });
+    let a = auth.clone();
     host.async_action("account.onboarding", move |_| {
         let a = a.clone();
         { let allowed = crate::plugins::preview::refuse("account.onboarding"); async move { allowed?; a.onboarding().await.map_err(String::from) } }
@@ -425,6 +477,10 @@ impl Auth {
         }
         let now_signed_in = matches!(session, Session::SignedIn { .. });
         let now_set_up = matches!(session, Session::SignedIn { org: Some(_), .. });
+        let observed_org = match &session {
+            Session::SignedIn { org, .. } => org.clone(),
+            _ => None,
+        };
         *self.session.borrow_mut() = session;
         if now_set_up {
             for waiter in std::mem::take(&mut *self.set_up_waiters.borrow_mut()) {
@@ -437,6 +493,7 @@ impl Auth {
             eprintln!("zeron-zgx: account: the session ended");
             self.failure.set(Some("expired"));
         }
+        engine::get().set_observed_org(observed_org);
         engine::get().session(now_signed_in);
         if changed {
             crate::errors::record_breadcrumb("auth", if now_signed_in { "signed_in" } else { "signed_out" });
@@ -709,6 +766,7 @@ impl Auth {
                 "organization_id",
                 body["organizationId"].as_str().map_or(Value::Nil, Value::from),
             )])),
+            (409, body) if body["error"].as_str() == Some("org_limit") => Err("org_limit"),
             (409, body) if body["error"].as_str() == Some("org_exists") => match body["organizationId"].as_str() {
                 Some(id) => Ok(Value::record([
                     ("organization_id", Value::from(id)),
@@ -731,14 +789,122 @@ impl Auth {
                 self.access.borrow_mut().take();
                 Ok(Value::record([("organization_id", Value::from(id.as_str()))]))
             }
-            Err(error) => {
-                let lower = error.to_ascii_lowercase();
-                if lower.contains("could not switch") || lower.contains("no longer be a member") {
-                    Err("refused")
-                } else {
-                    Err(engine::outcome(&error))
-                }
+            Err(error) => Err(select_org_outcome(&error)),
+        }
+    }
+
+    async fn switch_org(&self, id: String) -> Result<Value, Outcome> {
+        if id.trim().is_empty() {
+            return Err("invalid");
+        }
+        let user = match &*self.session.borrow() {
+            Session::SignedIn { user, .. } => user.clone(),
+            _ => return Err("signed_out"),
+        };
+        engine::get().switch_org(&id, &user.id).await.map_err(|error| match error.as_str() {
+            "cancelled" => "cancelled",
+            "timed out" => "timed_out",
+            "invalid" => "invalid",
+            "offline" => "offline",
+            other => select_org_outcome(other),
+        })?;
+        match engine::get().call("SelectOrg", json!({ "organizationId": id })).await {
+            Ok(_) => {
+                self.access.borrow_mut().take();
+                crate::errors::set_bearer(None);
+                *self.session.borrow_mut() = Session::SignedIn {
+                    user,
+                    org: Some(id.clone()),
+                };
+                self.publish();
+                Ok(Value::record([("organization_id", Value::from(id.as_str()))]))
             }
+            Err(error) => Err(select_org_outcome(&error)),
+        }
+    }
+
+    async fn leave_org(&self, id: String) -> Result<Value, Outcome> {
+        if id.trim().is_empty() {
+            return Err("invalid");
+        }
+        let (status, body) = self
+            .authed("POST", format!("/auth/orgs/{}/leave", encode(&id)), None)
+            .await?;
+        leave_org_outcome(status, &body)?;
+        Ok(Value::Bool(true))
+    }
+
+    async fn pending_invitations(&self) -> Result<Value, Outcome> {
+        let (status, body) = self.authed("GET", "/auth/invitations".into(), None).await?;
+        match status {
+            200..=299 => Ok(pending_invitations_value(&body)),
+            403 => Err("refused"),
+            429 => Err("rate_limited"),
+            _ => Err("failed"),
+        }
+    }
+
+    async fn accept_invitation(&self, id: String) -> Result<Value, Outcome> {
+        if id.trim().is_empty() {
+            return Err("invalid");
+        }
+        let (status, body) = self
+            .authed("POST", format!("/auth/invitations/{}/accept", encode(&id)), None)
+            .await?;
+        match status {
+            200..=299 => Ok(Value::record([
+                ("ok", Value::Bool(true)),
+                ("organization_id", body["organizationId"].as_str().map_or(Value::Nil, Value::from)),
+                ("role", body["role"].as_str().map_or(Value::Nil, Value::from)),
+            ])),
+            _ => Err(invitation_outcome(status, &body)),
+        }
+    }
+
+    async fn decline_invitation(&self, id: String) -> Result<Value, Outcome> {
+        if id.trim().is_empty() {
+            return Err("invalid");
+        }
+        let (status, body) = self
+            .authed("POST", format!("/auth/invitations/{}/decline", encode(&id)), None)
+            .await?;
+        match status {
+            200..=299 => Ok(Value::Bool(true)),
+            _ => Err(invitation_outcome(status, &body)),
+        }
+    }
+
+    async fn org_policies(&self, id: String) -> Result<Value, Outcome> {
+        if id.trim().is_empty() {
+            return Err("invalid");
+        }
+        let (status, body) = self
+            .authed("GET", format!("/org/{}/policies", encode(&id)), None)
+            .await?;
+        match status {
+            200..=299 => Ok(policies_value(&body)),
+            400 => Err("invalid"),
+            403 => Err("refused"),
+            404 => Err("not_found"),
+            429 => Err("rate_limited"),
+            _ => Err("failed"),
+        }
+    }
+
+    async fn update_org_policies(&self, id: String, patch: Json) -> Result<Value, Outcome> {
+        if id.trim().is_empty() {
+            return Err("invalid");
+        }
+        let (status, body) = self
+            .authed("PATCH", format!("/org/{}/policies", encode(&id)), Some(patch))
+            .await?;
+        match status {
+            200..=299 => Ok(policies_value(&body)),
+            400 => Err("invalid"),
+            403 => Err("refused"),
+            404 => Err("not_found"),
+            429 => Err("rate_limited"),
+            _ => Err("failed"),
         }
     }
 
@@ -892,6 +1058,118 @@ pub fn text(value: &Value) -> String {
         Value::Str(s) => s.to_string(),
         _ => String::new(),
     }
+}
+
+fn org_arg(args: &Value) -> String {
+    args.field("organization_id")
+        .map(text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text(args))
+}
+
+fn id_arg(args: &Value) -> String {
+    args.field("id")
+        .map(text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text(args))
+}
+
+fn select_org_outcome(error: &str) -> Outcome {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("could not switch") || lower.contains("no longer be a member") {
+        "refused"
+    } else {
+        engine::outcome(error)
+    }
+}
+
+fn leave_org_outcome(status: u16, body: &Json) -> Result<(), Outcome> {
+    if (200..=299).contains(&status) {
+        return Ok(());
+    }
+    Err(match (status, body["error"].as_str()) {
+        (409, Some("last_admin")) => "last_admin",
+        (409, Some("sole_member")) => "sole_member",
+        (409, Some("busy")) => "busy",
+        (403, _) => "refused",
+        (404, _) => "not_found",
+        (400, _) => "invalid",
+        (429, _) => "rate_limited",
+        _ => "failed",
+    })
+}
+
+async fn delete_org(organization_id: &str, confirm: &str) -> Result<(), Outcome> {
+    if organization_id.trim().is_empty() {
+        return Err("invalid");
+    }
+    let answer = engine::get()
+        .call(
+            "DeleteOrg",
+            json!({ "organizationId": organization_id, "confirm": confirm }),
+        )
+        .await
+        .map_err(|error| engine::outcome(&error))?;
+    delete_org_answer(&answer)
+}
+
+fn delete_org_answer(answer: &Json) -> Result<(), Outcome> {
+    if answer["ok"].as_bool() == Some(true) {
+        return Ok(());
+    }
+    Err(match answer["error"].as_str().unwrap_or_default() {
+        "step_up_required" => "step_up_required",
+        "signed_out" => "signed_out",
+        "offline" => "offline",
+        "invalid" => "invalid",
+        "forbidden" => "refused",
+        "not_found" => "not_found",
+        "busy" => "busy",
+        "upstream" => "try_again",
+        _ => "failed",
+    })
+}
+
+fn invitation_outcome(status: u16, body: &Json) -> Outcome {
+    match (status, body["error"].as_str()) {
+        (400, _) => "invalid",
+        (403, _) => "refused",
+        (404, _) => "not_found",
+        (409, Some("expired")) => "expired",
+        (409, _) => "not_found",
+        (429, _) => "rate_limited",
+        _ => "failed",
+    }
+}
+
+fn pending_invitations_value(body: &Json) -> Value {
+    let items: Vec<Value> = body["invitations"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|inv| {
+                    let s = |key: &str| inv[key].as_str().map_or(Value::Nil, Value::from);
+                    let role = inv["role"].as_str().or_else(|| inv["role"]["slug"].as_str());
+                    Value::record([
+                        ("id", s("id")),
+                        ("organization_id", s("organizationId")),
+                        ("organization_name", s("organizationName")),
+                        ("email", s("email")),
+                        ("role", role.map_or(Value::Nil, Value::from)),
+                        ("state", s("state")),
+                        ("expires_at", s("expiresAt")),
+                        ("created_at", s("createdAt")),
+                    ])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::List(items.into())
+}
+
+fn policies_value(body: &Json) -> Value {
+    let source = body.get("policies").unwrap_or(body);
+    crate::plugins::json_value(source)
 }
 
 enum Http {
@@ -1057,5 +1335,57 @@ mod tests {
             Session::SignedIn { org: None, .. }
         ));
         assert!(matches!(session_from(&json!({ "state": "signedIn" })), Session::SignedOut));
+    }
+
+    #[test]
+    fn org_outcome_helpers_map_expected_errors_and_payloads() {
+        assert_eq!(leave_org_outcome(200, &json!({ "ok": true })), Ok(()));
+        assert_eq!(leave_org_outcome(409, &json!({ "error": "last_admin" })), Err("last_admin"));
+        assert_eq!(leave_org_outcome(409, &json!({ "error": "sole_member" })), Err("sole_member"));
+        assert_eq!(leave_org_outcome(409, &json!({ "error": "busy" })), Err("busy"));
+        assert_eq!(leave_org_outcome(403, &json!({})), Err("refused"));
+
+        assert_eq!(delete_org_answer(&json!({ "ok": true })), Ok(()));
+        assert_eq!(delete_org_answer(&json!({ "ok": false, "error": "step_up_required" })), Err("step_up_required"));
+        assert_eq!(delete_org_answer(&json!({ "ok": false, "error": "forbidden" })), Err("refused"));
+        assert_eq!(delete_org_answer(&json!({ "ok": false, "error": "not_found" })), Err("not_found"));
+        assert_eq!(delete_org_answer(&json!({ "ok": false, "error": "upstream" })), Err("try_again"));
+
+        assert_eq!(invitation_outcome(409, &json!({ "error": "expired" })), "expired");
+        assert_eq!(invitation_outcome(403, &json!({})), "refused");
+        assert_eq!(invitation_outcome(404, &json!({})), "not_found");
+    }
+
+    #[test]
+    fn pending_invitations_and_policies_transform_cleanly() {
+        let invites = pending_invitations_value(&json!({
+            "invitations": [{
+                "id": "inv_1",
+                "organizationId": "org_2",
+                "organizationName": "Beta Org",
+                "email": "ada@example.net",
+                "role": "admin",
+                "state": "pending",
+                "expiresAt": "2027-01-01T00:00:00Z",
+                "createdAt": "2026-12-01T00:00:00Z"
+            }]
+        }));
+        let Value::List(list) = invites else { panic!("expected list") };
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].field("organization_id").map(text).as_deref(), Some("org_2"));
+        assert_eq!(list[0].field("organization_name").map(text).as_deref(), Some("Beta Org"));
+
+        let policies = policies_value(&json!({
+            "policies": {
+                "allowWholeOrgShare": true,
+                "allowLocalHostDrivers": false,
+                "allowLocalVaultLeases": false,
+                "defaultLocalApprovalOwnerOnly": true,
+                "orgCloudEnabled": false,
+                "orgCloudMemberMonthlyCreditCap": null
+            }
+        }));
+        assert_eq!(policies.field("allowWholeOrgShare"), Some(&Value::Bool(true)));
+        assert_eq!(policies.field("allowLocalHostDrivers"), Some(&Value::Bool(false)));
     }
 }

@@ -13,6 +13,7 @@ interface Membership {
   status: string;
   email?: string;
   created_at: string;
+  updated_at: string;
 }
 
 interface Invitation {
@@ -53,14 +54,17 @@ export const createWorkOsFake = () => {
   const reply = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
   const addMembership = (userId: string, organizationId: string, role: string, email?: string): Membership => {
+    const at = now();
+    const resolvedEmail = email ?? users.find((u) => u.id === userId)?.email;
     const membership = {
       id: `om_fake${++next}`,
       user_id: userId,
       organization_id: organizationId,
       role,
       status: "active",
-      email,
-      created_at: now()
+      ...(resolvedEmail ? { email: resolvedEmail } : {}),
+      created_at: at,
+      updated_at: at
     };
     memberships.push(membership);
     return membership;
@@ -116,7 +120,7 @@ export const createWorkOsFake = () => {
         email: body.email as string,
         organization_id: body.organization_id as string,
         inviter_user_id: null,
-        role_slug: "member",
+        role_slug: (body.role_slug as string | undefined) ?? "member",
         state: body.state as string,
         expires_at: body.expires_at as string,
         created_at: now(),
@@ -125,7 +129,18 @@ export const createWorkOsFake = () => {
       invitations.push(invitation);
       return reply(200, wireInvitation(invitation));
     }
+    if (url.pathname === "/__orgs") {
+      const org = { id: (body.id as string | undefined) ?? `org_fake${++next}`, name: body.name as string };
+      const existing = orgs.find((o) => o.id === org.id);
+      if (existing) existing.name = org.name;
+      else orgs.push(org);
+      return reply(200, org);
+    }
     if (url.pathname === "/__memberships") {
+      if (typeof body.organization_name === "string") {
+        const existingOrg = orgs.find((o) => o.id === (body.organization_id as string));
+        if (!existingOrg) orgs.push({ id: body.organization_id as string, name: body.organization_name });
+      }
       return reply(
         200,
         addMembership(body.user_id as string, body.organization_id as string, body.role as string, body.email as string | undefined)
@@ -189,6 +204,12 @@ export const createWorkOsFake = () => {
       return reply(200, wireInvitation(invitation));
     }
     const orgMatch = /^\/organizations\/([^/]+)$/.exec(url.pathname);
+    if (orgMatch && request.method === "GET") {
+      const orgId = decodeURIComponent(orgMatch[1]!);
+      const org = orgs.find((o) => o.id === orgId);
+      if (!org) return reply(404, { code: "entity_not_found", message: "Organization not found." });
+      return reply(200, { object: "organization", ...org });
+    }
     if (orgMatch && request.method === "DELETE") {
       const orgId = decodeURIComponent(orgMatch[1]!);
       const index = orgs.findIndex((o) => o.id === orgId);
@@ -252,11 +273,20 @@ export const createWorkOsFake = () => {
     }
     if (request.method === "GET" && url.pathname === "/user_management/invitations") {
       const org = url.searchParams.get("organization_id");
-      return reply(200, page(invitations.filter((i) => i.organization_id === org).reverse(), url));
+      const email = url.searchParams.get("email")?.toLowerCase();
+      const filtered = invitations
+        .filter((i) => (org === null || i.organization_id === org) && (email === undefined || i.email.toLowerCase() === email))
+        .reverse();
+      return reply(200, page(filtered, url));
     }
     if (url.pathname === "/user_management/organization_memberships") {
       if (request.method === "POST") {
-        const membership = addMembership(body.user_id as string, body.organization_id as string, (body.role_slug as string) ?? "member");
+        const userId = body.user_id as string;
+        const orgId = body.organization_id as string;
+        if (memberships.some((m) => m.organization_id === orgId && m.user_id === userId && m.status === "active")) {
+          return reply(400, { code: "user_already_organization_member", message: "User already a member of organization." });
+        }
+        const membership = addMembership(userId, orgId, (body.role_slug as string) ?? "member");
         return reply(201, { object: "organization_membership", ...membership, role: { slug: membership.role } });
       }
       const userId = url.searchParams.get("user_id");
