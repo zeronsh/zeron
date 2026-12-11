@@ -503,7 +503,8 @@
       "capabilities": "Capabilities",
       "bots": "Bots",
       "new_bot": "New bot",
-      "bot_actions": "Bot actions"
+      "bot_actions": "Bot actions",
+      "crew_threads": "{n, plural, one {# crew thread} other {# crew threads}}"
     },
     "git": {
       "pull_request": "Pull request",

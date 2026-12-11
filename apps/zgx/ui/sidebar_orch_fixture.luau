@@ -2,7 +2,8 @@
 -- (account/orchestration_sample), open (#shell-sidebar) and as its rail
 -- (#orch-rail), for tests/sidebar_orch.test.luau. No engine: the
 -- `Orchestrate` ops asked are noted in `orch_calls` (`op:key=value,…`, one
--- op a line) and answered at once.
+-- op a line) and answered at once. `sidebar.orchestrating`: a chat
+-- orchestrating.
 
 ui.theme.strict("warn")
 -- (Orchestrators on, as these are its: off is the default everywhere.)
@@ -68,7 +69,7 @@ end
 ;(orchestration :: any).op = function(op: { [string]: any }): any
 	local line = said(op)
 	calls:set(if calls:peek() == "" then line else `{calls:peek()}\n{line}`)
-	if op.op == "promoteChat" then
+	if op.op == "orchestrateChat" or op.op == "makeBot" then
 		return settled({ id = op.chatId })
 	end
 	return settled({ id = "orc-new" })
@@ -80,6 +81,29 @@ ui.effect(function()
 	local c = route.current:get()
 	where:set(`{c.name}:{c.orchestrator or c.session or ""}`)
 end)
+
+-- "Linux titlebar toggle" orchestrating (a chat, not a bot), one crew
+-- thread its own.
+ui.command { id = "sidebar.orchestrating", title = "A chat orchestrating", run = function()
+	local now = table.clone(orchestration.now:peek())
+	local list = table.clone(now.orchestrators or {})
+	table.insert(list, {
+		id = "th-titlebar",
+		kind = "standard",
+		bot = false,
+		name = "Linux titlebar toggle",
+		hue = 150,
+		crew = { devices = {} },
+		ask_before = {},
+		paused = false,
+		archived = false,
+	})
+	now.orchestrators = list
+	local crew = table.clone(now.crew or {})
+	table.insert(crew, { chat_id = "th-ci-cache", orchestrator_id = "th-titlebar", released = false })
+	now.crew = crew
+	orchestration.now:set(now)
+end }
 
 local collapsed = ui.state("orch_sidebar_collapsed", false)
 local rail_collapsed = ui.state("orch_rail_collapsed", true)

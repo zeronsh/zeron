@@ -158,7 +158,7 @@ local function Messages(props: { of: () -> string? }): Node
 	local others = ui.computed(function(): { any }
 		local out: { any } = {}
 		for _, o in (orchestration.now:get() or {}).orchestrators or {} do
-			if o.kind == "standard" and not o.archived and o.id ~= props.of() then
+			if o.kind == "standard" and not o.archived and orchestration.is_bot(o) and o.id ~= props.of() then
 				table.insert(out, o)
 			end
 		end

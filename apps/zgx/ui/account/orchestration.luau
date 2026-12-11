@@ -73,10 +73,20 @@
 --   now.flows           { { id, bot_id, workflow, enabled, archived, … } }
 --   now.flow_runs       { flow_run } (every live run, each flow's last)
 --   now.defaults        the account's grants
---   an orchestrator's   crew? (nil: a bot), grants, limits
---   an ask's            action? (an Approval's held action)
+--   an orchestrator's   crew? (nil: a bot), grants, limits; bot (false: a
+--                       chat orchestrating for a while, never a bot, its
+--                       row gone once it stands down), crew_since?,
+--                       stands_down? ("when_done" | "after_crew"),
+--                       ask_before = { words }
+--   an ask's            action? (an Approval's held action); proposal? (an
+--                       agent's, kind "proposal": `{ kind = "orchestrate",
+--                       threads, crew, ask_before, until_done }` or `{ kind =
+--                       "bot", name, purpose, routines, space_id?, device_id?,
+--                       connectors }`)
 --
 --   orchestration.has_crew(o)          whether a row is an orchestrator
+--   orchestration.is_bot(o)            whether a row is a bot (a standing
+--                                      role), not a chat orchestrating
 --   orchestration.triggers_of(id)      a bot's triggers (tracked)
 --   orchestration.trigger_state(id)    a trigger's state, or nil (tracked)
 --   orchestration.flows_of(id)         a bot's flows not archived (tracked)
@@ -670,6 +680,11 @@ end
 -- engine from before bots always has its crew.
 function M.has_crew(o: any): boolean
 	return type(o) == "table" and type(o.crew) == "table"
+end
+
+-- Whether a row is a bot: one an engine from before says nothing of is.
+function M.is_bot(o: any): boolean
+	return type(o) == "table" and o.bot ~= false
 end
 
 -- A list part of `now` (nil from an engine from before bots: empty).

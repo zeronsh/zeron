@@ -389,6 +389,7 @@ return {
 	["ds.sidebar.bots"] = "Bots",
 	["ds.sidebar.new_bot"] = "New bot",
 	["ds.sidebar.bot_actions"] = "Bot actions",
+	["ds.sidebar.crew_threads"] = "{n, plural, one {# crew thread} other {# crew threads}}",
 	["ds.orch.map.pivot_bots"] = "Bot hubs",
 	["ds.orch.map.card.next_start"] = "Next start {when}",
 	["ds.orch.action.on"] = "on {machine}",

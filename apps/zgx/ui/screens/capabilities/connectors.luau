@@ -431,7 +431,12 @@ local function BotDefaults(id: string, get: () -> mcp.Server?): Node
 		local out: { any } = {}
 		local defaults = orchestration.defaults()
 		for _, o in (orchestration.now:get() or {}).orchestrators or {} do
-			if o.kind == "standard" and not o.archived and grants.changed(defaults, o.grants, id) then
+			if
+				o.kind == "standard"
+				and not o.archived
+				and orchestration.is_bot(o)
+				and grants.changed(defaults, o.grants, id)
+			then
 				table.insert(out, o)
 			end
 		end

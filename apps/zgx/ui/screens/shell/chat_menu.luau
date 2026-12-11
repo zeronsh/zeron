@@ -24,6 +24,7 @@
 local ds = require("@ds")
 local locale = require("@ds/locale")
 local sessions = require("@account/sessions")
+local rows = require("@account/rows")
 local activity = require("@app/screens/shell/activity")
 local boundary = require("@app/screens/shell/boundary")
 local plugins = require("@account/plugins")
@@ -42,6 +43,7 @@ export type Host = {
 	-- Whether every one of `ids` is in `list`.
 	all_in: (ids: { string }, list: { string }) -> boolean,
 	is_side: (id: string) -> boolean,
+	-- A bot's chat (its own section's), not a chat orchestrating.
 	is_orchestrator: (id: string) -> boolean,
 	rename: (id: string) -> (),
 	archive: (id: string) -> (),
@@ -332,9 +334,9 @@ function M.entries_of(wanted: { string }, opts: Options?): { any }?
 		not side and activity.on:peek() and sleep_entry(h, chats),
 		stop_waiting_entry(chats),
 		stop_delegated_entry(chats),
-		-- (A chat of its own, not yet one: it becomes a bot, its transcript
-		-- kept; with a crew, an orchestrator. Orchestrators off: neither of
-		-- these.)
+		-- (A chat of its own, not yet a bot: it becomes one, its transcript
+		-- kept; one orchestrating keeps its crew. Orchestrators off: neither
+		-- of these.)
 		orch ~= nil and not side and not h.is_orchestrator(ids[1]) and {
 			label = locale.s("bots.sidebar.make_bot"),
 			icon = "bot",
@@ -342,8 +344,8 @@ function M.entries_of(wanted: { string }, opts: Options?): { any }?
 				orch.actions.make_bot(ids[1])
 			end,
 		},
-		-- (Not an orchestrator's own chat, nor one with a card not done.)
-		orch ~= nil and not h.is_orchestrator(ids[1]) and not orch.orchestration.on_board(ids[1]) and {
+		-- (Not a bot's or a chat orchestrating, nor one with a card not done.)
+		orch ~= nil and rows.orchestrator(ids[1]) == nil and not orch.orchestration.on_board(ids[1]) and {
 			label = locale.s("orch.sidebar.add_to_board"),
 			icon = "checklist",
 			on_select = function()

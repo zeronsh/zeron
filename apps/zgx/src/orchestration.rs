@@ -22,7 +22,11 @@
 //!                           connectors }`, `action? = { server, tool, args }`, `device_id?`),
 //!                           flow_run? = { id, flow_id, bot_id, started_by = { kind = "person" |
 //!                           "trigger", id? }, flow, task, state, cards, returns, at?, reason?,
-//!                           started, ended? } } },
+//!                           started, ended? },
+//!                           bot (false: a chat orchestrating for a while, not a bot),
+//!                           crew_since?, stands_down? = "when_done" | "after_crew",
+//!                           ask_before = { words } } }
+//!                     (a chat that stood down, `bot` false and no crew, isn't listed),
 //!       crew = { { chat_id, orchestrator_id, item_id?, role,
 //!                  last_report? = { id, state, summary, at }, released, joined } },
 //!       items = { { id, orchestrator_id?, title, detail, state, priority, progress?,
@@ -54,7 +58,11 @@
 //!                  label?, why? }, links = { { kind, label, target } }, context?,
 //!                  deferred_until?, action? = { id, label, server, tool, args_preview,
 //!                  truncated, exec_on, expires, digest, state = "held" | "running" | "done" |
-//!                  "failed" | "expired" | "refused", outcome? } } },
+//!                  "failed" | "expired" | "refused", outcome? },
+//!                  proposal? = { kind = "orchestrate", threads, crew = { devices,
+//!                  max_running?, … }, ask_before, until_done } | { kind = "bot", name,
+//!                  purpose, routines = { { source (a trigger's), prompt } }, space_id?,
+//!                  device_id?, connectors } } },
 //!       dumps = { { id, text, state, routes = { { id, excerpt, span? = { from, to },
 //!                   target = { kind, id? }, intent, message, state,
 //!                   candidates = { target }, answer?, answer_full?, answered?, delivered?,
@@ -924,20 +932,26 @@ impl Collection {
     /// it was touched. (Rows whose keys repeat are each made again: they
     /// can't be told apart.)
     fn value<T: Keyed>(&mut self, rows: &[T], f: impl Fn(&T) -> Value) -> Value {
+        self.value_where(rows, |_| true, f)
+    }
+
+    /// The rows `keep` says, as `value` gives them.
+    fn value_where<T: Keyed>(&mut self, rows: &[T], keep: impl Fn(&T) -> bool, f: impl Fn(&T) -> Value) -> Value {
         if let Some(list) = &self.list {
             return list.clone();
         }
         let mut keys = std::collections::HashSet::with_capacity(rows.len());
-        let unique = rows.iter().all(|r| keys.insert(r.key()));
+        let unique = rows.iter().filter(|r| keep(r)).all(|r| keys.insert(r.key()));
         if !unique {
             self.rows.clear();
-            let list = list(rows, f);
+            let list = Value::List(rows.iter().filter(|r| keep(r)).map(f).collect());
             self.list = Some(list.clone());
             return list;
         }
         self.rows.retain(|k, _| keys.contains(k.as_str()));
         let list = Value::List(
             rows.iter()
+                .filter(|r| keep(r))
                 .map(|r| self.rows.entry(r.key().to_owned()).or_insert_with(|| f(r)).clone())
                 .collect(),
         );
@@ -981,7 +995,9 @@ impl RowValues {
     fn value(&mut self, s: &OrchestrationState) -> Value {
         Value::record([
             ("state", Value::from("ready")),
-            ("orchestrators", self.orchestrators.value(&s.orchestrators, orchestrator_value)),
+            // (A chat that stood down is a plain chat again: its row, kept for
+            // its board's history, is listed nowhere.)
+            ("orchestrators", self.orchestrators.value_where(&s.orchestrators, |o| !o.stood_down(), orchestrator_value)),
             ("crew", self.crew.value(&s.crew, crew_value)),
             ("items", self.items.value(&s.items, item_value)),
             ("cards", self.cards.value(&s.cards, card_value)),
@@ -1067,6 +1083,13 @@ fn orchestrator_value(o: &Orchestrator) -> Value {
         // (Its flow, in the Flow view's own shape, and its latest run.)
         ("workflow", o.workflow.as_ref().map_or(Value::Nil, workflow_value)),
         ("flow_run", o.flow_run.as_ref().map_or(Value::Nil, run_value)),
+        // A bot, or (`false`) a chat orchestrating for a while; since when it
+        // last started; whether it stands down by itself ("when_done",
+        // "after_crew"); what its agent asks the person before.
+        ("bot", Value::Bool(o.bot)),
+        ("crew_since", opt(o.crew_since.as_ref(), secs)),
+        ("stands_down", opt(o.stands_down.as_ref(), word)),
+        ("ask_before", strings(&o.ask_before)),
     ])
 }
 
@@ -1447,6 +1470,9 @@ fn ask_value(a: &Ask) -> Value {
         ("deferred_until", opt(a.deferred_until.as_ref(), secs)),
         // An Approval's held action: what will be sent once approved.
         ("action", opt(a.action.as_ref(), action_value)),
+        // A proposal's (kind "proposal"): to orchestrate its chat, or to make
+        // a bot, its fields in snake_case.
+        ("proposal", opt(a.proposal.as_ref(), tagged)),
     ])
 }
 

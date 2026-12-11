@@ -274,12 +274,17 @@ local function orch_now(): any
 	return if mod then mod.orchestration.now:get() else NO_ORCH
 end
 
+-- Bots' chats: listed in their own section, never in a project's. (A chat
+-- orchestrating isn't a bot: it stays where it is, its tile for its glyph.)
 local orch_ids_last: { [string]: boolean } = {}
 local orch_ids_key = ""
 local orch_ids = ui.computed(function(): { [string]: boolean }
+	local mod = orch()
 	local ids: { string } = {}
 	for _, o in orch_now().orchestrators or {} do
-		table.insert(ids, o.id)
+		if mod and mod.orchestration.is_bot(o) then
+			table.insert(ids, o.id)
+		end
 	end
 	table.sort(ids)
 	local key = table.concat(ids, ",")
@@ -343,6 +348,53 @@ local crew_names = ui.computed(function(): { [string]: string }
 end)
 
 local NO_MARK: CrewMark = { name = "", hue = nil }
+
+-- Chats orchestrating (not bots): their hue, their crew threads and those
+-- at work. (The same tables while what they say is.)
+local ORCH_WORKING: { [string]: boolean } = { working = true, connecting = true }
+local orch_marks_last: { [string]: ds.SidebarOrch } = {}
+local orch_marks_key = ""
+local orch_marks = ui.computed(function(): { [string]: ds.SidebarOrch }
+	local mod = orch()
+	if not mod then
+		return orch_marks_last
+	end
+	local now = orch_now()
+	local chats = sessions.now:get()
+	local status_of: { [string]: string } = {}
+	for _, kids in chats.children or {} do
+		for _, c in kids do
+			status_of[c.id] = c.status
+		end
+	end
+	for _, c in chats.chats or {} do
+		status_of[c.id] = c.status
+	end
+	local set: { [string]: ds.SidebarOrch } = {}
+	local parts: { string } = {}
+	for _, o in now.orchestrators or {} do
+		if not mod.orchestration.is_bot(o) and mod.orchestration.has_crew(o) then
+			local total, working = 0, 0
+			for _, m in now.crew or {} do
+				if m.orchestrator_id == o.id and not m.released then
+					total += 1
+					if ORCH_WORKING[status_of[m.chat_id] or ""] then
+						working += 1
+					end
+				end
+			end
+			set[o.id] = { hue = o.hue, total = total, working = working }
+			table.insert(parts, `{o.id}={o.hue or ""}={total}={working}`)
+		end
+	end
+	table.sort(parts)
+	local key = table.concat(parts, "\n")
+	if key == orch_marks_key then
+		return orch_marks_last
+	end
+	orch_marks_key, orch_marks_last = key, set
+	return set
+end)
 
 -- Every chat that is or was an orchestrator's crew thread: its crew's
 -- members, released ones too (a release clears the chat's parent, so it
@@ -574,6 +626,7 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 	local loose = made[NO_PROJECT]
 	local just_group = if just then by[just] else nil
 	local hidden = orch_ids:get()
+	local orchestrating = orch_marks:get()
 	local all = listed_chats(now, crew_marks:get(), crew_names:get())
 	local listed: { [any]: boolean } = {}
 	for _, c in all do
@@ -619,6 +672,11 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 		if act and c.woke and (status == nil or status == "done") then
 			status = "woke"
 		end
+		-- (A chat orchestrating works while its crew does.)
+		local mark = orchestrating[c.id]
+		if mark and mark.working > 0 and (status == nil or status == "done") then
+			status = "working"
+		end
 		if only and not only.statuses[status or "idle"] then
 			continue
 		end
@@ -640,6 +698,7 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 			subagents = (c.running_subagents or 0) + (c.working_side_chats or 0),
 			-- (A crew thread: its orchestrator's dot after its title.)
 			crew = c.crew,
+			orch = mark,
 		}) :: any)
 	end
 	if #loose.sessions > 0 then
@@ -1410,7 +1469,7 @@ local orch_rows = ui.computed(function(): { any }
 	local list: { any } = {}
 	local with_archived = shared.archived_orchestrators:get()
 	for _, o in now.orchestrators or {} do
-		if o.kind == "standard" and (with_archived or not o.archived) then
+		if o.kind == "standard" and mod.orchestration.is_bot(o) and (with_archived or not o.archived) then
 			table.insert(list, o)
 		end
 	end
@@ -1719,6 +1778,10 @@ local orchestration_prop = {
 	Dot = function(p: any): Node
 		local mod = orch()
 		return if mod then mod.hue.Dot(p) else ui.div {}
+	end,
+	Tile = function(p: any): Node
+		local mod = orch()
+		return if mod then mod.hue.Tile(p) else ui.div {}
 	end,
 	control = {
 		count = function(): number

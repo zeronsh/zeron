@@ -74,6 +74,17 @@ test("sidebar orch: orchestrators' chats aren't sessions", function()
 	end
 end)
 
+test("sidebar orch: a chat orchestrating stays among the chats, its crew counted, never among the bots", function()
+	local app = open()
+	app:command("sidebar.orchestrating")
+	app:frames(20)
+	local row = row_of(app, "Linux titlebar toggle", `{SIDE} >> #sidebar`)
+	expect(row).never.to_be("")
+	-- Its crew's size where its time was.
+	expect(row).to_contain('"1 crew thread"')
+	expect(app:has(`{ROW} >> "Linux titlebar toggle"`)).to_be(false)
+end)
+
 test("sidebar orch: a row opens its page", function()
 	local app = open()
 	app:click(`{ROW} >> ~"3/4"`)

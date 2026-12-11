@@ -296,7 +296,7 @@ end
 local function bot_options(): { any }
 	local out = { { value = "", label = s("bots.trigger.any_bot") } }
 	for _, o in (orchestration.now:get() or {}).orchestrators or {} do
-		if o.kind == "standard" and not o.archived and o.id ~= M.bot:get() then
+		if o.kind == "standard" and not o.archived and orchestration.is_bot(o) and o.id ~= M.bot:get() then
 			table.insert(out, { value = o.id, label = o.name })
 		end
 	end

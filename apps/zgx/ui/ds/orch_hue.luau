@@ -333,6 +333,23 @@ end
 
 -- Its dot. Breathing (dimming to half and back) while `pulse` says so,
 -- only while it can be seen, and never with motion reduced.
+-- A chat orchestrating, where a chat's glyph would be: a square of its
+-- hue.
+function M.Tile(props: { hue: any, size: number? }): Node
+	local size = props.size or 16
+	return ui.div {
+		class = "orch-tile",
+		w = size,
+		h = size,
+		shrink = 0,
+		rounded = "$radius.sm",
+		aria_hidden = true,
+		bg = function(): any
+			return M.paint(read(props.hue))
+		end,
+	}
+end
+
 function M.Dot(props: FaceProps): Node
 	return ui.presence(M.faces, function(on: boolean): Node
 		return if on then M.Face(props) else M.PlainDot(props)

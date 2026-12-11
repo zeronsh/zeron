@@ -61,8 +61,12 @@ export type Session = {
 	rank: number?,
 	crew: Crew?,
 	project: string?,
+	-- A chat orchestrating (not a bot): its hue's tile for its glyph, its
+	-- crew's size.
+	orch: Orch?,
 }
 export type Crew = { name: string, hue: number? }
+export type Orch = { hue: number?, total: number, working: number }
 export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
 export type Project = { id: string, name: string, hue: string?, src: string?, emoji: string?, icon: string?, empty: boolean?, unused: boolean?, sessions: { Session } }
 export type User = { id: string?, name: string, avatar: string? }
@@ -103,6 +107,8 @@ export type Orchestration = {
 	-- works): the caller's, as the Orchestrators section and a crew
 	-- thread's mark wear it.
 	Dot: ((props: { hue: any, size: number, w: number?, pulse: (() -> boolean)?, state: (() -> string)? }) -> Node)?,
+	-- A chat orchestrating's tile (its hue), where its glyph would be.
+	Tile: ((props: { hue: any, size: number? }) -> Node)?,
 	control: { count: () -> number, selected: (() -> boolean)?, on_click: (() -> ())? }?,
 	list: Live<{ OrchRow }>?,
 	selected: ((id: string) -> boolean)?,
@@ -1202,12 +1208,25 @@ return ui.component(function(props: Props): Node
 	local function agent(s: Session, strong: () -> boolean, cur: (() -> Session)?): Node
 		return SessionRow.mark(cur or now_of(s), strong)
 	end
+	local chat_tile = props.orchestration and props.orchestration.Tile
 	local function session_glyph(s: Session, strong: () -> boolean, row: (() -> Session)?): Node
 		local cur = row or now_of(s)
+		local function orchestrating(): boolean
+			return chat_tile ~= nil and cur().orch ~= nil
+		end
 		return ui.div {
+			ui.show(orchestrating, function(): Node
+				return (chat_tile :: any) {
+					hue = function(): number?
+						local o = cur().orch
+						return if o then o.hue else nil
+					end,
+					size = 14,
+				}
+			end),
 			ui.show(
 				function(): boolean
-					return railed() and cur().status ~= nil
+					return not orchestrating() and railed() and cur().status ~= nil
 				end,
 				status.StatusIcon {
 					kind = function(): status.Kind
@@ -1217,7 +1236,7 @@ return ui.component(function(props: Props): Node
 				}
 			),
 			ui.show(function(): boolean
-				return not railed() or cur().status == nil
+				return not orchestrating() and (not railed() or cur().status == nil)
 			end, agent(s, strong, cur)),
 		}
 	end

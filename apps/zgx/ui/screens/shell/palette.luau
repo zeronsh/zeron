@@ -578,7 +578,7 @@ local function root(): { Item }
 			end,
 		})
 		for _, o in (orch.orchestration.now:get() or {}).orchestrators or {} do
-			if o.kind == "standard" and not o.archived then
+			if o.kind == "standard" and not o.archived and orch.orchestration.is_bot(o) then
 				local id = o.id
 				table.insert(out, {
 					id = `orchestrator:{id}`,

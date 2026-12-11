@@ -28,6 +28,8 @@
 --   tabs.covered(chat)             whether something is open in the home's
 --                                  place (tracked)
 --   tabs.is_bot(chat)              whether a chat is a bot's own (tracked)
+--   tabs.has_row(chat)             whether it's a bot's or orchestrates
+--                                  (tracked)
 --   tabs.crew_of(bot)              its crew: { total, working } (tracked)
 --   tabs.Orchestrate { session }   a chat's Orchestrate group, on the
 --                                  panel's home (screens/orchestrator/
@@ -84,7 +86,12 @@ local KINDS: { [string]: { title: string, icon: string } } = {
 }
 M.KINDS = KINDS
 
+-- (A chat orchestrating has a row too, but no profile: it isn't a bot.)
 function M.is_bot(chat: string?): boolean
+	return chat ~= nil and orchestration.is_bot(rows.orchestrator(chat))
+end
+
+function M.has_row(chat: string?): boolean
 	return chat ~= nil and rows.orchestrator(chat) ~= nil
 end
 
@@ -149,7 +156,7 @@ local function editing(id: string): boolean
 end
 
 function M.covered(id: string?): boolean
-	return id ~= nil and M.is_bot(id) and (top_of(id) ~= nil or editing(id))
+	return id ~= nil and M.has_row(id) and (top_of(id) ~= nil or editing(id))
 end
 
 -- Its chat shown, its panel open on its home; then `after`.

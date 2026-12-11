@@ -84,6 +84,8 @@ export type Session = {
 	-- spaced, and as one phrase for its label.
 	note: string?,
 	note_parts: { string }?,
+	-- A chat orchestrating: its hue, its crew threads, those at work.
+	orch: { hue: number?, total: number, working: number }?,
 }
 
 function M.line(text: Node, ...: Node?): Node
@@ -200,20 +202,39 @@ function M.when(s: Session): string
 	return t or ""
 end
 
+-- Its state's glyph, else when; a chat orchestrating says its crew's size
+-- in when's place, and before its glyph.
 function M.standing(cur: () -> Session): Node
 	return ui.presence(function(): string
-		return cur().status or "time"
-	end, function(kind: string): Node
+		return `{cur().status or "time"}|{if cur().orch then "crew" else ""}`
+	end, function(key: string): Node
+		local kind = string.match(key, "^[^|]*") or "time"
+		local crew: Node? = if string.sub(key, -5) == "|crew"
+			then ui.div {
+				label = function(): string
+					local o = cur().orch
+					return locale.s("ds.sidebar.crew_threads", { n = if o then o.total else 0 })
+				end,
+				M.hint(function(): string
+					local o = cur().orch
+					return if o then tostring(o.total) else ""
+				end),
+			}
+			else nil
 		if kind == "time" then
-			return M.hint(function(): string
+			return crew or M.hint(function(): string
 				return M.when(cur())
 			end)
 		end
-		return M.state(kind :: status.Kind, if kind == "limited" then function(): string?
+		local glyph = M.state(kind :: status.Kind, if kind == "limited" then function(): string?
 			return cur().note
 		end else nil, function(): { string }?
 			return cur().note_parts
 		end)
+		if not crew then
+			return glyph
+		end
+		return ui.row { shrink = 0, gap = "$space.1", items = "center", crew, glyph }
 	end)
 end
 

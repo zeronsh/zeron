@@ -503,7 +503,8 @@
       "capabilities": "能力",
       "bots": "机器人",
       "new_bot": "新建机器人",
-      "bot_actions": "机器人操作"
+      "bot_actions": "机器人操作",
+      "crew_threads": "{n, plural, other {# 个团队线程}}"
     },
     "git": {
       "pull_request": "拉取请求",
