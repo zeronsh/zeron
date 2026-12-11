@@ -55,6 +55,26 @@ local function open_files_tab(app: any)
 	app:frames(30)
 end
 
+test("Find from the chat opens chat Find when a hidden browser has Find open", function()
+	local app = mount("shell_fixture.luau")
+	app:resize(1200, 800)
+	app:frames(30)
+	show_chat(app, "Fix the build")
+	app:click('#titlebar >> role:button "Panel"')
+	app:frames(60)
+	app:click("#panel-open-browser")
+	app:click("#panel-strip >> role:tab")
+	app:command("shell.find")
+	expect(app:wait('role:textbox "Find in page"')).to_be(true)
+	app:click('#titlebar >> role:button "Panel"')
+	app:frames(60)
+	expect(panel_width(app)).to_be(0)
+	app:click('role:textbox "Message"')
+	app:command("shell.find")
+	app:frames(20)
+	expect(app:state("chat.find.shown")).to_be(true)
+end)
+
 test("closing a chat's last tab closes its panel, easing shut; other chats keep theirs; reopened, its empty page, a little over the middle", function()
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 800)
@@ -205,6 +225,42 @@ test("closing a chat's last tab, the panel shuts on what it showed: no frame of 
 	expect(app:wait("#panel-empty", { timeout_ms = 15000 })).to_be(true)
 	expect(app:has("#panel-strip >> role:tab")).to_be(false)
 end)
+
+test("the last terminal keeps its state while the panel eases shut", function()
+	local app = mount("shell_fixture.luau")
+	app:resize(1200, 800)
+	app:frames(30)
+	show_chat(app, "Fix the build")
+	app:click('#titlebar >> role:button "Panel"')
+	expect(app:wait("#panel-open-terminal", { timeout_ms = 15000 })).to_be(true)
+	app:click("#panel-open-terminal")
+	expect(eventually(app, function(): boolean
+		local s = app:state("panel_sessions")["chat:a1"]
+		return s ~= nil and s.tabs[1] ~= nil and s.tabs[1].terminal ~= nil
+	end)).to_be(true)
+	app:frames(30)
+	local open_w = panel_width(app)
+	local terminal = app:state("panel_sessions")["chat:a1"].tabs[1].terminal
+	app:click("#panel-strip >> role:tab")
+	app:key("cmd+w")
+	local mid = open_w
+	for _ = 1, 120 do
+		app:frames(1)
+		mid = panel_width(app)
+		if not panel_open(app, "a1") and mid < open_w then
+			break
+		end
+	end
+	expect(mid > 0 and mid < open_w).to_be(true)
+	local tabs = app:state("panel_sessions")["chat:a1"].tabs
+	expect(#tabs).to_be(1)
+	expect(tabs[1].terminal).to_be(terminal)
+	expect(eventually(app, function(): boolean
+		app:frames(5)
+		return panel_width(app) == 0 and #app:state("panel_sessions")["chat:a1"].tabs == 0
+	end)).to_be(true)
+end)
+
 local function middle(app: any, id: string): number?
 	local b = box(app, id)
 	return if b and b.h > 0 then b.y + b.h / 2 else nil
