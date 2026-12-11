@@ -134,8 +134,8 @@ fn off_macos_the_controls_stay_where_they_are() {
     app.frames(60);
     assert_eq!(app.error(), None);
     let full = slot.borrow_mut().take().unwrap();
-    assert_eq!(toggle_x(&mut app), 88.);
+    assert_eq!(toggle_x(&mut app), 10.);
     full.set(true);
     app.frames(30);
-    assert_eq!(toggle_x(&mut app), 88.);
+    assert_eq!(toggle_x(&mut app), 10.);
 }
