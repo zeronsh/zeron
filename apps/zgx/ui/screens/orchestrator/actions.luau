@@ -17,6 +17,15 @@
 --   actions.make_bot(chat_id)     the same proposal for a chat of yours:
 --                                 "Make it a bot…"
 --   actions.give_crew(id)         "Give it a crew": asked, then `giveCrew`
+--   actions.orchestrate(chat, limits, done?)  a chat orchestrating, its
+--                                 crew's limits set: a plain chat promoted, a
+--                                 bot given a crew; then its flow, if chosen,
+--                                 started for what the chat is about (its
+--                                 title); `done(ok)`
+--   actions.set_limits(id, limits)  an orchestrator's crew's limits changed
+--   actions.stand_down(id, mode)  orchestrating no more, back to a chat:
+--                                 its threads let finish ("finish") or
+--                                 stopped ("now")
 
 local orchestration = require("@account/orchestration")
 local sessions = require("@account/sessions")
@@ -24,6 +33,8 @@ local route = require("@app/screens/shell/route")
 local locale = require("@ds/locale")
 local toast = require("@ds/toast")
 local data = require("@ds/orch_data")
+local rows = require("@account/rows")
+local flows = require("@app/screens/orchestrator/flows")
 
 local M = {}
 
@@ -137,6 +148,90 @@ function M.promote(chat_id: string)
 	orchestration.op({ op = "promoteChat", chatId = chat_id, name = name }):after(function(reply: any)
 		route.orchestrator(id_of(reply) or chat_id)
 	end, failed("orch.actions.promote_failed"))
+end
+
+-- A crew's limits as `updateOrchestrator` takes them, whole (what's left out
+-- is reset): where its threads run (none: the chat's own device) and how
+-- many at once (none: no limit), its model and usage-limit policy kept.
+local function crew_policy(o: any, p: { devices: { string }?, max_running: number? }): { [string]: any }
+	local was = (o and o.crew) or {}
+	local policy = was.on_limit or {}
+	return {
+		devices = p.devices or {},
+		maxRunning = p.max_running,
+		harness = if was.model then was.harness else nil,
+		model = was.model,
+		onLimit = { switchAccount = policy.switch_account == true, switchHarness = policy.switch_harness == true },
+	}
+end
+
+export type Orchestrate = {
+	devices: { string }?,
+	max_running: number?,
+	-- A flow to run at once: one of the bot's (`flow`), or a starter to make
+	-- one of its own from (`starter`, screens/orchestrator/flows).
+	flow: string?,
+	starter: string?,
+}
+
+-- Its flow started for `task`, once it orchestrates.
+local function start_flow(id: string, p: Orchestrate, task: string)
+	local function run(flow: string)
+		orchestration.start_flow(id, flow, task):after(function() end, failed("orch.flow.run.failed"))
+	end
+	if p.flow then
+		run(p.flow)
+	elseif p.starter then
+		local f = flows.starter(p.starter)
+		if f then
+			flows.create(id, f):after(run, failed("bots.flows.create_failed"))
+		end
+	end
+end
+
+function M.orchestrate(chat_id: string, p: Orchestrate, done: ((ok: boolean) -> ())?)
+	local c = data.chats(sessions.now:peek())[chat_id]
+	local task: string = if c
+			and c.title
+			and c.title ~= ""
+		then c.title :: string
+		else locale.s("orch.actions.untitled")
+	local function limits(id: string)
+		M.update(id, { crew = crew_policy(rows.orchestrator(id), p) })
+		start_flow(id, p, task)
+		if done then
+			done(true)
+		end
+	end
+	local function no(key: string): (any) -> ()
+		return function(err: any)
+			failed(key)(err)
+			if done then
+				done(false)
+			end
+		end
+	end
+	if rows.orchestrator(chat_id) then
+		orchestration.give_crew(chat_id):after(function()
+			limits(chat_id)
+		end, no("bots.crew.failed"))
+		return
+	end
+	orchestration.op({ op = "promoteChat", chatId = chat_id, name = task }):after(function(reply: any)
+		limits(id_of(reply) or chat_id)
+	end, no("orch.actions.promote_failed"))
+end
+
+-- An orchestrator's crew's limits changed, as it works.
+function M.set_limits(id: string, p: Orchestrate)
+	M.update(id, { crew = crew_policy(rows.orchestrator(id), p) })
+end
+
+-- (Until the engine stands one down: its crew taken away, its threads
+-- released, in either mode.)
+function M.stand_down(id: string, mode: "finish" | "now")
+	local _ = mode
+	orchestration.remove_crew(id):after(function() end, failed("orch.orchestrate.stand_down_failed"))
 end
 
 export type Crew = {

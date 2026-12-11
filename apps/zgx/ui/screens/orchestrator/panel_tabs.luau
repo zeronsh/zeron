@@ -29,6 +29,9 @@
 --                                  place (tracked)
 --   tabs.is_bot(chat)              whether a chat is a bot's own (tracked)
 --   tabs.crew_of(bot)              its crew: { total, working } (tracked)
+--   tabs.Orchestrate { session }   a chat's Orchestrate group, on the
+--                                  panel's home (screens/orchestrator/
+--                                  orchestrate)
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
@@ -1185,6 +1188,8 @@ local Profile = ui.component(function(props: { bot: string }): Node
 		ui.column { w_full = true, gap = "$space.3", limits_group, rest },
 	}
 end)
+
+M.Orchestrate = require("@app/screens/orchestrator/orchestrate").Orchestrate
 
 function M.Profile(props: { session: string }): Node
 	local id = props.session

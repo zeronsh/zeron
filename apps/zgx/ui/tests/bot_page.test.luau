@@ -5,10 +5,11 @@
 -- it is and how it stands, its routines, what it remembers, what it's
 -- working on, its limits; what a group's action opens shows in the home's
 -- place with the way back, never a tab; its limits' Edit edits its settings
--- there, saved in place. Its routines, Can use and Memory say their part
--- and change it; the keys reach a row and what it opens. And
--- the three doors: New bot from one sentence, Make it a bot… on a chat, Give
--- it a crew.
+-- there, saved in place; under it, Orchestrate takes its limits before it
+-- gives it a crew, and asks before it stands down. Its routines, Can use and
+-- Memory say their part and change it; the keys reach a row and what it
+-- opens. And the three doors: New bot from one sentence, Make it a bot… on a
+-- chat, Give it a crew.
 
 local function settle(app: any)
 	app:frames(30)
@@ -87,6 +88,20 @@ local function profile(app: any)
 	app:click(PANEL)
 	settle(app)
 end
+-- The panel's home scrolled until `sel` shows whole.
+local function box(app: any, sel: string): { y: number, h: number }
+	local first = string.match(app:tree(sel, 0), "[^\n]+") or ""
+	local y, h = string.match(first, " %-?[%d%.]+,(%-?[%d%.]+) [%d%.]+x([%d%.]+)")
+	return { y = tonumber(y) or 0, h = tonumber(h) or 0 }
+end
+local function into_view(app: any, sel: string)
+	local at, view = box(app, sel), box(app, "#panel-empty")
+	if at.y + at.h > view.y + view.h then
+		app:scroll("#panel-empty", at.y + at.h - view.y - view.h + 24)
+		settle(app)
+	end
+end
+local ORCHESTRATE = "#orch-orchestrate-row >> role:switch"
 local function thing(app: any, kind: string)
 	profile(app)
 	app:click(`#bot-open-{kind}`)
@@ -101,7 +116,7 @@ test("bot page: a bot opens on its conversation alone, no band over it", functio
 end)
 
 test(
-	"bot page: its panel's home is its profile, its content inline; See all opens in its place and back; Edit edits its limits there",
+	"bot page: its panel's home is its profile, its content inline; See all and Edit open in its place; Orchestrate starts a crew and stands it down",
 	function()
 		local app = open()
 		profile(app)
@@ -143,6 +158,33 @@ test(
 		settle(app)
 		expect(line_of(app, "updateOrchestrator")).to_contain("name=Vigie support")
 		expect(shown(app, "#bot-profile")).to_be(true)
+		-- Orchestrate, under its profile: its limits first, nothing asked yet;
+		-- Start gives it a crew with them; switched off, it asks before it
+		-- stands down.
+		into_view(app, "#panel-home-orchestrate")
+		expect(shown(app, "#orch-orchestrate-about")).to_be(true)
+		expect(shown(app, "#orch-orchestrate-limits")).to_be(false)
+		app:click(ORCHESTRATE)
+		settle(app)
+		expect(shown(app, "#orch-orchestrate-limits")).to_be(true)
+		expect(asked(app, "giveCrew")).to_be(false)
+		into_view(app, "#orch-orchestrate-start")
+		app:click("#orch-orchestrate-start")
+		settle(app)
+		expect(line_of(app, "giveCrew")).to_contain("orchestratorId=bot-vigie")
+		expect(((app:state("bot_last_crew") :: any) or {}).maxRunning).to_be(3)
+		expect(shown(app, "#orch-orchestrate-on")).to_be(true)
+		expect(app:has('#orch-orchestrate-row >> "Orchestrating"')).to_be(true)
+		app:click(ORCHESTRATE)
+		settle(app)
+		expect(shown(app, "#orch-orchestrate-down")).to_be(true)
+		expect(asked(app, "removeCrew")).to_be(false)
+		into_view(app, "#orch-orchestrate-stand-down")
+		app:click("#orch-orchestrate-stand-down")
+		settle(app)
+		expect(line_of(app, "removeCrew")).to_contain("orchestratorId=bot-vigie")
+		expect(shown(app, "#orch-orchestrate-about")).to_be(true)
+		expect(shown(app, "#orch-orchestrate-on")).to_be(false)
 		-- An orchestrator opens on its conversation, as any chat does; its
 		-- profile says what it's working on, its crew among it.
 		app:command("bot.orch")

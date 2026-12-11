@@ -5003,6 +5003,31 @@
       "solid": "Solid",
       "glass": "Glass",
       "pixel": "Pixel"
+    },
+    "orchestrate": {
+      "title": "Orchestrate",
+      "off": "Orchestrate this chat",
+      "on": "Orchestrating",
+      "about": "Gives this chat a crew and a board. It keeps its context and shows in the Control room.",
+      "size": "Crew size",
+      "at_once": "at once",
+      "machines": "Machines",
+      "flow": "Flow",
+      "flow_none": "None, let it decide",
+      "start": "Start",
+      "summary": "{n, plural, one {Up to # thread at once, on {machines}.} other {Up to # threads at once, on {machines}.}}",
+      "summary_any": "Any number of threads, on {machines}.",
+      "edit": "Edit its limits",
+      "board": "Open its board",
+      "stop_title": "Stop orchestrating?",
+      "stop_body": "This goes back to a normal chat. Nothing is deleted.",
+      "stop_working": "{n, plural, one {# thread is still working: {names}.} other {# threads are still working: {names}.}}",
+      "threads": "Its threads still working",
+      "finish": "Let them finish, then stand down",
+      "now": "Stop them now",
+      "stand_down": "Stand down",
+      "keep": "Keep",
+      "stand_down_failed": "Couldn't stop orchestrating"
     }
   },
   "control": {

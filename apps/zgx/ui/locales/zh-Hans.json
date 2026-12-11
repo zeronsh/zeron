@@ -5038,6 +5038,31 @@
       "solid": "实心",
       "glass": "玻璃",
       "pixel": "像素"
+    },
+    "orchestrate": {
+      "title": "编排",
+      "off": "编排此对话",
+      "on": "编排中",
+      "about": "为此对话配备团队和看板。它保留自己的上下文，并显示在控制室中。",
+      "size": "团队规模",
+      "at_once": "同时",
+      "machines": "设备",
+      "flow": "流程",
+      "flow_none": "无，由它决定",
+      "start": "开始",
+      "summary": "{n, plural, other {在 {machines} 上最多同时运行 # 个线程。}}",
+      "summary_any": "在 {machines} 上运行，线程数不限。",
+      "edit": "编辑它的限制",
+      "board": "打开它的看板",
+      "stop_title": "停止编排？",
+      "stop_body": "它将变回普通对话，不会删除任何内容。",
+      "stop_working": "{n, plural, other {仍有 # 个线程在工作：{names}。}}",
+      "threads": "仍在工作的线程",
+      "finish": "让它们完成后再停止",
+      "now": "立即停止它们",
+      "stand_down": "停止编排",
+      "keep": "保留",
+      "stand_down_failed": "无法停止编排"
     }
   },
   "control": {

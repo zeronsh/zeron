@@ -84,6 +84,7 @@ local last_trigger = ui.state("bot_last_trigger", nil :: any)
 -- (And the last answer to a held action, and the last grants set, whole.)
 local last_resolve = ui.state("bot_last_resolve", nil :: any)
 local last_grants = ui.state("bot_last_grants", nil :: any)
+local last_crew = ui.state("bot_last_crew", nil :: any)
 do
 	local inner = orchestration.op
 	local function iso(secs: number): string
@@ -91,6 +92,31 @@ do
 	end
 	;(orchestration :: any).op = function(op: { [string]: any }): any
 		local p = inner(op)
+		-- (A crew given, its limits set, or taken away: the engine's state
+		-- after, and the last limits sent, whole.)
+		local crew: any = nil
+		if op.op == "giveCrew" then
+			crew = { devices = {} }
+		elseif op.op == "updateOrchestrator" and type(op.crew) == "table" then
+			local c: any = op.crew
+			last_crew:set(c)
+			crew = { devices = c.devices or {}, max_running = c.maxRunning }
+		end
+		if crew or op.op == "removeCrew" then
+			local id = op.orchestratorId or op.id
+			local now = table.clone(orchestration.now:peek())
+			local list = {}
+			for _, o in now.orchestrators or {} do
+				-- (Limits change a crew it has, never give it one.)
+				if o.id == id and (op.op ~= "updateOrchestrator" or o.crew ~= nil) then
+					o = table.clone(o)
+					o.crew = crew
+				end
+				table.insert(list, o)
+			end
+			now.orchestrators = list
+			orchestration.now:set(now)
+		end
 		if op.op == "putTrigger" then
 			last_trigger:set(op.trigger)
 		elseif op.op == "resolveAction" then

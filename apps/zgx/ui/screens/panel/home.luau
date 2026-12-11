@@ -1161,6 +1161,10 @@ M.Page = ui.component(function(props: Props): Node
 	end
 	if sid then
 		table.insert(parts, info(sid))
+		-- Orchestrate: a crew for this chat (never a crew thread's).
+		if bots then
+			table.insert(parts, bots.panel_tabs.Orchestrate { session = sid } :: Node)
+		end
 		table.insert(parts, actions(props, sid))
 	end
 	table.insert(
