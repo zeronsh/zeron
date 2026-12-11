@@ -83,11 +83,23 @@ struct HarnessPrefsFile {
     enabled: Option<Vec<HarnessId>>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TitleSettings {
+    /// Prefer agent session titles and write generated Codex titles back.
+    pub use_agent_titles: bool,
     pub harness: Option<HarnessId>,
     pub model: Option<String>,
+}
+
+impl Default for TitleSettings {
+    fn default() -> Self {
+        Self {
+            use_agent_titles: true,
+            harness: None,
+            model: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -581,16 +593,31 @@ impl HarnessRegistry {
         self.prefs().titles.clone()
     }
 
-    pub fn set_title_settings(&self, mut settings: TitleSettings) -> Result<(), String> {
-        if let Some(id) = settings.harness {
+    pub fn set_title_settings(&self, settings: TitleSettings) -> Result<(), String> {
+        self.update_title_settings(settings.harness, settings.model, Some(settings.use_agent_titles))
+    }
+
+    pub(crate) fn update_title_settings(
+        &self,
+        harness: Option<HarnessId>,
+        model: Option<String>,
+        use_agent_titles: Option<bool>,
+    ) -> Result<(), String> {
+        if let Some(id) = harness {
             if !zeron_harness::supports_titles(id) || !self.enabled_set().contains(&id) {
                 return Err("Choose an enabled harness that supports title generation".into());
             }
-        } else if settings.model.is_some() {
+        } else if model.is_some() {
             return Err("Choose a title harness before choosing a model".into());
         }
-        settings.model = settings.model.filter(|model| !model.trim().is_empty());
-        self.prefs().titles = settings;
+        {
+            let mut prefs = self.prefs();
+            prefs.titles.harness = harness;
+            prefs.titles.model = model.filter(|m| !m.trim().is_empty());
+            if let Some(on) = use_agent_titles {
+                prefs.titles.use_agent_titles = on;
+            }
+        }
         self.persist_prefs();
         Ok(())
     }
@@ -1808,6 +1835,7 @@ mod title_tests {
         let settings = TitleSettings {
             harness: Some(HarnessId::ClaudeCode),
             model: Some("haiku-test".into()),
+            use_agent_titles: false,
         };
         registry.set_title_settings(settings.clone()).unwrap();
         let reloaded = HarnessRegistry::new();
@@ -1817,7 +1845,8 @@ mod title_tests {
             registry
                 .set_title_settings(TitleSettings {
                     harness: None,
-                    model: Some("orphan".into())
+                    model: Some("orphan".into()),
+                    ..Default::default()
                 })
                 .is_err()
         );
@@ -1825,16 +1854,34 @@ mod title_tests {
             registry
                 .set_title_settings(TitleSettings {
                     harness: Some(HarnessId::Cursor),
-                    model: None
+                    model: None,
+                    ..Default::default()
                 })
                 .is_err()
         );
         assert_eq!(registry.title_settings(), settings);
+        // Older clients send only the model selection (or nothing to reset it).
+        registry.update_title_settings(None, None, None).unwrap();
+        assert!(!registry.title_settings().use_agent_titles);
         registry
             .set_title_settings(TitleSettings::default())
             .unwrap();
         reloaded.load_prefs(dir.path());
         assert_eq!(reloaded.title_settings(), TitleSettings::default());
+    }
+
+    #[test]
+    fn legacy_title_settings_enable_agent_titles_and_keep_the_selected_model() {
+        let settings: TitleSettings = serde_json::from_str(
+            r#"{"harness":"codex","model":"chosen-model"}"#,
+        )
+        .unwrap();
+        assert!(settings.use_agent_titles);
+        assert_eq!(settings.harness, Some(HarnessId::Codex));
+        assert_eq!(settings.model.as_deref(), Some("chosen-model"));
+        let disabled: TitleSettings =
+            serde_json::from_str(r#"{"useAgentTitles":false}"#).unwrap();
+        assert!(!disabled.use_agent_titles);
     }
 
     #[test]
