@@ -1,0 +1,14 @@
+[package]
+name = "todo"
+module = "github.com/zeronsh/zeron/apps/todo"
+
+[dependencies]
+odinlibs = { git = "https://github.com/zeronsh/odinlibs", version = "v0.2.6" }
+zsp = { git = "https://github.com/zeronsh/zeron-state-protocol", branch = "main" }
+zgx = { git = "https://github.com/zeronsh/zgx", subdir = "bindings/odin/zgx", version = "v0.3.0-rc.1" }
+
+[build]
+flags = ["-define:ODIN_NBIO_QUEUE_SIZE=256"]
+
+[toolchain]
+version = "dev-2026-12"
