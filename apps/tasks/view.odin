@@ -1,7 +1,6 @@
 package tasks
 
 import "core:encoding/endian"
-import "core:fmt"
 import "core:strings"
 import zc "libs:zsp/client"
 import ui "libs:zgx"
@@ -11,15 +10,21 @@ Task_View :: struct {
 	key:   u64,
 	title: ui.Str,
 	done:  ui.Bool,
+	mark:  ui.Int,
 }
 
 views: map[zc.Id]^Task_View
 shown: [dynamic]^Task_View
 shown_count: ui.Int
 shown_order: ui.Int
+open_count: ui.Int
 done_count: ui.Int
-status_text: ui.Str
+nothing_shown: ui.Bool
+empty_text: ui.Str
+link: ui.Int
+link_text: ui.Str
 draft: ui.Str
+device_name: string
 
 node: Node
 
@@ -29,35 +34,32 @@ list_key_of :: proc(id: zc.Id) -> u64 {
 	return key
 }
 
+mark_of :: proc(view: ^Task_View) -> int {
+	return int(Mark.Done) if ui.get(view.done) else int(Mark.Open)
+}
+
 view_of :: proc(id: zc.Id) -> ^Task_View {
 	if view, known := views[id]; known {
 		return view
 	}
 	view := new(Task_View)
 	view^ = {id = id, key = list_key_of(id), title = ui.state(""), done = ui.state(false)}
+	view.mark = ui.computed(mark_of, view)
 	views[id] = view
 	return view
 }
 
-status_of :: proc(status: zc.Answer_Status, total: int) -> string {
+empty_of :: proc(status: zc.Answer_Status) -> string {
 	switch status {
-	case .Loading:
-		return "Loading"
-	case .Indexing:
-		return "Indexing"
-	case .Stale:
-		return fmt.tprintf("%s, not yet confirmed by a full replica", count_of(total))
+	case .Loading, .Indexing:
+		return "Loading tasks"
 	case .Denied:
-		return "Not admitted to this space yet"
+		return "This device isn't admitted to the space yet"
 	case .Faulty:
-		return "The question was refused"
-	case .Ready:
+		return "The space refused the question"
+	case .Stale, .Ready:
 	}
-	return count_of(total)
-}
-
-count_of :: proc(total: int) -> string {
-	return fmt.tprintf("%d %s", total, total == 1 ? "task" : "tasks")
+	return "Nothing to do. Add a task above."
 }
 
 show_snapshot :: proc(snapshot: ^Snapshot) {
@@ -90,8 +92,20 @@ apply_snapshot :: proc(snapshot: ^Snapshot) {
 		ui.set(shown_count, len(shown))
 		ui.add(shown_order, 1)
 	}
+	ui.set(open_count, len(snapshot.tasks) - done)
 	ui.set(done_count, done)
-	ui.set(status_text, status_of(snapshot.status, snapshot.total))
+	ui.set(empty_text, empty_of(snapshot.status))
+}
+
+show_link :: proc(up: bool) {
+	linked := new(bool)
+	linked^ = up
+	ui.post(apply_link, linked, proc(b: ^bool) {free(b)})
+}
+
+apply_link :: proc(up: ^bool) {
+	ui.set(link, int(Link.Online) if up^ else int(Link.Offline))
+	ui.set(link_text, "Online" if up^ else "Offline")
 }
 
 Failure :: struct {
@@ -105,7 +119,7 @@ show_failure :: proc(why: string) {
 }
 
 apply_failure :: proc(failure: ^Failure) {
-	ui.set(status_text, failure.why)
+	ui.set(empty_text, failure.why)
 }
 
 submit :: proc(text: string) {
@@ -135,35 +149,58 @@ task_key :: proc(r: ui.Row) -> u64 {
 task_row :: proc(r: ui.Row) -> ui.Node {
 	view := shown[r.index]
 	return ui.row({
-		ui.w_full(), ui.px(.Space_4), ui.py(.Space_2), ui.gap(.Space_2), ui.items(.Center),
-		ui.checkbox({ui.label("Done"), ui.value(view.done), ui.on_change(set_done, view)}),
-		ui.text({ui.grow(1), ui.truncate(), ui.color(.Text_Primary), view.title}),
-		ui.button({ui.on_click(remove_task, view), ui.tooltip("Remove"), "Remove"}),
+		ui.w_full(), ui.h_full(), ui.px(.Space_3), ui.gap(.Space_2), ui.items(.Center), ui.rounded(.MD),
+		ui.hover({ui.bg(tokens[.Wash])}),
+		ui.checkbox({ui.label(view.title), ui.value(view.done), ui.on_change(set_done, view)}),
+		ui.text({ui.grow(1), ui.truncate(), ui.variant(mark_style, view.mark), view.title}),
+		ui.button({
+			ui.variant(button_style, Button.Quiet), ui.w(28), ui.h(28), ui.px(0), ui.text_size(.LG),
+			ui.tooltip("Remove"), ui.on_click(remove_task, view), "×",
+		}),
+	})
+}
+
+empty_view :: proc() -> ui.Node {
+	return ui.column({
+		ui.w_full(), ui.py(.Space_8), ui.items(.Center),
+		ui.text({ui.variant(text_style, Text.Body), empty_text}),
 	})
 }
 
 app :: proc() -> ui.Node {
+	design()
 	shown_count = ui.state(0)
 	shown_order = ui.state(0)
+	open_count = ui.state(0)
 	done_count = ui.state(0)
-	status_text = ui.state("Loading")
+	empty_text = ui.state("Loading tasks")
+	link = ui.state(int(Link.Offline))
+	link_text = ui.state("Offline")
 	draft = ui.state("")
+	nothing_shown = ui.computed(proc() -> bool {return ui.get(shown_count) == 0})
 	return ui.column({
-		ui.w_full(), ui.h_full(), ui.bg(.Background),
-		ui.column({
-			ui.w_full(), ui.p(.Space_4), ui.gap(.Space_1),
-			ui.text({ui.text_size(.XL), ui.color(.Text_Primary), "Tasks"}),
-			ui.text({ui.text_size(.SM), ui.color(.Text_Secondary), status_text}),
-		}),
+		ui.w_full(), ui.h_full(), ui.bg(tokens[.Canvas]),
+		title_bar(
+			ui.text({ui.variant(text_style, Text.Title), "Tasks"}),
+			ui.row({
+				ui.gap(.Space_2), ui.items(.Center),
+				ui.div({ui.variant(link_style, link)}),
+				ui.text({ui.variant(text_style, Text.Body), link_text}),
+			}),
+		),
 		ui.row({
-			ui.w_full(), ui.px(.Space_4), ui.gap(.Space_2),
-			ui.input({ui.id("new"), draft, ui.label("New task"), ui.placeholder("What needs doing?"), ui.on_submit(submit), ui.grow(1)}),
-			ui.button({ui.id("add"), ui.on_click(add_draft), "Add"}),
+			ui.w_full(), ui.px(.Space_4), ui.pt(.Space_4), ui.pb(.Space_2), ui.gap(.Space_2), ui.items(.Center),
+			ui.input({ui.id("new"), draft, ui.label("New task"), ui.placeholder("What needs doing?"), ui.on_submit(submit), ui.grow(1), ui.h(CONTROL_HEIGHT)}),
+			ui.button({ui.id("add"), ui.variant(button_style, Button.Primary), ui.on_click(add_draft), "Add"}),
 		}),
-		ui.list({count = shown_count, row = task_row, key = task_key, height = 40}, {ui.id("tasks"), ui.w_full(), ui.grow(1)}),
+		ui.show(nothing_shown, empty_view),
+		ui.list({count = shown_count, row = task_row, key = task_key, height = ROW_HEIGHT}, {ui.id("tasks"), ui.w_full(), ui.grow(1), ui.px(.Space_2)}),
 		ui.row({
-			ui.w_full(), ui.px(.Space_4), ui.py(.Space_2), ui.color(.Text_Secondary), ui.text_size(.SM),
-			ui.text({done_count, " done"}),
+			ui.w_full(), ui.px(.Space_4), ui.py(.Space_3), ui.items(.Center),
+			ui.border_sides(1, 0, 0, 0), ui.border_color(tokens[.Line]),
+			ui.text({ui.variant(text_style, Text.Caption), open_count, " open · ", done_count, " done"}),
+			ui.div({ui.grow(1)}),
+			ui.text({ui.variant(text_style, Text.Caption), ui.font(.Mono), device_name}),
 		}),
 	})
 }

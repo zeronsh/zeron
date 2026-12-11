@@ -60,6 +60,7 @@ Node :: struct {
 	mutex:      sync.Mutex,
 	loop:       ^nbio.Event_Loop,
 	commands:   [dynamic]Command,
+	linked:     bool,
 }
 
 node_credential :: proc() -> string {
@@ -139,6 +140,15 @@ snapshot_free :: proc(s: ^Snapshot) {
 	free(s)
 }
 
+relay_linked :: proc(n: ^Node) -> bool {
+	for dialer in n.host.dialers {
+		if dialer.state == .Up {
+			return true
+		}
+	}
+	return false
+}
+
 node_fail :: proc(n: ^Node, why: string) {
 	n.failure = why
 	show_failure(why)
@@ -184,6 +194,10 @@ node_run :: proc(n: ^Node) {
 			apply(n, command)
 		}
 		delete(waiting)
+		if linked := relay_linked(n); linked != n.linked {
+			n.linked = linked
+			show_link(linked)
+		}
 	}
 	zc.ask_stop(n.asking)
 	zc.close(n.client)

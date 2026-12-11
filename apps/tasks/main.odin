@@ -28,7 +28,16 @@ main :: proc() {
 	node = {dir = dir, space = space, credential = node_credential()}
 	running := thread.create_and_start_with_poly_data(&node, node_run)
 	device_hex := hex.encode(device[:4], context.temp_allocator)
-	ui.run({title = fmt.tprintf("Tasks · %s", device_hex), width = 480, height = 640}, app)
+	device_name = fmt.aprintf("device %s", device_hex)
+	window := ui.Window {
+		title      = fmt.tprintf("Tasks · %s", device_hex),
+		width      = 440,
+		height     = 600,
+		min_width  = 340,
+		min_height = 360,
+		titlebar   = .Inset,
+	}
+	ui.run(window, app)
 	host.host_stop(&node.host)
 	thread.join(running)
 	thread.destroy(running)
