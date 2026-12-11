@@ -137,6 +137,8 @@ function M.bind(c: Choices)
 				label = d.name,
 				you = d.here or nil,
 				offline = not up or nil,
+				platform = d.platform,
+				seen = d.seen,
 				disabled = not up or nil,
 				description = if up
 					then nil
