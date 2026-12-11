@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -1316,14 +1316,14 @@ fn parse_call_arguments(
 ) -> anyhow::Result<Value> {
     let raw = if let Some(inline) = inline {
         inline.to_owned()
+    } else if !use_stdin {
+        return Ok(json!({}));
     } else if let Some(mock) = stdin_override {
         mock.to_owned()
-    } else if use_stdin || !std::io::stdin().is_terminal() {
+    } else {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
         buf
-    } else {
-        return Ok(json!({}));
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
