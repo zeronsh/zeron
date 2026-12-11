@@ -1,7 +1,8 @@
 use serde_json::Value;
-use zeron_proto::{AgentEvent, DoneStatus, HarnessId, TodoItem, TodoStatus, ToolCall};
+use zeron_proto::{AgentEvent, DoneStatus, HarnessId, TodoItem, TodoStatus, ToolCall, ToolDiff};
 
 use super::wire::{ContentBlock, Frame, MessageFrame, ResultFrame};
+use crate::acp::normalize::file_diff;
 
 fn assistant_error_text(code: &str) -> String {
     match code {
@@ -495,6 +496,80 @@ fn image_from_tool_use_result(
     })
 }
 
+fn edit_diff(result: &Value) -> Option<ToolDiff> {
+    let path = result
+        .get("filePath")?
+        .as_str()
+        .filter(|p| !p.is_empty())?
+        .to_owned();
+    let content = result.get("content").and_then(Value::as_str);
+    let original = result.get("originalFile").and_then(Value::as_str);
+    match result.get("type").and_then(Value::as_str) {
+        Some("create") => file_diff(path, None, content?),
+        Some("update") => file_diff(path, Some(original?), content?),
+        _ => {
+            let original = original?;
+            let patched = apply_patch(original, result.get("structuredPatch")?.as_array()?)?;
+            file_diff(path, Some(original), &patched)
+        }
+    }
+}
+
+fn apply_patch(original: &str, hunks: &[Value]) -> Option<String> {
+    let src: Vec<&str> = original.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(original.len());
+    let mut at = 0;
+    for hunk in hunks {
+        let old_start = usize::try_from(hunk.get("oldStart")?.as_u64()?).ok()?;
+        let old_lines = usize::try_from(hunk.get("oldLines")?.as_u64()?).ok()?;
+        let start = if old_lines == 0 {
+            old_start.min(src.len())
+        } else {
+            old_start.checked_sub(1)?
+        };
+        if start < at || start > src.len() {
+            return None;
+        }
+        out.extend(src[at..start].iter().copied());
+        at = start;
+        let mut last_added = false;
+        for line in hunk.get("lines")?.as_array()? {
+            let line = line.as_str()?;
+            last_added = match line.split_at_checked(1)? {
+                ("+", text) => {
+                    out.push_str(text);
+                    out.push('\n');
+                    true
+                }
+                ("\\", _) => {
+                    if last_added {
+                        out.pop();
+                    }
+                    false
+                }
+                (side @ (" " | "-"), text) => {
+                    let have = *src.get(at)?;
+                    let bare = have.strip_suffix('\n').unwrap_or(have);
+                    if bare != text && bare.strip_suffix('\r') != Some(text) {
+                        return None;
+                    }
+                    if side == " " {
+                        out.push_str(have);
+                    }
+                    at += 1;
+                    false
+                }
+                _ => return None,
+            };
+        }
+        if at - start != old_lines {
+            return None;
+        }
+    }
+    out.extend(src[at..].iter().copied());
+    Some(out)
+}
+
 fn file_basename(path: &str) -> &str {
     path.rsplit(['/', '\\'])
         .find(|part| !part.is_empty())
@@ -585,6 +660,15 @@ impl Normalizer {
             if let Some(image) = image_from_tool_use_result(frame.tool_use_result.as_ref(), &name) {
                 pending[0].2.push(image);
             }
+        }
+        if let [(event, _, _)] = pending.as_mut_slice()
+            && let AgentEvent::ToolResult {
+                is_error: false,
+                diff,
+                ..
+            } = event
+        {
+            *diff = frame.tool_use_result.as_ref().and_then(edit_diff);
         }
         pending
             .into_iter()
@@ -1576,6 +1660,182 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn result_diff(tool_use_result: Value, is_error: bool) -> Option<ToolDiff> {
+        let raw = json!({
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_e", "content": "ok", "is_error": is_error}]},
+            "tool_use_result": tool_use_result,
+        })
+        .to_string();
+        match normalize_one(&raw).as_slice() {
+            [AgentEvent::ToolResult { diff, .. }] => diff.clone(),
+            other => panic!("expected one tool result, got {other:?}"),
+        }
+    }
+
+    fn counts(diff: &ToolDiff) -> (String, u64, u64) {
+        let stat = zeron_doc::diff_stat(diff);
+        (stat.path, stat.additions, stat.deletions)
+    }
+
+    #[test]
+    fn an_edit_result_carries_its_full_path_and_line_counts() {
+        let diff = result_diff(
+            json!({
+                "filePath": "/w/src/main.rs",
+                "oldString": "    old();",
+                "newString": "    new();\n    more();",
+                "replaceAll": false,
+                "originalFile": "fn main() {\n    old();\n}\n",
+                "structuredPatch": [{"oldStart": 1, "oldLines": 3, "newStart": 1, "newLines": 4,
+                    "lines": [" fn main() {", "-    old();", "+    new();", "+    more();", " }"]}],
+                "userModified": false,
+            }),
+            false,
+        )
+        .expect("edit diff");
+        assert_eq!(
+            diff,
+            ToolDiff {
+                path: "/w/src/main.rs".into(),
+                old_text: Some("fn main() {\n    old();\n}\n".into()),
+                new_text: "fn main() {\n    new();\n    more();\n}\n".into(),
+                start_line: None,
+                truncated: false,
+                total_additions: None,
+                total_deletions: None,
+            }
+        );
+        assert_eq!(counts(&diff), ("/w/src/main.rs".into(), 2, 1));
+    }
+
+    #[test]
+    fn a_multi_hunk_edit_counts_against_the_whole_file() {
+        let numbered =
+            |tag: &str, n: usize| (1..=n).map(|i| format!("{tag}{i}")).collect::<Vec<_>>();
+        let (head, body, tail) = (numbered("a", 4), numbered("f", 10), numbered("b", 20));
+        let file = |parts: [&[String]; 3]| {
+            parts
+                .concat()
+                .iter()
+                .map(|l| format!("{l}\n"))
+                .collect::<String>()
+        };
+        let prefixed = |sign: &str, lines: &[String]| {
+            lines
+                .iter()
+                .map(|l| format!("{sign}{l}"))
+                .collect::<Vec<_>>()
+        };
+        let first = [
+            prefixed(" ", &head[1..]),
+            prefixed("-", &body),
+            prefixed(" ", &tail[..3]),
+        ]
+        .concat();
+        let second = [prefixed(" ", &tail[17..]), prefixed("+", &body)].concat();
+        let diff = result_diff(
+            json!({
+                "filePath": "/w/lib.rs",
+                "originalFile": file([&head, &body, &tail]),
+                "structuredPatch": [
+                    {"oldStart": 2, "oldLines": 16, "newStart": 2, "newLines": 6, "lines": first},
+                    {"oldStart": 32, "oldLines": 3, "newStart": 22, "newLines": 13, "lines": second},
+                ],
+            }),
+            false,
+        )
+        .expect("multi-hunk diff");
+        assert_eq!(diff.new_text, file([&head, &tail, &body]));
+        assert_eq!(counts(&diff), ("/w/lib.rs".into(), 10, 10));
+    }
+
+    #[test]
+    fn a_patch_that_does_not_fit_its_original_carries_no_diff() {
+        let patch = json!([{"oldStart": 1, "oldLines": 3, "newStart": 1, "newLines": 3,
+            "lines": [" fn main() {", "-    old();", "+    new();", " }"]}]);
+        assert_eq!(
+            result_diff(
+                json!({"filePath": "/w/a.rs", "originalFile": "fn main() {\n    other();\n}\n", "structuredPatch": patch}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"filePath": "/w/a.rs", "structuredPatch": patch}),
+                false
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_new_file_write_counts_every_line_as_added() {
+        let diff = result_diff(
+            json!({
+                "type": "create",
+                "filePath": "/w/notes.txt",
+                "content": "one\ntwo\nthree\n",
+                "structuredPatch": [],
+                "originalFile": null,
+            }),
+            false,
+        )
+        .expect("write diff");
+        assert_eq!(diff.old_text, None);
+        assert_eq!(counts(&diff), ("/w/notes.txt".into(), 3, 0));
+        let overwrite = result_diff(
+            json!({
+                "type": "update",
+                "filePath": "/w/notes.txt",
+                "content": "one\n2\nthree\n",
+                "structuredPatch": [{"oldStart": 1, "oldLines": 3, "newStart": 1, "newLines": 3,
+                    "lines": [" one", "-two", "+2", " three"]}],
+                "originalFile": "one\ntwo\nthree\n",
+            }),
+            false,
+        )
+        .expect("overwrite diff");
+        assert_eq!(counts(&overwrite), ("/w/notes.txt".into(), 1, 1));
+    }
+
+    #[test]
+    fn failed_or_non_file_results_carry_no_diff() {
+        assert_eq!(
+            result_diff(json!("Error: String to replace not found in file."), true),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"type": "create", "filePath": "/w/a", "content": "x\n", "structuredPatch": []}),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"type": "text", "file": {"filePath": "/w/a", "content": "x"}}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"type": "update", "filePath": "/w/a", "content": "x\n", "originalFile": "x\n", "structuredPatch": []}),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            result_diff(
+                json!({"type": "create", "filePath": "/w/a", "content": "", "structuredPatch": []}),
+                false
+            ),
+            None
+        );
     }
 
     fn normalize_one(raw: &str) -> Vec<AgentEvent> {

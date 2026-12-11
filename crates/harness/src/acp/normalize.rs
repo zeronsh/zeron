@@ -269,6 +269,10 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
     }
     let raw_old = diff.get("oldText").and_then(Value::as_str);
     let raw_new = diff.get("newText").and_then(Value::as_str).unwrap_or("");
+    Some(windowed_diff(path, raw_old, raw_new))
+}
+
+fn windowed_diff(path: String, raw_old: Option<&str>, raw_new: &str) -> ToolDiff {
     let (old_text, new_text, start_line, truncated, total_additions, total_deletions) =
         match raw_old {
             Some(old) => {
@@ -305,7 +309,7 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
                 }
             }
         };
-    Some(ToolDiff {
+    ToolDiff {
         path,
         old_text,
         new_text,
@@ -313,7 +317,14 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
         truncated,
         total_additions,
         total_deletions,
-    })
+    }
+}
+
+pub(crate) fn file_diff(path: String, old_text: Option<&str>, new_text: &str) -> Option<ToolDiff> {
+    if old_text.unwrap_or("") == new_text {
+        return None;
+    }
+    Some(windowed_diff(path, old_text, new_text))
 }
 
 pub(crate) fn xai_tool_name(update: &Value) -> Option<&str> {
