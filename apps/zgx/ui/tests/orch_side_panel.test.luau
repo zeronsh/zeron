@@ -1,7 +1,7 @@
 -- An orchestrator's things in its chat's panel (screens/panel, its
 -- profile screens/orchestrator/panel_tabs) on its page, in the sample world
 -- (ui/orchestrator_fixture.luau, its panel open on its Tasks): its Tasks
--- and Crew in its profile's place, their counts on its profile; folding
+-- and Crew in its profile's place, its crew on its profile; folding
 -- sections kept for each orchestrator; the crew grouped, capped and said in
 -- plain words; a card opened over its Tasks, and a thread (a Crew row, a
 -- card's Open thread or thread row) opening its chat in one click; a new
@@ -47,6 +47,12 @@ local function profile(app: any)
 end
 local function thing(app: any, kind: string)
 	profile(app)
+	-- (Its profile scrolled to it: its crew is low on it.)
+	local at, view = box(app, `#bot-open-{kind}`), box(app, "#panel-empty")
+	if at.y + at.h > view.y + view.h then
+		app:scroll("#panel-empty", at.y + at.h - view.y - view.h + 24)
+		settle(app)
+	end
 	app:click(`#bot-open-{kind}`)
 	settle(app)
 end
@@ -65,7 +71,7 @@ local function kept(app: any, id: string): any
 	return (all and all[id]) or {}
 end
 
-test("side panel: Tasks and Crew open in its profile's place, never a tab; their counts on its profile", function()
+test("side panel: Tasks and Crew open in its profile's place, never a tab; its crew on its profile", function()
 	local app = open()
 	expect(shown(app, "#orch-panel-tasks")).to_be(true)
 	expect(app:has('#panel-strip >> role:tab "Tasks"')).to_be(false)
@@ -73,10 +79,9 @@ test("side panel: Tasks and Crew open in its profile's place, never a tab; their
 	expect(shown(app, "#orch-panel-crew")).to_be(true)
 	expect(app:has("#orch-panel-tasks")).to_be(false)
 	expect(app:has('#panel-strip >> role:tab "Crew"')).to_be(false)
-	-- Its five tasks not done; of its four crew threads, three at work.
+	-- Of its four crew threads, three at work.
 	profile(app)
-	expect(app:has('#bot-open-tasks >> "5"')).to_be(true)
-	expect(app:has('#bot-open-crew >> "3 of 4 running"')).to_be(true)
+	expect(app:has('#bot-open-crew >> "3 of 4 working"')).to_be(true)
 	expect(app:error()).to_be_nil()
 end)
 
@@ -407,7 +412,7 @@ test("side panel: the pause and settings say what they do; paused shows", functi
 	local app = open()
 	profile(app)
 	expect(app:has('#orch-pause')).to_be(true)
-	expect(app:has('#orch-paused')).to_be(false)
+	expect(app:has('#bot-status >> "Paused"')).to_be(false)
 	app:command("orch.fresh")
 	settle(app)
 	app:command("orch.orch")
@@ -425,7 +430,7 @@ test("side panel: the pause and settings say what they do; paused shows", functi
 	now.orchestrators = list
 	app:set_state("orchestration", now)
 	settle(app)
-	expect(app:has('#orch-paused >> "Paused"')).to_be(true)
+	expect(app:has('#bot-status >> "Paused"')).to_be(true)
 	expect(app:has('#orch-pause >> "Resume"')).to_be(true)
 end)
 

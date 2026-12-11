@@ -13,6 +13,7 @@ local ContextMenu = require("@self/context_menu")
 local IconButton = require("@self/icon_button").IconButton
 local Text = require("@self/text")
 local SectionTitle = require("@self/section_title")
+local Button = require("@self/button")
 
 local M = {}
 
@@ -42,6 +43,9 @@ export type RowProps = {
 	lead: Node?,
 	class: string?,
 	h: number?,
+	-- A second line under its label, quieter (what it is, when): the row a
+	-- session row's tall height.
+	meta: (string | Message | () -> string)?,
 }
 
 local function glyph(icon: (Icon.Name | Node)?, lead: Node?, muted: boolean): Node
@@ -62,7 +66,16 @@ end
 
 function M.Row(props: RowProps): Node
 	local muted = props.tone == "muted"
-	local h = props.h or M.ROW_H
+	local h = props.h or (if props.meta then SessionRow.TALL else M.ROW_H)
+	local words: Node = Text { props.label, style = "body", tone = "inherit", grow = 1, min_w = 0, truncate = true }
+	if props.meta then
+		words = ui.column {
+			grow = 1,
+			min_w = 0,
+			Text { props.label, style = "body", tone = "inherit", w_full = true, truncate = true },
+			Text { props.meta, style = "caption", tone = "tertiary", w_full = true, truncate = true },
+		}
+	end
 	local box: { [any]: any } = {
 		id = props.id,
 		class = props.class,
@@ -76,7 +89,7 @@ function M.Row(props: RowProps): Node
 		color = if muted then "$text.secondary" else "$text.primary",
 		theme = { radius = { sm = control.nest(M.ROW_RADIUS, (h - 20) / 2) } },
 		glyph(props.icon, props.lead, muted),
-		Text { props.label, style = "body", tone = "inherit", grow = 1, min_w = 0, truncate = true },
+		words,
 		props.trail,
 	}
 	if props.on_click then
@@ -127,6 +140,27 @@ function M.Heading(props: { label: string | Message | () -> string, trail: Node?
 		gap = "$space.2",
 		SectionTitle { props.label, grow = 1, min_w = 0 },
 		props.trail,
+	}
+end
+
+-- A heading's one action, at its end: a word, quiet ("Add", "See all",
+-- "Edit"), its name saying more where the word alone wouldn't.
+function M.Action(
+	props: {
+		label: string | Message,
+		on_click: () -> (),
+		id: string?,
+		name: (string | Message | () -> string)?,
+	}
+): Node
+	return Button {
+		props.label :: any,
+		id = props.id,
+		label = props.name,
+		tone = "ghost",
+		size = "xs",
+		shrink = 0,
+		on_click = props.on_click,
 	}
 end
 

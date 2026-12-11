@@ -1,20 +1,18 @@
 -- What starts a bot (screens/orchestrator/runs_when, trigger_editor) in its
--- Runs when, opened from its profile on Vigie's page (ui/bot_fixture.luau, whose ops answer at
--- once): Edit opens a
+-- profile's Routines on Vigie's page (ui/bot_fixture.luau, whose ops answer at
+-- once): a routine's row opens its
 -- trigger's fields as it is and Save sends it whole; a new one is checked
 -- before it goes; its last starts show, repeats folded into one line, older
 -- ones on asking; Run now and Delete (asked once in place); a tripped fuse
--- says so first; the keys reach Edit and Escape closes it.
+-- says so first; the keys reach a routine and Escape closes it.
 
 local function settle(app: any)
 	app:frames(30)
 end
 
--- Its Runs when, from its chat's panel's profile.
+-- Its Routines, on its chat's panel's profile.
 local function runs_tab(app: any)
 	app:click('#titlebar >> role:button "Panel"')
-	settle(app)
-	app:click("#bot-open-runs")
 	settle(app)
 end
 
@@ -45,9 +43,9 @@ end
 
 local EDITOR = "#bot-trigger-editor"
 
-test("runs when: Edit opens a trigger as it is; Save sends it whole, changed", function()
+test("runs when: a routine opens its trigger as it is; Save sends it whole, changed", function()
 	local app = open()
-	app:click('#orch-panel-runs >> role:button "Edit: Weekdays at 09:00"')
+	app:click('#bot-routines >> role:button ~"Weekdays at 09:00"')
 	settle(app)
 	expect(app:has('role:dialog >> "Weekdays at 09:00"')).to_be(true)
 	expect(app:tree(`{EDITOR} >> role:textbox "At"`)).to_contain("09:00")
@@ -103,7 +101,7 @@ test("runs when: its last starts, repeats folded, older ones on asking", functio
 	-- (Tall enough for the dialog's whole log.)
 	app:resize(1440, 1400)
 	settle(app)
-	app:click('#orch-panel-runs >> role:button "Edit: Weekdays at 09:00"')
+	app:click('#bot-routines >> role:button ~"Weekdays at 09:00"')
 	settle(app)
 	local log = "#bot-trigger-log"
 	expect(app:has(`{log} >> "3 new mails"`)).to_be(true)
@@ -130,7 +128,7 @@ end)
 
 test("runs when: Run now starts it; Delete asks once, in place", function()
 	local app = open()
-	app:click('#orch-panel-runs >> role:button "Edit: When you mention it in a chat"')
+	app:click('#bot-routines >> role:button ~"When you mention it in a chat"')
 	settle(app)
 	app:click('#bot-trigger-actions >> role:button "Run now"')
 	settle(app)
@@ -153,20 +151,15 @@ test("runs when: a tripped fuse says so first", function()
 	runs_tab(app)
 	expect(shown(app, "#bot-runs-fuse")).to_be(true)
 	expect(app:has('#bot-runs-fuse >> "Today\'s 20 starts are used up"')).to_be(true)
-	-- Its skipped start says why on its row.
-	expect(app:has('#orch-panel-runs >> ~"the day\'s starts are used up"')).to_be(true)
+	-- Its skipped start says so on its row.
+	expect(app:has('#bot-routines >> "Skipped"')).to_be(true)
 	-- (No way to its limit offered: none can change it yet.)
 	expect(app:has('#bot-runs-fuse >> role:button')).to_be(false)
 end)
 
-test("runs when: the keys reach Edit, Enter opens it, Escape closes it", function()
+test("runs when: the keys reach a routine, Enter opens it, Escape closes it", function()
 	local app = open()
-	local target = '#orch-panel-runs >> role:button "Edit: Weekdays at 09:00"'
-	-- (Opened again from its profile's row, the keys in the panel; on into it.)
-	app:click("#bot-profile-back")
-	app:frames(5)
-	app:click("#bot-open-runs")
-	settle(app)
+	local target = '#bot-routines >> role:button ~"Weekdays at 09:00"'
 	local reached = false
 	for _ = 1, 40 do
 		if string.find(string.match(app:tree(target), "[^\n]+") or "", "focused", 1, true) then
@@ -199,6 +192,6 @@ test("runs when: a start this version doesn't know is kept as it is, never made 
 	n.triggers = list
 	app:set_state("orchestration", n)
 	settle(app)
-	expect(app:has('#orch-panel-runs >> "A source this version doesn\'t know"')).to_be(true)
-	expect(app:tree('#orch-panel-runs >> role:switch "A source this version doesn\'t know"')).to_contain("disabled")
+	expect(app:has('#bot-routines >> "A source this version doesn\'t know"')).to_be(true)
+	expect(app:has('#bot-routines >> role:button ~"A source this version doesn\'t know"')).to_be(false)
 end)

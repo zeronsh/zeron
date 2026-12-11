@@ -4794,11 +4794,9 @@
       "bot_update_failed": "Couldn't change the bot"
     },
     "page": {
-      "paused": "Paused",
       "pause": "Pause",
       "resume": "Resume",
       "settings": "Settings",
-      "working_of": "{working} of {total} running",
       "pause_tip": "Pause: no new crew work, no wakes",
       "resume_tip": "Resume: the crew picks up new work again",
       "first_hint": "Tell it what to work on first. It plans the work and starts its crew."
@@ -5358,16 +5356,9 @@
     },
     "runs": {
       "off": "Off",
-      "not_yet": "Not available yet",
-      "next": "Next {when}",
-      "last": "Last {ago}",
-      "skipped": "Skipped: {reason}",
       "change_failed": "Couldn't change what starts it",
       "not_yet_badge": "Not yet",
       "empty_title": "It runs when you write to it",
-      "empty_body": "Add a schedule, a mention or an event so it starts by itself.",
-      "edit": "Edit: {what}",
-      "edit_short": "Edit",
       "add": "Add a time or event",
       "fuse_title": "{n, plural, one {Today's start is used up} other {Today's # starts are used up}}",
       "fuse_body": "It starts again tomorrow."
@@ -5386,14 +5377,12 @@
       "withheld": "Not given to it: approval can't be enforced"
     },
     "panel": {
-      "runs": "Runs when",
       "can_use": "Can use",
       "memory": "Memory",
       "workflows": "Workflows"
     },
     "page": {
       "can_use_more": "{names} +{n}",
-      "next": "Next {when}",
       "first_hint": "Tell it what to do. It can also start by itself: open Runs when to choose how.",
       "pause_tip": "Pause: it won't start by itself",
       "resume_tip": "Resume: it starts by itself again"
@@ -5625,6 +5614,36 @@
     "home": {
       "task": "Task",
       "workflow": "Workflow"
+    },
+    "profile": {
+      "status": {
+        "paused": "Paused",
+        "waiting": "Waiting on you",
+        "working": "Working",
+        "idle": "Idle"
+      },
+      "routines": "Routines",
+      "add": "Add",
+      "routine": "{when}: {what}",
+      "skipped": "Skipped",
+      "remembers": "Remembers",
+      "see_all": "See all",
+      "see_memory": "See all it remembers",
+      "working_on": "Working on",
+      "see_tasks": "See all its tasks",
+      "no_thread": "No thread yet",
+      "idle": "Idle",
+      "working_of": "{working} of {total} working",
+      "no_crew": "No threads yet",
+      "limits_title": "Limits",
+      "edit_limits": "Edit its limits",
+      "and": "{first} and {last}",
+      "limit": {
+        "runs_on": "Runs on {machine}.",
+        "crew": "{n, plural, one {Up to # thread at once on {machines} when it orchestrates.} other {Up to # threads at once on {machines} when it orchestrates.}}",
+        "crew_any": "Any number of threads on {machines} when it orchestrates.",
+        "asks": "Asks you before it writes to {names}."
+      }
     }
   }
 }

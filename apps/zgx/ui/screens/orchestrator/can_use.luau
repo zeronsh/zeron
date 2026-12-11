@@ -104,6 +104,23 @@ function M.names(id: string?): { string }
 	return out
 end
 
+-- The names of those it asks you before writing to (Asks you), for its
+-- profile's Limits.
+function M.asking(id: string?): { string }
+	local eff = M.effective(id)
+	local out: { string } = {}
+	for _, server in mcp.now:get().servers or {} do
+		if
+			server.enabled ~= false
+			and grants.connector_level(eff, server.id) == "ask"
+			and not M.withheld(id, server)
+		then
+			table.insert(out, server.name)
+		end
+	end
+	return out
+end
+
 -- A bot's own grants, changed: sent whole.
 local function save(id: string?, g: any)
 	if not id then

@@ -42,7 +42,7 @@ test("orchestrator page: its profile says what it is and how its crew stands", f
 	expect(app:has('#orch-name >> "Orchestrators"')).to_be(true)
 	expect(app:has('#orch-goal >> "Ship Orchestrators and the Control room in zgx."')).to_be(true)
 	-- Three of its four crew threads work now.
-	expect(app:has('#bot-open-crew >> "3 of 4 running"')).to_be(true)
+	expect(app:has('#bot-open-crew >> "3 of 4 working"')).to_be(true)
 end)
 
 test("orchestrator page: its conversation, and its live state beside it in the panel", function()

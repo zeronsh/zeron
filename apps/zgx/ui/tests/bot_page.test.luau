@@ -1,11 +1,12 @@
 -- A bot's page, its chat (screens/chat/session), in the sample world with
 -- its bots (ui/bot_fixture.luau, whose ops answer at once): a bot opens on
 -- its conversation alone, no band over it, its panel shut. Its panel's home
--- is its profile (screens/orchestrator/panel_tabs): who it is, then a row
--- for each of its things (an orchestrator's Tasks and Crew first), each
--- opening in the home's place with the way back, never a tab; its gear
--- edits its settings there, saved in place. Runs when, Can use and Memory
--- say their part and change it; the keys reach a row and what it opens. And
+-- is its profile (screens/orchestrator/panel_tabs), its content inline: who
+-- it is and how it stands, its routines, what it remembers, what it's
+-- working on, its limits; what a group's action opens shows in the home's
+-- place with the way back, never a tab; its limits' Edit edits its settings
+-- there, saved in place. Its routines, Can use and Memory say their part
+-- and change it; the keys reach a row and what it opens. And
 -- the three doors: New bot from one sentence, Make it a bot… on a chat, Give
 -- it a crew.
 
@@ -100,36 +101,38 @@ test("bot page: a bot opens on its conversation alone, no band over it", functio
 end)
 
 test(
-	"bot page: its panel's home is its profile; a thing opens in its place and back; the gear edits it in place",
+	"bot page: its panel's home is its profile, its content inline; See all opens in its place and back; Edit edits its limits there",
 	function()
 		local app = open()
 		profile(app)
-		-- Who it is, then its things, what each says beside its name.
+		-- Who it is and how it stands; its routines, what it remembers first,
+		-- its limits in a sentence; its workflows and what it can use.
 		expect(shown(app, "#bot-profile")).to_be(true)
 		expect(app:has('#orch-name >> "Vigie"')).to_be(true)
+		expect(app:has('#bot-status >> "Waiting on you"')).to_be(true)
 		expect(app:has('#orch-goal >> "Watch support@ and draft the replies."')).to_be(true)
-		for _, kind in { "runs", "workflows", "memory", "can_use" } do
-			expect(shown(app, `#bot-open-{kind}`)).to_be(true)
-		end
-		expect(shown(app, "#bot-open-tasks")).to_be(false)
-		expect(shown(app, "#bot-open-crew")).to_be(false)
-		expect(app:has('#bot-open-runs >> ~"Next"')).to_be(true)
+		expect(app:has('#bot-routines >> "Weekdays at 09:00"')).to_be(true)
+		expect(app:has('#bot-remembers >> "Lena (video export) prefers French"')).to_be(true)
+		expect(app:text("#bot-limits-line")).to_contain("Runs on desk.")
+		expect(app:text("#bot-limits-line")).to_contain("Asks you before it writes to")
+		-- (A bot without a crew: nothing it's working on.)
+		expect(shown(app, "#bot-working-on")).to_be(false)
 		-- (Sentry, a local program whose calls can't be held, isn't given to it
 		-- while its writes are off.)
 		expect(app:has('#bot-open-can_use >> "Gmail, GitHub +1"')).to_be(true)
-		expect(app:has('#bot-machine >> "desk"')).to_be(true)
-		-- A row opens its thing in the profile's place, no tab; back, the profile.
-		app:click("#bot-open-runs")
+		-- See all opens its memory in the profile's place, no tab; back, the
+		-- profile.
+		app:click("#bot-open-memory")
 		settle(app)
-		expect(shown(app, "#orch-panel-runs")).to_be(true)
+		expect(shown(app, "#bot-memory")).to_be(true)
 		expect(shown(app, "#bot-profile")).to_be(false)
-		expect(app:has('#panel-strip >> role:tab "Runs when"')).to_be(false)
+		expect(app:has('#panel-strip >> role:tab "Memory"')).to_be(false)
 		app:click("#bot-profile-back")
 		settle(app)
 		expect(shown(app, "#bot-profile")).to_be(true)
-		expect(app:has("#orch-panel-runs")).to_be(false)
-		-- Its gear: its settings in place, as they are; a new name saved.
-		app:click("#orch-settings")
+		expect(app:has("#bot-memory")).to_be(false)
+		-- Its limits' Edit: its settings in place, as they are; a new name saved.
+		app:click("#bot-limits-edit")
 		settle(app)
 		expect(shown(app, "#orch-settings")).to_be(true)
 		expect(shown(app, "#bot-profile")).to_be(false)
@@ -141,33 +144,37 @@ test(
 		expect(line_of(app, "updateOrchestrator")).to_contain("name=Vigie support")
 		expect(shown(app, "#bot-profile")).to_be(true)
 		-- An orchestrator opens on its conversation, as any chat does; its
-		-- profile has its Tasks and Crew first.
+		-- profile says what it's working on, its crew among it.
 		app:command("bot.orch")
 		settle(app)
 		expect(panel_open(app, "orc-orch")).to_be(false)
 		profile(app)
-		expect(shown(app, "#bot-open-tasks")).to_be(true)
-		expect(shown(app, "#bot-open-crew")).to_be(true)
-		expect(app:has('#bot-open-crew >> ~"running"')).to_be(true)
+		expect(shown(app, "#bot-working-on")).to_be(true)
+		expect(app:has('#bot-working-on >> "Control room"')).to_be(true)
+		expect(app:has('#bot-open-crew >> "3 of 4 working"')).to_be(true)
+		app:click("#bot-open-tasks")
+		settle(app)
+		expect(shown(app, "#orch-panel-tasks")).to_be(true)
 	end
 )
 
-test("bot page: Runs when says each trigger in plain words; a switch turns one off", function()
+test("bot page: its routines say each trigger in plain words; a routine opens its editor", function()
 	local app = open()
-	thing(app, "runs")
-	expect(app:has('#orch-panel-runs >> "When you mention it in a chat"')).to_be(true)
+	profile(app)
+	expect(app:has('#bot-routines >> "When you mention it in a chat"')).to_be(true)
 	-- What it does then: its prompt, or the workflow it starts.
-	expect(app:has('#orch-panel-runs >> ~"Read the new mail in support@"')).to_be(true)
-	expect(app:has('#orch-panel-runs >> "Every day at 18:00"')).to_be(true)
-	expect(app:has('#orch-panel-runs >> ~"Starts Evening digest"')).to_be(true)
-	app:click('#orch-panel-runs >> role:switch "When you mention it in a chat"')
+	expect(app:has('#bot-routines >> ~"Read the new mail in support@"')).to_be(true)
+	expect(app:has('#bot-routines >> "Every day at 18:00"')).to_be(true)
+	expect(app:has('#bot-routines >> "Starts Evening digest"')).to_be(true)
+	app:click('#bot-routines >> role:button ~"When you mention it in a chat"')
 	settle(app)
-	local line = line_of(app, "putTrigger")
-	expect(line).never.to_be("")
-	-- With none, what starts it now and how.
+	expect(app:has('role:dialog >> "When you mention it in a chat"')).to_be(true)
+	app:key("Escape")
+	settle(app)
+	-- With none, what starts it now.
 	app:command("bot.no_triggers")
 	settle(app)
-	expect(app:has('#orch-panel-runs >> "It runs when you write to it"')).to_be(true)
+	expect(app:has('#bot-routines >> "It runs when you write to it"')).to_be(true)
 end)
 
 test("bot page: Can use shows each connector's level, what changed, and what its machine lacks", function()

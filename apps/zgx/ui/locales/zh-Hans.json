@@ -4829,11 +4829,9 @@
       "bot_update_failed": "无法更改这个机器人"
     },
     "page": {
-      "paused": "Paused",
       "pause": "Pause",
       "resume": "Resume",
       "settings": "Settings",
-      "working_of": "{total} 个中 {working} 个在运行",
       "pause_tip": "暂停：不派新的任务，不再唤醒",
       "resume_tip": "继续：团队重新接手新工作",
       "first_hint": "告诉它先做什么。它会规划工作并启动团队。"
@@ -5360,16 +5358,9 @@
     },
     "runs": {
       "off": "已关闭",
-      "not_yet": "暂不可用",
-      "next": "下次 {when}",
-      "last": "上次 {ago}",
-      "skipped": "已跳过：{reason}",
       "change_failed": "无法更改它的启动方式",
       "not_yet_badge": "暂未支持",
       "empty_title": "你给它写信时它才运行",
-      "empty_body": "添加日程、提及或事件，让它自行启动。",
-      "edit": "编辑：{what}",
-      "edit_short": "编辑",
       "add": "添加时间或事件",
       "fuse_title": "今天的 {n} 次启动已用完",
       "fuse_body": "它明天会再次启动。"
@@ -5388,14 +5379,12 @@
       "withheld": "未提供给它：无法强制审批"
     },
     "panel": {
-      "runs": "运行时机",
       "can_use": "可以使用",
       "memory": "记忆",
       "workflows": "工作流"
     },
     "page": {
       "can_use_more": "{names} +{n}",
-      "next": "下次 {when}",
       "first_hint": "告诉它要做什么。它也能自行启动：打开“运行时机”选择方式。",
       "pause_tip": "暂停：它不会自行启动",
       "resume_tip": "继续：它会再次自行启动"
@@ -5627,6 +5616,36 @@
     "home": {
       "task": "任务",
       "workflow": "工作流"
+    },
+    "profile": {
+      "status": {
+        "paused": "已暂停",
+        "waiting": "等你处理",
+        "working": "工作中",
+        "idle": "空闲"
+      },
+      "routines": "例行任务",
+      "add": "添加",
+      "routine": "{when}：{what}",
+      "skipped": "已跳过",
+      "remembers": "记住的内容",
+      "see_all": "查看全部",
+      "see_memory": "查看它记住的全部内容",
+      "working_on": "正在处理",
+      "see_tasks": "查看它的全部任务",
+      "no_thread": "尚无线程",
+      "idle": "空闲",
+      "working_of": "{total} 个中 {working} 个在工作",
+      "no_crew": "尚无线程",
+      "limits_title": "限制",
+      "edit_limits": "编辑它的限制",
+      "and": "{first}和{last}",
+      "limit": {
+        "runs_on": "运行于 {machine}。",
+        "crew": "{n, plural, other {编排时在 {machines} 上最多同时运行 # 个线程。}}",
+        "crew_any": "编排时在 {machines} 上运行，线程数不限。",
+        "asks": "写入 {names} 前会先询问你。"
+      }
     }
   }
 }
