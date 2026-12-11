@@ -696,7 +696,7 @@ local StageView = ui.component(function(st: Stage): Node
 			fit_animated()
 		elseif e.cmd and e.key == "1" then
 			zoom_to(1, nil, nil, true)
-		elseif e.cmd and e.key == "c" and it then
+		elseif e.cmd and e.key == "c" and it and it.src ~= "" then
 			copy_image(it)
 		elseif e.key == "Escape" then
 			st.close()
@@ -839,6 +839,9 @@ local StageView = ui.component(function(st: Stage): Node
 		if it then
 			copy_image(it)
 		end
+	end, function(): boolean
+		local it = item()
+		return it == nil or it.src == ""
 	end))
 	table.insert(island_props, button("close", "common.close", "escape", function()
 		st.close()
@@ -877,7 +880,7 @@ local StageView = ui.component(function(st: Stage): Node
 		end,
 		context_menu = function(): { Node }?
 			local it = item()
-			if not it then
+			if not it or it.src == "" then
 				return nil
 			end
 			local items: { Node } = {

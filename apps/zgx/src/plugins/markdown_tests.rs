@@ -5,6 +5,32 @@ use zgx_script::{ScriptHost, testing::TestApp};
 
 use super::{Item, expose_own, expose_surface, json_value, records};
 
+#[test]
+fn mermaid_render_keeps_the_cache_directory_private() {
+    let cache = tempfile::tempdir().unwrap();
+    let reader = r#"
+local result = ui.shared("test.result", "")
+assert(not pcall(ui.shared, "mermaid.cache_dir", ""))
+ui.call("mermaid.render", { source = "flowchart LR\nA --> B" }):after(function(d)
+    assert(d.svg and d.plate_svg and d.w > 0 and d.h > 0)
+    result:set(d.plate)
+end)
+"#;
+    let mut app = TestApp::new(|runtime| {
+        let host = ScriptHost::inline(runtime, "app", "return ui.column {}")
+            .plugin("reader", reader);
+        expose_surface(&host);
+        host.expose_shared("test.result", None);
+        crate::mermaid::install_in(&host, cache.path().to_owned());
+        host
+    });
+    let result = app.host.shared("test.result", "").signal();
+    assert!(app.wait_until(|_| !crate::auth::text(&result.get()).is_empty()), "{:?}", app.error());
+    let file = crate::auth::text(&result.get());
+    assert_eq!(std::path::Path::new(&file).file_name().and_then(|n| n.to_str()), Some(file.as_str()));
+    assert!(file.ends_with(".plate.png") && cache.path().join(file).is_file());
+}
+
 fn md_hello(status: &str) -> Item {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins-dev").join("md-hello");
     let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("zeron-plugin.json")).unwrap()).unwrap();

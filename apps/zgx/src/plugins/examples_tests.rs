@@ -886,13 +886,18 @@ fn viewer(github: serde_json::Value) -> TestApp {
 const BADGE_PNG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 68, 0, 0, 0, 56, 8, 6, 0, 0, 0, 133, 125, 129, 200, 0, 0, 0, 168, 73, 68, 65, 84, 120, 218, 237, 212, 33, 1, 0, 0, 12, 195, 176, 201, 159, 235, 93, 198, 73, 64, 12, 20, 52, 109, 7, 64, 23, 17, 0, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 12, 17, 192, 16, 1, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 48, 68, 0, 67, 4, 248, 117, 131, 237, 152, 218, 37, 241, 144, 45, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
 
 fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
+    viewer_configured(github, |_| {})
+}
+
+fn viewer_configured(github: serde_json::Value, configure: impl FnOnce(&ScriptHost)) -> (TestApp, Heard) {
     let entry = crate::ui_dir().join("github_viewer_fixture.luau");
     let item = builtin("github");
     let github = world(github);
     let calls: Heard = Heard::default();
     let asked = calls.clone();
-    let app = TestApp::new(move |runtime| {
+    let app = TestApp::with_desktop(move |runtime| {
         let host = super::lend_design_system(ScriptHost::new(runtime, &entry), &entry);
+        configure(&host);
         host.shared("zgx.window.size", zgx_script::window_size_value(600., 1200.));
         {
             let calls = calls.clone();
@@ -954,6 +959,41 @@ fn github_s_viewer_and_board_can_have_their_words_selected() {
     let page = app.target(".github-board").expect("the board");
     assert!(app.ui.select_all_text(page), "the board's text selects");
     assert!(app.ui.selected_text().contains("zeronsh/zgx"), "{:?}", app.ui.selected_text());
+}
+
+#[test]
+fn github_s_viewer_renders_mermaid_in_the_description_and_activity() {
+    let body = "flowchart LR\nA[Start] --> B[Done]";
+    let comment = "flowchart TD\nX[Review] --> Y[Merge]";
+    let fence = |source: &str| format!("```mermaid\n{source}\n```");
+    let detail = json!({
+        "title": "Diagrams", "body": fence(body), "url": "https://github.com/zeronsh/zgx/pull/1264", "number": 1264, "state": "OPEN",
+        "comments": [{ "id": "IC_1", "author": { "login": "ada" }, "body": fence(comment), "createdAt": "2026-11-01T09:00:00Z" }],
+    });
+    let cache = tempfile::tempdir().unwrap();
+    let (mut app, _) = viewer_configured(json!({ "viewer": "ada", "pr": detail }), |host| {
+        crate::mermaid::install_in(host, cache.path().to_owned());
+    });
+    let lightbox_open = |tree: &str| tree.lines().any(|line| line.contains("dialog \"Image viewer\"") && !line.contains("hidden"));
+    for (tab, section, source) in [("Summary", "description", body), ("Activity", "activity", comment)] {
+        app.click(&format!("#github-pr-tabs >> role:tab \"{tab}\""));
+        let button = |label: &str| format!("#github-pr-{section} >> role:button \"{label}\"");
+        assert!(app.wait_until(|app| app.target(&button("View diagram")).is_ok()), "{}", app.tree());
+        app.click(&button("Show source"));
+        app.frames(5);
+        assert!(app.texts().iter().any(|text| text == source), "{}", app.tree());
+        app.click(&button("Copy code"));
+        assert_eq!(app.desktop.as_ref().unwrap().clipboard(), source);
+        app.click(&button("Show diagram"));
+        app.frames(5);
+        app.click(&button("View diagram"));
+        app.frames(90);
+        assert!(lightbox_open(&app.tree()), "{}", app.tree());
+        app.keys("Escape");
+        app.frames(120);
+        assert!(!lightbox_open(&app.tree()), "{}", app.tree());
+        assert_eq!(app.error(), None);
+    }
 }
 
 #[test]
