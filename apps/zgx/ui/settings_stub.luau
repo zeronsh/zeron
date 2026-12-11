@@ -384,6 +384,8 @@ local function detail(arg: any): string
 		return arg
 	elseif type(arg) == "table" then
 		return arg.id or arg.method or arg.name or arg.path or ""
+	elseif type(arg) == "boolean" then
+		return tostring(arg)
 	end
 	return ""
 end

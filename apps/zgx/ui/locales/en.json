@@ -1324,6 +1324,11 @@
         "terms": "interface font typeface text size menus conversations bigger smaller",
         "description": "Menus and conversations. Code has its own, below."
       },
+      "heavier_text": {
+        "label": "Heavier text",
+        "terms": "font smoothing bold thick thin weight readability accessibility antialiasing",
+        "description": "Draw text with macOS's heavier smoothing, for readability. Off, text is drawn thin."
+      },
       "code_font_size": {
         "label": "Code & diff font size",
         "terms": "monospace typeface editor files size points",
