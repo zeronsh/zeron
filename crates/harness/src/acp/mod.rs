@@ -7,6 +7,7 @@ const HERMES_NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(5
 mod normalize;
 mod permission;
 mod subagent;
+mod subagent_antigravity;
 mod subagent_devin;
 mod system_message;
 
@@ -1507,10 +1508,7 @@ pub fn antigravity_saved_auth_method(home: &Path) -> Option<String> {
         .map(|method| method.canonical)
 }
 
-async fn antigravity_has_active_background_task(
-    run_env: &std::collections::BTreeMap<String, String>,
-    session_id: &str,
-) -> bool {
+async fn antigravity_has_active_background_task(home: &Path, session_id: &str) -> bool {
     if session_id.is_empty()
         || session_id.contains('/')
         || session_id.contains('\\')
@@ -1518,9 +1516,6 @@ async fn antigravity_has_active_background_task(
     {
         return false;
     }
-    let Some(home) = resolve_antigravity_home(run_env).ok() else {
-        return false;
-    };
     let db_path = home
         .join("antigravity-acp")
         .join("conversations")
@@ -2124,6 +2119,7 @@ impl AntigravityPasteLogin {
 
 struct ChildGuards {
     _scratch: Option<ScratchDir>,
+    antigravity_home: Option<PathBuf>,
     thoughts_proxy: Option<ccpa_thoughts::ThoughtsProxy>,
     unified_antigravity_cli: bool,
 }
@@ -3382,6 +3378,7 @@ impl AcpHarness {
         }
         let guards = ChildGuards {
             _scratch: scratch,
+            antigravity_home: effective_antigravity_home,
             thoughts_proxy,
             unified_antigravity_cli: self.spec.id == HarnessId::Antigravity
                 && is_unified_antigravity_cli(&exe),
@@ -4758,6 +4755,7 @@ fn config_option_sets(
 }
 
 enum SubagentObserver {
+    Antigravity(subagent_antigravity::AntigravityTracker),
     Devin(DevinTracker),
     Grok {
         tracker: SubagentTracker,
@@ -4766,15 +4764,53 @@ enum SubagentObserver {
 }
 
 impl SubagentObserver {
+    fn new(
+        harness: HarnessId,
+        session: &str,
+        tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>,
+        sessions_root: Option<PathBuf>,
+        gemini_home: Option<PathBuf>,
+    ) -> Self {
+        if let (HarnessId::Antigravity, Some(home)) = (harness, gemini_home) {
+            Self::Antigravity(subagent_antigravity::AntigravityTracker::new(home, session))
+        } else if harness == HarnessId::Devin {
+            Self::Devin(DevinTracker::default())
+        } else {
+            Self::Grok {
+                tracker: SubagentTracker::new(session.to_owned(), tx.clone(), sessions_root),
+                tool_kinds: Default::default(),
+            }
+        }
+    }
+
     fn observe(&mut self, update: &Value) {
         match self {
-            SubagentObserver::Devin(_) => {}
+            SubagentObserver::Antigravity(_) | SubagentObserver::Devin(_) => {}
             SubagentObserver::Grok { tracker, .. } => tracker.observe(update),
         }
     }
 
+    async fn send_done(
+        &mut self,
+        tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>,
+        session: &str,
+        status: DoneStatus,
+        error: Option<String>,
+    ) -> bool {
+        if let Self::Antigravity(tracker) = self {
+            for event in tracker.poll(Some(status)).0 {
+                if !send(tx, event).await {
+                    return false;
+                }
+            }
+        }
+        send(tx, AgentEvent::Done { status, result: None, error, session_id: Some(session.into()) })
+            .await
+    }
+
     fn finish_open(&mut self, status: DoneStatus) -> Vec<AgentEvent> {
         match self {
+            SubagentObserver::Antigravity(tracker) => tracker.poll(Some(status)).0,
             SubagentObserver::Devin(tracker) => tracker.finish_open(status),
             SubagentObserver::Grok { .. } => Vec::new(),
         }
@@ -4793,6 +4829,7 @@ fn session_update_events(
     let update = params.get("update").unwrap_or(&Value::Null);
     match method {
         "session/update" => match subagents {
+            SubagentObserver::Antigravity(tracker) => tracker.map(update),
             SubagentObserver::Devin(tracker) => tracker.map(update),
             SubagentObserver::Grok {
                 tracker,
@@ -6459,18 +6496,11 @@ async fn run_session(session: Session) {
         return;
     }
 
-    let mut subagents = if harness == HarnessId::Devin {
-        SubagentObserver::Devin(DevinTracker::default())
-    } else {
-        SubagentObserver::Grok {
-            tracker: SubagentTracker::new(
-                session_id.clone(),
-                event_tx.clone(),
-                sessions_root,
-            ),
-            tool_kinds: std::collections::HashMap::new(),
-        }
-    };
+    let mut subagents = SubagentObserver::new(
+        harness, &session_id, &event_tx, sessions_root, guards.antigravity_home.clone(),
+    );
+    let mut subagent_tick = tokio::time::interval(Duration::from_millis(250));
+    subagent_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut prompt_seq: u64 = 1;
     let mut current_prompt_id = prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
@@ -6708,12 +6738,7 @@ async fn run_session(session: Session) {
             _ = sign_in_prompted.cancelled() => {
                 if !interrupted && !done_current {
                     done_current = true;
-                    let _ = send(&event_tx, AgentEvent::Done {
-                        status: DoneStatus::Errored,
-                        result: None,
-                        error: Some(not_signed_in(agent_name)),
-                        session_id: Some(session_id.clone()),
-                    }).await;
+                    let _ = subagents.send_done(&event_tx, &session_id, DoneStatus::Errored, Some(not_signed_in(agent_name))).await;
                 }
                 break 'main;
             },
@@ -7062,17 +7087,7 @@ async fn run_session(session: Session) {
                     if interrupted {
                         done_after_interrupt = true;
                     }
-                    if !send(
-                        &event_tx,
-                        AgentEvent::Done {
-                            status,
-                            result: None,
-                            error,
-                            session_id: Some(session_id.clone()),
-                        },
-                    )
-                    .await
-                    {
+                    if !subagents.send_done(&event_tx, &session_id, status, error).await {
                         break 'main;
                     }
                     if interrupted
@@ -7097,17 +7112,7 @@ async fn run_session(session: Session) {
                             }
                             done_current = true;
                             completed_turn_gen = turn_gen;
-                            if !send(
-                                &event_tx,
-                                AgentEvent::Done {
-                                    status: DoneStatus::Interrupted,
-                                    result: None,
-                                    error: None,
-                                    session_id: Some(session_id.clone()),
-                                },
-                            )
-                            .await
-                            {
+                            if !subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await {
                                 break 'main;
                             }
                             if !queued_steers.is_empty() {
@@ -7530,16 +7535,7 @@ async fn run_session(session: Session) {
                         if interrupted {
                             done_after_interrupt = true;
                         }
-                        let _ = send(
-                            &event_tx,
-                            AgentEvent::Done {
-                                status,
-                                result: None,
-                                error,
-                                session_id: Some(session_id.clone()),
-                            },
-                        )
-                        .await;
+                        let _ = subagents.send_done(&event_tx, &session_id, status, error).await;
                     }
                     break 'main;
                 }
@@ -7687,12 +7683,7 @@ async fn run_session(session: Session) {
                         }
                         done_current = true;
                         completed_turn_gen = turn_gen;
-                        if !send(&event_tx, AgentEvent::Done {
-                            status: DoneStatus::Interrupted,
-                            result: None,
-                            error: None,
-                            session_id: Some(session_id.clone()),
-                        }).await {
+                        if !subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await {
                             break 'main;
                         }
                         if !queued_steers.is_empty() {
@@ -7775,12 +7766,7 @@ async fn run_session(session: Session) {
                         }
                         done_current = true;
                         completed_turn_gen = turn_gen;
-                        if !send(&event_tx, AgentEvent::Done {
-                            status: DoneStatus::Interrupted,
-                            result: None,
-                            error: None,
-                            session_id: Some(session_id.clone()),
-                        }).await {
+                        if !subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await {
                             break 'main;
                         }
                         if !queued_steers.is_empty() {
@@ -7867,21 +7853,12 @@ async fn run_session(session: Session) {
                 current_prompt_tools.clear();
                 done_current = true;
                 completed_turn_gen = turn_gen;
-                if !send(
-                    &event_tx,
-                    AgentEvent::Done {
-                        status: if std::mem::take(&mut stopping) {
-                            DoneStatus::Interrupted
-                        } else {
-                            DoneStatus::Completed
-                        },
-                        result: None,
-                        error: None,
-                        session_id: Some(session_id.clone()),
-                    },
-                )
-                .await
-                {
+                let status = if std::mem::take(&mut stopping) {
+                    DoneStatus::Interrupted
+                } else {
+                    DoneStatus::Completed
+                };
+                if !subagents.send_done(&event_tx, &session_id, status, None).await {
                     break 'main;
                 }
                 queued_steers.retain(|p| !is_stopped_steer(p.turn_gen, stopped_through_gen));
@@ -7901,12 +7878,7 @@ async fn run_session(session: Session) {
                         }
                         done_current = true;
                         completed_turn_gen = turn_gen;
-                        if !send(&event_tx, AgentEvent::Done {
-                            status: DoneStatus::Interrupted,
-                            result: None,
-                            error: None,
-                            session_id: Some(session_id.clone()),
-                        }).await {
+                        if !subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await {
                             break 'main;
                         }
                         if !queued_steers.is_empty() {
@@ -8035,17 +8007,7 @@ async fn run_session(session: Session) {
                                 deferred_check_deadline = None;
                                 released = None;
                                 done_current = true;
-                                if !send(
-                                    &event_tx,
-                                    AgentEvent::Done {
-                                        status: DoneStatus::Interrupted,
-                                        result: None,
-                                        error: None,
-                                        session_id: Some(session_id.clone()),
-                                    },
-                                )
-                                .await
-                                {
+                                if !subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await {
                                     break 'main;
                                 }
                                 continue 'main;
@@ -8056,16 +8018,7 @@ async fn run_session(session: Session) {
                                 // was abandoned mid-flight and may still be applied by the child.
                                 // Retire the child cleanly after reporting Done(Interrupted) so no
                                 // subsequent prompt can run under a drifted model or config.
-                                let _ = send(
-                                    &event_tx,
-                                    AgentEvent::Done {
-                                        status: DoneStatus::Interrupted,
-                                        result: None,
-                                        error: None,
-                                        session_id: Some(session_id.clone()),
-                                    },
-                                )
-                                .await;
+                                let _ = subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await;
                                 break 'main;
                             }
                         };
@@ -8088,12 +8041,7 @@ async fn run_session(session: Session) {
                                     next_assistant_message_id: Some(next),
                                 }).await
                                     || !send(&event_tx, AgentEvent::Error { message: message.clone() }).await
-                                    || !send(&event_tx, AgentEvent::Done {
-                                        status: DoneStatus::Errored,
-                                        result: None,
-                                        error: Some(message),
-                                        session_id: Some(session_id.clone()),
-                                    }).await
+                                    || !subagents.send_done(&event_tx, &session_id, DoneStatus::Errored, Some(message)).await
                                 {
                                     break 'main;
                                 }
@@ -8135,12 +8083,7 @@ async fn run_session(session: Session) {
                             }
                             done_current = true;
                             completed_turn_gen = turn_gen;
-                            if !send(&event_tx, AgentEvent::Done {
-                                status: DoneStatus::Interrupted,
-                                result: None,
-                                error: None,
-                                session_id: Some(session_id.clone()),
-                            }).await {
+                            if !subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await {
                                 break 'main;
                             }
                             if !queued_steers.is_empty() {
@@ -8305,12 +8248,7 @@ async fn run_session(session: Session) {
                     }
                     done_current = true;
                     completed_turn_gen = turn_gen;
-                    if !send(&event_tx, AgentEvent::Done {
-                        status: DoneStatus::Interrupted,
-                        result: None,
-                        error: None,
-                        session_id: Some(session_id.clone()),
-                    }).await {
+                    if !subagents.send_done(&event_tx, &session_id, DoneStatus::Interrupted, None).await {
                         break 'main;
                     }
                     if !queued_steers.is_empty() {
@@ -8376,19 +8314,25 @@ async fn run_session(session: Session) {
                     )
                     .await;
                     done_current = true;
-                    let _ = send(
-                        &event_tx,
-                        AgentEvent::Done {
-                            status: DoneStatus::Errored,
-                            result: None,
-                            error: Some(format!(
-                                "{agent_name} did not cancel the current turn in time to apply the steer; retiring the process."
-                            )),
-                            session_id: Some(session_id.clone()),
-                        },
-                    )
-                    .await;
+                    let error = format!(
+                        "{agent_name} did not cancel the current turn in time to apply the steer; retiring the process."
+                    );
+                    let _ = subagents.send_done(&event_tx, &session_id, DoneStatus::Errored, Some(error)).await;
                     break 'main;
+                }
+            },
+
+            _ = subagent_tick.tick(), if matches!(&subagents, SubagentObserver::Antigravity(t) if t.active()) => {
+                if let SubagentObserver::Antigravity(tracker) = &mut subagents {
+                    let (events, progress) = tracker.poll(None);
+                    for event in events {
+                        if !send(&event_tx, event).await {
+                            break 'main;
+                        }
+                    }
+                    if progress && turn.is_some() && open_tools.is_empty() && questions.is_empty() {
+                        prompt_stall_deadline = prompt_stall.map(|d| tokio::time::Instant::now() + d);
+                    }
                 }
             },
 
@@ -8420,8 +8364,8 @@ async fn run_session(session: Session) {
                 && !stopping
                 && !preempt_sent =>
             {
-                if harness == HarnessId::Antigravity
-                    && antigravity_has_active_background_task(&request.env, &session_id).await
+                if let Some(home) = &guards.antigravity_home
+                    && antigravity_has_active_background_task(home, &session_id).await
                 {
                     tracing::debug!(
                         target: "zeron_harness::acp",
@@ -8449,18 +8393,8 @@ async fn run_session(session: Session) {
                 };
                 let _ = send(&event_tx, AgentEvent::Error { message }).await;
                 done_current = true;
-                let _ = send(
-                    &event_tx,
-                    AgentEvent::Done {
-                        status: DoneStatus::Errored,
-                        result: None,
-                        error: Some(format!(
-                            "{agent_name} is unresponsive — the run was closed."
-                        )),
-                        session_id: Some(session_id.clone()),
-                    },
-                )
-                .await;
+                let error = format!("{agent_name} is unresponsive — the run was closed.");
+                let _ = subagents.send_done(&event_tx, &session_id, DoneStatus::Errored, Some(error)).await;
                 break 'main;
             },
 
@@ -8532,6 +8466,37 @@ async fn run_session(session: Session) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_native_merges_spawn_metadata_only_for_its_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _) = mpsc::channel(8);
+        let mut agy =
+            SubagentObserver::new(HarnessId::Antigravity, "s", &tx, None, Some(dir.path().into()));
+        let mut other = SubagentObserver::new(HarnessId::Grok, "s", &tx, None, None);
+        let update = |observer: &mut SubagentObserver, frame: Value| {
+            session_update_events(
+                "session/update",
+                &json!({"sessionId":"s","update":frame}),
+                "s",
+                observer,
+            )
+        };
+        let start = json!({"sessionUpdate":"tool_call","toolCallId":"t","kind":"execute",
+            "title":"Run invoke_subagent","rawInput":{"Role":" ","Prompt":"p","Workspace":"w"}});
+        assert!(
+            matches!(&update(&mut other, start.clone())[..], [AgentEvent::ToolCall { call, .. }] if !call.is_subagent_spawn())
+        );
+        assert!(matches!(&update(&mut agy, start)[..], [AgentEvent::ToolCall {
+            call: zeron_proto::ToolCall::Unknown { name, .. }, ..
+        }] if name == "Agent"));
+        let delta = json!({"sessionUpdate":"tool_call_update","toolCallId":"t","rawInput":{
+            "Role":"  Scout  ","TypeName":"explorer","Model":"small"}});
+        assert!(matches!(&update(&mut agy, delta)[..], [AgentEvent::ToolCall {
+            call: zeron_proto::ToolCall::Unknown { name, input: Some(input) }, ..
+        }] if name == "Agent: Scout" && input == &json!({"Role":"  Scout  ","Prompt":"p","prompt":"p",
+            "Workspace":"w","TypeName":"explorer","subagent_type":"explorer","Model":"small","model":"small"})));
+    }
 
     #[test]
     fn unix_browser_suppression_falls_back_to_zerons_noop_mode() {
