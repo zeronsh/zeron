@@ -217,6 +217,7 @@ impl Service {
                     "present":models.join(&m.id).exists(),
                     "memory":m.memory,
                     "marks":m.marks,
+                    "clean":m.clean,
                     "slow":m.cpu_slow && cfg!(not(target_os = "macos"))})
             })
             .collect();
@@ -495,6 +496,10 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 Some("keep") => {
                     let seconds = args["seconds"].as_i64().unwrap_or(300);
                     zeron_voice::keep_ready(u64::try_from(seconds).ok().map(Duration::from_secs));
+                    Json::Null
+                }
+                Some("clean") => {
+                    zeron_voice::leave_out_hesitations(args["on"].as_bool().unwrap_or(false));
                     Json::Null
                 }
                 Some("stop") => {

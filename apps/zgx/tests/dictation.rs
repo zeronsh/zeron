@@ -12,9 +12,9 @@ fn models(installed: &Rc<RefCell<Vec<String>>>) -> Json {
             {"id":ULTRA, "name":"Parakeet Ultra", "size":740363168, "memory":1150000000,
                 "installed":here(ULTRA), "present":here(ULTRA), "marks":["nvidia", "moondream"],
                 "languages":vec![""; 25]},
-            {"id":"cohere-transcribe-q5", "name":"Cohere Transcribe", "size":1796963840u64, "memory":2800000000u64,
-                "installed":here("cohere-transcribe-q5"), "present":here("cohere-transcribe-q5"),
-                "slow":true, "marks":["cohere"], "languages":vec![""; 14]},
+            {"id":"cohere-transcribe-2-q6", "name":"Cohere Transcribe 2", "size":1864739200u64, "memory":2200000000u64,
+                "installed":here("cohere-transcribe-2-q6"), "present":here("cohere-transcribe-2-q6"),
+                "slow":true, "clean":true, "marks":["cohere"], "languages":vec![""; 14]},
         ],
     })
 }
@@ -360,4 +360,55 @@ fn dictation_waveform_follows_levels_with_no_script_between_slots() {
     assert!(breath <= 2, "the breath calls scripts: {breath}");
     eprintln!("voice waveform: 30 frames finalizing {sweep} calls, 30 frames starting {breath} calls (the clock)");
     assert_eq!(a.error(), None);
+}
+
+fn field() -> (TestApp, Heard) {
+    let (mut a, heard) = at("text_area_dictation_fixture.luau", ultra());
+    a.click("role:textbox \"Notes\"");
+    a.frames(2);
+    (a, heard)
+}
+#[test]
+fn a_text_area_takes_dictation_into_itself_not_the_composer() {
+    let (mut a, _) = field();
+    a.type_text("role:textbox \"Notes\"", "notes ");
+    a.frames(3);
+    command(&mut a, "begin");
+    command(&mut a, "final");
+    assert_eq!(state(&a, "dictation_notes"), "notes 你好 🌎");
+    assert_eq!(state(&a, "dictation_draft"), "");
+}
+#[test]
+fn a_text_area_offers_the_microphone_only_with_dictation_on_and_never_in_mono() {
+    let (mut a, _) = field();
+    assert!(a.find("#notes-box >> #field-microphone").is_some(), "{}", a.tree());
+    assert!(a.find("#command-box >> #field-microphone").is_none());
+    command(&mut a, "off");
+    assert!(a.find("#notes-box >> #field-microphone").is_none());
+    command(&mut a, "on");
+    assert!(a.find("#notes-box >> #field-microphone").is_some());
+}
+#[test]
+fn a_text_area_microphone_dictates_into_its_own_field() {
+    let (mut a, heard) = field();
+    let b = a.bounds("#notes-box >> #field-microphone");
+    let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
+    a.ui.dispatch(zgx::input::InputEvent::PointerDown { x, y, button: zgx::input::PointerButton::Primary });
+    assert!(a.wait_until(|_| ops(&heard, "start") == 1));
+    let target = last(&heard, "start")["target"].as_str().unwrap_or_default().to_string();
+    assert!(target.starts_with("field-"), "{target}");
+    command(&mut a, "final");
+    assert_eq!(state(&a, "dictation_notes"), "你好 🌎");
+    assert_eq!(state(&a, "dictation_draft"), "");
+}
+#[test]
+fn the_shortcut_dictates_into_the_focused_text_area_and_after_it_closes_the_composer() {
+    let (mut a, _) = field();
+    command(&mut a, "begin");
+    command(&mut a, "final");
+    assert_eq!(state(&a, "dictation_notes"), "你好 🌎");
+    command(&mut a, "drop");
+    command(&mut a, "begin");
+    command(&mut a, "final");
+    assert_eq!(state(&a, "dictation_draft"), "你好 🌎");
 }

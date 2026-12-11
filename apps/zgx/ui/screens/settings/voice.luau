@@ -173,6 +173,16 @@ local function about(m: any): string
 	end
 	return ui.t(if m.slow then "settings.voice.model.about_slow" else "settings.voice.model.about", { size = weight(m.size), n = #(m.languages or {}) }):get()
 end
+local function spoken(m: any): string
+	local names = {}
+	for _, code in m.languages or {} do
+		if code ~= "" then
+			table.insert(names, ui.t(`settings.voice.language.{code}`):get())
+		end
+	end
+	table.sort(names)
+	return table.concat(names, ui.t("settings.voice.model.separator"):get())
+end
 local function model_action(m: () -> any?): Node
 	local function getting(): boolean
 		local now = m()
@@ -223,8 +233,17 @@ local keep_choices = {
 	{ value = 3600, key = "settings.voice.keep.h1" },
 	{ value = -1, key = "settings.voice.keep.always" },
 }
+local cleans = ui.computed(function(): boolean
+	local m = chosen()
+	return m ~= nil and m.installed and m.clean == true
+end)
 local function keep_row(): Node
 	return ui.show(installed, ds.Settings.Group {
+		ui.show(cleans, ds.Settings.Row {
+			label = ui.t("settings.voice.clean.label"),
+			description = ui.t("settings.voice.clean.description"),
+			control = ds.Switch { value = prefs.dictation_clean, label = ui.t("settings.voice.clean.label") },
+		}),
 		ds.Settings.Row {
 			label = ui.t("settings.voice.keep.label"),
 			description = function(): string
@@ -302,6 +321,7 @@ local function model_rows(): Node
 				label = function(): string return m().name end,
 				badge = ui.show(in_use, ds.Badge { ui.t("settings.voice.model.in_use"), size = "sm" }),
 				description = function(): string return progress(m()) or about(m()) end,
+				detail = function(): string? return spoken(m()) end,
 				control = ui.row {
 					gap = "$space.2",
 					items = "center",

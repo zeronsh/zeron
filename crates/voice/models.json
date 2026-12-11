@@ -18,18 +18,45 @@
     "marks": ["nvidia", "moondream"]
   },
   {
-    "id": "cohere-transcribe-q5",
-    "name": "Cohere Transcribe",
-    "repository": "handy-computer/cohere-transcribe-03-2026-gguf",
-    "revision": "7353b6040bdc1be9e5a3823d99d5fe12afe88264",
-    "source": "CohereLabs/cohere-transcribe-03-2026",
+    "id": "cohere-transcribe-2-nano-q6",
+    "name": "Cohere Transcribe 2 Nano",
+    "repository": "handy-computer/cohere-transcribe-2.0-nano-gguf",
+    "revision": "e964315c3683c5c767418452ccce0819f455ac11",
+    "source": "CohereLabs/cohere-transcribe-2.0-nano",
     "license": "Apache-2.0",
     "languages": ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"],
     "files": [
       {
-        "name": "cohere-transcribe-03-2026-Q5_K_M.gguf",
-        "size": 1770270208,
-        "sha256": "14d02f1ad6dd77b3a60f82639879012c3adb4fe25c50a5a47a2c4c661daf1558"
+        "name": "cohere-transcribe-2.0-nano-Q6_K.gguf",
+        "size": 420820000,
+        "sha256": "367ab6e7dabc0e9c439281fa65565fc47a81080bb8c7cbaafd754d6e8fd2ffaf"
+      },
+      {
+        "name": "lang-id-voxlingua107-ecapa-Q8_0.gguf",
+        "size": 26693632,
+        "sha256": "063e6cb0af3d53085fc7d68356dfde5ecee2ffa7bc79855f7e4ff930081bfe3a",
+        "role": "language",
+        "repository": "handy-computer/lang-id-voxlingua107-ecapa-gguf",
+        "revision": "e59f0f3847e77723b7d58447ef9456fa0c7e9436"
+      }
+    ],
+    "clean": true,
+    "memory": 700000000,
+    "marks": ["cohere"]
+  },
+  {
+    "id": "cohere-transcribe-2-q6",
+    "name": "Cohere Transcribe 2",
+    "repository": "handy-computer/cohere-transcribe-2.0-gguf",
+    "revision": "c5ee570b152bafdede71a08da15a10526d889209",
+    "source": "CohereLabs/cohere-transcribe-2.0",
+    "license": "Apache-2.0",
+    "languages": ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"],
+    "files": [
+      {
+        "name": "cohere-transcribe-2.0-Q6_K.gguf",
+        "size": 1838045568,
+        "sha256": "917dce43b6fa76512bb33d1beb80b67e626e578b0fb7791639bf3de2ffb08f09"
       },
       {
         "name": "lang-id-voxlingua107-ecapa-Q8_0.gguf",
@@ -41,7 +68,8 @@
       }
     ],
     "cpu_slow": true,
-    "memory": 2800000000,
+    "clean": true,
+    "memory": 2200000000,
     "marks": ["cohere"]
   }
 ]
