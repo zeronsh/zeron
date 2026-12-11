@@ -84,14 +84,6 @@ pub(crate) fn context_opt_with_budget(
             let root = root("GROK_HOME", home.join(".grok"));
             vec![root.join("auth.json"), root.join("config.toml")]
         }
-        HarnessId::Hermes => {
-            let root = root("HERMES_HOME", home.join(".hermes"));
-            vec![
-                root.join("auth.json"),
-                root.join(".env"),
-                root.join("config.yaml"),
-            ]
-        }
         HarnessId::Pi => {
             vec![root("PI_CODING_AGENT_DIR", home.join(".pi/agent")).join("auth.json")]
         }
@@ -135,6 +127,9 @@ pub(crate) fn context_opt_with_budget(
             &mut hash,
             format!("{:?}:{}", metadata.modified().ok(), metadata.len()).as_bytes(),
         );
+    }
+    if id == HarnessId::Hermes {
+        hash_hermes_files(&mut hash, &root("HERMES_HOME", home.join(".hermes")))?;
     }
     hash_files(&mut hash, files.iter().chain(extra))?;
     let mut cacheable = true;
@@ -222,25 +217,68 @@ fn hash_files<'a>(
     files: impl Iterator<Item = &'a PathBuf>,
 ) -> Result<(), HarnessError> {
     for path in files {
-        field(hash, path.as_os_str().as_encoded_bytes());
-        match crate::bounded_file::read(path, MAX_HASHED_FILE) {
-            Ok(bytes) => {
-                hash.update([1]);
-                field(hash, &bytes);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::FileTooLarge
-                ) =>
-            {
-                hash.update([2]);
-            }
-            Err(e) => return Err(e.into()),
-        }
+        hash_file(hash, path, field)?;
     }
     Ok(())
+}
+
+fn hash_file(
+    hash: &mut Sha256,
+    path: &Path,
+    hash_contents: impl FnOnce(&mut Sha256, &[u8]),
+) -> Result<(), HarnessError> {
+    field(hash, path.as_os_str().as_encoded_bytes());
+    match crate::bounded_file::read(path, MAX_HASHED_FILE) {
+        Ok(bytes) => {
+            hash.update([1]);
+            hash_contents(hash, &bytes);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::FileTooLarge
+            ) =>
+        {
+            hash.update([2]);
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn hash_hermes_files(hash: &mut Sha256, home: &Path) -> Result<(), HarnessError> {
+    hash_file(hash, &home.join("auth.json"), hash_hermes_auth)?;
+    hash_files(hash, [home.join(".env"), home.join("config.yaml")].iter())
+}
+
+fn hash_hermes_auth(hash: &mut Sha256, bytes: &[u8]) {
+    use serde_json::Value;
+    let Ok(mut auth) = serde_json::from_slice::<Value>(bytes) else {
+        hash.update([0]);
+        field(hash, bytes);
+        return;
+    };
+    // A credential pick updates the pool row and re-stamps the store during discovery.
+    if let Some(store) = auth.as_object_mut() {
+        store.remove("updated_at");
+    }
+    if let Some(pool) = auth
+        .get_mut("credential_pool")
+        .and_then(Value::as_object_mut)
+    {
+        for row in pool
+            .values_mut()
+            .filter_map(Value::as_array_mut)
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            row.remove("request_count");
+            row.remove("updated_at");
+        }
+    }
+    hash.update([1]);
+    hash_canonical_json(hash, &auth);
 }
 
 fn hash_antigravity_oauth(hash: &mut Sha256, acp_dir: &Path) -> Result<(), HarnessError> {
@@ -1063,6 +1101,111 @@ mod tests {
         assert!(!first.contains("account"));
         std::fs::remove_file(&file).unwrap();
         assert_eq!(key(), missing);
+    }
+
+    fn hermes_file_hash(home: &Path) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash_hermes_files(&mut hash, home).unwrap();
+        hash.finalize().into()
+    }
+
+    #[test]
+    fn hermes_auth_ignores_json_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        std::fs::write(&file, r#"{"active_provider":"a","providers":{"a":1,"b":2}}"#).unwrap();
+        let before = hermes_file_hash(dir.path());
+        let reordered = r#"{ "providers": { "b": 2, "a": 1 },
+            "active_provider": "a" }"#;
+        std::fs::write(&file, reordered).unwrap();
+        assert_eq!(hermes_file_hash(dir.path()), before);
+    }
+
+    #[test]
+    fn hermes_auth_ignores_credential_pick_bookkeeping() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let mut auth = json!({
+            "credential_pool": {"a": [{"id": "first"}, {"id": "second"}], "b": [{"id": "third"}]}
+        });
+        std::fs::write(&file, auth.to_string()).unwrap();
+        let before = hermes_file_hash(dir.path());
+        for count in [1, 2] {
+            auth["updated_at"] = json!(format!("2026-01-01T00:00:0{count}Z"));
+            for (provider, index) in [("a", 0), ("a", 1), ("b", 0)] {
+                let row = &mut auth["credential_pool"][provider][index];
+                row["request_count"] = json!(count);
+                row["updated_at"] = json!(count);
+            }
+            std::fs::write(&file, auth.to_string()).unwrap();
+            assert_eq!(
+                hermes_file_hash(dir.path()), before,
+                "credential pick {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn hermes_auth_tracks_credentials_and_configuration() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let missing = hermes_file_hash(dir.path());
+        let auth = json!({
+            "active_provider": "a",
+            "providers": {"a": {"tokens": {"refresh_token": "one", "account_id": "first"}}},
+            "credential_pool": {"a": [{
+                "id": "first", "access_token": "one", "base_url": "a", "priority": 0,
+                "expires_at": 100, "metadata": {"updated_at": "provider-owned"}
+            }]}
+        });
+        std::fs::write(&file, auth.to_string()).unwrap();
+        let before = hermes_file_hash(dir.path());
+        assert_ne!(before, missing);
+        for (pointer, replacement) in [
+            ("/active_provider", json!("b")),
+            ("/providers/a/tokens/refresh_token", json!("two")),
+            ("/providers/a/tokens/account_id", json!("second")),
+            ("/providers", json!({})),
+            ("/credential_pool/a/0/access_token", json!("two")),
+            ("/credential_pool/a/0/base_url", json!("b")),
+            ("/credential_pool/a/0/priority", json!(1)),
+            ("/credential_pool/a/0/expires_at", json!(200)),
+            ("/credential_pool/a/0/metadata/updated_at", json!("changed")),
+            ("/credential_pool/a", json!([])),
+            (
+                "/credential_pool/a",
+                json!([auth["credential_pool"]["a"][0], {"id": "second"}]),
+            ),
+        ] {
+            let mut changed = auth.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            std::fs::write(&file, changed.to_string()).unwrap();
+            assert_ne!(hermes_file_hash(dir.path()), before, "{pointer}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(hermes_file_hash(dir.path()), missing);
+        for name in [".env", "config.yaml"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "one").unwrap();
+            let first = hermes_file_hash(dir.path());
+            std::fs::write(&path, "two").unwrap();
+            assert_ne!(hermes_file_hash(dir.path()), first, "{name}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn hermes_malformed_auth_hashes_raw_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        std::fs::write(&file, b"{").unwrap();
+        let first = hermes_file_hash(dir.path());
+        std::fs::write(&file, b"{ ").unwrap();
+        assert_ne!(hermes_file_hash(dir.path()), first);
+        std::fs::write(&file, b"{").unwrap();
+        assert_eq!(hermes_file_hash(dir.path()), first);
     }
 
     #[test]
