@@ -977,6 +977,20 @@ impl SessionsEngine {
         self.inner.touch_session(chat_id);
     }
 
+    pub(crate) fn heartbeat_and_next_in<'a>(
+        &self,
+        chat_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Option<std::time::Duration> {
+        self.inner.touch_sessions_and_next_in(chat_ids)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_updated_at_for_tests(&self, chat_id: &str, updated_at: chrono::DateTime<Utc>) {
+        if let Some(entry) = lock(&self.inner.statuses).get_mut(chat_id) {
+            entry.updated_at = updated_at;
+        }
+    }
+
     pub fn stop_background_task(&self, chat_id: &str, task_id: &str) -> bool {
         lock(&self.inner.runs)
             .get(chat_id)
@@ -2973,27 +2987,53 @@ impl Inner {
     }
 
     fn touch_session(&self, chat_id: &str) {
+        let _ = self.touch_sessions_and_next_in([chat_id]);
+    }
+
+    fn touch_sessions_and_next_in<'a>(
+        &self,
+        chat_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Option<std::time::Duration> {
         let now = Utc::now();
-        let session = {
+        let (touched, next_in) = {
             let mut statuses = lock(&self.statuses);
-            let Some(entry) = statuses.get_mut(chat_id) else {
-                return;
-            };
-            if !touch_due(entry, now) {
-                return;
+            let mut touched: Vec<Session> = Vec::new();
+            let mut next_ms: Option<i64> = None;
+            for chat_id in chat_ids {
+                let Some(entry) = statuses.get_mut(chat_id) else {
+                    continue;
+                };
+                if !zeron_proto::view::session_expires(entry) {
+                    continue;
+                }
+                if touch_due(entry, now) {
+                    entry.updated_at = now;
+                    touched.push(entry.clone());
+                }
+                let elapsed_ms = now
+                    .signed_duration_since(entry.updated_at)
+                    .num_milliseconds()
+                    .max(0);
+                let remaining_ms =
+                    (zeron_proto::view::SESSION_HEARTBEAT_MS - elapsed_ms).max(1);
+                next_ms = Some(next_ms.map_or(remaining_ms, |m| m.min(remaining_ms)));
             }
-            entry.updated_at = now;
-            let session = entry.clone();
-            let mut list: Vec<Session> = statuses.values().cloned().collect();
-            list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
-            self.sessions_tx.send_replace(list);
-            session
+            if !touched.is_empty() {
+                let mut list: Vec<Session> = statuses.values().cloned().collect();
+                list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+                self.sessions_tx.send_replace(list);
+            }
+            (touched, next_ms.map(|ms| std::time::Duration::from_millis(ms as u64)))
         };
-        if self.activity_tx.get().is_none()
+        if !touched.is_empty()
+            && self.activity_tx.get().is_none()
             && let Some(ws) = self.workspace()
         {
-            ws.record_session(&session);
+            for session in &touched {
+                ws.record_session(session);
+            }
         }
+        next_in
     }
 
     fn set_status(&self, chat_id: &str, status: SessionStatus, fresh_start: bool) {
@@ -3191,14 +3231,16 @@ impl Inner {
         }
     }
 
+    fn set_runtime_wait(&self, chat_id: &str, waiting: Option<zeron_proto::SessionWaiting>) {
+        let mut waits = lock(&self.runtime_waits);
+        match waiting {
+            Some(waiting) => waits.insert(chat_id.to_owned(), waiting),
+            None => waits.remove(chat_id),
+        };
+    }
+
     fn set_waiting(&self, chat_id: &str, waiting: Option<zeron_proto::SessionWaiting>) {
-        {
-            let mut waits = lock(&self.runtime_waits);
-            match waiting {
-                Some(waiting) => waits.insert(chat_id.to_owned(), waiting),
-                None => waits.remove(chat_id),
-            };
-        }
+        self.set_runtime_wait(chat_id, waiting);
         self.publish_waiting(chat_id);
     }
 
@@ -6602,7 +6644,7 @@ async fn drive_run(
                     inner.set_background_tasks(&chat_id, tasks);
                     continue;
                 }
-                Ok(()) = waiting_on.changed(), if wait.is_some() => {
+                Ok(()) = waiting_on.changed(), if idle_since.is_some() => {
                     let on = waiting_on.borrow_and_update().clone();
                     if let Some(parked) = wait.as_mut() {
                         parked.grace = if on.is_empty() {
@@ -6614,6 +6656,18 @@ async fn drive_run(
                             &chat_id,
                             Some(zeron_proto::SessionWaiting { since: parked.since, on }),
                         );
+                    } else if !on.is_empty() && !interrupted && !inner.awaiting_input(&chat_id) {
+                        let since = Utc::now();
+                        wait = Some(ParkedWait {
+                            since,
+                            completed_turn: None,
+                            outcome: None,
+                            grace: None,
+                        });
+                        inner.set_waiting(
+                            &chat_id,
+                            Some(zeron_proto::SessionWaiting { since, on }),
+                        );
                     }
                     continue;
                 }
@@ -6622,7 +6676,7 @@ async fn drive_run(
                 ), if wait.as_ref().is_some_and(|w| w.grace.is_some()) => {
                     if let Some(parked) = wait.take() {
                         tracing::info!(chat = %chat_id, "wait ended without a wake turn");
-                        inner.set_waiting(&chat_id, None);
+                        inner.set_runtime_wait(&chat_id, None);
                         inner.set_status_with_completion(
                             &chat_id,
                             SessionStatus::Idle,
@@ -6633,30 +6687,28 @@ async fn drive_run(
                     }
                     continue;
                 }
-                () = turn.woke() => {
+                () = turn.woke(), if idle_since.is_some() => {
                     self_scheduled.woke(tokio::time::Instant::now());
-                    if idle_since.is_some() {
-                        tracing::info!(chat = %chat_id, "parked session resumed by a wake turn");
-                        idle_since = None;
-                        wait = None;
-                        self_continued_turn = true;
-                        last_stream_activity = tokio::time::Instant::now();
-                        entry_id = new_id();
-                        segment_started = now_ms();
-                        if let Some(turn_state) = lock(&inner.runs)
-                            .get(&chat_id)
-                            .filter(|h| h.run_id == run_id)
-                            .map(|h| h.turn_state.clone())
-                        {
-                            let new_gen = lock(&turn_state).begin_turn();
-                            release_deferred_inputs(
-                                &mut deferred_future_inputs,
-                                &mut prepared_events,
-                                new_gen,
-                            );
-                        }
-                        inner.set_status(&chat_id, SessionStatus::Working, true);
+                    tracing::info!(chat = %chat_id, "parked session resumed by a wake turn");
+                    idle_since = None;
+                    wait = None;
+                    self_continued_turn = true;
+                    last_stream_activity = tokio::time::Instant::now();
+                    entry_id = new_id();
+                    segment_started = now_ms();
+                    if let Some(turn_state) = lock(&inner.runs)
+                        .get(&chat_id)
+                        .filter(|h| h.run_id == run_id)
+                        .map(|h| h.turn_state.clone())
+                    {
+                        let new_gen = lock(&turn_state).begin_turn();
+                        release_deferred_inputs(
+                            &mut deferred_future_inputs,
+                            &mut prepared_events,
+                            new_gen,
+                        );
                     }
+                    inner.set_status(&chat_id, SessionStatus::Working, true);
                     continue;
                 }
                 _ = resume_state.voice_active.ended.notified() => {
@@ -7393,16 +7445,6 @@ async fn drive_run(
                     }
                     AgentEvent::Done { .. } => {
                         idle_since = None;
-                        if let Some(parked) = wait.take() {
-                            inner.set_waiting(&chat_id, None);
-                            inner.set_status_with_completion(
-                                &chat_id,
-                                SessionStatus::Idle,
-                                false,
-                                parked.completed_turn,
-                                parked.outcome,
-                            );
-                        }
                     }
                     AgentEvent::InputRequested { request_id, .. } => {
                         let resolver = lock(&inner.runs)
@@ -8189,19 +8231,43 @@ async fn drive_run(
                 self_continued_turn = false;
                 let outcome = (!pending_steer && turn_was_active).then_some(*status);
                 let on = waiting_on.borrow_and_update().clone();
-                if completed_turn.is_some() && !on.is_empty() {
-                    let since = Utc::now();
-                    wait = Some(ParkedWait {
-                        since,
-                        completed_turn,
-                        outcome,
-                        grace: None,
-                    });
+                if *status == DoneStatus::Completed
+                    && !interrupted
+                    && !pending_steer
+                    && !on.is_empty()
+                    && (completed_turn.is_some() || wait.is_some())
+                {
+                    let since = if let Some(parked) = wait.as_mut() {
+                        parked.grace = None;
+                        if completed_turn.is_some() {
+                            parked.completed_turn = completed_turn;
+                            parked.outcome = outcome;
+                        }
+                        parked.since
+                    } else {
+                        let since = Utc::now();
+                        wait = Some(ParkedWait {
+                            since,
+                            completed_turn,
+                            outcome,
+                            grace: None,
+                        });
+                        since
+                    };
+                    inner.set_runtime_wait(&chat_id, Some(zeron_proto::SessionWaiting { since, on }));
                     inner.set_status_with_completion(&chat_id, SessionStatus::Idle, false, None, None);
-                    inner.set_waiting(&chat_id, Some(zeron_proto::SessionWaiting { since, on }));
                     continue;
                 }
-                wait = None;
+                let (completed_turn, outcome) = if let Some(parked) = wait.take() {
+                    if !interrupted && !pending_steer {
+                        (completed_turn.or(parked.completed_turn), outcome.or(parked.outcome))
+                    } else {
+                        (completed_turn, outcome)
+                    }
+                } else {
+                    (completed_turn, outcome)
+                };
+                inner.set_runtime_wait(&chat_id, None);
                 inner.set_status_with_completion(
                     &chat_id,
                     if pending_steer {
@@ -10034,6 +10100,87 @@ mod tests {
         assert_eq!(s.status, SessionStatus::Idle);
         assert!(s.last_completed_turn.is_some(), "a wait never swallows the finish");
         rig.core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_wake_arriving_before_done_is_drained_still_resumes_the_session() {
+        let rig = wake_rig("chat-wait-wake-race", true).await;
+        rig.turn.set_background_agents(vec![waiting_agent("ag1")]);
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        rig.turn.note_wake();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Working);
+        assert!(s.waiting.is_none());
+        rig.core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_parked_done_keeps_waiting_while_other_background_agents_remain() {
+        let rig = wake_rig("chat-wait-parked-done", true).await;
+        rig.turn
+            .set_background_agents(vec![waiting_agent("ag1"), waiting_agent("ag2")]);
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        assert_eq!(waits_on(&settled(&rig).await), ["ag1", "ag2"]);
+
+        rig.turn.set_background_agents(vec![waiting_agent("ag2")]);
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert_eq!(waits_on(&s), ["ag2"]);
+        assert_eq!(s.last_completed_turn, None);
+        rig.core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_background_agent_added_while_parked_enters_waiting() {
+        let rig = wake_rig("chat-wait-late-agent", true).await;
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert!(s.waiting.is_none());
+
+        rig.turn.set_background_agents(vec![waiting_agent("ag-late")]);
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert_eq!(waits_on(&s), ["ag-late"]);
+        rig.core.sessions.shutdown().await;
+    }
+
+    #[test]
+    fn heartbeat_and_next_in_is_idle_when_empty_and_touches_when_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionsEngine::new(
+            "host".into(),
+            Arc::new(RunJournal::open(dir.path().join("journals")).unwrap()),
+            Arc::new(HarnessRegistry::new()),
+        );
+        assert_eq!(sessions.heartbeat_and_next_in(std::iter::empty()), None);
+
+        sessions.set_status("idle-chat", SessionStatus::Idle, false);
+        assert_eq!(sessions.heartbeat_and_next_in(["idle-chat"]), None);
+
+        sessions.set_status("busy-chat", SessionStatus::Working, true);
+        let next = sessions
+            .heartbeat_and_next_in(["busy-chat"])
+            .expect("expiring session schedules a deadline");
+        assert!(
+            next > std::time::Duration::from_secs(20)
+                && next <= std::time::Duration::from_millis(zeron_proto::view::SESSION_HEARTBEAT_MS as u64),
+            "unexpected next deadline: {next:?}"
+        );
+
+        let stale = Utc::now()
+            - chrono::Duration::milliseconds(zeron_proto::view::SESSION_HEARTBEAT_MS + 5_000);
+        sessions.set_updated_at_for_tests("busy-chat", stale);
+        let after = sessions
+            .heartbeat_and_next_in(["busy-chat"])
+            .expect("refreshed session schedules next deadline");
+        let refreshed = sessions.session_status("busy-chat").unwrap().updated_at;
+        assert!(refreshed > stale, "overdue session must be heartbeated immediately");
+        assert!(
+            after > std::time::Duration::from_secs(20),
+            "next deadline resets after heartbeat: {after:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
