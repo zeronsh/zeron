@@ -230,6 +230,14 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             Ok(Value::Nil)
         } }
     });
+    host.async_action("account.shows_secrets", move |_| async move {
+        Ok(Value::Bool(engine::get().shows_secrets()))
+    });
+    host.async_action("account.show_secrets", move |on| { let allowed = crate::plugins::preview::refuse("account.show_secrets"); async move {
+        allowed?;
+        engine::get().show_secrets(matches!(on, Value::Bool(true)))?;
+        Ok(Value::Nil)
+    } });
     host.async_action("account.keeps_chats_local", move |_| async move {
         Ok(Value::Bool(engine::get().keeps_chats_local()))
     });

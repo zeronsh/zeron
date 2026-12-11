@@ -827,6 +827,7 @@ impl Drop for EngineRuntime {
 
 impl Engine {
     pub fn new(config: EngineConfig) -> Self {
+        zeron_proto::redact::follow_preference(&config.data_dir);
         Self { config }
     }
 

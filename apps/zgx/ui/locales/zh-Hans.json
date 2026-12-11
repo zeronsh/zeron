@@ -1195,6 +1195,11 @@
         "description": "保持登录，但此设备的对话、对话列表和项目不会同步到 Zeron 的服务器。你的其他设备看不到它们，此设备也看不到其他设备的。切换时 Zeron 会重启其引擎。",
         "terms": "同步 本地 离线 隐私 服务器 云端 上传 对话 记录 设备 sync synced local only offline private privacy server cloud upload chats transcripts devices"
       },
+      "hide_secrets": {
+        "label": "隐藏命令输出中的密钥",
+        "description": "命令输出中的密钥和密码会在保存前替换为 [redacted]，读取 .env 等文件时不显示内容。关闭后将按原样保存输出。",
+        "terms": "密钥 密码 隐藏 令牌 输出 隐私 secret secrets redact redacted hide password token key env credentials output privacy"
+      },
       "error_reporting": {
         "label": "发送崩溃和错误报告",
         "description": "自动向 Zeron 发送脱敏后的崩溃和错误报告以帮助修复问题。适用于此应用及其引擎，未登录时也会生效。",
