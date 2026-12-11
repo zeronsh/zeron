@@ -125,12 +125,14 @@ impl EngineRpc {
                 ))),
             },
             methods::QUEUE_MESSAGE => {
+                own_send_id(chat.as_deref(), params["id"].as_str())?;
                 let target = params["chatId"].as_str().unwrap_or_default().to_owned();
                 let text = params["text"].as_str().unwrap_or_default();
                 params["text"] = json!(attributed(&target, text));
                 Ok(params)
             }
             _ => {
+                own_send_id(chat.as_deref(), params["command"]["messageId"].as_str())?;
                 let target_id = params["chatId"].as_str().unwrap_or_default().to_owned();
                 let target = chats.iter().find(|c| c.id == target_id);
                 let command = &mut params["command"];
@@ -195,6 +197,21 @@ impl EngineRpc {
     }
 }
 
+/// A sender-chosen message id (`send-{chat}:{id}`) dedupes resends, so an agent
+/// may only use ids under its own chat: another chat's id would make that
+/// chat's later send read as already delivered.
+fn own_send_id(chat: Option<&str>, id: Option<&str>) -> Result<(), RpcError> {
+    let Some(id) = id.filter(|id| id.starts_with("send-")) else {
+        return Ok(());
+    };
+    let prefix = format!("send-{}:", chat.unwrap_or("anon"));
+    if id.starts_with(&prefix) && id.len() > prefix.len() {
+        Ok(())
+    } else {
+        Err(refused("A message id names the chat that sends it: use send_message's message_id"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -230,6 +247,19 @@ mod tests {
 
     fn agent(chat: &str) -> Caller {
         Caller::Agent { chat: Some(chat.into()) }
+    }
+
+    #[test]
+    fn an_agent_uses_only_its_own_chats_message_ids() {
+        use super::own_send_id;
+        assert!(own_send_id(Some("chat-a"), Some("send-chat-a:deploy")).is_ok());
+        assert!(own_send_id(Some("chat-a"), Some("send-chat-b:deploy")).is_err());
+        assert!(own_send_id(Some("chat-a"), Some("send-chat-a:")).is_err());
+        assert!(own_send_id(Some("chat-a"), Some("send-chat")).is_err());
+        assert!(own_send_id(None, Some("send-anon:x")).is_ok());
+        assert!(own_send_id(None, Some("send-chat-a:x")).is_err());
+        assert!(own_send_id(Some("chat-a"), Some("9f0c-uuid")).is_ok());
+        assert!(own_send_id(Some("chat-a"), None).is_ok());
     }
 
     #[tokio::test]

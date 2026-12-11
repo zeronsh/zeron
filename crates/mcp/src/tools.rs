@@ -225,10 +225,12 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "send_message",
-            description: "Send a message to a chat. Messages are attributed to your chat. mode 'auto' starts a turn when the chat is idle, steers a running turn through its live mailbox (at the next supported input boundary without interrupting the agent). Use mode 'queue' only to explicitly hold a message for later. With wait=true, blocks until the turn finishes and returns the assistant's reply. For parallel work use send_messages, or send to all chats with wait=false before waiting.",
+            description: "Send a message to a chat. Messages are attributed to your chat. No mode cuts a running turn. On an idle chat, auto, run and queue start a turn. On a busy chat (working, or waiting on background work), auto and run steer the live turn through its mailbox at the next input boundary, without interrupting it; steer always does that, and queue holds the message until the turn ends. A chat waiting for an answer takes queue (or run, which then queues); answer it with respond_to_input. To stop the live turn and start this message instead, pass interrupt: true (or use interrupt_chat). The receipt's delivery says what was done (requested says what you asked when they differ) and pickup says whether the chat's computer has taken it (pending carries a reason, e.g. its computer is offline). Pass message_id to make resends safe: a send whose id the chat already has isn't delivered again (duplicate: true). With wait=true, blocks until the turn finishes and returns the assistant's reply. For parallel work use send_messages, or send to all chats with wait=false before waiting.",
             input_schema: chat_key_schema(json!({
                 "text": { "type": "string" },
                 "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
+                "interrupt": { "type": "boolean", "default": false, "description": "Stop the chat's running turn first, then start this message as a new turn (mode auto or run only)." },
+                "message_id": { "type": "string", "maxLength": 96, "description": "Your own id for this message (letters, digits, - _ . :). Resending with the same id never delivers it twice." },
                 "wait": { "type": "boolean", "default": false },
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
             })),
@@ -787,6 +789,7 @@ const FOLLOW_GRACE: Duration = Duration::from_secs(30);
 struct Delivered {
     receipt: Value,
     message_id: String,
+    command_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -839,6 +842,9 @@ struct SendArgs {
     #[serde(alias = "message", alias = "prompt")]
     text: String,
     mode: Option<String>,
+    #[serde(default)]
+    interrupt: bool,
+    message_id: Option<String>,
     #[serde(default)]
     wait: bool,
     #[serde(default)]
@@ -1967,7 +1973,7 @@ impl Tools {
             let task =
                 Box::pin(self.delegate(&chat, &message_id, wait, args.wake, args.title.as_deref())).await?;
             let delivered =
-                Box::pin(self.deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run", message_id)).await;
+                Box::pin(self.deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run", false, message_id)).await;
             let delivered = self.sent_or_discard(task.as_ref(), delivered).await?;
             result["sent"] = delivered.receipt;
             if let Some(task) = &task {
@@ -2065,7 +2071,10 @@ impl Tools {
             "chatId": chat.id,
             "title": chat.title,
         });
-        let message_id = uuid::Uuid::new_v4().to_string();
+        let message_id = match args.message_id.as_deref() {
+            Some(id) => caller_message_id(self.zeron.origin().chat_id.as_deref(), id)?,
+            None => uuid::Uuid::new_v4().to_string(),
+        };
         let child = self.is_delegate(&chat);
         let mut task = if child && mode != "queue" {
             self.delegate(&chat, &message_id, wait, args.wake, chat.title.as_deref())
@@ -2074,9 +2083,28 @@ impl Tools {
             None
         };
         let delivered = self
-            .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode, message_id)
+            .deliver(
+                &chat,
+                space,
+                &harnesses,
+                baseline.as_ref(),
+                body,
+                mode,
+                args.interrupt,
+                message_id,
+            )
             .await;
-        let delivered = self.sent_or_discard(task.as_ref(), delivered).await?;
+        let mut delivered = self.sent_or_discard(task.as_ref(), delivered).await?;
+        if let Some(command_id) = delivered.command_id.clone() {
+            let mut pickup = self.await_pickup(&chat.id, &command_id).await;
+            if delivered.receipt["duplicate"] == true && pickup["status"] == "unknown" {
+                pickup = json!({
+                    "status": "duplicate",
+                    "reason": "the chat already has a message with this id",
+                });
+            }
+            delivered.receipt["pickup"] = pickup;
+        }
         if child && task.is_none() {
             task = self
                 .delegate(&chat, &delivered.message_id, wait, args.wake, chat.title.as_deref())
@@ -2328,6 +2356,7 @@ impl Tools {
         session: Option<&Session>,
         text: String,
         mode: &str,
+        interrupt: bool,
         new_message_id: String,
     ) -> anyhow::Result<Delivered> {
         let harness = chat
@@ -2337,20 +2366,16 @@ impl Tools {
             .map_or_else(|| default_harness(harnesses), Ok)?;
         let (status, _) = status_of(session);
         let live = session.map(|s| s.status).unwrap_or(SessionStatus::Idle);
-        let chosen = match mode {
-            "auto" => match live {
-                SessionStatus::Idle | SessionStatus::Errored => "run",
-                SessionStatus::Working => "steer",
-                SessionStatus::AwaitingInput => anyhow::bail!(
+        let Delivery { chosen, note } = choose_delivery(mode, live, holds_live_work(session), interrupt)
+            .map_err(|refusal| match refusal {
+                Refusal::AwaitingInput => anyhow::anyhow!(
                     "chat {} is waiting for an answer; use respond_to_input (or mode 'queue' to hold this message for after the turn)",
                     short(&chat.id)
                 ),
-            },
-            "run" | "steer" | "queue" => mode,
-            other => anyhow::bail!("unknown mode {other:?}; expected auto, run, steer, or queue"),
-        };
-        let (id, message_id) = match chosen {
-            "run" => {
+                Refusal::Other(message) => anyhow::anyhow!(message),
+            })?;
+        let (id, message_id, command, duplicate) = match chosen {
+            "run" | "interrupt" => {
                 let config = chat.config.clone();
                 let cwd = chat
                     .cwd
@@ -2385,9 +2410,14 @@ impl Tools {
                     system_instructions: None,
                     disable_native_subagents: false,
                 };
-                let id = self
+                if chosen == "interrupt" {
+                    self.zeron
+                        .queue_command(&chat.id, &SessionCommandPayload::Interrupt {})
+                        .await?;
+                }
+                let (id, duplicate) = self
                     .zeron
-                    .queue_command(
+                    .queue_command_once(
                         &chat.id,
                         &SessionCommandPayload::Run {
                             request,
@@ -2395,12 +2425,12 @@ impl Tools {
                         },
                     )
                     .await?;
-                (id, new_message_id)
+                (id.clone(), new_message_id, Some(id), duplicate)
             }
             "steer" => {
-                let id = self
+                let (id, duplicate) = self
                     .zeron
-                    .queue_command(
+                    .queue_command_once(
                         &chat.id,
                         &SessionCommandPayload::Steer {
                             prompt: text,
@@ -2408,21 +2438,69 @@ impl Tools {
                         },
                     )
                     .await?;
-                (id, new_message_id)
+                (id.clone(), new_message_id, Some(id), duplicate)
             }
             _ => {
-                let id = self.zeron.queue_message(&chat.id, &text).await?;
-                (id.clone(), id)
+                let own_id = (!uuid_shaped(&new_message_id)).then_some(new_message_id.as_str());
+                let (id, duplicate) = self.zeron.queue_message(&chat.id, &text, own_id).await?;
+                (id.clone(), id, None, duplicate)
             }
         };
+        let delivery = if chosen == "interrupt" { "run" } else { chosen };
+        let mut receipt = json!({
+            "delivery": delivery,
+            "id": id,
+            "chatStatusAtSend": status,
+        });
+        if chosen == "interrupt" {
+            receipt["interrupted"] = json!(true);
+        }
+        let requested = if mode == "auto" { None } else { Some(mode) };
+        if let Some(requested) = requested.filter(|requested| *requested != delivery) {
+            receipt["requested"] = json!(requested);
+        }
+        if let Some(note) = note {
+            receipt["note"] = json!(note);
+        }
+        if duplicate {
+            receipt["duplicate"] = json!(true);
+        }
+        if command.is_none() {
+            receipt["pickup"] = json!({
+                "status": if duplicate { "duplicate" } else { "queued" },
+                "reason": "waits in the chat's queue until its current turn ends",
+            });
+        }
         Ok(Delivered {
-            receipt: json!({
-                "delivery": chosen,
-                "id": id,
-                "chatStatusAtSend": status,
-            }),
+            receipt,
             message_id,
+            command_id: command,
         })
+    }
+
+    /// Wait briefly for the chat's computer to take a sent command, and say
+    /// where it stands: applied (with the host's resolution), refused, expired,
+    /// or still pending with the reason.
+    async fn await_pickup(&self, chat_id: &str, command_id: &str) -> Value {
+        let deadline = Instant::now() + PICKUP_WAIT;
+        let mut pause = Duration::from_millis(60);
+        loop {
+            let pickup = match self.zeron.command_pickup(chat_id, command_id).await {
+                Ok(pickup) => pickup,
+                Err(error) => {
+                    return json!({
+                        "status": "unknown",
+                        "reason": format!("this Zeron can't report pickup ({error:#})"),
+                    });
+                }
+            };
+            let pending = matches!(pickup["status"].as_str(), Some("pending" | "held"));
+            if !pending || Instant::now() >= deadline {
+                return pickup;
+            }
+            tokio::time::sleep(pause.min(deadline.saturating_duration_since(Instant::now()))).await;
+            pause = (pause * 2).min(Duration::from_millis(400));
+        }
     }
 
     async fn await_pending_turn(
@@ -2556,6 +2634,97 @@ impl Tools {
     }
 }
 
+const PICKUP_WAIT: Duration = Duration::from_millis(2_500);
+
+struct Delivery {
+    chosen: &'static str,
+    note: Option<&'static str>,
+}
+
+enum Refusal {
+    AwaitingInput,
+    Other(String),
+}
+
+/// The chat has work a fresh turn could cut: background tasks, waits, subagents.
+fn holds_live_work(session: Option<&Session>) -> bool {
+    session.is_some_and(|s| {
+        s.waiting.is_some()
+            || s.blocked_on_wait
+            || !s.background_tasks.is_empty()
+            || s.running_subagents > 0
+    })
+}
+
+/// How a send lands, given the mode asked for and the chat's live state.
+/// Nothing but an explicit `interrupt` cuts a running turn.
+fn choose_delivery(
+    mode: &str,
+    live: SessionStatus,
+    live_work: bool,
+    interrupt: bool,
+) -> Result<Delivery, Refusal> {
+    let busy = live == SessionStatus::Working || live_work;
+    let delivery = |chosen, note| Ok(Delivery { chosen, note });
+    if interrupt {
+        return match mode {
+            "auto" | "run" => delivery("interrupt", None),
+            other => Err(Refusal::Other(format!(
+                "interrupt: true starts a new turn, so it goes with mode auto or run, not {other:?}"
+            ))),
+        };
+    }
+    match mode {
+        "auto" => match live {
+            SessionStatus::AwaitingInput => Err(Refusal::AwaitingInput),
+            _ if busy => delivery("steer", None),
+            _ => delivery("run", None),
+        },
+        "run" => match live {
+            SessionStatus::AwaitingInput => delivery(
+                "queue",
+                Some("the chat is waiting for an answer, so the message is queued for after the turn (respond_to_input answers it)"),
+            ),
+            _ if busy => delivery(
+                "steer",
+                Some("the chat is busy, so the message steers its live turn instead of starting one that could cut it; pass interrupt: true to stop the turn first"),
+            ),
+            _ => delivery("run", None),
+        },
+        "queue" => match live {
+            SessionStatus::Idle | SessionStatus::Errored if !live_work => delivery(
+                "run",
+                Some("the chat was idle, so the message started a turn instead of waiting in the queue"),
+            ),
+            _ => delivery("queue", None),
+        },
+        "steer" => delivery("steer", None),
+        other => Err(Refusal::Other(format!(
+            "unknown mode {other:?}; expected auto, run, steer, or queue"
+        ))),
+    }
+}
+
+fn uuid_shaped(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok()
+}
+
+/// The message id for a caller-supplied `message_id`, scoped to the sending chat
+/// so two senders' ids never collide.
+fn caller_message_id(origin: Option<&str>, id: &str) -> anyhow::Result<String> {
+    let id = id.trim();
+    if id.is_empty() || id.len() > 96 {
+        anyhow::bail!("message_id must be 1 to 96 characters");
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        anyhow::bail!("message_id may hold only letters, digits, and - _ . :");
+    }
+    Ok(format!("send-{}:{id}", origin.unwrap_or("anon")))
+}
+
 fn default_harness(harnesses: &[HarnessInfo]) -> anyhow::Result<HarnessId> {
     let real = |h: &&HarnessInfo| h.id != HarnessId::Mock;
     harnesses
@@ -2602,6 +2771,9 @@ mod tests {
         catalog_error: Option<&'static str>,
         reads: Mutex<Vec<(String, Value)>>,
         stats: Option<Value>,
+        sessions: Vec<Value>,
+        pickup: Option<Value>,
+        duplicate: bool,
     }
 
     fn stream(item: Value) -> RpcReply {
@@ -2691,7 +2863,14 @@ mod tests {
                 methods::LIST_AGENT_ACCOUNTS if self.accounts.is_some() && !remote => {
                     RpcReply::Value(self.accounts.clone().unwrap())
                 }
-                methods::WATCH_SESSIONS => stream(json!([])),
+                methods::WATCH_SESSIONS => stream(json!(self.sessions)),
+                methods::COMMAND_PICKUP if self.pickup.is_some() => {
+                    self.reads
+                        .lock()
+                        .unwrap()
+                        .push((method.into(), params.clone()));
+                    RpcReply::Value(self.pickup.clone().unwrap())
+                }
                 methods::REGISTER_DELEGATED_TASK => {
                     self.writes.lock().unwrap().push((method.into(), params.clone()));
                     RpcReply::Value(json!({
@@ -2774,7 +2953,7 @@ mod tests {
                     {
                         barrier.wait().await;
                     }
-                    RpcReply::Value(json!({ "commandId": "cmd-1", "id": "q-1" }))
+                    RpcReply::Value(json!({ "commandId": "cmd-1", "id": "q-1", "duplicate": self.duplicate }))
                 }
                 methods::DEVICE_STATS if self.stats.is_some() => {
                     self.reads
@@ -3155,6 +3334,7 @@ mod tests {
                 Some(&session),
                 "follow up".into(),
                 "auto",
+                false,
                 "m1".into(),
             )
             .await
@@ -3164,6 +3344,279 @@ mod tests {
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, methods::QUEUE_COMMAND);
         assert_eq!(writes[0].1["command"]["kind"], "steer");
+    }
+
+    fn session_json(chat: &str, status: &str, extra: Value) -> Value {
+        let mut session = json!({
+            "chatId": chat, "deviceId": "dev-local", "status": status,
+            "startedAt": null, "updatedAt": chrono::Utc::now().to_rfc3339(),
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            session[key] = value;
+        }
+        session
+    }
+
+    fn sent_kinds(world: &World) -> Vec<String> {
+        world
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, params)| match method.as_str() {
+                methods::QUEUE_COMMAND => params["command"]["kind"].as_str().unwrap().to_owned(),
+                methods::QUEUE_MESSAGE => "queued-row".to_owned(),
+                other => other.to_owned(),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn run_on_a_working_chat_steers_and_never_ends_the_turn() {
+        let world = Arc::new(World {
+            sessions: vec![session_json("chat-alpha-1", "working", json!({}))],
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Origin::default());
+        let sent = tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "one more thing", "mode": "run" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["delivery"], "steer", "{sent}");
+        assert_eq!(sent["sent"]["requested"], "run", "{sent}");
+        assert_eq!(sent["sent"]["chatStatusAtSend"], "working", "{sent}");
+        assert!(sent["sent"]["note"].as_str().unwrap().contains("interrupt: true"), "{sent}");
+        assert_eq!(
+            sent_kinds(&world),
+            ["steer"],
+            "no run (which can restart the live runtime) and no interrupt"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_on_an_idle_chat_waiting_on_background_work_steers_it() {
+        let world = Arc::new(World {
+            sessions: vec![session_json(
+                "chat-alpha-1",
+                "idle",
+                json!({ "waiting": { "since": "2026-12-03T00:00:00Z", "on": [
+                    { "id": "bg-1", "kind": "process", "label": "cargo test" }
+                ] } }),
+            )],
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Origin::default());
+        for mode in ["run", "auto"] {
+            let sent = tools
+                .call("send_message", json!({ "chat": "alpha", "text": "status?", "mode": mode }))
+                .await
+                .unwrap();
+            assert_eq!(sent["sent"]["delivery"], "steer", "{mode}: {sent}");
+        }
+        assert_eq!(sent_kinds(&world), ["steer", "steer"]);
+    }
+
+    #[tokio::test]
+    async fn run_on_a_chat_awaiting_input_queues() {
+        let world = Arc::new(World {
+            sessions: vec![session_json("chat-alpha-1", "awaitingInput", json!({}))],
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Origin::default());
+        let sent = tools
+            .call("send_message", json!({ "chat": "alpha", "text": "later", "mode": "run" }))
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["delivery"], "queue", "{sent}");
+        assert_eq!(sent["sent"]["requested"], "run", "{sent}");
+        assert_eq!(sent["sent"]["pickup"]["status"], "queued", "{sent}");
+        assert_eq!(sent_kinds(&world), ["queued-row"]);
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_interrupt_cuts_the_turn() {
+        let world = Arc::new(World {
+            sessions: vec![session_json("chat-alpha-1", "working", json!({}))],
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Origin::default());
+        let sent = tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "drop that, do this", "mode": "run", "interrupt": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["delivery"], "run", "{sent}");
+        assert_eq!(sent["sent"]["interrupted"], true, "{sent}");
+        assert!(sent["sent"].get("requested").is_none(), "{sent}");
+        assert_eq!(sent_kinds(&world), ["interrupt", "run"]);
+        let refused = tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "x", "mode": "steer", "interrupt": true }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("mode auto or run"), "{refused}");
+        assert_eq!(sent_kinds(&world).len(), 2, "nothing more was sent");
+    }
+
+    #[tokio::test]
+    async fn queue_to_an_idle_chat_starts_a_turn_and_waits_on_a_busy_one() {
+        let world = Arc::new(World::default());
+        let idle = tools(world.clone(), Origin::default());
+        let sent = idle
+            .call("send_message", json!({ "chat": "alpha", "text": "go", "mode": "queue" }))
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["delivery"], "run", "{sent}");
+        assert_eq!(sent["sent"]["requested"], "queue", "{sent}");
+        assert_eq!(sent_kinds(&world), ["run"]);
+
+        let busy = Arc::new(World {
+            sessions: vec![session_json("chat-alpha-1", "working", json!({}))],
+            ..Default::default()
+        });
+        let tools = tools(busy.clone(), Origin::default());
+        let sent = tools
+            .call("send_message", json!({ "chat": "alpha", "text": "after", "mode": "queue" }))
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["delivery"], "queue", "{sent}");
+        assert!(sent["sent"].get("requested").is_none(), "{sent}");
+        assert_eq!(sent_kinds(&busy), ["queued-row"]);
+        let (_, params) = busy.writes.lock().unwrap()[0].clone();
+        assert!(params.get("id").is_none(), "no caller id, so the engine names the row");
+    }
+
+    #[test]
+    fn choose_delivery_never_cuts_without_interrupt() {
+        use SessionStatus::*;
+        for mode in ["auto", "run", "steer", "queue"] {
+            for live in [Idle, Working, AwaitingInput, Errored] {
+                for live_work in [false, true] {
+                    let Ok(delivery) = choose_delivery(mode, live, live_work, false) else {
+                        continue;
+                    };
+                    assert_ne!(delivery.chosen, "interrupt");
+                    if live == Working || live_work {
+                        assert_ne!(delivery.chosen, "run", "{mode} on {live:?}/{live_work}");
+                    }
+                }
+            }
+        }
+        assert!(choose_delivery("bogus", Idle, false, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn message_id_scopes_to_the_sender_and_reports_duplicates() {
+        let world = Arc::new(World {
+            duplicate: true,
+            ..Default::default()
+        });
+        let tools = tools(
+            world.clone(),
+            Origin {
+                chat_id: Some("chat-beta-2".into()),
+                ..Default::default()
+            },
+        );
+        let sent = tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "ship it", "message_id": "deploy-42" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["duplicate"], true, "{sent}");
+        assert_eq!(sent["sent"]["pickup"]["status"], "duplicate", "{sent}");
+        let (_, params) = world.writes.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(params["command"]["messageId"], "send-chat-beta-2:deploy-42");
+
+        let refused = tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "x", "message_id": "has space" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("message_id may hold only"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn queued_rows_carry_the_callers_message_id() {
+        let world = Arc::new(World {
+            sessions: vec![session_json("chat-alpha-1", "working", json!({}))],
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Origin::default());
+        tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "later", "mode": "queue", "message_id": "q7" }),
+            )
+            .await
+            .unwrap();
+        let (method, params) = world.writes.lock().unwrap()[0].clone();
+        assert_eq!(method, methods::QUEUE_MESSAGE);
+        assert_eq!(params["id"], "send-anon:q7");
+    }
+
+    #[tokio::test]
+    async fn the_receipt_says_whether_the_host_picked_it_up() {
+        let world = Arc::new(World {
+            pickup: Some(json!({
+                "status": "applied", "resolution": "held until the turn ends",
+                "expiresAt": 1_900_000_000_000_i64
+            })),
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Origin::default());
+        let sent = tools
+            .call("send_message", json!({ "chat": "alpha", "text": "hi" }))
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["pickup"]["status"], "applied", "{sent}");
+        assert_eq!(sent["sent"]["pickup"]["resolution"], "held until the turn ends");
+        let reads = world.reads.lock().unwrap();
+        let (_, params) = reads.iter().find(|(m, _)| m == methods::COMMAND_PICKUP).unwrap();
+        assert_eq!(params["commandId"], "cmd-1");
+        assert_eq!(params["chatId"], "chat-alpha-1");
+    }
+
+    #[tokio::test]
+    async fn a_pending_pickup_comes_back_with_its_reason_after_a_short_wait() {
+        let world = Arc::new(World {
+            pickup: Some(json!({ "status": "pending", "reason": "waiting for Worker, which looks offline" })),
+            ..Default::default()
+        });
+        let tools = tools(world.clone(), Origin::default());
+        let started = Instant::now();
+        let sent = tools
+            .call("send_message", json!({ "chat": "alpha", "text": "hi" }))
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= PICKUP_WAIT, "waited for pickup");
+        assert!(started.elapsed() < PICKUP_WAIT + Duration::from_secs(2), "but briefly");
+        assert_eq!(sent["sent"]["pickup"]["status"], "pending", "{sent}");
+        assert!(sent["sent"]["pickup"]["reason"].as_str().unwrap().contains("offline"));
+    }
+
+    #[tokio::test]
+    async fn an_engine_without_pickup_reports_unknown_at_once() {
+        let world = Arc::new(World::default());
+        let tools = tools(world, Origin::default());
+        let started = Instant::now();
+        let sent = tools
+            .call("send_message", json!({ "chat": "alpha", "text": "hi" }))
+            .await
+            .unwrap();
+        assert_eq!(sent["sent"]["pickup"]["status"], "unknown", "{sent}");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
