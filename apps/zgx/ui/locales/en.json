@@ -1490,6 +1490,10 @@
         "reply": "Words here send it back with them, instead of approving.",
         "answer_failed": "Couldn't answer the approval",
         "full_failed": "Couldn't show all of it"
+      },
+      "proposal": {
+        "label": "Proposal",
+        "named": "Proposal: {title}"
       }
     },
     "limit": {
@@ -4789,10 +4793,10 @@
     },
     "actions": {
       "update_failed": "Couldn't change the orchestrator",
-      "promote_failed": "Couldn't make it an orchestrator",
       "create_failed": "Couldn't create the orchestrator",
-      "untitled": "Orchestrator",
-      "bot_update_failed": "Couldn't change the bot"
+      "bot_update_failed": "Couldn't change the bot",
+      "orchestrate_failed": "Couldn't start orchestrating",
+      "limits_failed": "Couldn't change its limits"
     },
     "page": {
       "pause": "Pause",
@@ -4993,7 +4997,12 @@
       "quoted": "Quoted from {name}",
       "decision": "Decision",
       "resumed_restart": "The engine restarted",
-      "resumed_rerun": "Its background work stopped: run it again"
+      "resumed_rerun": "Its background work stopped: run it again",
+      "proposal": {
+        "started": "{n, plural, =0 {Started orchestrating} one {Started orchestrating · # thread} other {Started orchestrating · # threads}}",
+        "created": "Created {name}",
+        "declined": "Declined"
+      }
     },
     "panel": {
       "tasks": "Tasks",
@@ -5028,7 +5037,36 @@
       "now": "Stop them now",
       "stand_down": "Stand down",
       "keep": "Keep",
-      "stand_down_failed": "Couldn't stop orchestrating"
+      "stand_down_failed": "Couldn't stop orchestrating",
+      "ask_before": "Ask me before",
+      "ask": {
+        "publish": "Publishing or merging",
+        "outside": "Touching anything outside this project",
+        "thread": "Starting each new thread"
+      },
+      "until_done": "It stops orchestrating by itself when the work is done",
+      "summary_asks": "Told to ask you before {what}.",
+      "summary_until": "It stops by itself when the work is done.",
+      "summary_finishing": "No new work starts; it stands down once its threads finish.",
+      "finishing": "Standing down when the crew finishes",
+      "keep_on": "Keep orchestrating"
+    },
+    "proposal": {
+      "orchestrate": "Orchestrate this chat with a crew of {n}?",
+      "bot": "Create a bot: {name}",
+      "threads": "Threads: {names}",
+      "where": "On {machines}.",
+      "asks": "Told to ask you before {what}.",
+      "until_done": "It stops orchestrating by itself when they are done.",
+      "routine": "{when}: {what}",
+      "runs_on": "Runs on {machine}.",
+      "uses": "It may use {what}.",
+      "adjust": "Adjust limits",
+      "here": "No, do them here",
+      "create": "Create bot",
+      "edit_first": "Edit first",
+      "no_thanks": "No thanks",
+      "failed": "Couldn't answer the proposal"
     }
   },
   "control": {

@@ -9,7 +9,7 @@
 -- gives it a crew, and asks before it stands down. Its routines, Can use and
 -- Memory say their part and change it; the keys reach a row and what it
 -- opens. And the three doors: New bot from one sentence, Make it a bot… on a
--- chat, Give it a crew.
+-- chat, Give it a crew; and an agent's proposals in its conversation.
 
 local function settle(app: any)
 	app:frames(30)
@@ -162,32 +162,53 @@ test(
 		expect(line_of(app, "updateOrchestrator")).to_contain("name=Vigie support")
 		expect(shown(app, "#bot-profile")).to_be(true)
 		-- Orchestrate, under its profile: its limits first, nothing asked yet;
-		-- Start gives it a crew with them; switched off, it asks before it
-		-- stands down.
+		-- Start sends them in one `orchestrateChat`, what it asks before and
+		-- whether it stops by itself among them; switched off, it asks before
+		-- it stands down.
 		into_view(app, "#panel-home-orchestrate")
 		expect(shown(app, "#orch-orchestrate-about")).to_be(true)
 		expect(shown(app, "#orch-orchestrate-limits")).to_be(false)
 		app:click(ORCHESTRATE)
 		settle(app)
 		expect(shown(app, "#orch-orchestrate-limits")).to_be(true)
-		expect(asked(app, "giveCrew")).to_be(false)
+		expect(app:has('#orch-orchestrate-asks >> role:checkbox "Publishing or merging"')).to_be(true)
+		expect(asked(app, "orchestrateChat")).to_be(false)
+		into_view(app, '#orch-orchestrate-limits >> role:checkbox "Starting each new thread"')
+		app:click('#orch-orchestrate-limits >> role:checkbox "Starting each new thread"')
+		app:click('#orch-orchestrate-limits >> role:checkbox ~"stops orchestrating by itself"')
+		settle(app)
 		into_view(app, "#orch-orchestrate-start")
 		app:click("#orch-orchestrate-start")
 		settle(app)
-		expect(line_of(app, "giveCrew")).to_contain("orchestratorId=bot-vigie")
-		expect(((app:state("bot_last_crew") :: any) or {}).maxRunning).to_be(3)
+		expect(line_of(app, "orchestrateChat")).to_contain("chatId=bot-vigie")
+		local sent = (app:state("bot_last_orchestrate") :: any) or {}
+		expect(sent.crew.maxRunning).to_be(3)
+		expect(table.concat(sent.askBefore or {}, "|")).to_be(
+			"publishing or merging|touching anything outside this project|starting each new thread"
+		)
+		expect(sent.untilDone).to_be(true)
 		expect(shown(app, "#orch-orchestrate-on")).to_be(true)
 		expect(app:has('#orch-orchestrate-row >> "Orchestrating"')).to_be(true)
+		expect(app:text("#orch-orchestrate-summary")).to_contain("Told to ask you before publishing or merging")
 		app:click(ORCHESTRATE)
 		settle(app)
 		expect(shown(app, "#orch-orchestrate-down")).to_be(true)
-		expect(asked(app, "removeCrew")).to_be(false)
+		expect(asked(app, "standDown")).to_be(false)
 		into_view(app, "#orch-orchestrate-stand-down")
 		app:click("#orch-orchestrate-stand-down")
 		settle(app)
-		expect(line_of(app, "removeCrew")).to_contain("orchestratorId=bot-vigie")
+		expect(line_of(app, "standDown")).to_contain("id=bot-vigie,mode=now")
 		expect(shown(app, "#orch-orchestrate-about")).to_be(true)
 		expect(shown(app, "#orch-orchestrate-on")).to_be(false)
+		-- Standing down as its threads finish: it says so, and Keep
+		-- orchestrating asks again.
+		app:command("bot.finishing")
+		settle(app)
+		expect(app:has('#orch-orchestrate-row >> "Standing down when the crew finishes"')).to_be(true)
+		into_view(app, "#orch-orchestrate-resume")
+		app:click("#orch-orchestrate-resume")
+		settle(app)
+		expect(line_of(app, "orchestrateChat")).to_contain("chatId=bot-vigie")
 		-- An orchestrator opens on its conversation, as any chat does; its
 		-- profile says what it's working on, its crew among it.
 		app:command("bot.orch")
@@ -300,10 +321,10 @@ test("make it a bot: a chat's proposal sends makeBot, its name the chat's", func
 	app:click('role:dialog >> role:button "Make it a bot"')
 	settle(app)
 	expect(line_of(app, "makeBot")).to_contain("chatId=own-relay")
-	expect(asked(app, "promoteChat")).to_be(false)
+	expect(asked(app, "orchestrateChat")).to_be(false)
 end)
 
-test("make it a bot: with a crew asked for, the chat becomes an orchestrator as it always could", function()
+test("make it a bot: with a crew asked for, the bot orchestrates too", function()
 	local app = open()
 	app:command("bot.make")
 	settle(app)
@@ -311,16 +332,65 @@ test("make it a bot: with a crew asked for, the chat becomes an orchestrator as 
 	app:frames(5)
 	app:click('role:dialog >> role:button "Make it a bot"')
 	settle(app)
-	expect(line_of(app, "promoteChat")).to_contain("chatId=own-relay,name=Relay reconnect flake")
-	expect(asked(app, "makeBot")).to_be(false)
+	expect(line_of(app, "makeBot")).to_contain("chatId=own-relay")
+	expect(line_of(app, "orchestrateChat")).to_contain("chatId=own-relay")
 end)
 
-test("give it a crew: asked once, then giveCrew", function()
+test("give it a crew: asked once, then orchestrateChat", function()
 	local app = open()
 	app:command("bot.crew")
 	settle(app)
 	expect(app:has('role:dialog >> "Give Vigie a crew?"')).to_be(true)
 	app:click('role:dialog >> role:button "Give it a crew"')
 	settle(app)
-	expect(line_of(app, "giveCrew")).to_contain("orchestratorId=bot-vigie")
+	expect(line_of(app, "orchestrateChat")).to_contain("chatId=bot-vigie")
+end)
+
+test("proposal to orchestrate: under its reply; Adjust limits opens them filled, Start answers it", function()
+	local app = open()
+	app:command("bot.proposals")
+	settle(app)
+	local card = "#orch-proposal-ak-prop-orch"
+	expect(shown(app, card)).to_be(true)
+	expect(app:has(`{card} >> "Orchestrate this chat with a crew of 3?"`)).to_be(true)
+	expect(app:has(`{card} >> "Threads: Windows installer, Code signing, Release notes"`)).to_be(true)
+	expect(app:has(`{card} >> ~"Told to ask you before publishing or merging."`)).to_be(true)
+	-- Adjust limits: answered as the app's, still open; its limits open,
+	-- filled from it; their Start answers it.
+	app:click(`{card} >> role:button "Adjust limits"`)
+	settle(app)
+	expect(calls(app)).to_contain("answer_ask:id=ak-prop-orch,option=2")
+	expect(shown(app, card)).to_be(true)
+	expect(shown(app, "#orch-orchestrate-limits")).to_be(true)
+	into_view(app, "#orch-orchestrate-start")
+	app:click("#orch-orchestrate-start")
+	settle(app)
+	expect(line_of(app, "orchestrateChat")).to_contain("askId=ak-prop-orch")
+	local sent = (app:state("bot_last_orchestrate") :: any) or {}
+	expect(sent.crew.maxRunning).to_be(4)
+	expect(table.concat(sent.askBefore or {}, "|")).to_be("publishing or merging")
+	expect(sent.untilDone).to_be(true)
+	-- Start on the card: the engine's to act on; answered, the card goes.
+	app:click(`{card} >> role:button "Start"`)
+	settle(app)
+	expect(calls(app)).to_contain("answer_ask:id=ak-prop-orch,option=1")
+	expect(app:has(card)).to_be(false)
+end)
+
+test("proposal of a bot: Edit first opens New bot filled from it, its Create answers it", function()
+	local app = open()
+	app:command("bot.proposals")
+	settle(app)
+	local card = "#orch-proposal-ak-prop-bot"
+	expect(app:has(`{card} >> "Create a bot: PR watch"`)).to_be(true)
+	expect(app:has(`{card} >> ~"Check CI on your open pull requests"`)).to_be(true)
+	app:click(`{card} >> role:button "Edit first"`)
+	settle(app)
+	expect(calls(app)).to_contain("answer_ask:id=ak-prop-bot,option=2")
+	expect(app:tree('#bot-new-proposal >> role:textbox "Name"')).to_contain("PR watch")
+	expect(app:has("#bot-new-routines")).to_be(true)
+	app:click('role:dialog >> role:button "Create bot"')
+	settle(app)
+	expect(line_of(app, "createOrchestrator")).to_contain("askId=ak-prop-bot")
+	expect(asked(app, "putTrigger")).to_be(true)
 end)

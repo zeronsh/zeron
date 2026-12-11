@@ -4,11 +4,14 @@
 -- profile (screens/orchestrator/panel_tabs). Here, only what can't wait for
 -- the panel: the overlay its asks open in, whole (as on the Control room),
 -- its composer given the keys once it's just been made, and an empty bot's
--- first line.
+-- first line. Any chat's: its agent's proposals, under the reply that made
+-- each (screens/orchestrator/proposals).
 --
---   head.Overlay { of = fn -> chat id }   the asks' overlay, for a bot's chat
+--   head.Overlay { of = fn -> chat id }   the asks' overlay, for a bot's or
+--                                         an orchestrating chat
 --   head.Hint { of = fn -> chat id }      an empty bot's first line, over
 --                                         its transcript
+--   head.Beneath { message }              a reply's open proposals
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
@@ -21,6 +24,7 @@ local shared = require("@app/screens/chat/shared")
 local actions = require("@app/screens/orchestrator/actions")
 local NeedsYou = require("@app/screens/control/needs")
 local tabs = require("@app/screens/orchestrator/panel_tabs")
+local proposals = require("@app/screens/orchestrator/proposals")
 
 local M = {}
 
@@ -61,7 +65,7 @@ end)
 function M.Overlay(props: { of: () -> string? }): Node
 	return ui.presence(function(): string
 		local id = props.of()
-		return if id and tabs.is_bot(id) then id else ""
+		return if id and tabs.has_row(id) then id else ""
 	end, function(id: string): Node
 		if id == "" then
 			return ui.div {}
@@ -69,6 +73,8 @@ function M.Overlay(props: { of: () -> string? }): Node
 		return Overlay { bot = id }
 	end)
 end
+
+M.Beneath = proposals.Beneath
 
 -- An empty bot's first line: what to type, over its transcript.
 function M.Hint(props: { of: () -> string? }): Node

@@ -751,7 +751,40 @@ M.Block = ui.component(function(props: Props): Node
 		end
 	end
 
-	if i.kind == "crew_ask" or i.kind == "answer" then
+	if i.kind == "answer" and i.ask and props.ask_of then
+		-- (An agent's proposal answered: one line saying what came of it.)
+		local ask_of = props.ask_of :: (string) -> any?
+		local function outcome(): string
+			local a = ask_of(i.ask :: string)
+			if not (a and a.kind == "proposal" and type(a.proposal) == "table") then
+				return "ask"
+			end
+			local n = chosen_of(a.answer)
+			if n == 1 then
+				return if a.proposal.kind == "bot" then "created" else "started"
+			end
+			return "declined"
+		end
+		return ui.presence(outcome, function(k: string): Node
+			if k == "ask" then
+				return AskCard { injected = i, at = at, props = props }
+			end
+			local icon: Icon.Name = if k == "started"
+				then "users-group-rounded"
+				elseif k == "created" then "bot"
+				else "close-circle"
+			return frame("proposal", icon, head(icon, function(): string
+				local a = ask_of(i.ask :: string)
+				local p = (a and a.proposal) or {}
+				if k == "started" then
+					return locale.s("orch.injected.proposal.started", { n = #(p.threads or {}) })
+				elseif k == "created" then
+					return locale.s("orch.injected.proposal.created", { name = p.name or "" })
+				end
+				return locale.s("orch.injected.proposal.declined")
+			end, nil, at), {})
+		end)
+	elseif i.kind == "crew_ask" or i.kind == "answer" then
 		return AskCard { injected = i, at = at, props = props }
 	elseif i.kind == "for_thread" then
 		local thread = title(i.chat, i.thread)

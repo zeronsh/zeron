@@ -103,6 +103,9 @@ export type Props = {
 	ask_by_question: ((question: string) -> any?)?,
 	open_ask: ((id: string) -> ())?,
 	open_at: ((chat: string, message: string?) -> ())?,
+	-- What stands under a reply, made with its row (an agent's proposal
+	-- still open: screens/orchestrator/proposals).
+	beneath: ((m: Message) -> Node?)?,
 }
 export type Anchor = { id: string, dy: number }
 export type Focus = { id: string, seq: number }
@@ -2515,6 +2518,7 @@ local function Transcript(props: Props): Node
 						waiting_line(state, props.on_retry, props.turn_state),
 					}
 					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
+				if props.beneath and m.role == "assistant" then props.beneath(m) else nil,
 			},
 		}
 	end

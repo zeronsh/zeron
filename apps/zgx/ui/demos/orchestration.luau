@@ -2,7 +2,8 @@
 -- wheel, a dump's receipt (with a button that routes a new one, so its
 -- parts light one after another), Needs you, the Map (a report's pulse on
 -- a button), Machines and Comms, each drawn from
--- account/orchestration_sample. What the pages do is said under them.
+-- account/orchestration_sample, and an agent's two proposals. What the
+-- pages do is said under them.
 
 local ds = require("@ds")
 local hue = require("@ds/orch_hue")
@@ -12,6 +13,7 @@ local Asks = require("@ds/orch_asks")
 local OrchMap = require("@ds/orch_map")
 local Machines = require("@ds/orch_machines")
 local Comms = require("@ds/orch_comms")
+local Proposal = require("@ds/orch_proposal")
 local sample_of = require("@account/orchestration_sample")
 
 local sample = sample_of.at(os.time())
@@ -255,6 +257,51 @@ local function comms_page(): Node
 	}
 end
 
+local function proposals(): Node
+	local busy = ui.state("orch_demo_proposal_busy", nil :: number?)
+	local function answered(n: number)
+		busy:set(n)
+		ui.after(900, function()
+			busy:set(nil)
+			said:set(`Answered {n}`)
+		end)
+	end
+	return ui.column {
+		w = 520,
+		gap = "$space.4",
+		Proposal {
+			kind = "orchestrate",
+			title = "Orchestrate this chat with a crew of 3?",
+			lines = function(): { string }
+				return {
+					"Threads: Windows installer, Code signing, Release notes",
+					"On x16-win and honeypot-1. Told to ask you before publishing or merging.",
+					"It stops orchestrating by itself when they are done.",
+				}
+			end,
+			answers = { "Start", "Adjust limits", "No, do them here" },
+			on_answer = answered,
+			busy = function(): number?
+				return busy:get()
+			end,
+		},
+		Proposal {
+			kind = "bot",
+			title = "Create a bot: PR watch",
+			about = "Watches your open pull requests and tells you when checks fail or go green.",
+			lines = function(): { string }
+				return {
+					"Every 10 minutes: Check CI on your open pull requests",
+					"Runs on honeypot-1. It may use GitHub.",
+				}
+			end,
+			answers = { "Create bot", "Edit first", "No thanks" },
+			on_answer = answered,
+		},
+		note(),
+	}
+end
+
 return {
 	{ id = "orch-hue", title = "Orchestrator hue", about = "Each orchestrator's one colour, at one lightness and chroma per scheme: its dot, its wash, its line.", demo = hues },
 	{ id = "orch-receipt", title = "Dump receipt", about = "What was dumped, each part underlined in where it went's hue, a chip per part. Dump something: its parts light one after another as they're placed. A chip's menu opens or moves it; an unsure part offers its likely places.", demo = receipt },
@@ -262,4 +309,5 @@ return {
 	{ id = "orch-map", title = "Map", about = "Machines as lanes, orchestrators as stations, crew threads as pills on their hue lines; a report runs a pulse along its line.", demo = map },
 	{ id = "orch-machines", title = "Machines", about = "Each device's CPU as it moves, its memory, and the tests and builds on it now.", demo = machines },
 	{ id = "orch-comms", title = "Comms", about = "What passes between agents and you, newest first.", demo = comms_page },
+	{ id = "orch-proposal", title = "Proposal", about = "What a chat's agent proposes, under its reply: to orchestrate the chat, or to create a bot. The first answer does it; answering, its button holds the wait.", demo = proposals },
 }

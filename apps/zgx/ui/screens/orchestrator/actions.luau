@@ -9,31 +9,33 @@
 --                                 chat's panel: screens/orchestrator/panel_tabs)
 --   actions.set_paused(id, on)    paused (no new crew work, no wakes) or not
 --   actions.archive(id)           archived: out of the sidebar, kept
---   actions.promote(chat_id)      a chat made an orchestrator, then opened
 --   actions.create(fields)        `createOrchestrator`, then opened: a promise
 --                                 of its id (`crew = false`: a bot without one)
 --   actions.new_bot(seed?)        New bot: one sentence, then Zeron's proposal
 --                                 (screens/orchestrator/new_bot)
 --   actions.make_bot(chat_id)     the same proposal for a chat of yours:
 --                                 "Make it a bot…"
---   actions.give_crew(id)         "Give it a crew": asked, then `giveCrew`
---   actions.orchestrate(chat, limits, done?)  a chat orchestrating, its
---                                 crew's limits set: a plain chat promoted, a
---                                 bot given a crew; then its flow, if chosen,
---                                 started for what the chat is about (its
---                                 title); `done(ok)`
---   actions.set_limits(id, limits)  an orchestrator's crew's limits changed
+--   actions.propose_bot(ask)      New bot filled from an agent's proposal
+--                                 ("Edit first"), its create answering it
+--   actions.give_crew(id)         "Give it a crew": asked, then
+--                                 `orchestrateChat`
+--   actions.orchestrate(chat, limits, done?)  a chat orchestrating with its
+--                                 limits, in one `orchestrateChat` (a plain
+--                                 chat stays one, a bot is given a crew; a
+--                                 flow chosen is its own, not started);
+--                                 `done(ok)`
+--   actions.set_limits(id, limits)  its limits changed as it orchestrates
+--   actions.keep(id)              a stand-down under way called off
 --   actions.stand_down(id, mode)  orchestrating no more, back to a chat:
 --                                 its threads let finish ("finish") or
 --                                 stopped ("now")
 
 local orchestration = require("@account/orchestration")
-local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
 local locale = require("@ds/locale")
 local toast = require("@ds/toast")
-local data = require("@ds/orch_data")
 local rows = require("@account/rows")
+local flow = require("@ds/orch_flow")
 local flows = require("@app/screens/orchestrator/flows")
 
 local M = {}
@@ -45,6 +47,9 @@ M.new_open = ui.state("orch_new_open", false)
 M.bot_open = ui.state("bot_new_open", false)
 M.bot_from = ui.state("bot_new_from", nil :: string?)
 M.bot_seed = ui.state("bot_new_seed", nil :: { project: string?, device: string? }?)
+-- An agent's bot proposal it's filled from ("Edit first"): its ask's id
+-- and its `proposal`.
+M.bot_proposal = ui.state("bot_new_proposal", nil :: { ask: string, proposal: any }?)
 -- Give it a crew: the bot asked about.
 M.crew_open = ui.state("bot_crew_open", false)
 M.crew_of = ui.state("bot_crew_of", nil :: string?)
@@ -80,6 +85,7 @@ function M.new_bot(seed: { project: string?, device: string? }?)
 	ui.batch(function()
 		M.bot_from:set(nil)
 		M.bot_seed:set(seed)
+		M.bot_proposal:set(nil)
 		M.bot_open:set(true)
 	end)
 end
@@ -88,6 +94,22 @@ function M.make_bot(chat_id: string)
 	ui.batch(function()
 		M.bot_from:set(chat_id)
 		M.bot_seed:set(nil)
+		M.bot_proposal:set(nil)
+		M.bot_open:set(true)
+	end)
+end
+
+function M.propose_bot(ask: any)
+	local p = ask and ask.proposal
+	if type(p) ~= "table" or p.kind ~= "bot" then
+		return
+	end
+	ui.batch(function()
+		M.bot_from:set(nil)
+		-- (Where it runs: as proposed, else where the proposing chat does.)
+		local c = rows.chat(ask.from_chat)
+		M.bot_seed:set { project = p.space_id or (c and c.project), device = p.device_id or (c and c.device) }
+		M.bot_proposal:set { ask = ask.id, proposal = p }
 		M.bot_open:set(true)
 	end)
 end
@@ -142,15 +164,7 @@ local function id_of(reply: any): string?
 	return if type(reply) == "string" then reply else nil
 end
 
-function M.promote(chat_id: string)
-	local c = data.chats(sessions.now:peek())[chat_id]
-	local name = if c and c.title and c.title ~= "" then c.title else locale.s("orch.actions.untitled")
-	orchestration.op({ op = "promoteChat", chatId = chat_id, name = name }):after(function(reply: any)
-		route.orchestrator(id_of(reply) or chat_id)
-	end, failed("orch.actions.promote_failed"))
-end
-
--- A crew's limits as `updateOrchestrator` takes them, whole (what's left out
+-- A crew's limits as `orchestrateChat` takes them, whole (what's left out
 -- is reset): where its threads run (none: the chat's own device) and how
 -- many at once (none: no limit), its model and usage-limit policy kept.
 local function crew_policy(o: any, p: { devices: { string }?, max_running: number? }): { [string]: any }
@@ -168,70 +182,67 @@ end
 export type Orchestrate = {
 	devices: { string }?,
 	max_running: number?,
-	-- A flow to run at once: one of the bot's (`flow`), or a starter to make
-	-- one of its own from (`starter`, screens/orchestrator/flows).
+	-- The flow it follows: one of the bot's (`flow`), or a starter to make
+	-- its own from (`starter`, screens/orchestrator/flows). Never started
+	-- here: it's its flow, as its limits are.
 	flow: string?,
 	starter: string?,
+	-- It stands down by itself once the work is done.
+	until_done: boolean?,
+	-- What its agent is told to ask the person before, in the agent's words.
+	ask_before: { string }?,
+	-- The agent's proposal this answers (its limits adjusted first).
+	ask: string?,
 }
 
--- Its flow started for `task`, once it orchestrates.
-local function start_flow(id: string, p: Orchestrate, task: string)
-	local function run(flow: string)
-		orchestration.start_flow(id, flow, task):after(function() end, failed("orch.flow.run.failed"))
-	end
+-- The flow chosen, as the wire takes it (nil: none chosen).
+local function workflow_of(p: Orchestrate): any
+	local f: any = nil
 	if p.flow then
-		run(p.flow)
+		f = flows.row_of(p.flow) or flows.of(p.flow)
 	elseif p.starter then
-		local f = flows.starter(p.starter)
-		if f then
-			flows.create(id, f):after(run, failed("bots.flows.create_failed"))
-		end
+		f = flows.starter(p.starter)
 	end
+	return if f then flow.export(f) else nil
+end
+
+-- What `orchestrateChat` is sent for limits `p` on chat `id`.
+local function fields_of(id: string, p: Orchestrate): { [string]: any }
+	return {
+		crew = crew_policy(rows.orchestrator(id), p),
+		workflow = workflow_of(p),
+		untilDone = p.until_done,
+		askBefore = p.ask_before,
+		askId = p.ask,
+	}
 end
 
 function M.orchestrate(chat_id: string, p: Orchestrate, done: ((ok: boolean) -> ())?)
-	local c = data.chats(sessions.now:peek())[chat_id]
-	local task: string = if c
-			and c.title
-			and c.title ~= ""
-		then c.title :: string
-		else locale.s("orch.actions.untitled")
-	local function limits(id: string)
-		M.update(id, { crew = crew_policy(rows.orchestrator(id), p) })
-		start_flow(id, p, task)
+	orchestration.orchestrate(chat_id, fields_of(chat_id, p)):after(function()
 		if done then
 			done(true)
 		end
-	end
-	local function no(key: string): (any) -> ()
-		return function(err: any)
-			failed(key)(err)
-			if done then
-				done(false)
-			end
+	end, function(err: any)
+		failed("orch.actions.orchestrate_failed")(err)
+		if done then
+			done(false)
 		end
-	end
-	if rows.orchestrator(chat_id) then
-		orchestration.give_crew(chat_id):after(function()
-			limits(chat_id)
-		end, no("bots.crew.failed"))
-		return
-	end
-	orchestration.op({ op = "promoteChat", chatId = chat_id, name = task }):after(function(reply: any)
-		limits(id_of(reply) or chat_id)
-	end, no("orch.actions.promote_failed"))
+	end)
 end
 
--- An orchestrator's crew's limits changed, as it works.
+-- Its limits changed, as it orchestrates.
 function M.set_limits(id: string, p: Orchestrate)
-	M.update(id, { crew = crew_policy(rows.orchestrator(id), p) })
+	orchestration.orchestrate(id, fields_of(id, p)):after(function() end, failed("orch.actions.limits_failed"))
 end
 
--- (Until the engine stands one down: its crew taken away, its threads
--- released, in either mode.)
+-- Asked again to orchestrate as its threads finish: it no longer stands
+-- down.
+function M.keep(id: string)
+	orchestration.orchestrate(id):after(function() end, failed("orch.actions.limits_failed"))
+end
+
 function M.stand_down(id: string, mode: "finish" | "now")
-	local _ = mode
-	orchestration.remove_crew(id):after(function() end, failed("orch.orchestrate.stand_down_failed"))
+	orchestration.stand_down(id, mode):after(function() end, failed("orch.orchestrate.stand_down_failed"))
 end
 
 export type Crew = {
@@ -257,6 +268,8 @@ export type Fields = {
 	crew: (Crew | boolean)?,
 	-- The opening's request id: the same one twice makes one orchestrator.
 	request_id: string?,
+	-- The agent's bot proposal it answers ("Edit first").
+	ask: string?,
 }
 
 -- The access a new chat takes (the composer's remembered choice), in the
@@ -272,6 +285,7 @@ function M.create(f: Fields): any
 	op.harness = f.harness
 	op.model = f.model
 	op.requestId = f.request_id
+	op.askId = f.ask
 	if f.rules and f.rules ~= "" then
 		op.rules = f.rules
 	end

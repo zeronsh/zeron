@@ -10,6 +10,10 @@
 --   bot.new                            New bot, at its sentence
 --   bot.make                           Make it a bot… for "Relay reconnect flake"
 --   bot.crew                           Give it a crew, asked for Vigie
+--   bot.proposals                      Vigie's agent proposing, under its
+--                                      last reply: to orchestrate, a bot
+--   bot.finishing                      Vigie orchestrating, standing down
+--                                      as its threads finish
 --   bot.no_triggers                    Vigie with nothing to start it
 --   bot.tools_failed                   Gmail's tools as a failed lookup
 --   bot.dark / bot.light               the theme
@@ -85,6 +89,32 @@ local last_trigger = ui.state("bot_last_trigger", nil :: any)
 local last_resolve = ui.state("bot_last_resolve", nil :: any)
 local last_grants = ui.state("bot_last_grants", nil :: any)
 local last_crew = ui.state("bot_last_crew", nil :: any)
+-- (And the last `orchestrateChat`, whole.)
+local last_orchestrate = ui.state("bot_last_orchestrate", nil :: any)
+-- Orchestration's rows after `change` (the row of `id`, nil where it has
+-- none; nil back: no row).
+local function with_row(id: string, change: (o: any?) -> any?)
+	local now = table.clone(orchestration.now:peek())
+	local list = {}
+	local found = false
+	for _, o in now.orchestrators or {} do
+		if o.id == id then
+			found = true
+			o = change(table.clone(o))
+		end
+		if o then
+			table.insert(list, o)
+		end
+	end
+	if not found then
+		local o = change(nil)
+		if o then
+			table.insert(list, o)
+		end
+	end
+	now.orchestrators = list
+	orchestration.now:set(now)
+end
 do
 	local inner = orchestration.op
 	local function iso(secs: number): string
@@ -92,17 +122,48 @@ do
 	end
 	;(orchestration :: any).op = function(op: { [string]: any }): any
 		local p = inner(op)
-		-- (A crew given, its limits set, or taken away: the engine's state
-		-- after, and the last limits sent, whole.)
+		-- (Orchestrating with its limits, or them changed; standing down;
+		-- made a bot: the engine's state after, and what was sent, whole.)
+		if op.op == "orchestrateChat" then
+			last_orchestrate:set(op)
+			local c: any = op.crew
+			if type(c) == "table" then
+				last_crew:set(c)
+			end
+			with_row(op.chatId, function(o: any?): any?
+				local row = o or { id = op.chatId, kind = "standard", bot = false, name = op.chatId, hue = 150, paused = false, archived = false }
+				row.crew = if type(c) == "table" then { devices = c.devices or {}, max_running = c.maxRunning } else row.crew or { devices = {} }
+				row.ask_before = op.askBefore or row.ask_before
+				row.stands_down = if op.untilDone then "when_done" else nil
+				return row
+			end)
+		elseif op.op == "standDown" then
+			with_row(op.id, function(o: any?): any?
+				if not o then
+					return nil
+				end
+				if op.mode == "finish" then
+					o.stands_down = "after_crew"
+					return o
+				end
+				o.crew, o.stands_down = nil, nil
+				-- (Stood down, a chat again: no row any list shows.)
+				return if o.bot == false then nil else o
+			end)
+		elseif op.op == "makeBot" then
+			with_row(op.chatId, function(o: any?): any?
+				local row = o or { id = op.chatId, kind = "standard", name = op.chatId, hue = 150, paused = false, archived = false }
+				row.bot = true
+				return row
+			end)
+		end
 		local crew: any = nil
-		if op.op == "giveCrew" then
-			crew = { devices = {} }
-		elseif op.op == "updateOrchestrator" and type(op.crew) == "table" then
+		if op.op == "updateOrchestrator" and type(op.crew) == "table" then
 			local c: any = op.crew
 			last_crew:set(c)
 			crew = { devices = c.devices or {}, max_running = c.maxRunning }
 		end
-		if crew or op.op == "removeCrew" then
+		if crew then
 			local id = op.orchestratorId or op.id
 			local now = table.clone(orchestration.now:peek())
 			local list = {}
@@ -175,6 +236,57 @@ ui.command { id = "bot.make", title = "Make it a bot", run = function()
 end }
 ui.command { id = "bot.crew", title = "Give Vigie a crew", run = function()
 	actions.give_crew("bot-vigie")
+end }
+ui.command { id = "bot.proposals", title = "Vigie's agent proposing", run = function()
+	local now = table.clone(orchestration.now:peek())
+	local asks = table.clone(now.asks or {})
+	table.insert(asks, {
+		id = "ak-prop-orch",
+		from_chat = "bot-vigie",
+		kind = "proposal",
+		question = "Orchestrate this chat with a crew of 3?",
+		options = { { label = "Start" }, { label = "Adjust limits" }, { label = "No, do them here" } },
+		urgent = false,
+		state = "open",
+		created = NOW - 60,
+		proposal = {
+			kind = "orchestrate",
+			threads = { "Windows installer", "Code signing", "Release notes" },
+			crew = { devices = { "dev-desk" }, max_running = 4 },
+			ask_before = { "publishing or merging" },
+			until_done = true,
+		},
+	})
+	table.insert(asks, {
+		id = "ak-prop-bot",
+		from_chat = "bot-vigie",
+		kind = "proposal",
+		question = "Create a bot: PR watch",
+		options = { { label = "Create bot" }, { label = "Edit first" }, { label = "No thanks" } },
+		urgent = false,
+		state = "open",
+		created = NOW - 30,
+		proposal = {
+			kind = "bot",
+			name = "PR watch",
+			purpose = "Watches your open pull requests and tells you when checks fail or go green.",
+			routines = {
+				{ source = { kind = "schedule", every_minutes = 10, at = {}, weekdays_only = false, tz = "" }, prompt = "Check CI on your open pull requests" },
+			},
+			connectors = { "github" },
+		},
+	})
+	now.asks = asks
+	orchestration.now:set(now)
+end }
+ui.command { id = "bot.finishing", title = "Vigie standing down as its threads finish", run = function()
+	with_row("bot-vigie", function(o: any?): any?
+		if o then
+			o.crew = { devices = {}, max_running = 3 }
+			o.stands_down = "after_crew"
+		end
+		return o
+	end)
 end }
 ui.command { id = "bot.no_triggers", title = "Vigie, nothing to start it", run = function()
 	local now = table.clone(orchestration.now:peek())

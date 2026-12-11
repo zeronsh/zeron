@@ -10,11 +10,15 @@
 --
 -- Make it a bot… (a chat's menu): the same proposal for that chat, its
 -- name the chat's and its machine the chat's own; Make it a bot sends
--- `makeBot` (with a crew: `promoteChat`, an orchestrator at once).
+-- `makeBot` (a chat orchestrating keeps its crew; a crew asked for: then
+-- `orchestrateChat`).
+--
+-- Edit first (an agent's bot proposal in its conversation): the proposal,
+-- filled from the agent's, its routines in place of what starts it; Create
+-- answers it (`createOrchestrator` with its ask), then its routines.
 --
 -- Give it a crew (a bot's row menu, its settings): what that adds, asked
--- once; Give it a crew sends `giveCrew`, its page becoming an
--- orchestrator's.
+-- once; Give it a crew sends `orchestrateChat`, the bot orchestrating.
 --
 -- Zeron's proposal is the app's own for now: a free name from a short list
 -- and a free colour, the sentence as what it's for, a mention to start it
@@ -33,6 +37,7 @@ local orch_hue = require("@ds/orch_hue")
 local orch_face = require("@ds/orch_face")
 local FaceChoice = require("@ds/orch_face_choice")
 local toast = require("@ds/toast")
+local words = require("@app/screens/orchestrator/bot_words")
 
 local M = {}
 
@@ -148,6 +153,10 @@ local function NewBotDialog(): Node
 	-- The sentence the proposal was made from: back to it and on again
 	-- unchanged, the proposal stays as the person left it.
 	local proposed_from = ui.state("bot_new_proposed_from", "")
+	-- An agent's proposal it's filled from: its ask and its routines.
+	local function agent(): any?
+		return actions.bot_proposal:get()
+	end
 
 	local function from(): string?
 		return actions.bot_from:get()
@@ -160,6 +169,7 @@ local function NewBotDialog(): Node
 		end
 		local chat = actions.bot_from:peek()
 		local seed = actions.bot_seed:peek()
+		local proposed = actions.bot_proposal:peek()
 		ui.batch(function()
 			busy:set(false)
 			missing:set(false)
@@ -176,6 +186,15 @@ local function NewBotDialog(): Node
 				goal:set("")
 				device:set((c and c.device) or sessions.now:peek().here or "")
 				start:set("mention")
+				-- (A chat orchestrating keeps its crew.)
+				crew:set(orchestration.has_crew(rows.orchestrator(chat)))
+				step:set("proposal")
+			elseif proposed then
+				local p = proposed.proposal
+				name:set(if p.name and p.name ~= "" then p.name else s("bots.new.fallback_name"))
+				goal:set(p.purpose or "")
+				device:set((seed and seed.device) or sessions.now:peek().here or "")
+				start:set("none")
 				step:set("proposal")
 			else
 				step:set("sentence")
@@ -203,8 +222,29 @@ local function NewBotDialog(): Node
 	local function done(id: string)
 		local chosen_face, chosen_hue = face:peek(), hue:peek()
 		actions.update(id, { face = chosen_face, hue = orchestration.free_hue(id, chosen_hue) })
-		local t = M.trigger_for(start:peek(), id)
-		if t then
+		local proposed = actions.bot_proposal:peek()
+		local triggers: { any } = {}
+		if proposed then
+			-- (Its routines, as the agent proposed them.)
+			for _, r in proposed.proposal.routines or {} do
+				local now = os.time()
+				table.insert(triggers, {
+					id = string.format("tr-%x%06x", now, math.random(0, 0xffffff)),
+					bot_id = id,
+					enabled = true,
+					source = r.source,
+					["then"] = { kind = "wake", prompt = r.prompt or "" },
+					created = now,
+					updated = now,
+				})
+			end
+		else
+			local t = M.trigger_for(start:peek(), id)
+			if t then
+				table.insert(triggers, t)
+			end
+		end
+		for _, t in triggers do
 			orchestration.put_trigger(t):after(function() end, function()
 				toast.show { title = s("bots.new.trigger_failed"), tone = "danger" }
 			end)
@@ -237,11 +277,13 @@ local function NewBotDialog(): Node
 			end)
 		end
 		if chat then
-			local op = if crew:peek()
-				then { op = "promoteChat", chatId = chat, name = string.sub(n, 1, 80) }
-				else { op = "makeBot", chatId = chat }
-			orchestration.op(op):after(function(reply: any)
+			-- (A crew asked for, where it has none: it orchestrates too.)
+			local crewed = crew:peek() and not orchestration.has_crew(rows.orchestrator(chat))
+			orchestration.make_bot(chat):after(function(reply: any)
 				local id = if type(reply) == "table" and type(reply.id) == "string" then reply.id else chat
+				if crewed then
+					actions.orchestrate(id, {})
+				end
 				local fields: { [string]: any } = { name = string.sub(n, 1, 80) }
 				local g = trim(goal:peek())
 				if g ~= "" then
@@ -257,13 +299,17 @@ local function NewBotDialog(): Node
 			return
 		end
 		local d = device:peek()
+		local seed = actions.bot_seed:peek()
+		local proposed = actions.bot_proposal:peek()
 		actions
 			.create({
 				name = string.sub(n, 1, 80),
 				goal = trim(goal:peek()),
+				project = if proposed and seed then seed.project else nil,
 				device = if d ~= "" and d ~= sessions.now:peek().here then d else nil,
 				crew = crew:peek(),
 				request_id = req,
+				ask = if proposed then proposed.ask else nil,
 			})
 			:after(function(reply: any)
 				local id = if type(reply) == "table" then reply.id elseif type(reply) == "string" then reply else nil
@@ -384,7 +430,28 @@ local function NewBotDialog(): Node
 		}),
 		-- What it will do: each line its own choice.
 		ds.Settings.Group {
-			line("bots.new.runs_when", ds.Select { value = start, options = start_options, label = ui.t("bots.new.runs_when") :: any }, function(): string
+			line("bots.new.runs_when", ui.presence(function(): string
+				return if agent() then "routines" else "choice"
+			end, function(kind: string): Node
+				if kind == "choice" then
+					return ds.Select { value = start, options = start_options, label = ui.t("bots.new.runs_when") :: any }
+				end
+				-- (The agent's routines, as it proposed them.)
+				return ds.Text {
+					function(): string
+						local said: { string } = {}
+						local p = agent()
+						for _, r in (p and p.proposal.routines) or {} do
+							table.insert(said, words.source({ source = r.source }))
+						end
+						return if #said > 0 then table.concat(said, "\n") else s("bots.new.start.none")
+					end,
+					id = "bot-new-routines",
+					style = "body",
+					tone = "secondary",
+					wrap = true,
+				}
+			end), function(): string
 				return s("bots.new.runs_when_hint")
 			end),
 			line("bots.new.can_use", ds.Text { ui.t("bots.new.can_use_defaults") :: any, style = "body", tone = "secondary" }, function(): string
@@ -406,7 +473,15 @@ local function NewBotDialog(): Node
 			end), function(): string
 				return s("bots.new.runs_on_hint")
 			end),
-			line("bots.new.crew", ds.Switch { value = crew, label = ui.t("bots.new.crew") :: any }, function(): string
+			line("bots.new.crew", ds.Switch {
+				value = crew,
+				label = ui.t("bots.new.crew") :: any,
+				-- (A chat orchestrating keeps its crew.)
+				disabled = function(): boolean
+					local chat = from()
+					return chat ~= nil and orchestration.has_crew(rows.orchestrator(chat))
+				end,
+			}, function(): string
 				return s("bots.new.crew_hint")
 			end),
 		},
@@ -426,12 +501,13 @@ local function NewBotDialog(): Node
 			return if step:get() == "sentence" then s("bots.new.body") else s("bots.new.proposal_body")
 		end,
 		size = "lg",
-		-- Back to the sentence from Zeron's proposal (a chat's has none).
+		-- Back to the sentence from Zeron's proposal (a chat's, an agent's,
+		-- has none).
 		aside = {
 			label = ui.t("common.back") :: any,
 			keep_open = true,
 			hidden = function(): boolean
-				return from() ~= nil or step:get() ~= "proposal"
+				return from() ~= nil or agent() ~= nil or step:get() ~= "proposal"
 			end,
 			disabled = function(): boolean
 				return busy:get()
@@ -493,7 +569,7 @@ local function CrewDialog(): Node
 				if not id then
 					return
 				end
-				orchestration.give_crew(id):after(function() end, function()
+				orchestration.orchestrate(id):after(function() end, function()
 					toast.show { title = s("bots.crew.failed"), tone = "danger" }
 				end)
 			end,

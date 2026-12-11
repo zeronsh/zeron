@@ -219,8 +219,10 @@ local on_limit = ui.state("orch_on_limit", "")
 	if op.op == "updateOrchestrator" and policy then
 		on_limit:set(`switchAccount={tostring(policy.switchAccount)},switchHarness={tostring(policy.switchHarness)}`)
 	end
-	if op.op == "promoteChat" then
+	if op.op == "orchestrateChat" or op.op == "makeBot" then
 		return settled({ id = op.chatId })
+	elseif op.op == "standDown" then
+		return settled({ id = op.id, done = op.mode == "now" })
 	end
 	return settled({ id = "orc-orch" })
 end
@@ -235,12 +237,16 @@ end
 	local now = table.clone(orchestration.now:peek())
 	local asks = {}
 	for _, a in now.asks or {} do
-		if a.id == id then
+		-- (A proposal's second answer is the app's: it stays open.)
+		if a.id == id and not (a.kind == "proposal" and o.option == 2) then
 			a = table.clone(a)
 			a.state = "answered"
 			a.answered = os.time()
 			local opt = o.option and a.options and a.options[o.option]
 			a.answer = if opt then opt.label else (o.text or "")
+			if opt and a.kind == "proposal" then
+				a.answer = `Option {o.option}: {opt.label}`
+			end
 		end
 		table.insert(asks, a)
 	end

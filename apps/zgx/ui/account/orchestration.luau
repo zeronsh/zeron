@@ -87,13 +87,16 @@
 --   orchestration.has_crew(o)          whether a row is an orchestrator
 --   orchestration.is_bot(o)            whether a row is a bot (a standing
 --                                      role), not a chat orchestrating
+--   orchestration.orchestrate(chat, fields)  `orchestrateChat`: a chat
+--                                      orchestrating with its limits, or
+--                                      them changed (fields as the wire's)
+--   orchestration.stand_down(id, mode) `standDown`: "finish" | "now"
 --   orchestration.triggers_of(id)      a bot's triggers (tracked)
 --   orchestration.trigger_state(id)    a trigger's state, or nil (tracked)
 --   orchestration.flows_of(id)         a bot's flows not archived (tracked)
 --   orchestration.flow(id)             a flow row, or nil (tracked)
 --   orchestration.runs_of(flow)        a flow's runs, newest first (tracked)
 --   orchestration.make_bot(chat)       `makeBot`: a promise of `{ id }`
---   orchestration.give_crew(id) / remove_crew(id)
 --   orchestration.put_trigger(t) / delete_trigger(id) / fire_trigger(id)
 --   orchestration.trigger_log(id, before?)  a promise of `{ entries }`
 --   orchestration.put_flow(f) / delete_flow(id)
@@ -768,12 +771,16 @@ function M.make_bot(chat_id: string): any
 	return M.op({ op = "makeBot", chatId = chat_id })
 end
 
-function M.give_crew(id: string): any
-	return M.op({ op = "giveCrew", orchestratorId = id })
+function M.orchestrate(chat_id: string, fields: { [string]: any }?): any
+	local op: { [string]: any } = { op = "orchestrateChat", chatId = chat_id }
+	for k, v in fields or {} do
+		op[k] = v
+	end
+	return M.op(op)
 end
 
-function M.remove_crew(id: string): any
-	return M.op({ op = "removeCrew", orchestratorId = id })
+function M.stand_down(id: string, mode: "finish" | "now"): any
+	return M.op({ op = "standDown", id = id, mode = mode })
 end
 
 function M.put_trigger(t: any): any

@@ -335,6 +335,12 @@ local function Session(id: Id?): Node
 						open_at = function(chat: string, message: string?)
 							route.open_session(chat, { message = message })
 						end,
+						-- Its agent's proposals still open, under the reply
+						-- that made each (Orchestrators', while it's on).
+						beneath = function(m: any): Node?
+							local orch = plugins.module("orchestrators")
+							return if orch then orch.bot_head.Beneath { message = m } else nil
+						end,
 					},
 					Find.Bar(),
 					-- An empty bot's first line: what to type.

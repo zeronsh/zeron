@@ -4,16 +4,19 @@
 --
 -- Off, one row and its switch, and what orchestrating gives it. Turned on,
 -- its limits first, before anything starts: its crew's size (threads at
--- once), the machines its threads run on, and a flow to run (its own, a
--- bot's; else one of the account's, made its own); Start (a plain chat
--- promoted, a bot given a crew; then its limits, then its flow) or Cancel.
--- Orchestrating, how its crew stands, its limits in a sentence (Edit opens
--- them again), a row a crew thread (its chat), and its board (its Tasks, in
--- its profile's place). Turned off, asked first, in place: it goes back to
--- a chat, nothing deleted; its threads still working let finish or stopped
+-- once), the machines its threads run on, what its agent asks the person
+-- before, whether it stops by itself once the work is done, and a flow to
+-- follow (its own, a bot's; else one of the account's, made its own); Start
+-- (one `orchestrateChat`, its limits with it) or Cancel. Orchestrating, how
+-- its crew stands, its limits in a sentence (Edit opens them again), a row
+-- a crew thread (its chat), and its board (its Tasks, in its profile's
+-- place). Turned off, asked first, in place: it goes back to a chat,
+-- nothing deleted; its threads still working let finish (it says so until
+-- they have, with a way to keep orchestrating) or stopped
 -- (actions.stand_down).
 --
 --   Orchestrate { session = chat id }
+--   M.adjust(chat, seed)   its limits opened, filled from an agent's proposal
 
 local ds = require("@ds")
 local locale = require("@ds/locale")
@@ -39,10 +42,40 @@ local FLOW, STARTER = "flow:", "starter:"
 -- Under way: its crew counts these as working.
 local WORKING: { [string]: boolean } = { working = true, connecting = true, waiting = true }
 
+-- What its agent may be told to ask the person before, in the agent's
+-- words (what is sent), and how each reads here; the first two ticked to
+-- start with.
+local ASKS = {
+	{ word = "publishing or merging", label = "orch.orchestrate.ask.publish", first = true },
+	{ word = "touching anything outside this project", label = "orch.orchestrate.ask.outside", first = true },
+	{ word = "starting each new thread", label = "orch.orchestrate.ask.thread", first = false },
+}
+
 -- Where each chat's group is, by its id (kept across a reload): as it
 -- stands (nil), its limits open ("limits"; "edit" while it orchestrates),
 -- on its way ("starting", "stopping"), or asked to stand down ("down").
 local steps = ui.state("orch_orchestrate_step", {} :: { [string]: string })
+
+-- Limits handed in, by chat id, for its group to open with: an agent's
+-- proposal to orchestrate, adjusted before it starts (`ask` answers it).
+export type Seed = {
+	ask: string,
+	devices: { string }?,
+	max_running: number?,
+	ask_before: { string }?,
+	until_done: boolean?,
+}
+local seeds = ui.state("orch_orchestrate_seed", {} :: { [string]: Seed })
+
+function M.adjust(chat: string, seed: Seed)
+	ui.batch(function()
+		seeds:set_key(chat, seed)
+		steps:set_key(chat, "limits")
+	end)
+	-- (Required here: panel_tabs requires this module.)
+	local tabs = (require :: any)("@app/screens/orchestrator/panel_tabs")
+	tabs.profile(chat)
+end
 
 local function s(key: string, args: { [string]: any }?): string
 	return locale.s(key, args)
@@ -98,6 +131,11 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 	local function orchestrating(): boolean
 		return orchestration.has_crew(rows.orchestrator(id))
 	end
+	-- (Standing down as its threads finish.)
+	local function finishing(): boolean
+		local o = rows.orchestrator(id)
+		return orchestration.has_crew(o) and o.stands_down == "after_crew"
+	end
 	local crew = ui.computed(function(): { any }
 		return crew_of(id)
 	end)
@@ -113,7 +151,7 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 	-- (On its way: held until the engine says so.)
 	ui.effect(function()
 		local st, on = step(), orchestrating()
-		if (st == "starting" and on) or (st == "stopping" and not on) then
+		if (st == "starting" and on) or (st == "stopping" and (not on or finishing())) then
 			ui.after(0, function()
 				if steps:peek()[id] == st then
 					go(nil)
@@ -127,6 +165,12 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 	local chosen = ui.use_state({} :: { [string]: boolean })
 	local flow = ui.use_state(NONE)
 	local mode = ui.use_state("finish")
+	-- What it asks before (ticked, by word), words of its own beyond ours,
+	-- whether it stops by itself, and the proposal its Start answers.
+	local asks = ui.use_state({} :: { [string]: boolean })
+	local extra = ui.use_state({} :: { string })
+	local until_done = ui.use_state(false)
+	local answering = ui.use_state(nil :: string?)
 	local function own(): string?
 		local c = rows.chat(id)
 		return c and c.device
@@ -154,18 +198,82 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 		end
 		return out
 	end
-	local function fill(editing: boolean)
+	-- Its words ticked: ours as given, any other its own.
+	local function ticked(words: { string }?): ({ [string]: boolean }, { string })
+		local on: { [string]: boolean } = {}
+		local more: { string } = {}
+		for _, w in words or {} do
+			on[w] = true
+			local ours = false
+			for _, a in ASKS do
+				ours = ours or a.word == w
+			end
+			if not ours then
+				table.insert(more, w)
+			end
+		end
+		return on, more
+	end
+	local function fill(editing: boolean, seed: Seed?)
 		local o = rows.orchestrator(id)
-		local policy = (editing and o and o.crew) or {}
+		local policy = (seed or (editing and o and o.crew) or {}) :: any
 		local set: { [string]: boolean } = {}
 		for _, d in policy.devices or {} do
 			set[d] = true
 		end
+		local words: { string }? = nil
+		if seed then
+			words = seed.ask_before
+		elseif editing then
+			words = (o and o.ask_before) or {}
+		else
+			words = {}
+			for _, a in ASKS do
+				if a.first then
+					table.insert(words :: { string }, a.word)
+				end
+			end
+		end
+		local on, more = ticked(words)
 		ui.batch(function()
-			size:set(if editing then policy.max_running or 0 else AT_ONCE)
+			size:set(if seed or editing then policy.max_running or 0 else AT_ONCE)
 			chosen:set(set)
 			flow:set(NONE)
+			asks:set(on)
+			extra:set(more)
+			until_done:set(
+				if seed then seed.until_done == true else editing and o ~= nil and o.stands_down == "when_done"
+			)
+			answering:set(if seed then seed.ask else nil)
 		end)
+	end
+	-- (Handed limits: taken once, as the group shows.)
+	ui.effect(function()
+		local seed = seeds:get()[id]
+		if seed then
+			ui.after(0, function()
+				if seeds:peek()[id] == seed then
+					fill(false, seed)
+					seeds:set_key(id, nil)
+				end
+			end)
+		end
+	end)
+	-- What it asks before, ours first, as sent.
+	local function asked(): { string }
+		local on = asks:peek()
+		local out: { string } = {}
+		for _, a in ASKS do
+			if on[a.word] then
+				table.insert(out, a.word)
+			end
+		end
+		for _, w in extra:peek() do
+			if on[w] then
+				table.insert(out, w)
+			end
+		end
+		return out
 	end
 
 	local function on_switch(on: boolean)
@@ -173,6 +281,8 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 		if on then
 			if st == "down" then
 				go(nil)
+			elseif finishing() then
+				actions.keep(id)
 			elseif not orchestrating() then
 				fill(false)
 				go("limits")
@@ -181,7 +291,7 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 		end
 		if st == "limits" then
 			go(nil)
-		elseif orchestrating() then
+		elseif orchestrating() and not finishing() then
 			mode:set("finish")
 			go("down")
 		end
@@ -193,11 +303,16 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 		elseif st == "down" or st == "stopping" then
 			return false
 		end
-		return orchestrating()
+		return orchestrating() and not finishing()
 	end
 	local function start()
 		local n = size:peek()
-		local p: actions.Orchestrate = { devices = devices(), max_running = if n > 0 then n else nil }
+		local p: actions.Orchestrate = {
+			devices = devices(),
+			max_running = if n > 0 then n else nil,
+			ask_before = asked(),
+			until_done = until_done:peek(),
+		}
 		if step() == "edit" then
 			actions.set_limits(id, p)
 			go(nil)
@@ -209,6 +324,7 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 		elseif string.sub(f, 1, #STARTER) == STARTER then
 			p.starter = string.sub(f, #STARTER + 1)
 		end
+		p.ask = answering:peek()
 		go("starting")
 		actions.orchestrate(id, p, function(ok: boolean)
 			if not ok and steps:peek()[id] == "starting" then
@@ -268,6 +384,8 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 	local function label(): string
 		if step() == "down" then
 			return s("orch.orchestrate.stop_title")
+		elseif finishing() then
+			return s("orch.orchestrate.finishing")
 		elseif orchestrating() and step() ~= "stopping" then
 			return s("orch.orchestrate.on")
 		end
@@ -328,6 +446,48 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 			end,
 			options = device_options,
 		},
+		ui.column {
+			id = "orch-orchestrate-asks",
+			w_full = true,
+			gap = "$space.2",
+			role = "group",
+			label = ui.t("orch.orchestrate.ask_before") :: any,
+			ds.Text { ui.t("orch.orchestrate.ask_before") :: any, style = "caption", tone = "secondary" },
+			ui.each(
+				ui.computed(function(): { any }
+					local out: { any } = {}
+					for _, a in ASKS do
+						table.insert(out, { word = a.word, label = a.label })
+					end
+					for _, w in extra:get() do
+						table.insert(out, { word = w })
+					end
+					return out
+				end),
+				function(a: any): Node
+					return ds.Checkbox {
+						value = function(): boolean
+							return asks:get()[a.word] == true
+						end,
+						label = if a.label then ui.t(a.label) :: any else a.word,
+						on_change = function(on: boolean)
+							asks:set_key(a.word, on or nil)
+						end,
+					}
+				end,
+				{
+					key = function(a: any): string
+						return a.word
+					end,
+					w_full = true,
+					gap = "$space.2",
+				}
+			),
+		},
+		ds.Checkbox {
+			value = until_done,
+			label = ui.t("orch.orchestrate.until_done") :: any,
+		},
 		ui.show(
 			function(): boolean
 				return step() == "limits"
@@ -376,10 +536,19 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 			table.insert(names, device_name(own()) or "")
 		end
 		local max = policy.max_running
-		if type(max) == "number" and max > 0 then
-			return s("orch.orchestrate.summary", { n = max, machines = listed(names) })
+		local said = if type(max) == "number" and max > 0
+			then s("orch.orchestrate.summary", { n = max, machines = listed(names) })
+			else s("orch.orchestrate.summary_any", { machines = listed(names) })
+		local words = (o and o.ask_before) or {}
+		if #words > 0 then
+			said = `{said} {s("orch.orchestrate.summary_asks", { what = listed(words) })}`
 		end
-		return s("orch.orchestrate.summary_any", { machines = listed(names) })
+		if finishing() then
+			said = `{said} {s("orch.orchestrate.summary_finishing")}`
+		elseif o and o.stands_down == "when_done" then
+			said = `{said} {s("orch.orchestrate.summary_until")}`
+		end
+		return said
 	end
 	local function thread(_m: any, _i: number, now: State<any>): Node
 		local function cur(): any
@@ -424,15 +593,25 @@ M.Orchestrate = ui.component(function(props: { session: string }): Node
 			items = "center",
 			gap = "$space.2",
 			ui.column { grow = 1, min_w = 0, words(summary, "orch-orchestrate-summary") },
-			PanelHome.Action {
-				id = "orch-orchestrate-edit",
-				label = ui.t("common.edit") :: any,
-				name = ui.t("orch.orchestrate.edit") :: any,
-				on_click = function()
-					fill(true)
-					go("edit")
-				end,
-			},
+			ui.show(
+				finishing,
+				PanelHome.Action {
+					id = "orch-orchestrate-resume",
+					label = ui.t("orch.orchestrate.keep_on") :: any,
+					on_click = function()
+						actions.keep(id)
+					end,
+				},
+				PanelHome.Action {
+					id = "orch-orchestrate-edit",
+					label = ui.t("common.edit") :: any,
+					name = ui.t("orch.orchestrate.edit") :: any,
+					on_click = function()
+						fill(true)
+						go("edit")
+					end,
+				}
+			),
 		}),
 		ui.each(crew, thread, {
 			key = function(m: any): string

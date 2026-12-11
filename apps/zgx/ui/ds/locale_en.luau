@@ -413,6 +413,8 @@ return {
 	["ds.orch.action.reply"] = "Words here send it back with them, instead of approving.",
 	["ds.orch.action.answer_failed"] = "Couldn't answer the approval",
 	["ds.orch.action.full_failed"] = "Couldn't show all of it",
+	["ds.orch.proposal.label"] = "Proposal",
+	["ds.orch.proposal.named"] = "Proposal: {title}",
 	["ds.git.pull_request"] = "Pull request",
 	["ds.git.file"] = "File",
 	["ds.git.comment_on_line"] = "Comment on line {n}",
