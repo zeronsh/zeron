@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 use zeron_doc::{SessionCommandPayload, TranscriptWindow};
 use zeron_proto::{
     AccessMode, Chat, ChatConfig, HarnessId, ReasoningLevel, RunRequest, SandboxLevel, Session, SessionStatus,
-    Space, UserInputAnswer,
+    Space, UserInputAnswer, WorktreeSpec,
 };
 
 use crate::transcript::{RenderOptions, RenderedMessage, render_entries};
@@ -189,7 +190,7 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "create_chat",
-            description: "Create a child of your chat to delegate work to (kind subagent, the default when you speak from a chat or pass parent: listed under that chat's Subagents and in its transcript's subagent block), a side chat (kind side: only when the person should treat it as a side conversation of their own), or a standalone session (kind chat, no parent). Any connected provider works (see list_harnesses), whichever provider you run on. Delegation is one level deep: a chat that has a parent cannot create chats. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Select a project and/or device; catalogs are validated on that host. Optionally send a first prompt and wait for the reply. For parallel delegation use create_chats, or launch with wait=false and wait only after all chats have started.",
+            description: "Create a child of your chat to delegate work to (kind subagent, the default when you speak from a chat or pass parent: listed under that chat's Subagents and in its transcript's subagent block), a side chat (kind side: only when the person should treat it as a side conversation of their own), or a standalone session (kind chat, no parent). Any connected provider works (see list_harnesses), whichever provider you run on. Delegation is one level deep: a chat that has a parent cannot create chats. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Select a project and/or device; catalogs are validated on that host. A delegated child's cwd must be its space's checkout or a worktree of that repository; isolation \"worktree\" needs a prompt in the same request. Optionally send a first prompt and wait for the reply. For parallel delegation use create_chats, or launch with wait=false and wait only after all chats have started.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -205,7 +206,8 @@ fn catalog() -> Vec<ToolDef> {
                     "plan": { "type": "boolean", "default": false, "description": "Plan mode: explore and propose a plan before changing anything. Only for harnesses with supportsPlan." },
                     "title": { "type": "string", "description": "Sidebar title. Otherwise the engine titles it from the first exchange." },
                     "branch": { "type": "string", "description": "Branch label to record on the chat." },
-                    "cwd": { "type": "string", "description": "Working directory override (an existing worktree path). Defaults to the project folder." },
+                    "cwd": { "type": "string", "description": "Working directory override: the space's checkout or a worktree of its repository. Defaults to the project folder; read other directories by absolute path instead." },
+                    "isolation": { "type": "string", "enum": ["shared", "worktree"], "default": "shared", "description": "For a subagent: shared uses the parent's checkout; worktree creates a separate worktree of the same repository and requires prompt in the same request. Not for cloud or kind chat/side, or with branch/cwd." },
                     "cloud": { "type": "boolean", "default": false, "description": "Run on a Cloud machine of its own (cloning the project's GitHub repository) instead of the project's device. From a Cloud chat, the child clones the same repository; without cloud it shares this machine, unless device or project names another of the person's devices." },
                     "prompt": { "type": "string", "description": "First message to send right away." },
                     "wait": { "type": "boolean", "default": false, "description": "With prompt: block until the first turn finishes and return the reply." },
@@ -275,7 +277,7 @@ fn catalog() -> Vec<ToolDef> {
         (
             "create_chats",
             "create_chat",
-            "Create multiple chats concurrently: subagents of your chat by default, or side/standalone chats (kind per request, as create_chat). Put each chat's prompt in its request to start all work together. Prefer this for parallel delegation, including harnesses that execute tool calls sequentially. Each request has create_chat arguments; wait defaults to false. Results preserve request order and include per-request errors; successful requests are not rolled back.",
+            "Create multiple chats concurrently: subagents of your chat by default, or side/standalone chats (kind per request, as create_chat). Put each chat's prompt in its request to start all work together. Prefer this for parallel delegation, including harnesses that execute tool calls sequentially. Each request has create_chat arguments, including isolation; isolation \"worktree\" needs that request's prompt, and cwd must be the space's checkout or a worktree of its repository. wait defaults to false. Results preserve request order and include per-request errors; successful requests are not rolled back.",
         ),
         (
             "send_messages",
@@ -762,6 +764,13 @@ enum ChatKind {
     Subagent,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Isolation {
+    Shared,
+    Worktree,
+}
+
 #[derive(Deserialize, Default)]
 struct DeviceArgs {
     device: Option<String>,
@@ -811,6 +820,7 @@ struct CreateChatArgs {
     title: Option<String>,
     branch: Option<String>,
     cwd: Option<String>,
+    isolation: Option<Isolation>,
     #[serde(default)]
     cloud: bool,
     prompt: Option<String>,
@@ -906,6 +916,86 @@ fn now_millis() -> i64 {
 fn parse_enum<T: serde::de::DeserializeOwned>(what: &str, raw: &str) -> Result<T, String> {
     serde_json::from_value(Value::String(raw.trim().to_owned()))
         .map_err(|_| format!("unknown {what}: {raw:?}"))
+}
+
+#[derive(Debug)]
+struct GitSpawnError(String);
+
+impl std::fmt::Display for GitSpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitSpawnError {}
+
+fn session_home_dir() -> Result<PathBuf, &'static str> {
+    #[cfg(windows)]
+    let names = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let names = ["HOME", "USERPROFILE"];
+    for name in names {
+        let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let path = PathBuf::from(value);
+        if path.is_absolute() && path.is_dir() && path.to_str().is_some() {
+            return Ok(path);
+        }
+    }
+    Err("User home directory unavailable on this device")
+}
+
+fn expand_home(cwd: &str) -> Result<String, &'static str> {
+    match cwd.strip_prefix('~') {
+        Some("") => Ok(session_home_dir()?.to_string_lossy().into_owned()),
+        Some(rest) if rest.starts_with('/') => Ok(session_home_dir()?
+            .join(&rest[1..])
+            .to_string_lossy()
+            .into_owned()),
+        _ => Ok(cwd.to_string()),
+    }
+}
+
+async fn git_stdout(cwd: &str, args: &[&str]) -> anyhow::Result<String> {
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .await
+        .map_err(|error| GitSpawnError(format!("git {args:?} in {cwd} failed to start: {error}")))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {args:?} in {cwd} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+async fn parent_worktree_spec(cwd: &str, space_id: Option<String>) -> anyhow::Result<WorktreeSpec> {
+    let cwd = expand_home(cwd).map_err(anyhow::Error::msg)?;
+    let worktrees = match git_stdout(&cwd, &["worktree", "list", "--porcelain"]).await {
+        Ok(worktrees) => worktrees,
+        Err(error) if error.downcast_ref::<GitSpawnError>().is_some() => return Err(error),
+        Err(error) => return Err(error.context("the parent's checkout is not a git repository")),
+    };
+    let root = worktrees
+        .lines()
+        .find_map(|line| line.strip_prefix("worktree "))
+        .context("git worktree list --porcelain named no worktree")?;
+    let repo_path = std::fs::canonicalize(root)
+        .unwrap_or_else(|_| PathBuf::from(root))
+        .to_string_lossy()
+        .into_owned();
+    let branch = git_stdout(&cwd, &["branch", "--show-current"]).await?;
+    let base = if branch.is_empty() {
+        git_stdout(&cwd, &["rev-parse", "--verify", "HEAD^{commit}"])
+            .await
+            .context("the parent's checkout has no commit to base a worktree on")?
+    } else {
+        branch
+    };
+    Ok(WorktreeSpec { repo_path, base, space_id })
 }
 
 fn status_of(session: Option<&Session>) -> (String, Option<i64>) {
@@ -1704,6 +1794,7 @@ impl Tools {
             }
             own = Some(origin);
         }
+        let mut parent_chat = None;
         if let Some(parent) = parent_chat_id.as_deref() {
             let parent = self.zeron.resolve_chat(parent).await?;
             anyhow::ensure!(
@@ -1711,6 +1802,7 @@ impl Tools {
                 "{} is itself a delegated chat: only top-level chats have side chats.",
                 parent.title.as_deref().unwrap_or(&parent.id)
             );
+            parent_chat = Some(parent);
         }
         let (space, device_id) = self
             .zeron
@@ -1725,10 +1817,64 @@ impl Tools {
             .filter(|own| {
                 args.project.is_none() && !args.cloud && own.device_id == device_id && parent_chat_id.as_deref() == Some(own.id.as_str())
             });
-        let space = match inherited.as_ref().and_then(|own| own.space_id.as_deref()) {
+        let mut space = match inherited.as_ref().and_then(|own| own.space_id.as_deref()) {
             Some(id) if space.is_none() => self.zeron.spaces().await?.into_iter().find(|s| s.id == id),
             _ => space,
         };
+        let mut worktree_spec = None;
+        if args.isolation == Some(Isolation::Worktree) {
+            anyhow::ensure!(
+                args.prompt.as_deref().map(str::trim).is_some_and(|prompt| !prompt.is_empty()),
+                "isolation \"worktree\" requires a prompt in the same create_chat or create_chats request"
+            );
+            anyhow::ensure!(
+                args.cwd.as_deref().map(str::trim).is_none_or(str::is_empty),
+                "isolation \"worktree\" cannot be combined with cwd: the worktree is created from the parent's checkout"
+            );
+            anyhow::ensure!(
+                args.branch.as_deref().map(str::trim).is_none_or(str::is_empty),
+                "isolation \"worktree\" cannot be combined with branch: the new worktree's branch is generated"
+            );
+            anyhow::ensure!(
+                kind == ChatKind::Subagent,
+                "isolation \"worktree\" is only meaningful for kind subagent"
+            );
+            anyhow::ensure!(
+                !args.cloud,
+                "isolation \"worktree\" cannot be combined with cloud"
+            );
+            let parent = parent_chat
+                .as_ref()
+                .context("isolation \"worktree\" needs a parent chat")?;
+            anyhow::ensure!(
+                parent.device_id == device_id,
+                "isolation \"worktree\" only works on the parent chat's device"
+            );
+            let spaces = self.zeron.spaces().await?;
+            let parent_space = parent
+                .space_id
+                .as_deref()
+                .and_then(|id| spaces.iter().find(|s| s.id == id))
+                .context("isolation \"worktree\" needs the parent's project; projectless chats only run shared")?;
+            if let Some(space) = &space {
+                anyhow::ensure!(
+                    space.id == parent_space.id,
+                    "isolation \"worktree\" uses the parent's project; omit project or pass that project"
+                );
+            } else {
+                space = Some(parent_space.clone());
+            }
+            let cwd = parent
+                .cwd
+                .clone()
+                .filter(|cwd| !zeron_proto::projectless::is_projectless_cwd(Some(cwd)))
+                .unwrap_or_else(|| parent_space.path.clone());
+            worktree_spec = Some(
+                parent_worktree_spec(&cwd, Some(parent_space.id.clone()))
+                    .await
+                    .context("can't prepare isolation \"worktree\"")?,
+            );
+        }
         let harnesses = self.zeron.harnesses_on(Some(&device_id)).await?;
         let harness = match args.harness.as_deref() {
             Some(raw) if args.cloud => {
@@ -1858,13 +2004,16 @@ impl Tools {
         {
             mutate["branch"] = json!(branch);
         }
-        let mut cwd = args
-            .cwd
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(str::to_owned)
-            .or_else(|| inherited.as_ref().and_then(|own| own.cwd.clone()));
+        let mut cwd = if worktree_spec.is_some() {
+            None
+        } else {
+            args.cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned)
+                .or_else(|| inherited.as_ref().and_then(|own| own.cwd.clone()))
+        };
         if space.is_none()
             && cwd.is_none()
             && !args.cloud
@@ -1966,8 +2115,17 @@ impl Tools {
             let message_id = uuid::Uuid::new_v4().to_string();
             let task =
                 Box::pin(self.delegate(&chat, &message_id, wait, args.wake, args.title.as_deref())).await?;
-            let delivered =
-                Box::pin(self.deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run", message_id)).await;
+            let delivered = Box::pin(self.deliver(
+                &chat,
+                space.as_ref(),
+                &harnesses,
+                None,
+                worktree_spec.clone(),
+                prompt,
+                "run",
+                message_id,
+            ))
+            .await;
             let delivered = self.sent_or_discard(task.as_ref(), delivered).await?;
             result["sent"] = delivered.receipt;
             if let Some(task) = &task {
@@ -2074,7 +2232,7 @@ impl Tools {
             None
         };
         let delivered = self
-            .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode, message_id)
+            .deliver(&chat, space, &harnesses, baseline.as_ref(), None, body, mode, message_id)
             .await;
         let delivered = self.sent_or_discard(task.as_ref(), delivered).await?;
         if child && task.is_none() {
@@ -2326,6 +2484,7 @@ impl Tools {
         space: Option<&Space>,
         harnesses: &[HarnessInfo],
         session: Option<&Session>,
+        worktree: Option<WorktreeSpec>,
         text: String,
         mode: &str,
         new_message_id: String,
@@ -2379,7 +2538,7 @@ impl Tools {
                     zeron_mcp_only: false,
                     resume: None,
                     attachments: Vec::new(),
-                    worktree: None,
+                    worktree,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
                     system_instructions: None,
@@ -2599,6 +2758,8 @@ mod tests {
         beta_remote: bool,
         remote_dark: bool,
         extra_chats: Vec<Value>,
+        created_chats: Mutex<Vec<Value>>,
+        space_path: Option<String>,
         catalog_error: Option<&'static str>,
         reads: Mutex<Vec<(String, Value)>>,
         stats: Option<Value>,
@@ -2643,7 +2804,7 @@ mod tests {
                     "lastSeenAt": null
                 }, {"id": "dev-remote", "name": "Worker", "platform": "linux", "lastSeenAt": null}])),
                 methods::WATCH_SPACES => stream(json!([{
-                    "id": "space-1", "deviceId": "dev-local", "path": "/repo/comet",
+                    "id": "space-1", "deviceId": "dev-local", "path": self.space_path.as_deref().unwrap_or("/repo/comet"),
                     "gitDetected": true, "createdAt": "2026-09-01T00:00:00Z"
                 }, {
                     "id": "space-remote", "deviceId": "dev-remote", "path": "/repo/comet",
@@ -2683,6 +2844,10 @@ mod tests {
                         .as_array_mut()
                         .unwrap()
                         .extend(self.extra_chats.clone());
+                    chats
+                        .as_array_mut()
+                        .unwrap()
+                        .extend(self.created_chats.lock().unwrap().iter().cloned());
                     stream(chats)
                 }
                 methods::LIST_AGENT_ACCOUNTS if remote && self.remote_accounts.is_some() => {
@@ -2760,10 +2925,21 @@ mod tests {
                     let cloud_create = method == methods::MUTATE
                         && params["op"] == "createChat"
                         && params["cloud"] == true;
+                    let created_chat = (method == methods::MUTATE && params["op"] == "createChat").then(|| {
+                        json!({
+                            "id": params["chatId"], "deviceId": params["deviceId"],
+                            "archived": false, "spaceId": params.get("spaceId").cloned().unwrap_or(Value::Null),
+                            "parentChatId": params.get("parentChatId").cloned().unwrap_or(Value::Null),
+                            "config": params["config"], "createdAt": "2026-09-01T00:00:00Z",
+                        })
+                    });
                     self.writes
                         .lock()
                         .unwrap()
                         .push((method.to_owned(), params));
+                    if let Some(chat) = created_chat {
+                        self.created_chats.lock().unwrap().push(chat);
+                    }
                     if cloud_create {
                         return Ok(RpcReply::Value(json!({
                             "ok": true, "deviceId": "cloud-child", "cwd": "/home/user/app",
@@ -2791,6 +2967,82 @@ mod tests {
     fn tools(world: Arc<World>, origin: Origin) -> Tools {
         let client = memory_client(world);
         Tools::new(Arc::new(Zeron::with_client(client, origin)))
+    }
+
+    fn git(cwd: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    fn git_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init",
+            ],
+        );
+        (tmp, repo)
+    }
+
+    static HOME_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ControlledHome {
+        home: Option<std::ffi::OsString>,
+        userprofile: Option<std::ffi::OsString>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ControlledHome {
+        async fn set(path: &std::path::Path) -> Self {
+            let lock = HOME_ENV_LOCK.lock().await;
+            let home = std::env::var_os("HOME");
+            let userprofile = std::env::var_os("USERPROFILE");
+            unsafe {
+                std::env::set_var("HOME", path);
+                std::env::set_var("USERPROFILE", path);
+            }
+            Self { home, userprofile, _lock: lock }
+        }
+    }
+
+    impl Drop for ControlledHome {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.home {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+                match &self.userprofile {
+                    Some(value) => std::env::set_var("USERPROFILE", value),
+                    None => std::env::remove_var("USERPROFILE"),
+                }
+            }
+        }
+    }
+
+    fn world_with_parent(repo: &std::path::Path, cwd: &std::path::Path) -> Arc<World> {
+        Arc::new(World {
+            space_path: Some(repo.to_string_lossy().into_owned()),
+            extra_chats: vec![json!({
+                "id": "chat-tree-7", "deviceId": "dev-local", "title": "Tree", "archived": false,
+                "spaceId": "space-1", "cwd": cwd.to_string_lossy(), "createdAt": "2026-09-01T00:00:00Z",
+                "config": { "harness": "claude-code", "model": null, "reasoning": null, "sandbox": "workspace-write" },
+            })],
+            ..Default::default()
+        })
     }
 
     #[tokio::test]
@@ -3153,6 +3405,7 @@ mod tests {
                 None,
                 &[],
                 Some(&session),
+                None,
                 "follow up".into(),
                 "auto",
                 "m1".into(),
@@ -3279,6 +3532,10 @@ mod tests {
         assert_eq!(registered["mode"], "async");
         assert_eq!(registered["completionWake"], "settledOnly");
         assert_eq!(registered["messageId"], sent["command"]["messageId"]);
+        assert!(
+            sent["command"]["request"].get("worktree").is_none(),
+            "shared isolation sends no worktree spec"
+        );
     }
 
     #[tokio::test]
@@ -3314,6 +3571,281 @@ mod tests {
         assert!(remote.get("spaceId").is_none() && remote["cwd"] != "/repo/comet-worktree", "{remote}");
         let alone = made(json!({ "title": "x", "kind": "chat" })).await;
         assert!(alone.get("spaceId").is_none(), "{alone}");
+    }
+
+    #[tokio::test]
+    async fn worktree_isolation_bases_a_fresh_worktree_on_the_parent_checkout() {
+        let (_tmp, repo) = git_repo();
+        let linked = repo.parent().unwrap().join("linked");
+        let linked_arg = linked.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-b", "feature/parent", &linked_arg, "main"]);
+        let world = world_with_parent(&repo, &linked);
+        let tools = parent_tools(&world, "chat-tree-7");
+
+        let made = tools
+            .call("create_chat", json!({ "prompt": "do it", "isolation": "worktree" }))
+            .await
+            .unwrap();
+        let chat_id = made["chatId"].as_str().unwrap();
+        let writes = world.writes.lock().unwrap();
+        let create = writes
+            .iter()
+            .find(|(m, p)| m == methods::MUTATE && p["op"] == "createChat" && p["chatId"] == chat_id)
+            .map(|(_, p)| p)
+            .expect("createChat");
+        assert!(create.get("cwd").is_none(), "the child must not inherit the parent's linked worktree");
+        let run = writes
+            .iter()
+            .find(|(m, p)| m == methods::QUEUE_COMMAND && p["chatId"] == chat_id)
+            .map(|(_, p)| p)
+            .expect("first run");
+        assert_eq!(run["command"]["kind"], "run");
+        let spec = &run["command"]["request"]["worktree"];
+        let expected_repo = std::fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+        assert_eq!(spec["repoPath"].as_str(), Some(expected_repo.as_str()));
+        assert_eq!(spec["base"], "feature/parent");
+        assert_eq!(spec["spaceId"], "space-1");
+    }
+
+    #[tokio::test]
+    async fn a_detached_parent_bases_the_worktree_on_its_commit() {
+        let (_tmp, repo) = git_repo();
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "--detach", "HEAD"]);
+        let spec = parent_worktree_spec(&repo.to_string_lossy(), None).await.unwrap();
+        assert_eq!(spec.base, head);
+    }
+
+    #[tokio::test]
+    async fn worktree_repo_root_comes_from_git_worktree_list_with_a_separate_git_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let checkout = tmp.path().join("checkout");
+        let metadata = tmp.path().join("metadata");
+        std::fs::create_dir(&metadata).unwrap();
+        let git_dir = metadata.join("repo.git");
+        git(
+            tmp.path(),
+            &[
+                "init",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &git_dir.to_string_lossy(),
+                &checkout.to_string_lossy(),
+            ],
+        );
+        git(
+            &checkout,
+            &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init",
+            ],
+        );
+        let spec = parent_worktree_spec(&checkout.to_string_lossy(), None).await.unwrap();
+        let expected = std::fs::canonicalize(&git_dir).unwrap().to_string_lossy().into_owned();
+        assert_eq!(spec.repo_path, expected);
+        assert_ne!(spec.repo_path, std::fs::canonicalize(&metadata).unwrap().to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn worktree_repo_root_comes_from_git_worktree_list_in_a_submodule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub_source = tmp.path().join("sub-source");
+        let super_repo = tmp.path().join("super");
+        std::fs::create_dir(&sub_source).unwrap();
+        std::fs::create_dir(&super_repo).unwrap();
+        git(&sub_source, &["init", "-b", "main"]);
+        git(
+            &sub_source,
+            &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "sub",
+            ],
+        );
+        git(&super_repo, &["init", "-b", "main"]);
+        git(
+            &super_repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                &sub_source.to_string_lossy(),
+                "sub",
+            ],
+        );
+        let module = super_repo.join("sub");
+        let spec = parent_worktree_spec(&module.to_string_lossy(), None).await.unwrap();
+        let expected = std::fs::canonicalize(super_repo.join(".git/modules/sub"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(spec.repo_path, expected);
+    }
+
+    #[tokio::test]
+    async fn worktree_repo_root_is_the_bare_dir_for_a_bare_backed_worktree() {
+        let (tmp, repo) = git_repo();
+        let bare = tmp.path().join("bare.git");
+        git(tmp.path(), &["clone", "--bare", &repo.to_string_lossy(), &bare.to_string_lossy()]);
+        let linked = tmp.path().join("bare-backed");
+        git(
+            &bare,
+            &["worktree", "add", "-b", "feature/bare", &linked.to_string_lossy(), "main"],
+        );
+        let spec = parent_worktree_spec(&linked.to_string_lossy(), None).await.unwrap();
+        let expected = std::fs::canonicalize(&bare).unwrap().to_string_lossy().into_owned();
+        assert_eq!(spec.repo_path, expected);
+        assert_eq!(spec.base, "feature/bare");
+    }
+
+    #[tokio::test]
+    async fn worktree_isolation_expands_a_home_relative_parent_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "init",
+            ],
+        );
+        let _controlled = ControlledHome::set(home.path()).await;
+        let world = world_with_parent(&repo, std::path::Path::new("~/repo"));
+        let made = parent_tools(&world, "chat-tree-7")
+            .call("create_chat", json!({ "prompt": "do it", "isolation": "worktree" }))
+            .await
+            .unwrap();
+        let chat_id = made["chatId"].as_str().unwrap();
+        let writes = world.writes.lock().unwrap();
+        let run = writes
+            .iter()
+            .find(|(m, p)| m == methods::QUEUE_COMMAND && p["chatId"] == chat_id)
+            .map(|(_, p)| p)
+            .expect("first run");
+        let expected = std::fs::canonicalize(&repo).unwrap().to_string_lossy().into_owned();
+        assert_eq!(run["command"]["request"]["worktree"]["repoPath"], expected);
+    }
+
+    #[tokio::test]
+    async fn worktree_preparation_reports_a_git_spawn_failure_as_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing");
+        let error = parent_worktree_spec(&missing.to_string_lossy(), None).await.unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("failed to start"), "{rendered}");
+        assert!(!rendered.contains("not a git repository"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn worktree_isolation_requires_a_prompt_in_the_same_request() {
+        let (_tmp, repo) = git_repo();
+        let world = world_with_parent(&repo, &repo);
+        let tools = parent_tools(&world, "chat-tree-7");
+        for args in [
+            json!({ "isolation": "worktree" }),
+            json!({ "isolation": "worktree", "prompt": "  " }),
+        ] {
+            let error = tools.call("create_chat", args).await.unwrap_err();
+            assert!(error.contains("requires a prompt"), "{error}");
+        }
+        assert!(world.writes.lock().unwrap().is_empty(), "no chat is created");
+
+        let made = tools
+            .call(
+                "create_chats",
+                json!({ "requests": [
+                    { "title": "isolated", "isolation": "worktree" },
+                    { "title": "shared", "prompt": "shared work" },
+                ] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(made["results"][0]["isError"], true);
+        assert!(
+            made["results"][0]["error"].as_str().unwrap().contains("requires a prompt"),
+            "{made}"
+        );
+        assert_eq!(made["results"][1]["isError"], false, "{made}");
+    }
+
+    #[tokio::test]
+    async fn create_chats_carries_isolation_per_request() {
+        let (_tmp, repo) = git_repo();
+        let world = world_with_parent(&repo, &repo);
+        let tools = parent_tools(&world, "chat-tree-7");
+        let made = tools
+            .call(
+                "create_chats",
+                json!({ "requests": [
+                    { "title": "shared", "prompt": "shared work" },
+                    { "title": "isolated", "prompt": "isolated work", "isolation": "worktree" },
+                ] }),
+            )
+            .await
+            .unwrap();
+        assert!(made["results"].as_array().unwrap().iter().all(|r| r["isError"] == false), "{made}");
+        let writes = world.writes.lock().unwrap();
+        let request = |prompt: &str| {
+            writes
+                .iter()
+                .find(|(m, p)| {
+                    m == methods::QUEUE_COMMAND && p["command"]["request"]["prompt"] == prompt
+                })
+                .map(|(_, p)| p["command"]["request"].clone())
+                .unwrap_or_else(|| panic!("run for {prompt}"))
+        };
+        assert!(request("shared work").get("worktree").is_none());
+        assert_eq!(request("isolated work")["worktree"]["base"], "main");
+    }
+
+    #[tokio::test]
+    async fn worktree_isolation_refuses_foreign_cwd_side_cloud_and_projectless_parents() {
+        let (_tmp, repo) = git_repo();
+        let world = world_with_parent(&repo, &repo);
+        let tools = parent_tools(&world, "chat-tree-7");
+        for (args, expected) in [
+            (json!({ "isolation": "worktree", "prompt": "go", "branch": "chosen" }), "cannot be combined with branch"),
+            (json!({ "isolation": "worktree", "prompt": "go", "cwd": repo.to_string_lossy() }), "cannot be combined with cwd"),
+            (json!({ "isolation": "worktree", "prompt": "go", "kind": "side" }), "only meaningful for kind subagent"),
+            (json!({ "isolation": "worktree", "prompt": "go", "cloud": true }), "cannot be combined with cloud"),
+            (json!({ "isolation": "worktree", "prompt": "go", "device": "dev-remote" }), "parent chat's device"),
+        ] {
+            let error = tools.call("create_chat", args).await.unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        let error = tools
+            .call("create_chat", json!({ "isolation": "detach" }))
+            .await
+            .unwrap_err();
+        assert!(error.contains("unknown variant"), "{error}");
+
+        let projectless = Arc::new(World {
+            extra_chats: vec![json!({
+                "id": "chat-tree-7", "deviceId": "dev-local", "title": "Tree", "archived": false,
+                "cwd": repo.to_string_lossy(), "createdAt": "2026-09-01T00:00:00Z",
+                "config": { "harness": "claude-code", "model": null, "reasoning": null, "sandbox": "workspace-write" },
+            })],
+            ..Default::default()
+        });
+        let error = parent_tools(&projectless, "chat-tree-7")
+            .call("create_chat", json!({ "isolation": "worktree", "prompt": "go" }))
+            .await
+            .unwrap_err();
+        assert!(error.contains("needs the parent's project"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn worktree_isolation_says_when_the_parent_checkout_is_not_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let world = world_with_parent(&plain, &plain);
+        let error = parent_tools(&world, "chat-tree-7")
+            .call("create_chat", json!({ "isolation": "worktree", "prompt": "go" }))
+            .await
+            .unwrap_err();
+        assert!(error.contains("not a git repository"), "{error}");
+        assert!(world.writes.lock().unwrap().is_empty(), "no chat is created");
     }
 
     #[tokio::test]

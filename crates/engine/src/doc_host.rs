@@ -4922,6 +4922,26 @@ impl DocHost {
         }
     }
 
+    fn queued_send_error_is_permanent(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        item: &QueuedMessage,
+        was_paused: bool,
+        err: &EngineError,
+    ) -> bool {
+        if matches!(err, EngineError::RunRefused(_))
+            && self.record_queued_row_rejection(handle, item, &err.to_string())
+        {
+            return true;
+        }
+        if was_paused {
+            handle.queue_paused.store(true, Ordering::Release);
+        }
+        let _ = handle.doc.insert_queued(0, item);
+        handle.publish_queue();
+        false
+    }
+
     pub async fn send_queued_now(&self, chat_id: &str, id: &str) -> Result<bool, EngineError> {
         if !self.is_host(chat_id) {
             return Err(EngineError::Other(format!(
@@ -4953,11 +4973,7 @@ impl DocHost {
             .dispatch_queued(&handle, &item, QueueSend::Interrupt)
             .await
         {
-            if was_paused {
-                handle.queue_paused.store(true, Ordering::Release);
-            }
-            let _ = handle.doc.insert_queued(0, &item);
-            handle.publish_queue();
+            self.queued_send_error_is_permanent(&handle, &item, was_paused, &err);
             return Err(err);
         }
         Ok(true)
@@ -5013,11 +5029,7 @@ impl DocHost {
         let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
         handle.publish_queue();
         if let Err(err) = self.dispatch_queued(&handle, &item, QueueSend::Steer).await {
-            if was_paused {
-                handle.queue_paused.store(true, Ordering::Release);
-            }
-            let _ = handle.doc.insert_queued(0, &item);
-            handle.publish_queue();
+            self.queued_send_error_is_permanent(&handle, &item, was_paused, &err);
             return Err(err);
         }
         Ok(true)
@@ -5106,9 +5118,9 @@ impl DocHost {
             handle.publish_queue();
             if let Err(err) = self.dispatch_queued(handle, &item, send).await {
                 tracing::warn!(chat = %handle.chat_id, error = %err, "queued send failed");
-                handle.queue_paused.store(true, Ordering::Release);
-                let _ = handle.doc.insert_queued(0, &item);
-                handle.publish_queue();
+                if self.queued_send_error_is_permanent(handle, &item, true, &err) {
+                    continue;
+                }
                 return;
             }
         }
@@ -6211,6 +6223,89 @@ impl DocHost {
         request.harness.unwrap_or_else(|| self.harness_for(chat_id))
     }
 
+    fn scratch_root(&self) -> std::path::PathBuf {
+        self.inner
+            .repos
+            .get()
+            .map(|repos| repos.scratch_root())
+            .unwrap_or_else(|| crate::repos::home_dir().join(".zeron").join("scratch"))
+    }
+
+    fn delegated_run_refusal(
+        &self,
+        space: Option<&zeron_proto::Space>,
+        worktree: bool,
+    ) -> EngineError {
+        let alternatives = crate::workspace_host::DELEGATED_CWD_ALTERNATIVES;
+        let message = match (space, worktree) {
+            (None, true) => format!(
+                "A projectless delegated child can't run in a worktree; {alternatives}"
+            ),
+            (None, false) => format!(
+                "A projectless delegated child's cwd must be its scratch folder; {alternatives}"
+            ),
+            (Some(space), true) => format!(
+                "A delegated child's worktree must belong to its project's repository ({}); {alternatives}",
+                space.path
+            ),
+            (Some(space), false)
+                if crate::workspace_host::git_common_dir(std::path::Path::new(&space.path))
+                    .is_some() =>
+            {
+                format!(
+                    "A delegated child's cwd must be its project's checkout or a worktree of the same repository; {alternatives}"
+                )
+            }
+            (Some(_), false) => format!(
+                "A delegated child's cwd must be exactly its project's folder because that folder is not a git repository; {alternatives}"
+            ),
+        };
+        EngineError::RunRefused(message)
+    }
+
+    fn validate_delegated_run(
+        &self,
+        chat_id: &str,
+        request: &zeron_proto::RunRequest,
+    ) -> Result<(), EngineError> {
+        let Some(workspace) = self.workspace() else {
+            return Ok(());
+        };
+        let Ok(Some(chat)) = workspace.chat(chat_id) else {
+            return Ok(());
+        };
+        if chat.parent_chat_id.is_none()
+            || chat.child_kind != Some(zeron_proto::ChildKind::Subagent)
+        {
+            return Ok(());
+        }
+        let space = match chat.space_id.as_deref() {
+            Some(space_id) => Some(workspace.space(space_id)?.ok_or_else(|| {
+                EngineError::RunRefused(format!(
+                    "A delegated child's project {space_id} is unavailable on this device"
+                ))
+            })?),
+            None => None,
+        };
+        if !crate::workspace_host::delegated_child_cwd_allowed(
+            &request.cwd,
+            space.as_ref(),
+            chat.cwd.as_deref(),
+            &self.scratch_root(),
+        ) {
+            return Err(self.delegated_run_refusal(space.as_ref(), false));
+        }
+        if let Some(spec) = &request.worktree
+            && !crate::workspace_host::delegated_child_repo_allowed(
+                &spec.repo_path,
+                space.as_ref(),
+            )
+        {
+            return Err(self.delegated_run_refusal(space.as_ref(), true));
+        }
+        Ok(())
+    }
+
     pub async fn drain_commands(&self, handle: &Arc<ChatDocHandle>) {
         self.drain_command_kind(handle, false).await;
     }
@@ -6591,10 +6686,20 @@ impl DocHost {
                 request.code_mode = false;
                 request.zeron_mcp_only = false;
                 self.resolve_request_attachments(&mut request);
+                if let Some(ws) = self.workspace()
+                    && zeron_proto::projectless::is_home_cwd(&request.cwd)
+                    && let Ok(Some(chat)) = ws.chat(chat_id)
+                    && let Some(cwd) = chat.cwd.filter(|cwd| {
+                        chat.space_id.is_none() && zeron_proto::projectless::is_scratch_cwd(cwd)
+                    })
+                {
+                    request.cwd = cwd;
+                }
+                self.validate_delegated_run(chat_id, &request)?;
                 let worktree_spec = request.worktree.take();
                 let fresh_worktree = match &worktree_spec {
                     Some(spec) => {
-                        let (cwd, fresh) = self.materialize_worktree(chat_id, &spec).await?;
+                        let (cwd, fresh) = self.materialize_worktree(chat_id, spec).await?;
                         request.cwd = cwd;
                         fresh
                     }
@@ -6955,6 +7060,7 @@ impl DocHost {
         request: zeron_proto::RunRequest,
         message_id: Option<String>,
     ) -> Result<String, EngineError> {
+        self.validate_delegated_run(chat_id, &request)?;
         if self.workspace().is_some() {
             let host = self.clone();
             let chat_id = chat_id.to_owned();
@@ -6979,15 +7085,27 @@ impl DocHost {
         chat_id: &str,
         spec: &zeron_proto::WorktreeSpec,
     ) -> Result<(String, Option<zeron_proto::Worktree>), EngineError> {
+        let spec_path = std::path::Path::new(&spec.repo_path);
+        let repo_path = crate::workspace_host::linked_worktree_root(spec_path)
+            .unwrap_or_else(|| spec.repo_path.clone());
         if let Some(ws) = self.workspace()
             && let Ok(Some(chat)) = ws.chat(chat_id)
             && let Some(cwd) = chat.cwd
-            && crate::workspace_host::linked_worktree_root(std::path::Path::new(&cwd)).is_some_and(
-                |root| same_file::is_same_file(&root, &spec.repo_path).unwrap_or(false),
-            )
         {
-            tracing::info!(chat = %chat_id, cwd = %cwd, "worktree spec: reusing the chat's existing worktree");
-            return Ok((cwd, None));
+            let inherited_space_path = chat.space_id.as_deref()
+                .and_then(|space_id| ws.space(space_id).ok().flatten())
+                .is_some_and(|space| {
+                    same_file::is_same_file(&cwd, &space.path).unwrap_or(false)
+                });
+            if !inherited_space_path
+                && crate::workspace_host::linked_worktree_root(std::path::Path::new(&cwd))
+                    .is_some_and(|root| {
+                        same_file::is_same_file(&root, &repo_path).unwrap_or(false)
+                    })
+            {
+                tracing::info!(chat = %chat_id, cwd = %cwd, "worktree spec: reusing the chat's existing worktree");
+                return Ok((cwd, None));
+            }
         }
         let repos = self
             .inner
@@ -6995,7 +7113,7 @@ impl DocHost {
             .get()
             .ok_or_else(|| EngineError::Other("repos engine not wired".into()))?;
         let worktree = repos
-            .create_worktree(std::path::Path::new(&spec.repo_path), &spec.base)
+            .create_worktree(std::path::Path::new(&repo_path), &spec.base)
             .await?;
         tracing::info!(
             chat = %chat_id,
