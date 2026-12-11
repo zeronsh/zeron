@@ -6995,6 +6995,15 @@ fn ask_value(part: &Json, answered: usize) -> Option<Value> {
     ]))
 }
 
+/// When the chat's host last finished a turn without it being interrupted,
+/// from the sessions list. That list reaches this device before the chat's
+/// own rows catch up, so a reply still streaming here from before then is
+/// only behind, not interrupted.
+fn turn_done(session: &Json) -> Option<i64> {
+    let outcome = &session["lastTurnOutcome"];
+    (outcome["status"].as_str() == Some("completed")).then(|| seconds(&outcome["finishedAt"])).flatten()
+}
+
 fn chat_offline(no_connection: bool, unreachable: bool) -> bool {
     no_connection && unreachable
 }
@@ -7090,6 +7099,9 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     ];
     if let Some(branch) = chat["branch"].as_str() {
         fields.push(("branch", Value::from(branch)));
+    }
+    if let Some(at) = turn_done(&session) {
+        fields.push(("turn_done", Value::Num(at as f64)));
     }
     Value::record(fields)
 }
@@ -10086,6 +10098,26 @@ mod tests {
         assert_eq!(state(&chats, &open), "missing");
         chats.chats.borrow_mut().insert("c".into(), json!({ "id": "c", "config": {} }));
         assert_eq!(state(&chats, &open), "ready");
+    }
+
+    #[test]
+    fn a_turn_its_host_finished_is_told_before_the_chats_rows_catch_up() {
+        use super::{Chats, Open, session_value};
+        use serde_json::json;
+        use zgx_script::Value;
+        let chats = Chats::default();
+        let open = Open { id: "c".into(), heard: true, ..Open::default() };
+        let done = |outcome: serde_json::Value| {
+            chats.sessions.borrow_mut().insert(
+                "c".into(),
+                json!({ "chatId": "c", "status": "idle", "updatedAt": "2026-12-11T15:36:00Z", "lastTurnOutcome": outcome }),
+            );
+            session_value(&chats, &open, false).field("turn_done").cloned()
+        };
+        assert_eq!(done(json!({ "status": "completed", "finishedAt": "2026-12-11T15:35:58Z" })), Some(Value::Num(1_797_003_358.)));
+        assert_eq!(done(json!({ "status": "interrupted", "finishedAt": "2026-12-11T15:35:58Z" })), None);
+        assert_eq!(done(json!({ "status": "errored", "finishedAt": "2026-12-11T15:35:58Z" })), None);
+        assert_eq!(done(serde_json::Value::Null), None);
     }
 
     #[test]

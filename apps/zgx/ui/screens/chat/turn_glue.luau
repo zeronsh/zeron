@@ -76,6 +76,7 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 			setup = type(m.id) == "string" and string.sub(m.id, -12) == ".cloud-setup",
 			host_unreachable = unreachable,
 			host = host,
+			done = s.turn_done,
 		}
 		local said = TurnState.of(turn)
 		if type(m.id) == "string" then
