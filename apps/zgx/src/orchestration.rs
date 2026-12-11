@@ -545,6 +545,10 @@ fn defer_params(args: &Value) -> Result<Json, String> {
 const PERSON_OPS: &[&str] = &[
     "createOrchestrator",
     "promoteChat",
+    // (A chat orchestrating, with its limits; standing down, a normal chat
+    // again.)
+    "orchestrateChat",
+    "standDown",
     // (A chat made a bot; a bot given a crew, or its crew taken away.)
     "makeBot",
     "giveCrew",
