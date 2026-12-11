@@ -954,3 +954,47 @@ async fn the_idle_stop_never_ends_a_new_chat_being_written_and_always_ends_one_l
     assert_eq!(rig.ledger.warm_ended.lock().unwrap().len(), 2);
     rig.core.sessions.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_side_chat_is_told_which_chat_it_sits_beside() {
+    let rig = rig(true);
+    rig.core
+        .sessions
+        .serve_mcp_endpoint(rig.core.rpc_service())
+        .await
+        .unwrap();
+    let device = rig.core.device_id.clone();
+    for (chat, parent) in [("main-chat", None), ("side-chat", Some("main-chat"))] {
+        rig.core
+            .workspace
+            .create_chat_with_parent(
+                chat,
+                None,
+                Some(&device),
+                None,
+                Some("/tmp".into()),
+                parent.map(str::to_owned),
+            )
+            .unwrap();
+    }
+    for (n, chat) in ["main-chat", "side-chat"].into_iter().enumerate() {
+        rig.core
+            .sessions
+            .dispatch(chat, HarnessId::Mock, request("hello"), None)
+            .await
+            .unwrap();
+        wait_for(
+            || rig.ledger.instructions.lock().unwrap().len() > n,
+            "the run to start",
+        )
+        .await;
+    }
+    let instructions = rig.ledger.instructions.lock().unwrap().clone();
+    let main = instructions[0].clone().expect("main chat instructions");
+    let side = instructions[1].clone().expect("side chat instructions");
+    assert!(!main.contains("side chat"), "{main}");
+    assert!(side.contains("This is a side chat"), "{side}");
+    assert!(side.contains("`main-chat`"), "{side}");
+    assert!(side.contains("read_chat"), "{side}");
+}

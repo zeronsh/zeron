@@ -3492,6 +3492,14 @@ impl Inner {
         }
     }
 
+    pub(super) fn side_of(&self, chat_id: &str) -> Option<String> {
+        let chat = self.workspace()?.chat(chat_id).ok().flatten()?;
+        if chat.child_kind == Some(zeron_proto::ChildKind::Subagent) {
+            return None;
+        }
+        chat.parent_chat_id
+    }
+
     async fn ipc_port_ready(&self, limit: std::time::Duration) {
         let deadline = tokio::time::Instant::now() + limit;
         loop {
@@ -3584,11 +3592,13 @@ impl Inner {
         };
         let allow_external_pool_calls = Self::allows_external_pool_calls_for(mode, access);
         let delegation = self.delegation(chat_id);
+        let side_of = self.side_of(chat_id);
         let external_servers = self.external_server_names();
         Some(zeron_mcp::cli_instructions(
             waits,
             side_chats_only,
             delegation,
+            side_of.as_deref(),
             &external_servers,
             sandboxed_bridge,
             allow_external_pool_calls,
@@ -3683,6 +3693,7 @@ impl Inner {
                     side_chats_only,
                     waits_on_background: waits,
                     delegation,
+                    side_of: self.side_of(chat_id),
                     compact_bridge: false,
                     access,
                     cwd: cwd.clone(),
@@ -3777,6 +3788,10 @@ impl Inner {
                 value.to_owned(),
             );
         }
+        let side_of = self.side_of(chat_id);
+        if let Some(parent) = &side_of {
+            env.insert(zeron_proto::McpServer::SIDE_OF_ENV.to_owned(), parent.clone());
+        }
         let endpoint = lock(&self.mcp_endpoint).clone();
         if let Some(endpoint) = endpoint {
             let origin = zeron_mcp::Origin {
@@ -3785,6 +3800,7 @@ impl Inner {
                 side_chats_only,
                 waits_on_background: waits,
                 delegation,
+                side_of,
                 compact_bridge,
                 access,
                 cwd,
@@ -5986,6 +6002,8 @@ async fn drive_run(
             Some("native subagents switched")
         } else if taken.parked.delegation != inner.delegation(&chat_id) {
             Some("background delegation switched")
+        } else if taken.parked.side_of != inner.side_of(&chat_id) {
+            Some("side chat parent changed")
         } else if taken.parked.code_mode != code_mode {
             Some("code mode switched")
         } else if taken.parked.zeron_mcp_only != zeron_mcp_only {

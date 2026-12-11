@@ -43,10 +43,20 @@ const SIDE_CHATS_ONLY: &str = "\n\n\
 Your own subagent tools are turned off in Zeron's settings: where you would start a \
 subagent, delegate through Zeron chats instead, with `create_chats` (or `create_chat`).";
 
+fn side_chat_note(parent: &str) -> String {
+    format!(
+        "This is a side chat: the person opened it beside chat `{parent}`, usually to ask about or work on \
+         what is happening there. When a request leans on context you don't have (\"this\", \"the bug\", \"what \
+         you just did\"), read that chat with Zeron's `read_chat` tool (`{{\"chat\":\"{parent}\"}}`) before \
+         answering or asking them to repeat it."
+    )
+}
+
 pub fn cli_instructions(
     waits: bool,
     side_chats_only: bool,
     delegation: crate::Delegation,
+    side_of: Option<&str>,
     external_servers: &[String],
     sandboxed_bridge: bool,
     allow_external_pool_calls: bool,
@@ -103,6 +113,10 @@ pub fn cli_instructions(
             out.push_str(DELEGATE);
         }
     }
+    if let Some(parent) = side_of {
+        out.push_str("\n\n");
+        out.push_str(&side_chat_note(parent));
+    }
     if waits {
         out.push_str("\n\nBefore ending a turn while background work you'll come back to is still running (tests, a build, a long check), call `wait_on_background` with its task id");
         if sandboxed_bridge {
@@ -122,6 +136,7 @@ pub(crate) fn instructions_for_mode(
     waits: bool,
     side_chats_only: bool,
     delegation: crate::Delegation,
+    side_of: Option<&str>,
     external_servers: &[String],
     compact_bridge: bool,
     allow_external_pool_calls: bool,
@@ -131,15 +146,16 @@ pub(crate) fn instructions_for_mode(
             waits,
             side_chats_only,
             delegation,
+            side_of,
             external_servers,
             true,
             allow_external_pool_calls,
         )
         .into()
     } else if allow_external_pool_calls {
-        instructions(waits, side_chats_only, delegation, external_servers)
+        instructions(waits, side_chats_only, delegation, side_of, external_servers)
     } else {
-        instructions(waits, side_chats_only, delegation, &[])
+        instructions(waits, side_chats_only, delegation, side_of, &[])
     }
 }
 
@@ -147,6 +163,7 @@ pub(crate) fn instructions(
     waits: bool,
     side_chats_only: bool,
     delegation: crate::Delegation,
+    side_of: Option<&str>,
     external_servers: &[String],
 ) -> std::borrow::Cow<'static, str> {
     let parallel = match delegation {
@@ -157,10 +174,14 @@ pub(crate) fn instructions(
     if !waits
         && !side_chats_only
         && delegation == crate::Delegation::Off
+        && side_of.is_none()
         && external_servers.is_empty()
     {
         return INSTRUCTIONS.into();
     }
+    let side = side_of
+        .map(|parent| format!("\n\n{}", side_chat_note(parent)))
+        .unwrap_or_default();
     let waits = if waits { WAITS_ON_BACKGROUND } else { "" };
     let side_chats = if side_chats_only { SIDE_CHATS_ONLY } else { "" };
     let external = if external_servers.is_empty() {
@@ -176,7 +197,7 @@ pub(crate) fn instructions(
         )
     };
     let base = INSTRUCTIONS.replace(PARALLEL, parallel);
-    format!("{base}{waits}{side_chats}{external}").into()
+    format!("{base}{side}{waits}{side_chats}{external}").into()
 }
 
 const PROGRESS_EVERY: Duration = Duration::from_secs(30);
@@ -396,6 +417,7 @@ pub(crate) async fn handle_request_with_context(
                         tools.waits_on_background(),
                         tools.side_chats_only(),
                         tools.delegation(),
+                        tools.side_of().as_deref(),
                         &tools.external_server_names(),
                         tools.is_compact_bridge(),
                         tools.allows_external_pool_calls(),
@@ -686,19 +708,34 @@ mod tests {
     }
 
     #[test]
+    fn a_side_chat_is_pointed_at_the_chat_it_sits_beside() {
+        for text in [
+            instructions(false, false, crate::Delegation::Off, Some("parent-1"), &[]).into_owned(),
+            cli_instructions(false, false, crate::Delegation::Off, Some("parent-1"), &[], false, true),
+            cli_instructions(false, false, crate::Delegation::Off, Some("parent-1"), &[], true, true),
+        ] {
+            assert!(text.contains("This is a side chat"), "{text}");
+            assert!(text.contains("beside chat `parent-1`"), "{text}");
+            assert!(text.contains(r#"`{"chat":"parent-1"}`"#), "{text}");
+        }
+        let plain = cli_instructions(false, false, crate::Delegation::Off, None, &[], false, true);
+        assert!(!plain.contains("side chat"), "{plain}");
+    }
+
+    #[test]
     fn side_chats_only_instructions_add_the_delegation_rule() {
-        assert_eq!(instructions(false, false, crate::Delegation::Off, &[]), INSTRUCTIONS);
-        let side_chats = instructions(false, true, crate::Delegation::Off, &[]);
+        assert_eq!(instructions(false, false, crate::Delegation::Off, None, &[]), INSTRUCTIONS);
+        let side_chats = instructions(false, true, crate::Delegation::Off, None, &[]);
         assert!(side_chats.starts_with(INSTRUCTIONS));
         assert!(side_chats.ends_with("with `create_chats` (or `create_chat`)."));
     }
 
     #[test]
     fn background_delegation_replaces_waiting_with_ending_the_turn() {
-        let parent = instructions(false, false, crate::Delegation::Parent, &[]);
+        let parent = instructions(false, false, crate::Delegation::Parent, None, &[]);
         assert!(!parent.contains(PARALLEL) && parent.contains(DELEGATES));
         assert!(parent.contains("show_image"), "the rest stands");
-        let child = instructions(true, false, crate::Delegation::Child, &[]);
+        let child = instructions(true, false, crate::Delegation::Child, None, &[]);
         assert!(child.contains(DELEGATE) && child.ends_with(WAITS_ON_BACKGROUND));
     }
 
@@ -767,13 +804,13 @@ mod tests {
     #[test]
     fn only_an_agent_offered_wait_on_background_is_told_when_to_use_it() {
         assert!(!INSTRUCTIONS.contains("wait_on_background"));
-        let waits = instructions(true, false, crate::Delegation::Off, &[]);
+        let waits = instructions(true, false, crate::Delegation::Off, None, &[]);
         assert!(waits.starts_with(INSTRUCTIONS));
         assert!(waits.contains("call `wait_on_background`"));
-        let both = instructions(true, true, crate::Delegation::Off, &[]);
+        let both = instructions(true, true, crate::Delegation::Off, None, &[]);
         assert!(both.contains("call `wait_on_background`"));
         assert!(both.ends_with("with `create_chats` (or `create_chat`)."));
-        let with_ext = instructions(false, false, crate::Delegation::Off, &["linear".into(), "slack".into()]);
+        let with_ext = instructions(false, false, crate::Delegation::Off, None, &["linear".into(), "slack".into()]);
         assert!(with_ext.contains("Connected external MCP servers: linear, slack."));
         assert!(with_ext.contains("zeron mcp tools"));
         assert!(with_ext.contains("mcp_tools"));

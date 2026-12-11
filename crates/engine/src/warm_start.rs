@@ -65,6 +65,7 @@ pub(super) struct Parked {
     pub(super) code_mode: bool,
     pub(super) zeron_mcp_only: bool,
     pub(super) delegation: zeron_mcp::Delegation,
+    pub(super) side_of: Option<String>,
     pub(super) extra_mcp_key: [u8; 32],
     pub(super) run_file: Option<std::path::PathBuf>,
     made_folder: Option<std::path::PathBuf>,
@@ -249,6 +250,7 @@ impl SessionsEngine {
             request.cwd = crate::repos::resolve_chat_cwd(&request.cwd, &scratch_root)?;
             let side_chats_only = self.inner.side_chats_only(chat_id, harness_id);
             let delegation = self.inner.delegation(chat_id);
+            let side_of = self.inner.side_of(chat_id);
             self.inner.refresh_mcp_servers_for_run().await;
             let setup = self.inner.build_zeron_tools(
                 chat_id,
@@ -333,6 +335,7 @@ impl SessionsEngine {
                 code_mode,
                 zeron_mcp_only,
                 delegation,
+                side_of,
                 extra_mcp_key,
                 run_file,
                 made_folder: made_folder.clone(),

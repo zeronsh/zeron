@@ -1103,6 +1103,11 @@ impl Tools {
         self.zeron.origin().side_chats_only
     }
 
+    pub fn side_of(&self) -> Option<String> {
+        let origin = self.zeron.origin();
+        origin.chat_id.as_ref().and(origin.side_of.clone())
+    }
+
     pub fn delegation(&self) -> Delegation {
         let origin = self.zeron.origin();
         match origin.chat_id {

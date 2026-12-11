@@ -27,6 +27,7 @@ pub struct Origin {
     pub side_chats_only: bool,
     pub waits_on_background: bool,
     pub delegation: Delegation,
+    pub side_of: Option<String>,
     pub compact_bridge: bool,
     pub access: zeron_proto::AccessMode,
     pub cwd: Option<String>,
@@ -41,6 +42,7 @@ impl Default for Origin {
             side_chats_only: false,
             waits_on_background: false,
             delegation: Delegation::Off,
+            side_of: None,
             compact_bridge: false,
             access: zeron_proto::AccessMode::FullAccess,
             cwd: None,
@@ -101,6 +103,7 @@ impl Origin {
             delegation: Delegation::from_env_value(
                 read(zeron_proto::McpServer::ASYNC_DELEGATION_ENV).as_deref(),
             ),
+            side_of: read(zeron_proto::McpServer::SIDE_OF_ENV),
             compact_bridge: false,
             access: zeron_proto::AccessMode::FullAccess,
             cwd: std::env::current_dir()
