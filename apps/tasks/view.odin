@@ -9,8 +9,9 @@ Task_View :: struct {
 	id:    zc.Id,
 	key:   u64,
 	title: ui.Str,
-	done:  ui.Bool,
-	mark:  ui.Int,
+	done:    ui.Bool,
+	present: ui.Bool,
+	timer:   ui.Timer,
 }
 
 views: map[zc.Id]^Task_View
@@ -19,7 +20,11 @@ shown_count: ui.Int
 shown_order: ui.Int
 open_count: ui.Int
 done_count: ui.Int
+progress: ui.Num
+progress_width: ui.Num
 nothing_shown: ui.Bool
+draft_empty: ui.Bool
+empty_title: ui.Str
 empty_text: ui.Str
 link: ui.Int
 link_text: ui.Str
@@ -34,32 +39,28 @@ list_key_of :: proc(id: zc.Id) -> u64 {
 	return key
 }
 
-mark_of :: proc(view: ^Task_View) -> int {
-	return int(Mark.Done) if ui.get(view.done) else int(Mark.Open)
-}
-
 view_of :: proc(id: zc.Id) -> ^Task_View {
 	if view, known := views[id]; known {
 		return view
 	}
 	view := new(Task_View)
-	view^ = {id = id, key = list_key_of(id), title = ui.state(""), done = ui.state(false)}
-	view.mark = ui.computed(mark_of, view)
+	view^ = {id = id, key = list_key_of(id), title = ui.state(""), done = ui.state(false), present = ui.state(false)}
+	view.timer = ui.after(ARRIVE_MS, arrive, view)
 	views[id] = view
 	return view
 }
 
-empty_of :: proc(status: zc.Answer_Status) -> string {
+empty_of :: proc(status: zc.Answer_Status) -> (title, text: string) {
 	switch status {
 	case .Loading, .Indexing:
-		return "Loading tasks"
+		return "Loading", "Reading this space's tasks"
 	case .Denied:
-		return "This device isn't admitted to the space yet"
+		return "Not admitted yet", "An admin of this space has to admit this device"
 	case .Faulty:
-		return "The space refused the question"
+		return "Something went wrong", "The space refused the question"
 	case .Stale, .Ready:
 	}
-	return "Nothing to do. Add a task above."
+	return "All clear", "Nothing to do. Add a task above."
 }
 
 show_snapshot :: proc(snapshot: ^Snapshot) {
@@ -94,7 +95,10 @@ apply_snapshot :: proc(snapshot: ^Snapshot) {
 	}
 	ui.set(open_count, len(snapshot.tasks) - done)
 	ui.set(done_count, done)
-	ui.set(empty_text, empty_of(snapshot.status))
+	ui.set(progress, f64(done) / f64(max(len(snapshot.tasks), 1)))
+	title, text := empty_of(snapshot.status)
+	ui.set(empty_title, title)
+	ui.set(empty_text, text)
 }
 
 show_link :: proc(up: bool) {
@@ -104,7 +108,7 @@ show_link :: proc(up: bool) {
 }
 
 apply_link :: proc(up: ^bool) {
-	ui.set(link, int(Link.Online) if up^ else int(Link.Offline))
+	ui.set(link, 1 if up^ else 0)
 	ui.set(link_text, "Online" if up^ else "Offline")
 }
 
@@ -119,6 +123,7 @@ show_failure :: proc(why: string) {
 }
 
 apply_failure :: proc(failure: ^Failure) {
+	ui.set(empty_title, "Couldn't start")
 	ui.set(empty_text, failure.why)
 }
 
@@ -133,11 +138,21 @@ add_draft :: proc() {
 	submit(ui.get(draft))
 }
 
-set_done :: proc(on: bool, view: ^Task_View) {
-	send(&node, Set_Done{id = view.id, done = on})
+toggle_done :: proc(view: ^Task_View) {
+	send(&node, Set_Done{id = view.id, done = !ui.get(view.done)})
+}
+
+arrive :: proc(view: ^Task_View) {
+	ui.set(view.present, true)
 }
 
 remove_task :: proc(view: ^Task_View) {
+	ui.set(view.present, false)
+	ui.stop(view.timer)
+	view.timer = ui.after(MOTION, depart, view)
+}
+
+depart :: proc(view: ^Task_View) {
 	send(&node, Remove_Task{id = view.id})
 }
 
@@ -148,21 +163,24 @@ task_key :: proc(r: ui.Row) -> u64 {
 
 task_row :: proc(r: ui.Row) -> ui.Node {
 	view := shown[r.index]
-	return ui.row({
-		ui.w_full(), ui.h_full(), ui.px(.Space_3), ui.gap(.Space_2), ui.items(.Center), ui.rounded(.MD),
+	return appear(view.present, ROW_HEIGHT, ui.row({
+		ui.w_full(), ui.h(ROW_HEIGHT), ui.shrink(0), ui.px(.Space_3), ui.gap(.Space_3), ui.items(.Center), ui.rounded(.MD),
 		ui.hover({ui.bg(tokens[.Wash])}),
-		ui.checkbox({ui.label(view.title), ui.value(view.done), ui.on_change(set_done, view)}),
-		ui.text({ui.grow(1), ui.truncate(), ui.variant(mark_style, view.mark), view.title}),
-		ui.button({
-			ui.variant(button_style, Button.Quiet), ui.w(28), ui.h(28), ui.px(0), ui.text_size(.LG),
-			ui.tooltip("Remove"), ui.on_click(remove_task, view), "×",
-		}),
-	})
+		check(view.done, view.title, ui.on_click(toggle_done, view)),
+		struck(view.title, view.done),
+		ui.button({ui.variant(button_style, Button.Icon), ui.aria_label("Remove"), ui.tooltip("Remove"), ui.on_click(remove_task, view), "×"}),
+	}))
 }
 
 empty_view :: proc() -> ui.Node {
 	return ui.column({
-		ui.w_full(), ui.py(.Space_8), ui.items(.Center),
+		ui.w_full(), ui.pt(64), ui.gap(.Space_2), ui.items(.Center),
+		ui.row({
+			ui.w(44), ui.h(44), ui.mb(.Space_2), ui.rounded(.Full), ui.items(.Center), ui.justify(.Center),
+			ui.bg(tokens[.Wash]), ui.border(1), ui.border_color(tokens[.Field_Line]),
+			ui.text({"✓", ui.text_size(.XL), ui.color(tokens[.Ink_Faint])}),
+		}),
+		ui.text({ui.variant(text_style, Text.Title), empty_title}),
 		ui.text({ui.variant(text_style, Text.Body), empty_text}),
 	})
 }
@@ -173,31 +191,37 @@ app :: proc() -> ui.Node {
 	shown_order = ui.state(0)
 	open_count = ui.state(0)
 	done_count = ui.state(0)
-	empty_text = ui.state("Loading tasks")
-	link = ui.state(int(Link.Offline))
+	progress = ui.state(f64(0))
+	empty_title = ui.state("Loading")
+	empty_text = ui.state("Reading this space's tasks")
+	link = ui.state(0)
 	link_text = ui.state("Offline")
 	draft = ui.state("")
 	nothing_shown = ui.computed(proc() -> bool {return ui.get(shown_count) == 0})
+	progress_width = ui.computed(proc() -> f64 {
+		width, _ := ui.window_size()
+		return f64(ui.get(width)) * ui.get(progress)
+	})
+	draft_empty = ui.computed(proc() -> bool {return len(strings.trim_space(ui.get(draft))) == 0})
 	return ui.column({
 		ui.w_full(), ui.h_full(), ui.bg(tokens[.Canvas]),
-		title_bar(
-			ui.text({ui.variant(text_style, Text.Title), "Tasks"}),
-			ui.row({
-				ui.gap(.Space_2), ui.items(.Center),
-				ui.div({ui.variant(link_style, link)}),
-				ui.text({ui.variant(text_style, Text.Body), link_text}),
-			}),
-		),
+		title_bar(ui.text({ui.variant(text_style, Text.Title), "Tasks"}), status_pill(link, link_text)),
 		ui.row({
-			ui.w_full(), ui.px(.Space_4), ui.pt(.Space_4), ui.pb(.Space_2), ui.gap(.Space_2), ui.items(.Center),
-			ui.input({ui.id("new"), draft, ui.label("New task"), ui.placeholder("What needs doing?"), ui.on_submit(submit), ui.grow(1), ui.h(CONTROL_HEIGHT)}),
-			ui.button({ui.id("add"), ui.variant(button_style, Button.Primary), ui.on_click(add_draft), "Add"}),
+			ui.w_full(), ui.px(.Space_4), ui.pt(.Space_4), ui.pb(.Space_3), ui.gap(.Space_2), ui.items(.Center), ui.shrink(0),
+			field(draft, "New task", "What needs doing?", submit),
+			ui.button({ui.variant(button_style, Button.Primary), ui.disabled(draft_empty), ui.on_click(add_draft), "Add"}),
 		}),
-		ui.show(nothing_shown, empty_view),
-		ui.list({count = shown_count, row = task_row, key = task_key, height = ROW_HEIGHT}, {ui.id("tasks"), ui.w_full(), ui.grow(1), ui.px(.Space_2)}),
+		ui.scroll_view({
+			ui.w_full(), ui.grow(1),
+			ui.column({
+				ui.w_full(), ui.px(.Space_2), ui.pb(.Space_3),
+				ui.show(nothing_shown, empty_view),
+				ui.each({count = shown_count, row = task_row, key = task_key}),
+			}),
+		}),
+		meter(progress_width),
 		ui.row({
-			ui.w_full(), ui.px(.Space_4), ui.py(.Space_3), ui.items(.Center),
-			ui.border_sides(1, 0, 0, 0), ui.border_color(tokens[.Line]),
+			ui.w_full(), ui.h(36), ui.px(.Space_4), ui.items(.Center), ui.shrink(0),
 			ui.text({ui.variant(text_style, Text.Caption), open_count, " open · ", done_count, " done"}),
 			ui.div({ui.grow(1)}),
 			ui.text({ui.variant(text_style, Text.Caption), ui.font(.Mono), device_name}),

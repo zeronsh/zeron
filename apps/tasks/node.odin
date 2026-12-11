@@ -12,6 +12,7 @@ import "libs:zsp/zsp"
 
 TASK_SCOPE :: 1
 TASK_LIST :: "tasks"
+TASK_ORDER :: "@list:" + TASK_LIST
 TASKS_SHOWN_AT_MOST :: 1000
 
 Tasks_Table := zc.Table{zc.string_column("title", 16), zc.boolean_column("done", 17)}
@@ -173,7 +174,7 @@ node_run :: proc(n: ^Node) {
 		scope  = TASK_SCOPE,
 		table  = Tasks_Table,
 		filter = zc.in_list(TASK_LIST),
-		order  = {"oldest"},
+		order  = {TASK_ORDER},
 		limit  = TASKS_SHOWN_AT_MOST,
 	}
 	asking, err := zc.ask(n.client, question, answered, n)
