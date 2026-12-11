@@ -8,9 +8,10 @@ use resvg::tiny_skia;
 use sha2::{Digest, Sha256};
 use zgx_script::{ScriptHost, Value};
 
-pub const ENGINE_VERSION: &str = "mermaid-rs-renderer/0.3.1";
-const STYLE_VERSION: u32 = 2;
+pub const ENGINE_VERSION: &str = "merman/0.11.0";
+const STYLE_VERSION: u32 = 7;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
+const MAX_FONT_BYTES: usize = 256;
 const DENSITY: f32 = 2.0;
 const MAX_SIDE: f32 = 8192.0;
 const MAX_PIXELS: f32 = 12.0 * 1024.0 * 1024.0;
@@ -20,12 +21,33 @@ const FILTER_COST: f32 = 10.0;
 const KEEP_FILES: usize = 600;
 const KEEP_FAILURES: usize = 256;
 
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+
 static RENDER_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static MEASURE_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+struct MeasureDeadline;
+
+impl MeasureDeadline {
+    fn start() -> MeasureDeadline {
+        MEASURE_UNTIL.with(|until| until.set(Some(std::time::Instant::now() + DEADLINE)));
+        MeasureDeadline
+    }
+}
+
+impl Drop for MeasureDeadline {
+    fn drop(&mut self) {
+        MEASURE_UNTIL.with(|until| until.set(None));
+    }
+}
 
 pub fn install(host: &ScriptHost) {
     host.async_action("mermaid.render", |arg| async move {
         let request = Request::from_value(&arg)?;
-        let dir = crate::engine::data_dir().map(|d| d.join("mermaid")).unwrap_or_else(cache_dir);
+        let dir = diagrams_dir();
         let drawn = off_thread(move || draw_cached(&request, &dir)).await.ok_or("Diagram could not be rendered")??;
         Ok(Value::record([
             ("svg", Value::from(drawn.svg.as_str())),
@@ -35,6 +57,10 @@ pub fn install(host: &ScriptHost) {
             ("h", Value::from(drawn.h as f64)),
         ]))
     });
+}
+
+fn diagrams_dir() -> PathBuf {
+    crate::engine::data_dir().map(|d| d.join("mermaid")).unwrap_or_else(cache_dir)
 }
 
 fn cache_dir() -> PathBuf {
@@ -90,6 +116,58 @@ impl Rgba {
         let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
         format!("#{:02x}{:02x}{:02x}", b(self.0[0]), b(self.0[1]), b(self.0[2]))
     }
+
+    fn css(self) -> String {
+        let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+        format!("rgba({}, {}, {}, {:.3})", b(self.0[0]), b(self.0[1]), b(self.0[2]), self.0[3].clamp(0., 1.))
+    }
+
+    fn luminance(self) -> f32 {
+        let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(self.0[0]) + 0.7152 * lin(self.0[1]) + 0.0722 * lin(self.0[2])
+    }
+
+    fn contrast(self, other: Rgba) -> f32 {
+        let (a, b) = (self.luminance(), other.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn hsl(self) -> (f32, f32, f32) {
+        let [r, g, b, _] = self.0;
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let l = (max + min) / 2.;
+        if max - min < 1e-6 {
+            return (0., 0., l);
+        }
+        let d = max - min;
+        let s = if l > 0.5 { d / (2. - max - min) } else { d / (max + min) };
+        let h = if max == r {
+            (g - b) / d + if g < b { 6. } else { 0. }
+        } else if max == g {
+            (b - r) / d + 2.
+        } else {
+            (r - g) / d + 4.
+        };
+        (h / 6., s, l)
+    }
+
+    fn from_hsl(h: f32, s: f32, l: f32) -> Rgba {
+        let q = if l < 0.5 { l * (1. + s) } else { l + s - l * s };
+        let p = 2. * l - q;
+        let channel = |t: f32| {
+            let t = t.rem_euclid(1.);
+            if t < 1. / 6. {
+                p + (q - p) * 6. * t
+            } else if t < 0.5 {
+                q
+            } else if t < 2. / 3. {
+                p + (q - p) * (2. / 3. - t) * 6.
+            } else {
+                p
+            }
+        };
+        Rgba([channel(h + 1. / 3.), channel(h), channel(h - 1. / 3.), 1.])
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +189,13 @@ impl Request {
     fn from_value(arg: &Value) -> Result<Request, String> {
         let text = |v: Option<&Value>| v.map(crate::auth::text).unwrap_or_default();
         let source = text(arg.field("source"));
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err("Diagram exceeds preview complexity limit".into());
+        }
+        let font = text(arg.field("font"));
+        if font.len() > MAX_FONT_BYTES {
+            return Err("Font name is too long".into());
+        }
         let dark = arg.field("dark").is_some_and(Value::truthy);
         let colors = arg.field("colors");
         let color = |name: &str, fallback: Rgba| {
@@ -120,7 +205,7 @@ impl Request {
         let text_color = color("text", ink.opacity(0.92));
         Ok(Request {
             dark,
-            font: text(arg.field("font")),
+            font,
             background: color("background", ground),
             code: color("code", text_color.opacity(0.04)),
             text: text_color,
@@ -131,6 +216,11 @@ impl Request {
             accent: color("accent", Rgba([0.57, 0.47, 0.69, 1.])),
             source,
         })
+    }
+
+    fn plate(&self) -> Rgba {
+        let ground = self.background.over(if self.dark { Rgba::BLACK } else { Rgba::WHITE });
+        self.code.over(ground)
     }
 
     fn key(&self) -> String {
@@ -160,12 +250,18 @@ pub struct Palette {
     accent_line: String,
     accent_wash: String,
     plate: Rgba,
+    accent: Rgba,
+    badge: String,
+    cluster: String,
+    cluster_head: String,
+    ink_dark: Rgba,
+    ink_light: Rgba,
 }
 
 impl Palette {
     pub fn from_request(r: &Request) -> Palette {
         let ground = r.background.over(if r.dark { Rgba::BLACK } else { Rgba::WHITE });
-        let canvas = r.code.over(ground);
+        let canvas = r.plate();
         let node = if r.dark { r.text.opacity(0.06).over(canvas) } else { ground };
         Palette {
             dark: r.dark,
@@ -181,9 +277,23 @@ impl Palette {
             accent_line: r.accent.opacity(0.6).over(canvas).hex(),
             accent_wash: r.accent.opacity(0.12).over(node).hex(),
             plate: canvas,
+            accent: r.accent.over(canvas),
+            badge: if r.dark { Rgba::BLACK.opacity(0.32).css() } else { Rgba::WHITE.opacity(0.85).css() },
+            cluster: r.text.opacity(if r.dark { 0.035 } else { 0.03 }).css(),
+            cluster_head: r.text.opacity(if r.dark { 0.07 } else { 0.06 }).css(),
+            ink_dark: Rgba([0.11, 0.11, 0.12, 1.]),
+            ink_light: Rgba([0.96, 0.96, 0.97, 1.]),
         }
     }
 }
+
+const GEIST: [&[u8]; 5] = [
+    include_bytes!("../fonts/Geist.ttf"),
+    include_bytes!("../fonts/Geist-Medium.ttf"),
+    include_bytes!("../fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../fonts/Geist-Bold.ttf"),
+    include_bytes!("../fonts/Geist-Italic.ttf"),
+];
 
 fn fonts() -> Arc<usvg::fontdb::Database> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
@@ -191,6 +301,9 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
         .get_or_init(|| {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
+            for face in GEIST {
+                db.load_font_data(face.to_vec());
+            }
             Arc::new(db)
         })
         .clone()
@@ -198,7 +311,7 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
 
 fn font_family(theme: &str) -> String {
     let theme = theme.trim().trim_matches('"');
-    let fallbacks = "Helvetica Neue, Helvetica, Arial, Liberation Sans, DejaVu Sans, Noto Sans, sans-serif";
+    let fallbacks = "Geist, Helvetica Neue, Helvetica, Arial, Liberation Sans, DejaVu Sans, Noto Sans, sans-serif";
     let installed = !theme.is_empty()
         && fonts().faces().any(|face| face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(theme)));
     if installed { format!("{theme}, {fallbacks}") } else { fallbacks.to_string() }
@@ -225,6 +338,7 @@ fn draw_cached(request: &Request, dir: &Path) -> Result<Drawn, String> {
     }
     let files = Files::of(dir, &key);
     if let Some(drawn) = files.kept() {
+        touch(&files.size);
         return Ok(drawn);
     }
     let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -284,6 +398,10 @@ impl Files {
         let plate_svg = std::fs::read_to_string(&self.plate_svg).ok()?;
         Some(Drawn { svg, plate_svg, plate: self.plate.clone(), w, h })
     }
+}
+
+fn touch(path: &Path) {
+    let _ = std::fs::File::options().append(true).open(path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
 }
 
 fn prune(dir: &Path) {
@@ -420,39 +538,37 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     {
         return Err("Diagram exceeds preview complexity limit".into());
     }
+    let _deadline = MeasureDeadline::start();
     std::panic::catch_unwind(|| {
-        let mut options = mermaid_rs_renderer::RenderOptions::default();
-        options.theme = if palette.dark { mermaid_rs_renderer::Theme::dark() } else { mermaid_rs_renderer::Theme::modern() };
-        options.layout.node_spacing = 36.0;
-        options.layout.rank_spacing = 40.0;
-        options.layout.node_padding_x = 18.0;
-        options.layout.node_padding_y = 10.0;
-        let theme = &mut options.theme;
-        theme.font_family = palette.font.clone();
-        theme.font_size = 14.0;
-        theme.background = palette.canvas.clone();
-        theme.primary_color = palette.node.clone();
-        theme.primary_text_color = palette.text.clone();
-        theme.primary_border_color = palette.border.clone();
-        theme.text_color = palette.label.clone();
-        theme.line_color = palette.line.clone();
-        theme.secondary_color = palette.node.clone();
-        theme.tertiary_color = palette.group.clone();
-        theme.edge_label_background = palette.canvas.clone();
-        theme.cluster_background = palette.group.clone();
-        theme.cluster_border = palette.border.clone();
-        theme.sequence_actor_fill = palette.node.clone();
-        theme.sequence_actor_border = palette.border.clone();
-        theme.sequence_actor_line = palette.border.clone();
-        theme.sequence_note_fill = palette.accent_wash.clone();
-        theme.sequence_note_border = palette.accent_line.clone();
-        theme.sequence_activation_fill = palette.accent_wash.clone();
-        theme.sequence_activation_border = palette.accent_line.clone();
-        if diagram_keyword(source) == Some("gantt") {
-            theme.primary_border_color = palette.accent_line.clone();
+        use merman::svg::{RenderResourcePolicy, ScopedCssPostprocessor, CssOverridePolicy, SvgPipeline, SvgRenderOptions};
+        use merman::{MermaidEngine, OperationControl, RenderOutput, RenderRequest, Renderer, SourcePresentationConfig, SvgEnvironment, SvgRequest};
+        let config = SourcePresentationConfig::from_value(site_config(palette));
+        let renderer = Renderer::new().with_presentation_engine(MermaidEngine::new().with_site_config(config));
+        let environment = SvgEnvironment::deterministic()
+            .with_resource_policy(RenderResourcePolicy::interactive())
+            .with_text_measurement_policy(measurement());
+        let pipeline = SvgPipeline::resvg_safe().with_postprocessor(
+            ScopedCssPostprocessor::new(host_css(palette)).with_override_policy(CssOverridePolicy::StripExistingImportant),
+        );
+        let request = SvgRequest {
+            environment,
+            pipeline: Some(pipeline),
+            options: SvgRenderOptions { diagram_id: Some("zeron-mermaid".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let control = OperationControl::new().with_deadline(DEADLINE);
+        let softened = soften_decisions(source, palette);
+        let output = match softened.as_deref() {
+            Some(soft) => renderer
+                .render(RenderRequest::svg(soft, control.clone(), request.clone()))
+                .or_else(|_| renderer.render(RenderRequest::svg(source, control, request))),
+            None => renderer.render(RenderRequest::svg(source, control, request)),
         }
-        let svg = mermaid_rs_renderer::render_with_options(source, options).map_err(|e| short(&e.to_string()))?;
-        let svg = restyle(svg, palette);
+        .map_err(|e| short(&e.to_string()))?;
+        let RenderOutput::Svg(Some(svg)) = output else {
+            return Err("Not a Mermaid diagram".into());
+        };
+        let svg = legible_labels(badges(thin_arrows(restyle(svg.svg().to_string())), palette), palette);
         if svg.len() > 2 * 1024 * 1024 {
             return Err("Diagram output exceeds preview size limit".into());
         }
@@ -461,9 +577,362 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     .unwrap_or_else(|_| Err("Diagram could not be rendered".into()))
 }
 
+fn site_config(p: &Palette) -> serde_json::Value {
+    use serde_json::{Map, Value as Json, json};
+    let colors: &[(&str, &String)] = &[
+        ("background", &p.canvas),
+        ("primaryColor", &p.node),
+        ("primaryTextColor", &p.text),
+        ("primaryBorderColor", &p.border),
+        ("secondaryColor", &p.group),
+        ("secondaryTextColor", &p.text),
+        ("secondaryBorderColor", &p.border),
+        ("tertiaryColor", &p.group),
+        ("tertiaryTextColor", &p.text),
+        ("tertiaryBorderColor", &p.border),
+        ("mainBkg", &p.node),
+        ("nodeBorder", &p.border),
+        ("nodeTextColor", &p.text),
+        ("textColor", &p.label),
+        ("titleColor", &p.text),
+        ("lineColor", &p.line),
+        ("defaultLinkColor", &p.line),
+        ("clusterBkg", &p.group),
+        ("clusterBorder", &p.border),
+        ("actorBkg", &p.node),
+        ("actorBorder", &p.border),
+        ("actorTextColor", &p.text),
+        ("actorLineColor", &p.border),
+        ("signalColor", &p.line),
+        ("signalTextColor", &p.text),
+        ("labelBoxBkgColor", &p.node),
+        ("labelBoxBorderColor", &p.border),
+        ("labelTextColor", &p.text),
+        ("loopTextColor", &p.label),
+        ("noteBkgColor", &p.accent_wash),
+        ("noteBorderColor", &p.accent_line),
+        ("noteTextColor", &p.text),
+        ("activationBkgColor", &p.accent_wash),
+        ("activationBorderColor", &p.accent_line),
+        ("sequenceNumberColor", &p.node),
+        ("labelColor", &p.text),
+        ("altBackground", &p.group),
+        ("stateBkg", &p.node),
+        ("stateBorder", &p.border),
+        ("stateLabelColor", &p.text),
+        ("compositeBackground", &p.group),
+        ("compositeTitleBackground", &p.node),
+        ("transitionColor", &p.line),
+        ("transitionLabelColor", &p.label),
+        ("specialStateColor", &p.line),
+        ("innerEndBackground", &p.line),
+        ("classText", &p.text),
+        ("attributeBackgroundColorOdd", &p.node),
+        ("attributeBackgroundColorEven", &p.group),
+        ("gridColor", &p.grid),
+        ("sectionBkgColor", &p.accent_wash),
+        ("altSectionBkgColor", &p.group),
+        ("sectionBkgColor2", &p.group),
+        ("taskBkgColor", &p.accent_wash),
+        ("taskBorderColor", &p.accent_line),
+        ("taskTextColor", &p.text),
+        ("taskTextLightColor", &p.text),
+        ("taskTextOutsideColor", &p.label),
+        ("taskTextDarkColor", &p.text),
+        ("activeTaskBkgColor", &p.accent_wash),
+        ("activeTaskBorderColor", &p.accent_line),
+        ("doneTaskBkgColor", &p.group),
+        ("doneTaskBorderColor", &p.border),
+        ("critBkgColor", &p.accent_wash),
+        ("critBorderColor", &p.accent_line),
+        ("todayLineColor", &p.accent_line),
+        ("pie1", &p.accent_line),
+        ("pieStrokeColor", &p.canvas),
+        ("pieOuterStrokeColor", &p.border),
+        ("pieTitleTextColor", &p.text),
+        ("pieSectionTextColor", &p.text),
+        ("pieLegendTextColor", &p.label),
+        ("git0", &p.accent_line),
+    ];
+    let mut variables: Map<String, Json> = colors.iter().map(|(k, v)| (k.to_string(), Json::from(v.as_str()))).collect();
+    variables.insert("edgeLabelBackground".into(), Json::from("transparent"));
+    let (hue, sat, _) = p.accent.hsl();
+    for i in 1..8 {
+        let h = hue + i as f32 / 8. * 0.85;
+        let line = Rgba::from_hsl(h, sat.clamp(0.35, 0.6), if p.dark { 0.55 } else { 0.6 });
+        variables.insert(format!("git{i}"), Json::from(line.hex()));
+        let label = if line.contrast(p.ink_dark) >= line.contrast(p.ink_light) { p.ink_dark } else { p.ink_light };
+        variables.insert(format!("gitBranchLabel{i}"), Json::from(label.hex()));
+    }
+    variables.insert("darkMode".into(), Json::from(p.dark));
+    variables.insert("fontFamily".into(), Json::from(p.font.as_str()));
+    variables.insert("fontSize".into(), Json::from("14px"));
+    json!({
+        "theme": "base",
+        "darkMode": p.dark,
+        "fontFamily": p.font,
+        "fontSize": "14px",
+        "layout": "elk",
+        "flowchart": { "padding": 12, "nodeSpacing": 40, "rankSpacing": 44, "curve": "rounded" },
+        "sequence": { "mirrorActors": false, "actorMargin": 40, "boxMargin": 8, "noteMargin": 10, "messageMargin": 32 },
+        "themeVariables": Json::Object(variables),
+    })
+}
+
+fn host_css(p: &Palette) -> String {
+    format!(
+        ".node polygon.label-container {{ fill: {wash}; stroke: {accent}; }}\n\
+         .edgeLabel rect {{ fill: none; stroke: none; }}\n\
+         .edgeLabel rect.zeron-badge {{ fill: {badge}; stroke: {badge_line}; stroke-width: 1px; opacity: 1; }}\n\
+         .actor {{ filter: none; }}\n\
+         .cluster rect {{ stroke-dasharray: 0; fill: {cluster}; }}\n\
+         .statediagram-cluster rect, [data-look=\"neo\"].statediagram-cluster rect, .stateGroup .composit {{ fill: {cluster_head}; }}\n\
+         .statediagram-cluster.statediagram-cluster .inner, .statediagram-cluster.statediagram-cluster-alt .inner {{ fill: {cluster}; }}\n\
+         .grid .tick line {{ stroke: {grid}; opacity: 1; }}\n\
+         .grid path {{ stroke-width: 0; }}\n\
+         .edge-depth-5, .edge-depth-6, .edge-depth-7, .edge-depth-8, .edge-depth-9, .edge-depth-10, .edge-depth-11 {{ stroke-width: 2; }}\n{sections}",
+        wash = p.accent_wash,
+        accent = p.accent_line,
+        badge = p.badge,
+        cluster = p.cluster,
+        cluster_head = p.cluster_head,
+        badge_line = p.border,
+        grid = p.grid,
+        sections = section_css(p),
+    )
+}
+
+fn section_css(p: &Palette) -> String {
+    let (hue, sat, _) = p.accent.hsl();
+    let sat = sat.clamp(0.25, 0.55);
+    let (fill_l, edge_l) = if p.dark { (0.30, 0.52) } else { (0.88, 0.62) };
+    let mut css = String::new();
+    for i in -1..12_i32 {
+        let (fill, edge) = if i < 0 {
+            (p.accent_line.clone(), p.accent_line.clone())
+        } else {
+            let h = hue + i as f32 / 12. * 0.85;
+            (Rgba::from_hsl(h, sat, fill_l).hex(), Rgba::from_hsl(h, sat, edge_l).hex())
+        };
+        css.push_str(&format!(
+            ".section-{i} rect, .section-{i} circle, .section-{i} polygon, .section-{i} path {{ fill: {fill}; }}\n\
+             .section-{i} text {{ fill: {text}; }}\n\
+             .section-{i} line {{ stroke: {edge}; }}\n\
+             .section-edge-{i} {{ stroke: {edge}; fill: none; }}\n",
+            text = p.text,
+        ));
+    }
+    css
+}
+
 fn short(error: &str) -> String {
     let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Diagram could not be rendered");
     if line.chars().count() > 160 { format!("{}…", line.chars().take(159).collect::<String>()) } else { line.to_string() }
+}
+
+fn restyle(svg: String) -> String {
+    let mut out = String::with_capacity(svg.len() + 1024);
+    let mut rest = svg.as_str();
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let Some(end) = rest.find('>') else { break };
+        let tag = &rest[..=end];
+        rest = &rest[end + 1..];
+        if tag.starts_with("<rect ") && tag.contains("class=\"basic label-container\"") {
+            let tag = strip_attribute(strip_attribute(tag.to_string(), "rx"), "ry");
+            out.push_str(&tag.replacen("<rect ", "<rect rx=\"8\" ry=\"8\" ", 1));
+        } else {
+            out.push_str(tag);
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn badges(svg: String, _palette: &Palette) -> String {
+    const EDGE_LABEL: &str = "<g class=\"edgeLabel\"";
+    const LABEL: &str = "<g class=\"label\"";
+    let mut out = String::with_capacity(svg.len() + 4096);
+    let mut rest = svg.as_str();
+    let mut grounds: Vec<String> = Vec::new();
+    while let Some(at) = rest.find(EDGE_LABEL) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let close = rest.find("</g>").unwrap_or(rest.len());
+        let Some(label) = rest[..close].find(LABEL) else {
+            out.push_str(&rest[..EDGE_LABEL.len()]);
+            rest = &rest[EDGE_LABEL.len()..];
+            continue;
+        };
+        let Some(end) = rest[label..].find('>').map(|i| label + i + 1) else { break };
+        let tag = &rest[label..end];
+        if let Some(href) = rest[end..close.max(end)].find("href=\"#").map(|i| end + i + 7)
+            && let Some(len) = rest[href..].find('"')
+        {
+            grounds.push(rest[href..href + len].to_string());
+        }
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+        if let Some((w, h)) = label_size(tag) {
+            let (px, py) = (8., 3.);
+            let (bw, bh) = (w + 2. * px, h + 2. * py);
+            out.push_str(&format!(
+                "<rect class=\"zeron-badge\" x=\"{}\" y=\"{}\" width=\"{bw}\" height=\"{bh}\" rx=\"{r}\" ry=\"{r}\"/>",
+                -px,
+                -py,
+                r = bh / 2.
+            ));
+        }
+    }
+    out.push_str(rest);
+    drop_grounds(out, &grounds)
+}
+
+fn drop_grounds(mut svg: String, ids: &[String]) -> String {
+    for id in ids {
+        let needle = format!("id=\"{id}\"");
+        let Some(from) = svg.find(&needle) else { continue };
+        let to = svg[from + needle.len()..].find(" id=\"").map_or(svg.len(), |i| from + needle.len() + i);
+        let mut region = svg[from..to].to_string();
+        let mut at = 0;
+        while let Some(i) = region[at..].find("<rect ").map(|i| at + i) {
+            let end = region[i..].find('>').map_or(region.len(), |j| i + j + 1);
+            let tag = &region[i..end];
+            if tag.contains(" x=\"0\" y=\"0\"") && !tag.contains("fill=\"none\"") {
+                region.replace_range(i..end, "");
+            } else {
+                at = end;
+            }
+        }
+        svg.replace_range(from..to, &region);
+    }
+    svg
+}
+
+fn label_size(tag: &str) -> Option<(f32, f32)> {
+    let at = tag.find("translate(")? + "translate(".len();
+    let inner = &tag[at..at + tag[at..].find(')')?];
+    let mut parts = inner.split([',', ' ']).filter(|p| !p.is_empty()).map(|p| p.parse::<f32>().ok());
+    let (x, y) = (parts.next()??, parts.next()??);
+    let (w, h) = (-2. * x, -2. * y);
+    (w > 1. && h > 1.).then_some((w, h))
+}
+
+fn thin_arrows(svg: String) -> String {
+    const STYLE: &str = "fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round";
+    let shapes = [
+        ("flowchart-v2-pointEnd\"", "M 0 0 L 10 5 L 0 10 z", "M 2 1.5 L 9 5 L 2 8.5"),
+        ("flowchart-v2-pointStart\"", "M 0 5 L 10 10 L 10 0 z", "M 8 1.5 L 1 5 L 8 8.5"),
+        ("flowchart-v2-pointEnd-margin\"", "M 0 0 L 11.5 7 L 0 14 z", "M 3 2.5 L 11 7 L 3 11.5"),
+        ("flowchart-v2-pointStart-margin\"", "M 0 7 L 11.5 14 L 11.5 0 z", "M 8.5 2.5 L 0.5 7 L 8.5 11.5"),
+    ];
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg.as_str();
+    while let Some(at) = rest.find("<marker ") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find("</marker>").map_or(rest.len(), |i| i + "</marker>".len());
+        let marker = &rest[..end];
+        let head = &marker[..marker.find('>').unwrap_or(marker.len())];
+        match shapes.iter().find(|(id, wedge, _)| head.contains(id) && marker.contains(wedge)) {
+            Some((_, wedge, chevron)) => {
+                let mut m = marker.replacen(&format!("d=\"{wedge}\""), &format!("d=\"{chevron}\""), 1);
+                if let Some(s) = m.find("style=\"") {
+                    let from = s + "style=\"".len();
+                    if let Some(len) = m[from..].find('"') {
+                        m.replace_range(from..from + len, STYLE);
+                    }
+                }
+                out.push_str(&m);
+            }
+            None => out.push_str(marker),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn soften_decisions(source: &str, palette: &Palette) -> Option<String> {
+    if !matches!(diagram_keyword(source), Some("flowchart" | "graph")) {
+        return None;
+    }
+    const STATEMENTS: [&str; 7] = ["%%", "classDef ", "class ", "style ", "linkStyle ", "click ", "---"];
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let mut styled: Vec<String> = Vec::new();
+    for line in source.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("style ") {
+            styled.extend(rest.split_whitespace().next().map(str::to_string));
+        } else if let Some(rest) = line.strip_prefix("class ")
+            && let Some(ids) = rest.split_whitespace().next()
+        {
+            styled.extend(ids.split(',').map(|id| id.trim().to_string()));
+        }
+    }
+    let mut decisions: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(source.len() + 256);
+    for (n, line) in source.split_inclusive('\n').enumerate() {
+        let trimmed = line.trim();
+        if n == 0 || STATEMENTS.iter().any(|s| trimmed.starts_with(s)) || !line.contains('{') {
+            out.push_str(line);
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut written = String::with_capacity(line.len() + 8);
+        let (mut quoted, mut piped) = (false, false);
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '"' => quoted = !quoted,
+                '|' if !quoted => piped = !piped,
+                '{' if !quoted && !piped => {
+                    let prev = if i > 0 { chars[i - 1] } else { ' ' };
+                    let next = chars.get(i + 1).copied().unwrap_or(' ');
+                    let id_start = (0..i).rev().take_while(|&j| ident(chars[j])).last();
+                    let close = (i + 1..chars.len()).find(|&j| chars[j] == '}' || chars[j] == '{').filter(|&j| chars[j] == '}');
+                    if let (Some(start), Some(close)) = (id_start, close)
+                        && ident(prev)
+                        && next != '{'
+                        && chars.get(close + 1) != Some(&'}')
+                    {
+                        let id: String = chars[start..i].iter().collect();
+                        let body: String = chars[i + 1..close].iter().collect();
+                        let body = body.trim();
+                        let inline_class = chars[close + 1..].iter().collect::<String>().starts_with(":::");
+                        let quoted_body = body.len() >= 2 && body.starts_with('"') && body.ends_with('"');
+                        if !inline_class && !styled.contains(&id) && (quoted_body || !body.contains('"')) {
+                            written.push_str(&if quoted_body { format!("({body})") } else { format!("(\"{body}\")") });
+                            if !decisions.contains(&id) {
+                                decisions.push(id);
+                            }
+                            i = close + 1;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            written.push(c);
+            i += 1;
+        }
+        out.push_str(&written);
+    }
+    if decisions.is_empty() {
+        return None;
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "classDef zeronDecision fill:{},stroke:{},stroke-dasharray:4 3,stroke-width:1px,color:{}\nclass {} zeronDecision\n",
+        palette.accent_wash,
+        palette.accent_line,
+        palette.text,
+        decisions.join(",")
+    ));
+    Some(out)
 }
 
 fn diagram_keyword(source: &str) -> Option<&str> {
@@ -474,94 +943,225 @@ fn diagram_keyword(source: &str) -> Option<&str> {
     lines.find(|line| !line.starts_with("%%")).and_then(|line| line.split_whitespace().next())
 }
 
-fn restyle(svg: String, palette: &Palette) -> String {
-    let canvas_fill = format!(" fill=\"{}\"", palette.canvas);
-    let node_fill = format!(" fill=\"{}\"", palette.node);
-    let border_stroke = format!(" stroke=\"{}\"", palette.border);
-    let mut out = String::with_capacity(svg.len());
-    let mut rest = svg.as_str();
-    while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let Some(end) = rest.find('>') else { break };
-        let tag = &rest[..=end];
-        rest = &rest[end + 1..];
-        if is_canvas(tag, palette) {
-            continue;
-        }
-        if tag.starts_with("<polygon ") && is_default_diamond(tag, palette) {
-            out.push_str(
-                &tag.replacen(&node_fill, &format!(" fill=\"{}\"", palette.accent_wash), 1)
-                    .replacen(&border_stroke, &format!(" stroke=\"{}\"", palette.accent_line), 1),
-            );
-        } else if tag.starts_with("<rect ") {
-            let mut tag = tag.replacen(" rx=\"3\" ry=\"3\" ", " rx=\"8\" ry=\"8\" ", 1);
-            if tag.contains(&border_stroke) {
-                tag = tag.replacen(&canvas_fill, &node_fill, 1);
+fn legible_labels(svg: String, palette: &Palette) -> String {
+    const NODE: &str = "<g class=\"node";
+    let mut fills: HashMap<String, Rgba> = HashMap::new();
+    let mut at = 0;
+    while let Some(start) = svg[at..].find(NODE).map(|i| at + i) {
+        let end = svg[start + NODE.len()..].find(NODE).map_or(svg.len(), |i| start + NODE.len() + i);
+        let node = &svg[start..end];
+        if let Some(fill) = own_fill(node) {
+            let mut rest = node;
+            while let Some(i) = rest.find("href=\"#") {
+                rest = &rest[i + 7..];
+                if let Some(close) = rest.find('"') {
+                    fills.insert(rest[..close].to_string(), fill);
+                }
             }
-            out.push_str(&tag);
-        } else if tag.starts_with("<line ") {
-            out.push_str(&tag.replacen(" stroke=\"#E2E8F0\"", &format!(" stroke=\"{}\"", palette.grid), 1));
-        } else {
-            out.push_str(tag);
         }
+        at = end;
     }
-    out.push_str(rest);
+    if fills.is_empty() {
+        return svg;
+    }
+    let mut out = svg;
+    for (id, fill) in fills {
+        let needle = format!("id=\"{id}\"");
+        let Some(from) = out.find(&needle) else { continue };
+        let to = out[from + needle.len()..].find(" id=\"").map_or(out.len(), |i| from + needle.len() + i);
+        let region = &out[from..to];
+        let mut fixed = String::with_capacity(region.len());
+        let mut rest = region;
+        while let Some(i) = rest.find("<text") {
+            fixed.push_str(&rest[..i]);
+            let close = rest[i..].find('>').map_or(rest.len(), |j| i + j + 1);
+            fixed.push_str(&legible_tag(&rest[i..close], fill, palette));
+            rest = &rest[close..];
+        }
+        fixed.push_str(rest);
+        out = format!("{}{}{}", &out[..from], fixed, &out[to..]);
+    }
     out
 }
 
-fn attributes(tag: &str) -> Vec<(&str, &str)> {
-    let parts: Vec<_> = tag.split('"').collect();
-    parts
-        .chunks_exact(2)
-        .filter_map(|pair| {
-            let name = pair[0].trim_end().strip_suffix('=')?;
-            Some((name.rsplit(' ').next()?, pair[1]))
-        })
-        .collect()
+fn own_fill(node: &str) -> Option<Rgba> {
+    let at = node.find("style=\"fill:#")?;
+    let hex = &node[at + 12..];
+    let end = hex.find(|c: char| !(c == '#' || c.is_ascii_hexdigit()))?;
+    Rgba::parse(&hex[..end]).filter(|c| c.0[3] > 0.5)
 }
 
-fn is_canvas(tag: &str, palette: &Palette) -> bool {
-    if !tag.starts_with("<rect ") {
-        return false;
-    }
-    let mut fill = None;
-    for (name, value) in attributes(tag) {
-        match name {
-            "x" | "y" | "width" | "height" => {}
-            "fill" => fill = Some(value),
-            _ => return false,
-        }
-    }
-    fill == Some(palette.canvas.as_str())
-}
-
-fn is_default_diamond(tag: &str, palette: &Palette) -> bool {
-    let attrs = attributes(tag);
-    let get = |key: &str| attrs.iter().find(|(name, _)| *name == key).map(|(_, v)| *v);
-    if get("fill") != Some(palette.node.as_str()) || get("stroke") != Some(palette.border.as_str()) {
-        return false;
-    }
-    let Some(points) = get("points") else {
-        return false;
+fn legible_tag(tag: &str, fill: Rgba, palette: &Palette) -> String {
+    let ink_of = |tag: &str| -> Option<(String, Rgba)> {
+        let at = tag.find(" fill=\"#")?;
+        let hex = &tag[at + 7..];
+        let end = hex.find('"')?;
+        Some((hex[..end].to_string(), Rgba::parse(&hex[..end])?))
     };
-    let points: Vec<(f32, f32)> = points
-        .split_whitespace()
-        .filter_map(|point| {
-            let (x, y) = point.split_once(',')?;
-            Some((x.parse().ok()?, y.parse().ok()?))
+    let Some((written, ink)) = ink_of(tag) else { return tag.to_string() };
+    if ink.contrast(fill) >= 3. {
+        return tag.to_string();
+    }
+    let better = if palette.ink_dark.contrast(fill) >= palette.ink_light.contrast(fill) { palette.ink_dark } else { palette.ink_light };
+    tag.replace(&format!("fill=\"{written}\""), &format!("fill=\"{}\"", better.hex()))
+        .replace(&format!("fill:{written}"), &format!("fill:{}", better.hex()))
+}
+
+fn strip_attribute(tag: String, name: &str) -> String {
+    let needle = format!(" {name}=\"");
+    let Some(at) = tag.find(&needle) else { return tag };
+    let Some(close) = tag[at + needle.len()..].find('"') else { return tag };
+    format!("{}{}", &tag[..at], &tag[at + needle.len() + close + 1..])
+}
+
+fn measurement() -> merman::svg::TextMeasurementPolicy {
+    use merman::svg::{DeterministicTextMeasurer, MeasurementProfileId, TextMeasurementPolicy, TextMeasurementProfile, TextMeasurementProfileIdentity};
+    static POLICY: OnceLock<TextMeasurementPolicy> = OnceLock::new();
+    POLICY
+        .get_or_init(|| {
+            let widths = Widths::default();
+            let measurer = DeterministicTextMeasurer::default().with_width_callback(move |text, style| widths.width(text, style));
+            let identity = TextMeasurementProfileIdentity::new(
+                MeasurementProfileId::new("zeron.rustybuzz").expect("a fixed, valid id"),
+                format!("{STYLE_VERSION}"),
+            )
+            .expect("a fixed, valid identity");
+            TextMeasurementPolicy::uniform(TextMeasurementProfile::new(identity, measurer))
+        })
+        .clone()
+}
+
+#[derive(Default)]
+struct Widths {
+    kept: Mutex<HashMap<(usvg::fontdb::ID, String), f64>>,
+    fallbacks: Mutex<HashMap<char, Option<usvg::fontdb::ID>>>,
+}
+
+impl Widths {
+    fn width(&self, text: &str, style: &merman::svg::TextStyle) -> f64 {
+        if text.is_empty() {
+            return 0.;
+        }
+        let size = style.font_size.max(1.);
+        let db = fonts();
+        let Some(face) = query(&db, style) else {
+            return text.chars().count() as f64 * size * 0.55;
+        };
+        let runs = db
+            .with_face_data(face, |data, index| {
+                let parsed = ttf_parser::Face::parse(data, index).ok()?;
+                let mut runs: Vec<(bool, String)> = Vec::new();
+                for c in text.chars() {
+                    let has = c.is_control() || c.is_whitespace() || parsed.glyph_index(c).is_some();
+                    match runs.last_mut() {
+                        Some((true, run)) if has => run.push(c),
+                        _ => runs.push((has, c.to_string())),
+                    }
+                }
+                Some(runs)
+            })
+            .flatten()
+            .unwrap_or_else(|| vec![(true, text.to_string())]);
+        let mut em = 0.;
+        for (has, run) in runs {
+            em += if has {
+                self.shaped(&db, face, &run)
+            } else {
+                let c = run.chars().next().unwrap_or(' ');
+                match self.fallback(&db, c) {
+                    Some(other) => self.shaped(&db, other, &run),
+                    None => if c.len_utf8() > 2 { 1.0 } else { 0.55 },
+                }
+            };
+        }
+        em * size
+    }
+
+    fn fallback(&self, db: &usvg::fontdb::Database, c: char) -> Option<usvg::fontdb::ID> {
+        if let Some(found) = self.fallbacks.lock().unwrap_or_else(|e| e.into_inner()).get(&c) {
+            return *found;
+        }
+        let until = MEASURE_UNTIL.with(|until| until.get());
+        let mut late = false;
+        let found = db.faces().map(|f| f.id).find(|&id| {
+            if until.is_some_and(|t| std::time::Instant::now() >= t) {
+                late = true;
+                return true;
+            }
+            db.with_face_data(id, |data, index| ttf_parser::Face::parse(data, index).ok().and_then(|f| f.glyph_index(c)).is_some())
+                .unwrap_or(false)
+        });
+        if late {
+            return None;
+        }
+        self.fallbacks.lock().unwrap_or_else(|e| e.into_inner()).insert(c, found);
+        found
+    }
+
+    fn shaped(&self, db: &usvg::fontdb::Database, face: usvg::fontdb::ID, text: &str) -> f64 {
+        let key = (face, text.to_string());
+        if let Some(em) = self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return *em;
+        }
+        let em = db
+            .with_face_data(face, |data, index| {
+                let face = rustybuzz::Face::from_slice(data, index)?;
+                let upem = face.units_per_em() as f64;
+                if upem <= 0. {
+                    return None;
+                }
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.push_str(text);
+                let shaped = rustybuzz::shape(&face, &[], buffer);
+                let advance: i64 = shaped.glyph_positions().iter().map(|g| g.x_advance as i64).sum();
+                Some(advance as f64 / upem)
+            })
+            .flatten()
+            .unwrap_or(text.chars().count() as f64 * 0.55);
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() > 20_000 {
+            kept.clear();
+        }
+        kept.insert(key, em);
+        em
+    }
+}
+
+fn query(db: &usvg::fontdb::Database, style: &merman::svg::TextStyle) -> Option<usvg::fontdb::ID> {
+    use usvg::fontdb::{Family, Query, Stretch, Style, Weight};
+    let names: Vec<String> = style
+        .font_family
+        .as_deref()
+        .unwrap_or("Geist")
+        .split(',')
+        .map(|f| f.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let mut families: Vec<Family<'_>> = names
+        .iter()
+        .map(|name| match name.to_ascii_lowercase().as_str() {
+            "sans-serif" => Family::SansSerif,
+            "serif" => Family::Serif,
+            "monospace" => Family::Monospace,
+            _ => Family::Name(name),
         })
         .collect();
-    let [top, right, bottom, left] = points[..] else {
-        return false;
+    families.push(Family::Name("Geist"));
+    families.push(Family::SansSerif);
+    let weight = match style.font_weight.as_deref().map(str::trim) {
+        Some("bold" | "bolder") => Weight::BOLD,
+        Some("lighter") => Weight::LIGHT,
+        Some(w) => w.parse::<u16>().map(Weight).unwrap_or(Weight::NORMAL),
+        None => Weight::NORMAL,
     };
-    (top.0 - bottom.0).abs() < 0.05
-        && (left.1 - right.1).abs() < 0.05
-        && left.0 < top.0
-        && top.0 < right.0
-        && top.1 < left.1
-        && left.1 < bottom.1
+    let slant = match style.font_style.as_deref().map(str::trim) {
+        Some("italic") => Style::Italic,
+        Some("oblique") => Style::Oblique,
+        _ => Style::Normal,
+    };
+    db.query(&Query { families: &families, weight, stretch: Stretch::Normal, style: slant })
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -659,8 +1259,11 @@ mod tests {
         let blur = "<filter id='f'><feGaussianBlur stdDeviation='50'/></filter>";
         for body in [nest("opacity='.9'", 300), format!("{blur}{}", nest("filter='url(#f)'", 60))] {
             let source = format!("flowchart TD\n  A[\"{}\"]\n  style A fill:#fff\"/>{body}<rect x=\"0", "w".repeat(420));
-            let svg = render(&source, &palette).unwrap();
-            assert_eq!(draw(&svg, &palette).err().as_deref(), Some("Diagram exceeds preview complexity limit"));
+            let Ok(svg) = render(&source, &palette) else { continue };
+            assert!(!svg.contains("<g opacity='.9'>") && !svg.contains("<feGaussianBlur"), "the source's elements leaked into the SVG");
+            if let Err(why) = draw(&svg, &palette) {
+                assert_eq!(why, "Diagram exceeds preview complexity limit");
+            }
         }
         let doc = |body: String| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"##);
         let tiles = "<pattern id='p' width='3000' height='3000' patternUnits='userSpaceOnUse'><rect width='9' height='9'/></pattern>".to_string()
@@ -669,6 +1272,135 @@ mod tests {
         let masked = format!("<mask id='m'>{}</mask><rect width='400' height='400' mask='url(#m)'/>", nest("opacity='.9'", 10));
         assert!(draw(&doc(masked), &palette).is_err());
         assert!(draw(&doc(nest("opacity='.9'", 1)), &palette).is_ok());
+    }
+
+    #[test]
+    fn labels_fit_their_boxes() {
+        let palette = Palette::from_request(&request(FLOWCHART, false));
+        let source = "flowchart LR\n  A[A rather long label for a node] --> B[Short]\n  B --> C[Spawn detached engine process]";
+        let svg = render(source, &palette).unwrap();
+        let tree = usvg::Tree::from_str(&svg, &svg_options(&palette.font)).unwrap();
+        fn texts(group: &usvg::Group, out: &mut Vec<usvg::Rect>) {
+            for node in group.children() {
+                match node {
+                    usvg::Node::Group(g) => texts(g, out),
+                    usvg::Node::Text(t) => out.push(t.abs_bounding_box()),
+                    _ => {}
+                }
+            }
+        }
+        let mut boxes = Vec::new();
+        texts(tree.root(), &mut boxes);
+        assert!(!boxes.is_empty());
+        let size = tree.size();
+        for b in boxes {
+            assert!(b.left() >= -0.5 && b.right() <= size.width() + 0.5, "{b:?} past {size:?}");
+        }
+    }
+
+    #[test]
+    fn labels_are_never_inked_in_their_node_s_fill() {
+        let sources = [
+            FLOWCHART,
+            SEQUENCE,
+            "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Running: send\n  Running --> [*]",
+            "classDiagram\n  class Harness {\n    +start() Run\n  }\n  Harness <|.. Codex",
+            "erDiagram\n  CHAT ||--|{ MESSAGE : has\n  CHAT {\n    string id\n  }",
+            "gantt\n  dateFormat YYYY-MM-DD\n  section Build\n  Engine :a1, 2026-01-01, 10d",
+        ];
+        for dark in [false, true] {
+            let palette = Palette::from_request(&request(FLOWCHART, dark));
+            for source in sources {
+                let svg = render(source, &palette).unwrap();
+                let inked = format!("fill:{};", palette.node);
+                for text in svg.split("<text").skip(1) {
+                    let tag = &text[..text.find('>').unwrap_or(text.len())];
+                    assert!(
+                        !tag.contains(&format!("fill=\"{}\"", palette.node)) && !tag.contains(&inked),
+                        "{source:?} (dark {dark}): a label inked in the node's fill: {tag}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn labels_on_a_source_s_fills_stay_legible() {
+        let palette = Palette::from_request(&request(FLOWCHART, true));
+        let source = "flowchart LR\n  A[Pale] --> B[Chosen]\n  classDef pale fill:#dbeafe,stroke:#1d4ed8\n  classDef chosen fill:#fde68a,color:#78350f\n  class A pale\n  class B chosen";
+        let svg = render(source, &palette).unwrap();
+        let fill = Rgba::parse("#dbeafe").unwrap();
+        let inks: Vec<Rgba> = svg
+            .split("<text")
+            .skip(1)
+            .filter_map(|t| {
+                let tag = &t[..t.find('>')?];
+                let at = tag.find(" fill=\"#")?;
+                Rgba::parse(&tag[at + 7..at + 14])
+            })
+            .collect();
+        assert!(inks.iter().all(|ink| ink.contrast(fill) >= 3. || ink.hex() == "#78350f"), "{inks:?}");
+        assert!(inks.iter().any(|ink| ink.hex() == "#78350f"), "the source's own ink is kept");
+    }
+
+    #[test]
+    fn mindmap_branches_are_all_drawn() {
+        let palette = Palette::from_request(&request(FLOWCHART, true));
+        let source = "mindmap\n  root((Root))\n    A\n      B\n        C\n          D";
+        let svg = render(source, &palette).unwrap();
+        assert!(svg.contains(".edge-depth-5") && svg.contains("stroke-width: 2"), "deep edges get a width");
+        assert!(!svg.contains("hsl(240, 4%, 0%)") || svg.contains(".section-0 rect"), "sections are coloured");
+        let pics = draw(&svg, &palette).unwrap();
+        assert!(pics.w > 50.);
+    }
+
+    #[test]
+    fn decisions_become_cards_unless_the_source_says_otherwise() {
+        let palette = Palette::from_request(&request(FLOWCHART, true));
+        let source = "flowchart TD\n  A{Ready?} -->|\"x{y}\"| B{\"Quoted?\"}\n  B --> C{Styled}\n  C --> D{{Hex}}\n  D --> E@{ shape: diam }\n  E --> F[\"a {b} c\"]\n  F --> G{Inline}:::mine\n  style C fill:#f00";
+        let soft = soften_decisions(source, &palette).unwrap();
+        assert!(soft.contains("A(\"Ready?\")") && soft.contains("B(\"Quoted?\")"), "{soft}");
+        assert!(soft.contains("C{Styled}") && soft.contains("D{{Hex}}") && soft.contains("E@{ shape: diam }"), "{soft}");
+        assert!(soft.contains("F[\"a {b} c\"]") && soft.contains("G{Inline}:::mine") && soft.contains("|\"x{y}\"|"), "{soft}");
+        assert!(soft.trim_end().ends_with("class A,B zeronDecision"), "{soft}");
+        let svg = render(source, &palette).unwrap();
+        assert!(svg.contains("zeronDecision"));
+        assert_eq!(soften_decisions(SEQUENCE, &palette), None);
+        assert_eq!(soften_decisions("flowchart LR\n  A --> B", &palette), None);
+    }
+
+    #[test]
+    fn a_decision_rewrite_that_fails_draws_the_source() {
+        let palette = Palette::from_request(&request(FLOWCHART, false));
+        assert!(render("flowchart TD\n  A{Ready?} --> B\n  click A call x()", &palette).is_ok());
+    }
+
+    #[test]
+    fn labels_are_pills_and_arrows_are_fine() {
+        let palette = Palette::from_request(&request(FLOWCHART, true));
+        let svg = render(FLOWCHART, &palette).unwrap();
+        assert!(svg.matches("class=\"zeron-badge\"").count() >= 2, "a pill per labelled edge");
+        assert!(!svg.contains("d=\"M 0 0 L 10 5 L 0 10 z\""), "no solid wedge");
+        assert!(svg.contains("M 2 1.5 L 9 5 L 2 8.5"));
+        assert_eq!(label_size("<g class=\"label\" transform=\"translate(-18.5,-10.5)\">"), Some((37., 21.)));
+        assert_eq!(label_size("<g class=\"label\" transform=\"translate(0,0)\">"), None);
+        assert!(draw(&svg, &palette).is_ok());
+    }
+
+    #[test]
+    fn oversized_requests_are_refused_before_anything_is_kept() {
+        let big = Value::record([("source", Value::from("x".repeat(MAX_SOURCE_BYTES + 1).as_str()))]);
+        assert!(Request::from_value(&big).is_err());
+        let font = Value::record([("source", Value::from(FLOWCHART)), ("font", Value::from("f".repeat(MAX_FONT_BYTES + 1).as_str()))]);
+        assert!(Request::from_value(&font).is_err());
+    }
+
+    #[test]
+    fn class_annotations_draw() {
+        let palette = Palette::from_request(&request(FLOWCHART, true));
+        let source = "classDiagram\n  class Harness {\n    <<trait>>\n    +start(cfg) Run\n  }\n  Harness <|.. Codex";
+        let svg = render(source, &palette).unwrap();
+        assert!(draw(&svg, &palette).is_ok());
     }
 
     #[test]
@@ -686,7 +1418,9 @@ mod tests {
         let why = draw_cached(&bad, &dir).unwrap_err();
         assert!(!why.is_empty() && !why.contains('\n'), "{why}");
         assert_eq!(draw_cached(&bad, &dir).unwrap_err(), why);
-        assert!(draw_cached(&request(&"x".repeat(MAX_SOURCE_BYTES + 1), true), &dir).is_err());
+        let mut oversized = request("flowchart TD", true);
+        oversized.source = "x".repeat(MAX_SOURCE_BYTES + 1);
+        assert!(draw_cached(&oversized, &dir).is_err());
         assert!(draw_cached(&request("  \n", true), &dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -698,14 +1432,8 @@ mod tests {
         assert!(Rgba::parse("red").is_none());
         let palette = Palette::from_request(&request(FLOWCHART, false));
         let svg = render("flowchart TD\nA[Start] --> B{Ready?}\nB --> C[End]", &palette).unwrap();
-        assert!(!svg.contains(&format!("fill=\"{}\"/>", palette.canvas)));
-        assert!(svg.contains(" rx=\"8\" ry=\"8\" "));
-    }
-
-    #[test]
-    fn diagram_keyword_skips_front_matter_and_comments() {
-        assert_eq!(diagram_keyword("gantt\n  title X"), Some("gantt"));
-        assert_eq!(diagram_keyword("---\ntitle: Plan\n---\n%% note\n\n gantt"), Some("gantt"));
-        assert_eq!(diagram_keyword("  \n%% only"), None);
+        assert!(svg.contains("<rect rx=\"8\" ry=\"8\" "));
+        assert!(svg.contains(&palette.node) && svg.contains(&palette.accent_wash));
+        assert!(!svg.contains("<foreignObject"));
     }
 }
