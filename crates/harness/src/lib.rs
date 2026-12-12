@@ -1,3 +1,4 @@
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use tokio::sync::{mpsc, oneshot};
@@ -499,6 +500,7 @@ pub(crate) mod lossy_lines;
 pub mod mock;
 pub mod muse;
 pub mod model_context;
+pub mod omp;
 pub mod opencode;
 pub mod pi;
 pub mod process;
@@ -832,6 +834,7 @@ pub use codex::CodexHarness;
 pub use cursor::CursorHarness;
 pub use opencode::OpencodeHarness;
 pub use muse::MuseHarness;
+pub use omp::OmpHarness;
 pub use pi::PiHarness;
 
 pub(crate) async fn shutdown_agent(
