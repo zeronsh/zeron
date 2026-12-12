@@ -2388,7 +2388,7 @@
     },
     "voice": {
       "title": "语音",
-      "terms": "语音 听写 麦克风 模型 speech dictation microphone model parakeet cohere",
+      "terms": "语音 听写 麦克风 模型 speech dictation microphone model parakeet cohere elevenlabs 在线 api 密钥",
       "description": "对着输入框说话。转写在本设备上完成,音频不会被保存或发送。",
       "couldnt": "语音无法完成此操作",
       "microphone": "麦克风",
@@ -2397,11 +2397,19 @@
       "dictation": {
         "label": "听写",
         "description": "按住麦克风说话,松开即可。发送前可以编辑文字。",
-        "needs_download": "开启后将下载 {total} 的语音模型。"
+        "description_toggle": "点按麦克风说话,再点一次结束。发送前可以编辑文字。",
+        "needs_download": "开启后将下载 {total} 的语音模型。",
+        "needs_key": "添加你的 {name} API 密钥即可开启。"
       },
       "shortcut": {
         "label": "快捷键",
-        "description": "按住说话,松开转写。"
+        "description": "按住说话,松开转写。",
+        "description_toggle": "按一下开始说话,再按一下转写。"
+      },
+      "mode": {
+        "label": "说话方式",
+        "hold": "按住说话",
+        "toggle": "点按开始和结束"
       },
       "keep": {
         "label": "保持模型就绪",
@@ -2425,7 +2433,16 @@
         "download": "下载",
         "use": "使用",
         "in_use": "使用中",
-        "remove": "移除"
+        "remove": "移除",
+        "about_cloud": "在线 · 录音会发送到 {name}",
+        "add_key": "添加密钥"
+      },
+      "description_cloud": "对着输入框说话。录音会发送到 {name} 转写，本机不保存。",
+      "key": {
+        "title": "{name} API 密钥",
+        "body": "粘贴你 {name} 账户中的密钥。Zeron 将密钥保存在这台设备上，听写录音会发送到 {name} 进行转写。",
+        "label": "API 密钥",
+        "save": "保存"
       }
     },
     "mcp": {
@@ -3258,6 +3275,8 @@
     "dictation": {
       "failed": "听写已停止",
       "hold": "按住听写",
+      "toggle": "听写",
+      "toggle_stop": "停止听写",
       "hold_hint": "说话时请按住麦克风或快捷键。",
       "no_speech": "未识别到语音。草稿未更改。",
       "late": "仍在转写",

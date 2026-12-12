@@ -1538,6 +1538,9 @@ return ui.component(function(props: Props): Node
 						font = "$font.mono",
 						text_size = "$font.size.xs",
 						color = function()
+							if spoken and spoken.unlimited and spoken.unlimited() then
+								return "$text.secondary"
+							end
 							return if VOICE_LIMIT - voice_seconds:get() <= VOICE_WARN then "$warning" else "$text.secondary"
 						end,
 					},
