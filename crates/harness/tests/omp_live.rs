@@ -333,9 +333,15 @@ async fn real_omp_ask_form_and_system_instructions() {
                 if *status == DoneStatus::Completed)),
             "{prompt}: {events:?}"
         );
-        assert!(text.starts_with(expected), "{prompt}: {text}");
         if prompt == "ask" {
+            assert!(
+                text.contains("Oh My Pi asked a question that Zeron cannot show yet."),
+                "{text}"
+            );
+            assert!(text.contains(expected), "{prompt}: {text}");
             assert!(text.contains(r#""pick": "first""#), "{text}");
+        } else {
+            assert!(text.starts_with(expected), "{prompt}: {text}");
         }
     }
 }

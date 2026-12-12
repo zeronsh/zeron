@@ -14,7 +14,8 @@ only where it differs from `../pi/PROTOCOL.md`. Upstream reference:
   per call, and an unanswered `form` blocks the call: Zeron answers it at once
   with `{cancelled:true, timedOut:true}`, so OMP submits the form's defaults
   and the turn goes on (a bare `cancelled` aborts the turn). The form is not
-  shown. Older releases send `select` / `editor`, which Zeron asks.
+  shown; a one-line notice in the transcript says its default answers were
+  used. Older releases send `select` / `editor`, which Zeron asks.
   `set_ask_dialog` is not enabled.
 - `RunRequest::system_instructions` (Zeron's CLI-first instructions) ride
   `--append-system-prompt`, as on Pi. OMP then skips the user's
@@ -59,6 +60,13 @@ wait for its `prompt_result`, which is ignored if it follows. An `agent_end`
 with `yielded: false` (retry, compaction) completes no prompt. When every prompt of
 the turn has completed, Zeron sends one `get_state` to refresh session identity
 (a slash command can switch sessions), then emits `Done`.
+
+A refused prompt is always shown as an error. Only a refused prompt that opened
+the turn fails the turn, and it is still confirmed (`Steered`) when it reopened
+a parked chat; a refused steer gets no receipt and the turn goes on.
+
+Zeron waits 15 s for the turn-end `get_state` and 30 s for a model change that
+a steer applies. Either timeout fails the run.
 
 `sessionSettled: false` means background work (async task, backgrounded bash)
 can still wake the agent; the turn stays open until `session_settled`. A run a

@@ -20,6 +20,10 @@ pub(super) async fn models(
             cmd.env_remove(key);
         }
     }
+    crate::apply_run_env(
+        &mut cmd,
+        &crate::catalog_env::get(zeron_proto::HarnessId::Omp),
+    );
     cmd.args(["models", "--json"])
         .stdin(crate::process::Stdio::null())
         .stdout(crate::process::Stdio::piped())

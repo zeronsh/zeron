@@ -805,11 +805,15 @@ async fn a_refused_steer_gets_no_delivery_receipt() {
     std::fs::write(dir.path().join("release-burst"), "").unwrap();
     let mut receipts = 0;
     let mut text = String::new();
+    let mut errors = vec![];
+    let mut done = vec![];
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(event) = stream.next().await {
             match event.unwrap() {
                 AgentEvent::Steered { .. } => receipts += 1,
                 AgentEvent::TextDelta { text: delta } => text.push_str(&delta),
+                AgentEvent::Error { message } => errors.push(message),
+                AgentEvent::Done { status, .. } => done.push(status),
                 _ => {}
             }
         }
@@ -818,6 +822,179 @@ async fn a_refused_steer_gets_no_delivery_receipt() {
     .unwrap();
     assert_eq!(receipts, 1, "only the input OMP accepted is confirmed");
     assert!(text.ends_with("reply:redirect"), "{text}");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("preflight rejected"), "{errors:?}");
+    assert_eq!(done, vec![DoneStatus::Completed]);
+}
+
+#[tokio::test]
+async fn a_refused_prompt_on_a_parked_chat_is_confirmed_then_errors_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, tx, _) = controls();
+    let mut stream = harness()
+        .with_session_store(dir.path().join("index"))
+        .run(request(dir.path(), "hello"), c)
+        .await
+        .unwrap();
+    let mut events = vec![];
+    let mut sender = Some(tx);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            if matches!(event, AgentEvent::Done { .. })
+                && let Some(tx) = sender.take()
+            {
+                tx.send(SteerMessage::text("reject")).await.unwrap();
+            }
+            events.push(event);
+        }
+    })
+    .await
+    .unwrap();
+    let first = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::Done { .. }))
+        .unwrap();
+    let rest = &events[first + 1..];
+    let steered = rest
+        .iter()
+        .position(|e| matches!(e, AgentEvent::Steered { .. }))
+        .expect("the refused opener is still confirmed");
+    let done = rest
+        .iter()
+        .position(|e| matches!(e, AgentEvent::Done { .. }))
+        .unwrap();
+    assert!(steered < done, "{events:?}");
+    assert!(
+        rest.iter().any(
+            |e| matches!(e, AgentEvent::Error { message } if message.contains("preflight rejected"))
+        ),
+        "{events:?}"
+    );
+    assert_eq!(
+        dones(&events),
+        vec![DoneStatus::Completed, DoneStatus::Errored]
+    );
+}
+
+#[tokio::test]
+async fn a_local_command_during_a_background_turn_does_not_end_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, tx, _) = controls();
+    let mut stream = harness()
+        .with_session_store(dir.path().join("index"))
+        .run(request(dir.path(), "idle-reopen"), c)
+        .await
+        .unwrap();
+    let mut done = 0;
+    let mut started = 0;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while started < 2 {
+            match stream.next().await.unwrap().unwrap() {
+                AgentEvent::SessionStarted { .. } => started += 1,
+                AgentEvent::Done { .. } => done += 1,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done, 1, "the opening turn ended before the background one");
+    tx.send(SteerMessage::text("/noop")).await.unwrap();
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(400), stream.next()).await {
+        assert!(
+            !matches!(event.unwrap().unwrap(), AgentEvent::Done { .. }),
+            "session_settled is the boundary of a background turn"
+        );
+    }
+    std::fs::write(dir.path().join("release-reopen"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            stream.next().await.unwrap().unwrap(),
+            AgentEvent::Done { .. }
+        ) {}
+    })
+    .await
+    .expect("the turn ends once OMP settles");
+    drop(tx);
+    let rest: Vec<_> = tokio::time::timeout(Duration::from_secs(5), stream.collect())
+        .await
+        .unwrap();
+    assert!(
+        rest.iter()
+            .all(|e| !matches!(e, Ok(AgentEvent::Done { .. }))),
+        "{rest:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_turn_end_state_query_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("silent-state"), "").unwrap();
+    let (c, tx, _) = controls();
+    drop(tx);
+    let stream = harness()
+        .with_session_store(dir.path().join("index"))
+        .run(request(dir.path(), "hello"), c)
+        .await
+        .unwrap();
+    let events: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(25),
+        stream.map(Result::unwrap).collect(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dones(&events), vec![DoneStatus::Errored]);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { error: Some(error), .. }
+            if error.contains("did not answer a state query within 15s"))),
+        "{events:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_crash_after_stdout_closes_still_reports_the_stderr_diagnostic() {
+    let events = collect("delayed-crash").await;
+    assert_eq!(dones(&events), vec![DoneStatus::Errored], "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done { error: Some(error), .. }
+            if error.contains("mock delayed diagnostic"))),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_auto_answered_form_leaves_a_notice_in_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = collect_in(
+        &harness().with_session_store(dir.path().join("index")),
+        request(dir.path(), "/dialog form"),
+    )
+    .await;
+    let transcript = text(&events);
+    assert!(
+        transcript.contains(
+            "\nOh My Pi asked a question that Zeron cannot show yet. The form's default answers were used.\n"
+        ),
+        "{transcript}"
+    );
+    let reply = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::TextDelta { text } => {
+                serde_json::from_str::<serde_json::Value>(text.trim()).ok()
+            }
+            _ => None,
+        })
+        .expect("form reply notification");
+    assert_eq!(reply["cancelled"], true, "{events:?}");
+    assert_eq!(reply["timedOut"], true, "{events:?}");
+    assert_eq!(dones(&events), vec![DoneStatus::Completed]);
 }
 
 #[tokio::test]

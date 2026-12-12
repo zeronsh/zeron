@@ -711,6 +711,7 @@ pub(crate) fn known_harness_name(id: &str) -> &str {
         "devin" => "Devin",
         "opencode" => "OpenCode",
         "pi" => "Pi",
+        "omp" => "Oh My Pi",
         "hermes" => "Hermes",
         "antigravity" => "Antigravity",
         "muse" => "Muse",

@@ -22,8 +22,8 @@ use std::{
 use tokio::sync::mpsc;
 use zeron_proto::{AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode};
 
-const STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
-const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_QUEUE_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_QUEUE_POLL: Duration = Duration::from_millis(250);
 
@@ -292,6 +292,17 @@ impl Process {
             }
         }
     }
+    pub async fn failure_message(&mut self, error: HarnessError) -> String {
+        let status = tokio::time::timeout(Duration::from_millis(250), self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if status.is_none() {
+            return error.to_string();
+        }
+        self.tail.wait_closed().await;
+        crate::crash_message(self.label, status, &self.tail)
+    }
     pub async fn shutdown(&mut self, grace: Duration) {
         self.dialogs.cancel(&self.transport.client);
         self.transport.close_input_for_teardown();
@@ -491,19 +502,7 @@ impl Harness for PiHarness {
                 _=consumer.closed()=>Ok(()),
             };
             if let Err(error) = result {
-                let status =
-                    tokio::time::timeout(Duration::from_millis(250), runner.process.child.wait())
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
-                if status.is_some() {
-                    runner.process.tail.wait_closed().await;
-                }
-                runner.norm.error = Some(if status.is_some() {
-                    crate::crash_message("Pi", status, &runner.process.tail)
-                } else {
-                    error.to_string()
-                });
+                runner.norm.error = Some(runner.process.failure_message(error).await);
             }
             runner.process.shutdown(kill_grace).await;
             let _ = runner.finish().await;

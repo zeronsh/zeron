@@ -4,7 +4,7 @@ pub(crate) mod sessions;
 use crate::{
     Harness, HarnessError, RunControls,
     pi::{
-        Launch, Process,
+        CONFIGURE_TIMEOUT, Launch, Process, STATE_QUERY_TIMEOUT,
         normalize::{Normalizer, string},
         response_data, ui,
     },
@@ -23,6 +23,7 @@ use zeron_proto::{AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, Stee
 const LABEL: &str = "Oh My Pi";
 const MIN_VERSION: semver::Version = semver::Version::new(18, 11, 0);
 const INPUT_LIMIT: usize = 64 * 1024 * 1024;
+const FORM_NOTICE: &str = "\nOh My Pi asked a question that Zeron cannot show yet. The form's default answers were used.\n";
 
 pub struct OmpHarness {
     models_cache: crate::catalog::Catalog,
@@ -76,17 +77,26 @@ impl OmpHarness {
             return crate::executable::validate_native_override(&path);
         }
         let home = crate::executable::home_or_current_dir();
-        crate::executable::find_on_paths(
-            "omp",
-            vec![
-                home.join(".local/bin/omp"),
-                home.join(".bun/bin/omp"),
-                home.join(".npm-global/bin/omp"),
-                PathBuf::from("/opt/homebrew/bin/omp"),
-                PathBuf::from("/usr/local/bin/omp"),
-            ],
-        )
-        .ok_or_else(|| {
+        let mut candidates = vec![
+            home.join(".local/bin/omp"),
+            home.join(".bun/bin/omp"),
+            home.join(".npm-global/bin/omp"),
+            PathBuf::from("/opt/homebrew/bin/omp"),
+            PathBuf::from("/usr/local/bin/omp"),
+        ];
+        if cfg!(windows)
+            && let Some(local) = std::env::var_os("LOCALAPPDATA")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .filter(|value| !value.is_empty())
+                        .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+                })
+        {
+            candidates.push(local.join("omp").join("omp"));
+        }
+        crate::executable::find_on_paths("omp", candidates).ok_or_else(|| {
             HarnessError::NotInstalled("Oh My Pi CLI: install omp or set OMP_EXECUTABLE".into())
         })
     }
@@ -130,7 +140,7 @@ impl OmpHarness {
             &["--no-session".into()],
             None,
             &[],
-            &Default::default(),
+            &crate::catalog_env::get(HarnessId::Omp),
         )?;
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         let grace = self.kill_grace;
@@ -177,7 +187,9 @@ async fn handshake(process: &mut Process, backlog: &mut Vec<Value>) -> Result<us
     }
     Ok(ready["maxReassembledFrameBytes"]
         .as_u64()
-        .map_or(INPUT_LIMIT, |limit| limit as usize))
+        .map_or(INPUT_LIMIT, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        }))
 }
 fn credential_providers(agent: &Path) -> String {
     use rusqlite::{Connection, OpenFlags};
@@ -207,6 +219,20 @@ fn credential_providers(agent: &Path) -> String {
         rows.collect()
     };
     read().unwrap_or_default()
+}
+fn effective_thinking_level(desired: &str, levels: &[Value]) -> Option<&'static str> {
+    const ORDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let rank = ORDER
+        .iter()
+        .position(|s| *s == desired)
+        .unwrap_or(ORDER.len() - 1);
+    let supported = |s: &&str| levels.iter().any(|v| v == *s);
+    ORDER[..=rank]
+        .iter()
+        .rev()
+        .copied()
+        .find(supported)
+        .or_else(|| ORDER[rank + 1..].iter().copied().find(supported))
 }
 fn thinking_selected(request: &RunRequest) -> bool {
     request.reasoning.is_some()
@@ -333,7 +359,10 @@ impl Harness for OmpHarness {
             None => vec![],
         };
         if request.resume.is_some()
-            && let Some(model) = request.model.as_deref().filter(|m| *m != "default")
+            && let Some(model) = request
+                .model
+                .as_deref()
+                .filter(|m| *m != "default" && !m.starts_with('-'))
         {
             args.extend(["--model".into(), model.into()]);
         }
@@ -354,11 +383,11 @@ impl Harness for OmpHarness {
                 process,
                 tx,
                 request,
-                norm: Normalizer::new(LABEL),
+                norm: Normalizer::for_omp(LABEL),
                 active: true,
                 interrupted: false,
                 initial_pending: true,
-                initial: None,
+                opener: None,
                 unsettled: false,
                 unacked: HashSet::new(),
                 outstanding: HashSet::new(),
@@ -387,12 +416,7 @@ impl Harness for OmpHarness {
                 _=consumer.closed()=>Ok(()),
             };
             if let Err(error) = result {
-                let status = runner.process.child.try_wait().ok().flatten();
-                runner.norm.error = Some(if status.is_some() {
-                    crate::crash_message(LABEL, status, &runner.process.tail)
-                } else {
-                    error.to_string()
-                });
+                runner.norm.error = Some(runner.process.failure_message(error).await);
             }
             runner.process.shutdown(kill_grace).await;
             let _ = runner.finish().await;
@@ -412,13 +436,13 @@ struct Runner {
     active: bool,
     interrupted: bool,
     initial_pending: bool,
-    initial: Option<String>,
+    opener: Option<String>,
     unsettled: bool,
     unacked: HashSet<String>,
     outstanding: HashSet<String>,
     deliveries: VecDeque<String>,
     queued: VecDeque<crate::SteerMessage>,
-    barrier: Option<String>,
+    barrier: Option<(String, tokio::time::Instant)>,
     session: String,
     assistant: String,
     lost_context: Option<String>,
@@ -448,6 +472,8 @@ impl Runner {
             return Ok(());
         }
         self.active = false;
+        self.unsettled = false;
+        self.parked = None;
         self.barrier = None;
         self.process.dialogs.cancel(&self.process.transport.client);
         self.emit(AgentEvent::Done {
@@ -557,18 +583,9 @@ impl Runner {
                     .unwrap_or("medium")
                     .to_owned()
             };
-            let order = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-            let rank = order
-                .iter()
-                .position(|s| *s == desired)
-                .unwrap_or(order.len() - 1);
-            let effective = order[..=rank]
-                .iter()
-                .rev()
-                .find(|s| levels.iter().any(|v| v == **s))
-                .ok_or_else(|| {
-                    HarnessError::Protocol("Oh My Pi returned no supported thinking level".into())
-                })?;
+            let effective = effective_thinking_level(&desired, &levels).ok_or_else(|| {
+                HarnessError::Protocol("Oh My Pi returned no supported thinking level".into())
+            })?;
             self.process
                 .query(
                     json!({"type":"set_thinking_level","level":effective}),
@@ -620,7 +637,7 @@ impl Runner {
         let images = self
             .images(&self.request.prompt, &self.request.attachments)
             .await;
-        self.initial = Some(self.submit(self.request.prompt.clone(), images)?);
+        self.opener = Some(self.submit(self.request.prompt.clone(), images)?);
         let mut open = true;
         loop {
             if self.unacked.is_empty()
@@ -628,7 +645,14 @@ impl Runner {
             {
                 if let Some(next) = &steer.config {
                     let mut backlog = vec![];
-                    self.configure(next, &mut backlog).await?;
+                    tokio::time::timeout(CONFIGURE_TIMEOUT, self.configure(next, &mut backlog))
+                        .await
+                        .map_err(|_| {
+                            HarnessError::Protocol(format!(
+                                "{LABEL} did not apply the model change within {}s",
+                                CONFIGURE_TIMEOUT.as_secs()
+                            ))
+                        })??;
                     self.request.model = next.model.clone();
                     self.request.reasoning = next.reasoning;
                     self.request.model_options = next.model_options.clone();
@@ -645,6 +669,7 @@ impl Runner {
                 let id = self.submit(steer.prompt.clone(), images)?;
                 if parked {
                     self.parked = Some(id.clone());
+                    self.opener = Some(id.clone());
                 }
                 self.deliveries.push_back(id);
                 self.barrier = None;
@@ -652,9 +677,19 @@ impl Runner {
             if !self.active && !open && self.queued.is_empty() {
                 return Ok(());
             }
+            let deadline = self
+                .barrier
+                .as_ref()
+                .map_or_else(tokio::time::Instant::now, |(_, deadline)| *deadline);
             tokio::select! {
                 incoming=self.process.next()=>self.frame(incoming?).await?,
-                steer=steering.recv(),if open=>match steer {Some(steer)=>self.queued.push_back(steer),None=>open=false}
+                steer=steering.recv(),if open=>match steer {Some(steer)=>self.queued.push_back(steer),None=>open=false},
+                _=tokio::time::sleep_until(deadline),if self.barrier.is_some()=>{
+                    return Err(HarnessError::Protocol(format!(
+                        "{LABEL} did not answer a state query within {}s",
+                        STATE_QUERY_TIMEOUT.as_secs()
+                    )));
+                }
             }
         }
     }
@@ -683,7 +718,7 @@ impl Runner {
             if self.deliveries.iter().any(|d| d == id) {
                 self.confirm_delivery(Some(id)).await?;
             }
-            if self.initial.as_deref() == Some(id) {
+            if self.opener.as_deref() == Some(id) {
                 self.initial_pending = false;
             }
         }
@@ -701,7 +736,7 @@ impl Runner {
                 .transport
                 .client
                 .request(json!({"type":"get_state"}))?;
-            self.barrier = Some(id);
+            self.barrier = Some((id, tokio::time::Instant::now() + STATE_QUERY_TIMEOUT));
         }
         Ok(())
     }
@@ -772,6 +807,11 @@ impl Runner {
                         text: format!("\n{}\n", string(&frame, "message")),
                     })
                     .await?;
+                } else if frame["method"] == "form" {
+                    self.emit(AgentEvent::TextDelta {
+                        text: FORM_NOTICE.into(),
+                    })
+                    .await?;
                 }
                 return Ok(());
             }
@@ -809,7 +849,11 @@ impl Runner {
                     )));
                 }
                 let id = string(&frame, "id").to_owned();
-                if self.barrier.as_deref() == Some(id.as_str()) {
+                if self
+                    .barrier
+                    .as_ref()
+                    .is_some_and(|(barrier, _)| *barrier == id)
+                {
                     self.barrier = None;
                     if self.active && self.outstanding.is_empty() && self.queued.is_empty() {
                         return self.state(response_data(frame, LABEL)?).await;
@@ -820,11 +864,19 @@ impl Runner {
                     return Ok(());
                 }
                 if frame["success"] != true {
-                    self.norm.error = Some(format!(
+                    let message = format!(
                         "Oh My Pi prompt: {}",
                         frame["error"].as_str().unwrap_or("command failed")
-                    ));
-                    self.deliveries.retain(|d| *d != id);
+                    );
+                    if self.opener.as_deref() == Some(id.as_str()) {
+                        if self.deliveries.contains(&id) {
+                            self.confirm_delivery(Some(&id)).await?;
+                        }
+                        self.norm.error = Some(message.clone());
+                    } else {
+                        self.deliveries.retain(|d| *d != id);
+                    }
+                    self.emit(AgentEvent::Error { message }).await?;
                     if self.unacked.contains(&id) {
                         return self.completed(&id).await;
                     }
@@ -866,6 +918,8 @@ impl Runner {
                 self.store.mark_submitted(&self.session)?;
                 if !self.active {
                     self.active = true;
+                    self.unsettled = true;
+                    self.opener = None;
                     self.norm.reset();
                     self.assistant = uuid::Uuid::new_v4().to_string();
                     self.started(
@@ -894,6 +948,18 @@ impl Runner {
 }
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+    #[test]
+    fn thinking_level_falls_back_down_then_up_and_fails_only_without_levels() {
+        let pick = |desired: &str, levels: serde_json::Value| {
+            super::effective_thinking_level(desired, levels.as_array().unwrap())
+        };
+        assert_eq!(pick("off", json!(["low", "high"])), Some("low"));
+        assert_eq!(pick("high", json!(["off", "low"])), Some("low"));
+        assert_eq!(pick("medium", json!(["off", "low", "high"])), Some("low"));
+        assert_eq!(pick("low", json!(["off", "low", "high"])), Some("low"));
+        assert_eq!(pick("off", json!([])), None);
+    }
     #[test]
     fn credential_key_follows_logins_not_token_refreshes() {
         let dir = tempfile::tempdir().unwrap();

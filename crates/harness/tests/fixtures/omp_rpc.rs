@@ -14,6 +14,7 @@ use std::{
 const MAX_FRAME: usize = 1024 * 1024;
 static V2: AtomicBool = AtomicBool::new(false);
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
+static STATES: AtomicU64 = AtomicU64::new(0);
 
 fn emit(v: Value) {
     let text = v.to_string();
@@ -204,6 +205,19 @@ impl Run {
                 self.active.store(false, Ordering::SeqCst);
                 emit(json!({"type":"session_settled"}));
                 drop(queued);
+                if text == "idle-reopen" {
+                    std::thread::sleep(Duration::from_millis(150));
+                    emit(json!({"type":"agent_start"}));
+                    emit(json!({"type":"message_start","message":{"role":"assistant"}}));
+                    message("idle turn", "stop");
+                    emit(
+                        json!({"type":"agent_end","messages":[],"isTerminal":true,"yielded":true}),
+                    );
+                    while !Path::new("release-reopen").exists() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    emit(json!({"type":"session_settled"}));
+                }
                 if text == "late-notify" {
                     std::thread::spawn(|| {
                         std::thread::sleep(Duration::from_millis(30));
@@ -313,6 +327,9 @@ fn main() {
                 V2.store(true, Ordering::SeqCst);
             }
             "get_state" => {
+                if Path::new("silent-state").exists() && STATES.fetch_add(1, Ordering::SeqCst) > 0 {
+                    continue;
+                }
                 let session = run.session.lock().unwrap();
                 let active = run.active.load(Ordering::SeqCst);
                 let mut state = json!({"sessionId":session.id,"isStreaming":active,"isSettled":!active,"isCompacting":false,"model":{"id":model,"provider":"mock","contextWindow":128000},"thinkingLevel":thinking});
@@ -421,6 +438,18 @@ fn main() {
                         json!({"type":"extension_ui_request","id":"question","method":text.split_whitespace().nth(1).unwrap_or("input"),"title":"Choose","options":["first","second"],"prefill":"initial\nvalue"}),
                     );
                     continue;
+                }
+                #[cfg(unix)]
+                if text == "delayed-crash" {
+                    let mut shell = std::process::Command::new("sh");
+                    shell.args([
+                        "-c",
+                        "echo 'mock delayed diagnostic' >&2; exec 1>&-; sleep 0.05; exit 7",
+                    ]);
+                    panic!(
+                        "exec failed: {}",
+                        std::os::unix::process::CommandExt::exec(&mut shell)
+                    );
                 }
                 if text == "crash" {
                     eprintln!("mock crash diagnostic");

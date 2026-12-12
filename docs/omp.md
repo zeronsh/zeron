@@ -11,9 +11,10 @@ Install with `curl -fsSL https://omp.sh/install | sh` (Windows:
 `irm https://omp.sh/install.ps1 | iex`) and sign in with `omp login`. Zeron
 does not manage OMP credentials, so OMP has no Accounts section. `OMP_EXECUTABLE`
 selects an explicit executable; otherwise Zeron uses its usual PATH, login-shell
-and install-dir discovery (`~/.local/bin`, `~/.bun/bin`). The agent directory
-follows OMP: a named profile (`OMP_PROFILE`, or `PI_PROFILE`), then
-`PI_CODING_AGENT_DIR`, then `~/.omp/agent`.
+and install-dir discovery (`~/.local/bin`, `~/.bun/bin`, and
+`%LOCALAPPDATA%\omp` on Windows). The agent directory follows OMP: a named
+profile (`OMP_PROFILE`, or `PI_PROFILE`), then `PI_CODING_AGENT_DIR`, then
+`~/.omp/agent`.
 
 Sessions retain their native id and JSONL history. Zeron records the id to
 absolute file mapping in `<agent>/zeron-sessions` and reopens the exact file
@@ -25,7 +26,8 @@ refresh the id and file mapping before the turn completes.
 
 Models and thinking levels come from `omp models --json`, which needs no model
 requests. The Thinking option can disable reasoning; unsupported saved effort
-levels are clamped to a supported lower level. Model switches do not persist
+levels are clamped to a supported lower level, or to the lowest supported
+level when none is lower. Model switches do not persist
 global defaults. Commands come from `get_available_commands` and
 `available_commands_update`, including extension commands and `skill:*`
 entries; OMP builtins such as `/compact` run natively and their output appears
@@ -44,7 +46,8 @@ Extension and `ask` dialogs (`select`, `confirm`, `input`, `editor`) use Zeron
 questions; timeouts, OMP cancellations and interruption remove pending
 questions. OMP 19.1+ asks `ask` questions as one HTML `form`, which Zeron does
 not show yet: it is answered at once with the form's defaults, so the turn goes
-on. Notifications and OMP error notices appear in the transcript.
+on, and a one-line notice in the transcript says the defaults were used.
+Notifications and OMP error notices appear in the transcript.
 Terminal-only extension UI is not rendered.
 
 Zeron's tools follow the run's mode (`docs/mcp.md`). CLI-first runs get the

@@ -4,6 +4,7 @@ use zeron_proto::{AgentEvent, DoneStatus, ToolCall, ToolDiff};
 
 pub(crate) struct Normalizer {
     label: &'static str,
+    omp: bool,
     text: HashMap<usize, String>,
     thinking: HashMap<usize, String>,
     tools: HashMap<String, (String, Value)>,
@@ -20,6 +21,7 @@ impl Normalizer {
     pub fn new(label: &'static str) -> Self {
         Self {
             label,
+            omp: false,
             text: HashMap::new(),
             thinking: HashMap::new(),
             tools: HashMap::new(),
@@ -28,8 +30,11 @@ impl Normalizer {
             window: None,
         }
     }
-    fn omp(&self) -> bool {
-        self.label != "Pi"
+    pub fn for_omp(label: &'static str) -> Self {
+        Self {
+            omp: true,
+            ..Self::new(label)
+        }
     }
     pub fn reset(&mut self) {
         self.error = None;
@@ -124,7 +129,7 @@ impl Normalizer {
                     let args = frame["args"].clone();
                     events.push(AgentEvent::ToolCall {
                         id: id.clone(),
-                        call: tool(name, &args, self.omp()),
+                        call: tool(name, &args, self.omp),
                     });
                     self.tools.insert(id, (name.into(), args));
                 }
@@ -140,7 +145,7 @@ impl Normalizer {
                         .collect::<Vec<_>>()
                         .join("\n")
                 });
-                let omp = self.omp();
+                let omp = self.omp;
                 let diff = info.as_ref().and_then(|(name, args)| {
                     if frame["isError"] == true {
                         return None;
@@ -292,7 +297,7 @@ mod tests {
     }
     #[test]
     fn omp_replace_edits_keep_their_diff_and_patch_edits_do_not_invent_one() {
-        let mut n = Normalizer::new("Oh My Pi");
+        let mut n = Normalizer::for_omp("Oh My Pi");
         n.map(&json!({"type":"tool_execution_start","toolCallId":"r","toolName":"edit","args":{"path":"a","old_string":"old","new_string":"new"}}));
         let events = n.map(&json!({"type":"tool_execution_end","toolCallId":"r","isError":false,"result":{"content":[]}}));
         assert!(

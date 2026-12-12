@@ -277,6 +277,9 @@ impl Chunks {
         let part = base64::engine::general_purpose::STANDARD
             .decode(frame["data"].as_str().unwrap_or_default())
             .map_err(|e| format!("invalid RPC chunk data: {e}"))?;
+        if part.is_empty() && self.count > 1 {
+            return Err("empty RPC chunk in a multi-chunk sequence".into());
+        }
         if self.data.len() + part.len() > self.length {
             return Err("RPC chunk data exceeds its byteLength".into());
         }
@@ -290,11 +293,9 @@ impl Chunks {
         if data.len() != length {
             return Err("RPC chunk data does not match its byteLength".into());
         }
-        let text =
-            std::str::from_utf8(&data).map_err(|e| format!("RPC chunk is not UTF-8: {e}"))?;
-        serde_json::from_str(text)
+        parse_frame(&data)
             .map(Some)
-            .map_err(|e| format!("invalid chunked RPC JSON: {e}"))
+            .ok_or_else(|| "invalid chunked RPC JSON".into())
     }
 }
 
@@ -372,8 +373,10 @@ mod tests {
         assert_eq!(parse_frame(trailing).unwrap()["t"], "a\u{fffd}b\u{fffd}");
     }
     fn chunks(value: &Value, id: &str, size: usize) -> Vec<Value> {
+        raw_chunks(value.to_string().as_bytes(), id, size)
+    }
+    fn raw_chunks(bytes: &[u8], id: &str, size: usize) -> Vec<Value> {
         use base64::Engine;
-        let bytes = value.to_string().into_bytes();
         let parts: Vec<_> = bytes.chunks(size).collect();
         parts
             .iter()
@@ -383,6 +386,36 @@ mod tests {
                     "byteLength":bytes.len(),"data":base64::engine::general_purpose::STANDARD.encode(part)})
             })
             .collect()
+    }
+    #[test]
+    fn a_chunked_frame_with_a_lone_surrogate_is_repaired() {
+        let raw = br#"{"type":"message_update","text":"cut \ud83d here"}"#;
+        let mut state = Chunks::default();
+        let mut frames = raw_chunks(raw, "rpc-1", 9).into_iter();
+        let last = frames.next_back().unwrap();
+        for frame in frames {
+            assert_eq!(state.accept(frame).unwrap(), None);
+        }
+        assert_eq!(
+            state.accept(last).unwrap().unwrap(),
+            json!({"type":"message_update","text":"cut \u{fffd} here"})
+        );
+    }
+    #[test]
+    fn an_empty_chunk_in_a_multi_chunk_sequence_is_a_protocol_failure() {
+        let value = json!({"type":"response","data":"x".repeat(100)});
+        let mut parts = chunks(&value, "rpc-1", 100);
+        assert_eq!(parts.len(), 2);
+        let mut empty = parts[0].clone();
+        empty["data"] = json!("");
+        parts.insert(1, empty);
+        for (index, part) in parts.iter_mut().enumerate() {
+            part["index"] = json!(index);
+            part["count"] = json!(3);
+        }
+        let mut state = Chunks::default();
+        assert_eq!(state.accept(parts.remove(0)).unwrap(), None);
+        assert!(state.accept(parts.remove(0)).is_err());
     }
     #[tokio::test]
     async fn chunked_frames_reassemble_in_wire_order() {
