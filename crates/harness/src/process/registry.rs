@@ -70,7 +70,11 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
         let claude_config = claude_config_of(command);
         let origin = env_of(command, zeron_proto::ORIGIN_ENV);
         #[cfg(target_os = "linux")]
-        let child = linux::spawn(command)?;
+        let child = {
+            let label = scope_label(&program, origin.as_deref());
+            let _armed = super::scope::arm(command, &label);
+            linux::spawn(command)?
+        };
         #[cfg(not(target_os = "linux"))]
         let child = command.spawn()?;
         if let Some(pid) = child.id() {
@@ -80,6 +84,18 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     }
     #[cfg(not(unix))]
     command.spawn()
+}
+
+#[cfg(target_os = "linux")]
+fn scope_label(program: &str, origin: Option<&str>) -> String {
+    let name = Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_owned());
+    match origin {
+        Some(origin) => format!("{name} ({origin})"),
+        None => name,
+    }
 }
 
 #[cfg(unix)]
@@ -171,6 +187,8 @@ fn record(
 pub(crate) fn forget(pid: u32) {
     #[cfg(unix)]
     {
+        #[cfg(target_os = "linux")]
+        super::scope::forget(pid as i32);
         let mut state = state();
         state.active_origins.retain(|(p, _, _)| *p != pid as i32);
         let before = state.agents.len();
@@ -421,6 +439,8 @@ pub fn sweep_in_background(data_dir: &Path) {
         let started = std::thread::Builder::new()
             .name("zeron-agent-sweep".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                super::scope::reset_stale();
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
