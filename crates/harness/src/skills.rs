@@ -7,6 +7,14 @@ use zeron_proto::{HarnessId, invocation::Skill};
 
 const MAX_DISCOVERY_ENTRIES: usize = 4096;
 
+const SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    ".venv",
+    "__pycache__",
+    "node_modules",
+    "site-packages",
+];
+
 #[derive(Default)]
 pub(crate) struct CommandDiscovery {
     latest:
@@ -269,7 +277,12 @@ fn scan_root(
         for entry in children {
             let path = entry.path();
             if path.is_dir() {
-                pending.push((path, depth + 1));
+                if !SKIPPED_DIRS
+                    .iter()
+                    .any(|skipped| entry.file_name() == *skipped)
+                {
+                    pending.push((path, depth + 1));
+                }
                 continue;
             }
             let legacy_commands = root.file_name().is_some_and(|name| name == "commands");
@@ -456,6 +469,50 @@ mod tests {
         scan_root(&repo, "", HarnessId::Pi, &mut found, &mut remaining).unwrap();
         assert_eq!(remaining, 0);
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn discovery_skips_dependency_folders_so_later_roots_are_still_scanned() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        write(
+            &home,
+            ".agents/skills/tool/SKILL.md",
+            "---\nname: tool\n---\nBody",
+        );
+        for dir in [
+            ".git",
+            ".venv",
+            "__pycache__",
+            "node_modules",
+            "site-packages",
+        ] {
+            write(
+                &home,
+                &format!(".agents/skills/tool/{dir}/package/SKILL.md"),
+                "---\nname: package\n---\nBody",
+            );
+        }
+        for index in 0..MAX_DISCOVERY_ENTRIES + 100 {
+            write(
+                &home,
+                &format!(".agents/skills/tool/node_modules/file-{index}.js"),
+                "x",
+            );
+        }
+        write(
+            &repo,
+            ".agents/skills/local/SKILL.md",
+            "---\nname: local\n---\nBody",
+        );
+        let names: Vec<_> = discover_at(HarnessId::Cursor, &repo, &home)
+            .unwrap()
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert_eq!(names, ["local", "tool"]);
     }
 
     #[cfg(unix)]
