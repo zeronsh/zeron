@@ -183,6 +183,9 @@ end
 ui.command { id = "send_fails", title = "Sends fail", run = function()
 	send_fails:set(true)
 end }
+stub_store.configure = function(id: string, patch: { [string]: any })
+	note(`configure:{id}:{patch.access or ""}:{if patch.plan == nil then "" elseif patch.plan then "plan" else "noplan"}`)
+end
 stub_store.refs = function(path: string, _device: string?): any
 	local worktree = if path == "/proj" and parent_place.cwd ~= "/proj" then parent_place.cwd else nil
 	return settled(true, { { name = "main", current = true }, { name = "feature", current = false, worktree = worktree } })
