@@ -5197,6 +5197,18 @@ pub(crate) fn built_entry(
     device: Option<&str>,
     model: Option<&str>,
 ) -> Option<Value> {
+    let outer = LIVE_ENTRY.replace(entry["id"].as_str().map(Rc::from));
+    let row = built_entry_in(entry, doc, device, model);
+    LIVE_ENTRY.set(outer);
+    row
+}
+
+fn built_entry_in(
+    entry: &Json,
+    doc: &str,
+    device: Option<&str>,
+    model: Option<&str>,
+) -> Option<Value> {
     let settled = entry["status"].as_str() != Some("streaming");
     if settled {
         ROW_BUILD.set(Some(RowBuild::default()));
@@ -5513,7 +5525,8 @@ const COMMON_MOST: usize = 4096;
 thread_local! {
     static COMMON: RefCell<std::collections::HashSet<Rc<str>>> = RefCell::default();
     static ROW_BUILD: RefCell<Option<RowBuild>> = const { RefCell::new(None) };
-    static LIVE_TOOLS: RefCell<rustc_hash::FxHashMap<String, [Option<(Json, Option<Value>)>; 2]>> = RefCell::default();
+    static LIVE_TOOLS: RefCell<rustc_hash::FxHashMap<String, [Option<LiveTool>; 2]>> = RefCell::default();
+    static LIVE_ENTRY: RefCell<Option<Rc<str>>> = const { RefCell::new(None) };
     static LIVE_PASS: RefCell<Option<rustc_hash::FxHashMap<(*const Json, bool), Option<Value>>>> = const { RefCell::new(None) };
     static PATCHED: RefCell<Option<rustc_hash::FxHashSet<String>>> = const { RefCell::new(None) };
     static COMPACT_SHOWN: Cell<bool> = const { Cell::new(false) };
@@ -5528,6 +5541,15 @@ pub(crate) fn trusting<T>(patched: Option<&std::collections::HashSet<String>>, b
 }
 
 const LIVE_TOOLS_MOST: usize = 8192;
+
+// A part's id is unique only within its message: the engine names every
+// message's first thought "r0". So a kept row remembers the message it was
+// built for, and is trusted without a look only for that message.
+struct LiveTool {
+    entry: Option<Rc<str>>,
+    part: Json,
+    built: Option<Value>,
+}
 
 #[derive(Default)]
 struct RowBuild {
@@ -6651,8 +6673,12 @@ fn tool_live(part: &Json, live: bool) -> Option<Value> {
 
 fn live_tool(id: &str, part: &Json, live: bool) -> Option<Value> {
     let unchanged = PATCHED.with_borrow(|patched| patched.as_ref().is_some_and(|patched| !patched.contains(id)));
+    let entry = LIVE_ENTRY.with_borrow(Clone::clone);
     let kept = LIVE_TOOLS.with_borrow(|kept| {
-        kept.get(id)?[usize::from(live)].as_ref().filter(|(was, _)| unchanged || was == part).map(|(_, built)| built.clone())
+        kept.get(id)?[usize::from(live)]
+            .as_ref()
+            .filter(|was| (unchanged && entry.is_some() && was.entry == entry) || was.part == *part)
+            .map(|was| was.built.clone())
     });
     if let Some(built) = kept {
         return built;
@@ -6666,7 +6692,7 @@ fn live_tool(id: &str, part: &Json, live: bool) -> Option<Value> {
             kept.insert(id.to_owned(), Default::default());
         }
         if let Some(slots) = kept.get_mut(id) {
-            slots[usize::from(live)] = Some((part.clone(), built.clone()));
+            slots[usize::from(live)] = Some(LiveTool { entry, part: part.clone(), built: built.clone() });
         }
     });
     built
@@ -9520,6 +9546,26 @@ mod tests {
 
     fn text_of(v: &Value, key: &str) -> String {
         v.field(key).map(text).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_reply_being_written_never_shows_an_older_replys_thought() {
+        let thought = |row: &Value| {
+            let Some(Value::List(tools)) = row.field("tools") else { panic!("tools") };
+            let found = tools.iter().find(|t| text_of(t, "kind") == "thought").expect("a thought row");
+            text_of(found, "call")
+        };
+        let older = json!({ "id": "a", "role": "assistant", "status": "streaming",
+            "parts": [{ "id": "r0", "kind": "reasoning", "text": "Thinking about the old question." },
+                { "id": "t1", "kind": "text", "text": "Earlier answer." }] });
+        let row = built_entry(&older, "doc", None, None).expect("a row");
+        assert_eq!(thought(&row), "Thinking about the old question.");
+        let newer = json!({ "id": "b", "role": "assistant", "status": "streaming",
+            "parts": [{ "id": "r0", "kind": "reasoning", "text": "Thinking about the new question." },
+                { "id": "t1", "kind": "text", "text": "Now answering." }] });
+        let patched: std::collections::HashSet<String> = ["t1".to_owned()].into_iter().collect();
+        let row = trusting(Some(&patched), || built_entry(&newer, "doc", None, None)).expect("a row");
+        assert_eq!(thought(&row), "Thinking about the new question.");
     }
 
     #[test]
