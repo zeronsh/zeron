@@ -19,7 +19,7 @@ use zeron_proto::{
 use crate::process::{Child, ChildStdin, Command, Stdio};
 use crate::{Harness, HarnessError, RunControls, Signal, send_signal, shutdown_child};
 
-const CURSOR_SDK_PIN: &str = "@cursor/sdk@1.0.32";
+const CURSOR_SDK_PIN: &str = "@cursor/sdk@1.6.0";
 const SHIM_NAME: &str = "zeron-cursor-shim.mjs";
 const SHIM_SOURCE: &str = include_str!("shim.mjs");
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(12);
