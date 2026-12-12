@@ -29,7 +29,7 @@ local LOOKS: { [string]: Look } = {
 	xhigh = { token = "xhigh", to = 0.82, wander = 0.38, drift = 0.38 },
 	max = { token = "max", to = 0.96, wander = 0.44, drift = 0.48 },
 }
-LOOKS.extended, LOOKS.ultra, LOOKS.deep = LOOKS.xhigh, LOOKS.max, LOOKS.max
+LOOKS.extended, LOOKS.ultra, LOOKS.persistent, LOOKS.deep = LOOKS.xhigh, LOOKS.max, LOOKS.max, LOOKS.max
 local LADDER = { "none", "minimal", "low", "medium", "high", "xhigh", "max" }
 local function look_of(id: string, i: number, n: number): Look
 	local known = LOOKS[id]

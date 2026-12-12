@@ -1195,7 +1195,8 @@ async fn models_discovers_visible_catalog_with_pagination() {
     let missing = CodexHarness::new().with_executable("/nonexistent/codex-nowhere");
     assert_eq!(missing.id(), HarnessId::Codex);
     assert_eq!(missing.display_name(), "Codex");
-    assert_eq!(missing.reasoning_levels().len(), 7);
+    assert_eq!(missing.reasoning_levels().len(), 8);
+    assert!(missing.reasoning_levels().contains(&ReasoningLevel::Persistent));
 }
 
 #[tokio::test]
@@ -1650,6 +1651,55 @@ async fn live_real_app_server_single_turn() {
     })
     .await
     .expect("live turn finished in time");
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SessionStarted { .. })),
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Done {
+            status: DoneStatus::Completed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+#[ignore = "spawns the real codex app-server; needs install + auth + network"]
+async fn live_real_app_server_persistent_mode() {
+    let harness = CodexHarness::new();
+    let models = harness.models().await.expect("models");
+    let astra = models
+        .iter()
+        .find(|m| m.id == "gpt-6.3-astra")
+        .expect("gpt-6.3-astra in live codex catalog");
+    assert!(
+        astra.reasoning_levels.contains(&ReasoningLevel::Persistent),
+        "expected persistent in {:?}",
+        astra.reasoning_levels
+    );
+    let mut req = request("Reply with exactly the word: pong");
+    req.model = Some("gpt-6.3-astra".into());
+    req.reasoning = Some(ReasoningLevel::Persistent);
+    req.cwd = std::env::temp_dir().display().to_string();
+    let (controls, _steer, _token) = controls("Yes");
+    let mut stream = harness.run(req, controls).await.expect("run starts");
+    let events = tokio::time::timeout(Duration::from_secs(120), async {
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next().await {
+            let ev = ev.expect("stream event");
+            let done = matches!(ev, AgentEvent::Done { .. });
+            events.push(ev);
+            if done {
+                break;
+            }
+        }
+        events
+    })
+    .await
+    .expect("live persistent turn finished in time");
     assert!(
         events
             .iter()

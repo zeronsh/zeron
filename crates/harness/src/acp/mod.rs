@@ -100,7 +100,10 @@ fn default_effort_values(
         ReasoningLevel::High => vec!["high"],
         ReasoningLevel::XHigh => vec!["xhigh", "extra_high", "x-high", "high"],
         ReasoningLevel::Max => vec!["max", "xhigh", "high"],
-        ReasoningLevel::Ultra | ReasoningLevel::Ultracode | ReasoningLevel::Ultrathink => {
+        ReasoningLevel::Ultra
+        | ReasoningLevel::Persistent
+        | ReasoningLevel::Ultracode
+        | ReasoningLevel::Ultrathink => {
             vec!["ultra", "max", "high"]
         }
     }
@@ -3569,6 +3572,7 @@ fn reasoning_from_value(value: &str) -> Option<ReasoningLevel> {
         "xhigh" | "extrahigh" => Some(ReasoningLevel::XHigh),
         "max" => Some(ReasoningLevel::Max),
         "ultra" => Some(ReasoningLevel::Ultra),
+        "persistent" => Some(ReasoningLevel::Persistent),
         "ultracode" => Some(ReasoningLevel::Ultracode),
         "ultrathink" => Some(ReasoningLevel::Ultrathink),
         _ => None,

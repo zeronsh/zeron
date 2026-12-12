@@ -316,6 +316,7 @@ pub enum ReasoningLevel {
     XHigh,
     Max,
     Ultra,
+    Persistent,
     Ultracode,
     Ultrathink,
 }
