@@ -191,7 +191,7 @@ local function Composer(): Node
 					end
 					if v ~= nil and not equal(locals[k]:peek(), v) then
 						locals[k]:set(v)
-					elseif v == nil and (k == "model" or k == "effort") and locals[k]:peek() ~= nil then
+					elseif v == nil and (k == "model" or k == "effort" or k == "access") and locals[k]:peek() ~= nil then
 						locals[k]:set(nil)
 					end
 					applied[k] = if v ~= nil then v else locals[k]:peek()
@@ -201,6 +201,14 @@ local function Composer(): Node
 				end
 				if s.project and project:peek() ~= s.project then
 					project:set(s.project)
+				end
+			else
+				-- (Its session not ready yet: the access its record gives, if
+				-- it gives one; never the chat shown before's.)
+				local raw = store.session:peek()
+				local known = if raw and raw.id == id then raw.access else nil
+				if access:peek() ~= known then
+					access:set(known)
 				end
 			end
 		end)

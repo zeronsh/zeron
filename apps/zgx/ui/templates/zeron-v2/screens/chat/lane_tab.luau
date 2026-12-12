@@ -236,7 +236,11 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 				end
 			end
 		end
-		acc = acc or "full"
+		-- (A new chat starts on full access; a made one's access is its
+		-- record's, unknown till that comes: never shown as full meanwhile.)
+		if acc == nil and unsent() then
+			acc = "full"
+		end
 		local was = seeded:peek()
 		local now = table.clone(was)
 		local first = next(was) == nil
@@ -269,6 +273,37 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		end
 		if not same(now, was) then
 			seeded:set(now)
+		end
+	end)
+	-- A made chat's access and plan picked here are the chat's at once, as
+	-- on the chat page: saved now, not held until its next message (its
+	-- model and effort are drafts, sent with it). A pick is a value apart
+	-- from what its record last gave (`seeded`), so a record changing
+	-- elsewhere is followed, never written back.
+	ui.effect(function()
+		local picked = { access = access:get(), plan = plan:get() }
+		local given = seeded:get()
+		if unsent() then
+			return
+		end
+		local s = session:get()
+		if not s or s.id ~= chat or s.state ~= "ready" then
+			return
+		end
+		local patch: { [string]: any } = {}
+		local changed = false
+		for k, v in picked do
+			local was, saved = given[k], s[k]
+			if k == "plan" then
+				v, was, saved = v == true, was == true, saved == true
+			end
+			if v ~= nil and v ~= was and v ~= saved then
+				patch[k] = v
+				changed = true
+			end
+		end
+		if changed then
+			store.configure(chat, patch)
 		end
 	end)
 	ui.effect(function()

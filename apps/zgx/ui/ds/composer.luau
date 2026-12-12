@@ -1325,6 +1325,8 @@ return ui.component(function(props: Props): Node
 			end,
 			tone = "chip",
 			label = locale.t("ds.composer.access.label") :: any,
+			-- (Its chat's access not known yet: named as what it picks.)
+			placeholder = locale.t("ds.composer.access.label") :: any,
 			search = false,
 			width = 300,
 			detail = if plan

@@ -7023,11 +7023,14 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         Some(m) => Value::from(chats.label_of(harness, Some(m)).unwrap_or_else(|| m.to_owned()).as_str()),
         None => chats.label_of(harness, None).map_or(Value::Nil, |l| Value::from(l.as_str())),
     };
+    // A config leaves out `access` when it's full access, so only a config
+    // that's here says so: with none yet (its row not come), it's unknown.
     let access = match config["access"].as_str() {
-        Some("supervised") => "supervised",
-        Some("auto-accept-edits") => "edits",
-        Some("auto") => "auto",
-        _ => "full",
+        _ if !config.is_object() => Value::Nil,
+        Some("supervised") => Value::from("supervised"),
+        Some("auto-accept-edits") => Value::from("edits"),
+        Some("auto") => Value::from("auto"),
+        _ => Value::from("full"),
     };
     let fast = fast_in(&config["modelOptions"]);
     let options = options_value(&config["modelOptions"]);
@@ -7075,7 +7078,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         ("effort", s(&config["reasoning"])),
         ("fast", Value::Bool(fast)),
         ("options", options),
-        ("access", Value::from(access)),
+        ("access", access),
         ("plan", Value::Bool(config["plan"].as_bool() == Some(true))),
         ("running", Value::Bool(live)),
         ("steers", Value::Bool(chats.steers(harness))),
@@ -8134,6 +8137,19 @@ mod tests {
         );
         assert_eq!(agent(&chats).as_deref(), Some("codex"));
         assert!(matches!(session_value(&chats, &open, false).field("model"), None | Some(Value::Nil)));
+    }
+
+    #[test]
+    fn a_sessions_access_is_unknown_until_its_row_says_it() {
+        let chats = Chats::default();
+        let open = Open { id: "c".into(), heard: true, ..Open::default() };
+        let access = |chats: &Chats| session_value(chats, &open, false).field("access").map(text).filter(|a| !a.is_empty());
+        assert_eq!(session_value(&chats, &open, false).field("state").map(text).as_deref(), Some("ready"));
+        assert_eq!(access(&chats), None, "no row yet: never Full access");
+        chats.chats.borrow_mut().insert("c".into(), json!({ "id": "c", "config": { "harness": "claude-code", "access": "auto-accept-edits" } }));
+        assert_eq!(access(&chats).as_deref(), Some("edits"));
+        chats.chats.borrow_mut().insert("c".into(), json!({ "id": "c", "config": { "harness": "claude-code" } }));
+        assert_eq!(access(&chats).as_deref(), Some("full"), "a config without access is full access");
     }
 
     #[test]
