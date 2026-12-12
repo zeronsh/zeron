@@ -81,6 +81,7 @@ pub async fn login(config: EngineConfig) -> anyhow::Result<()> {
         println!("Auth is in dev mode (no WorkOS client id) — there is nothing to sign in to.");
         return Ok(());
     }
+    auth.refuse_foreign_session()?;
     if let AuthState::SignedIn { user, org_id } = auth.state() {
         println!(
             "Already signed in as {}{}.",
@@ -172,6 +173,10 @@ pub async fn status(config: EngineConfig) -> anyhow::Result<()> {
     }
     println!("Mode:     {}", account.mode);
     println!("Auth:     {}", account.auth);
+    let foreign = auth.foreign_session();
+    if let Some(refusal) = &foreign {
+        println!("Session:  {refusal}");
+    }
     match InstanceLock::holder(&config.data_dir) {
         Some(pid) => println!("Engine:   running (pid {pid})"),
         None => println!("Engine:   not running"),
@@ -187,7 +192,7 @@ pub async fn status(config: EngineConfig) -> anyhow::Result<()> {
         },
         config.ipc_port
     );
-    if !account.healthy {
+    if !account.healthy || foreign.is_some() {
         std::process::exit(1);
     }
     Ok(())
@@ -304,5 +309,18 @@ mod tests {
             Engine::initial_workspace_scope(&after),
             WorkspaceScope::Local
         );
+    }
+
+    #[tokio::test]
+    async fn login_refuses_a_session_signed_in_through_another_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.json");
+        let seeded = r#"{"refreshToken":"refresh-1","user":{"id":"user-1","email":"user@example.com"},"orgId":"org-1","workosClientId":"client_other"}"#;
+        std::fs::write(&session, seeded).unwrap();
+
+        let refusal = login(config(dir.path())).await.unwrap_err().to_string();
+
+        assert!(refusal.contains("client_other"), "{refusal}");
+        assert_eq!(std::fs::read_to_string(&session).unwrap(), seeded);
     }
 }

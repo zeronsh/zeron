@@ -389,6 +389,10 @@ async fn headless_flow_exchanges_pasted_code_and_gates_on_org() {
     let session_file = dir.path().join("session.json");
     let raw = std::fs::read_to_string(&session_file).expect("session persisted");
     assert!(raw.contains("refresh-1"));
+    assert!(
+        raw.contains(r#""workosClientId":"client_test""#),
+        "a session keeps the client it was signed in through: {raw}"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -519,6 +523,54 @@ async fn revoked_refresh_token_signs_out() {
         "revocation must not rewrite the captured startup fact"
     );
     assert!(!dir.path().join("session.json").exists());
+}
+
+#[tokio::test]
+async fn a_session_signed_in_through_another_client_is_refused_and_kept() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let session_file = dir.path().join("session.json");
+    let seeded = r#"{"refreshToken":"dead","user":{"id":"user_1","email":"w@example.com"},"orgId":"org_1","workosClientId":"client_self_hosted"}"#;
+    std::fs::write(&session_file, seeded).expect("seed session");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+
+    let refusal = auth
+        .refuse_foreign_session()
+        .expect_err("another client's session is refused")
+        .to_string();
+    assert!(
+        refusal.contains("client_self_hosted") && refusal.contains("client_test"),
+        "the refusal names both clients: {refusal}"
+    );
+    assert_eq!(auth.foreign_session(), Some(refusal));
+    assert_eq!(edge.state.refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read_to_string(&session_file).expect("session kept"),
+        seeded
+    );
+
+    std::fs::write(
+        &session_file,
+        seeded.replace("client_self_hosted", "client_test"),
+    )
+    .expect("seed own session");
+    let auth = Auth::new(workos_config(&edge.url(), dir.path()));
+    assert!(auth.refuse_foreign_session().is_ok());
+    assert_eq!(auth.foreign_session(), None);
+}
+
+#[tokio::test]
+async fn a_session_from_before_clients_were_kept_takes_its_engine_s_on_refresh() {
+    let edge = StubEdge::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let auth = persisted_auth(&edge, dir.path());
+    assert!(auth.refuse_foreign_session().is_ok());
+
+    auth.access_token().await.expect("refreshed");
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("session.json")).unwrap()).unwrap();
+    assert_eq!(stored["refreshToken"], "rotated-1");
+    assert_eq!(stored["workosClientId"], "client_test");
 }
 
 #[tokio::test]

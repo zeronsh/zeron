@@ -97,9 +97,7 @@ impl Config {
         callback_port: u16,
     ) -> Result<Self, Refusal> {
         let production = crate::auth::production();
-        if (edge, client, callback_port) != (production.edge.as_str(), production.client.as_str(), production.port) {
-            return Err(format!("{edge} isn't production's edge and sign-in"));
-        }
+        let custom = (edge, client, callback_port) != (production.edge.as_str(), production.client.as_str(), production.port);
         let port = zeron_cli::ipc_port_from(var("ZERON_IPC_PORT").as_deref());
         let data_dir = zeron_cli::paths::resolve_data_dir(|key| match key {
             "HOME" => Some(home.as_os_str().to_owned()),
@@ -110,6 +108,14 @@ impl Config {
         }
         if same_dir(&data_dir, &home.join(STAGING_DATA)) {
             return Err(format!("~/{STAGING_DATA} is the staging engine's"));
+        }
+        if custom {
+            if let Some(dir) = production_dirs(&var, home).into_iter().find(|dir| same_dir(&data_dir, dir)) {
+                return Err(format!("{} is the production engine's; {edge} needs a ZERON_DATA_DIR of its own", dir.display()));
+            }
+            if port == zeron_cli::DEFAULT_IPC_PORT {
+                return Err(format!("port {port} is the production engine's; {edge} needs a ZERON_IPC_PORT of its own"));
+            }
         }
         Ok(Self {
             port,
@@ -424,6 +430,29 @@ mod tests {
         assert!(config_of(&[("ZERON_DATA_DIR", "/Users/someone/.zeron-staging")], home, Some(&exe), &prod.edge).is_err());
         assert!(config_of(&[], home, Some(&exe), "https://staging.zeron.sh").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "beta")]
+    #[test]
+    fn a_beta_build_keeps_a_self_hosted_edge_off_the_production_engine() {
+        let home = Path::new("/Users/someone");
+        let edge = "https://zeron.example.com";
+        let custom = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Config::from_vars(move |key| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()), home, None, edge, "client_self_hosted", 27642)
+        };
+        let own = "/Users/someone/.zeron-self-hosted";
+        if !cfg!(windows) {
+            assert!(custom(&[]).is_err(), "~/.zeron and port 27654 are production's");
+            assert!(custom(&[("ZERON_IPC_PORT", "27655")]).is_err(), "~/.zeron is production's");
+        }
+        assert!(custom(&[("ZERON_DATA_DIR", "/Users/someone/.zeron"), ("ZERON_IPC_PORT", "27655")]).is_err());
+        assert!(custom(&[("ZERON_DATA_DIR", "/Users/someone/.comet-native"), ("ZERON_IPC_PORT", "27655")]).is_err());
+        assert!(custom(&[("ZERON_DATA_DIR", own)]).is_err(), "port 27654 is production's");
+        let at = custom(&[("ZERON_DATA_DIR", own), ("ZERON_IPC_PORT", "27655")]).unwrap();
+        assert_eq!((at.port, at.data_dir.clone()), (27655, PathBuf::from(own)));
+        assert_eq!((at.edge.as_str(), at.client.as_str(), at.callback_port), (edge, "client_self_hosted", 27642));
+        assert!(at.follows_bundle());
     }
 
     #[cfg(unix)]
