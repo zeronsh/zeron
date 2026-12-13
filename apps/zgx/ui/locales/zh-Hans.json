@@ -3143,6 +3143,7 @@
       "side_chat": "侧边对话",
       "placeholder": "询问侧边对话…",
       "didnt_send": "消息未发送",
+      "file_too_large": "文件太大，无法上传（最大 24 MB）。",
       "couldnt_fork": "无法分叉此对话",
       "forking": "正在分叉…",
       "retry": "重试"
@@ -3230,6 +3231,7 @@
       "edit_conflict": "队列中的消息已更改：你的编辑未保存",
       "edit_not_saved": "你的编辑未保存",
       "didnt_send": "消息未发送",
+      "file_too_large": "文件太大，无法上传（最大 24 MB）。",
       "didnt_remove": "无法移除这条消息",
       "starting_cloud": "正在启动 Cloud 设备…",
       "starting": "正在开始对话…",

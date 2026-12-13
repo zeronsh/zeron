@@ -1121,42 +1121,49 @@ pub(crate) async fn load_images_capped(paths: &[String], each: u64, total: u64) 
     let mut images = vec![];
     let mut inlined = 0u64;
     for path in paths {
-        match tokio::fs::metadata(path).await {
-            Ok(meta) if meta.len() <= each && meta.len() <= total - inlined => {}
-            Ok(_) => {
+        let cap = each.min(total.saturating_sub(inlined));
+        let owned = std::path::PathBuf::from(path);
+        let read = tokio::task::spawn_blocking(move || {
+            crate::bounded_file::read_if_header(&owned, cap, 12, |head| {
+                if head.starts_with(b"\x89PNG") {
+                    Some("image/png")
+                } else if head.starts_with(b"\xff\xd8\xff") {
+                    Some("image/jpeg")
+                } else if head.starts_with(b"GIF8") {
+                    Some("image/gif")
+                } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+                    Some("image/webp")
+                } else {
+                    None
+                }
+            })
+            .map(|found| {
+                found.map(|(mime, bytes)| {
+                    let len = bytes.len() as u64;
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    (mime, len, data)
+                })
+            })
+        })
+        .await;
+        match read {
+            Ok(Ok(Some((mime, len, data)))) => {
+                inlined += len;
+                images.push(json!({"type":"image","data":data,"mimeType":mime}));
+            }
+            Ok(Ok(None)) => {
+                tracing::debug!(%path, "Pi attachment is not an inlinable image; path ref only");
+            }
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
                 tracing::debug!(%path, "Pi attachment over inline cap; path ref only");
-                continue;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%path, %error, "Pi attachment unreadable; path ref only");
             }
             Err(error) => {
-                tracing::warn!(%path, %error, "Pi attachment unreadable; path ref only");
-                continue;
+                tracing::warn!(%path, %error, "Pi attachment reader task failed; path ref only");
             }
         }
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(%path, %error, "Pi attachment unreadable; path ref only");
-                continue;
-            }
-        };
-        let mime = if bytes.starts_with(b"\x89PNG") {
-            "image/png"
-        } else if bytes.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
-        } else if bytes.starts_with(b"GIF8") {
-            "image/gif"
-        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-            "image/webp"
-        } else {
-            tracing::debug!(%path, "Pi attachment is not an inlinable image; path ref only");
-            continue;
-        };
-        if bytes.len() as u64 > each || bytes.len() as u64 > total - inlined {
-            tracing::debug!(%path, "Pi attachment over inline cap; path ref only");
-            continue;
-        }
-        inlined += bytes.len() as u64;
-        images.push(json!({"type":"image","data":base64::engine::general_purpose::STANDARD.encode(bytes),"mimeType":mime}));
     }
     Value::Array(images)
 }
@@ -1214,6 +1221,31 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [8, 4]);
+    }
+
+    #[tokio::test]
+    async fn huge_and_non_regular_files_are_skipped_without_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("ok.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nbody").unwrap();
+
+        let huge = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+
+        let mut paths = vec![huge.display().to_string(), png.display().to_string()];
+        #[cfg(unix)]
+        {
+            let zero = dir.path().join("zero.png");
+            std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+            paths.push(zero.display().to_string());
+        }
+
+        let images = load_images(&paths).await;
+        let images = images.as_array().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["mimeType"], "image/png");
     }
 }
 

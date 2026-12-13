@@ -901,5 +901,35 @@ fn side_chat_attach_and_drop_insert_inline_chips() {
     }
 }
 
+#[test]
+fn dropping_huge_image_attaches_as_file_without_ui_image_src() {
+    let dir = std::env::temp_dir().join(format!("zeron-huge-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let huge = dir.join("gigantic.png");
+    let file = std::fs::File::create(&huge).unwrap();
+    file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+    drop(file);
 
+    let mut app = mount_fixture("chat_fixture.luau");
+    run_cmd(&app, "go_s6");
+    app.frames(25);
 
+    let composer = app.bounds("#chat-composer");
+    app.ui.dispatch(InputEvent::FilesDrop {
+        x: composer.x + composer.width * 0.5,
+        y: composer.y + composer.height * 0.5,
+        paths: vec![huge.clone()].into(),
+    });
+    app.frames(15);
+
+    let cargo = read_state(&app, "chat.composer.cargo");
+    let Value::List(items) = cargo else {
+        panic!("expected cargo list, got {cargo:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].field("kind"), Some(&Value::from("file")));
+    assert_eq!(items[0].field("src"), None);
+    assert_eq!(items[0].field("name"), Some(&Value::from("gigantic.png")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

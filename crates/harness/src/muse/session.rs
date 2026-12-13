@@ -907,20 +907,28 @@ async fn load_images(paths: &[String]) -> Vec<Value> {
     use base64::Engine as _;
     let mut parts = Vec::new();
     for path in paths {
-        let Ok(bytes) = tokio::fs::read(path).await else {
-            continue;
-        };
-        if bytes.is_empty() || bytes.len() as u64 > MAX_INLINE_IMAGE_BYTES {
-            continue;
+        let owned = std::path::PathBuf::from(path);
+        let read = tokio::task::spawn_blocking(move || {
+            crate::bounded_file::read_if_header(&owned, MAX_INLINE_IMAGE_BYTES, 12, |head| {
+                if head.is_empty() {
+                    return None;
+                }
+                media_type(&owned, head)
+            })
+            .map(|found| {
+                found.map(|(media, bytes)| {
+                    json!({
+                        "type": "image",
+                        "base64Data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                        "mediaType": media,
+                    })
+                })
+            })
+        })
+        .await;
+        if let Ok(Ok(Some(part))) = read {
+            parts.push(part);
         }
-        let Some(media) = media_type(Path::new(path), &bytes) else {
-            continue;
-        };
-        parts.push(json!({
-            "type": "image",
-            "base64Data": base64::engine::general_purpose::STANDARD.encode(&bytes),
-            "mediaType": media,
-        }));
     }
     parts
 }
@@ -1083,5 +1091,29 @@ mod session_mcp_tests {
         );
         let only = session_mcp_config(None, &[extra], true).unwrap();
         assert_eq!(only["mcpServers"].as_object().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn load_images_skips_huge_and_special_files_without_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nbody").unwrap();
+
+        let huge = dir.path().join("archive.tar");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+
+        let mut paths = vec![huge.display().to_string(), png.display().to_string()];
+        #[cfg(unix)]
+        {
+            let zero = dir.path().join("zero.png");
+            std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+            paths.push(zero.display().to_string());
+        }
+
+        let parts = load_images(&paths).await;
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["mediaType"], "image/png");
     }
 }
