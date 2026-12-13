@@ -166,18 +166,87 @@ impl Space {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "WireChatConfig", into = "WireChatConfig")]
 pub struct ChatConfig {
     pub harness: HarnessId,
     pub model: Option<String>,
     pub reasoning: Option<ReasoningLevel>,
-    #[serde(default)]
+    /// A level set by a newer peer that this build has no variant for; shown and written back as-is.
+    pub unrecognized_reasoning: Option<String>,
     pub model_options: serde_json::Map<String, serde_json::Value>,
     pub sandbox: SandboxLevel,
-    #[serde(default, skip_serializing_if = "AccessMode::is_full_access")]
     pub access: AccessMode,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plan: bool,
+}
+
+impl ChatConfig {
+    pub fn reasoning_wire(&self) -> Option<String> {
+        match self.reasoning {
+            Some(level) => serde_json::to_value(level)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned)),
+            None => self.unrecognized_reasoning.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireChatConfig {
+    harness: HarnessId,
+    model: Option<String>,
+    reasoning: Option<WireReasoning>,
+    #[serde(default)]
+    model_options: serde_json::Map<String, serde_json::Value>,
+    sandbox: SandboxLevel,
+    #[serde(default, skip_serializing_if = "AccessMode::is_full_access")]
+    access: AccessMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    plan: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireReasoning {
+    Known(ReasoningLevel),
+    Unrecognized(String),
+}
+
+impl From<WireChatConfig> for ChatConfig {
+    fn from(w: WireChatConfig) -> Self {
+        let (reasoning, unrecognized_reasoning) = match w.reasoning {
+            Some(WireReasoning::Known(level)) => (Some(level), None),
+            Some(WireReasoning::Unrecognized(raw)) => (None, Some(raw)),
+            None => (None, None),
+        };
+        ChatConfig {
+            harness: w.harness,
+            model: w.model,
+            reasoning,
+            unrecognized_reasoning,
+            model_options: w.model_options,
+            sandbox: w.sandbox,
+            access: w.access,
+            plan: w.plan,
+        }
+    }
+}
+
+impl From<ChatConfig> for WireChatConfig {
+    fn from(c: ChatConfig) -> Self {
+        WireChatConfig {
+            harness: c.harness,
+            model: c.model,
+            reasoning: c
+                .reasoning
+                .map(WireReasoning::Known)
+                .or(c.unrecognized_reasoning.map(WireReasoning::Unrecognized)),
+            model_options: c.model_options,
+            sandbox: c.sandbox,
+            access: c.access,
+            plan: c.plan,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

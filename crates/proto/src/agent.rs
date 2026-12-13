@@ -520,6 +520,21 @@ impl RunRequest {
             self.access
         }
     }
+
+    /// Fills what a sender left unset from the chat's own config: a client that could not read
+    /// the config (or its level) must not run the chat on the harness's default model or level.
+    pub fn inherit_chat_config(&mut self, harness: HarnessId, config: &crate::ChatConfig) {
+        if config.harness != harness || self.reasoning.is_some() {
+            return;
+        }
+        if self.harness.is_none() && self.model.is_none() && self.model_options.is_empty() {
+            self.model = config.model.clone();
+            self.model_options = config.model_options.clone();
+        }
+        if self.model == config.model {
+            self.reasoning = config.reasoning;
+        }
+    }
 }
 
 impl std::fmt::Debug for RunRequest {
@@ -1090,6 +1105,84 @@ pub enum AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_request(harness: Option<HarnessId>, model: Option<&str>) -> RunRequest {
+        serde_json::from_value(serde_json::json!({
+            "prompt": "hi",
+            "harness": harness,
+            "model": model,
+            "reasoning": null,
+            "cwd": "~",
+            "sandbox": "workspace-write",
+            "resume": null,
+        }))
+        .unwrap()
+    }
+
+    fn astra_persistent() -> crate::ChatConfig {
+        serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "persistent",
+            "modelOptions": { "serviceTier": "fast" },
+            "sandbox": "workspace-write",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_send_from_a_client_that_could_not_read_the_config_runs_the_chats_model() {
+        let mut request = run_request(None, None);
+        request.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(request.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(request.reasoning, Some(ReasoningLevel::Persistent));
+        assert_eq!(request.model_options["serviceTier"], "fast");
+    }
+
+    #[test]
+    fn a_send_without_a_level_it_could_not_name_keeps_the_chats_level() {
+        let mut request = run_request(Some(HarnessId::Codex), Some("gpt-6.3-astra"));
+        request.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(request.reasoning, Some(ReasoningLevel::Persistent));
+        assert!(request.model_options.is_empty(), "the sender's options stand");
+    }
+
+    #[test]
+    fn an_explicit_model_level_or_provider_is_never_overridden() {
+        let mut other_model = run_request(Some(HarnessId::Codex), Some("gpt-6.2-sol"));
+        other_model.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(other_model.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(other_model.reasoning, None);
+
+        let mut leveled = run_request(Some(HarnessId::Codex), Some("gpt-6.3-astra"));
+        leveled.reasoning = Some(ReasoningLevel::Low);
+        leveled.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(leveled.reasoning, Some(ReasoningLevel::Low));
+
+        let mut switched = run_request(Some(HarnessId::ClaudeCode), None);
+        switched.inherit_chat_config(HarnessId::ClaudeCode, &astra_persistent());
+        assert_eq!((switched.model, switched.reasoning), (None, None));
+    }
+
+    #[test]
+    fn chat_config_round_trips_a_level_from_a_newer_peer() {
+        let raw = serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "hyperfocus",
+            "modelOptions": {},
+            "sandbox": "workspace-write",
+        });
+        let config: crate::ChatConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(config.reasoning, None);
+        assert_eq!(config.unrecognized_reasoning.as_deref(), Some("hyperfocus"));
+        assert_eq!(config.reasoning_wire().as_deref(), Some("hyperfocus"));
+        assert_eq!(serde_json::to_value(&config).unwrap(), raw);
+        assert_eq!(
+            astra_persistent().reasoning_wire().as_deref(),
+            Some("persistent")
+        );
+    }
 
     #[test]
     fn auto_ranks_between_auto_accept_edits_and_full_access() {

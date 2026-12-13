@@ -1027,6 +1027,7 @@ impl Agents {
                 harness,
                 model,
                 reasoning,
+                unrecognized_reasoning: None,
                 model_options: Map::new(),
                 sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
                 access: Default::default(),

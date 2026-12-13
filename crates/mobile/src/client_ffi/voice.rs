@@ -375,6 +375,7 @@ impl CoreClient {
                     harness: zeron_proto::HarnessId::Codex,
                     model: None,
                     reasoning: None,
+                    unrecognized_reasoning: None,
                     model_options: Default::default(),
                     sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
                     access: Default::default(),
