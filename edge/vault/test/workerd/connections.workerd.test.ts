@@ -1,7 +1,7 @@
 import { env, exports } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionGrantManyRequest, ConnectionGrantRequest, VaultCaller } from "../../src/api";
+import type { ConnectionGrantManyRequest, ConnectionGrantRequest, PutConnectionRequest, VaultCaller } from "../../src/api";
 import { connectionAad } from "../../src/connections";
 import { envelopeKid, loadKeyring, open, sealJson } from "../../src/crypto";
 import { connectionsStub, devicesStub } from "../../src/names";
@@ -281,6 +281,31 @@ describe("VaultConnections CRUD, views & encryption", () => {
         badId
       ).toMatchObject({ ok: false, error: "bad_request", status: 400 });
     }
+  });
+
+  it("saves an OAuth sign-in that granted hundreds of scopes, as a list or one space-separated string", async () => {
+    const { caller } = await setup();
+    const granted = Array.from({ length: 405 }, (_, i) => `account.zone-${i}:read`);
+    const put = (scopes: unknown) =>
+      vault().putConnection(caller, "mcp:cloudflare", {
+        name: "Cloudflare",
+        url: "https://mcp.cloudflare.com/mcp",
+        authKind: "oauth",
+        scopes,
+        material: {
+          kind: "oauth",
+          accessToken: "at-cf",
+          tokenEndpoint: "https://mcp.cloudflare.com/token",
+          clientId: "client-cf",
+          scopes
+        }
+      } as unknown as PutConnectionRequest);
+
+    expect(value(await put(granted)).scopes).toEqual(granted);
+    expect(value(await put(`${granted.join(" ")}  ${granted[0]}`)).scopes).toEqual(granted);
+    const tooMany = await put(Array.from({ length: 1025 }, (_, i) => `s${i}`));
+    expect(tooMany).toMatchObject({ ok: false, error: "bad_request", status: 400 });
+    expect(tooMany.ok ? "" : tooMany.message).toContain("at most 1024");
   });
 });
 
