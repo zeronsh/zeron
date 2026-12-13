@@ -145,7 +145,7 @@ describe("/vault routes → VAULT service binding", () => {
     await bad("POST", "/vault/org1/accounts/codex/active", { slot: "bad id!" });
     await bad("POST", "/vault/org1/accounts/codex/active", {});
     await bad("DELETE", "/vault/org1/accounts/codex/bad%20id");
-    await bad("PUT", "/vault/org1/credentials/codex", { material: { key: "x".repeat(70_000) }, authorizedDevices: [] });
+    await bad("PUT", "/vault/org1/credentials/codex", { material: { key: "x".repeat(600_000) }, authorizedDevices: [] });
     expect((await call("GET", "/vault/other-org", bearer)).status).toBe(403);
     expect((await call("GET", "/vault/org1/nope", bearer)).status).toBe(404);
   });
@@ -190,6 +190,12 @@ describe("/vault routes → VAULT service binding", () => {
     expect(putRes.status).toBe(200);
     expect(await putRes.json()).toMatchObject({ id: "mcp:linear", kind: "mcp", name: "Linear" });
     expect((await lastCall("putConnection")).args).toEqual([caller, "mcp:linear", putBody]);
+
+    const granted = Array.from({ length: 405 }, (_, i) => `account.zone-${i}:read`);
+    const oauthBody = { name: "Cloudflare", url: "https://mcp.cloudflare.com/mcp", authKind: "oauth" };
+    expect((await call("PUT", "/vault/org1/connections/mcp:cloudflare", bearer, { ...oauthBody, scopes: granted.join(" ") })).status).toBe(200);
+    expect((await lastCall("putConnection")).args).toEqual([caller, "mcp:cloudflare", { ...oauthBody, scopes: granted }]);
+    expect((await call("PUT", "/vault/org1/connections/mcp:cloudflare", bearer, { ...oauthBody, scopes: 7 })).status).toBe(400);
 
     expect((await call("PATCH", "/vault/org1/connections/mcp%3Alinear", bearer, { enabled: false, accountLabel: null })).status).toBe(200);
     expect((await lastCall("updateConnection")).args).toEqual([caller, "mcp:linear", { enabled: false, accountLabel: null }]);
