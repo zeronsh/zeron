@@ -727,7 +727,7 @@ impl From<&zc::ChatConfig> for ChatConfig {
         Self {
             harness: wire(&c.harness),
             model: c.model.clone(),
-            reasoning: c.reasoning.as_ref().map(wire),
+            reasoning: c.reasoning_wire(),
             model_options: c
                 .model_options
                 .iter()
@@ -749,14 +749,20 @@ impl TryFrom<ChatConfig> for zc::ChatConfig {
     type Error = CoreError;
 
     fn try_from(c: ChatConfig) -> CoreResult<Self> {
+        let raw = c.reasoning.filter(|r| !r.is_empty());
+        let reasoning = raw
+            .as_deref()
+            .and_then(|r| from_wire::<zeron_proto::ReasoningLevel>(r, "reasoning level").ok());
+        let harness = zeron_proto::HarnessId::from_peer_slug(&c.harness).ok_or_else(|| {
+            CoreError::InvalidArgument {
+                message: format!("unknown harness `{}`", c.harness),
+            }
+        })?;
         Ok(zc::ChatConfig {
-            harness: from_wire(&c.harness, "harness")?,
+            harness,
             model: c.model,
-            reasoning: c
-                .reasoning
-                .as_deref()
-                .map(|r| from_wire(r, "reasoning level"))
-                .transpose()?,
+            unrecognized_reasoning: raw.filter(|_| reasoning.is_none()),
+            reasoning,
             model_options: c
                 .model_options
                 .into_iter()
@@ -767,9 +773,20 @@ impl TryFrom<ChatConfig> for zc::ChatConfig {
                 SandboxLevel::WorkspaceWrite => zeron_proto::SandboxLevel::WorkspaceWrite,
                 SandboxLevel::DangerFullAccess => zeron_proto::SandboxLevel::DangerFullAccess,
             },
+            unrecognized_sandbox: None,
             access: Default::default(),
             plan: false,
         })
+    }
+}
+
+/// The phone's config record has no access mode, plan flag or raw sandbox value, so a save keeps
+/// the chat's own.
+pub(crate) fn keep_what_the_phone_cannot_edit(next: &mut zc::ChatConfig, current: &zc::ChatConfig) {
+    next.access = current.access;
+    next.plan = current.plan;
+    if next.sandbox == current.sandbox && next.unrecognized_sandbox.is_none() {
+        next.unrecognized_sandbox = current.unrecognized_sandbox.clone();
     }
 }
 
@@ -1003,4 +1020,121 @@ pub struct PushPrefs {
     pub done: bool,
     pub input: bool,
     pub failed: bool,
+}
+
+#[cfg(test)]
+mod chat_config_tests {
+    use super::*;
+
+    fn phone_config(reasoning: &str) -> ChatConfig {
+        ChatConfig {
+            harness: "codex".into(),
+            model: Some("gpt-6.3-astra".into()),
+            reasoning: Some(reasoning.into()),
+            model_options: HashMap::new(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        }
+    }
+
+    #[test]
+    fn persistent_reaches_the_phone_as_itself() {
+        let core: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "persistent",
+            "sandbox": "workspace-write"
+        }))
+        .unwrap();
+        let phone = ChatConfig::from(&core);
+        assert_eq!(phone.harness, "codex");
+        assert_eq!(phone.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(phone.reasoning.as_deref(), Some("persistent"));
+        let back = zc::ChatConfig::try_from(phone).unwrap();
+        assert_eq!(
+            back.reasoning,
+            Some(zeron_proto::ReasoningLevel::Persistent)
+        );
+    }
+
+    #[test]
+    fn a_level_this_build_does_not_know_shows_and_saves_as_itself() {
+        let core: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "hyperfocus",
+            "sandbox": "workspace-write"
+        }))
+        .unwrap();
+        let phone = ChatConfig::from(&core);
+        assert_eq!(phone.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(phone.reasoning.as_deref(), Some("hyperfocus"));
+
+        let saved = zc::ChatConfig::try_from(phone_config("hyperfocus")).unwrap();
+        assert_eq!(saved.reasoning, None);
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap()["reasoning"],
+            serde_json::json!("hyperfocus")
+        );
+        let known = zc::ChatConfig::try_from(phone_config("xhigh")).unwrap();
+        assert_eq!(known.reasoning, Some(zeron_proto::ReasoningLevel::XHigh));
+        assert_eq!(known.unrecognized_reasoning, None);
+        let empty = zc::ChatConfig::try_from(phone_config("")).unwrap();
+        assert_eq!(
+            (empty.reasoning, empty.unrecognized_reasoning),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_provider_this_build_does_not_know_shows_and_saves_as_itself() {
+        let core: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "nova-code",
+            "model": "nova-2",
+            "reasoning": "high",
+            "sandbox": "network-jail"
+        }))
+        .unwrap();
+        let phone = ChatConfig::from(&core);
+        assert_eq!(phone.harness, "nova-code");
+        assert_eq!(phone.model.as_deref(), Some("nova-2"));
+        assert_eq!(phone.reasoning.as_deref(), Some("high"));
+        let saved = zc::ChatConfig::try_from(phone).unwrap();
+        assert_eq!(saved.harness, core.harness);
+        let mut bad = phone_config("high");
+        bad.harness = "Not A Slug".into();
+        assert!(zc::ChatConfig::try_from(bad).is_err());
+    }
+
+    #[test]
+    fn a_save_from_the_phone_keeps_access_plan_and_a_newer_sandbox() {
+        let current: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "persistent",
+            "sandbox": "network-jail",
+            "access": "supervised",
+            "plan": true
+        }))
+        .unwrap();
+        let mut phone = ChatConfig::from(&current);
+        phone.model = Some("gpt-6.2-sol".into());
+        phone.reasoning = Some("xhigh".into());
+        let mut next = zc::ChatConfig::try_from(phone).unwrap();
+        keep_what_the_phone_cannot_edit(&mut next, &current);
+        assert_eq!(next.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(next.reasoning, Some(zeron_proto::ReasoningLevel::XHigh));
+        assert_eq!(next.access, zeron_proto::AccessMode::Supervised);
+        assert!(next.plan);
+        assert_eq!(next.sandbox_wire(), "network-jail");
+
+        let mut phone = ChatConfig::from(&current);
+        phone.sandbox = SandboxLevel::WorkspaceWrite;
+        let mut next = zc::ChatConfig::try_from(phone).unwrap();
+        keep_what_the_phone_cannot_edit(&mut next, &current);
+        assert_eq!(
+            next.sandbox_wire(),
+            "workspace-write",
+            "a sandbox the phone picked stands"
+        );
+    }
 }

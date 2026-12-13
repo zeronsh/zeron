@@ -536,6 +536,7 @@ fn agent_name(harness: &HarnessId) -> &str {
         HarnessId::Muse => "Muse Code",
         HarnessId::Mock => "Mock",
         HarnessId::Registry(agent) => agent.registry_id(),
+        HarnessId::Unrecognized(unknown) => unknown.slug(),
     }
 }
 

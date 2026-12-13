@@ -81,6 +81,7 @@ pub(super) fn cli_name(harness: HarnessId) -> &'static str {
         HarnessId::Muse => "muse",
         HarnessId::Mock => "mock",
         HarnessId::Registry(agent) => agent.registry_id(),
+        HarnessId::Unrecognized(unknown) => unknown.slug(),
     }
 }
 

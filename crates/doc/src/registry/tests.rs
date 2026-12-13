@@ -250,6 +250,8 @@ fn chat(id: &str, device_id: &str) -> Chat {
             harness: HarnessId::Mock,
             model: Some("mock-1".into()),
             reasoning: None,
+            unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
             access: Default::default(),
@@ -545,10 +547,13 @@ fn future_harness_chat_rows_stay_visible_without_their_config() {
     let chats = ws.read_chats().unwrap();
     assert_eq!(chats.len(), 2, "the future-harness row must not vanish");
     let newcomer = chats.iter().find(|c| c.id == "chat-2").expect("visible");
-    assert_eq!(
-        newcomer.config, None,
-        "unknown config degrades, row survives"
-    );
+    let config = newcomer
+        .config
+        .as_ref()
+        .expect("an unknown provider keeps the rest of the config");
+    assert_eq!(config.harness.as_str(), "harness-from-the-future");
+    assert!(!config.harness.is_recognized());
+    assert_eq!(config.model.as_deref(), Some("novel/model"));
     assert!(chats.iter().any(|c| c.id == "chat-1" && c.config.is_some()));
 }
 
