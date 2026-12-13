@@ -1366,25 +1366,37 @@ async fn load_image_blocks(paths: &[String]) -> Vec<wire::ImageBlock> {
     use base64::Engine as _;
     let mut blocks = Vec::new();
     for path in paths {
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(target: "zeron_harness::claude", %path, error = %err, "attachment unreadable; path ref only");
-                continue;
+        let owned = PathBuf::from(path);
+        let read = tokio::task::spawn_blocking(move || {
+            crate::bounded_file::read_if_header(&owned, MAX_INLINE_IMAGE_BYTES, 12, |head| {
+                if head.is_empty() {
+                    return None;
+                }
+                image_media_type(&owned, head)
+            })
+            .map(|found| {
+                found.map(|(media_type, bytes)| wire::ImageBlock {
+                    media_type: media_type.to_string(),
+                    data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                })
+            })
+        })
+        .await;
+        match read {
+            Ok(Ok(Some(block))) => blocks.push(block),
+            Ok(Ok(None)) => {
+                tracing::debug!(target: "zeron_harness::claude", %path, "attachment not an inline-supported image; path ref only");
             }
-        };
-        if bytes.len() as u64 > MAX_INLINE_IMAGE_BYTES {
-            tracing::debug!(target: "zeron_harness::claude", %path, "attachment over inline cap; path ref only");
-            continue;
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::FileTooLarge => {
+                tracing::debug!(target: "zeron_harness::claude", %path, "attachment over inline cap; path ref only");
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(target: "zeron_harness::claude", %path, error = %err, "attachment unreadable; path ref only");
+            }
+            Err(err) => {
+                tracing::warn!(target: "zeron_harness::claude", %path, error = %err, "attachment reader task failed; path ref only");
+            }
         }
-        let Some(media_type) = image_media_type(std::path::Path::new(path), &bytes) else {
-            tracing::debug!(target: "zeron_harness::claude", %path, "attachment not an inline-supported image; path ref only");
-            continue;
-        };
-        blocks.push(wire::ImageBlock {
-            media_type: media_type.to_string(),
-            data: base64::engine::general_purpose::STANDARD.encode(&bytes),
-        });
     }
     blocks
 }
@@ -2985,5 +2997,44 @@ mod mcp_injection_tests {
             calls, 2,
             "uncached discovery must run live probe every time without populating in-memory caches"
         );
+    }
+
+    #[tokio::test]
+    async fn load_image_blocks_bounds_huge_non_image_and_special_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\npayload").unwrap();
+
+        let huge = dir.path().join("dump.bin");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+
+        let huge_png = dir.path().join("huge.png");
+        let file = std::fs::File::create(&huge_png).unwrap();
+        file.set_len(MAX_INLINE_IMAGE_BYTES + 1).unwrap();
+        drop(file);
+
+        let empty_png = dir.path().join("empty.png");
+        std::fs::write(&empty_png, b"").unwrap();
+
+        let mut paths = vec![
+            huge.display().to_string(),
+            huge_png.display().to_string(),
+            empty_png.display().to_string(),
+            png.display().to_string(),
+        ];
+
+        #[cfg(unix)]
+        {
+            let zero = dir.path().join("zero.png");
+            std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+            paths.push(zero.display().to_string());
+        }
+
+        let blocks = load_image_blocks(&paths).await;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].media_type, "image/png");
     }
 }
