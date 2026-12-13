@@ -98,6 +98,7 @@ async fn steer_now_interrupts_a_streaming_answer() {
                 model: model.clone(),
                 reasoning: None,
                 unrecognized_reasoning: None,
+                unrecognized_sandbox: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::DangerFullAccess,
                 access: Default::default(),

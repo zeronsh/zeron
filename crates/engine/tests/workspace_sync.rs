@@ -566,6 +566,7 @@ async fn chat_config_selects_the_run_harness() {
                 model: None,
                 reasoning: None,
                 unrecognized_reasoning: None,
+                unrecognized_sandbox: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
                 access: Default::default(),

@@ -6642,6 +6642,7 @@ impl DocHost {
                         model: request.model.clone(),
                         reasoning: request.reasoning,
                         unrecognized_reasoning: None,
+                        unrecognized_sandbox: None,
                         model_options: request.model_options.clone(),
                         sandbox: request.sandbox,
                         access: request.access,

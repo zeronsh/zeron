@@ -1828,6 +1828,7 @@ impl Tools {
             model: model.clone(),
             reasoning,
             unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
             model_options: Default::default(),
             sandbox,
             access,

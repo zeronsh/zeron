@@ -925,6 +925,36 @@ mod tests {
             assert_eq!(row.reasoning.as_deref(), Some(level), "{id}");
         }
         assert_eq!(crate::catalog::reasoning_label("hyperfocus"), "Hyperfocus");
+
+        let nova: zeron_proto::Chat = serde_json::from_value(serde_json::json!({
+            "id": "nova", "deviceId": "mac", "title": "nova", "archived": false, "createdAt": now,
+            "config": { "harness": "nova-code", "model": "nova-2", "reasoning": "high", "sandbox": "network-jail" },
+        }))
+        .unwrap();
+        let state = WorkspaceState {
+            chats: vec![nova],
+            devices: Vec::new(),
+            sessions: Vec::new(),
+            spaces: Vec::new(),
+        };
+        let snapshot = super::derive(
+            &state,
+            None,
+            &DeriveContext {
+                self_device_id: "phone",
+                now,
+                presence: &HashMap::new(),
+                change_requests: &[],
+                send_states: &HashMap::new(),
+                synced: true,
+                previous: None,
+            },
+        );
+        let row = snapshot.session("nova").unwrap();
+        assert_eq!(row.harness.as_deref(), Some("nova-code"));
+        assert_eq!(row.harness_label.as_deref(), Some("nova-code"));
+        assert_eq!(row.model.as_deref(), Some("nova-2"));
+        assert_eq!(row.reasoning.as_deref(), Some("high"));
     }
 
     #[test]

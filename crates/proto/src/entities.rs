@@ -166,7 +166,7 @@ impl Space {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "WireChatConfig", into = "WireChatConfig")]
+#[serde(try_from = "WireChatConfig", into = "WireChatConfig")]
 pub struct ChatConfig {
     pub harness: HarnessId,
     pub model: Option<String>,
@@ -174,12 +174,25 @@ pub struct ChatConfig {
     /// A level set by a newer peer that this build has no variant for; shown and written back as-is.
     pub unrecognized_reasoning: Option<String>,
     pub model_options: serde_json::Map<String, serde_json::Value>,
+    /// [`SandboxLevel::ReadOnly`] when the peer's value is unrecognized, the most restrictive.
     pub sandbox: SandboxLevel,
+    /// A sandbox value set by a newer peer that this build has no variant for; written back as-is.
+    pub unrecognized_sandbox: Option<String>,
     pub access: AccessMode,
     pub plan: bool,
 }
 
 impl ChatConfig {
+    pub fn sandbox_wire(&self) -> String {
+        match &self.unrecognized_sandbox {
+            Some(raw) => raw.clone(),
+            None => serde_json::to_value(self.sandbox)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+        }
+    }
+
     pub fn reasoning_wire(&self) -> Option<String> {
         match self.reasoning {
             Some(level) => serde_json::to_value(level)
@@ -193,12 +206,12 @@ impl ChatConfig {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireChatConfig {
-    harness: HarnessId,
+    harness: String,
     model: Option<String>,
     reasoning: Option<WireReasoning>,
     #[serde(default)]
     model_options: serde_json::Map<String, serde_json::Value>,
-    sandbox: SandboxLevel,
+    sandbox: WireSandbox,
     #[serde(default, skip_serializing_if = "AccessMode::is_full_access")]
     access: AccessMode,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -212,37 +225,56 @@ enum WireReasoning {
     Unrecognized(String),
 }
 
-impl From<WireChatConfig> for ChatConfig {
-    fn from(w: WireChatConfig) -> Self {
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireSandbox {
+    Known(SandboxLevel),
+    Unrecognized(String),
+}
+
+impl TryFrom<WireChatConfig> for ChatConfig {
+    type Error = String;
+
+    fn try_from(w: WireChatConfig) -> Result<Self, String> {
+        let harness = HarnessId::from_peer_slug(&w.harness)
+            .ok_or_else(|| format!("malformed harness `{}`", w.harness))?;
         let (reasoning, unrecognized_reasoning) = match w.reasoning {
             Some(WireReasoning::Known(level)) => (Some(level), None),
             Some(WireReasoning::Unrecognized(raw)) => (None, Some(raw)),
             None => (None, None),
         };
-        ChatConfig {
-            harness: w.harness,
+        let (sandbox, unrecognized_sandbox) = match w.sandbox {
+            WireSandbox::Known(level) => (level, None),
+            WireSandbox::Unrecognized(raw) => (SandboxLevel::ReadOnly, Some(raw)),
+        };
+        Ok(ChatConfig {
+            harness,
             model: w.model,
             reasoning,
             unrecognized_reasoning,
             model_options: w.model_options,
-            sandbox: w.sandbox,
+            sandbox,
+            unrecognized_sandbox,
             access: w.access,
             plan: w.plan,
-        }
+        })
     }
 }
 
 impl From<ChatConfig> for WireChatConfig {
     fn from(c: ChatConfig) -> Self {
         WireChatConfig {
-            harness: c.harness,
+            harness: c.harness.as_str().to_owned(),
             model: c.model,
             reasoning: c
                 .reasoning
                 .map(WireReasoning::Known)
                 .or(c.unrecognized_reasoning.map(WireReasoning::Unrecognized)),
             model_options: c.model_options,
-            sandbox: c.sandbox,
+            sandbox: match c.unrecognized_sandbox {
+                Some(raw) => WireSandbox::Unrecognized(raw),
+                None => WireSandbox::Known(c.sandbox),
+            },
             access: c.access,
             plan: c.plan,
         }

@@ -6348,6 +6348,7 @@ fn harness_slug(harness: HarnessId) -> &'static str {
         HarnessId::Muse => "muse",
         HarnessId::Mock => "mock",
         HarnessId::Registry(agent) => agent.slug(),
+        HarnessId::Unrecognized(unknown) => unknown.slug(),
     }
 }
 

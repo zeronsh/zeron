@@ -667,6 +667,7 @@ mod tests {
             model: Some("gemini-4-neon".into()),
             reasoning: Some(zeron_proto::ReasoningLevel::High),
             unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
             model_options: serde_json::Map::new(),
             sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
             access: zeron_proto::AccessMode::FullAccess,

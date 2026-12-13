@@ -75,6 +75,7 @@ async fn rapid_steers_preserve_children_context_and_held_queue() {
                 model: model.clone(),
                 reasoning: None,
                 unrecognized_reasoning: None,
+                unrecognized_sandbox: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::DangerFullAccess,
                 access: Default::default(),

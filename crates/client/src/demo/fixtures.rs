@@ -553,6 +553,7 @@ pub(crate) fn seed(
                 model: (!demo.model.is_empty()).then(|| demo.model.into()),
                 reasoning: Some(demo.reasoning),
                 unrecognized_reasoning: None,
+                unrecognized_sandbox: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
                 access: Default::default(),
