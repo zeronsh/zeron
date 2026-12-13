@@ -159,6 +159,41 @@ fn raise_open_files() {
     }
 }
 
+// The intro, setup and main windows replace each other. A prepared setup
+// window stays hidden until the intro hands it the screen.
+#[cfg(target_os = "macos")]
+thread_local! {
+    static REOPEN: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+fn reopen_target(window: &WindowHandle) {
+    let window = window.clone();
+    REOPEN.set(Some(Box::new(move || {
+        window.set_minimized(false);
+        window.request_focus();
+    })));
+}
+
+fn application_event(event: zgx_desktop::ApplicationEvent) {
+    use zgx_desktop::ApplicationEvent;
+    match event {
+        ApplicationEvent::OpenUrls(urls) => {
+            for url in urls {
+                links::open(&url);
+            }
+        }
+        ApplicationEvent::Reopen => {
+            #[cfg(target_os = "macos")]
+            REOPEN.with_borrow(|target| {
+                if let Some(restore) = target {
+                    restore();
+                }
+            });
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     raise_open_files();
@@ -278,13 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg!(feature = "beta") {
         application = application
             .application_id("sh.zeron.app")?
-            .on_application_event(|event, _| {
-                if let zgx_desktop::ApplicationEvent::OpenUrls(urls) = event {
-                    for url in urls {
-                        links::open(&url);
-                    }
-                }
-            });
+            .on_application_event(|event, _| application_event(event));
     }
     links::take_banner_clicks();
     let options = match screen {
@@ -371,6 +400,8 @@ fn compile_ahead(screen: &Screen) {
 }
 
 fn intro(cx: &mut WindowContext, inspect: bool) {
+    #[cfg(target_os = "macos")]
+    reopen_target(&cx.window);
     cx.window.set_pointer_passthrough(true);
     let host = script_host(cx, "intro.luau");
     host.shared("onboarding.width", ONBOARDING_SIZE.0);
@@ -450,6 +481,8 @@ fn intro(cx: &mut WindowContext, inspect: bool) {
 }
 
 fn open(cx: &mut WindowContext, entry: &str, inspect: bool) {
+    #[cfg(target_os = "macos")]
+    reopen_target(&cx.window);
     let host = script_host(cx, entry);
     plugins::dev_plugins(&host);
     let chrome = plugins::host_bar::dev_toasts(cx);
@@ -461,6 +494,8 @@ fn open(cx: &mut WindowContext, entry: &str, inspect: bool) {
 }
 
 fn open_main(cx: &mut WindowContext, inspect: bool) {
+    #[cfg(target_os = "macos")]
+    reopen_target(&cx.window);
     if cfg!(feature = "beta") {
         let from = engine::data_dir().map(|dir| dir.join("ui-settings.json"));
         let state = zgx_script::app_data_dir(APP_ID).map(|dir| dir.join("script-state").join("app.luau"));
@@ -1618,6 +1653,23 @@ fn fonts() -> impl Iterator<Item = Result<FontData, Box<dyn std::error::Error>>>
     ]
     .into_iter()
     .map(|bytes| FontData::new(Arc::<[u8]>::from(bytes)).map_err(Into::into))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn dock_reopen_restores_only_the_current_window() {
+    use std::cell::Cell;
+    use zgx_desktop::ApplicationEvent;
+
+    let calls = Rc::new(Cell::new(0));
+    REOPEN.set(Some(Box::new(|| panic!("restored the previous window"))));
+    let count = calls.clone();
+    REOPEN.set(Some(Box::new(move || count.set(count.get() + 1))));
+    application_event(ApplicationEvent::OpenUrls(vec![]));
+    assert_eq!(calls.get(), 0);
+    application_event(ApplicationEvent::Reopen);
+    assert_eq!(calls.get(), 1);
+    REOPEN.set(None);
 }
 
 #[cfg(test)]
