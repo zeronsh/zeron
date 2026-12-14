@@ -564,7 +564,7 @@ async fn register_dynamic_client(
     redirect_uri: &str,
     scopes: &[String],
 ) -> Result<(String, Option<String>), String> {
-    let payload = DynamicClientRegistrationRequest {
+    let mut payload = DynamicClientRegistrationRequest {
         client_name: "Zeron".into(),
         redirect_uris: vec![redirect_uri.to_owned()],
         grant_types: vec!["authorization_code".into(), "refresh_token".into()],
@@ -572,21 +572,45 @@ async fn register_dynamic_client(
         token_endpoint_auth_method: "none".into(),
         scope: (!scopes.is_empty()).then(|| scopes.join(" ")),
     };
+    match register_once(http, registration_endpoint, &payload).await? {
+        Ok(client) => Ok(client),
+        // A server that refuses the client metadata over its `scope`
+        // (RFC 7591 lets it): registered as before, without one.
+        Err((400 | 422, _)) if payload.scope.is_some() => {
+            payload.scope = None;
+            register_once(http, registration_endpoint, &payload)
+                .await?
+                .map_err(registration_rejected)
+        }
+        Err(rejected) => Err(registration_rejected(rejected)),
+    }
+}
+
+fn registration_rejected((status, body): (u16, String)) -> String {
+    format!(
+        "OAuth dynamic client registration rejected (HTTP {status}): {}",
+        body.chars().take(200).collect::<String>()
+    )
+}
+
+/// One registration: the client, or the HTTP status and body it was refused
+/// with. `Err` outside: the request itself failed.
+async fn register_once(
+    http: &reqwest::Client,
+    registration_endpoint: &str,
+    payload: &DynamicClientRegistrationRequest,
+) -> Result<Result<(String, Option<String>), (u16, String)>, String> {
     let resp = http
         .post(registration_endpoint)
         .header("Accept", "application/json")
-        .json(&payload)
+        .json(payload)
         .send()
         .await
         .map_err(|e| format!("OAuth dynamic client registration failed: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "OAuth dynamic client registration rejected (HTTP {}): {}",
-            status.as_u16(),
-            body.chars().take(200).collect::<String>()
-        ));
+        return Ok(Err((status.as_u16(), body)));
     }
     let reg: DynamicClientRegistrationResponse = resp
         .json()
@@ -595,10 +619,10 @@ async fn register_dynamic_client(
     if reg.client_id.trim().is_empty() {
         return Err("dynamic client registration returned an empty client_id".into());
     }
-    Ok((
+    Ok(Ok((
         reg.client_id,
         reg.client_secret.filter(|s| !s.is_empty()),
-    ))
+    )))
 }
 
 struct ActiveFlow {
@@ -1278,6 +1302,86 @@ mod tests {
             let got = bound_resource(&Url::parse(server).unwrap(), stated, stated.is_some(), endpoints).unwrap();
             assert_eq!(got.as_deref(), resource, "{server}");
         }
+    }
+
+    /// A registration endpoint that refuses client metadata carrying a
+    /// `scope` (allowed by RFC 7591) still registers Zeron, as before the
+    /// scope was sent; one refusing for another reason is not retried.
+    #[tokio::test]
+    async fn a_registration_refused_over_its_scope_is_retried_without_one() {
+        async fn endpoint(refuse_scope_with: u16) -> (String, Arc<Mutex<Vec<bool>>>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let url = format!(
+                "http://127.0.0.1:{}/register",
+                listener.local_addr().unwrap().port()
+            );
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_server = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let seen = seen_server.clone();
+                    tokio::spawn(async move {
+                        let mut reader = tokio::io::BufReader::new(&mut sock);
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line).await;
+                        let mut len = 0usize;
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; len];
+                        let _ = reader.read_exact(&mut body).await;
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&body).unwrap_or_default();
+                        let with_scope = json.get("scope").is_some();
+                        lock(&seen).push(with_scope);
+                        let (status, reply) = if with_scope {
+                            (refuse_scope_with, r#"{"error":"invalid_client_metadata"}"#)
+                        } else {
+                            (201, r#"{"client_id":"zeron-client"}"#)
+                        };
+                        let text = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        let _ = sock.write_all(text.as_bytes()).await;
+                    });
+                }
+            });
+            (url, seen)
+        }
+        let http = reqwest::Client::new();
+        let scopes = vec!["read".to_owned(), "offline_access".to_owned()];
+
+        let (url, seen) = endpoint(400).await;
+        let (client, _) =
+            register_dynamic_client(&http, &url, "http://127.0.0.1:1/callback", &scopes)
+                .await
+                .unwrap();
+        assert_eq!(client, "zeron-client");
+        assert_eq!(
+            *lock(&seen),
+            vec![true, false],
+            "with its scope, then once without"
+        );
+
+        let (url, seen) = endpoint(403).await;
+        let err = register_dynamic_client(&http, &url, "http://127.0.0.1:1/callback", &scopes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 403"), "{err}");
+        assert_eq!(
+            *lock(&seen),
+            vec![true],
+            "a refusal for another reason isn't retried"
+        );
     }
 
     #[tokio::test]
