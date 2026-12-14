@@ -53,6 +53,9 @@ pub struct DiscoveredOAuth {
     pub registration_endpoint: Option<String>,
     pub resource: Option<String>,
     pub scopes: Vec<String>,
+    /// The authorization server advertises `offline_access`, the scope under
+    /// which it issues a refresh token (see [`with_offline_access`]).
+    pub offline_access: bool,
 }
 
 #[derive(Clone)]
@@ -130,6 +133,11 @@ struct DynamicClientRegistrationRequest {
     grant_types: Vec<String>,
     response_types: Vec<String>,
     token_endpoint_auth_method: String,
+    /// The scopes the client will ask for (RFC 7591): a server that limits a
+    /// client to its registered scopes (Ory Hydra) then allows them all,
+    /// `offline_access` included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,6 +278,48 @@ fn names_server(resource: &Url, server: &Url) -> bool {
     }
     let (above, path) = (resource.path().trim_end_matches('/'), server.path().trim_end_matches('/'));
     path == above || path.strip_prefix(above).is_some_and(|rest| rest.starts_with('/'))
+}
+
+const OFFLINE_ACCESS: &str = "offline_access";
+
+/// `scopes` with `offline_access` added when the authorization server
+/// advertises it and neither it nor Hydra's `offline` alias is asked for yet.
+/// Resource metadata lists the resource's own scopes and never
+/// `offline_access`, and servers such as Ory Hydra issue a refresh token only
+/// when it is granted: without it the vault has nothing to refresh with, and
+/// the connection drops to signed-out when the access token expires.
+/// Applied to every sign-in's scopes, not only discovered ones: a re-sign-in
+/// asks for the scopes its connection was stored with, and a connection
+/// first signed in without `offline_access` would otherwise lack a refresh
+/// token for good.
+pub(crate) fn with_offline_access(mut scopes: Vec<String>, advertised: bool) -> Vec<String> {
+    if advertised
+        && !scopes.is_empty()
+        && !scopes.iter().any(|s| s == OFFLINE_ACCESS || s == "offline")
+    {
+        scopes.push(OFFLINE_ACCESS.to_owned());
+    }
+    scopes
+}
+
+/// The scopes to ask for: the server's `WWW-Authenticate` hint, else the
+/// protected resource's `scopes_supported`, else the authorization server's;
+/// with `offline_access` when the authorization server offers it.
+fn discovered_scopes(
+    hint: Option<&str>,
+    resource_scopes: &[String],
+    server_scopes: &[String],
+) -> Vec<String> {
+    let scopes: Vec<String> = match hint {
+        Some(hint) => hint.split_whitespace().map(str::to_owned).collect(),
+        None if !resource_scopes.is_empty() => resource_scopes.to_vec(),
+        None => server_scopes.to_vec(),
+    };
+    with_offline_access(scopes, offers_offline_access(server_scopes))
+}
+
+fn offers_offline_access(server_scopes: &[String]) -> bool {
+    server_scopes.iter().any(|s| s == OFFLINE_ACCESS)
 }
 
 fn bound_resource(
@@ -471,15 +521,13 @@ pub async fn discover_oauth(
         )
     })?;
 
-    let scopes = if let Some(hint) = hinted_scope {
-        hint.split_whitespace().map(str::to_owned).collect()
-    } else if let Some(ref p) = prm
-        && !p.scopes_supported.is_empty()
-    {
-        p.scopes_supported.clone()
-    } else {
-        auth_meta.scopes_supported
-    };
+    let scopes = discovered_scopes(
+        hinted_scope.as_deref(),
+        prm.as_ref()
+            .map(|p| p.scopes_supported.as_slice())
+            .unwrap_or_default(),
+        &auth_meta.scopes_supported,
+    );
 
     let mut endpoints = vec![
         auth_meta.authorization_endpoint.as_str(),
@@ -499,6 +547,7 @@ pub async fn discover_oauth(
         registration_endpoint: auth_meta.registration_endpoint,
         resource,
         scopes,
+        offline_access: offers_offline_access(&auth_meta.scopes_supported),
     })
 }
 
@@ -506,29 +555,55 @@ async fn register_dynamic_client(
     http: &reqwest::Client,
     registration_endpoint: &str,
     redirect_uri: &str,
+    scopes: &[String],
 ) -> Result<(String, Option<String>), String> {
-    let payload = DynamicClientRegistrationRequest {
+    let mut payload = DynamicClientRegistrationRequest {
         client_name: "Zeron".into(),
         redirect_uris: vec![redirect_uri.to_owned()],
         grant_types: vec!["authorization_code".into(), "refresh_token".into()],
         response_types: vec!["code".into()],
         token_endpoint_auth_method: "none".into(),
+        scope: (!scopes.is_empty()).then(|| scopes.join(" ")),
     };
+    match register_once(http, registration_endpoint, &payload).await? {
+        Ok(client) => Ok(client),
+        // A server that refuses the client metadata over its `scope`
+        // (RFC 7591 lets it): registered as before, without one.
+        Err((400 | 422, _)) if payload.scope.is_some() => {
+            payload.scope = None;
+            register_once(http, registration_endpoint, &payload)
+                .await?
+                .map_err(registration_rejected)
+        }
+        Err(rejected) => Err(registration_rejected(rejected)),
+    }
+}
+
+fn registration_rejected((status, body): (u16, String)) -> String {
+    format!(
+        "OAuth dynamic client registration rejected (HTTP {status}): {}",
+        body.chars().take(200).collect::<String>()
+    )
+}
+
+/// One registration: the client, or the HTTP status and body it was refused
+/// with. `Err` outside: the request itself failed.
+async fn register_once(
+    http: &reqwest::Client,
+    registration_endpoint: &str,
+    payload: &DynamicClientRegistrationRequest,
+) -> Result<Result<(String, Option<String>), (u16, String)>, String> {
     let resp = http
         .post(registration_endpoint)
         .header("Accept", "application/json")
-        .json(&payload)
+        .json(payload)
         .send()
         .await
         .map_err(|e| format!("OAuth dynamic client registration failed: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "OAuth dynamic client registration rejected (HTTP {}): {}",
-            status.as_u16(),
-            body.chars().take(200).collect::<String>()
-        ));
+        return Ok(Err((status.as_u16(), body)));
     }
     let reg: DynamicClientRegistrationResponse = resp
         .json()
@@ -537,10 +612,10 @@ async fn register_dynamic_client(
     if reg.client_id.trim().is_empty() {
         return Err("dynamic client registration returned an empty client_id".into());
     }
-    Ok((
+    Ok(Ok((
         reg.client_id,
         reg.client_secret.filter(|s| !s.is_empty()),
-    ))
+    )))
 }
 
 struct ActiveFlow {
@@ -661,6 +736,15 @@ impl OAuthFlowManager {
             .map_err(|e| format!("read callback listener port: {e}"))?
             .port();
 
+        let scopes = with_offline_access(
+            if !opts.scopes.is_empty() {
+                opts.scopes
+            } else {
+                discovered.scopes
+            },
+            discovered.offline_access,
+        );
+
         let (client_id, client_secret) = match preregistered {
             Some(cid) => (cid, opts.client_secret.filter(|s| !s.is_empty())),
             None => {
@@ -668,19 +752,13 @@ impl OAuthFlowManager {
                     .registration_endpoint
                     .as_deref()
                     .ok_or_else(|| zeron_proto::MCP_CLIENT_REQUIRED.to_owned())?;
-                register_dynamic_client(&http, reg_endpoint, &redirect_uri).await?
+                register_dynamic_client(&http, reg_endpoint, &redirect_uri, &scopes).await?
             }
         };
 
         let code_verifier = random_b64url(32)?;
         let code_challenge = pkce_s256_challenge(&code_verifier);
         let state = random_b64url(24)?;
-
-        let scopes = if !opts.scopes.is_empty() {
-            opts.scopes
-        } else {
-            discovered.scopes
-        };
 
         let mut auth_url = Url::parse(&discovered.authorization_endpoint).map_err(|e| {
             format!(
@@ -1059,6 +1137,106 @@ mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
 
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn discovered_scopes_adds_offline_access_the_server_offers() {
+        let tripo_resource = strs(&["asset:read", "task:read"]);
+        let tripo_server = strs(&[
+            "offline_access",
+            "offline",
+            "openid",
+            "asset:read",
+            "task:read",
+        ]);
+        assert_eq!(
+            discovered_scopes(None, &tripo_resource, &tripo_server),
+            strs(&["asset:read", "task:read", "offline_access"])
+        );
+        assert_eq!(
+            discovered_scopes(Some("read write"), &tripo_resource, &tripo_server),
+            strs(&["read", "write", "offline_access"])
+        );
+        assert_eq!(
+            discovered_scopes(None, &[], &tripo_server),
+            tripo_server,
+            "the server's own list already carries it, once"
+        );
+        assert_eq!(
+            discovered_scopes(Some("read offline"), &[], &tripo_server),
+            strs(&["read", "offline"]),
+            "Hydra's `offline` alias already asks for a refresh token"
+        );
+    }
+
+    /// Tripo, Dec 13: the vault connection was first signed in without
+    /// `offline_access` and stored with those scopes; every re-sign-in asked
+    /// for them again, so the connection kept dropping to signed-out about an
+    /// hour after each sign-in. A sign-in's scopes are mended whatever their
+    /// source.
+    #[test]
+    fn a_stored_scope_list_without_offline_access_is_mended_at_sign_in() {
+        let stored = strs(&["asset:read", "task:read"]);
+        assert_eq!(
+            with_offline_access(stored.clone(), true),
+            strs(&["asset:read", "task:read", "offline_access"])
+        );
+        assert_eq!(
+            with_offline_access(stored.clone(), false),
+            stored,
+            "not advertised: unchanged"
+        );
+        assert_eq!(
+            with_offline_access(strs(&["a", "offline"]), true),
+            strs(&["a", "offline"]),
+            "Hydra's alias counts"
+        );
+        assert!(
+            with_offline_access(Vec::new(), true).is_empty(),
+            "no scope parameter stays none"
+        );
+    }
+
+    #[test]
+    fn dynamic_registration_names_the_scopes_it_will_ask_for() {
+        let with = DynamicClientRegistrationRequest {
+            client_name: "Zeron".into(),
+            redirect_uris: vec!["http://127.0.0.1:1/callback".into()],
+            grant_types: vec![],
+            response_types: vec![],
+            token_endpoint_auth_method: "none".into(),
+            scope: Some("asset:read offline_access".into()),
+        };
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["scope"], "asset:read offline_access");
+        let without = DynamicClientRegistrationRequest {
+            scope: None,
+            ..with
+        };
+        assert!(
+            serde_json::to_value(&without)
+                .unwrap()
+                .get("scope")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn discovered_scopes_adds_nothing_the_server_does_not_offer() {
+        let resource = strs(&["mcp:read", "mcp:write"]);
+        assert_eq!(
+            discovered_scopes(None, &resource, &strs(&["mcp:read"])),
+            resource
+        );
+        assert_eq!(discovered_scopes(None, &resource, &[]), resource);
+        assert!(
+            discovered_scopes(None, &[], &[]).is_empty(),
+            "no scopes at all stays no scope parameter"
+        );
+    }
+
     #[test]
     fn parse_www_authenticate_extracts_resource_metadata_and_scope() {
         let header = r#"Bearer realm="mcp", resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource", scope="read write""#;
@@ -1117,6 +1295,86 @@ mod tests {
             let got = bound_resource(&Url::parse(server).unwrap(), stated, stated.is_some(), endpoints).unwrap();
             assert_eq!(got.as_deref(), resource, "{server}");
         }
+    }
+
+    /// A registration endpoint that refuses client metadata carrying a
+    /// `scope` (allowed by RFC 7591) still registers Zeron, as before the
+    /// scope was sent; one refusing for another reason is not retried.
+    #[tokio::test]
+    async fn a_registration_refused_over_its_scope_is_retried_without_one() {
+        async fn endpoint(refuse_scope_with: u16) -> (String, Arc<Mutex<Vec<bool>>>) {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let url = format!(
+                "http://127.0.0.1:{}/register",
+                listener.local_addr().unwrap().port()
+            );
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_server = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let seen = seen_server.clone();
+                    tokio::spawn(async move {
+                        let mut reader = tokio::io::BufReader::new(&mut sock);
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line).await;
+                        let mut len = 0usize;
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                            if let Some((k, v)) = h.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut body = vec![0u8; len];
+                        let _ = reader.read_exact(&mut body).await;
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&body).unwrap_or_default();
+                        let with_scope = json.get("scope").is_some();
+                        lock(&seen).push(with_scope);
+                        let (status, reply) = if with_scope {
+                            (refuse_scope_with, r#"{"error":"invalid_client_metadata"}"#)
+                        } else {
+                            (201, r#"{"client_id":"zeron-client"}"#)
+                        };
+                        let text = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        let _ = sock.write_all(text.as_bytes()).await;
+                    });
+                }
+            });
+            (url, seen)
+        }
+        let http = reqwest::Client::new();
+        let scopes = vec!["read".to_owned(), "offline_access".to_owned()];
+
+        let (url, seen) = endpoint(400).await;
+        let (client, _) =
+            register_dynamic_client(&http, &url, "http://127.0.0.1:1/callback", &scopes)
+                .await
+                .unwrap();
+        assert_eq!(client, "zeron-client");
+        assert_eq!(
+            *lock(&seen),
+            vec![true, false],
+            "with its scope, then once without"
+        );
+
+        let (url, seen) = endpoint(403).await;
+        let err = register_dynamic_client(&http, &url, "http://127.0.0.1:1/callback", &scopes)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 403"), "{err}");
+        assert_eq!(
+            *lock(&seen),
+            vec![true],
+            "a refusal for another reason isn't retried"
+        );
     }
 
     #[tokio::test]
