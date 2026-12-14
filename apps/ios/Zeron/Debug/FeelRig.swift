@@ -110,7 +110,7 @@ final class FeelRig: NSObject {
     private var sawFirstFrame = false
     private weak var window: UIWindow?
     private var writePending = false
-    private var anchor: (list: ObjectIdentifier, key: UInt64, y: CGFloat, step: CGFloat)?
+    private var anchor: (list: ObjectIdentifier, key: UInt64, y: CGFloat, height: CGFloat, step: CGFloat)?
 
     /// ms since the process started.
     private var now: Double { (ProcessInfo.processInfo.systemUptime - processStart) * 1000 }
@@ -239,16 +239,17 @@ final class FeelRig: NSObject {
 
     /// Content that moves on screen when nobody is moving it is what reads
     /// as a jump. The row under the middle of the viewport is the witness:
-    /// its on-screen y, layout pass to layout pass.
+    /// its on-screen y, layout pass to layout pass. A row whose height changed
+    /// was re-laid, not moved, so it sits that pass out.
     func sample(_ list: TranscriptListView) {
-        guard let (key, y) = list.feelAnchor() else {
+        guard let (key, y, height) = list.feelAnchor() else {
             anchor = nil
             return
         }
         let id = ObjectIdentifier(list)
         let scrolling = list.isTracking || list.isDragging || list.isDecelerating
         var step: CGFloat = 0
-        if let last = anchor, last.list == id, last.key == key, !scrolling {
+        if let last = anchor, last.list == id, last.key == key, abs(last.height - height) < 1, !scrolling {
             step = y - last.y
             let size = abs(Double(step))
             for name in open {
@@ -261,7 +262,7 @@ final class FeelRig: NSObject {
                 phases[name] = phase
             }
         }
-        anchor = (id, key, y, step)
+        anchor = (id, key, y, height, step)
         let past = Double(list.contentOffset.y - list.maxOffsetY)
         if past > 1, !scrolling {
             for name in open {
