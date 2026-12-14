@@ -18,7 +18,6 @@ fn config(root: &Path) -> AgentAccountsConfig {
         cursor_sdk_auth_file: root.join("cursor-sdk").join("auth.json"),
         claude_keychain_service: None,
         antigravity_home: Some(root.join("gemini")),
-        antigravity_keychain: false,
         ..AgentAccountsConfig::isolated(root)
     }
 }
@@ -59,7 +58,6 @@ fn claude_slot(uuid: &str, email: &str, access: &str, expires_at: i64) -> Slot {
         created_at: None,
         store_key: None,
         credentials_verified: true,
-        source_fingerprint: None,
     }
 }
 
@@ -316,7 +314,6 @@ async fn a_pinned_muse_chat_runs_on_its_accounts_own_config_root() {
         created_at: None,
         store_key: None,
         credentials_verified: false,
-        source_fingerprint: None,
     };
     accounts.write_slot(&slot).unwrap();
     let env = PinRunEnvironment(accounts.clone());

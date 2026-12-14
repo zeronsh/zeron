@@ -27,7 +27,6 @@ fn test_accounts(root: &Path) -> (AgentAccounts, AgentAccountsConfig) {
         cursor_sdk_auth_file: root.join("cursor-sdk").join("auth.json"),
         claude_keychain_service: None,
         antigravity_home: Some(root.join("gemini")),
-        antigravity_keychain: false,
         ..AgentAccountsConfig::isolated(root)
     };
     (AgentAccounts::new(config.clone()), config)
@@ -1447,4 +1446,101 @@ async fn codex_relogin_revives_the_live_account_and_live_is_removable() {
         account_emails(&snapshot, HarnessId::Codex),
         vec![("bea@example.com".to_string(), true)]
     );
+}
+
+#[tokio::test]
+async fn antigravity_legacy_login_can_only_be_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut config = AgentAccountsConfig::isolated(tmp.path());
+    config.antigravity_home = None;
+    let legacy = config.data_dir.join("agent-accounts/antigravity");
+    std::fs::create_dir_all(&legacy).unwrap();
+    let id = "0123456789abcdef";
+    let file = legacy.join(format!("{id}.json"));
+    let contents = br#"{"credentials":{"refresh_token":"unused"},"email":"private@example.org"}"#;
+    std::fs::write(&file, contents).unwrap();
+    let accounts = AgentAccounts::new(config);
+    let snapshot = accounts.list(true).await.unwrap();
+    let rows: Vec<_> = snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.harness == HarnessId::Antigravity)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0];
+    assert_eq!(row.id, id);
+    assert!(!row.active && !row.switchable);
+    assert!(row.email.is_none() && row.usage_windows.is_empty());
+    assert!(accounts.activate(HarnessId::Antigravity, id).await.is_err());
+    let error = accounts.rename_account(HarnessId::Antigravity, id, "Legacy").await.unwrap_err();
+    assert!(error.to_string().contains("Antigravity manages its own credentials"));
+    assert_eq!(std::fs::read(&file).unwrap(), contents);
+    let after = accounts.forget(HarnessId::Antigravity, id).await.unwrap();
+    assert!(
+        !after
+            .accounts
+            .iter()
+            .any(|a| a.harness == HarnessId::Antigravity)
+    );
+    assert!(!file.exists());
+}
+
+#[test]
+fn antigravity_parses_official_agy_cli_usage_json() {
+    let body = serde_json::json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "name": "Weekly Limit Remaining",
+                                "window": "weekly",
+                                "remaining_fraction": 0.8,
+                                "reset_time": "2026-12-13T05:36:42Z"
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 0.25,
+                                "reset_time": "2026-12-06T10:36:42Z"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-5h",
+                                "name": "Five Hour Limit Remaining",
+                                "window": "5h",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "1970-01-01T00:00:00Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    let (windows, plan) =
+        zeron_proto::plan_usage::from_reply(HarnessId::Antigravity, &body).unwrap();
+    let labels: Vec<&str> = windows.iter().map(|w| w.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Gemini Session", "Gemini Week", "Claude & GPT Session"]
+    );
+    assert!((windows[0].used_fraction - 0.75).abs() < 1e-6);
+    assert!((windows[1].used_fraction - 0.2).abs() < 1e-6);
+    assert_eq!(windows[2].used_fraction, 0.0);
+    assert_eq!(
+        windows[2].resets_at, None,
+        "unix epoch placeholder is omitted"
+    );
+    assert_eq!(plan, None);
 }

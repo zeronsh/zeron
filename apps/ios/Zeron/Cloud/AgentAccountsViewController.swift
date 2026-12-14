@@ -74,6 +74,11 @@ final class AgentAccountsViewController: UITableViewController {
         }
     }
 
+    private var isDeviceAntigravity: Bool {
+        if case .device = target { return harness == "antigravity" }
+        return false
+    }
+
     private var deviceName: String {
         switch target {
         case .cloud: "Cloud"
@@ -157,7 +162,8 @@ final class AgentAccountsViewController: UITableViewController {
                 Account(id: a.id, title: a.email ?? a.displayName ?? (a.apiKey ? "API key" : "Account"),
                         detail: [a.planLabel, a.organization, a.provider.flatMap(optionLabel)].compactMap { $0 }.joined(separator: " · ").nonEmpty,
                         usage: rules.reportsUsage ? a.usage : [], usageNote: a.usageError,
-                        active: a.active, switchable: a.switchable && rules.switches, isKey: a.apiKey, cloudProvider: nil)
+                        active: a.active, switchable: a.switchable && rules.switches && !isDeviceAntigravity,
+                        isKey: a.apiKey, cloudProvider: nil)
             }
         }
     }
@@ -234,13 +240,18 @@ final class AgentAccountsViewController: UITableViewController {
             return plainCell(text: text, detail: detail, symbol: detail == nil ? nil : "exclamationmark.triangle", tint: Palette.secondary)
         case let .account(account):
             let cell = tableView.dequeueReusableCell(withIdentifier: "account", for: indexPath) as! AccountCell
+            let state: AccountCell.State
+            if busy == account.id { state = .busy }
+            else if account.active { state = .inUse }
+            else if account.switchable { state = .switchable }
+            else { state = isDeviceAntigravity ? .removable : .fixed }
             cell.configure(
                 icon: account.isKey ? CloudUI.symbol("key.fill", 15) : BrandMarks.image(for: harness, side: 20),
                 title: account.title,
                 detail: account.detail,
                 usage: account.usage,
                 note: account.usageNote,
-                state: busy == account.id ? .busy : account.active ? .inUse : account.switchable ? .switchable : .fixed
+                state: state
             ) { [weak self] in self?.activate(account) }
             cell.accessibilityIdentifier = "account-\(account.id)"
             return cell
@@ -325,22 +336,26 @@ final class AgentAccountsViewController: UITableViewController {
     }
 
     override func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
-        guard case let .account(account) = items[indexPath.row], busy == nil, account.switchable else { return nil }
-        let remove = UIContextualAction(style: .destructive, title: "Remove") { [weak self] _, _, done in
-            self?.remove(account)
+        guard case let .account(account) = items[indexPath.row], busy == nil, account.switchable || isDeviceAntigravity else { return nil }
+        let title = isDeviceAntigravity && account.active ? "Sign Out" : "Remove"
+        let remove = UIContextualAction(style: .destructive, title: title) { [weak self] _, _, done in
+            self?.requestRemoval(account)
             done(true)
         }
         return UISwipeActionsConfiguration(actions: [remove])
     }
 
     override func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
-        guard case let .account(account) = items[indexPath.row], busy == nil, account.switchable else { return nil }
+        guard case let .account(account) = items[indexPath.row], busy == nil, account.switchable || isDeviceAntigravity else { return nil }
+        let signOut = isDeviceAntigravity && account.active
         return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
             var actions: [UIMenuElement] = []
-            if !account.active {
+            if !account.active && account.switchable {
                 actions.append(UIAction(title: "Switch to This Account", image: UIImage(systemName: "arrow.left.arrow.right")) { _ in self?.activate(account) })
             }
-            actions.append(UIAction(title: "Remove Account", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in self?.remove(account) })
+            actions.append(UIAction(title: signOut ? "Sign Out" : "Remove Account",
+                                    image: UIImage(systemName: signOut ? "rectangle.portrait.and.arrow.right" : "trash"),
+                                    attributes: .destructive) { _ in self?.requestRemoval(account) })
             return UIMenu(children: actions)
         })
     }
@@ -356,6 +371,19 @@ final class AgentAccountsViewController: UITableViewController {
                 apply(try await client.deviceActivateAccount(deviceId: id, harness: harness, accountId: account.id))
             }
         }
+    }
+
+    private func requestRemoval(_ account: Account) {
+        guard isDeviceAntigravity else { return remove(account) }
+        let message = account.active
+            ? "“\(account.title)” will be signed out on \(deviceName)."
+            : "The saved account “\(account.title)” will be removed from \(deviceName)."
+        let alert = UIAlertController(title: account.active ? "Sign Out?" : "Remove Account?", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: account.active ? "Sign Out" : "Remove", style: .destructive) { [weak self] _ in
+            self?.remove(account)
+        })
+        present(alert, animated: true)
     }
 
     private func remove(_ account: Account) {
@@ -550,7 +578,7 @@ final class DeviceSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
 }
 
 final class AccountCell: UITableViewCell {
-    enum State { case inUse, switchable, fixed, busy }
+    enum State { case inUse, switchable, removable, fixed, busy }
 
     private let icon = UIImageView()
     private let titleLabel = UILabel()
@@ -657,7 +685,7 @@ final class AccountCell: UITableViewCell {
             let spinner = UIActivityIndicatorView(style: .medium)
             spinner.startAnimating()
             accessory = spinner
-        case .fixed:
+        case .removable, .fixed:
             accessory = nil
         }
         trailing.isHidden = accessory == nil

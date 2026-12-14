@@ -114,13 +114,10 @@ fn context_with(
             vec![root("PI_CODING_AGENT_DIR", home.join(".pi/agent")).join("auth.json")]
         }
         HarnessId::Antigravity => match crate::acp::antigravity_home() {
-            Ok(root) => {
-                let acp = root.join("antigravity-acp");
-                vec![
-                    acp.join("acp_business_token.json"),
-                    acp.join("settings.json"),
-                ]
-            }
+            Ok(root) => vec![
+                root.join("antigravity-cli/settings.json"),
+                root.join("antigravity-acp/settings.json"),
+            ],
             Err(_) => vec![],
         },
         HarnessId::Devin => {
@@ -179,7 +176,18 @@ fn context_with(
     if id == HarnessId::Antigravity
         && let Ok(root) = crate::acp::antigravity_home()
     {
-        hash_antigravity_oauth(&mut hash, &root.join("antigravity-acp"))?;
+        for path in [
+            crate::acp::antigravity_oauth_token_file(&root),
+            crate::acp::antigravity_token_file(&root),
+        ] {
+            if let Ok(metadata) = path.metadata() {
+                field(&mut hash, path.as_os_str().as_encoded_bytes());
+                field(
+                    &mut hash,
+                    format!("{:?}:{}", metadata.modified().ok(), metadata.len()).as_bytes(),
+                );
+            }
+        }
     }
     field(&mut hash, salt);
     let prefixes: &[&str] = match id {
@@ -259,69 +267,6 @@ fn hash_files<'a>(
             }
             Err(e) => return Err(e.into()),
         }
-    }
-    Ok(())
-}
-
-fn hash_antigravity_oauth(hash: &mut Sha256, acp_dir: &Path) -> Result<(), HarnessError> {
-    field(hash, b"antigravity-oauth-identity");
-    let candidates = [
-        acp_dir.join("antigravity-oauth-token"),
-        acp_dir.join("acp_token.json"),
-    ];
-    let mut fallback_raw: Option<Vec<u8>> = None;
-    for path in &candidates {
-        match crate::bounded_file::read(path, MAX_HASHED_FILE) {
-            Ok(bytes) => {
-                if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    let refresh = doc
-                        .pointer("/token/refresh_token")
-                        .or_else(|| doc.get("refresh_token"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty());
-                    if let Some(rt) = refresh {
-                        hash.update([1]);
-                        field(hash, b"rt");
-                        field(hash, rt.as_bytes());
-                        return Ok(());
-                    }
-                    fn non_expired(value: Option<&serde_json::Value>) -> Option<&str> {
-                        value
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty() && *s != "expired")
-                    }
-                    let access = non_expired(doc.pointer("/token/access_token"))
-                        .or_else(|| non_expired(doc.get("access_token")))
-                        .or_else(|| non_expired(doc.get("token")));
-                    if let Some(at) = access {
-                        hash.update([2]);
-                        field(hash, b"at");
-                        field(hash, at.as_bytes());
-                        return Ok(());
-                    }
-                }
-                if fallback_raw.is_none() {
-                    fallback_raw = Some(bytes);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::FileTooLarge
-                ) =>
-            {
-                hash.update([4]);
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    if let Some(raw) = fallback_raw {
-        hash.update([3]);
-        field(hash, &raw);
-    } else {
-        hash.update([0]);
     }
     Ok(())
 }
@@ -1083,68 +1028,6 @@ mod tests {
         assert!(!first.contains("account"));
         std::fs::remove_file(&file).unwrap();
         assert_eq!(key(), missing);
-    }
-
-    #[test]
-    fn antigravity_oauth_hash_is_stable_across_migration_and_access_refresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = || {
-            let mut hash = Sha256::new();
-            hash_antigravity_oauth(&mut hash, dir.path()).unwrap();
-            format!("{:x}", hash.finalize())
-        };
-        let signed_out = key();
-
-        std::fs::write(
-            dir.path().join("acp_token.json"),
-            r#"{"refresh_token":"1//acct-a","access_token":"ya29.old","client_id":"cid"}"#,
-        )
-        .unwrap();
-        let legacy_a = key();
-        assert_ne!(legacy_a, signed_out);
-
-        std::fs::write(
-            dir.path().join("antigravity-oauth-token"),
-            r#"{"token":{"refresh_token":"1//acct-a","access_token":"expired","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert_eq!(key(), legacy_a, "migration must keep same account hash");
-
-        std::fs::write(
-            dir.path().join("antigravity-oauth-token"),
-            r#"{"token":{"refresh_token":"1//acct-a","access_token":"ya29.fresh","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert_eq!(key(), legacy_a, "access_token refresh must keep same hash");
-
-        std::fs::write(
-            dir.path().join("antigravity-oauth-token"),
-            r#"{"token":{"refresh_token":"1//acct-b","access_token":"ya29.b","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert_ne!(key(), legacy_a, "different refresh_token must invalidate");
-
-        std::fs::remove_file(dir.path().join("antigravity-oauth-token")).unwrap();
-        std::fs::remove_file(dir.path().join("acp_token.json")).unwrap();
-        assert_eq!(key(), signed_out);
-
-        std::fs::write(
-            dir.path().join("acp_token.json"),
-            r#"{"token":"ya29.legacy-only"}"#,
-        )
-        .unwrap();
-        let legacy_access = key();
-        assert_ne!(legacy_access, signed_out);
-        std::fs::write(
-            dir.path().join("antigravity-oauth-token"),
-            r#"{"token":{"access_token":"expired"}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            key(),
-            legacy_access,
-            "expired sentinel in unified token must not shadow legacy token field"
-        );
     }
 
     #[cfg(unix)]
