@@ -282,21 +282,16 @@ fn names_server(resource: &Url, server: &Url) -> bool {
 
 const OFFLINE_ACCESS: &str = "offline_access";
 
-/// The scopes to ask for: the server's `WWW-Authenticate` hint, else the
-/// protected resource's `scopes_supported`, else the authorization server's.
-/// When the authorization server advertises `offline_access` and the chosen
-/// scopes leave it out, it is added. Resource metadata lists the resource's
-/// own scopes and never `offline_access`, and servers such as Ory Hydra issue
-/// a refresh token only when it is granted: without it the vault has nothing
-/// to refresh with, and the connection drops to signed-out when the access
-/// token expires.
 /// `scopes` with `offline_access` added when the authorization server
 /// advertises it and neither it nor Hydra's `offline` alias is asked for yet.
+/// Resource metadata lists the resource's own scopes and never
+/// `offline_access`, and servers such as Ory Hydra issue a refresh token only
+/// when it is granted: without it the vault has nothing to refresh with, and
+/// the connection drops to signed-out when the access token expires.
 /// Applied to every sign-in's scopes, not only discovered ones: a re-sign-in
 /// asks for the scopes its connection was stored with, and a connection
-/// first signed in without `offline_access` (Tripo, before
-/// [`discovered_scopes`] added it) would otherwise lack a refresh token for
-/// good, dropping to signed-out whenever its access token expires.
+/// first signed in without `offline_access` would otherwise lack a refresh
+/// token for good.
 pub(crate) fn with_offline_access(mut scopes: Vec<String>, advertised: bool) -> Vec<String> {
     if advertised
         && !scopes.is_empty()
@@ -307,23 +302,24 @@ pub(crate) fn with_offline_access(mut scopes: Vec<String>, advertised: bool) -> 
     scopes
 }
 
+/// The scopes to ask for: the server's `WWW-Authenticate` hint, else the
+/// protected resource's `scopes_supported`, else the authorization server's;
+/// with `offline_access` when the authorization server offers it.
 fn discovered_scopes(
     hint: Option<&str>,
     resource_scopes: &[String],
     server_scopes: &[String],
 ) -> Vec<String> {
-    let mut scopes: Vec<String> = match hint {
+    let scopes: Vec<String> = match hint {
         Some(hint) => hint.split_whitespace().map(str::to_owned).collect(),
         None if !resource_scopes.is_empty() => resource_scopes.to_vec(),
         None => server_scopes.to_vec(),
     };
-    if !scopes.is_empty()
-        && server_scopes.iter().any(|s| s == OFFLINE_ACCESS)
-        && !scopes.iter().any(|s| s == OFFLINE_ACCESS || s == "offline")
-    {
-        scopes.push(OFFLINE_ACCESS.to_owned());
-    }
-    scopes
+    with_offline_access(scopes, offers_offline_access(server_scopes))
+}
+
+fn offers_offline_access(server_scopes: &[String]) -> bool {
+    server_scopes.iter().any(|s| s == OFFLINE_ACCESS)
 }
 
 fn bound_resource(
@@ -551,10 +547,7 @@ pub async fn discover_oauth(
         registration_endpoint: auth_meta.registration_endpoint,
         resource,
         scopes,
-        offline_access: auth_meta
-            .scopes_supported
-            .iter()
-            .any(|s| s == OFFLINE_ACCESS),
+        offline_access: offers_offline_access(&auth_meta.scopes_supported),
     })
 }
 
