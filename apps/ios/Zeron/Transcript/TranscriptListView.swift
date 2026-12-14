@@ -576,13 +576,16 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     #if DEBUG
     /// The row under the middle of the viewport and its top edge on screen,
     /// read off what is being presented: the feel rig's witness for jumps.
+    /// A row still fading in is no witness; nobody can see it move yet.
     func feelAnchor() -> (key: UInt64, y: CGFloat)? {
-        guard let frame = current else { return nil }
+        guard let frame = current, alpha >= 1 else { return nil }
         let offset = (layer.presentation() ?? layer).bounds.origin.y
         guard let i = frame.indexAt(y: Float(max(0, offset + bounds.height / 2))),
               let p = frame.placement(index: i), let row = visible[p.key]
         else { return nil }
-        return (p.key, (row.layer.presentation() ?? row.layer).frame.minY - offset)
+        let shown = row.layer.presentation() ?? row.layer
+        guard !row.isHidden, shown.opacity >= 0.99 else { return nil }
+        return (p.key, shown.frame.minY - offset)
     }
     #endif
 

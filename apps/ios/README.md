@@ -114,6 +114,9 @@ A session's subagents, side chats and terminals (`Companions/`):
 | `-harness <id>` | Default harness for new sessions (`mock` for live-stack tests) |
 | `-bench` (with `-lab`) | Display-link fling benchmark; writes `Documents/bench.json` |
 | `-measureopen` | Session open latency; writes `Documents/open.json` |
+| `-feel` | Interaction rig: marks, frame pacing, main-thread cost, content jumps and the composer's ride on the keyboard; writes `Documents/feel.json` and signposts (category `feel`) |
+| `-feel-frame duo-open\|duo-folded\|WxH[:compact\|:regular]` | Runs the shell at another device's size inside a larger simulator; a corner button steps between sizes |
+| `-feel-hardware-keyboard` | Keeps the software keyboard away, as with a hardware keyboard attached |
 | `-lab [-turns N] [-autostream] [-autoscroll] [-top] [-meter]` | Transcript lab over fixture markdown, with an on-screen hitch meter |
 
 ## Tests

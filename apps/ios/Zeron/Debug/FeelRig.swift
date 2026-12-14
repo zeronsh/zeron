@@ -241,7 +241,10 @@ final class FeelRig: NSObject {
     /// as a jump. The row under the middle of the viewport is the witness:
     /// its on-screen y, layout pass to layout pass.
     func sample(_ list: TranscriptListView) {
-        guard let (key, y) = list.feelAnchor() else { return }
+        guard let (key, y) = list.feelAnchor() else {
+            anchor = nil
+            return
+        }
         let id = ObjectIdentifier(list)
         let scrolling = list.isTracking || list.isDragging || list.isDecelerating
         var step: CGFloat = 0
