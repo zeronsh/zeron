@@ -164,6 +164,7 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
 
     func presentNewSession(prompt: String?) {
         guard !isCollapsed else { return tabs.presentNewSession(prompt: prompt) }
+        Feel.mark("new.tap")
         showDraft(prompt: prompt, focus: true)
     }
 

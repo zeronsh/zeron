@@ -95,6 +95,7 @@ final class MainTabController: UIViewController, AppRouter {
     }
 
     func presentNewSession(prompt: String? = nil) {
+        Feel.mark("new.tap")
         let vc = NewSessionViewController(app: app, prompt: prompt) { [weak self] chatId, handoff in
             guard let self else { return }
             self.openSession(chatId, handoff: handoff)

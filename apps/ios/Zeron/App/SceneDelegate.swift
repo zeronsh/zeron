@@ -50,6 +50,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
             showRoot(animated: false)
         }
         window.makeKeyAndVisible()
+        Feel.start(window: window)
         if !args.contains("-lab") { shellShown() }
 
         #if DEBUG
@@ -147,7 +148,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     private func showRoot(animated: Bool) {
         guard let window else { return }
-        let root: UIViewController = !app.isSignedIn ? SignInViewController(app: app) : SplitRootController(app: app)
+        var root: UIViewController = !app.isSignedIn ? SignInViewController(app: app) : SplitRootController(app: app)
+        #if DEBUG
+        if app.isSignedIn { root = FormFactorFrameController.wrap(root) }
+        #endif
         if let old = window.rootViewController, old.presentedViewController != nil {
             old.dismiss(animated: false)
         }

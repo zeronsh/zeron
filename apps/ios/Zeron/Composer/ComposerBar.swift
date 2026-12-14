@@ -143,6 +143,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         textView.accessibilityIdentifier = "composer-input"
         textView.translatesAutoresizingMaskIntoConstraints = false
         textView.keyboardDismissMode = .interactive
+        if Feel.hardwareKeyboard { textView.inputView = UIView() }
         content.addSubview(textView)
 
         placeholderLabel.font = font
@@ -363,6 +364,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     override func resignFirstResponder() -> Bool { textView.resignFirstResponder() }
 
     func textViewDidBeginEditing(_ textView: UITextView) {
+        Feel.mark("composer.focus")
         updateMode(animated: true)
         onFocusChange?(true)
     }
@@ -590,6 +592,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
 
     private func send(_ mode: DeliveryMode) {
         guard hasContent else { return }
+        Feel.mark("send.tap")
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let body = mentions.encode(textView.text.trimmingCharacters(in: .whitespacesAndNewlines))
         let staged = images

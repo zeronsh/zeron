@@ -165,6 +165,8 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             fill,
         ])
         composerRest = pinAboveKeyboard(composer)
+        Feel.track("composer", composer)
+        Feel.mark("new.load")
         if draft.projectId == nil, draft.hostId == nil { draft.projectId = app.projectOptions.first?.id }
         if draft.projectId == nil, draft.hostId == nil {
             draft.hostId = app.hostOptions.first(where: \.online)?.id ?? app.hostOptions.first?.id

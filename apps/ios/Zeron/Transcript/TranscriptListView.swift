@@ -257,6 +257,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         layoutRows()
         refreshRunway()
         reportDistance()
+        Feel.transcript(self)
     }
 
     var maxOffsetY: CGFloat {
@@ -287,8 +288,10 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     @objc private func panned(_ pan: UIPanGestureRecognizer) {
         switch pan.state {
         case .began:
+            Feel.begin("scroll")
             setFollowing(false)
         case .ended, .cancelled:
+            if !isDecelerating, abs(pan.velocity(in: self).y) < 20 { Feel.end("scroll") }
             if distanceFromBottom < 70, pan.velocity(in: self).y <= 50 { setFollowing(true) }
         default:
             break
@@ -298,6 +301,14 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         setFollowing(false)
         return true
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        Feel.end("scroll")
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { Feel.end("scroll") }
     }
 
     func releaseFollow() { setFollowing(false) }
@@ -342,6 +353,10 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
         let animation = rowAnimation(old: old, new: frame)
         let height = contentHeight(for: frame)
+        if Feel.enabled, let key = ownTurn?.key, let i = frame.indexOf(key: key) {
+            Feel.mark("turn.bubble", perTurn: true)
+            if i + 1 < frame.rowCount() { Feel.mark("turn.reply", perTurn: true) }
+        }
         if contentSize.height != height || contentSize.width != layoutWidth {
             contentSize = CGSize(width: layoutWidth, height: height)
         }
@@ -557,6 +572,19 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             contentOffset.y += delta * CGFloat(1 - exp(-dt * 16))
         }
     }
+
+    #if DEBUG
+    /// The row under the middle of the viewport and its top edge on screen,
+    /// read off what is being presented: the feel rig's witness for jumps.
+    func feelAnchor() -> (key: UInt64, y: CGFloat)? {
+        guard let frame = current else { return nil }
+        let offset = (layer.presentation() ?? layer).bounds.origin.y
+        guard let i = frame.indexAt(y: Float(max(0, offset + bounds.height / 2))),
+              let p = frame.placement(index: i), let row = visible[p.key]
+        else { return nil }
+        return (p.key, (row.layer.presentation() ?? row.layer).frame.minY - offset)
+    }
+    #endif
 
     func firstUserBubble(in target: UIView) -> CGRect? {
         let rows = visible.values.filter { $0.kind == .user && !$0.isHidden }.sorted { $0.frame.minY < $1.frame.minY }
