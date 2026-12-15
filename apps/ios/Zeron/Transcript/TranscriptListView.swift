@@ -574,9 +574,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     }
 
     #if DEBUG
-    /// The row under the middle of the viewport and its top edge on screen,
-    /// read off what is being presented: the feel rig's witness for jumps.
-    /// A row still fading in is no witness; nobody can see it move yet.
     func feelAnchor() -> (key: UInt64, y: CGFloat, height: CGFloat)? {
         guard let frame = current, alpha >= 1 else { return nil }
         let offset = (layer.presentation() ?? layer).bounds.origin.y
@@ -700,6 +697,9 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
                 actions.append(UIAction(title: "Select Text", image: UIImage(systemName: "character.cursor.ibeam")) { [weak self] _ in
                     self?.presentSelection(selectable)
                 })
+                actions.append(UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
+                    self?.presentShare(selectable, from: location)
+                })
             }
             return actions.isEmpty ? nil : UIMenu(children: actions)
         }
@@ -711,6 +711,14 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
         params.backgroundColor = Palette.background
         params.visiblePath = UIBezierPath(roundedRect: row.bounds.insetBy(dx: 8, dy: 0), cornerRadius: 16)
         return UITargetedPreview(view: row, parameters: params)
+    }
+
+    private func presentShare(_ text: String, from point: CGPoint) {
+        guard let vc = findViewController() else { return }
+        let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = self
+        sheet.popoverPresentationController?.sourceRect = CGRect(origin: point, size: .zero).insetBy(dx: -1, dy: -1)
+        vc.present(sheet, animated: true)
     }
 
     private func presentSelection(_ text: String) {
