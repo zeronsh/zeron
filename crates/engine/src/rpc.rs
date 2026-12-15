@@ -3839,9 +3839,17 @@ impl RpcService for EngineRpc {
                 struct Params {
                     viewport_id: String,
                     focused: bool,
+                    #[cfg(windows)]
+                    session_sounds: Option<crate::desktop_notify::SessionSounds>,
                 }
                 let p: Params = parse_params(params)?;
                 self.viewport_focus.set(&p.viewport_id, p.focused);
+                #[cfg(windows)]
+                if let Some(sounds) = p.session_sounds
+                    && self.viewport_focus.sounds.send(sounds).is_ok()
+                {
+                    return RpcReply::value(&serde_json::json!({ "playsSessionSounds": true }));
+                }
                 RpcReply::value(&serde_json::json!({}))
             }
             methods::FOCUS_CHAT => {

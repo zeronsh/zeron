@@ -68,6 +68,8 @@ thread_local! {
     static WINDOWS: RefCell<Vec<Shared>> = const { RefCell::new(Vec::new()) };
     static SAID: Cell<(bool, bool)> = const { Cell::new((false, false)) };
     static CHECKING: Cell<bool> = const { Cell::new(false) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+    static CONNECTIONS: RefCell<Vec<Shared>> = const { RefCell::new(Vec::new()) };
     static INTERFACES: RefCell<Vec<Shared>> = const { RefCell::new(Vec::new()) };
     static SUPPORTED: Cell<bool> = const { Cell::new(true) };
 }
@@ -103,17 +105,23 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     engine::install(cx);
     let (stale, ours) = SAID.with(Cell::get);
     WINDOWS.with(|w| w.borrow_mut().push(host.shared("engine.update", record(stale, ours))));
+    let generation = GENERATION.with(Cell::get);
+    CONNECTIONS.with(|w| w.borrow_mut().push(host.shared("engine.connection", generation as f64)));
     let supported = SUPPORTED.with(Cell::get);
     INTERFACES.with(|w| w.borrow_mut().push(host.shared("engine.interface", interface_record(supported))));
     install_restart(host);
     if CHECKING.with(|c| c.replace(true)) {
         return;
     }
-    let generation = std::rc::Rc::new(std::cell::Cell::new(0u64));
     engine::get().on_connect(move |rpc| {
-        let (rpc, generation) = (rpc.clone(), generation.clone());
-        let mine = generation.get() + 1;
-        generation.set(mine);
+        let rpc = rpc.clone();
+        let mine = GENERATION.with(Cell::get) + 1;
+        GENERATION.with(|g| g.set(mine));
+        CONNECTIONS.with(|w| {
+            for shared in w.borrow().iter() {
+                shared.set(Value::from(mine as f64));
+            }
+        });
         engine::get().spawn(async move {
             let engine = engine::get();
             let Some(config) = engine.config() else {
@@ -128,7 +136,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             }
             let running = info["build"].as_str().map(str::to_owned);
             let mut said = None::<(bool, bool)>;
-            while generation.get() == mine {
+            while GENERATION.with(Cell::get) == mine {
                 let bin = config.startable().map(std::path::Path::to_path_buf);
                 let on_disk = match bin {
                     Some(bin) => build_of(bin).await,
