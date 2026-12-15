@@ -607,10 +607,23 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        [UIKeyCommand(title: "Send", action: #selector(commandReturn), input: "\r", modifierFlags: .command)]
+        let plain = UIKeyCommand(action: #selector(plainReturn), input: "\r")
+        plain.wantsPriorityOverSystemBehavior = true
+        return [UIKeyCommand(title: "Send", action: #selector(commandReturn), input: "\r", modifierFlags: .command), plain]
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(plainReturn) {
+            return hasContent && textView.markedTextRange == nil && mentionQuery == nil
+        }
+        return super.canPerformAction(action, withSender: sender)
     }
 
     @objc private func commandReturn() {
         if hasContent { primaryAction() }
+    }
+
+    @objc private func plainReturn() {
+        commandReturn()
     }
 }
