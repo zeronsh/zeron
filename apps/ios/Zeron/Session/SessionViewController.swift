@@ -135,7 +135,11 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         composer.onStop = { [weak self] in self?.source.stop() }
         composer.text = Drafts.load(chatId)
         composer.mentionSearch = { [weak self] q in await self?.source.searchFiles(q) ?? [] }
-        composer.onHeightChange = { [weak self] in self?.view.setNeedsLayout() }
+        composer.onHeightChange = { [weak self] in
+            guard let self else { return }
+            self.view.setNeedsLayout()
+            if UIView.inheritedAnimationDuration > 0, self.viewIfLoaded?.window != nil { self.view.layoutIfNeeded() }
+        }
         questions.onSubmit = { [weak self] answers in
             guard let self, let id = self.shown.questions?.requestId else { return }
             self.source.answer(requestId: id, answers: answers)
@@ -372,11 +376,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     private let loader = StatusGlyph(.spinner)
     private var holdingTranscript = false
-    private var landed = false
 
     override func viewIsAppearing(_ animated: Bool) {
         super.viewIsAppearing(animated)
-        guard animated, !hasAppeared, transitionCoordinator != nil, list.alpha > 0 else { return }
+        guard animated, !hasAppeared, transitionCoordinator != nil, list.alpha > 0, !reportedOpen else { return }
         holdingTranscript = true
         list.alpha = 0
         if loader.superview == nil {
@@ -390,8 +393,12 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             ])
             loader.transform = CGAffineTransform(scaleX: 1.75, y: 1.75)
         }
-        loader.alpha = 1
+        loader.alpha = 0
         loader.accessibilityIdentifier = "session-loading"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, self.holdingTranscript else { return }
+            UIView.animate(withDuration: 0.15) { self.loader.alpha = 1 }
+        }
     }
 
     private var emptyNoticeRow: (stack: UIStackView, glyph: StatusGlyph, label: UILabel)?
@@ -440,7 +447,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func showTranscriptIfReady() {
-        guard holdingTranscript, landed, reportedOpen else { return }
+        guard holdingTranscript, reportedOpen else { return }
         holdingTranscript = false
         list.settleEdgeEffect()
         Feel.mark("session.reveal")
@@ -479,7 +486,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         hasAppeared = true
-        landed = true
         app.openChatIds.insert(chatId)
         if !isCompanion { (splitViewController as? SplitRootController)?.sessionDidAppear(chatId) }
         list.settleEdgeEffect()
