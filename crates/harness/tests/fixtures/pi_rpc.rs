@@ -23,6 +23,21 @@ fn message(text: &str, stop: &str) {
 fn queue_update(queue: &std::collections::VecDeque<String>) {
     emit(json!({"type":"queue_update","steering":queue,"followUp":[]}));
 }
+fn seeded_history(args: &[String]) -> Option<Value> {
+    let extension = args
+        .windows(2)
+        .find(|a| a[0] == "--extension" && a[1].ends_with("zeron-history.mjs"))?;
+    let file = std::path::Path::new(&extension[1]).with_extension("json");
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+fn history_entries(history: &Option<Value>) -> Value {
+    let entries: Vec<Value> = history
+        .iter()
+        .filter(|_| !std::path::Path::new("drop-history").exists())
+        .map(|h| json!({"type":"custom_message","customType":"zeron-history","content":h["text"],"details":{"id":h["id"]}}))
+        .collect();
+    json!({ "entries": entries })
+}
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
@@ -68,6 +83,7 @@ fn main() {
     let steering_all = Arc::new(AtomicBool::new(false));
     let compacting = Arc::new(AtomicBool::new(false));
     let stranded = Arc::new(AtomicBool::new(false));
+    let history = seeded_history(&args);
     let mut dialog = None;
     let mut model = "mock".to_string();
     let mut thinking = "medium".to_string();
@@ -78,6 +94,7 @@ fn main() {
                 &v,
                 json!({"sessionId":session,"sessionFile":file,"isStreaming":active.load(Ordering::SeqCst),"isCompacting":compacting.load(Ordering::SeqCst),"pendingMessageCount":u64::from(stranded.load(Ordering::SeqCst)),"model":{"id":model,"provider":"mock","contextWindow":128000},"thinkingLevel":thinking}),
             ),
+            "get_entries" => response(&v, history_entries(&history)),
             "get_available_models" => response(
                 &v,
                 json!({"models":[{"id":"mock","provider":"mock","name":"Mock","reasoning":true,"contextWindow":128000},{"id":"mock-2","provider":"mock","name":"Mock 2","reasoning":true,"contextWindow":128000}]}),
@@ -106,6 +123,9 @@ fn main() {
                 let mut text = v["message"].as_str().unwrap_or("").to_owned();
                 if text == "env" {
                     text = format!("env:{}", std::env::var_os("CLAUDECODE").is_some());
+                }
+                if text == "/recall" {
+                    text = format!("{}", history_entries(&history));
                 }
                 if text == "which-model" {
                     text = format!("{model}/{thinking}");

@@ -1885,6 +1885,7 @@ async fn run_session(session: Session) {
         &request.prompt,
         initial_native_command_selected || crate::starts_with_slash_command(&request.prompt),
     );
+    add_prior_context(&server, &session_id, dir, &turn_control).await;
     let first_post = post_prompt(
         &server,
         &session_id,
@@ -2883,6 +2884,37 @@ fn command_body_v2(
         body
     } else {
         json!({"command": name, "text": text})
+    }
+}
+
+/// Puts the context in the session's inbox, where the command's own turn reads
+/// it, without starting a turn. Only OpenCode 2 is driven this way; for
+/// OpenCode 1 the engine sends the context with the next message.
+async fn add_prior_context(
+    server: &Server,
+    session_id: &str,
+    dir: Option<&str>,
+    turn: &crate::TurnControl,
+) {
+    if server.protocol().await != Protocol::V2 {
+        return;
+    }
+    let Some(context) = turn.take_prior_context() else {
+        return;
+    };
+    let path = format!("/api/session/{session_id}/synthetic");
+    let body = json!({
+        "text": context,
+        "description": "Earlier conversation",
+        "resume": false,
+    });
+    match server.post_json(&path, dir, &body).await {
+        Ok(_) => turn.note_context_saved(),
+        Err(error) => tracing::warn!(
+            target: "zeron_harness::opencode",
+            %error,
+            "earlier conversation was not added to the session"
+        ),
     }
 }
 
@@ -5416,6 +5448,67 @@ http.createServer((req, res) => {
         .err()
         .expect("supervised must not start without its permission rules");
         assert!(error.to_string().contains("Supervised"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prior_context_waits_in_the_inbox_without_starting_a_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        for (version, info, accepts) in [
+            ("2.0.20", "/api/info", true),
+            ("2.0.20", "/api/info", false),
+            ("1.19.4", "/global/health", false),
+        ] {
+            let fixture = tempfile::tempdir().unwrap();
+            let exe = fixture.path().join("opencode");
+            let script = format!(
+                r#"#!/usr/bin/env node
+const http = require('node:http');
+if (process.argv.includes('--version')) {{ console.log('{version}'); process.exit(0); }}
+const posts = [];
+const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
+http.createServer((req, res) => {{
+  res.setHeader('content-type', 'application/json');
+  const path = req.url.split('?')[0];
+  if (path === '{info}') {{ res.end(JSON.stringify({{version: '{version}'}})); return; }}
+  if (path === '/posts') {{ res.end(JSON.stringify(posts)); return; }}
+  if (req.method === 'POST') {{
+    let body = '';
+    req.on('data', chunk => body += chunk);
+    req.on('end', () => {{
+      posts.push({{path, body: JSON.parse(body)}});
+      res.statusCode = {accepts} ? 200 : 404; res.end('{{}}');
+    }});
+    return;
+  }}
+  res.statusCode = 404; res.end('{{}}');
+}}).listen(port, '127.0.0.1');
+"#
+            );
+            std::fs::write(&exe, script).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut server = Server::spawn(
+                &exe,
+                fixture.path().to_str(),
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .unwrap();
+            let turn = crate::TurnControl::default();
+            turn.set_prior_context(Some("Remember PINEAPPLE".into()));
+            add_prior_context(&server, "ses_1", None, &turn).await;
+            let posts = server.get_json("/posts", None).await.unwrap();
+            server.shutdown(Duration::from_millis(100)).await;
+            if version.starts_with('1') {
+                assert_eq!(posts, json!([]));
+            } else {
+                assert_eq!(posts[0]["path"], "/api/session/ses_1/synthetic");
+                assert_eq!(posts[0]["body"]["text"], "Remember PINEAPPLE");
+                assert_eq!(posts[0]["body"]["resume"], false);
+            }
+            assert_eq!(turn.context_saved(), accepts, "{version}");
+        }
     }
 
     #[cfg(unix)]

@@ -1975,6 +1975,31 @@ async fn native_commands_use_rpc_operations_and_render_results() {
 }
 
 #[tokio::test]
+async fn prior_context_joins_the_thread_before_the_command_runs() {
+    for (prompt, context, expected, saved) in [
+        ("/review", "PINEAPPLE", "Review fixture result with PINEAPPLE", true),
+        ("/compact", "PINEAPPLE", "Context compacted.", true),
+        ("/review", "inject-unsupported", "Review fixture result", false),
+        ("/compact", "inject-unsupported", "needs an existing", false),
+    ] {
+        let (controls, steer, _) = controls("Yes");
+        drop(steer);
+        let turn = controls.turn.clone();
+        turn.set_prior_context(Some(context.into()));
+        let mut text = String::new();
+        for event in run_to_end(&harness(), request(prompt), controls).await {
+            match event {
+                AgentEvent::TextDelta { text: delta } => text.push_str(&delta),
+                AgentEvent::Done { error, .. } => text.push_str(&error.unwrap_or_default()),
+                _ => {}
+            }
+        }
+        assert!(text.contains(expected), "{prompt} {context}: {text}");
+        assert_eq!(turn.context_saved(), saved, "{prompt} {context}");
+    }
+}
+
+#[tokio::test]
 async fn compact_requires_existing_session_and_commands_reject_attachments() {
     let selected_compact = zeron_proto::invocation::Invocation::Command {
         name: "compact".into(),

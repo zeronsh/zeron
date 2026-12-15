@@ -633,6 +633,17 @@ async fn native_commands_and_empty_side_chats_skip_the_history_wrapper() {
     assert!(!request.prompt.contains("/review"), "{}", request.prompt);
     let request = side_turn(&core, &requests, "fork", "And now?", "f3").await;
     assert_eq!(request.prompt, "And now?");
+
+    client
+        .call(
+            methods::FORK_SIDE_CHAT,
+            serde_json::json!({ "chatId": "cleared", "sourceChatId": "main" }),
+        )
+        .await
+        .unwrap();
+    side_turn(&core, &requests, "cleared", "/clear", "c1").await;
+    let request = side_turn(&core, &requests, "cleared", "a fresh topic", "c2").await;
+    assert_eq!(request.prompt, "a fresh topic");
     core.shutdown().await;
 }
 

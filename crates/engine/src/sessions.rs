@@ -336,7 +336,7 @@ fn binary_identity(harness: &dyn Harness) -> Option<String> {
 struct RoutedSteer {
     prompt: String,
     message_id: String,
-    fork_history: bool,
+    history: TurnHistory,
     after_stop: bool,
     request: Option<Box<RunRequest>>,
     turn_gen: u64,
@@ -1446,8 +1446,14 @@ impl SessionsEngine {
             let same_runtime = route.is_some();
             let reconfigure = route == Some(true);
             let accepted = if steerable && same_runtime {
-                bootstrap =
-                    self.warm_fork_history(chat_id, harness_id, &request.prompt, &history_sent);
+                let history;
+                (bootstrap, history) = self.warm_fork_history(
+                    chat_id,
+                    harness_id,
+                    &request.prompt,
+                    &history_sent,
+                    &turn,
+                );
                 let delivered = bootstrap.as_deref().unwrap_or(&request.prompt);
                 let message = SteerMessage {
                     prompt: if harness_id == HarnessId::Opencode {
@@ -1476,7 +1482,7 @@ impl SessionsEngine {
                         pending.entries.push_back(RoutedSteer {
                             prompt: request.prompt.clone(),
                             message_id: user_id.clone(),
-                            fork_history: bootstrap.is_some(),
+                            history: history.clone(),
                             after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
                             request: Some(Box::new(request.clone())),
                             turn_gen,
@@ -1979,23 +1985,35 @@ impl SessionsEngine {
         harness_id: HarnessId,
         prompt: &str,
         sent: &std::sync::atomic::AtomicBool,
-    ) -> Option<String> {
-        if sent.load(std::sync::atomic::Ordering::Acquire) {
-            return None;
+        turn: &TurnControl,
+    ) -> (Option<String>, TurnHistory) {
+        let nothing = (None, TurnHistory::Nothing);
+        if sent.load(std::sync::atomic::Ordering::Acquire) || turn.context_added() {
+            return nothing;
         }
         let session = lock(&self.inner.harness_sessions)
             .get(chat_id)
             .map(|known| known.session_id.clone())
             .filter(|id| !id.is_empty());
-        let handle = self.doc_handle(chat_id).ok()?;
-        self.inner.fork_history_prompt(
+        let Ok(handle) = self.doc_handle(chat_id) else {
+            return nothing;
+        };
+        let Some(owed) = self.inner.owed_history(
             chat_id,
             handle.doc(),
             harness_id,
-            prompt,
             None,
             ProviderSession::Continued(session.as_deref()),
-        )
+        ) else {
+            return nothing;
+        };
+        if native_command(prompt, harness_id) {
+            return (None, TurnHistory::deferred(prompt, harness_id, owed.ranges));
+        }
+        match owed.prompt(prompt) {
+            Some(prompt) => (Some(prompt), TurnHistory::Carried),
+            None => nothing,
+        }
     }
 
     pub async fn steer(
@@ -2049,7 +2067,8 @@ impl SessionsEngine {
         zeron_proto::invocation::validate_harness_invocations(prompt, harness_id)
             .map_err(EngineError::Other)?;
         let user_id = message_id.unwrap_or_else(new_id);
-        let bootstrap = self.warm_fork_history(chat_id, harness_id, prompt, &history_sent);
+        let (bootstrap, history) =
+            self.warm_fork_history(chat_id, harness_id, prompt, &history_sent, &turn);
         let delivered = bootstrap.as_deref().unwrap_or(prompt);
         let sent_with = self.last_request(chat_id).map(|mut request| {
             request.prompt = prompt.to_string();
@@ -2085,7 +2104,7 @@ impl SessionsEngine {
             pending.entries.push_back(RoutedSteer {
                 prompt: prompt.to_string(),
                 message_id: user_id.clone(),
-                fork_history: bootstrap.is_some(),
+                history: history.clone(),
                 after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
                 request: sent_with,
                 turn_gen,
@@ -4060,19 +4079,32 @@ impl Inner {
         session_id: &str,
         cwd: &str,
         through: Option<&str>,
+        history: &mut TurnHistory,
     ) {
-        if session_id.is_empty() || !doc.provider_switched() {
+        if session_id.is_empty() {
             return;
         }
+        let previous = doc
+            .provider_session(harness.as_str())
+            .filter(|mark| mark.session_id == session_id);
+        let newly_owed = history.take_owed();
+        let owed_before = previous.as_ref().is_some_and(|mark| !mark.owed.is_empty());
+        if !doc.provider_switched() && newly_owed.is_empty() && !owed_before {
+            return;
+        }
+        let owed = if *history == TurnHistory::Carried {
+            Vec::new()
+        } else if newly_owed.is_empty() {
+            previous.as_ref().map(|mark| mark.owed.clone()).unwrap_or_default()
+        } else {
+            newly_owed
+        };
         let entries = doc.read_entries().unwrap_or_default();
         let position = |id: &str| entries.iter().position(|entry| entry.id == id);
         let seen = match through {
             Some(id) => position(id).map(|_| id.to_owned()),
             None => entries.last().map(|entry| entry.id.clone()),
         };
-        let previous = doc
-            .provider_session(harness.as_str())
-            .filter(|mark| mark.session_id == session_id);
         let seen = match (previous.and_then(|mark| mark.seen), seen) {
             (Some(old), Some(new)) if position(&old) > position(&new) => Some(old),
             (old, new) => new.or(old),
@@ -4081,9 +4113,24 @@ impl Inner {
             session_id: session_id.to_owned(),
             cwd: cwd.to_owned(),
             seen,
+            owed,
         };
         if let Err(err) = doc.set_provider_session(harness.as_str(), &mark) {
             tracing::warn!(error = %err, "provider session record write failed");
+        }
+    }
+
+    /// This session has its history, or was emptied on purpose: nothing is owed to it.
+    fn settle_history(doc: &SessionDoc, harness: HarnessId, session_id: &str) {
+        note_fork_history_session(doc, true, session_id);
+        if let Some(mut mark) = doc
+            .provider_session(harness.as_str())
+            .filter(|mark| mark.session_id == session_id && !mark.owed.is_empty())
+        {
+            mark.owed.clear();
+            if let Err(err) = doc.set_provider_session(harness.as_str(), &mark) {
+                tracing::warn!(error = %err, "provider session record write failed");
+            }
         }
     }
 
@@ -4311,6 +4358,12 @@ impl Inner {
             && let Err(err) = doc.doc().set_provider_session(
                 previous.as_str(),
                 &zeron_doc::ProviderSessionMark {
+                    owed: doc
+                        .doc()
+                        .provider_session(previous.as_str())
+                        .filter(|mark| mark.session_id == known.session_id)
+                        .map(|mark| mark.owed)
+                        .unwrap_or_default(),
                     session_id: known.session_id,
                     cwd: known.cwd,
                     seen: entries
@@ -4348,48 +4401,54 @@ impl Inner {
         }
     }
 
-    fn fork_history_prompt(
+    /// The earlier messages this turn's session has not been given.
+    fn owed_history(
         &self,
         chat_id: &str,
         doc: &SessionDoc,
         harness_id: HarnessId,
-        prompt: &str,
         current: Option<&str>,
         provider: ProviderSession<'_>,
-    ) -> Option<String> {
+    ) -> Option<OwedHistory> {
         let side_chat = self
             .workspace()
             .and_then(|ws| ws.chat(chat_id).ok().flatten())
             .is_some_and(|chat| chat.parent_chat_id.is_some());
         let switched = doc.provider_switched();
-        if native_command(prompt, harness_id) || !(side_chat || switched) {
+        let mark = match provider {
+            ProviderSession::Fresh => None,
+            ProviderSession::Continued(session) => doc
+                .provider_session(harness_id.as_str())
+                .filter(|mark| session.is_none_or(|id| id == mark.session_id)),
+        };
+        let left_over = mark.as_ref().map_or(&[][..], |mark| &mark.owed);
+        if !(side_chat || switched) && left_over.is_empty() {
             return None;
         }
-        let mut entries = doc.read_entries().unwrap_or_default();
-        let watermark = match provider {
-            ProviderSession::Continued(session) if switched => doc
-                .provider_session(harness_id.as_str())
-                .filter(|mark| session.is_none_or(|id| id == mark.session_id))
-                .map(|mark| mark.seen),
-            _ => None,
-        };
-        if let Some(seen) = &watermark {
-            let start = seen
-                .as_deref()
-                .and_then(|seen| entries.iter().position(|entry| entry.id == seen))
-                .map_or(0, |ix| ix + 1);
-            entries.drain(..start);
+        let entries = doc.read_entries().unwrap_or_default();
+        let position = |id: &str| entries.iter().position(|entry| entry.id == id);
+        let seen = mark
+            .as_ref()
+            .and_then(|mark| mark.seen.as_deref())
+            .and_then(position);
+        let mut owed = vec![false; entries.len()];
+        for range in left_over {
+            let from = position(&range.from).unwrap_or(0);
+            if let Some(through) = position(&range.through).or(seen)
+                && from <= through
+            {
+                owed[from..=through].fill(true);
+            }
         }
-        entries.retain(|entry| Some(entry.id.as_str()) != current);
-        let end = match provider {
-            ProviderSession::Fresh => entries.len(),
-            ProviderSession::Continued(_) if watermark.is_some() => entries.len(),
-            ProviderSession::Continued(session) => {
-                let delivered = doc.fork_history_session();
-                if session.is_some() && delivered.as_deref() == session {
-                    return None;
-                }
-                entries.iter().rposition(|entry| {
+        match provider {
+            ProviderSession::Fresh => owed.fill(true),
+            ProviderSession::Continued(_) if switched && mark.is_some() => {
+                owed[seen.map_or(0, |ix| ix + 1)..].fill(true);
+            }
+            ProviderSession::Continued(session) if side_chat || switched => {
+                let delivered =
+                    session.is_some() && doc.fork_history_session().as_deref() == session;
+                let seam = entries.iter().rposition(|entry| {
                     entry.parts.iter().any(|part| {
                         matches!(
                             part,
@@ -4397,17 +4456,35 @@ impl Inner {
                                 | zeron_doc::MessagePart::Switch { .. }
                         )
                     })
-                })?
+                });
+                if let Some(seam) = seam.filter(|_| !delivered) {
+                    owed[..seam].fill(true);
+                }
             }
-        };
-        let intro = if watermark.is_some() {
-            "While you were away, this conversation continued with a different AI provider. The messages you missed are below; answer the final request as the continuation of the whole conversation. Tool calls listed below ran on the other provider — do not assume their state is still live."
+            ProviderSession::Continued(_) => {}
+        }
+        let knows_the_start = entries
+            .iter()
+            .zip(&owed)
+            .find(|(entry, _)| entry.role != MessageRole::System)
+            .is_some_and(|(_, owed)| !owed);
+        let gap = if switched && mark.is_some() && knows_the_start {
+            HistoryGap::Away
         } else if switched {
-            "This conversation was started with a different AI provider and you are now taking over. The earlier messages are below as context; answer the final request as the continuation of that conversation. Tool calls listed below ran on the previous provider — do not assume their state is still live."
+            HistoryGap::TakingOver
+        } else if side_chat {
+            HistoryGap::SideChat
         } else {
-            "Continue this side conversation using the following prior conversation as context."
+            HistoryGap::LostSession
         };
-        format_history_prompt(&entries[..end], prompt, intro)
+        OwedHistory::new(entries, owed, current, gap)
+    }
+
+    /// Everything said so far, for a session that replaces one the agent lost.
+    fn lost_history(&self, doc: &SessionDoc, current: Option<&str>) -> Option<OwedHistory> {
+        let entries = doc.read_entries().unwrap_or_default();
+        let owed = vec![true; entries.len()];
+        OwedHistory::new(entries, owed, current, HistoryGap::LostSession)
     }
 
     fn recovery_history_prompt(
@@ -4420,13 +4497,118 @@ impl Inner {
         if native_command(prompt, harness_id) {
             return None;
         }
-        let mut entries = doc.read_entries().unwrap_or_default();
-        entries.retain(|entry| Some(entry.id.as_str()) != current);
-        format_history_prompt(
-            &entries,
-            prompt,
-            "Your previous session could not be restored, so this turn is continuing in a fresh session. The earlier conversation is below as context; answer the final request as the direct continuation of that conversation. Tool calls listed below ran in the previous session — do not assume their state is still live.",
-        )
+        self.lost_history(doc, current)?.prompt(prompt)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryGap {
+    Away,
+    TakingOver,
+    SideChat,
+    LostSession,
+}
+
+impl HistoryGap {
+    fn prompt_intro(self) -> &'static str {
+        match self {
+            Self::Away => "While you were away, this conversation continued with a different AI provider. The messages you missed are below; answer the final request as the continuation of the whole conversation. Tool calls listed below ran on the other provider — do not assume their state is still live.",
+            Self::TakingOver => "This conversation was started with a different AI provider and you are now taking over. The earlier messages are below as context; answer the final request as the continuation of that conversation. Tool calls listed below ran on the previous provider — do not assume their state is still live.",
+            Self::SideChat => "Continue this side conversation using the following prior conversation as context.",
+            Self::LostSession => "Your previous session could not be restored, so this turn is continuing in a fresh session. The earlier conversation is below as context; answer the final request as the direct continuation of that conversation. Tool calls listed below ran in the previous session — do not assume their state is still live.",
+        }
+    }
+
+    fn context_intro(self) -> &'static str {
+        match self {
+            Self::Away => "While you were away, this conversation continued with a different AI provider. The messages you missed are below as context for what comes next; do not answer them. Tool calls listed below ran on the other provider — do not assume their state is still live.",
+            Self::TakingOver => "This conversation was started with a different AI provider and you are now taking over. The earlier messages are below as context for what comes next; do not answer them. Tool calls listed below ran on the previous provider — do not assume their state is still live.",
+            Self::SideChat => "This is a side conversation. The conversation it branched from is below as context for what comes next; do not answer it.",
+            Self::LostSession => "Your previous session could not be restored, so this conversation continues in a fresh session. The earlier messages are below as context for what comes next; do not answer them. Tool calls listed below ran in the previous session — do not assume their state is still live.",
+        }
+    }
+}
+
+struct OwedHistory {
+    entries: Vec<zeron_doc::SessionMessageEntry>,
+    ranges: Vec<zeron_doc::HistoryRange>,
+    gap: HistoryGap,
+}
+
+impl OwedHistory {
+    fn new(
+        entries: Vec<zeron_doc::SessionMessageEntry>,
+        owed: Vec<bool>,
+        current: Option<&str>,
+        gap: HistoryGap,
+    ) -> Option<Self> {
+        let mut kept = Vec::new();
+        let mut ranges: Vec<zeron_doc::HistoryRange> = Vec::new();
+        let mut open = false;
+        for (entry, owed) in entries.into_iter().zip(owed) {
+            let owed = owed && Some(entry.id.as_str()) != current;
+            if owed {
+                match ranges.last_mut().filter(|_| open) {
+                    Some(range) => range.through.clone_from(&entry.id),
+                    None => ranges.push(zeron_doc::HistoryRange {
+                        from: entry.id.clone(),
+                        through: entry.id.clone(),
+                    }),
+                }
+                kept.push(entry);
+            }
+            open = owed;
+        }
+        (!kept.is_empty()).then_some(Self {
+            entries: kept,
+            ranges,
+            gap,
+        })
+    }
+
+    fn prompt(&self, prompt: &str) -> Option<String> {
+        let history = format_history(&self.entries, self.gap.prompt_intro())?;
+        Some(format!("{history}\n\n{prompt}"))
+    }
+
+    fn context(&self) -> Option<String> {
+        format_history(&self.entries, self.gap.context_intro())
+    }
+}
+
+/// What a turn does about the history its session lacks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum TurnHistory {
+    #[default]
+    Nothing,
+    /// The prompt carries it.
+    Carried,
+    /// The prompt is a native command and cannot carry it: still owed after the turn.
+    Owed(Vec<zeron_doc::HistoryRange>),
+    /// The command empties the session: owed unless the turn completes.
+    Cleared(Vec<zeron_doc::HistoryRange>),
+}
+
+impl TurnHistory {
+    fn deferred(prompt: &str, harness: HarnessId, owed: Vec<zeron_doc::HistoryRange>) -> Self {
+        if clears_session(prompt, harness) {
+            Self::Cleared(owed)
+        } else {
+            Self::Owed(owed)
+        }
+    }
+
+    /// The ranges a session mark must record once, when the mark first moves past them.
+    fn take_owed(&mut self) -> Vec<zeron_doc::HistoryRange> {
+        match self {
+            Self::Owed(ranges) => {
+                let ranges = std::mem::take(ranges);
+                *self = Self::Nothing;
+                ranges
+            }
+            Self::Cleared(ranges) => std::mem::take(ranges),
+            Self::Nothing | Self::Carried => Vec::new(),
+        }
     }
 }
 
@@ -4506,11 +4688,7 @@ fn history_used_legacy_zeron_mcp(
     saw_legacy_mcp
 }
 
-fn format_history_prompt(
-    entries: &[zeron_doc::SessionMessageEntry],
-    prompt: &str,
-    intro: &str,
-) -> Option<String> {
+fn format_history(entries: &[zeron_doc::SessionMessageEntry], intro: &str) -> Option<String> {
     let history: Vec<_> = entries
         .iter()
         .map(|entry| {
@@ -4573,9 +4751,8 @@ fn format_history_prompt(
         String::new()
     };
     Some(format!(
-        "{intro}\n{omitted_note}<conversation>\n{}\n</conversation>\n\n{}",
+        "{intro}\n{omitted_note}<conversation>\n{}\n</conversation>",
         serde_json::to_string(history).unwrap_or_default(),
-        prompt
     ))
 }
 
@@ -4607,6 +4784,13 @@ fn native_command(prompt: &str, harness: HarnessId) -> bool {
     };
     invocation::leading_command(&delivered)
         .is_some_and(|(name, _)| invocation::valid_skill_command_name(name))
+}
+
+fn clears_session(prompt: &str, harness: HarnessId) -> bool {
+    use zeron_proto::invocation;
+    native_command(prompt, harness)
+        && invocation::leading_command(&invocation::invocation_prompt(prompt))
+            .is_some_and(|(name, _)| matches!(name, "new" | "clear" | "reset"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6091,26 +6275,40 @@ async fn drive_run(
         request.prompt = continuation;
     }
     let mut carried_history = false;
+    let mut lost_session_noted = false;
     let mut run_session: Option<(String, String)> = None;
     let provider = match request.resume.as_deref() {
         None => ProviderSession::Fresh,
         resumed => ProviderSession::Continued(resumed),
     };
+    let mut turn_history = TurnHistory::Nothing;
+    let is_command = native_command(&request.prompt, harness_id);
+    let defer_history = |owed: OwedHistory, prompt: &str| {
+        let deferred = TurnHistory::deferred(prompt, harness_id, owed.ranges.clone());
+        if matches!(deferred, TurnHistory::Owed(_)) {
+            controls.turn.set_prior_context(owed.context());
+        }
+        deferred
+    };
     if !resume_state.idle
-        && let Some(prompt) = inner.fork_history_prompt(
+        && let Some(owed) = inner.owed_history(
             &chat_id,
             &doc,
             harness_id,
-            &request.prompt,
             Some(&resume_state.user_message_id),
             provider,
         )
     {
-        request.prompt = prompt;
-        carried_history = true;
-        resume_state
-            .fork_history_sent
-            .store(true, std::sync::atomic::Ordering::Release);
+        if is_command {
+            turn_history = defer_history(owed, &request.prompt);
+        } else if let Some(prompt) = owed.prompt(&request.prompt) {
+            request.prompt = prompt;
+            carried_history = true;
+            turn_history = TurnHistory::Carried;
+            resume_state
+                .fork_history_sent
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
     if !resume_state.idle && request.resume.is_some() && !carried_history {
         controls.turn.set_recovery_prompt(inner.recovery_history_prompt(
@@ -6209,6 +6407,11 @@ async fn drive_run(
         {
             request.prompt = prompt;
             carried_history = true;
+            turn_history = TurnHistory::Carried;
+        } else if is_command
+            && let Some(owed) = inner.lost_history(&doc, Some(&resume_state.user_message_id))
+        {
+            turn_history = defer_history(owed, &request.prompt);
         }
         prepared_events.push_back(AgentEvent::Error {
             message: FRESH_START_NOTICE.into(),
@@ -7854,13 +8057,16 @@ async fn drive_run(
                     cur_gen,
                 );
             }
-            if confirmed.is_some_and(|steer| steer.fork_history)
+            if let Some(steer) = confirmed {
+                turn_history = steer.history;
+            }
+            if turn_history == TurnHistory::Carried
                 && let Some(session) = lock(&inner.harness_sessions)
                     .get(&chat_id)
                     .map(|known| known.session_id.clone())
                     .filter(|id| !id.is_empty())
             {
-                let _ = doc.set_fork_history_session(&session);
+                Inner::settle_history(&doc, harness_id, &session);
             }
             continue;
         }
@@ -7894,6 +8100,15 @@ async fn drive_run(
                 saw_session_started = true;
                 inner.remember_harness_session(&chat_id, session_id, cwd, harness_id);
                 note_fork_history_session(&doc, carried_history, session_id);
+                if is_command
+                    && turn.session_lost()
+                    && let Some(owed) =
+                        inner.lost_history(&doc, Some(&resume_state.user_message_id))
+                    && !std::mem::replace(&mut lost_session_noted, true)
+                {
+                    turn_history =
+                        TurnHistory::deferred(&user_prompt, harness_id, owed.ranges);
+                }
                 if !resume_state.idle {
                     Inner::note_provider_session(
                         &doc,
@@ -7901,6 +8116,7 @@ async fn drive_run(
                         session_id,
                         cwd,
                         Some(&resume_state.user_message_id),
+                        &mut turn_history,
                     );
                 }
                 run_session = Some((session_id.clone(), cwd.clone()));
@@ -8170,7 +8386,19 @@ async fn drive_run(
                 exec_correlator.finalize_turn(&inner.journal, &chat_id, cli_grant_active);
             }
             if let Some((session_id, cwd)) = &run_session {
-                Inner::note_provider_session(&doc, harness_id, session_id, cwd, None);
+                Inner::note_provider_session(
+                    &doc,
+                    harness_id,
+                    session_id,
+                    cwd,
+                    None,
+                    &mut turn_history,
+                );
+                let cleared = matches!(turn_history, TurnHistory::Cleared(_))
+                    && *status == DoneStatus::Completed;
+                if cleared || turn.context_saved() {
+                    Inner::settle_history(&doc, harness_id, session_id);
+                }
             }
             if *status == DoneStatus::Completed {
                 inner.journal.clear_resume_attempts(&chat_id);
@@ -11358,7 +11586,7 @@ mod tests {
             continuation_of: None,
             duration_ms: None,
         };
-        let prompt = format_history_prompt(&[entry], "next", "intro").unwrap();
+        let prompt = format_history(&[entry], "intro").unwrap();
         assert!(!prompt.contains("PRIVATE_ARG"), "{prompt}");
         assert!(!prompt.contains("PRIVATE_OUTPUT"), "{prompt}");
         assert!(!prompt.contains("[redacted]"), "{prompt}");

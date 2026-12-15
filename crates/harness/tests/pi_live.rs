@@ -360,3 +360,85 @@ async fn real_pi_steering_bursts_share_the_next_model_call() {
     );
     assert_eq!(wait_probe_lines(&calls, 3).await.len(), 3);
 }
+
+#[tokio::test]
+#[ignore = "requires the CLI installed; uses only a local mock provider"]
+async fn prior_context_reaches_the_command_and_survives_a_resume() {
+    let (dir, harness) = isolated_pi();
+    let cwd = dir.path();
+    std::fs::create_dir_all(cwd.join("agent/prompts")).unwrap();
+    std::fs::write(cwd.join("agent/prompts/recall.md"), "recall $ARGUMENTS").unwrap();
+    let turn = async |prompt: &str, resume: Option<String>, context: Option<&str>| {
+        let (steer, steering) = mpsc::channel(1);
+        drop(steer);
+        let controls = RunControls {
+            realtime: None,
+            execution_lease: None,
+            steering,
+            interrupt: CancellationToken::new(),
+            request_input: Box::new(|_| oneshot::channel().1),
+            turn: Default::default(),
+        };
+        let control = controls.turn.clone();
+        control.set_prior_context(context.map(str::to_owned));
+        let request = RunRequest {
+            prompt: prompt.into(),
+            harness: None,
+            model: Some("zeron-probe/mock".into()),
+            reasoning: None,
+            model_options: Default::default(),
+            cwd: cwd.display().to_string(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: true,
+            access: Default::default(),
+            plan: false,
+            code_mode: false,
+            zeron_mcp_only: false,
+            resume,
+            attachments: vec![],
+            worktree: None,
+            mcp: None,
+            env: Default::default(),
+            extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
+        };
+        let stream = harness.run(request, controls).await.unwrap();
+        let events: Vec<_> =
+            tokio::time::timeout(Duration::from_secs(40), stream.map(Result::unwrap).collect())
+                .await
+                .expect("the run settles");
+        let (mut text, mut session) = (String::new(), None);
+        for event in events {
+            match event {
+                AgentEvent::TextDelta { text: delta } => text.push_str(&delta),
+                AgentEvent::Done { status, error, session_id, .. } => {
+                    assert_eq!(status, DoneStatus::Completed, "{prompt}: {error:?}");
+                    session = session_id;
+                }
+                _ => {}
+            }
+        }
+        (text, session, control)
+    };
+
+    let (text, session, control) = turn("/recall first", None, Some("FRUIT:PINEAPPLE")).await;
+    assert!(text.contains("recall first") && text.contains("FRUIT:PINEAPPLE"), "{text}");
+    assert!(control.context_saved(), "the model turn wrote the session file");
+
+    let (text, session, control) =
+        turn("/recall second", session, Some("FRUIT:MANGO")).await;
+    assert!(text.contains("FRUIT:PINEAPPLE") && text.contains("FRUIT:MANGO"), "{text}");
+    assert!(control.context_saved());
+
+    let (text, _, _) = turn("recall third", session, None).await;
+    assert_eq!(text.matches("FRUIT:PINEAPPLE").count(), 1, "{text}");
+
+    let (_, _, control) = turn("/probe-noop", None, Some("FRUIT:KIWI")).await;
+    assert!(control.context_added());
+    assert!(!control.context_saved(), "no model turn, so no session file yet");
+
+    let (_, session, _) = turn("/probe-new", None, Some("FRUIT:KIWI")).await;
+    let (text, _, _) = turn("recall after new", session, None).await;
+    assert!(!text.contains("FRUIT:KIWI"), "{text}");
+}
