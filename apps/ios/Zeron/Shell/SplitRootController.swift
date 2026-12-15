@@ -2,9 +2,26 @@ import UIKit
 
 protocol AppRouter: AnyObject {
     func openSession(_ chatId: String)
-    func presentNewSession(prompt: String?)
+    func presentNewSession(prompt: String?, plain: Bool)
     func showSettings()
     func showSearch()
+}
+
+extension AppRouter {
+    func presentNewSession(prompt: String?) { presentNewSession(prompt: prompt, plain: false) }
+}
+
+enum NewSessionMenu {
+    static func make(_ router: @escaping () -> AppRouter?) -> UIMenu {
+        UIMenu(children: [
+            UIAction(title: "New Chat", subtitle: "No project", image: UIImage(systemName: "bubble.left")) { _ in
+                router()?.presentNewSession(prompt: nil, plain: true)
+            },
+            UIAction(title: "New Session", image: UIImage(systemName: "square.and.pencil")) { _ in
+                router()?.presentNewSession(prompt: nil, plain: false)
+            },
+        ])
+    }
 }
 
 final class SplitRootController: UISplitViewController, UISplitViewControllerDelegate, UINavigationControllerDelegate, AppRouter {
@@ -78,12 +95,14 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
     override var keyCommands: [UIKeyCommand]? {
         [
             UIKeyCommand(title: "New Session", action: #selector(newSessionCommand), input: "n", modifierFlags: .command),
+            UIKeyCommand(title: "New Chat", action: #selector(newChatCommand), input: "n", modifierFlags: [.command, .shift]),
             UIKeyCommand(title: "Search", action: #selector(searchCommand), input: "f", modifierFlags: [.command, .shift]),
             UIKeyCommand(title: "Toggle Sidebar", action: #selector(toggleSidebarCommand), input: "b", modifierFlags: .command),
         ]
     }
 
     @objc private func newSessionCommand() { presentNewSession(prompt: nil) }
+    @objc private func newChatCommand() { presentNewSession(prompt: nil, plain: true) }
     @objc private func searchCommand() { showSearch() }
     @objc private func toggleSidebarCommand() {
         setSidebarShown(displayMode == .secondaryOnly)
@@ -116,6 +135,7 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
                 })
                 compose.accessibilityLabel = "New session"
                 compose.accessibilityIdentifier = "detail-new-session"
+                compose.menu = NewSessionMenu.make { [weak self] in self }
                 compose.menuRepresentation = UIAction(title: "New Session", image: UIImage(systemName: "square.and.pencil")) { [weak self] _ in
                     self?.presentNewSession(prompt: nil)
                 }
@@ -162,16 +182,16 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
         Toast.show("Couldn't open session. Try again.", in: view.window)
     }
 
-    func presentNewSession(prompt: String?) {
-        guard !isCollapsed else { return tabs.presentNewSession(prompt: prompt) }
+    func presentNewSession(prompt: String?, plain: Bool) {
+        guard !isCollapsed else { return tabs.presentNewSession(prompt: prompt, plain: plain) }
         Feel.mark("new.tap")
-        showDraft(prompt: prompt, focus: true)
+        showDraft(prompt: prompt, focus: true, plain: plain)
     }
 
-    func showDraft(prompt: String?, focus: Bool) {
+    func showDraft(prompt: String?, focus: Bool, plain: Bool = false) {
         currentChatId = nil
         sidebar.currentChatId = nil
-        let draft = NewSessionViewController(app: app, prompt: prompt, embedded: true) { [weak self] chatId, handoff in
+        let draft = NewSessionViewController(app: app, prompt: prompt, embedded: true, plain: plain) { [weak self] chatId, handoff in
             guard let self, let handoff, let window = self.view.window, !self.isCollapsed else {
                 self?.openSession(chatId)
                 return
@@ -405,6 +425,7 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
         compose.tintColor = Palette.accent
         compose.accessibilityLabel = "New session"
         compose.accessibilityIdentifier = "new-session"
+        compose.menu = NewSessionMenu.make { [weak self] in self?.router }
         list.navigationItem.rightBarButtonItem = nil
         let hide = UIBarButtonItem(image: UIImage(systemName: "sidebar.left"), primaryAction: UIAction { [weak self] _ in
             (self?.splitViewController as? SplitRootController)?.setSidebarShown(false)

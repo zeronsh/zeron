@@ -65,11 +65,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         #if DEBUG
         TerminalProbe.runIfAsked(app: app, router: window.rootViewController as? AppRouter)
         #endif
+        if connectionOptions.shortcutItem?.type == Self.newChatShortcut, let router = window.rootViewController as? AppRouter {
+            DispatchQueue.main.async { router.presentNewSession(prompt: nil, plain: true) }
+        }
         if let router = window.rootViewController as? AppRouter, let i = args.firstIndex(of: "-route"), i + 1 < args.count {
             let route = args[i + 1]
             DispatchQueue.main.async {
                 if route.hasPrefix("chat:") { router.openSession(String(route.dropFirst(5))) }
                 if route == "new" { router.presentNewSession(prompt: nil) }
+                if route == "newchat" { router.presentNewSession(prompt: nil, plain: true) }
                 if route == "more" { router.showSettings() }
                 if route == "search" { router.showSearch() }
                 #if DEBUG
@@ -77,6 +81,16 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                 #endif
             }
         }
+    }
+
+    static let newChatShortcut = "sh.zeron.ios.new-chat"
+
+    func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
+        guard shortcutItem.type == Self.newChatShortcut, let router = window?.rootViewController as? AppRouter else {
+            return completionHandler(false)
+        }
+        router.presentNewSession(prompt: nil, plain: true)
+        completionHandler(true)
     }
 
     @MainActor private func showOnboardingIfNeeded(animated: Bool = true) {

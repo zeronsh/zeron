@@ -54,7 +54,8 @@ final class MainTabController: UIViewController, AppRouter {
     }()
 
     private lazy var composeItem: UIBarButtonItem = {
-        let item = UIBarButtonItem(image: UIImage(systemName: "square.and.pencil"), primaryAction: UIAction { [weak self] _ in self?.presentNewSession() })
+        let item = UIBarButtonItem(image: UIImage(systemName: "square.and.pencil"), primaryAction: UIAction { [weak self] _ in self?.presentNewSession(prompt: nil) })
+        item.menu = NewSessionMenu.make { [weak self] in self }
         item.style = .prominent
         item.tintColor = Palette.text
         item.accessibilityLabel = "New session"
@@ -94,9 +95,10 @@ final class MainTabController: UIViewController, AppRouter {
         return nav
     }
 
-    func presentNewSession(prompt: String? = nil) {
+    func presentNewSession(prompt: String?, plain: Bool) {
         Feel.mark("new.tap")
-        let vc = NewSessionViewController(app: app, prompt: prompt) { [weak self] chatId, handoff in
+        if presentedViewController != nil { dismiss(animated: false) }
+        let vc = NewSessionViewController(app: app, prompt: prompt, plain: plain) { [weak self] chatId, handoff in
             guard let self else { return }
             self.openSession(chatId, handoff: handoff)
         }

@@ -61,12 +61,21 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     }
     var focusOnAppear: Bool
 
-    init(app: AppModel, prompt: String?, embedded: Bool = false, onCreated: @escaping (String, DraftHandoff?) -> Void) {
+    private let plain: Bool
+
+    init(app: AppModel, prompt: String?, embedded: Bool = false, plain: Bool = false, onCreated: @escaping (String, DraftHandoff?) -> Void) {
         self.app = app
         self.embedded = embedded
+        self.plain = plain
         self.focusOnAppear = !embedded
         self.onCreated = onCreated
         self.draft = app.lastDraft
+        if plain {
+            draft.projectId = nil
+            draft.branch = nil
+            draft.worktree = false
+            draft.cloud = nil
+        }
         super.init(nibName: nil, bundle: nil)
         composer.text = prompt ?? app.newSessionText
         composer.images = app.newSessionImages
@@ -167,10 +176,8 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         composerRest = pinAboveKeyboard(composer)
         Feel.track("composer", composer)
         Feel.mark("new.load")
-        if draft.projectId == nil, draft.hostId == nil { draft.projectId = app.projectOptions.first?.id }
-        if draft.projectId == nil, draft.hostId == nil {
-            draft.hostId = app.hostOptions.first(where: \.online)?.id ?? app.hostOptions.first?.id
-        }
+        if draft.projectId == nil, draft.hostId == nil, !plain { draft.projectId = app.projectOptions.first?.id }
+        if draft.projectId == nil { draft.hostId = reachableHost(draft.hostId) }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-cloud-draft"),
            let p = app.projectOptions.first(where: { $0.isCloud || $0.githubRepo != nil }) {
@@ -234,9 +241,16 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         }
     }
 
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        if focusOnAppear, !embedded, view.window?.windowScene?.activationState == .foregroundActive {
+            composer.becomeFirstResponder()
+        }
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        if focusOnAppear { composer.becomeFirstResponder() }
+        if focusOnAppear, !composer.textView.isFirstResponder { composer.becomeFirstResponder() }
     }
 
     override func viewWillLayoutSubviews() {
@@ -270,6 +284,12 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     }
 
     private var project: ProjectOption? { app.projectOptions.first { $0.id == draft.projectId } }
+
+    private func reachableHost(_ remembered: String?) -> String? {
+        let hosts = app.hostOptions
+        if let remembered, hosts.contains(where: { $0.id == remembered && $0.online }) { return remembered }
+        return hosts.first(where: \.online)?.id ?? remembered ?? hosts.first?.id
+    }
     private var deviceId: String { project?.device ?? draft.hostId ?? "" }
 
     private var checkouts: [ProjectOption] {
@@ -302,6 +322,8 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         if let efforts = model?.efforts, !efforts.isEmpty {
             chips.append(ComposerChip(id: "effort", title: (draft.effort ?? efforts[efforts.count / 2]).capitalized, symbol: "gauge.with.dots.needle.67percent"))
         }
+        hero.text = project == nil ? "What's on your mind?" : "What are we building?"
+        composer.placeholder = project == nil ? "Ask anything" : "Describe the task"
         composer.chips = chips
         composer.chipMenus = [
             "project": { [weak self] in self?.projectMenu() },
@@ -335,7 +357,7 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             UIAction(title: "No Project…", image: UIImage(systemName: "tray"), state: draft.projectId == nil ? .on : .off) { [weak self] _ in
                 guard let self else { return }
                 self.draft.projectId = nil
-                self.draft.hostId = self.draft.hostId ?? self.app.hostOptions.first(where: \.online)?.id ?? self.app.hostOptions.first?.id
+                self.draft.hostId = self.reachableHost(self.draft.hostId)
                 self.loadModels()
             },
             UIAction(title: "New Cloud Project…", image: UIImage(systemName: "cloud"), attributes: app.cloud.available ? [] : .hidden) { [weak self] _ in

@@ -1,36 +1,15 @@
 import UIKit
 import os
 
-/// `-feel`: numbers for how the app feels, written to `Documents/feel.json`
-/// and emitted as signposts (subsystem `sh.zeron.ios`, category `feel`).
-///
-/// - **Marks** are moments, in ms since the process started: the first frame,
-///   the front page, the composer taking focus, the keyboard, a send, the
-///   sender's own bubble, the first row of the reply.
-/// - **Phases** are stretches of interaction (the keyboard rising, a reply
-///   streaming, a scroll). Each records frame pacing off a display link
-///   (frames, late frames, hitch ms per second, the worst frame), what the
-///   main thread spent per frame in CPU time (unlike wall time, a busy host
-///   doesn't inflate it), how far the transcript's content stepped in a
-///   single frame while nobody was scrolling it (a jump), and whether the
-///   scroll offset ever rested past the end of the content (a blank band).
-/// - **Tracks** sample a view's on-screen frame every frame of a keyboard
-///   transition, so the composer's ride on the keyboard can be plotted.
-///
-/// Off, every call is one branch. The rig compiles in debug builds only.
 enum Feel {
     #if DEBUG
     static let enabled = ProcessInfo.processInfo.arguments.contains("-feel")
-    /// `-feel-hardware-keyboard`: text inputs take no software keyboard, as
-    /// with a keyboard attached (a simulator has no way to attach one).
     static let hardwareKeyboard = ProcessInfo.processInfo.arguments.contains("-feel-hardware-keyboard")
     #else
     static let enabled = false
     static let hardwareKeyboard = false
     #endif
 
-    /// A moment. `once` keeps only the first in the process; `perTurn` keeps
-    /// the first since the last send.
     static func mark(_ name: String, once: Bool = false, perTurn: Bool = false) {
         #if DEBUG
         if enabled { FeelRig.shared.mark(name, once: once, perTurn: perTurn) }
@@ -49,14 +28,12 @@ enum Feel {
         #endif
     }
 
-    /// Sample this view's frame through keyboard transitions.
     static func track(_ name: String, _ view: UIView) {
         #if DEBUG
         if enabled { FeelRig.shared.track(name, view) }
         #endif
     }
 
-    /// One layout pass of a transcript: where its content sits on screen.
     static func transcript(_ list: TranscriptListView) {
         #if DEBUG
         if enabled { FeelRig.shared.sample(list) }
@@ -112,7 +89,6 @@ final class FeelRig: NSObject {
     private var writePending = false
     private var anchor: (list: ObjectIdentifier, key: UInt64, y: CGFloat, height: CGFloat, step: CGFloat)?
 
-    /// ms since the process started.
     private var now: Double { (ProcessInfo.processInfo.systemUptime - processStart) * 1000 }
 
     func start(window: UIWindow) {
@@ -237,10 +213,6 @@ final class FeelRig: NSObject {
         }
     }
 
-    /// Content that moves on screen when nobody is moving it is what reads
-    /// as a jump. The row under the middle of the viewport is the witness:
-    /// its on-screen y, layout pass to layout pass. A row whose height changed
-    /// was re-laid, not moved, so it sits that pass out.
     func sample(_ list: TranscriptListView) {
         guard let (key, y, height) = list.feelAnchor() else {
             anchor = nil
@@ -255,7 +227,6 @@ final class FeelRig: NSObject {
             for name in open {
                 guard var phase = phases[name] else { continue }
                 phase.maxStep = max(phase.maxStep, size)
-                // A step from rest, not a glide that built up to it.
                 if size >= 24, abs(last.step) < 2, phase.snaps.count < 200 {
                     phase.snaps.append(["t": now, "pt": Double(step)])
                 }
@@ -351,13 +322,6 @@ final class FeelRig: NSObject {
     }
 }
 
-/// `-feel-frame duo-open|duo-folded|<width>x<height>[:compact|:regular]`
-/// runs the shell at another device's size and size classes inside a larger
-/// simulator: an iPhone Duo where no simulator for it is installed, or an
-/// iPad window narrower than the screen. The frame sits bottom-left so the
-/// keyboard rises over it as it would on the device. The `feel-frame-toggle`
-/// button outside the frame resizes it live (a Duo folds or unfolds, a
-/// window goes back to full screen), as a resize would on the device.
 final class FormFactorFrameController: UIViewController, AppRouter {
     private struct Shape {
         var size: CGSize?
@@ -434,7 +398,7 @@ final class FormFactorFrameController: UIViewController, AppRouter {
 
     private var inner: AppRouter? { shell as? AppRouter }
     func openSession(_ chatId: String) { inner?.openSession(chatId) }
-    func presentNewSession(prompt: String?) { inner?.presentNewSession(prompt: prompt) }
+    func presentNewSession(prompt: String?, plain: Bool) { inner?.presentNewSession(prompt: prompt, plain: plain) }
     func showSettings() { inner?.showSettings() }
     func showSearch() { inner?.showSearch() }
 }
