@@ -55,7 +55,7 @@ function M.goal_options(in_chat: boolean): { any }
 	add("--seconds 1800", "chat.goal.time_cap", locale.s("chat.goal.half_hour"))
 	add("--tokens 50000", "chat.goal.token_cap", locale.s("chat.goal.fifty_k"))
 	for _, option in { { "codex", "Codex" }, { "opencode", "OpenCode" }, { "claude-code", "Claude Code" } } do
-		add("--verifier " .. option[1], "chat.goal.separate", locale.s("chat.goal.verify_with", { name = option[2] }))
+		add("--verifier " .. option[1], "chat.goal.separate", option[2])
 	end
 	return rows
 end

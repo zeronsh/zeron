@@ -278,9 +278,9 @@ test("goal mode fills complete choices and lets the author finish the objective"
 	for _, option in {
 		{ "30 minutes", "--seconds 1800" },
 		{ "50k tokens", "--tokens 50000" },
-		{ "Verify with Codex", "--verifier codex" },
-		{ "Verify with OpenCode", "--verifier opencode" },
-		{ "Verify with Claude Code", "--verifier claude-code" },
+		{ "Codex", "--verifier codex" },
+		{ "OpenCode", "--verifier opencode" },
+		{ "Claude Code", "--verifier claude-code" },
 	} do
 		local app = open("go_home")
 		app:type(BOX, "/goal")
