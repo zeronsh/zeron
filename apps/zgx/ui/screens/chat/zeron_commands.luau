@@ -34,10 +34,10 @@ end
 -- slash menu uncluttered and require a separate send for every mutation.
 function M.goal_options(in_chat: boolean): { any }
 	local rows = { M.goal_row() }
-	local function add(arg: string, key: string)
+	local function add(arg: string, key: string, label: string?)
 		table.insert(rows, {
 			value = `goal {arg}`,
-			label = `/goal {arg}`,
+			label = if label then `/goal · {label}` else `/goal {arg}`,
 			detail = locale.s(key),
 			icon = "flag",
 			zeron = "goal",
@@ -50,9 +50,13 @@ function M.goal_options(in_chat: boolean): { any }
 		add("resume", "ds.goal.resume_goal")
 		add("clear", "ds.goal.clear")
 	end
-	add("--rounds", "chat.goal.round_cap")
-	add("--tokens", "chat.goal.token_cap")
-	add("--seconds", "chat.goal.time_cap")
+	-- Pick a complete, editable example. Sending still takes a separate action.
+	add("--rounds 5", "chat.goal.round_cap", locale.s("chat.goal.five_rounds"))
+	add("--seconds 1800", "chat.goal.time_cap", locale.s("chat.goal.half_hour"))
+	add("--tokens 50000", "chat.goal.token_cap", locale.s("chat.goal.fifty_k"))
+	for _, option in { { "codex", "Codex" }, { "opencode", "OpenCode" }, { "claude-code", "Claude Code" } } do
+		add("--verifier " .. option[1], "chat.goal.separate", locale.s("chat.goal.verify_with", { name = option[2] }))
+	end
 	return rows
 end
 

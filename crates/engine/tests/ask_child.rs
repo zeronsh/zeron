@@ -158,15 +158,18 @@ async fn repairs_in_the_same_child_and_counts_all_attempts_including_done_only_r
 
 // Exercise the other session lifecycle too. A steerable adapter receives
 // another prompt on the same stream and normally parks after a completed turn.
-struct Persistent(Arc<dyn Harness>);
+struct Persistent(Arc<dyn Harness>, &'static [AccessMode], HarnessId);
 
 #[async_trait::async_trait]
 impl Harness for Persistent {
     fn id(&self) -> HarnessId {
-        self.0.id()
+        self.2
     }
     fn display_name(&self) -> &str {
         self.0.display_name()
+    }
+    fn access_modes(&self) -> &[AccessMode] {
+        self.1
     }
     fn supports_steering(&self) -> bool {
         true
@@ -191,6 +194,78 @@ impl Harness for Persistent {
 }
 
 #[tokio::test]
+async fn an_explicit_verifier_uses_its_own_defaults_and_keeps_the_worker() {
+    let rig = rig(Arc::new(|_, request, out, _| {
+        let reply = if request.plan {
+            PASS
+        } else {
+            "Ran the checks."
+        };
+        text_turn(&out, reply, Some((10, 1)));
+    }));
+    let registry = &rig.env.core.registry;
+    let harness = registry.resolve(HarnessId::Mock).unwrap();
+    registry.register(Arc::new(Persistent(
+        harness,
+        &AccessMode::ALL,
+        HarnessId::Codex,
+    )));
+    let workspace = &rig.env.core.workspace;
+    let mut config = workspace.chat_config("parent").unwrap();
+    config.model = Some("worker-model".into());
+    config.reasoning = Some(ReasoningLevel::Medium);
+    config.model_options.insert("tier".into(), json!("fast"));
+    workspace.set_chat_config("parent", &config).unwrap();
+    rig.env.goal_command(
+        "parent",
+        zeron_proto::GoalCommand::Set {
+            objective: "Check the build".into(),
+            limits: Default::default(),
+            replace: false,
+            verifier: Some(zeron_proto::GoalVerifier::Codex),
+        },
+    );
+    wait_for(
+        || {
+            rig.env
+                .goal("parent")
+                .is_some_and(|g| g.status == GoalStatus::Complete)
+        },
+        "goal with separate verifier",
+    )
+    .await;
+    let runs = rig.env.runs.lock().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].harness, Some(HarnessId::Mock));
+    assert_eq!(runs[1].harness, Some(HarnessId::Codex));
+    assert!(runs[1].plan && runs[1].model.is_none() && runs[1].reasoning.is_none());
+    assert!(runs[1].model_options.is_empty());
+    assert_eq!(runs[1].access, AccessMode::Supervised);
+    assert_eq!(workspace.chat_config("parent"), Some(config));
+}
+
+#[tokio::test]
+async fn verifier_never_falls_back_to_auto_or_full_access() {
+    for modes in [
+        &[AccessMode::FullAccess][..],
+        &[AccessMode::Auto, AccessMode::FullAccess][..],
+    ] {
+        let rig = rig(Arc::new(|_, _, out, _| text_turn(&out, PASS, None)));
+        let registry = &rig.env.core.registry;
+        let harness = registry.resolve(HarnessId::Mock).unwrap();
+        registry.register(Arc::new(Persistent(harness, modes, HarnessId::Mock)));
+        let failure = rig
+            .ask
+            .ask("parent", spec(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(failure.error.to_string().contains("Supervised access"));
+        assert!(rig.env.prompts().is_empty());
+        assert_eq!(failure.usage.turns, 0);
+    }
+}
+
+#[tokio::test]
 async fn a_persistent_harness_repairs_in_place_and_is_released_after_success() {
     let rig = rig(Arc::new(|_, _, out, mut controls| {
         tokio::spawn(async move {
@@ -211,7 +286,11 @@ async fn a_persistent_harness_repairs_in_place_and_is_released_after_success() {
     }));
     let registry = &rig.env.core.registry;
     let harness = registry.resolve(HarnessId::Mock).unwrap();
-    registry.register(Arc::new(Persistent(harness)));
+    registry.register(Arc::new(Persistent(
+        harness,
+        &AccessMode::ALL,
+        HarnessId::Mock,
+    )));
     let done = rig
         .ask
         .ask("parent", spec(), CancellationToken::new())

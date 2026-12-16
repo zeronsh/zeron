@@ -44,7 +44,7 @@ export type Session = {
 	goal: Goal.Value?,
 	notice: any?,
 }
-export type SetGoal = { action: "set", objective: string, replace: boolean, limits: { [string]: number } }
+export type SetGoal = { action: "set", objective: string, replace: boolean, verifier: string?, limits: { [string]: number } }
 export type GoalCommand = SetGoal | { action: Goal.Action }
 export type Catalog = { state: string, harnesses: { ds.Harness }, models: { ds.Model } }
 export type Request = {

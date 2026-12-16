@@ -5,6 +5,26 @@
 
 use serde::{Deserialize, Serialize};
 
+/// An explicit choice of a different provider for independent verification.
+/// These adapters offer both supervised access and native plan mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GoalVerifier {
+    Codex,
+    ClaudeCode,
+    Opencode,
+}
+
+impl From<GoalVerifier> for crate::HarnessId {
+    fn from(verifier: GoalVerifier) -> Self {
+        match verifier {
+            GoalVerifier::Codex => Self::Codex,
+            GoalVerifier::ClaudeCode => Self::ClaudeCode,
+            GoalVerifier::Opencode => Self::Opencode,
+        }
+    }
+}
+
 /// Longest objective the controller accepts, in Unicode scalar values.
 pub const GOAL_OBJECTIVE_MAX_CHARS: usize = 4000;
 /// Verdict history kept on the goal (oldest dropped first).
@@ -165,6 +185,8 @@ pub struct GoalPending {
 pub struct Goal {
     pub id: String,
     pub objective: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<GoalVerifier>,
     /// Short label for the panel header and round 1; truncation of the
     /// objective's first line.
     #[serde(default)]
@@ -249,6 +271,8 @@ pub enum GoalCommand {
     /// silently discard an active objective.
     Set {
         objective: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verifier: Option<GoalVerifier>,
         #[serde(default)]
         limits: GoalLimits,
         #[serde(default)]
@@ -330,6 +354,7 @@ impl Goal {
         Ok(Self {
             id: id.into(),
             objective: objective.to_owned(),
+            verifier: None,
             summary_title: title_from_objective(objective),
             status: GoalStatus::Active,
             iteration: 0,
@@ -521,16 +546,26 @@ pub enum GoalEventKind {
     Unknown,
 }
 
-/// The host checks commands attributed to agents. Agents may manage only
-/// their own goals on other chats and only a user can extend a spent budget.
+/// An agent can start its own first goal. Only a person may clear that
+/// slot, extend the budget or choose a different verifier.
 pub fn agent_goal_permission(
     command: &GoalCommand,
     current: Option<&Goal>,
     agent: &str,
     target_chat: &str,
 ) -> Result<(), String> {
-    if agent == target_chat {
-        return Err("An agent can't set or change a goal on its own chat.".into());
+    if agent == target_chat
+        && (current.is_some() || !matches!(command, GoalCommand::Set { replace: false, .. }))
+    {
+        return Err(
+            "An agent can only create a goal in its own chat when there is no goal.".into(),
+        );
+    }
+    if let GoalCommand::Set {
+        verifier: Some(_), ..
+    } = command
+    {
+        return Err("Only a person can select a separate verification provider.".into());
     }
     if let GoalCommand::Set { limits, .. } = command
         && limits
@@ -593,6 +628,7 @@ mod tests {
                 max_rounds,
                 ..Default::default()
             },
+            verifier: None,
             replace: true,
         };
         let person_goal = goal();
@@ -606,7 +642,17 @@ mod tests {
             agent_goal_permission(cmd, cur, agent, "worker").is_ok()
         };
 
-        // No goal on its own chat, and no more than the default rounds.
+        // Starting from an empty slot cannot be used to extend or replace a goal.
+        let fresh = GoalCommand::Set {
+            objective: "Check the build".into(),
+            limits: GoalLimits::default(),
+            verifier: None,
+            replace: false,
+        };
+        assert!(allowed(&fresh, None, "worker"));
+        for current in [&person_goal, &agent_goal, &done, &limited] {
+            assert!(!allowed(&fresh, Some(current), "worker"));
+        }
         assert!(agent_goal_permission(&set(None), None, "worker", "worker").is_err());
         assert!(allowed(&set(None), None, "boss"));
         assert!(allowed(&set(Some(GOAL_DEFAULT_MAX_ROUNDS)), None, "boss"));
@@ -833,6 +879,20 @@ mod tests {
     }
 
     #[test]
+    fn only_people_can_select_a_verifier() {
+        let set: GoalCommand =
+            serde_json::from_str(r#"{"action":"set","objective":"x","verifier":"codex"}"#).unwrap();
+        assert!(agent_goal_permission(&set, None, "agent", "other").is_err());
+        assert_eq!(serde_json::to_value(&set).unwrap()["verifier"], "codex");
+        assert!(
+            serde_json::from_str::<GoalCommand>(
+                r#"{"action":"set","objective":"x","verifier":"unknown"}"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn commands_use_a_flat_action_tag() {
         let set = GoalCommand::Set {
             objective: "x".into(),
@@ -840,6 +900,7 @@ mod tests {
                 max_rounds: Some(3),
                 ..Default::default()
             },
+            verifier: None,
             replace: true,
         };
         let value = serde_json::to_value(&set).unwrap();
@@ -855,6 +916,7 @@ mod tests {
             GoalCommand::Set {
                 objective: "x".into(),
                 limits: GoalLimits::default(),
+                verifier: None,
                 replace: false,
             }
         );

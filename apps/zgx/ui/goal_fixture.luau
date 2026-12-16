@@ -28,7 +28,7 @@ local function request(id: string, command: store.GoalCommand, fresh: any?): any
 				local s = store.session:peek()
 				if s and s.id == id then
 					if command.action == "set" then
-						publish({ id = "new", objective = command.objective, status = "active", iteration = 1 })
+						publish({ id = "new", objective = command.objective, verifier = command.verifier, status = "active", iteration = 1 })
 					elseif command.action == "clear" then
 						publish(nil)
 					elseif s.goal then

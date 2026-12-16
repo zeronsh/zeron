@@ -259,6 +259,7 @@ impl DocHost {
             GoalCommand::Set {
                 objective,
                 limits,
+                verifier,
                 replace,
             } => {
                 if let Some(cur) = &current
@@ -272,6 +273,7 @@ impl DocHost {
                     Ok(goal) => goal,
                     Err(err) => return rejected(err.to_string()),
                 };
+                goal.verifier = *verifier;
                 goal.set_by_agent = agent.map(str::to_owned);
                 if let Some(old) = &current {
                     self.discard_goal_runtime(handle, old);
@@ -800,6 +802,7 @@ impl DocHost {
                     )
                     .read_only()
                     .with_timeout(VERIFIER_TIMEOUT);
+                    spec.verifier = goal.verifier;
                     spec.title = Some(format!("Verifier · round {round} · {}", goal.summary_title));
                     spec.result_description =
                         "Your verdict on whether the goal is complete.".into();

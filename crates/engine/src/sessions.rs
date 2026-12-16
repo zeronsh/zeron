@@ -1232,14 +1232,22 @@ impl SessionsEngine {
                 .or_insert_with(|| broadcast::channel(1024).0)
                 .subscribe()
         };
-        let replay = self
+        Ok((self.replay_events(chat_id, after_seq)?, rx))
+    }
+
+    /// Read a settled turn without keeping a broadcast hub for each verifier.
+    pub(crate) fn replay_events(
+        &self,
+        chat_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<JournaledEvent>, EngineError> {
+        Ok(self
             .inner
             .journal
             .replay(chat_id, after_seq)?
             .into_iter()
             .map(|(seq, event)| JournaledEvent { seq, event })
-            .collect();
-        Ok((replay, rx))
+            .collect())
     }
 
     pub async fn start_idle(
@@ -1546,6 +1554,18 @@ impl SessionsEngine {
         tracing::debug!(target: "first_word", chat = %chat_id, "dispatch: fresh run");
         let harness = self.inner.registry.resolve(harness_id)?;
         let handle = self.doc_handle(chat_id)?;
+        // Some adapters map an unsupported Supervised request to Auto or
+        // FullAccess. Never let an unattended verifier take that fallback.
+        if handle.doc().ask_child().is_some()
+            && !harness
+                .access_modes()
+                .contains(&zeron_proto::AccessMode::Supervised)
+        {
+            return Err(EngineError::Other(format!(
+                "{} cannot supervise a goal verifier. Choose an agent with Supervised access or use /goal replace --verifier codex <objective>.",
+                harness.display_name()
+            )));
+        }
         let user_id = message_id.unwrap_or_else(new_id);
         let revival = {
             let mut revivals = lock(&self.inner.revivals);
@@ -8697,6 +8717,35 @@ mod tests {
     }
 
     use zeron_proto::{HarnessId, RunRequest, SandboxLevel};
+
+    #[tokio::test]
+    async fn goal_verifier_replay_reads_only_new_events_without_registering_a_hub() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = SessionsEngine::new(
+            "host".into(),
+            Arc::new(RunJournal::open(dir.path().join("journals")).unwrap()),
+            Arc::new(HarnessRegistry::new()),
+        );
+        let emit = |text: &str| {
+            sessions
+                .inner
+                .publish("child", &AgentEvent::TextDelta { text: text.into() })
+        };
+        let first = emit("first");
+        let next = emit("second");
+        let replay = sessions.replay_events("child", first).unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].seq, next);
+        assert!(sessions.replay_events("child", next).unwrap().is_empty());
+        assert!(!lock(&sessions.inner.hubs).contains_key("child"));
+
+        let (history, mut live) = sessions.subscribe("child", first).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].seq, next);
+        let third = emit("third");
+        assert_eq!(live.try_recv().unwrap().seq, third);
+    }
 
     #[tokio::test]
     async fn generated_image_failure_is_sanitized_even_inside_subagents() {

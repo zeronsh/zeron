@@ -23,10 +23,11 @@ pub const DEFAULT_MAX_REPAIRS: u32 = 3;
 pub const DEFAULT_MAX_NUDGES: u32 = 1;
 
 /// The only supported result schema is [`verdict_schema`]. Verification is
-/// always read-only and uses the requesting chat's harness and model.
+/// read-only and defaults to the requesting chat's harness and model.
 #[derive(Debug, Clone)]
 pub struct AskSpec {
     pub label: String,
+    pub verifier: Option<zeron_proto::GoalVerifier>,
     pub title: Option<String>,
     pub prompt: String,
     pub result_schema: Value,
@@ -42,6 +43,7 @@ impl AskSpec {
     pub fn new(label: impl Into<String>, prompt: impl Into<String>, result_schema: Value) -> Self {
         Self {
             label: label.into(),
+            verifier: None,
             title: None,
             prompt: prompt.into(),
             result_schema,
@@ -222,7 +224,7 @@ impl AskService {
         }
     }
 
-    fn create_child(&self, parent_id: &str) -> Result<Child<'_>, AskError> {
+    fn create_child(&self, parent_id: &str, spec: &AskSpec) -> Result<Child<'_>, AskError> {
         let host = self.host.upgrade().ok_or(AskError::Cancelled)?;
         let parent = self
             .workspace
@@ -235,7 +237,7 @@ impl AskService {
         // The lowest permissions in both orders also cover parents that
         // auto-approve. Never copy a parent's resume id, credentials or tools.
         let mut cwd = parent.cwd;
-        let config = match parent.config {
+        let mut config = match parent.config {
             Some(config) => ChatConfig {
                 sandbox: SandboxLevel::ReadOnly,
                 unrecognized_sandbox: None,
@@ -264,6 +266,17 @@ impl AskService {
                 }
             }
         };
+        // A provider switch is an explicit choice by the person who set
+        // the goal. Model identifiers and options are provider-specific.
+        if let Some(verifier) = spec.verifier
+            && config.harness != verifier.into()
+        {
+            config.harness = verifier.into();
+            config.model = None;
+            config.reasoning = None;
+            config.unrecognized_reasoning = None;
+            config.model_options.clear();
+        }
         let id = new_id();
         self.workspace
             .create_chat_hosted(
@@ -384,9 +397,9 @@ impl Child<'_> {
         let mut journal = self.journal;
         let (journal, result) = tokio::task::spawn_blocking(move || {
             let result = sessions
-                .subscribe(&id, journal.last_seq)
+                .replay_events(&id, journal.last_seq)
                 .map_err(setup)
-                .and_then(|(events, _)| journal.consume(events));
+                .and_then(|events| journal.consume(events));
             (journal, result)
         })
         .await
@@ -512,7 +525,9 @@ impl AskBackend for AskService {
             return Err(AskFailure::new(AskError::Timeout(spec.timeout)));
         }
         check_schema(&spec.result_schema).map_err(AskFailure::new)?;
-        let mut child = self.create_child(parent_chat_id).map_err(AskFailure::new)?;
+        let mut child = self
+            .create_child(parent_chat_id, &spec)
+            .map_err(AskFailure::new)?;
         let mut result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(AskError::Cancelled),

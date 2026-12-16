@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn goal_commands_have_a_typed_payload_and_no_agent_issuer() {
         for action in [
-            json!({ "action": "set", "objective": "Ship it", "replace": true,
+            json!({ "action": "set", "objective": "Ship it", "replace": true, "verifier": "codex",
                 "limits": { "maxRounds": 4, "tokenBudget": 5000, "timeBudgetSeconds": 120 } }),
             json!({ "action": "pause" }),
             json!({ "action": "resume" }),

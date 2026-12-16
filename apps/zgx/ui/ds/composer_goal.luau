@@ -22,6 +22,7 @@ export type Value = {
 	id: string,
 	objective: string,
 	summaryTitle: string?,
+	verifier: string?,
 	status: string?,
 	iteration: number?,
 	maxRounds: number?,
@@ -233,6 +234,15 @@ function M.body(props: Props, narrow: () -> boolean): Node
 				color = "$text.secondary",
 			},
 			Clock { value = props.value, compact = false },
+			ui.show(function(): boolean
+				return current().verifier ~= nil
+			end, ui.text {
+				function(): string
+					return locale.s("ds.goal.verifier_provider", { name = current().verifier or "" })
+				end,
+				text_size = "$font.size.sm",
+				color = "$text.secondary",
+			}),
 		}
 	end
 	local newest = ui.computed(function(): { Verdict }

@@ -210,6 +210,7 @@ mod tests {
                     token_budget: Some(2_000),
                     time_budget_seconds: Some(60),
                 },
+                verifier: None,
                 replace: true,
             },
             GoalCommand::Pause,

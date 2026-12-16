@@ -35,6 +35,9 @@ impl Harness for Scripted {
     fn id(&self) -> HarnessId {
         HarnessId::Mock
     }
+    fn access_modes(&self) -> &[zeron_proto::AccessMode] {
+        &zeron_proto::AccessMode::ALL
+    }
     fn display_name(&self) -> &str {
         "Scripted"
     }
@@ -214,6 +217,7 @@ impl Env {
             zeron_proto::GoalCommand::Set {
                 objective: objective.into(),
                 limits: Default::default(),
+                verifier: None,
                 replace: false,
             },
         );

@@ -265,13 +265,56 @@ test("goal mode suggests controls and budget flags without executing on selectio
 	app:type(BOX, "/goal")
 	app:frames(20)
 	expect(app:has('role:option "/goal clear"')).to_be(false)
-	expect(app:has('role:option "/goal --tokens"')).to_be(true)
-	expect(app:has('role:option "/goal --seconds"')).to_be(true)
-	app:click('role:option "/goal --rounds"')
+	expect(app:has('role:option "/goal · 50k tokens"')).to_be(true)
+	expect(app:has('role:option "/goal · 30 minutes"')).to_be(true)
+	app:click('role:option "/goal · 5 rounds"')
 	app:frames(10)
-	expect(app:text(BOX)).to_be("/goal --rounds ")
+	expect(app:text(BOX)).to_be("/goal --rounds 5 ")
 	expect(#app:state("goal_requests")).to_be(0)
 	expect(app:error()).to_be_nil()
+end)
+
+test("goal mode fills complete choices and lets the author finish the objective", function()
+	for _, option in {
+		{ "30 minutes", "--seconds 1800" },
+		{ "50k tokens", "--tokens 50000" },
+		{ "Verify with Codex", "--verifier codex" },
+		{ "Verify with OpenCode", "--verifier opencode" },
+		{ "Verify with Claude Code", "--verifier claude-code" },
+	} do
+		local app = open("go_home")
+		app:type(BOX, "/goal")
+		app:frames(15)
+		app:click(`role:option "/goal · {option[1]}"`)
+		app:frames(10)
+		expect(app:text(BOX)).to_be(`/goal {option[2]} `)
+		expect(#app:state("goal_requests")).to_be(0)
+		app:type(BOX, "Fix tests")
+		app:key("Enter")
+		app:frames(30)
+		expect(app:state("goal_requests")[1].command.objective).to_be("Fix tests")
+	end
+end)
+
+test("goal mode keeps verifier selection explicit and separate from the worker", function()
+	local app = open()
+	for _, bad in { "", "unknown", "codex --verifier opencode" } do
+		local text = "/goal --verifier " .. bad .. " Check build"
+		submit(app, text)
+		expect(app:text(BOX)).to_be(text)
+	end
+	expect(#app:state("goal_requests")).to_be(0)
+	submit(app, "/goal --tokens 5000 --verifier opencode --rounds 3 Check build")
+	local sent = app:state("goal_requests")[1].command
+	expect(sent.verifier).to_be("opencode")
+	expect(sent.objective).to_be("Check build")
+	expect(sent.limits.maxRounds).to_be(3)
+	submit(app, "/goal status")
+	expect(app:has('"Verifier · opencode"')).to_be(true)
+	submit(app, "/goal replace -- --verifier codex is literal")
+	local next = app:state("goal_requests")[2].command
+	expect(next.verifier).to_be_nil()
+	expect(next.objective).to_be("--verifier codex is literal")
 end)
 
 test("goal mode rejects invalid limits without creating a chat or clearing the draft", function()

@@ -24,12 +24,22 @@ local LIMITS: { [string]: string } = {
 -- preserve its internal whitespace, including newlines and other flags.
 local function parse_set(arg: string, replace: boolean): (store.SetGoal?, string?)
 	local limits: { [string]: number } = ui.object({})
+	local verifier: string? = nil
 	local rest = arg
 	while string.sub(rest, 1, 2) == "--" do
 		local flag = string.match(rest, "^%S+") :: string
 		rest = string.sub(rest, string.find(rest, "%S", #flag + 1) or #rest + 1)
 		if flag == "--" then
 			break
+		end
+		if flag == "--verifier" then
+			local provider = string.match(rest, "^%S+") or ""
+			if verifier or (provider ~= "codex" and provider ~= "claude-code" and provider ~= "opencode") then
+				return nil, "chat.goal.verifier_choice"
+			end
+			verifier = provider
+			rest = string.sub(rest, string.find(rest, "%S", #provider + 1) or #rest + 1)
+			continue
 		end
 		local key = LIMITS[flag]
 		if not key or limits[key] then
@@ -56,7 +66,7 @@ local function parse_set(arg: string, replace: boolean): (store.SetGoal?, string
 	if (utf8.len(objective) or #objective) > 4000 then
 		return nil, "chat.goal.long"
 	end
-	return { action = "set", objective = objective, replace = replace, limits = limits }, nil
+	return { action = "set", objective = objective, replace = replace, verifier = verifier, limits = limits }, nil
 end
 
 -- Indent to send a literal /goal. The control words must be the whole

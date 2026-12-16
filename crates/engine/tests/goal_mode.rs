@@ -301,6 +301,7 @@ async fn a_read_only_chat_records_the_goal_but_never_pursues_it() {
                 command: GoalCommand::Set {
                     objective: "Look around".into(),
                     limits: Default::default(),
+                    verifier: None,
                     replace: false,
                 },
             },
@@ -388,6 +389,7 @@ async fn the_round_cap_stops_the_goal_and_resuming_grants_another_allowance() {
                 max_rounds: Some(2),
                 ..Default::default()
             },
+            verifier: None,
             replace: false,
         },
     );
@@ -433,6 +435,7 @@ async fn the_token_budget_stops_the_goal_before_paying_for_another_verifier() {
                 token_budget: Some(1000),
                 ..Default::default()
             },
+            verifier: None,
             replace: false,
         },
     );
@@ -452,6 +455,38 @@ async fn the_token_budget_stops_the_goal_before_paying_for_another_verifier() {
 }
 
 #[tokio::test]
+async fn an_agent_can_start_its_own_goal_once_but_cannot_restart_it() {
+    let rig = rig();
+    let request = GoalCommand::Set {
+        objective: "Check the tests".into(),
+        limits: GoalLimits {
+            max_rounds: Some(1),
+            ..Default::default()
+        },
+        verifier: None,
+        replace: false,
+    };
+    rig.env.goal_command_as(CHAT, request.clone(), CHAT);
+    wait_for(|| rig.env.goal(CHAT).is_some(), "self goal").await;
+    let original = goal_of(&rig);
+    assert_eq!(original.set_by_agent.as_deref(), Some(CHAT));
+    assert_eq!(original.max_rounds, 1);
+    for command in [GoalCommand::Clear, request, GoalCommand::Resume] {
+        rig.env.goal_command_as(CHAT, command, CHAT);
+    }
+    stays_false(
+        || {
+            rig.env
+                .goal(CHAT)
+                .is_none_or(|g| g.id != original.id || g.extensions != 0)
+        },
+        Duration::from_millis(400),
+        "a self-issued command replacing or extending the goal",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn agents_cannot_loop_their_own_chat_or_touch_a_persons_goal() {
     // Hold every turn open (the event sender is never dropped) so goals sit
     // still while commands are tried.
@@ -459,9 +494,10 @@ async fn agents_cannot_loop_their_own_chat_or_touch_a_persons_goal() {
     let set = |objective: &str| GoalCommand::Set {
         objective: objective.into(),
         limits: GoalLimits::default(),
+        verifier: None,
         replace: true,
     };
-    // An agent can't put its own chat into a loop.
+    // A self-issued replacement is refused even before a goal exists.
     rig.env.goal_command_as(CHAT, set("Keep myself busy"), CHAT);
     stays_false(
         || rig.env.goal(CHAT).is_some(),
