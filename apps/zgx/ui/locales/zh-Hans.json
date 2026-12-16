@@ -1151,6 +1151,35 @@
         "attachments": "没有与“{q}”匹配的附件"
       },
       "placeholder": "搜索文件、对话和附件"
+    },
+    "goal": {
+      "title": "目标",
+      "active": "进行中",
+      "verifying": "验证中",
+      "paused": "已暂停",
+      "complete": "已完成",
+      "budgetLimited": "已达上限",
+      "unknown": "状态未知",
+      "pause": "暂停",
+      "pause_goal": "暂停目标",
+      "resume": "继续",
+      "resume_goal": "继续目标",
+      "extend": "提高上限并继续",
+      "extend_goal": "提高上限并继续目标",
+      "clear": "清除目标",
+      "round": "第 {n} 轮",
+      "rounds": "第 {n} 轮，共 {limit} 轮",
+      "waiting": "等待开始",
+      "time_limit": "{used} / {limit}",
+      "tokens": "{used} 个令牌",
+      "token_limit": "已用 {used} / {limit} 个令牌",
+      "verifier_tokens": "验证用量 {used} 个令牌",
+      "verdicts": "验证结果",
+      "pass": "已通过",
+      "notSatisfied": "仍需改进",
+      "failed": "验证失败",
+      "next": "下一步 · {text}",
+      "open_verifier": "打开验证对话"
     }
   },
   "settings": {
@@ -3163,7 +3192,8 @@
       "files": "Zeron：打开项目文件",
       "terminal": "Zeron：打开终端",
       "rename": "Zeron：重命名此对话",
-      "stop": "Zeron：停止当前运行"
+      "stop": "Zeron：停止当前运行",
+      "goal": "设定目标或查看进度"
     },
     "find": {
       "no_results": "无结果",
@@ -3366,6 +3396,27 @@
       "other": "其他",
       "failed": "无法回复该子代理",
       "stop_failed": "无法停止该子代理"
+    },
+    "goal": {
+      "empty": "还没有目标。输入 /goal 并在后面写下目标。",
+      "help": "/goal --rounds 5 --tokens 50000 --seconds 1800 修复构建\n上限可选。如果目标以选项开头，请在目标前加上 --。",
+      "show": "查看目标进度",
+      "change": "替换当前目标",
+      "round_cap": "设置轮数上限（1 到 200）",
+      "token_cap": "令牌上限包含验证用量",
+      "time_cap": "限制运行时间（秒）",
+      "objective": "请在上限后输入目标。",
+      "flags": "可设置 --rounds、--tokens 和 --seconds，每项限用一次。",
+      "rounds": "请在 --rounds 后输入 1 到 200 之间的整数。",
+      "positive": "令牌数和秒数必须为正整数。",
+      "overflow": "桌面端的上限必须小于 9,000,000,000,000,000。",
+      "replace": "请在 /goal replace 后输入新目标。",
+      "exists": "此对话已有目标。要替换它，请在 /goal replace 后输入新目标。",
+      "long": "目标不能超过 4,000 个字符。",
+      "attachments": "请先发送或移除附件，再设定目标。",
+      "failed": "无法更新目标，请重试。",
+      "unsupported": "请将本设备和对话所在设备上的 Zeron 更新到最新版本以使用目标功能。",
+      "verifier": "目标验证 · 第 {n} 轮"
     }
   },
   "panel": {

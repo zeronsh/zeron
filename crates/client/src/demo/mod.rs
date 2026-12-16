@@ -288,6 +288,13 @@ impl DemoHost {
                 continue;
             }
             let _ = core.write(|doc| {
+                if matches!(command.payload, SessionCommandPayload::Goal { .. }) {
+                    return doc.set_command_status(
+                        &command.id,
+                        SessionCommandStatus::Rejected,
+                        Some("Demo sessions do not run goals."),
+                    );
+                }
                 doc.set_command_status(&command.id, SessionCommandStatus::Applied, None)
             });
             match command.payload {
@@ -362,6 +369,7 @@ impl DemoHost {
                         );
                     }
                 }
+                SessionCommandPayload::Goal { .. } => {}
             }
         }
         if !lock(&self.turns).contains_key(chat_id) {

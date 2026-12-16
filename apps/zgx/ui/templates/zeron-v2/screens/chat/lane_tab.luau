@@ -25,6 +25,7 @@ local Draft = require("@ds/draft_text")
 local ComposerAtoms = require("@ds/composer_atoms")
 local Carried = require("@app/screens/chat/carried")
 local Completions = require("@app/screens/chat/completions")
+local Goal = require("@app/screens/chat/goal")
 local Find = require("@app/screens/chat/find")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
@@ -435,6 +436,30 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			return chat
 		end,
 	}
+	local goal, submit_command = Goal.bind {
+		id = function(): string
+			return chat
+		end,
+		session = function(): any
+			return session:get()
+		end,
+		tray = tray,
+		notice = notice,
+		text = draft,
+		atoms = atoms,
+		quotes = quotes,
+		cargo = carried,
+		editing = function(): boolean
+			return editing:peek() ~= nil
+		end,
+		fresh = unsent,
+		blocked = where.blocked,
+		first = function(command: store.SetGoal): any
+			local req = picks()
+			req.goal = command
+			return lanes.send_first(chat, "", req, place())
+		end,
+	}
 	local dictation = Dictation.bind(draft, function(): string
 		local edit = editing:get()
 		return `{chat}|{name}|{if edit then edit.item else ""}`
@@ -557,6 +582,8 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 				add.open()
 			end
 		end,
+		goal = goal,
+		on_command = submit_command,
 		on_send = function(text: string)
 			if editing:peek() then
 				edits.finish("commit")

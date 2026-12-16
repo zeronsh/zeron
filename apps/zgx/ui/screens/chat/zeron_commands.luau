@@ -17,6 +17,45 @@ M.CATALOG = {
 	{ name = "stop", detail = "Zeron: stop the active run", chat = true },
 } :: { Command }
 
+-- Unlike one-shot window commands, choosing this row starts an editable
+-- argument. A fully typed /goal can also be submitted directly for status.
+function M.goal_row(): any
+	return {
+		value = "goal",
+		label = "/goal",
+		detail = locale.s("chat.zeron_commands.goal"),
+		icon = "flag",
+		zeron = "goal",
+		submit_exact = true,
+	}
+end
+
+-- Offer arguments only for the exact leading token. Leave the rest of the
+-- slash menu uncluttered and require a separate send for every mutation.
+function M.goal_options(in_chat: boolean): { any }
+	local rows = { M.goal_row() }
+	local function add(arg: string, key: string)
+		table.insert(rows, {
+			value = `goal {arg}`,
+			label = `/goal {arg}`,
+			detail = locale.s(key),
+			icon = "flag",
+			zeron = "goal",
+		})
+	end
+	if in_chat then
+		add("status", "chat.goal.show")
+		add("replace", "chat.goal.change")
+		add("pause", "ds.goal.pause_goal")
+		add("resume", "ds.goal.resume_goal")
+		add("clear", "ds.goal.clear")
+	end
+	add("--rounds", "chat.goal.round_cap")
+	add("--tokens", "chat.goal.token_cap")
+	add("--seconds", "chat.goal.time_cap")
+	return rows
+end
+
 function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
 	local out = {}
 	for _, c in M.CATALOG do
@@ -36,6 +75,7 @@ function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
 			zeron = c.name,
 		})
 	end
+	table.insert(out, M.goal_row())
 	return out
 end
 
@@ -45,7 +85,7 @@ function M.of_text(text: string, rows: { any }): string?
 		return nil
 	end
 	for _, r in rows do
-		if r.zeron and r.value == token then
+		if r.zeron and r.consume and r.value == token then
 			return r.zeron
 		end
 	end

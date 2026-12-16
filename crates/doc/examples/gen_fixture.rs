@@ -12,6 +12,7 @@ fn main() {
     let doc = SessionDoc::init("chat-fixture-1").expect("init");
 
     doc.push_message(&SessionMessageEntry {
+        origin: None,
         id: "m-user-1".into(),
         role: MessageRole::User,
         parts: vec![MessagePart::Text {

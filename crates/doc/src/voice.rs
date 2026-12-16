@@ -40,6 +40,7 @@ pub fn commit_voice_transcript(
         };
     }
     doc.push_message(&SessionMessageEntry {
+        origin: None,
         id: id.clone(),
         role: match final_text.role {
             VoiceRole::User => MessageRole::User,

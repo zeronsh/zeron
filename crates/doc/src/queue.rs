@@ -21,6 +21,13 @@ pub struct QueuedMessage {
     pub delivery_gate: Option<QueueDeliveryGate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<ChatConfig>,
+    /// Copied to the transcript on delivery so goal rounds retain their identity.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::schema::deserialize_origin"
+    )]
+    pub origin: Option<zeron_proto::MessageOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +73,7 @@ impl QueuedMessage {
             edited_at: None,
             delivery_gate: None,
             config: None,
+            origin: None,
         }
     }
 }
@@ -222,6 +230,7 @@ impl SessionDoc {
     }
 
     pub fn move_queued(&self, id: &str, to: usize) -> Result<bool, DocError> {
+        let _row = self.queue_row_guard();
         let queue = self.doc().get_movable_list("queue");
         let Some(from) = index_of(&queue, id) else {
             return Ok(false);
@@ -236,6 +245,9 @@ impl SessionDoc {
     }
 
     pub fn remove_queued(&self, id: &str) -> Result<bool, DocError> {
+        // A pause can withdraw a goal round just as the host takes it. Protect
+        // lookup and removal together so neither can delete the following row.
+        let _row = self.queue_row_guard();
         let queue = self.doc().get_movable_list("queue");
         let Some(index) = index_of(&queue, id) else {
             return Ok(false);
@@ -314,6 +326,9 @@ fn write_queued_map(map: &loro::LoroMap, item: &QueuedMessage) -> Result<(), Doc
             crate::schema::loro_value_from_json(&serde_json::to_value(config)?),
         )?;
     }
+    if let Some(origin) = &item.origin {
+        map.insert("origin", serde_json::to_value(origin)?)?;
+    }
     Ok(())
 }
 
@@ -359,6 +374,9 @@ fn queued_from_json(v: serde_json::Value) -> Option<QueuedMessage> {
             .get("config")
             .filter(|c| !c.is_null())
             .and_then(|c| serde_json::from_value(c.clone()).ok()),
+        origin: v
+            .get("origin")
+            .and_then(|value| zeron_proto::MessageOrigin::deserialize(value).ok()),
     })
 }
 
@@ -410,6 +428,7 @@ mod tests {
             edited_at: None,
             delivery_gate: None,
             config: None,
+            origin: None,
         }
     }
 
@@ -419,6 +438,82 @@ mod tests {
             .into_iter()
             .map(|i| i.text)
             .collect()
+    }
+
+    #[test]
+    fn goal_prompt_survives_rebuild_and_requeue_behind_user_input() {
+        use zeron_proto::{Goal, GoalPending, GoalPendingKind, MessageOrigin};
+
+        let doc = doc();
+        let mut goal = Goal::new("g", "Fix the build", &Default::default(), 0).unwrap();
+        goal.iteration = 1;
+        let mut round = QueuedMessage::new(goal.round_message_id(1), "round prompt", "host");
+        round.hold_for_turn_end = true;
+        round.origin = Some(MessageOrigin::Goal {
+            goal_id: goal.id.clone(),
+            round: 1,
+            title: goal.round_title(1),
+        });
+        goal.pending = Some(GoalPending {
+            kind: GoalPendingKind::Turn,
+            round: 1,
+            message_id: round.id.clone(),
+            started_at: 1,
+        });
+        doc.set_goal(&goal).unwrap();
+        let user = item("user", "user message");
+        assert!(serde_json::to_value(&user).unwrap().get("origin").is_none());
+        doc.push_queued(&user).unwrap();
+        doc.push_queued(&round).unwrap();
+
+        let rebuilt = crate::rebuild_thin_doc(&doc).unwrap().doc;
+        assert_eq!(rebuilt.goal(), Some(goal));
+        assert_eq!(rebuilt.take_queue_head().unwrap(), Some(user));
+        let taken = rebuilt.take_queue_head().unwrap().unwrap();
+        assert_eq!(taken, round);
+        rebuilt.insert_queued(0, &taken).unwrap();
+        assert_eq!(rebuilt.take_queue_head().unwrap(), Some(round));
+        assert!(rebuilt.take_queue_head().unwrap().is_none());
+    }
+
+    #[test]
+    fn withdrawing_a_goal_during_delivery_keeps_the_following_user_message() {
+        let doc = doc();
+        let user = item("u1", "from a person");
+        doc.push_queued(&user).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for round in 1..=25 {
+                let mut prompt = item("goal-row", "round prompt");
+                prompt.origin = Some(zeron_proto::MessageOrigin::Goal {
+                    goal_id: "g".into(),
+                    round,
+                    title: "Fix the build".into(),
+                });
+                doc.insert_queued(0, &prompt).unwrap();
+                let taker = scope.spawn(|| {
+                    start.wait();
+                    doc.take_queued("goal-row").unwrap()
+                });
+                start.wait();
+                let withdrawn = doc.remove_queued("goal-row").unwrap();
+                let delivered = taker.join().unwrap();
+                assert_eq!(delivered, (!withdrawn).then_some(prompt));
+                assert_eq!(doc.read_queue().unwrap(), std::slice::from_ref(&user));
+            }
+        });
+    }
+
+    #[test]
+    fn malformed_goal_origin_does_not_hide_a_queued_message() {
+        let row = queued_from_json(serde_json::json!({
+            "id": "row",
+            "text": "hello",
+            "origin": {"kind": "goal", "round": "invalid"}
+        }))
+        .unwrap();
+        assert!(row.origin.is_none());
+        assert_eq!(row.text, "hello");
     }
 
     #[test]

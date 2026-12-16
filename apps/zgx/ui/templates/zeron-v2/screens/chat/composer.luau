@@ -20,6 +20,8 @@ local Where = require("@app/screens/chat/where")
 local Warm = require("@app/screens/chat/warm")
 local DropOverlay = require("@ds/drop_overlay")
 local Asks = require("@app/screens/chat/asks")
+local Goal = require("@app/screens/chat/goal")
+local ComposerDock = require("@ds/composer_dock")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
 local Appshots = require("@app/screens/chat/appshots")
@@ -93,7 +95,7 @@ local function same_pick(a: { [string]: any }?, b: { [string]: any }?): boolean
 	end
 	return true
 end
-local TRAY = ui.state("chat_tray", nil :: ("todos" | "tasks" | "queue")?)
+local TRAY = ui.state("chat_tray", nil :: ComposerDock.Tray?)
 
 local function Composer(): Node
 	local session_id = ui.computed(function(): string?
@@ -764,7 +766,7 @@ local function Composer(): Node
 		end)
 	end)
 
-	local function send(text: string)
+	local function send(text: string, first_goal: store.SetGoal?)
 		if editing:peek() then
 			end_edit("commit")
 			return
@@ -778,6 +780,7 @@ local function Composer(): Node
 			ZeronCommands.run(zeron, session_id:peek())
 			return
 		end
+		local goal_quotes = if first_goal then shared.quotes:peek() else nil
 		local typed, carried, raw_draft, raw_atoms = shared.take()
 		local pack = Carried.pack(carried, typed, text)
 		local attachments = pack.attachments
@@ -856,7 +859,8 @@ local function Composer(): Node
 			return
 		end
 		local req: store.Request = {
-			text = text_out,
+			text = if first_goal then "" else text_out,
+			goal = first_goal,
 			attachments = attachments,
 			appshots = Appshots.of_cargo(carried),
 			project = project:peek(),
@@ -881,6 +885,14 @@ local function Composer(): Node
 		end
 		local plan = where.plan()
 		local failed = function(why: string?)
+			if goal_quotes then
+				Goal.restore("", raw_draft, raw_atoms, goal_quotes)
+				if new_chat() then
+					own_notice:set { tone = "danger", text = why, key = if why then nil else "chat.composer.didnt_start", dismissable = true }
+					TRAY:set("alerts")
+				end
+				return
+			end
 			own_notice:set { tone = "danger", text = why, key = if why then nil else "chat.composer.didnt_start", dismissable = true }
 			if shared.text:peek() == "" then
 				ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
@@ -888,6 +900,16 @@ local function Composer(): Node
 			shared.restore_cargo_of("", carried)
 		end
 		local function first_send_failed(chat_id: string, e: any)
+			if goal_quotes then
+				Goal.restore(chat_id, raw_draft, raw_atoms, goal_quotes)
+				ui.after(0, function()
+					if session_id:peek() == chat_id then
+						own_notice:set { tone = "danger", text = Goal.failure(e), dismissable = true }
+						TRAY:set("alerts")
+					end
+				end)
+				return
+			end
 			if session_id:peek() == chat_id then
 				own_notice:set { tone = "danger", key = send_error_key(e), dismissable = true }
 				if shared.text:peek() == "" then
@@ -904,9 +926,11 @@ local function Composer(): Node
 			req.branch = plan.branch
 			req.session = chat_id
 			req.fresh = true
-			req.message_id = store.new_id()
 			req.worktree = plan.worktree
-			T.sent_here(req.message_id :: string)
+			if not first_goal then
+				req.message_id = store.new_id()
+				T.sent_here(req.message_id :: string)
+			end
 			own_notice:set(nil)
 			store.creating(req)
 			store.open(chat_id)
@@ -964,8 +988,10 @@ local function Composer(): Node
 				end
 				req.session = id
 				req.fresh = true
-				req.message_id = store.new_id()
-				T.sent_here(req.message_id :: string)
+				if not first_goal then
+					req.message_id = store.new_id()
+					T.sent_here(req.message_id :: string)
+				end
 				req.cwd = plan.cwd
 				req.worktree = plan.worktree
 				own_notice:set(nil)
@@ -985,6 +1011,28 @@ local function Composer(): Node
 				failed(why)
 			end)
 	end
+
+	local goal, submit_command = Goal.bind {
+		id = function(): string?
+			return session_id:get()
+		end,
+		session = open,
+		tray = TRAY,
+		notice = own_notice,
+		text = shared.text,
+		atoms = shared.atoms,
+		quotes = shared.quotes,
+		cargo = shared.cargo,
+		editing = function(): boolean
+			return editing:peek() ~= nil
+		end,
+		fresh = new_chat,
+		blocked = where.blocked,
+		first = function(command: store.SetGoal): any
+			send(shared.text:peek(), command)
+			return nil
+		end,
+	}
 
 	local live_branch = ui.state("chat_live_branch", { key = "", name = nil :: string? })
 	ui.effect(function()
@@ -1198,7 +1246,11 @@ local function Composer(): Node
 				return true
 			end,
 			drop_overlay = false,
-			on_send = send,
+			on_send = function(text: string)
+				send(text, nil)
+			end,
+			on_command = submit_command,
+			goal = goal,
 			on_stop = function()
 				local id = session_id:peek()
 				if id then

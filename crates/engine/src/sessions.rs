@@ -2491,6 +2491,9 @@ impl SessionsEngine {
                 Some((_, harness_id))
                     if fresh
                         && !stopped
+                        // A verifier belongs to its controller. On restart only
+                        // the parent can decide whether it still needs a verdict.
+                        && handle.doc().ask_child().is_none()
                         && !(crashed && tail.finished)
                         && prompt
                             .as_ref()
@@ -4950,6 +4953,7 @@ impl SubagentSink {
             }
         }
         let entry = SessionMessageEntry {
+            origin: None,
             id: new_id(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text {
@@ -5958,7 +5962,8 @@ async fn drive_run(
     });
     let mut _mcp_grant = None;
     let mut _extra_mcp_grants: Vec<zeron_mcp::http::Grant> = Vec::new();
-    let mut warm = if resume_state.idle {
+    let verifier = doc.ask_child().is_some();
+    let mut warm = if resume_state.idle || verifier {
         None
     } else {
         tokio::select! {
@@ -6007,7 +6012,9 @@ async fn drive_run(
     }
     request.mcp = None;
     request.extra_mcp.clear();
-    let mut tools_stamped = false;
+    // The verifier returns JSON in the final message. It doesn't need
+    // tools to mutate this chat, call other agents or use external MCP.
+    let mut tools_stamped = verifier;
     let mut verified_run_file: Option<std::path::PathBuf> = None;
     if let Some(taken) = warm.as_mut() {
         request.mcp = taken.parked.mcp.take();
@@ -6070,8 +6077,15 @@ async fn drive_run(
     {
         handle.extra_mcp_key = stamped_extra_mcp_key;
     }
-    request.code_mode = code_mode;
-    request.zeron_mcp_only = zeron_mcp_only;
+    request.code_mode = code_mode && !verifier;
+    request.zeron_mcp_only = zeron_mcp_only || verifier;
+    if verifier {
+        request.disable_native_subagents = true;
+        request.plan = true;
+        request.sandbox = zeron_proto::SandboxLevel::ReadOnly;
+        request.auto_approve = false;
+        request.access = zeron_proto::AccessMode::Supervised;
+    }
     let mut known_servers: Vec<zeron_harness::process::KnownServer> = request
         .mcp
         .iter()
@@ -7352,6 +7366,14 @@ async fn drive_run(
             continue;
         }
 
+        if let AgentEvent::Usage {
+            input_tokens,
+            output_tokens,
+        } = &event
+            && let Some(host) = inner.doc_host()
+        {
+            host.note_turn_usage(&chat_id, input_tokens.saturating_add(*output_tokens));
+        }
         inner.touch_session(&chat_id);
         last_stream_activity = tokio::time::Instant::now();
         if let AgentEvent::InputRequested { request_id, .. } = &event {
@@ -8592,6 +8614,7 @@ mod tests {
         .link();
         let previous = format!("Previous {skill}\nSecond line with \\ and \"quotes\"");
         doc.push_message(&zeron_doc::SessionMessageEntry {
+            origin: None,
             id: "u1".into(),
             role: zeron_doc::MessageRole::User,
             parts: vec![zeron_doc::MessagePart::Text {
@@ -8633,6 +8656,7 @@ mod tests {
             ("u3", zeron_doc::MessageRole::User, "future pending request"),
         ] {
             doc.push_message(&zeron_doc::SessionMessageEntry {
+                origin: None,
                 id: id.into(),
                 role,
                 parts: vec![zeron_doc::MessagePart::Text {
@@ -9703,6 +9727,7 @@ mod tests {
     #[test]
     fn answered_in_needs_content_after_the_message() {
         let entry = |id: &str, role: MessageRole, text: &str| SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role,
             parts: vec![MessagePart::Text {
@@ -10807,6 +10832,7 @@ mod tests {
         let rendered = render_parts_with_policy(&folded, true);
         parent_doc
             .push_message(&SessionMessageEntry {
+                origin: None,
                 id: "m1".into(),
                 role: MessageRole::Assistant,
                 parts: rendered.clone(),
@@ -11099,6 +11125,7 @@ mod tests {
     #[test]
     fn legacy_mcp_history_detector_flags_old_zeron_mcp_until_cli_is_used() {
         let tool_entry = |id: &str, call: zeron_proto::ToolCall| zeron_doc::SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: zeron_doc::MessageRole::Assistant,
             parts: vec![zeron_doc::MessagePart::Tool {
@@ -11169,6 +11196,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = RunJournal::open(&dir.path().join("journal.sqlite3")).unwrap();
         let make_keyed_entry = |id: &str, key: &str, tool: &str| zeron_doc::SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: zeron_doc::MessageRole::Assistant,
             parts: vec![zeron_doc::MessagePart::Tool {
@@ -11324,6 +11352,7 @@ mod tests {
     #[test]
     fn history_replay_omits_privacy_suppressed_exec_output() {
         let entry = zeron_doc::SessionMessageEntry {
+            origin: None,
             id: "m1".into(),
             role: zeron_doc::MessageRole::Assistant,
             parts: vec![zeron_doc::MessagePart::Tool {
@@ -11663,6 +11692,7 @@ mod tests {
             )
             .unwrap();
         let normalized_entry = zeron_doc::SessionMessageEntry {
+            origin: None,
             id: "m1".into(),
             role: zeron_doc::MessageRole::Assistant,
             parts: vec![zeron_doc::MessagePart::Tool {

@@ -160,7 +160,15 @@ ui.command { id = "fork_ok", title = "Forks work", run = function()
 end }
 local stub_store = store :: any
 local send_fails = ui.state("test_send_fails", false)
+stub_store.goal = function(id: string, command: store.GoalCommand)
+	note(`goal:{id}:{command.action}`)
+	return settled(true, nil)
+end
 stub_store.send = function(req: any): any
+	if req.goal then
+		note(`first_goal:{req.session}:{req.goal.objective}`)
+		return settled(true, nil)
+	end
 	note(`send:{req.session}:{req.text}{if req.fresh then ":fresh" else ""}`)
 	note(`pick:{req.session}:{req.model or ""}:{req.harness or ""}:{req.effort or ""}:{req.access or ""}{if req.worktree then ":worktree" else ""}`)
 	note(`mode:{req.session}:{if req.fast then "fast" else ""}:{if req.plan then "plan" else ""}`)

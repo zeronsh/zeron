@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use zeron_proto::{RunRequest, UserInputAnswer};
+use zeron_proto::{GoalCommand, RunRequest, UserInputAnswer};
 
 use crate::constants::COMMAND_DEFAULT_TTL_MS;
 
@@ -11,6 +11,7 @@ pub enum SessionCommandKind {
     Steer,
     Interrupt,
     RespondInput,
+    Goal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +44,13 @@ pub enum SessionCommandPayload {
         request_id: String,
         answers: Vec<UserInputAnswer>,
     },
+    /// Clients request changes through the ledger. Only the host writes `meta.goal`.
+    Goal {
+        command: GoalCommand,
+        /// Agent chat id when issued by an agent. Absent for user actions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<String>,
+    },
 }
 
 impl SessionCommandPayload {
@@ -52,6 +60,7 @@ impl SessionCommandPayload {
             SessionCommandPayload::Steer { .. } => SessionCommandKind::Steer,
             SessionCommandPayload::Interrupt {} => SessionCommandKind::Interrupt,
             SessionCommandPayload::RespondInput { .. } => SessionCommandKind::RespondInput,
+            SessionCommandPayload::Goal { .. } => SessionCommandKind::Goal,
         }
     }
 }
@@ -189,6 +198,81 @@ mod tests {
     }
 
     const NEVER: fn(&str) -> bool = |_| false;
+
+    #[test]
+    fn goal_commands_round_trip_in_order_without_mutating_the_goal() {
+        let doc = crate::SessionDoc::init("chat").unwrap();
+        let commands = [
+            GoalCommand::Set {
+                objective: "Fix the build".into(),
+                limits: zeron_proto::GoalLimits {
+                    max_rounds: Some(5),
+                    token_budget: Some(2_000),
+                    time_budget_seconds: Some(60),
+                },
+                replace: true,
+            },
+            GoalCommand::Pause,
+            GoalCommand::Resume,
+            GoalCommand::Clear,
+        ];
+        for (i, command) in commands.iter().enumerate() {
+            let payload = SessionCommandPayload::Goal {
+                command: command.clone(),
+                issuer: None,
+            };
+            let command = entry(&format!("c{i}"), payload, 1_000 + i as i64);
+            doc.queue_command(&command).unwrap();
+        }
+        let entries = doc.read_commands().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries, doc.read_commands_whole().unwrap());
+        let first = serde_json::to_value(&entries[0].payload).unwrap();
+        assert_eq!(first["kind"], "goal");
+        assert_eq!(first["command"]["action"], "set");
+        assert_eq!(first["command"]["limits"]["maxRounds"], 5);
+        assert!(first.get("issuer").is_none());
+        let context = cx(&entries, &NEVER, &NEVER, 2_000, None);
+        for (entry, command) in entries.iter().zip(commands) {
+            assert_eq!(entry.kind(), SessionCommandKind::Goal);
+            assert_eq!(
+                entry.payload,
+                SessionCommandPayload::Goal {
+                    command,
+                    issuer: None
+                }
+            );
+            assert_eq!(
+                evaluate_command(entry, &context),
+                CommandDisposition::Execute
+            );
+        }
+        assert!(doc.goal().is_none());
+    }
+
+    #[test]
+    fn unknown_commands_do_not_block_later_goal_commands() {
+        let doc = crate::SessionDoc::init("chat").unwrap();
+        let commands = doc.doc().get_list("commands");
+        let map = commands.push_container(loro::LoroMap::new()).unwrap();
+        map.insert("id", "c1").unwrap();
+        map.insert("payload", serde_json::json!({"kind": "futureCommand"}))
+            .unwrap();
+        map.insert("issuedBy", "dev").unwrap();
+        map.insert("issuedAt", 1_i64).unwrap();
+        map.insert("status", "pending").unwrap();
+        doc.commit();
+        let pause = entry(
+            "c2",
+            SessionCommandPayload::Goal {
+                command: GoalCommand::Pause,
+                issuer: Some("agent-chat".into()),
+            },
+            2,
+        );
+        doc.queue_command(&pause).unwrap();
+        assert_eq!(doc.read_commands().unwrap(), [pause]);
+    }
 
     #[test]
     fn processed_commands_are_skipped() {
