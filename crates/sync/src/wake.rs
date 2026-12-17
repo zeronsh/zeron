@@ -31,7 +31,25 @@ pub fn use_os_wake_events() {
     OS_EVENTS.store(true, Ordering::Release);
 }
 
+// Only an OS resume and a satisfied path qualify. Neither a clock jump nor
+// a successful relay dial is sufficient evidence for a local agent turn.
+fn resume_path() -> &'static watch::Sender<(Option<tokio::time::Instant>, bool)> {
+    static STATE: OnceLock<watch::Sender<(Option<tokio::time::Instant>, bool)>> = OnceLock::new();
+    STATE.get_or_init(|| watch::channel((None, false)).0)
+}
+
+pub fn subscribe_resume_path() -> watch::Receiver<(Option<tokio::time::Instant>, bool)> {
+    resume_path().subscribe()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_path_satisfied(satisfied: bool) {
+    resume_path()
+        .send_if_modified(|(_, previous)| std::mem::replace(previous, satisfied) != satisfied);
+}
+
 pub fn notify_wake() {
+    resume_path().send_modify(|(wake, _)| *wake = Some(tokio::time::Instant::now()));
     tracing::info!("wake: system resumed from sleep");
     if let Some(tx) = CHANNEL.get() {
         let _ = tx.send(());

@@ -580,6 +580,57 @@ async fn a_background_command_is_listed_read_and_terminated() {
 }
 
 #[tokio::test]
+async fn wake_at_completion_never_starts_a_follow_up_turn() {
+    for reject in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wake");
+        let (mut controls, steer, _) = controls("Yes");
+        let (path, rx) = tokio::sync::watch::channel((None, true));
+        controls.turn = controls.turn.with_resume_path(rx);
+        let mut req = request(if reject {
+            "scenario:wake-race-reject"
+        } else {
+            "scenario:wake-race"
+        });
+        req.env
+            .insert("FAKE_WAKE".into(), log.to_string_lossy().into_owned());
+        let mut events = harness().run(req, controls).await.unwrap();
+        drop(steer);
+        let mut completed = 0;
+        while let Some(event) = events.next().await {
+            match event.unwrap() {
+                AgentEvent::TextDelta { text } if text == "working" => {
+                    // The fixture cannot emit the retry until the turn is active.
+                    path.send_replace((Some(tokio::time::Instant::now()), true));
+                    std::fs::write(&log, "").unwrap();
+                    if reject {
+                        tokio::time::pause();
+                    }
+                }
+                AgentEvent::Done { status, .. } => {
+                    assert_eq!(status, DoneStatus::Completed);
+                    completed += 1;
+                    if reject {
+                        tokio::time::resume();
+                    }
+                }
+                AgentEvent::Steered { .. } => panic!("unexpected follow-up"),
+                _ => {}
+            }
+        }
+        assert_eq!(completed, 1);
+        let wire = std::fs::read_to_string(log).unwrap();
+        assert_eq!(wire.lines().count(), usize::from(reject), "{wire}");
+        if reject {
+            let rpc: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(rpc["method"], "turn/steer");
+            assert_eq!(rpc["params"]["expectedTurnId"], "t-1");
+            assert_eq!(rpc["params"]["input"][0]["text"], "Continue");
+        }
+    }
+}
+
+#[tokio::test]
 async fn rejected_steer_falls_back_to_a_follow_up_turn() {
     let (controls, steer, _token) = controls("Yes");
     steer
