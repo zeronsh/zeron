@@ -12,6 +12,7 @@ local icon_button = require("@self/icon_button")
 local motion = require("@self/motion")
 local ContextMenu = require("@self/context_menu")
 local locale = require("@self/locale")
+local Tooltip = require("@self/tooltip")
 
 local M = {}
 
@@ -29,6 +30,11 @@ export type Session = {
 	branch: string?,
 	subagents: number?,
 	pr: { number: number, state: string?, title: string? }?,
+	-- What its state's glyph says where the pointer rests, in place of its
+	-- state's name: its facts apart ("Waiting for limit", "resets 14:05"),
+	-- spaced, and as one phrase for its label.
+	note: string?,
+	note_parts: { string }?,
 }
 
 function M.line(text: Node, ...: Node?): Node
@@ -114,8 +120,16 @@ function M.mark(cur: () -> Session, strong: () -> boolean): Node
 	}
 end
 
-function M.state(kind: status.Kind): Node
+function M.state(kind: status.Kind, note: (() -> string?)?, parts: (() -> { string }?)?): Node
 	local k = status.KINDS[kind]
+	local function said(): string
+		local n = if note then note() else nil
+		return if n and n ~= "" then n else k.long
+	end
+	local function facts(): { string }
+		local p = if parts then parts() else nil
+		return if p and #p > 0 then p else { said() }
+	end
 	return ui.div {
 		shrink = 0,
 		w = 16,
@@ -123,8 +137,8 @@ function M.state(kind: status.Kind): Node
 		items = "center",
 		justify = "center",
 		color = `$zeron.status.{kind}`,
-		tooltip = k.long,
-		label = k.long,
+		tooltip = if note then Tooltip { said, parts = facts } else k.long,
+		label = if note then said else k.long,
 		if k.glyph then status.StatusIcon { kind = kind, size = 14 } else status.StatusDot { kind = kind, size = 6 },
 	}
 end
@@ -146,7 +160,11 @@ function M.standing(cur: () -> Session): Node
 				return M.when(cur())
 			end)
 		end
-		return M.state(kind :: status.Kind)
+		return M.state(kind :: status.Kind, if kind == "limited" then function(): string?
+			return cur().note
+		end else nil, function(): { string }?
+			return cur().note_parts
+		end)
 	end)
 end
 

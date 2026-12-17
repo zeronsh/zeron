@@ -33,12 +33,18 @@ mod math;
 mod mcp;
 mod menu_bar;
 mod mermaid;
+mod orchestration;
+mod orchestration_progress;
+mod scratchpad;
+mod orchestration_timeline;
+mod orchestrators;
 mod plugins;
 mod previews;
 mod projects;
 mod quit_prompt;
 mod relaunch;
 mod session_home;
+mod session_values;
 mod sessions;
 mod settings;
 #[cfg(target_os = "macos")]
@@ -62,6 +68,8 @@ mod waiting_toast_tests;
 mod split_tests;
 #[cfg(test)]
 mod route_motion_tests;
+#[cfg(test)]
+mod board_motion_tests;
 #[cfg(test)]
 mod composer_metrics_tests;
 #[cfg(test)]
@@ -93,6 +101,10 @@ mod picture_aspect_tests;
 #[cfg(test)]
 mod chip_copy_tests;
 #[cfg(test)]
+mod receipt_copy_tests;
+#[cfg(test)]
+mod overlay_copy_tests;
+#[cfg(test)]
 mod composer_atoms_tests;
 #[cfg(test)]
 mod drop_tests;
@@ -121,6 +133,10 @@ mod i18n_tests;
 mod updates;
 #[cfg(test)]
 mod visuals_tests;
+#[cfg(test)]
+mod orchestration_board_tests;
+#[cfg(test)]
+mod fixture_tests;
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
@@ -307,6 +323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             links::open(url);
         }
     })?;
+    orchestration::after_quit();
     if !relaunch::asked() {
         quit_prompt::after_quit();
     }
@@ -680,6 +697,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         github::install(cx, &host);
         cloud::install(cx, &host);
         sessions::install(cx, &host);
+        orchestrators::install(cx, &host);
         updates::install(&host);
         projects::install(&host);
         files::install(cx, &host);

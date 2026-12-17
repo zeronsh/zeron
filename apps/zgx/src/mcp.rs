@@ -763,13 +763,13 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Context7"), "missing preset Context7: {texts:?}");
         assert!(!texts.iter().any(|t| t == "Zeron Vault"), "storage banner is back: {texts:?}");
         assert_eq!(texts.iter().filter(|t| *t == "Linear").count(), 1, "{texts:?}");
-        assert!(texts.iter().any(|t| t == "mcp.linear.app · 2 accounts"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "mcp.linear.app, 2 accounts"), "{texts:?}");
 
         assert!(texts.iter().any(|t| t == "linear_work"), "missing agent name: {texts:?}");
         assert!(texts.iter().any(|t| t == "linear_personal"), "missing agent name: {texts:?}");
         assert!(texts.iter().any(|t| t == "Add account"), "missing Add account: {texts:?}");
 
-        app.click("#settings-page >> role:button \"Linear · Work actions\"");
+        app.click("#settings-page >> role:button \"Linear (Work) actions\"");
         app.frames(20);
         assert_eq!(app.error(), None);
         app.click("role:button \"Rename…\"");

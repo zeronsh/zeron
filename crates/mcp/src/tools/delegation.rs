@@ -86,7 +86,7 @@ pub(super) fn adapt(tools: &mut Vec<ToolDef>, delegation: Delegation) {
     }
     let parent = delegation == Delegation::Parent;
     let wake = json!({ "type": "string", "enum": ["each", "all"], "default": "each", "description": "When the result wakes you: each as it settles (with whatever else settled by then), or once all the tasks this turn started have." });
-    let peer = json!({ "type": "boolean", "default": false, "description": "For a chat that isn't your child: set only when the person asked for this, when you're answering a message that chat sent you, or when there is no other way." });
+    let peer = json!({ "type": "boolean", "default": false, "description": super::PEER_RULE });
     for tool in tools.iter_mut() {
         let properties = match tool.name {
             "create_chats" | "send_messages" => &mut tool.input_schema["properties"]["requests"]["items"]["properties"],

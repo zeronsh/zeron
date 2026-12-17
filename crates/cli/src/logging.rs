@@ -190,16 +190,27 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCaptureLayer 
     }
 }
 
+fn log_filter(long_running: bool, rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    const QUIET_LORO: [&str; 2] = ["loro_internal=warn", "loro=warn"];
+    let default_filter = if long_running { "info" } else { "warn" };
+    let mut filter = rust_log
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| default_filter.into());
+    if !rust_log.is_some_and(|v| v.contains("loro")) {
+        for directive in QUIET_LORO {
+            if let Ok(directive) = directive.parse() {
+                filter = filter.add_directive(directive);
+            }
+        }
+    }
+    filter
+}
+
 pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    let default_filter = if long_running {
-        "info,loro_internal=warn,loro=warn"
-    } else {
-        "warn"
-    };
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| default_filter.into());
+    let filter = log_filter(long_running, std::env::var("RUST_LOG").ok().as_deref());
     if stderr_only {
         tracing_subscriber::registry()
             .with(filter)
@@ -401,8 +412,18 @@ fn open_log_file_in(
 
 #[cfg(test)]
 mod rotating_log_tests {
-    use super::RotatingLog;
+    use super::{RotatingLog, log_filter};
     use std::io::Write as _;
+
+    #[test]
+    fn loro_diagnostics_stay_quiet_whatever_rust_log_says() {
+        for (long_running, rust_log) in [(true, None), (true, Some("info")), (false, Some("debug,perf=debug"))] {
+            let filter = log_filter(long_running, rust_log).to_string();
+            assert!(filter.contains("loro_internal=warn"), "{rust_log:?}: {filter}");
+        }
+        let chosen = log_filter(true, Some("info,loro_internal=debug")).to_string();
+        assert!(chosen.contains("loro_internal=debug") && !chosen.contains("loro_internal=warn"), "{chosen}");
+    }
 
     #[test]
     fn a_log_past_its_limit_moves_to_old_and_starts_over() {

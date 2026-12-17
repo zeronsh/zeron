@@ -223,7 +223,7 @@ if (process.argv[2] === "models") {
     const catalog = Array.isArray(listed) ? listed : (listed?.items ?? []);
     const items = catalog.map(({id, displayName, description, parameters, variants}) => ({
       id, displayName, description, parameters,
-      variants: (variants ?? []).filter((variant) => variant.isDefault).slice(0, 1),
+      variants: (variants ?? []).map(({displayName, description, ...variant}) => variant),
     }));
     out({ ev: "models", items });
     await exitAfterFlush(0);

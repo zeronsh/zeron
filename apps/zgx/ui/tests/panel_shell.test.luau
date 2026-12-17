@@ -233,6 +233,8 @@ test("the last terminal keeps its state while the panel eases shut", function()
 	show_chat(app, "Fix the build")
 	app:click('#titlebar >> role:button "Panel"')
 	expect(app:wait("#panel-open-terminal", { timeout_ms = 15000 })).to_be(true)
+	-- (Its first frame: the panel's home is shown as its width eases in.)
+	app:frames(1)
 	app:click("#panel-open-terminal")
 	expect(eventually(app, function(): boolean
 		local s = app:state("panel_sessions")["chat:a1"]

@@ -13,10 +13,16 @@ struct Shot {
 
 enum Step {
     Wait(u64),
+    // `n` display frames on the test's clock (`%<n>`), no real time.
+    Frames(usize),
     Command(String),
     Click(String),
     Key(String),
     Hover(String),
+    // A drag from one target to another (`/from=>to`): text selected.
+    Drag(String, String),
+    // A field clicked, then text typed into it (`:target:text`).
+    Type(String, String),
     State(String, serde_json::Value),
 }
 
@@ -40,10 +46,13 @@ fn parse(spec: &str, dark: bool) -> Shot {
         steps.push(Step::State("dark".into(), serde_json::json!(dark)));
         steps.push(Step::State("page".into(), serde_json::json!(page)));
         (format!("gallery-{page}"), ui_dir().join("gallery.luau"))
-    } else if head.ends_with(".luau") {
+    } else if head.ends_with(".luau") && (head.contains('/') || ui_dir().join(head).exists()) {
         (head.trim_end_matches(".luau").replace('/', "-"), ui_dir().join(head))
+    } else if head.ends_with(".luau") {
+        // A built-in plugin's fixture, in its stage.
+        (head.trim_end_matches(".luau").to_string(), crate::fixture_tests::path(head))
     } else {
-        (head.to_string(), ui_dir().join(format!("{head}_fixture.luau")))
+        (head.to_string(), crate::fixture_tests::path(&format!("{head}_fixture.luau")))
     };
     let mut name = name;
     for part in parts {
@@ -55,6 +64,12 @@ fn parse(spec: &str, dark: bool) -> Shot {
             steps.push(Step::Key(key.to_string()));
         } else if let Some(target) = part.strip_prefix('*') {
             steps.push(Step::Hover(target.to_string()));
+        } else if let Some(rest) = part.strip_prefix('/') {
+            let (from, to) = rest.split_once("=>").expect("/<from>=><to>");
+            steps.push(Step::Drag(from.to_string(), to.to_string()));
+        } else if let Some(rest) = part.strip_prefix(':') {
+            let (target, text) = rest.split_once(':').expect(":<target>:<text>");
+            steps.push(Step::Type(target.to_string(), text.to_string()));
         } else if let Some(command) = part.strip_prefix('!') {
             steps.push(Step::Command(command.to_string()));
         } else if let Some(rest) = part.strip_prefix('=') {
@@ -62,6 +77,8 @@ fn parse(spec: &str, dark: bool) -> Shot {
             steps.push(Step::State(state.to_string(), serde_json::from_str(json).expect("a state's JSON")));
         } else if let Some(ms) = part.strip_prefix('+') {
             steps.push(Step::Wait(ms.parse().expect("+<milliseconds>")));
+        } else if let Some(n) = part.strip_prefix('%') {
+            steps.push(Step::Frames(n.parse().expect("%<frames>")));
         } else if let Some(label) = part.strip_prefix('~') {
             name = format!("{name}-{label}");
         }
@@ -77,8 +94,8 @@ fn hex(s: &str) -> [u8; 3] {
 
 fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, String> {
     let script = shot.script.clone();
-    let app = TestApp::try_new(|runtime| {
-        let host = crate::plugins::lend_design_system(ScriptHost::new(runtime, script.clone()), &script);
+    let app = TestApp::try_with_desktop(|runtime| {
+        let host = crate::plugins::lend_design_system(crate::fixture_tests::configured(ScriptHost::new(runtime, script.clone()), &script), &script);
         host.action("appearance", |_| {});
         host.action("close", |_| {});
         zgx_run::install_fetcher(&host);
@@ -113,6 +130,7 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
         }
     };
     wait(&mut app);
+    let mid = std::env::var("AUDIT_MID").is_ok_and(|v| v == "1");
     for step in &shot.steps {
         match step {
             Step::Wait(ms) => {
@@ -122,6 +140,7 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
                     app.frames(1);
                 }
             }
+            Step::Frames(n) => app.frames(*n),
             Step::Click(target) => {
                 app.target(target).map_err(|e| format!("{}: click {target}: {e}", shot.name))?;
                 app.click(target);
@@ -129,9 +148,18 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
             Step::Key(key) => {
                 app.keys(key);
             }
+            Step::Type(target, text) => {
+                app.target(target).map_err(|e| format!("{}: type into {target}: {e}", shot.name))?;
+                app.type_text(target, text);
+            }
             Step::Hover(target) => {
                 app.target(target).map_err(|e| format!("{}: hover {target}: {e}", shot.name))?;
                 app.hover(target);
+            }
+            Step::Drag(from, to) => {
+                app.target(from).map_err(|e| format!("{}: drag from {from}: {e}", shot.name))?;
+                app.target(to).map_err(|e| format!("{}: drag to {to}: {e}", shot.name))?;
+                app.drag(from, to);
             }
             Step::Command(id) => {
                 if !app.host.run_command(id) {
@@ -144,10 +172,16 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
                     .map_err(|e| format!("{}: {name}: {e}", shot.name))?;
             }
         }
-        app.settle();
-        app.frames(10);
+        // (`AUDIT_MID=1`: no settling after a step, so a `+<ms>` wait's
+        // frames are all an animation gets: a picture mid-roll.)
+        if !mid {
+            app.settle();
+            app.frames(10);
+        }
     }
-    app.frames(90);
+    if !mid {
+        app.frames(90);
+    }
     wait(&mut app);
     if let Some(error) = app.error() {
         eprintln!("audit_shots: {}: script error: {error}", shot.name);

@@ -43,6 +43,9 @@ export type Session = {
 	notice: any?,
 }
 export type Catalog = { state: string, harnesses: { ds.Harness }, models: { ds.Model } }
+-- Each agent of it says how its models stand (`status`): "loading",
+-- "ready", "empty" (none: signed out, most likely) or "error" (the look
+-- failed, `error` its words). An agent without models is still listed.
 export type Request = {
 	session: string?,
 	text: string,
@@ -222,6 +225,14 @@ end
 
 function M.load_catalog()
 	ui.invoke("chat.catalog")
+end
+
+function M.refresh_catalog()
+	ui.invoke("chat.catalog_fresh")
+end
+
+function M.retry_catalog(harness: string)
+	ui.invoke("chat.catalog_retry", { harness = harness })
 end
 
 function M.respond_child(chat: string, request: string, decision: string, option: string?): any

@@ -6,6 +6,8 @@ export const isRunnerReach = (value: unknown): value is RunnerReach => value ===
 
 const HOSTED_KINDS = new Set(["chats", "spaces", "sessions"]);
 
+const ACCOUNT_READ_KINDS = new Set(["pluginSwitches"]);
+
 const HOST_FIELD = "deviceId";
 
 const CHILD_FIELDS = new Set(["title", "archived"]);
@@ -58,6 +60,7 @@ export const runnerOpRefusal = (
 
 export const runnerCanSee = (device: string, row: Row, reach: RunnerReach, scope: RunnerScope = NO_SCOPE): boolean => {
   if (row.kind === "devices") return true;
+  if (ACCOUNT_READ_KINDS.has(row.kind)) return true;
   if (row.kind === "cloudAgents") return true;
   if (!HOSTED_KINDS.has(row.kind)) return false;
   if (reach === "devices" || row.deleted) return true;

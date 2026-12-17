@@ -37,6 +37,8 @@ export type Account = {
 	reset: ResetWord?,
 	session_resets: number?,
 	week_resets: number?,
+	invalid: boolean?,
+	invalid_reason: string?,
 	active: boolean?,
 	switchable: boolean?,
 	key: boolean?,
@@ -247,7 +249,7 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 				}),
 				ui.show(function(): boolean
 					local a = account:get()
-					return a.switchable ~= false and a.active ~= true
+					return a.invalid ~= true and a.switchable ~= false and a.active ~= true
 				end, Menu.Row {
 					icon = "check-circle",
 					label = locale.s("ds.provider_card.switch"),
@@ -298,9 +300,14 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 	local function week(): number
 		return row:get().week
 	end
+	local function invalid(): boolean
+		return row:get().invalid == true
+	end
 	local function detail(): string
 		local a = row:get()
-		if reset() then
+		if a.invalid == true then
+			return a.invalid_reason or locale.s("ds.provider_card.key_rejected")
+		elseif reset() then
 			return locale.s("ds.provider_card.reset_just_now", { plan = a.plan })
 		elseif a.resets_at then
 			return locale.s("ds.provider_card.limit_reached_at", { plan = a.plan, at = a.resets_at })
@@ -355,8 +362,19 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 		control = ui.row {
 			gap = "$space.3",
 			items = "center",
+			ui.show(invalid, Button {
+				locale.t("ds.provider_card.remove_rejected"),
+				tone = "secondary",
+				size = "sm",
+				on_click = function()
+					if c.on_remove then
+						c.on_remove(row:peek())
+					end
+				end,
+			}),
 			ui.show(function(): boolean
-				return row:get().key ~= true
+				local a = row:get()
+				return a.invalid ~= true and a.key ~= true
 			end, ui.column {
 				gap = "$zeron.space.hair",
 				tooltip = Tooltip {

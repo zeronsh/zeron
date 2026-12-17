@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { encodeHlc, type Op } from "../../src/registry-core";
 import {
   call,
+  enableCloud,
   enrollCodeFor,
   enroll,
   newUser,
@@ -34,6 +35,54 @@ const readyChild = async (u: TestUser, runner: string, parent: string) => {
 const rand = () => crypto.randomUUID().slice(0, 8);
 
 describe("a machine and machine sizes", () => {
+  it("starts a delegate on its own size or smaller, never bigger", async () => {
+    const u: TestUser = { ...newUser("dg"), orgId: "org1" };
+    const main = await readySession(u);
+    const bearer = `Bearer ${await runnerToken(u, main.deviceId, main.key)}`;
+    const start = (machine: string) =>
+      call("POST", `/cloud/${u.orgId}/sessions`, bearer, { chatId: `child-${rand()}`, parentChatId: main.chatId, machine });
+    const bigger = await start("large");
+    expect(bigger.status).toBe(403);
+    expect(await bigger.json()).toMatchObject({ error: "machine_too_big", machine: "default" });
+    expect((await start("huge")).status).toBe(400);
+    const smaller = await start("small");
+    expect(smaller.status, await smaller.clone().text()).toBe(200);
+    expect(await smaller.json()).toMatchObject({ machine: "small" });
+  });
+
+  it("caps a delegate that omits its size at the parent's size when the account default is larger", async () => {
+    const u: TestUser = { ...newUser("dg-cap"), orgId: "org1" };
+    const { spaceId } = await enableCloud(u);
+    const setDefault = await call("PUT", `/cloud/${u.orgId}/machine`, userBearer(u), { machine: "large" });
+    expect(setDefault.status, await setDefault.clone().text()).toBe(200);
+
+    // Start the parent chat explicitly on a smaller machine than the account default.
+    const parentChatId = `parent-${rand()}`;
+    const createdParent = await call("POST", `/cloud/${u.orgId}/sessions`, userBearer(u), {
+      chatId: parentChatId,
+      spaceId,
+      repo: { fullName: "acme/app", cloneUrl: "https://github.com/acme/app.git", defaultBranch: "main" },
+      machine: "small"
+    });
+    expect(createdParent.status, await createdParent.clone().text()).toBe(200);
+    const { deviceId: parentDeviceId } = (await createdParent.json()) as { deviceId: string };
+    const parentKey = await runnerKey();
+    expect((await enroll(u, parentDeviceId, await enrollCodeFor(parentDeviceId), parentKey.publicKey)).status).toBe(200);
+    await waitForSession(u, parentChatId, "ready");
+    const parentBearer = `Bearer ${await runnerToken(u, parentDeviceId, parentKey)}`;
+
+    // Omit `machine` when starting a delegate: must be capped at the parent's "small", not account default "large".
+    const childChatId = `child-${rand()}`;
+    const started = await call("POST", `/cloud/${u.orgId}/sessions`, parentBearer, {
+      chatId: childChatId,
+      parentChatId,
+      config: { harness: "codex" }
+    });
+    expect(started.status, await started.clone().text()).toBe(200);
+    expect(await started.json()).toMatchObject({ machine: "small" });
+    expect(await session(u, childChatId)).toMatchObject({ machine: "small" });
+  });
+
   it("can wake its delegate, but never chooses the size it wakes on", async () => {
     const u: TestUser = { ...newUser("dg"), orgId: "org1" };
     const main = await readySession(u);
@@ -42,6 +91,55 @@ describe("a machine and machine sizes", () => {
     const sized = await call("POST", `/cloud/${u.orgId}/sessions/${child.chatId}/wake`, bearer, { machine: "xlarge" });
     expect(sized.status).toBe(403);
     expect((await call("POST", `/cloud/${u.orgId}/sessions/${child.chatId}/wake`, bearer, {})).status).toBe(200);
+  });
+
+  it("allows an idempotent retry of an existing delegate after the parent shrinks, while capping new delegates", async () => {
+    const u: TestUser = { ...newUser("dg-retry"), orgId: "org1" };
+    const main = await readySession(u);
+    const bearer = `Bearer ${await runnerToken(u, main.deviceId, main.key)}`;
+    const childChatId = `child-${rand()}`;
+    const first = await call("POST", `/cloud/${u.orgId}/sessions`, bearer, {
+      chatId: childChatId,
+      parentChatId: main.chatId,
+      machine: "default",
+      config: { harness: "codex" }
+    });
+    expect(first.status, await first.clone().text()).toBe(200);
+    const firstBody = (await first.json()) as { deviceId: string; machine: string };
+    expect(firstBody.machine).toBe("default");
+
+    // Sleep the parent and wake it on a smaller machine ("small").
+    const slept = await call("POST", `/cloud/${u.orgId}/sessions/${main.chatId}/sleep`, userBearer(u), {});
+    expect(slept.status, await slept.clone().text()).toBe(200);
+    await waitForSession(u, main.chatId, "sleeping");
+    const resized = await call("POST", `/cloud/${u.orgId}/sessions/${main.chatId}/wake`, userBearer(u), {
+      machine: "small"
+    });
+    expect(resized.status, await resized.clone().text()).toBe(200);
+    await expect.poll(async () => (await session(u, main.chatId))?.machine).toBe("small");
+    const refreshedBearer = `Bearer ${await runnerToken(u, main.deviceId, main.key)}`;
+    await waitForSession(u, main.chatId, "ready");
+    expect(await session(u, main.chatId)).toMatchObject({ machine: "small" });
+
+    // Repeating the same child creation request with the original machine size succeeds idempotently.
+    const retry = await call("POST", `/cloud/${u.orgId}/sessions`, refreshedBearer, {
+      chatId: childChatId,
+      parentChatId: main.chatId,
+      machine: "default",
+      config: { harness: "codex" }
+    });
+    expect(retry.status, await retry.clone().text()).toBe(200);
+    expect(await retry.json()).toMatchObject({ deviceId: firstBody.deviceId, machine: "default" });
+
+    // A brand-new delegate requesting the larger size is still rejected against the shrunk parent.
+    const newer = await call("POST", `/cloud/${u.orgId}/sessions`, refreshedBearer, {
+      chatId: `child-${rand()}`,
+      parentChatId: main.chatId,
+      machine: "default",
+      config: { harness: "codex" }
+    });
+    expect(newer.status).toBe(403);
+    expect(await newer.json()).toMatchObject({ error: "machine_too_big", machine: "small" });
   });
 });
 let clock = 0;

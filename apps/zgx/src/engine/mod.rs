@@ -161,6 +161,10 @@ impl Engine {
         self.config.as_ref().ok().map(|c| c.data_dir.clone())
     }
 
+    pub fn can_spawn(&self) -> bool {
+        self.tasks.borrow().is_some()
+    }
+
     pub fn spawn(&self, work: impl std::future::Future<Output = ()> + 'static) {
         if let Some(tasks) = &*self.tasks.borrow() {
             tasks.spawn(work);

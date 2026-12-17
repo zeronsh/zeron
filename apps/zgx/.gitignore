@@ -3,3 +3,5 @@ ui/.zgx/
 **/.zgx/
 **/locales/.lock
 /tools/i18n-work/
+# Python bytecode from the i18n tools.
+/tools/**/__pycache__/

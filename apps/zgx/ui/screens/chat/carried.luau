@@ -16,6 +16,10 @@ export type Pack = {
 	picks: { { [string]: any } },
 	comments: { Comments.Comment },
 	chats: { { name: string, chat: string, mark: string? } },
+	-- Control room references (ds/orch_ref) dropped on Capture's composer:
+	-- never in the words nor attached, each its page's to send (a dump's
+	-- `refs`).
+	refs: { any },
 }
 
 M.CHATS_HEADER = "Chats attached:"
@@ -55,7 +59,7 @@ function M.mention_name(item: any): string?
 end
 
 function M.pack(chips: { any }, typed: string, text: string): Pack
-	local p: Pack = { typed = typed, attachments = {}, quotes = {}, picks = {}, comments = {}, chats = {} }
+	local p: Pack = { typed = typed, attachments = {}, quotes = {}, picks = {}, comments = {}, chats = {}, refs = {} }
 	for _, item in chips do
 		if item.kind == "comment" then
 			table.insert(p.comments, { file = item.file, line = item.line, body = item.body, to = item.to, side = item.side, snippet = item.snippet })
@@ -68,6 +72,8 @@ function M.pack(chips: { any }, typed: string, text: string): Pack
 			table.insert(p.picks, item)
 		elseif item.kind == "text" and item.text then
 			p.typed = p.typed .. "\n\n" .. item.text
+		elseif item.kind == "ref" and item.ref then
+			table.insert(p.refs, item.ref)
 		elseif item.kind == "chat" and item.chat then
 			table.insert(p.chats, { name = item.name, chat = item.chat, mark = item.mark })
 			if p.typed == "" and text ~= "" then

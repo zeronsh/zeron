@@ -22,6 +22,9 @@ export type Item = {
 	failed: string?,
 	source: { kind: string, url: string?, ref: string? }?,
 	update: { version: string, added: { string }, removed: { string }, refused: string? }?,
+	-- "account": one switch for every device (absent: this device's own).
+	scope: string?,
+	default_off: boolean?,
 }
 export type Now = {
 	state: string,
@@ -70,6 +73,11 @@ function M.review(id: string, device: string?, device_name: string?)
 	else
 		ui.invoke("plugins.review", id)
 	end
+end
+
+-- Whether its switch is the account's, never a device's.
+function M.account(p: Item): boolean
+	return p.scope == "account"
 end
 
 function M.set_off(id: string, off: boolean, device: string?): any
