@@ -12,7 +12,9 @@ pub(super) fn effort(level: Option<ReasoningLevel>) -> Option<&'static str> {
         ReasoningLevel::XHigh => "xhigh",
         ReasoningLevel::Max => "max",
         ReasoningLevel::Ultra => "ultra",
-        ReasoningLevel::Ultracode | ReasoningLevel::Ultrathink => return None,
+        ReasoningLevel::Persistent | ReasoningLevel::Ultracode | ReasoningLevel::Ultrathink => {
+            return None;
+        }
     })
 }
 
@@ -126,6 +128,7 @@ mod tests {
         for tier in ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
             assert_eq!(effort(level(tier)), Some(tier));
         }
+        assert_eq!(effort(Some(ReasoningLevel::Persistent)), None);
         assert_eq!(effort(Some(ReasoningLevel::Ultrathink)), None);
         assert_eq!(effort(None), None);
     }

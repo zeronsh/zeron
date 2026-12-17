@@ -461,9 +461,7 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
             .map(str::to_owned)
     });
     let model = config.and_then(|c| c.model.clone());
-    let reasoning = config
-        .and_then(|c| c.reasoning)
-        .and_then(|r| serde_json::to_value(r).ok()?.as_str().map(str::to_owned));
+    let reasoning = config.and_then(|c| c.reasoning_wire());
     let title = chat
         .title
         .as_deref()
@@ -886,6 +884,77 @@ mod tests {
         assert_eq!(devices, ["mac"]);
         let machine = snapshot.device("cloud-s1").expect("a Cloud machine is still found by id");
         assert_eq!(machine.capabilities, ["cloud-session"]);
+    }
+
+    #[test]
+    fn rows_show_the_chats_own_model_and_level_even_ones_this_build_does_not_know() {
+        let now = chrono::Utc::now();
+        let chat = |id: &str, reasoning: &str| -> zeron_proto::Chat {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "deviceId": "mac", "title": id, "archived": false, "createdAt": now,
+                "config": { "harness": "codex", "model": "gpt-6.3-astra", "reasoning": reasoning, "sandbox": "workspace-write" },
+            }))
+            .unwrap()
+        };
+        let state = WorkspaceState {
+            chats: vec![
+                chat("persistent", "persistent"),
+                chat("future", "hyperfocus"),
+            ],
+            devices: Vec::new(),
+            sessions: Vec::new(),
+            spaces: Vec::new(),
+        };
+        let snapshot = super::derive(
+            &state,
+            None,
+            &DeriveContext {
+                self_device_id: "phone",
+                now,
+                presence: &HashMap::new(),
+                change_requests: &[],
+                send_states: &HashMap::new(),
+                synced: true,
+                previous: None,
+            },
+        );
+        for (id, level) in [("persistent", "persistent"), ("future", "hyperfocus")] {
+            let row = snapshot.session(id).unwrap();
+            assert_eq!(row.harness.as_deref(), Some("codex"), "{id}");
+            assert_eq!(row.model.as_deref(), Some("gpt-6.3-astra"), "{id}");
+            assert_eq!(row.reasoning.as_deref(), Some(level), "{id}");
+        }
+        assert_eq!(crate::catalog::reasoning_label("hyperfocus"), "Hyperfocus");
+
+        let nova: zeron_proto::Chat = serde_json::from_value(serde_json::json!({
+            "id": "nova", "deviceId": "mac", "title": "nova", "archived": false, "createdAt": now,
+            "config": { "harness": "nova-code", "model": "nova-2", "reasoning": "high", "sandbox": "network-jail" },
+        }))
+        .unwrap();
+        let state = WorkspaceState {
+            chats: vec![nova],
+            devices: Vec::new(),
+            sessions: Vec::new(),
+            spaces: Vec::new(),
+        };
+        let snapshot = super::derive(
+            &state,
+            None,
+            &DeriveContext {
+                self_device_id: "phone",
+                now,
+                presence: &HashMap::new(),
+                change_requests: &[],
+                send_states: &HashMap::new(),
+                synced: true,
+                previous: None,
+            },
+        );
+        let row = snapshot.session("nova").unwrap();
+        assert_eq!(row.harness.as_deref(), Some("nova-code"));
+        assert_eq!(row.harness_label.as_deref(), Some("nova-code"));
+        assert_eq!(row.model.as_deref(), Some("nova-2"));
+        assert_eq!(row.reasoning.as_deref(), Some("high"));
     }
 
     #[test]

@@ -6630,13 +6630,19 @@ impl DocHost {
                     );
                 }
                 let harness = self.harness_for_request(chat_id, &request);
+                let chat_config = self.workspace().and_then(|ws| ws.chat_config(chat_id));
+                if let Some(config) = &chat_config {
+                    request.inherit_chat_config(harness, config);
+                }
                 if let Some(ws) = self.workspace()
-                    && ws.chat_config(chat_id).is_none()
+                    && chat_config.is_none()
                 {
                     let config = zeron_proto::ChatConfig {
                         harness,
                         model: request.model.clone(),
                         reasoning: request.reasoning,
+                        unrecognized_reasoning: None,
+                        unrecognized_sandbox: None,
                         model_options: request.model_options.clone(),
                         sandbox: request.sandbox,
                         access: request.access,

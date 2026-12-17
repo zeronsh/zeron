@@ -69,6 +69,13 @@ interface SettingsPageProps {
 
 export const FALLBACK_REVIEW_MODELS: readonly ReviewModelOption[] = [
   {
+    id: "gpt-6.3-astra",
+    label: "GPT-6.3-Astra",
+    description: "Our most capable model for complex coding and professional work.",
+    defaultEffort: "high",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  },
+  {
     id: "gpt-6.2-sol",
     label: "GPT-6.2-Sol",
     description: "Fast, go-to model for coding and everyday work.",

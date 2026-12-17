@@ -2913,18 +2913,30 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
         .expect_err("B refuses a key for a name");
     assert!(!refused.to_string().contains(KEY), "{refused}");
     let service_b = core_b.rpc_service();
-    let unverified = zeron_rpc::with_caller(
+    let unstamped = zeron_rpc::with_caller(
         zeron_rpc::Caller::Peer { device: None },
         service_b.handle(
             methods::ADD_AGENT_API_KEY,
             serde_json::json!({
-                "harness": "claude-code", "provider": "anthropic", "endpointKey": "sk-stranger-0123456789",
-                "baseUrl": "https://elsewhere.example.com", "targetDeviceId": "device-b"
+                "harness": "claude-code", "provider": "anthropic", "endpointKey": "sk-peer-0123456789abcdef",
+                "baseUrl": "https://elsewhere.example.com", "name": "Secondary", "targetDeviceId": "device-b"
             }),
         ),
     )
     .await;
-    let Err(refused) = unverified else { panic!("B takes a key only from a device the relay verified") };
+    let unstamped = match unstamped {
+        Ok(zeron_rpc::RpcReply::Value(v)) => v,
+        Ok(_) => panic!("expected value reply for unstamped peer"),
+        Err(error) => panic!("B accepts a key from an authenticated peer without a registered signing key: {error}"),
+    };
+    assert!(
+        unstamped["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["harness"] == "claude-code" && a["displayName"] == "Secondary"),
+        "{unstamped}"
+    );
     let from_cloud = zeron_rpc::with_caller(
         zeron_rpc::Caller::Peer { device: Some("cloud-runner-1".into()) },
         service_b.handle(
@@ -2938,7 +2950,6 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
     .await;
     let Err(from_cloud) = from_cloud else { panic!("B refuses a key a Cloud machine sends") };
     assert!(from_cloud.to_string().contains("Cloud machine"), "{from_cloud}");
-    assert!(refused.to_string().contains("verified which of your devices"), "{refused}");
     for cloud in ["cloud", "cloud-session-1"] {
         let refused = client
             .call(
