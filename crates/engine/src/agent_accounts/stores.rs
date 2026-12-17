@@ -1011,6 +1011,52 @@ impl AgentAccounts {
         (slots, active)
     }
 
+    /// OMP's own credential pool, read without its secrets. An enabled credential is active.
+    pub(super) fn omp_slots(&self) -> rusqlite::Result<(Vec<Slot>, HashSet<String>)> {
+        let mut slots = Vec::new();
+        let mut active = HashSet::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for row in zeron_harness::omp::credentials(&self.inner.config.omp_agent_dir)? {
+            let account_key = format!("{}:{}", row.provider, row.id);
+            let n = seen.entry(row.provider.clone()).or_default();
+            *n += 1;
+            if row.disabled_cause.is_none() {
+                active.insert(account_key.clone());
+            }
+            let label = zeron_proto::providers::account_group_label(HarnessId::Omp, &row.provider);
+            let email = row
+                .identity_key
+                .as_deref()
+                .and_then(|key| key.split('|').find_map(|part| part.strip_prefix("email:")))
+                .filter(|email| !email.is_empty())
+                .map_or_else(|| format!("{label} #{n}"), str::to_string);
+            slots.push(Slot {
+                id: slot_id_for(HarnessId::Omp, &account_key),
+                harness: HarnessId::Omp,
+                account_key,
+                profile: SlotProfile {
+                    email,
+                    display_name: None,
+                    organization: None,
+                    plan: row.api_key.then(|| "API key".to_string()),
+                    auth_kind: if row.api_key {
+                        AgentAuthKind::ApiKey
+                    } else {
+                        AgentAuthKind::Oauth
+                    },
+                },
+                credentials: serde_json::json!({ "id": row.id, "disabledCause": row.disabled_cause }),
+                claude_config: None,
+                saved_at: 0,
+                created_at: None,
+                store_key: Some(row.provider),
+                credentials_verified: false,
+                source_fingerprint: None,
+            });
+        }
+        Ok((slots, active))
+    }
+
     pub(super) fn login_home(&self, login_id: &str) -> Result<PathBuf, EngineError> {
         let home = self
             .inner

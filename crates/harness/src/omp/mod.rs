@@ -100,7 +100,7 @@ impl OmpHarness {
             HarnessError::NotInstalled("Oh My Pi CLI: install omp or set OMP_EXECUTABLE".into())
         })
     }
-    fn agent_dir(&self) -> PathBuf {
+    pub fn agent_dir(&self) -> PathBuf {
         sessions::agent_dir(self.agent_dir.clone())
     }
     fn spawn(
@@ -190,6 +190,42 @@ async fn handshake(process: &mut Process, backlog: &mut Vec<Value>) -> Result<us
         .map_or(INPUT_LIMIT, |limit| {
             usize::try_from(limit).unwrap_or(usize::MAX)
         }))
+}
+/// One row of OMP's credential pool; never carries the secret `data` column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmpCredential {
+    pub id: i64,
+    pub provider: String,
+    pub api_key: bool,
+    pub identity_key: Option<String>,
+    pub disabled_cause: Option<String>,
+}
+/// Reads OMP's credential pool from `<agent>/agent.db`, read-only. No database: an empty pool.
+pub fn credentials(agent: &Path) -> rusqlite::Result<Vec<OmpCredential>> {
+    use rusqlite::{Connection, OpenFlags};
+    let path = agent.join("agent.db");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    let mut query = db.prepare(
+        "SELECT id, provider, credential_type, identity_key, disabled_cause \
+         FROM auth_credentials WHERE provider NOT LIKE 'mcp_oauth:%' ORDER BY provider, id",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok(OmpCredential {
+            id: row.get(0)?,
+            provider: row.get(1)?,
+            api_key: row.get::<_, String>(2)? == "api_key",
+            identity_key: row.get(3)?,
+            disabled_cause: row.get(4)?,
+        })
+    })?;
+    rows.collect()
 }
 fn credential_providers(agent: &Path) -> String {
     use rusqlite::{Connection, OpenFlags};

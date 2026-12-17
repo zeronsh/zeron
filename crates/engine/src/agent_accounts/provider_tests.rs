@@ -1910,6 +1910,97 @@ async fn hermes_lists_its_own_pool_read_only() {
     assert!(accounts.read_slots(HarnessId::Hermes).is_empty());
 }
 
+fn omp_db(dir: &Path, rows: &[(&str, &str, Option<&str>, Option<&str>)]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let file = dir.join("agent.db");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch(
+        "CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, \
+         credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT DEFAULT NULL, \
+         identity_key TEXT DEFAULT NULL, created_at INTEGER, updated_at INTEGER, salt TEXT)",
+    )
+    .unwrap();
+    for (provider, kind, identity, disabled) in rows {
+        db.execute(
+            "INSERT INTO auth_credentials (provider, credential_type, data, identity_key, disabled_cause) \
+             VALUES (?1, ?2, '{\"access\":\"omp-secret\"}', ?3, ?4)",
+            rusqlite::params![provider, kind, identity, disabled],
+        )
+        .unwrap();
+    }
+    file
+}
+
+#[tokio::test]
+async fn omp_lists_its_own_pool_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), ProbeEndpoints::default());
+    assert!(rows(&accounts.list(false).await.unwrap(), HarnessId::Omp).is_empty());
+    let file = omp_db(
+        &config.omp_agent_dir,
+        &[
+            (
+                "anthropic",
+                "oauth",
+                Some("email:a@example.com|org:o1"),
+                None,
+            ),
+            (
+                "anthropic",
+                "oauth",
+                Some("email:b@example.com|org:o2"),
+                Some("disabled to preserve prompt-cache affinity"),
+            ),
+            ("zai", "oauth", Some("account:z1"), None),
+            ("openrouter", "api_key", None, None),
+            (
+                "mcp_oauth:profile:default:https://mcp.example",
+                "oauth",
+                None,
+                None,
+            ),
+        ],
+    );
+    let before = std::fs::read(&file).unwrap();
+    let snapshot = accounts.list(true).await.unwrap();
+    assert!(
+        snapshot
+            .warnings
+            .iter()
+            .all(|w| w.harness != HarnessId::Omp)
+    );
+    let omp = rows(&snapshot, HarnessId::Omp);
+    let emails: Vec<_> = omp.iter().map(|a| a.email.clone().unwrap()).collect();
+    assert_eq!(
+        emails,
+        ["a@example.com", "b@example.com", "OpenRouter #1", "Z.ai #1"]
+    );
+    let groups: Vec<_> = omp.iter().map(|a| a.provider.clone().unwrap()).collect();
+    assert_eq!(groups, ["anthropic", "anthropic", "openrouter", "zai"]);
+    assert!(omp[0].active && !omp[1].active && omp[2].active && omp[3].active);
+    assert_eq!(
+        omp[1].usage_error.as_deref(),
+        Some("Oh My Pi: disabled to preserve prompt-cache affinity")
+    );
+    assert_eq!(omp[2].auth_kind, Some(AgentAuthKind::ApiKey));
+    assert!(omp.iter().all(|a| !a.switchable && a.saved_at.is_none()));
+    assert!(!format!("{snapshot:?}").contains("omp-secret"));
+    assert!(accounts.activate(HarnessId::Omp, &omp[1].id).await.is_err());
+    assert!(accounts.forget(HarnessId::Omp, &omp[0].id).await.is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(accounts.read_slots(HarnessId::Omp).is_empty());
+
+    std::fs::write(&file, "not a database").unwrap();
+    let snapshot = accounts.list(false).await.unwrap();
+    assert!(rows(&snapshot, HarnessId::Omp).is_empty());
+    assert!(
+        snapshot
+            .warnings
+            .iter()
+            .any(|w| w.harness == HarnessId::Omp)
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn hermes_add_account_runs_hermes_auth_add_and_relays_the_device_code() {
