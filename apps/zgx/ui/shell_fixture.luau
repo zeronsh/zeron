@@ -98,6 +98,14 @@ end
 tapi.view = function(props: any): Node
 	return ui.column { grow = 1, label = "Terminal", ui.text { `terminal {props.label}`, literal = true } }
 end
+local files_handled = ui.state("fixture_show_files_handled", nil :: boolean?)
+ui.command {
+	id = "fixture.show_files",
+	title = "Show Files",
+	run = function()
+		files_handled:set(require("@app/screens/panel").show_files())
+	end,
+}
 require("./settings_stub")
 
 local stub_actions = actions :: any

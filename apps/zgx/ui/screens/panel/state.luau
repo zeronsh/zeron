@@ -157,18 +157,21 @@ function M.open(key: string, kind: Kind, extra: { [string]: any }?): string
 	return id
 end
 
-function M.activate(key: string, id: string?)
-	local s = copy(peek(key))
-	if s.active == id then
-		M.want_keys(key, id)
-		return
+function M.activate(key: string, id: string?, keys: boolean?)
+	if keys == false and id then
+		wanted[`{key}\0{id}`] = nil
 	end
-	s.active = id
-	visit(s, id)
-	ui.batch(function()
-		write(key, s)
-	end)
-	M.want_keys(key, id)
+	local s = copy(peek(key))
+	if s.active ~= id then
+		s.active = id
+		visit(s, id)
+		ui.batch(function()
+			write(key, s)
+		end)
+	end
+	if keys ~= false then
+		M.want_keys(key, id)
+	end
 end
 
 function M.find(key: string, id: string): Tab?
