@@ -1037,7 +1037,7 @@ impl AgentAccounts {
                     email,
                     display_name: None,
                     organization: None,
-                    plan: row.api_key.then(|| "API key".to_string()),
+                    plan: Some(if row.api_key { "API key".to_string() } else { label }),
                     auth_kind: if row.api_key {
                         AgentAuthKind::ApiKey
                     } else {

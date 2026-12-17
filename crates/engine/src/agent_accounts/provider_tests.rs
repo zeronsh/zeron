@@ -1977,6 +1977,8 @@ async fn omp_lists_its_own_pool_read_only() {
     );
     let groups: Vec<_> = omp.iter().map(|a| a.provider.clone().unwrap()).collect();
     assert_eq!(groups, ["anthropic", "anthropic", "openrouter", "zai"]);
+    let plans: Vec<_> = omp.iter().map(|a| a.plan_label.clone().unwrap()).collect();
+    assert_eq!(plans, ["Anthropic", "Anthropic", "API key", "Z.ai"]);
     assert!(omp[0].active && !omp[1].active && omp[2].active && omp[3].active);
     assert_eq!(
         omp[1].usage_error.as_deref(),
