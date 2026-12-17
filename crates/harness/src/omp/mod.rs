@@ -191,7 +191,6 @@ async fn handshake(process: &mut Process, backlog: &mut Vec<Value>) -> Result<us
             usize::try_from(limit).unwrap_or(usize::MAX)
         }))
 }
-/// One row of OMP's credential pool; never carries the secret `data` column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmpCredential {
     pub id: i64,
@@ -200,7 +199,6 @@ pub struct OmpCredential {
     pub identity_key: Option<String>,
     pub disabled_cause: Option<String>,
 }
-/// Reads OMP's credential pool from `<agent>/agent.db`, read-only. No database: an empty pool.
 pub fn credentials(agent: &Path) -> rusqlite::Result<Vec<OmpCredential>> {
     use rusqlite::{Connection, OpenFlags};
     let path = agent.join("agent.db");

@@ -82,7 +82,6 @@ pub fn login_options(harness: HarnessId) -> Vec<LoginOption> {
             option("nous", "Nous Portal"),
             option("xai-oauth", "xAI"),
         ],
-        // shortcut: Zeron can't start an Oh My Pi sign-in yet (zeronsh/zeron#1874), so none is offered.
         HarnessId::Omp => Vec::new(),
         _ => vec![LoginOption {
             provider: None,

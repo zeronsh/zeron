@@ -980,7 +980,6 @@ impl AgentAccounts {
                 }
             }
         }
-        // shortcut: no usage probe for Oh My Pi yet (zeronsh/zeron#1874), so it joins after the refresh.
         providers.push((HarnessId::Omp, omp));
         let now = now_ms();
         let usage = lock(&self.inner.usage).clone();

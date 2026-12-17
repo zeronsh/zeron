@@ -1011,7 +1011,6 @@ impl AgentAccounts {
         (slots, active)
     }
 
-    /// OMP's own credential pool, read without its secrets. An enabled credential is active.
     pub(super) fn omp_slots(&self) -> rusqlite::Result<(Vec<Slot>, HashSet<String>)> {
         let mut slots = Vec::new();
         let mut active = HashSet::new();
