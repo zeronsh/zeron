@@ -403,8 +403,18 @@ test("a split with more panes shown: the sidebar steps aside for room, and isn't
 	expect(app:has("#split-pane-a3")).to_be(true)
 end)
 
+test("a pane's footer names no access before its chat's record does, then the record's", function()
+	local app = split(1400, row({ "a1", "a2" }))
+	expect(app:tree('#split-pane-a2 >> role:button "Access"')).never.to_contain("Full access")
+	app:set_state("fixture.chats", { a2 = { session = { id = "a2", state = "ready", harness = "claude-code", access = "edits", device = "d", running = false } } })
+	app:frames(120)
+	expect(app:tree('#split-pane-a2 >> role:button "Access"')).to_contain("Auto-accept edits")
+end)
+
 test("a pane's footer with no project keeps Full access while it fits", function()
 	local app = split(1150, row({ "a1", "a2" }))
+	app:set_state("fixture.chats", { a2 = { session = { id = "a2", state = "ready", harness = "claude-code", access = "full", device = "d", running = false } } })
+	app:frames(120)
 	expect(app:tree('#split-pane-a2 >> role:button "Access"')).to_contain("Full access")
 	local _, access = box(app, '#split-pane-a2 >> role:button "Access"')
 	expect(access > 24).to_be(true)
