@@ -376,7 +376,13 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
     assert!(app.wait_until(|_| runs(&heard).iter().any(|r| ran(r, &["pullRequests(headRefName", "fix/build"]))), "{:?}", runs(&heard));
     assert!(!app.target(".github-pr-badge").is_ok());
     github.borrow_mut()["branches"]["fix/build"] = branch_pr(1264, "OPEN", json!({}));
-    assert!(refresh_until(&mut app, |app| app.target("#shell-sidebar >> .session-row >> .github-pr-badge").is_ok()), "{}", app.tree());
+    let badge = "#shell-sidebar >> .session-row >> .github-pr-badge";
+    assert!(refresh_until(&mut app, |app| app.target(badge).is_ok()), "{}", app.tree());
+    let show_pr = "screens/shell/sidebar.luau::shell_sidebar_show_pr";
+    app.host.set_state(show_pr, zgx_script::Value::Bool(false)).unwrap();
+    assert!(app.wait_until(|app| app.find(badge).is_none()), "{}", app.tree());
+    app.host.set_state(show_pr, zgx_script::Value::Bool(true)).unwrap();
+    assert!(app.wait_until(|app| app.target(badge).is_ok()), "{}", app.tree());
     assert!(app.tree().contains("\"1264\""), "{}", app.tree());
     app.hover(".github-pr-badge");
     assert!(app.wait_until(|app| app.find(".session-card >> .github-pr-card-row").is_some()), "no pull request in the session card: {}", app.tree());
