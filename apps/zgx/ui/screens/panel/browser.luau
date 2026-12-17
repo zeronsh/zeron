@@ -101,7 +101,7 @@ ui.command {
 	id = "panel.focus_address",
 	title = ui.t("panel.browser.command.open_location"):get(),
 	menu = "View",
-	key = key_of("panel.focus_address", "cmd+l") :: any,
+	key = key_of("panel.focus_address", "") :: any,
 	run = function(): boolean
 		if CommandPalette.type_path() then
 			return true
@@ -156,12 +156,16 @@ end
 local finding = ui.state("panel_browser_finding", {} :: { [string]: boolean })
 local find_focus = ui.state("panel_browser_find_focus", 0)
 
-function M.has_keyboard(tab: Tab): boolean
+function M.page_has_keyboard(tab: Tab): boolean
 	local web = webs[tab.id]
 	local ok, focused = pcall(function(): any
 		return if web then web.focused else false
 	end)
-	return (ok and focused == true) or finding:peek()[tab.id] == true
+	return ok and focused == true
+end
+
+function M.has_keyboard(tab: Tab): boolean
+	return M.page_has_keyboard(tab) or finding:peek()[tab.id] == true
 end
 
 function M.open_find(tab: Tab)
@@ -169,6 +173,14 @@ function M.open_find(tab: Tab)
 		finding:set_key(tab.id, true)
 	end
 	find_focus:add(1)
+end
+
+function M.focus_address(tab: Tab): boolean
+	if showing and showing.id == tab.id then
+		showing.focus_address()
+		return true
+	end
+	return false
 end
 
 function M.open_settings(page: string?)

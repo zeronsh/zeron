@@ -21,7 +21,7 @@ export type Palette = {
 	ansi: { string }?,
 }
 
-export type Family = { name: string?, dark: Palette?, light: Palette? }
+export type Family = { name: string?, dark: Palette?, light: Palette?, tokens: { [string]: any }? }
 export type Slots = { dark: Palette?, light: Palette? }
 
 export type Fix = { role: string, from: string, to: string, min: number }
@@ -365,27 +365,74 @@ function M.slots(own: Family?): Slots
 	return out :: any
 end
 
-local function signature(p: Palette?): string
+local function signature(p: { [string]: any }?): string
 	if not p then
 		return ""
 	end
 	local parts = {}
 	for k, v in p :: any do
-		table.insert(parts, `{k}={if type(v) == "table" then table.concat(v, ",") else tostring(v)}`)
+		local said = tostring(v)
+		if type(v) == "table" then
+			local items = {}
+			for _, x in v do
+				table.insert(items, tostring(x))
+			end
+			said = table.concat(items, ",")
+		end
+		table.insert(parts, `{k}={said}`)
 	end
 	table.sort(parts)
 	return table.concat(parts, ";")
 end
 
+local SHADOW = { x = true, y = true, blur = true, spread = true, color = true }
+
+local function group(v: any): boolean
+	if type(v) ~= "table" or next(v) == nil or v[1] ~= nil then
+		return false
+	end
+	if v.x == nil and v.y == nil then
+		return true
+	end
+	for k in v do
+		if not SHADOW[k] then
+			return true
+		end
+	end
+	return false
+end
+
+local function flatten(into: { [string]: any }, prefix: string, tokens: { [any]: any })
+	for k, v in tokens do
+		if type(k) == "string" then
+			local name = if prefix == "" then k else `{prefix}.{k}`
+			if group(v) then
+				flatten(into, name, v)
+			else
+				into[name] = v
+			end
+		end
+	end
+end
+
+function M.template_tokens(own: any): { [string]: any }?
+	if type(own) ~= "table" or type(own.tokens) ~= "table" then
+		return nil
+	end
+	local out: { [string]: any } = {}
+	flatten(out, "", own.tokens)
+	return if next(out) ~= nil then out else nil
+end
+
 local worn: { [string]: string } = {}
 
-function M.wear(slots: Slots?): { dark: string, light: string }
+function M.wear(slots: Slots?, extra: { [string]: any }?): { dark: string, light: string }
 	for _, kind: any in { "dark", "light" } do
 		local p = if slots then (slots :: any)[kind] :: Palette? else nil
 		if slots and p == nil then
 			p = M.find(`zeron-{kind}`)
 		end
-		local said = signature(p)
+		local said = `{signature(p)}|{signature(extra)}`
 		if worn[kind] ~= said then
 			worn[kind] = said
 			local tokens = nil
@@ -394,12 +441,25 @@ function M.wear(slots: Slots?): { dark: string, light: string }
 				own.kind = kind
 				tokens = M.tokens(own)
 			end
-			ui.theme.register {
+			local spec = {
 				name = (M.scheme :: any)[kind],
 				type = kind,
 				extends = `zeron-{kind}`,
 				tokens = tokens,
 			}
+			if extra then
+				local merged = if tokens then table.clone(tokens) else {}
+				for k, v in extra do
+					merged[k] = v
+				end
+				local with = table.clone(spec)
+				with.tokens = merged
+				if not pcall(ui.theme.register, with) then
+					ui.theme.register(spec)
+				end
+			else
+				ui.theme.register(spec)
+			end
 		end
 	end
 	return { dark = M.scheme.dark, light = M.scheme.light }
