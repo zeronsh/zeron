@@ -241,7 +241,7 @@ pub fn expose_surface(host: &ScriptHost) {
         host.expose_shared(*key, Some(Capability::Named((*capability).into())));
     }
     for (name, capability) in grants::ACTIONS {
-        host.expose_action(*name, Some(Capability::Named((*capability).into())));
+        host.expose_action(*name, capability.map(|c| Capability::Named(c.into())));
     }
 }
 

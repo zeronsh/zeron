@@ -183,7 +183,11 @@ M.Diagram = ui.component(function(props: Props): Node
 	local function open()
 		local d = drawn()
 		if d then
-			Lightbox.open({ { src = d.plate, path = d.plate, svg = d.plate_svg, name = locale.s("ds.mermaid.name") } }, 1, group)
+			local ok, dir = pcall(function(): string?
+				return ui.shared("mermaid.cache_dir", nil :: string?):peek()
+			end)
+			local path = if ok and dir then dir .. d.plate else nil
+			Lightbox.open({ { src = path or "", path = path, svg = d.plate_svg, w = d.w, h = d.h, name = locale.s("ds.mermaid.name") } }, 1, group)
 		end
 	end
 	local function thumb(p: { [any]: any }): { [any]: any }
