@@ -197,22 +197,27 @@ pub struct OmpCredential {
     pub provider: String,
     pub api_key: bool,
     pub identity_key: Option<String>,
-    pub disabled_cause: Option<String>,
+    pub disabled: bool,
 }
-pub fn credentials(agent: &Path) -> rusqlite::Result<Vec<OmpCredential>> {
+fn open_credentials(agent: &Path) -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::{Connection, OpenFlags};
-    let path = agent.join("agent.db");
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
     let db = Connection::open_with_flags(
-        path,
+        agent.join("agent.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.busy_timeout(Duration::from_millis(250))?;
+    Ok(db)
+}
+pub fn credentials(agent: &Path) -> rusqlite::Result<Vec<OmpCredential>> {
+    if !agent.join("agent.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = open_credentials(agent)?;
     let mut query = db.prepare(
-        "SELECT id, provider, credential_type, identity_key, disabled_cause \
-         FROM auth_credentials WHERE provider NOT LIKE 'mcp_oauth:%' ORDER BY provider, id",
+        "SELECT id, provider, credential_type, identity_key, disabled_cause IS NOT NULL \
+         FROM auth_credentials WHERE provider NOT LIKE 'mcp_oauth:%' \
+         AND (disabled_cause IS NULL OR (disabled_cause NOT LIKE 'deleted by user%' \
+         AND disabled_cause NOT LIKE 'replaced by%')) ORDER BY provider, id",
     )?;
     let rows = query.query_map([], |row| {
         Ok(OmpCredential {
@@ -220,19 +225,14 @@ pub fn credentials(agent: &Path) -> rusqlite::Result<Vec<OmpCredential>> {
             provider: row.get(1)?,
             api_key: row.get::<_, String>(2)? == "api_key",
             identity_key: row.get(3)?,
-            disabled_cause: row.get(4)?,
+            disabled: row.get(4)?,
         })
     })?;
     rows.collect()
 }
 fn credential_providers(agent: &Path) -> String {
-    use rusqlite::{Connection, OpenFlags};
     let read = || -> rusqlite::Result<String> {
-        let db = Connection::open_with_flags(
-            agent.join("agent.db"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(Duration::from_millis(250))?;
+        let db = open_credentials(agent)?;
         let mut query = db.prepare(
             "SELECT provider, credential_type, identity_key, disabled_cause IS NULL, \
              CAST(CASE WHEN credential_type = 'api_key' AND json_valid(data) \

@@ -151,7 +151,7 @@ impl AgentAccountsConfig {
             opencode_auth_file: stores::default_opencode_auth_file(),
             pi_agent_dir: stores::default_pi_agent_dir(),
             hermes_home: stores::default_hermes_home(),
-            omp_agent_dir: zeron_harness::OmpHarness::new().agent_dir(),
+            omp_agent_dir: stores::default_omp_agent_dir(),
             muse_config_root: std::env::var_os("XDG_CONFIG_HOME")
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
@@ -945,20 +945,6 @@ impl AgentAccounts {
         let (hermes, hermes_active) = self.hermes_slots();
         active_keys.insert(HarnessId::Hermes, hermes_active);
         providers.push((HarnessId::Hermes, hermes));
-        let omp = match self.omp_slots() {
-            Ok((slots, active)) => {
-                active_keys.insert(HarnessId::Omp, active);
-                slots
-            }
-            Err(error) => {
-                tracing::warn!(%error, "reading Oh My Pi's credential pool failed");
-                warnings.push(AgentAccountWarning {
-                    harness: HarnessId::Omp,
-                    message: format!("Zeron couldn't read Oh My Pi's accounts ({error})."),
-                });
-                Vec::new()
-            }
-        };
         if force_usage {
             let targets: Vec<(HarnessId, &Slot, bool)> = providers
                 .iter()
@@ -980,7 +966,19 @@ impl AgentAccounts {
                 }
             }
         }
-        providers.push((HarnessId::Omp, omp));
+        match self.omp_slots() {
+            Ok((slots, active)) => {
+                active_keys.insert(HarnessId::Omp, active);
+                providers.push((HarnessId::Omp, slots));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "reading Oh My Pi's credential pool failed");
+                warnings.push(AgentAccountWarning {
+                    harness: HarnessId::Omp,
+                    message: format!("Zeron couldn't read Oh My Pi's accounts ({error})."),
+                });
+            }
+        }
         let now = now_ms();
         let usage = lock(&self.inner.usage).clone();
         let mut accounts: Vec<AgentAccount> = Vec::new();
@@ -1005,26 +1003,21 @@ impl AgentAccounts {
                     codex_reset_credits: snapshot
                         .and_then(|usage| usage.codex_reset_credits.clone()),
                     usage_fetched_at: entry.and_then(|entry| entry.fetched_at),
-                    usage_error: match slot.credentials["disabledCause"].as_str() {
-                        Some(cause) if harness == HarnessId::Omp => {
-                            Some(format!("Oh My Pi: {cause}"))
-                        }
-                        _ => entry.and_then(|entry| {
-                            usage_error_message(
-                                harness,
-                                slot.store_key.as_deref(),
-                                active,
-                                entry.error.as_ref()?,
-                                entry,
-                                now,
-                            )
-                        }),
-                    },
+                    usage_error: entry.and_then(|entry| {
+                        usage_error_message(
+                            harness,
+                            slot.store_key.as_deref(),
+                            active,
+                            entry.error.as_ref()?,
+                            entry,
+                            now,
+                        )
+                    }),
                     display_name: slot.profile.display_name.clone(),
                     organization: slot.profile.organization.clone(),
                     auth_kind: Some(slot.profile.auth_kind),
-                    switchable: !matches!(harness, HarnessId::Hermes | HarnessId::Omp),
-                    saved_at: (!matches!(harness, HarnessId::Hermes | HarnessId::Omp))
+                    switchable: zeron_proto::providers::switches_accounts(harness),
+                    saved_at: zeron_proto::providers::switches_accounts(harness)
                         .then_some(slot.saved_at),
                     provider: provider_group(harness, slot.store_key.as_deref()),
                 });

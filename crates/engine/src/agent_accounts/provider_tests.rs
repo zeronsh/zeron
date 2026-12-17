@@ -1915,7 +1915,7 @@ fn omp_db(dir: &Path, rows: &[(&str, &str, Option<&str>, Option<&str>)]) -> Path
     let file = dir.join("agent.db");
     let db = rusqlite::Connection::open(&file).unwrap();
     db.execute_batch(
-        "CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, \
+        "PRAGMA journal_mode = WAL; CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, \
          credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT DEFAULT NULL, \
          identity_key TEXT DEFAULT NULL, created_at INTEGER, updated_at INTEGER, salt TEXT)",
     )
@@ -1951,6 +1951,24 @@ async fn omp_lists_its_own_pool_read_only() {
                 Some("email:b@example.com|org:o2"),
                 Some("disabled to preserve prompt-cache affinity"),
             ),
+            (
+                "anthropic",
+                "oauth",
+                Some("email:gone@example.com|org:o3"),
+                Some("deleted by user"),
+            ),
+            (
+                "anthropic",
+                "oauth",
+                Some("email:old@example.com|org:o1"),
+                Some("replaced by newer credential"),
+            ),
+            (
+                "zai",
+                "oauth",
+                Some("email:z@example.com"),
+                Some("deleted by user"),
+            ),
             ("zai", "oauth", Some("account:z1"), None),
             ("openrouter", "api_key", None, None),
             (
@@ -1980,15 +1998,20 @@ async fn omp_lists_its_own_pool_read_only() {
     let plans: Vec<_> = omp.iter().map(|a| a.plan_label.clone().unwrap()).collect();
     assert_eq!(plans, ["Anthropic", "Anthropic", "API key", "Z.ai"]);
     assert!(omp[0].active && !omp[1].active && omp[2].active && omp[3].active);
-    assert_eq!(
-        omp[1].usage_error.as_deref(),
-        Some("Oh My Pi: disabled to preserve prompt-cache affinity")
-    );
+    assert!(omp.iter().all(|a| a.usage_error.is_none()));
     assert_eq!(omp[2].auth_kind, Some(AgentAuthKind::ApiKey));
     assert!(omp.iter().all(|a| !a.switchable && a.saved_at.is_none()));
     assert!(!format!("{snapshot:?}").contains("omp-secret"));
-    assert!(accounts.activate(HarnessId::Omp, &omp[1].id).await.is_err());
-    assert!(accounts.forget(HarnessId::Omp, &omp[0].id).await.is_err());
+    let refused = [
+        accounts.activate(HarnessId::Omp, &omp[1].id).await,
+        accounts.forget(HarnessId::Omp, &omp[0].id).await,
+        accounts
+            .rename_account(HarnessId::Omp, &omp[2].id, "Mine")
+            .await,
+    ];
+    for refusal in refused {
+        assert!(refusal.unwrap_err().to_string().contains("Oh My Pi"));
+    }
     assert_eq!(std::fs::read(&file).unwrap(), before);
     assert!(accounts.read_slots(HarnessId::Omp).is_empty());
 
