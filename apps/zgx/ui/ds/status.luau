@@ -17,7 +17,7 @@ local NAMES: { [Kind]: { string } } = {
 	plan = { "ds.status.plan", "ds.status.plan_long" },
 	done = { "ds.status.done", "ds.status.done_long" },
 	failed = { "ds.status.failed", "ds.status.failed" },
-	limited = { "ds.status.limited", "ds.status.limited" },
+	limited = { "ds.status.limited", "ds.limit.waiting" },
 	woke = { "ds.status.woke", "ds.status.woke_long" },
 }
 local function kind(name: Kind, glyph: Icon.Name?, pulse: boolean?): KindInfo
@@ -42,7 +42,7 @@ local KINDS: { [Kind]: KindInfo } = {
 	plan = kind("plan"),
 	done = kind("done", "status-done"),
 	failed = kind("failed", "status-failed"),
-	limited = kind("limited", "status-failed"),
+	limited = kind("limited", "status-limited"),
 	woke = kind("woke", "status-woke"),
 }
 M.KINDS = KINDS
@@ -158,7 +158,168 @@ local function looping(props: ContainerProps, start: (el: Element) -> Animation,
 	return ui.div(props)
 end
 
-local function ring(ink: string, size: number): Node
+local STEP = 100
+local platform: string? = nil
+local function stepped(): boolean
+	if platform == nil then
+		local ok, name = pcall(function(): any
+			return ui.shared("platform", ""):peek()
+		end)
+		platform = if ok and type(name) == "string" then name else ""
+	end
+	return platform ~= "macos"
+end
+M.stepped = stepped
+local step_clock = ui.state("ds_status_step", 0)
+type Step = { el: Element, set: (el: Element, now: number) -> () }
+local steps: { [any]: Step } = {}
+local showing = 0
+local stepping = false
+local step_timer: any = nil
+local function ring_time(now: number): number
+	return math.min((now % (RUN * 1000 + REST)) / 1000, RUN)
+end
+local ticked = 0
+local watch = ui.state("ds_status_watch", 0)
+local watching = false
+local step_start: () -> ()
+ui.effect(function()
+	if watch:get() == 0 then
+		return
+	end
+	ui.every(1000, function(): boolean?
+		if showing <= 0 then
+			watching = false
+			return false
+		end
+		step_start()
+		return nil
+	end)
+end)
+function step_start()
+	if not watching then
+		watching = true
+		watch:set(watch:peek() + 1)
+	end
+	if stepping and ui.now() - ticked < 3 * STEP then
+		return
+	end
+	stepping = true
+	ticked = ui.now()
+	local mine = {}
+	step_timer = mine
+	ui.every(STEP, function(): boolean?
+		if step_timer ~= mine then
+			return false
+		end
+		if showing <= 0 then
+			showing = 0
+			stepping = false
+			return false
+		end
+		local now = ui.now()
+		ticked = now
+		step_clock:set(now)
+		for key, st in steps do
+			if not pcall(st.set, st.el, now) then
+				M.unstep(key)
+			end
+		end
+		return nil
+	end)
+end
+function M.step(key: any, el: Element, set: (el: Element, now: number) -> ())
+	if motion.reduced_now() then
+		return
+	end
+	if not steps[key] then
+		showing += 1
+	end
+	steps[key] = { el = el, set = set }
+	pcall(set, el, ui.now())
+	step_start()
+end
+function M.unstep(key: any)
+	if steps[key] then
+		steps[key] = nil
+		showing -= 1
+	end
+end
+local Stepper = ui.component(function(props: { node: ContainerProps, set: ((el: Element, now: number) -> ())? }): Node
+	local key = {}
+	local shown = false
+	local function hide()
+		if shown then
+			shown = false
+			if props.set then
+				M.unstep(key)
+			else
+				showing -= 1
+			end
+		end
+	end
+	ui.on_cleanup(hide)
+	local node = props.node
+	node.on_visible = function(visible: boolean, el: Element)
+		if visible and not shown then
+			if motion.reduced_now() then
+				return
+			end
+			shown = true
+			if props.set then
+				M.step(key, el, props.set)
+			else
+				showing += 1
+				step_start()
+			end
+		elseif not visible then
+			hide()
+		end
+	end
+	return ui.div(node)
+end)
+function M.Stepped(node: ContainerProps, set: ((el: Element, now: number) -> ())?): Node
+	return Stepper { node = node, set = set }
+end
+local function set_ring(el: Element, now: number)
+	anime.utils.set(el, { shaderTime = ring_time(now) })
+end
+local function stepper(node: ContainerProps, is_ring: boolean?): Node
+	return Stepper { node = node, set = if is_ring then set_ring else nil }
+end
+function M.sine_at(now: number, from: number, to: number, half: number): number
+	local p = (now % (2 * half)) / half
+	if p > 1 then
+		p = 2 - p
+	end
+	return from + (to - from) * (0.5 - 0.5 * math.cos(math.pi * p))
+end
+local function step_at(period: number): number
+	return step_clock:get() % period
+end
+M.test_step = {
+	clock = step_clock,
+	showing = function(): number
+		return showing
+	end,
+	stepping = function(): boolean
+		return stepping
+	end,
+	STEP = STEP,
+}
+
+export type Size = number | () -> number
+
+local function ring(ink: string, size: Size): Node
+	if stepped() then
+		return stepper({
+			w = size,
+			h = size,
+			shrink = 0,
+			bg_shader = RING,
+			shader_params = { ink, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
+		}, true)
+	end
 	return looping({
 		w = size,
 		h = size,
@@ -181,7 +342,7 @@ function M.Spinner(props: { size: number?, ink: string? }): Node
 	return ring(props.ink or "$zeron.status.working", props.size or 14)
 end
 
-local function glyph(kind: Kind, size: number): Node?
+local function glyph(kind: Kind, size: Size): Node?
 	local k = KINDS[kind]
 	if kind == "working" or kind == "connecting" or kind == "waiting" then
 		return ring(`$zeron.status.{hue(kind)}`, size)
@@ -189,8 +350,8 @@ local function glyph(kind: Kind, size: number): Node?
 	return if k.glyph then Icon { name = k.glyph, size = size } else nil
 end
 
-function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
-	local size = props.size or 16
+function M.StatusIcon(props: { kind: Kind | () -> Kind, size: Size? }): Node
+	local size: Size = props.size or 16
 	local given = props.kind
 	if type(given) ~= "function" then
 		local kind = given :: Kind
@@ -209,11 +370,15 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
 		ui.switch(drawn, {
 			working = ring("$zeron.status.working", size),
 			connecting = ring("$zeron.status.connecting", size),
+			-- (A kind with no entry, nil as a row goes or one a newer
+			-- engine sends, draws no glyph.)
 			glyph = ui.show(function(): boolean
-				return KINDS[kind()].glyph ~= nil
+				local k = KINDS[kind()]
+				return k ~= nil and k.glyph ~= nil
 			end, Icon {
 				name = function(): Icon.Name
-					return KINDS[kind()].glyph or "status-done"
+					local k = KINDS[kind()]
+					return k and k.glyph or "status-done"
 				end,
 				size = size,
 			}),
@@ -261,6 +426,22 @@ function M.StatusDot(props: { kind: Kind, size: number? }): Node
 	}
 	if not k.pulse then
 		return ui.div(dot)
+	end
+	if stepped() then
+		-- Dimming to half (200 ms), held (800), brightening (200), held:
+		-- by the steps' clock.
+		dot.opacity = function(): number
+			local p = step_at(2 * (200 + 800))
+			if p < 200 then
+				return 1 - 0.5 * p / 200
+			elseif p < 1000 then
+				return 0.5
+			elseif p < 1200 then
+				return 0.5 + 0.5 * (p - 1000) / 200
+			end
+			return 1
+		end
+		return stepper(dot)
 	end
 	return looping(dot, function(el)
 		return anime.animate(el, {

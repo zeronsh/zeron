@@ -33,15 +33,25 @@ local hovered = ui.state("ds_toasts_hovered", false)
 local next_id = ui.state("ds_toasts_next", 0)
 local fronts = ui.state("ds_toasts_fronts", 0)
 local floor_ok, floor = pcall(ui.shared, "toast_floor", 16)
+-- What a page floats in the same corner (the Control room's Needs you),
+-- in points up from the window's foot to its top: the stack stands over
+-- it. 0 with none.
+M.lift = ui.state("ds_toasts_lift", 0)
 local function foot(): number
 	local at = if floor_ok and floor then floor:get() else nil
-	return if type(at) == "number" then at else 16
+	local host = if type(at) == "number" then at else 16
+	local lift = M.lift:get()
+	return if lift > 0 then math.max(host, lift + 12) else host
 end
+M.foot = foot
 local actions: { [string]: (any) -> () } = {}
 local declared = ui.state("ds_toasts_declared", 0)
 local FN = "fn:"
 
 M.put_away = ui.state("ds_toasts_put_away", {} :: { [string]: boolean })
+
+M.height = ui.state("ds_toasts_height", 0)
+M.RIGHT = 16
 
 do
 	local kept = {}
@@ -274,12 +284,18 @@ local function Stack(up: () -> boolean): Node
 		enter = motion.transition({ opacity = { 0, 1 }, y = { 16, 0 }, duration = 260, ease = "out(3)" }),
 		exit = motion.transition({ opacity = { 1, 0 }, scale = { 1, 0.96 }, duration = 160, ease = "in(2)" }),
 		absolute = true,
-		right = 16,
+		right = M.RIGHT,
 		bottom = foot,
 		gap = "$space.2",
 		items = "end",
 		on_hover = function(inside: boolean)
 			hovered:set(inside)
+		end,
+		on_resize = function(size: { w: number, h: number })
+			local h = if #visible:peek() > 0 then size.h else 0
+			if math.abs(M.height:peek() - h) >= 0.5 then
+				M.height:set(h)
+			end
 		end,
 	})
 end

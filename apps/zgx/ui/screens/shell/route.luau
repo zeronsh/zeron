@@ -2,10 +2,11 @@
 
 local sessions = require("@account/sessions")
 local look = require("@app/screens/shell/project_look")
+local plugins = require("@account/plugins")
 
 local M = {}
 
-export type Current = { name: string, project: string?, session: string?, page: string?, plugin: string? }
+export type Current = { name: string, project: string?, session: string?, page: string?, plugin: string?, orchestrator: string? }
 export type Project = { id: string, device: string?, path: string?, name: string? }
 export type Session = { id: string, device: string?, cwd: string?, title: string?, project: string? }
 export type Choice = { value: string, label: string, hue: string?, src: string?, emoji: string?, project: string? }
@@ -15,6 +16,8 @@ local ROUTES = {
 	session = "/session/:id",
 	settings = "/settings/:page",
 	plugin = "/plugin/:plugin/:page",
+	control = "/control",
+	orchestrator = "/orchestrator/:id",
 }
 type Route = { name: string, params: { [string]: string }, path: string }
 local router: any = nil
@@ -32,6 +35,13 @@ local function parse(path: string): Route
 	local plugin, ppage = string.match(path, "^/plugin/([^/]+)/([^/]+)$")
 	if plugin then
 		return { name = "plugin", params = { plugin = plugin, page = ppage }, path = path }
+	end
+	if path == "/control" then
+		return { name = "control", params = {}, path = path }
+	end
+	local orchestrator = string.match(path, "^/orchestrator/([^/]+)$")
+	if orchestrator then
+		return { name = "orchestrator", params = { id = orchestrator }, path = path }
 	end
 	return { name = "home", params = {}, path = "/" }
 end
@@ -191,6 +201,28 @@ local function chat_of(id: string?): sessions.Chat?
 			return c
 		end
 	end
+	-- A chat under another, opened as a chat of its own: an orchestrator's
+	-- crew thread (from the Control room, a crew card, a crew update), a
+	-- side chat. It works where its parent does unless it says otherwise.
+	-- (Orchestrators' alone: off, a chat under another isn't one to open.)
+	if not plugins.on("orchestrators") then
+		return nil
+	end
+	for parent_id, kids in now.children or {} do
+		for _, k in kids do
+			if k.id == id then
+				local c: any = table.clone(k)
+				if c.project == nil then
+					for _, p in now.chats do
+						if p.id == parent_id then
+							c.project = p.project
+						end
+					end
+				end
+				return c
+			end
+		end
+	end
 	return nil
 end
 local function project_of(id: string?): sessions.Project?
@@ -205,6 +237,8 @@ local function project_of(id: string?): sessions.Project?
 	return nil
 end
 
+M.find_chat = chat_of
+
 local where = steady(function(): Current
 	local r = here()
 	if r.name == "session" then
@@ -214,6 +248,10 @@ local where = steady(function(): Current
 		return { name = "settings", page = r.params.page }
 	elseif r.name == "plugin" then
 		return { name = "plugin", plugin = r.params.plugin, page = r.params.page }
+	elseif r.name == "control" and plugins.on("orchestrators") then
+		return { name = "control" }
+	elseif r.name == "orchestrator" and plugins.on("orchestrators") then
+		return { name = "orchestrator", orchestrator = r.params.id }
 	end
 	local p = chosen:get()
 	if p and p ~= "none" and sessions.state:get() == "ready" and not project_of(p) then
@@ -292,20 +330,34 @@ M.projects = steady(function(): { Choice }
 	return out
 end)
 
+export type Focus = { session: string, message: string, seq: number }
+M.focus = ui.state("shell_route_focus", nil :: Focus?)
+
 M.opening = nil :: ((id: string) -> ())?
 
-function M.open_session(id: string)
+-- To session `id`; with `message` (a message's id: an ask's turn, the
+-- message that asked), at that message, lit a moment. The session already
+-- open, it only goes there.
+function M.open_session(id: string, opts: { message: string? }?)
+	local message = if opts then opts.message else nil
+	local function ask()
+		if message and message ~= "" then
+			local was = M.focus:peek()
+			M.focus:set({ session = id, message = message, seq = (if was then was.seq else 0) + 1 })
+		end
+	end
 	local r = at()
 	if r.name == "session" and r.params.id == id then
+		ask()
 		return
 	end
 	local opening = M.opening
-	if not opening then
-		go("session", { id = id })
-		return
-	end
+	-- (The message asked, the chat shown and the route, in one step.)
 	ui.batch(function()
-		opening(id)
+		ask()
+		if opening then
+			opening(id)
+		end
 		go("session", { id = id })
 	end)
 end
@@ -549,6 +601,31 @@ function M.plugin_page(plugin: string, page: string)
 		return
 	end
 	go("plugin", { plugin = plugin, page = page })
+end
+
+local OWN_PAGES: { [string]: boolean } = { plugin = true, control = true, orchestrator = true }
+function M.own_page(name: string?): boolean
+	return name ~= nil and OWN_PAGES[name] == true
+end
+
+function M.control()
+	if not plugins.on("orchestrators") then
+		return
+	end
+	if at().name ~= "control" then
+		go("control")
+	end
+end
+
+function M.orchestrator(id: string)
+	if not plugins.on("orchestrators") then
+		return
+	end
+	local r = at()
+	if r.name == "orchestrator" and r.params.id == id then
+		return
+	end
+	go("orchestrator", { id = id })
 end
 
 function M.leave_settings()

@@ -59,6 +59,27 @@ pub fn replaceable(module: &str) -> bool {
             .any(|never| module == *never || module.starts_with(&format!("{never}/")))
 }
 
+pub fn bundled_replaceable(module: &str) -> bool {
+    let Some(rest) = module.strip_prefix("@app/") else {
+        return false;
+    };
+    let plain = rest.split('/').all(|part| {
+        !part.is_empty() && part != "." && part != ".." && !part.contains(['*', '\\']) && !part.chars().any(char::is_whitespace)
+    });
+    plain
+        && !NEVER_REPLACED
+            .iter()
+            .any(|never| module == *never || module.starts_with(&format!("{never}/")))
+}
+
+pub fn bundled(modules: &[String]) -> Vec<Capability> {
+    modules
+        .iter()
+        .filter(|m| bundled_replaceable(m))
+        .map(|m| Capability::OverrideModule(m.clone()))
+        .collect()
+}
+
 pub fn change_target(target: &str) -> bool {
     let trimmed = target.trim();
     if trimmed.is_empty()

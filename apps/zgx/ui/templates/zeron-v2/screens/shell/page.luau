@@ -8,6 +8,8 @@ local sessions = require("@account/sessions")
 local appearance = require("@app/screens/shell/appearance")
 local art = require("@app/screens/shell/art")
 local boundary = require("@app/screens/shell/boundary")
+-- Which of Zeron's built-in plugins run (Orchestrators' hooks here).
+local plugins = require("@account/plugins")
 
 export type Props = {
 	files: State<boolean>,
@@ -29,11 +31,11 @@ return function(props: Props): Node
 		return route.chat:get().name == "session"
 	end
 	local function on_plugin(): boolean
-		return route.current:get().name == "plugin"
+		return route.own_page(route.current:get().name)
 	end
 
 	local view = ui.presence(function(): string
-		if route.chat:get().name == "plugin" then
+		if route.own_page(route.chat:get().name) then
 			return "none"
 		end
 		return if in_session() then "session" else "home"
@@ -121,20 +123,8 @@ return function(props: Props): Node
 	table.insert(pane, ui.div {})
 	local open_chat = ui.computed(function(): sessions.Chat?
 		local s = route.session:get()
-		if not s then
-			return nil
-		end
-		for _, c in sessions.now:get().chats do
-			if c.id == s.id then
-				return c
-			end
-		end
-		for _, c in sessions.now:get().archived or {} do
-			if c.id == s.id then
-				return c
-			end
-		end
-		return nil
+		-- (A crew thread or side chat opened as its own chat too.)
+		return if s then route.find_chat(s.id) else nil
 	end)
 	local has_chat = ui.computed(function(): boolean
 		return open_chat:get() ~= nil
@@ -220,6 +210,17 @@ return function(props: Props): Node
 						color = "$zeron.title",
 					},
 				},
+				-- How a working session's work is going, a line in its head
+				-- (Orchestrators', while it's on).
+				ui.show(function(): boolean
+					return plugins.on("orchestrators")
+				end, function(): Node
+					local orch = plugins.module("orchestrators")
+					return orch.progress.Header(function(): string?
+						local s = route.session:get()
+						return if s then s.id else nil
+					end)
+				end),
 			}
 		)
 	)
@@ -269,6 +270,42 @@ return function(props: Props): Node
 					local c = route.current:get()
 					return `{c.plugin or ""}/{c.page or ""}`
 				end, plugin_page, { w_full = true, h_full = true }),
+			}
+		)
+	)
+
+	local function orchestration_page(kind: string): Node
+		if kind == "control" then
+			return boundary.screen(boundary.named("shell.boundary.screen.control"), "@app/builtin/orchestrators", function(orch): Node
+				return orch.control_page.Page()
+			end)
+		end
+		return boundary.screen(boundary.named("shell.boundary.screen.orchestrator"), "@app/builtin/orchestrators", function(orch): Node
+			return orch.orchestrator_page.Page {
+				id = function(): string?
+					return route.current:get().orchestrator
+				end,
+			}
+		end)
+	end
+	table.insert(
+		pane,
+		ui.show(
+			function(): boolean
+				local name = route.current:get().name
+				return name == "control" or name == "orchestrator"
+			end,
+			ui.column {
+				id = "orchestration-page-area",
+				absolute = true,
+				left = 0,
+				right = 0,
+				top = TITLE_H,
+				bottom = 0,
+				ui.presence(function(): string
+					local name = route.current:get().name
+					return if name == "orchestrator" then "orchestrator" else "control"
+				end, orchestration_page, { w_full = true, h_full = true }),
 			}
 		)
 	)

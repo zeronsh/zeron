@@ -51,6 +51,7 @@ impl PinState {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct PinRun {
     pub env: BTreeMap<String, String>,
     pub credential: String,
@@ -63,7 +64,7 @@ fn fingerprint(prefix: &str, secret: &str) -> String {
 }
 
 fn pinnable(harness: HarnessId) -> bool {
-    matches!(harness, HarnessId::ClaudeCode | HarnessId::Muse)
+    matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex | HarnessId::Muse)
 }
 
 impl AgentAccounts {
@@ -80,7 +81,8 @@ impl AgentAccounts {
     }
 
     pub fn pin_mechanism(&self, account: &AgentAccount) -> Option<&'static str> {
-        if account.auth_kind == Some(AgentAuthKind::ApiKey) {
+        // (Nor one whose credential the provider rejected.)
+        if account.auth_kind == Some(AgentAuthKind::ApiKey) || account.invalid {
             return None;
         }
         match account.harness {
@@ -88,11 +90,19 @@ impl AgentAccounts {
                 .read_slot(account.harness, &account.id)
                 .is_some_and(|slot| slot.credentials.get("claudeAiOauth").is_some())
                 .then_some("env"),
+            HarnessId::Codex => self
+                .read_slot(account.harness, &account.id)
+                .is_some_and(|slot| slot.credentials.get("tokens").is_some())
+                .then_some("home"),
             HarnessId::Muse if account.id != OWN_LOGIN => {
                 self.read_slot(account.harness, &account.id).is_some().then_some("root")
             }
             _ => None,
         }
+    }
+
+    pub fn pinned_account(&self, harness: HarnessId, chat: &str) -> Option<String> {
+        lock(&self.inner.pins).entry(harness, chat).and_then(|e| e.account.clone())
     }
 
     pub fn pins(&self) -> Vec<ChatPin> {
@@ -170,6 +180,7 @@ impl AgentAccounts {
                     env: BTreeMap::from([("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), token)]),
                 }))
             }
+            HarnessId::Codex => self.codex_pin_run(account).await,
             HarnessId::Muse => {
                 if self.read_slot(harness, account).is_none() {
                     return Ok(None);

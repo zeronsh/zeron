@@ -64,6 +64,11 @@ pub struct State {
     /// setup delays before `SetBuiltinPlugins` arrives (or unreadable dirs).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub builtin_off: BTreeSet<String>,
+    /// Built-in plugin ids the user turned on on this device: what keeps one
+    /// whose manifest says `"switch": { "default": "off" }` on. On or off and
+    /// nothing else, never consent, read only for Zeron's own.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub builtin_on: BTreeSet<String>,
     /// Whether any legacy ≤0.3.23 built-in `off` switches stored in `decisions`
     /// have been migrated into `builtin_off`. Until migrated once against an
     /// authoritative `builtin_dir`, legacy `off: true` / `author_key: None`

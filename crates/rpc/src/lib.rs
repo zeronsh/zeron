@@ -93,6 +93,13 @@ pub mod methods {
     pub const LOCAL_DEVICE: &str = "LocalDevice";
     pub const ENGINE_INFO: &str = "EngineInfo";
     pub const DEVICE_STATS: &str = "DeviceStats";
+    pub const WATCH_ORCHESTRATION: &str = "WatchOrchestration";
+    pub const ORCHESTRATE: &str = "Orchestrate";
+    pub const WATCH_DEVICE_LOADS: &str = "WatchDeviceLoads";
+    pub const WATCH_COMMS: &str = "WatchComms";
+    pub const WATCH_PROGRESS: &str = "WatchProgress";
+    pub const SCRATCHPAD: &str = "Scratchpad";
+    pub const WATCH_SCRATCHPAD: &str = "WatchScratchpad";
     pub const ENGINE_READY: &str = "EngineReady";
     pub const STOP_ENGINE: &str = "StopEngine";
     pub const GET_BACKGROUND_SETTINGS: &str = "GetBackgroundSettings";
@@ -408,6 +415,10 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::PUBLISH_VISUAL
             | methods::PUBLISH_IMAGE
             | methods::AWAIT_BACKGROUND
+            | methods::WATCH_ORCHESTRATION
+            | methods::ORCHESTRATE
+            | methods::WATCH_COMMS
+            | methods::SCRATCHPAD
             | methods::REGISTER_DELEGATED_TASK
             | methods::UPDATE_DELEGATED_TASK
             | methods::NOTE_HANDED

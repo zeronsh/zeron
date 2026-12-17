@@ -702,6 +702,12 @@ ui.command {
 	end,
 }
 stub.load_catalog = function() end
+stub.refresh_catalog = function()
+	note("catalog_fresh")
+end
+stub.retry_catalog = function(harness: string)
+	note(`catalog_retry:{harness}`)
+end
 stub.catalog_on = function(device: string?)
 	note(`catalog_on:{device or "here"}`)
 end
@@ -1199,6 +1205,10 @@ sessions_stub.create = function(req: any)
 	local id = req.id or `new{made_chats}`
 	note(`create:{req.project or "none"}:{req.config and req.config.model or ""}`)
 	note(`made:{req.project or "-"}|{req.device or "-"}|{req.branch or "-"}|{req.cwd or "-"}{if req.cloud then "|cloud" else ""}`)
+	-- (On Cloud, the size its machine starts on.)
+	if req.cloud then
+		note(`machine:{req.machine or "-"}`)
+	end
 	META[id] = { title = "New chat", project = req.project, model = req.config and req.config.model }
 	if req.cloud then
 		META[id].device = `cloud-{id}`
@@ -2103,6 +2113,15 @@ for _, id in { "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" } do
 		end,
 	}
 end
+for _, at in { { "s1", "u3" }, { "s1", "a3" }, { "s1", "u20" }, { "s1", "nope" } } do
+	ui.command {
+		id = `go_{at[1]}_at_{at[2]}`,
+		title = `Open {at[1]} at {at[2]}`,
+		run = function()
+			route.open_session(at[1], { message = at[2] })
+		end,
+	}
+end
 ui.command {
 	id = "go_new",
 	title = "New chat",
@@ -2147,6 +2166,59 @@ ui.command {
 		table.insert(harnesses, { id = "acp.factory-droid", label = "Factory Droid", mark = "acp.factory-droid" })
 		table.insert(models, { value = "droid", label = "Droid Auto", harness = "acp.factory-droid", efforts = EFFORT, effort = "medium" })
 		store.catalog:set { state = "ready", harnesses = harnesses, models = models }
+	end,
+}
+-- Cursor in the catalog with how its models stand (`status`): none yet
+-- (signed out), a look that failed, still looking, or its models come.
+local function with_cursor(status: string, error: string?, models: { any }?)
+	local c = store.catalog:peek()
+	local harnesses: { any } = {}
+	for _, h in c.harnesses do
+		if h.id ~= "cursor" then
+			table.insert(harnesses, h)
+		end
+	end
+	table.insert(harnesses, { id = "cursor", label = "Cursor", mark = "cursor", status = status, error = error })
+	local list: { any } = {}
+	for _, m in c.models do
+		if m.harness ~= "cursor" then
+			table.insert(list, m)
+		end
+	end
+	for _, m in models or {} do
+		table.insert(list, m)
+	end
+	store.catalog:set({ state = "ready", complete = true, harnesses = harnesses, models = list } :: any)
+end
+ui.command {
+	id = "catalog_cursor_empty",
+	title = "Cursor lists no models",
+	run = function()
+		with_cursor("empty")
+	end,
+}
+ui.command {
+	id = "catalog_cursor_error",
+	title = "Cursor's models couldn't be looked up",
+	run = function()
+		with_cursor("error", "cursor-agent exited with status 1")
+	end,
+}
+ui.command {
+	id = "catalog_cursor_loading",
+	title = "Cursor's models are on their way",
+	run = function()
+		with_cursor("loading")
+	end,
+}
+ui.command {
+	id = "catalog_cursor_ready",
+	title = "Cursor's models come",
+	run = function()
+		with_cursor("ready", nil, {
+			{ value = "cursor/auto", label = "Auto", harness = "cursor" },
+			{ value = "cursor/composer-2", label = "Composer 2", harness = "cursor" },
+		})
 	end,
 }
 ui.command {

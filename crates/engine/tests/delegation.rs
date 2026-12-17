@@ -295,7 +295,7 @@ impl Rig {
             .doc_host
             .queue_command(
                 chat,
-                SessionCommandPayload::Run {
+                SessionCommandPayload::Run { injected: None,
                     request: run_request(harness, prompt),
                     message_id: message_id.clone(),
                 },
@@ -324,7 +324,7 @@ impl Rig {
             .doc_host
             .queue_command(
                 child,
-                SessionCommandPayload::Run {
+                SessionCommandPayload::Run { injected: None,
                     request: run_request(harness, prompt),
                     message_id,
                 },
@@ -600,6 +600,7 @@ fn remote_row(chat: &str, completed: Option<&str>, status: SessionStatus) -> Ses
         background_tasks: Vec::new(),
         waiting: None,
         blocked_on_wait: false,
+        live: Default::default(),
     }
 }
 

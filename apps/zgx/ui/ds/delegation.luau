@@ -211,7 +211,7 @@ M.Delegation = ui.component(function(props: Props): Node
 	end)
 	local function line(): string
 		local note = if props.note then props.note() else nil
-		return if note then `{props.said()} · {note}` else props.said()
+		return if note then `{props.said()}, {note}` else props.said()
 	end
 	return ui.column {
 		hook = props.hook,
