@@ -29,6 +29,7 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "glass", title = ui.t("settings.appearance.glass.label"), terms = ui.t("settings.appearance.glass.terms") },
 	{ key = "interface_font", title = ui.t("settings.appearance.interface_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.interface_font.terms") },
 	{ key = "text_size", title = ui.t("settings.appearance.text_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.text_size.terms") },
+	{ key = "heavier_text", title = ui.t("settings.appearance.heavier_text.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.heavier_text.terms") },
 	{ key = "code_font", title = ui.t("settings.appearance.code_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.code_font.terms") },
 	{ key = "code_font_size", title = ui.t("settings.appearance.code_font_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.code_font_size.terms") },
 	{ key = "conversation_width", title = ui.t("settings.appearance.conversation_width.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.conversation_width.terms") },
@@ -398,6 +399,14 @@ function M.view(): Node
 						end,
 					},
 				}),
+				ui.show(function(): boolean
+					local p = ds.Locale.platform()
+					return p ~= "linux" and p ~= "windows"
+				end, row("heavier_text", {
+					label = ui.t("settings.appearance.heavier_text.label"),
+					description = ui.t("settings.appearance.heavier_text.description"),
+					control = ds.Switch { value = prefs.heavier_text, label = ui.t("settings.appearance.heavier_text.label") },
+				})),
 				row("code_font", {
 					label = ui.t("settings.appearance.code_font.label"),
 					description = ui.t("settings.appearance.code_font.description"),
