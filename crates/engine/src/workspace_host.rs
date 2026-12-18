@@ -1201,6 +1201,10 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_checkout(chat_id, checkout_id))?)
     }
 
+    pub(crate) fn flush_import(&self) -> Result<(), EngineError> {
+        self.inner.persist(true).map(|_| ())
+    }
+
     pub fn flush(&self) {
         self.inner.save_compacted();
     }

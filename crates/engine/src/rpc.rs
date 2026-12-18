@@ -823,6 +823,7 @@ pub struct EngineRpc {
     updater: Option<zeron_update::Updater>,
     harness_updates: Option<crate::harness_updates::HarnessUpdateCoordinator>,
     local_import: Option<crate::local_import::LocalImporter>,
+    local_account: Option<crate::profile::LocalAccount>,
     credentials: Option<crate::credentials::CredentialBroker>,
     viewport_focus: crate::desktop_notify::ViewportFocus,
     plugins: Option<crate::plugins::Plugins>,
@@ -886,6 +887,7 @@ impl EngineRpc {
             updater: None,
             harness_updates: None,
             local_import: None,
+            local_account: None,
             credentials: None,
             viewport_focus: Default::default(),
             plugins: None,
@@ -950,6 +952,14 @@ impl EngineRpc {
         coordinator: crate::harness_updates::HarnessUpdateCoordinator,
     ) -> Self {
         self.harness_updates = Some(coordinator);
+        self
+    }
+
+    pub(crate) fn with_local_account(
+        mut self,
+        owner: Option<crate::profile::LocalAccount>,
+    ) -> Self {
+        self.local_account = owner;
         self
     }
 
@@ -3264,6 +3274,20 @@ impl EngineRpc {
 #[async_trait]
 impl RpcService for EngineRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
+        // Reject access during the handoff, before the old service closes.
+        if self.engine_info.workspace_scope == WorkspaceScope::Local
+            && !AuthRpc::handles(method)
+            && let Some(auth) = &self.auth
+        {
+            let state = auth.state();
+            let current = match &self.local_account {
+                Some(owner) => owner.matches(&state) && auth.keeps_chats_local(),
+                None => state.org_id().is_none(),
+            };
+            if !current {
+                return Err(RpcError::Closed);
+            }
+        }
         let mut params = self.agent_gate(method, params)?;
         if method == methods::ADD_AGENT_API_KEY {
             match params.get("targetDeviceId") {

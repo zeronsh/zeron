@@ -224,6 +224,92 @@ impl LocalImporter {
         })
     }
 
+    // Only called for a private account profile under the device instance
+    // lock, before any sessions can open. Existing local rows win on re-entry.
+    // The shared profiles/local -> synced importer never reads this directory.
+    pub(crate) fn carry_down(&self, source: &Path) -> Result<(), EngineError> {
+        let db = source.join("docs.sqlite3");
+        if !db.is_file() {
+            return Ok(());
+        }
+        let stamp = self
+            .inner
+            .target_store
+            .path()
+            .with_file_name("account-cache.json");
+        let mut bytes = 0;
+        let mut signature = Vec::new();
+        for path in [db, source.join("docs.sqlite3-wal")] {
+            if path.try_exists()? {
+                let meta = path.symlink_metadata()?;
+                if !meta.is_file() {
+                    return Err(EngineError::Other(
+                        "expected a regular account database".into(),
+                    ));
+                }
+                signature.push((meta.len(), meta.modified()?));
+                bytes += meta.len();
+            }
+        }
+        let signature =
+            serde_json::to_vec(&signature).map_err(|e| EngineError::Other(e.to_string()))?;
+        if std::fs::read(&stamp).is_ok_and(|v| v == signature) {
+            return Ok(());
+        }
+        // Bound work on a switch, including the WAL and journal files.
+        // Uploads stay in place and are granted read-only by the caller.
+        const LIMIT: u64 = 512 * 1024 * 1024;
+        if bytes > LIMIT {
+            return Err(EngineError::Other(
+                "account cache exceeds the local copy limit".into(),
+            ));
+        }
+        let store = DocsStore::open_read_only(source)?;
+        let Some(registry) = crate::workspace_host::load_registry(&store, &self.inner.device_id)?
+        else {
+            return Ok(());
+        };
+        let chats = registry.read_chats()?;
+        let spaces = registry.read_spaces()?;
+        if chats.len() + spaces.len() > 10_000 {
+            return Err(EngineError::Other("too many rows for a local copy".into()));
+        }
+        let journals = source.join("journals");
+        let mut missing = Vec::new();
+        for chat in chats {
+            if self.inner.workspace.chat(&chat.id)?.is_some() {
+                continue;
+            }
+            let files = journal_paths(&journals, &chat.id)?;
+            for path in [files.events, files.tool_policy] {
+                if path.try_exists()? {
+                    let meta = path.symlink_metadata()?;
+                    if !meta.is_file() || meta.len() > LIMIT - bytes {
+                        return Err(EngineError::Other(
+                            "account journal exceeds the local copy limit".into(),
+                        ));
+                    }
+                    bytes += meta.len();
+                }
+            }
+            missing.push(chat);
+        }
+        self.inner
+            .target_store
+            .import_processed_commands(&store.processed_commands()?)?;
+        for space in spaces {
+            if self.inner.workspace.space(&space.id)?.is_none() {
+                self.inner.workspace.import_space_row(&space)?;
+            }
+        }
+        for chat in missing {
+            self.import_chat(&store, &chat, &journals, true)?;
+        }
+        self.inner.workspace.flush_import()?;
+        std::fs::write(stamp, signature)?;
+        Ok(())
+    }
+
     pub fn run(&self, mut emit: impl FnMut(ImportEvent)) -> Result<(), EngineError> {
         let Some((source_store, registry)) = self.open_source()? else {
             emit(ImportEvent::Start {
@@ -282,7 +368,7 @@ impl LocalImporter {
                 chat_id: chat.id.clone(),
                 title: chat.title.clone(),
             });
-            match self.import_chat(&source_store, chat, &source_journals) {
+            match self.import_chat(&source_store, chat, &source_journals, false) {
                 Ok(journal) => {
                     imported_chats += 1;
                     if journal {
@@ -327,10 +413,16 @@ impl LocalImporter {
         source_store: &DocsStore,
         chat: &zeron_proto::Chat,
         source_journals: &Path,
+        from_account: bool,
     ) -> Result<bool, EngineError> {
         if let Some(bytes) = source_store.load_snapshot(&chat.id)?
             && !self.inner.target_store.has_snapshot(&chat.id)?
         {
+            let bytes = if from_account {
+                history_only(bytes)?
+            } else {
+                bytes
+            };
             self.inner.target_store.save_snapshot_with_cursor(
                 &chat.id,
                 &bytes,
@@ -339,17 +431,79 @@ impl LocalImporter {
             )?;
         }
 
+        if from_account {
+            for sub in source_store.subagent_snapshot_ids(&chat.id)? {
+                if !self.inner.target_store.has_snapshot(&sub)?
+                    && let Some(bytes) = source_store.load_snapshot(&sub)?
+                {
+                    let bytes = history_only(bytes)?;
+                    self.inner.target_store.save_snapshot_with_cursor(
+                        &sub,
+                        &bytes,
+                        0,
+                        CHAT2_DOC_EPOCH,
+                    )?;
+                }
+            }
+        }
         let src_files = journal_paths(source_journals, &chat.id)?;
         let dst_files = journal_paths(&self.inner.target_journals, &chat.id)?;
-        let copied = copy_file_atomically(&src_files.events, &dst_files.events)?;
-        copy_file_atomically(&src_files.resume, &dst_files.resume)?;
-        copy_file_atomically(&src_files.tool_policy, &dst_files.tool_policy)?;
+        let copied = if from_account {
+            // Never revive a synced turn or propagate its resume marker.
+            if crate::run_journal::finished_journal(&src_files.events)? {
+                copy_file_atomically(&src_files.tool_policy, &dst_files.tool_policy)?;
+                copy_file_atomically(&src_files.events, &dst_files.events)?
+            } else {
+                false
+            }
+        } else {
+            let copied = copy_file_atomically(&src_files.events, &dst_files.events)?;
+            copy_file_atomically(&src_files.resume, &dst_files.resume)?;
+            copy_file_atomically(&src_files.tool_policy, &dst_files.tool_policy)?;
+            copied
+        };
 
         let mut row = chat.clone();
         row.room_gen = Some(CHAT2_DOC_EPOCH);
         self.inner.workspace.import_chat_row(&row)?;
         Ok(copied)
     }
+}
+
+// A copy may carry history, but queued prompts and pending commands
+// belong to the original host. Opening a doc can otherwise run them twice.
+fn history_only(bytes: Vec<u8>) -> Result<Vec<u8>, EngineError> {
+    use zeron_doc::{SessionCommandStatus, SessionDoc};
+
+    let raw = loro::LoroDoc::new();
+    raw.import(&bytes)
+        .map_err(|e| EngineError::Other(format!("account snapshot import failed: {e}")))?;
+    let doc = SessionDoc::from_doc(raw);
+    let mut changed = false;
+    for entry in doc.read_commands_whole()? {
+        if entry.status == SessionCommandStatus::Pending {
+            doc.set_command_status(&entry.id, SessionCommandStatus::Cancelled, None)?;
+            changed = true;
+        }
+    }
+    for item in doc.read_queue()? {
+        doc.remove_queued(&item.id)?;
+        changed = true;
+    }
+    if !changed {
+        return Ok(bytes);
+    }
+    if !doc.read_queue()?.is_empty()
+        || doc
+            .read_commands_whole()?
+            .iter()
+            .any(|c| c.status == SessionCommandStatus::Pending)
+    {
+        return Err(EngineError::Other(
+            "account copy still has pending work".into(),
+        ));
+    }
+    Ok(doc.export_snapshot()?)
 }
 
 #[cfg(target_os = "linux")]

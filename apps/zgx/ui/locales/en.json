@@ -1193,7 +1193,7 @@
       },
       "keep_chats_local": {
         "label": "Keep chats on this device",
-        "description": "Stay signed in, but this device's chats, chat list and projects aren't synced to Zeron's servers. Your other devices won't see them, and this one won't see theirs. Zeron restarts its engine to switch.",
+        "description": "Keep chats in a separate workspace for this account and organization on this device. Zeron copies missing cached chats and projects (up to 512 MiB and 10,000 items), then keeps local changes off the server. Signing out or turning this off hides the workspace. Switching restarts the engine.",
         "terms": "sync synced local only offline private privacy server cloud upload chats transcripts devices"
       },
       "error_reporting": {
