@@ -387,8 +387,8 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     };
     expect(initial.settings.syncedRepos).toContain("zeronsh/zeron");
     expect(initial.settings.defaultModel).toBe("gpt-6.2-sol");
-    expect(initial.models[0]?.id).toBe("gpt-6.2-sol");
-    expect(initial.models[0]?.isDefault).toBe(true);
+    expect(initial.models[0]?.id).toBe("gpt-6.3-astra");
+    expect(initial.models.find((m) => m.id === "gpt-6.2-sol")?.isDefault).toBe(true);
     expect(initial.models[0]?.efforts).toContain("ultra");
     expect(initial.models.some((m) => m.id === "gpt-6.2-astra")).toBe(true);
     expect(initial.models.some((m) => m.id === "gpt-6.1-terra")).toBe(true);

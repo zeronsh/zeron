@@ -414,6 +414,34 @@ fn compose(t: &Path, id: &str) -> PathBuf {
 }
 
 #[test]
+fn v2_settings_keeps_commands_out_of_the_hidden_panel() {
+    let root = scratch("v2-settings-panel");
+    let t = root.join("templates");
+    live::sync_zeron(&ui(), &t).unwrap();
+    let mut app = mount_at(&compose(&t, "zeron-v2").join("shell_fixture.luau"), &root.join("state"));
+    open(&mut app, "Fix the build");
+    assert!(app.host.run_command("fixture.show_files"));
+    app.frames(30);
+    assert!(has(&mut app, "#files-pane"));
+    let files = panel_active(&app, "a1").expect("Files is active");
+
+    assert!(app.host.run_command("shell.settings"));
+    app.frames(30);
+    assert!(has(&mut app, "#shell-settings"));
+    assert!(app.host.run_command("fixture.show_files"));
+    assert_eq!(state_of(&app, "fixture_show_files_handled"), zgx_script::Value::Bool(false));
+    assert!(app.host.run_command("shell.toggle_terminal"));
+    assert_eq!(panel_active(&app, "a1").as_ref(), Some(&files));
+
+    let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let asked = closed.clone();
+    app.host.action("close", move |_| asked.set(true));
+    assert!(app.host.run_command("shell.close"));
+    assert!(closed.get());
+    assert_eq!(panel_active(&app, "a1").as_ref(), Some(&files));
+}
+
+#[test]
 fn zeron_v2_is_installed_as_zeron_s_and_runs_one_page() {
     let root = scratch("v2");
     let t = root.join("templates");

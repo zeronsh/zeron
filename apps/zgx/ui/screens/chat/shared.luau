@@ -184,9 +184,24 @@ local FileLinks = require("@app/screens/chat/file_links")
 M.file_link = FileLinks.link
 M.file_of = FileLinks.path_of
 
+local MAX_IMAGE_PREVIEW_BYTES = 24 * 1024 * 1024
+
 local function is_image(name: string): boolean
 	local ext = string.match(string.lower(name), "%.(%a+)$")
 	return ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "webp"
+end
+
+local function previewable_image(path: string?, size: number?): boolean
+	if type(size) == "number" and size > MAX_IMAGE_PREVIEW_BYTES then
+		return false
+	end
+	if type(path) == "string" and path ~= "" then
+		local ok, can = pcall(ui.call_sync, "chat.image_previewable", path)
+		if ok and can == false then
+			return false
+		end
+	end
+	return true
 end
 
 function M.showing(): string
@@ -444,7 +459,7 @@ function M.attach_files(files: { any }, key: string?): { any }
 	for _, f in files do
 		local raw = f.name or f.path or "file"
 		local name = AttachmentMentions.friendly_name(raw)
-		local picture = is_image(name)
+		local picture = is_image(name) and previewable_image(f.path, f.size)
 		local item = {
 			id = chip_id("file"),
 			kind = if picture then "image" else "file",
@@ -503,7 +518,7 @@ function M.add_to_chat(paths: { string }, root: string?, key: string?): { any }
 				table.insert(attached, existing)
 			else
 				local name = string.match(rel, "([^/]+)/?$") or rel
-				local picture = here and is_image(name)
+				local picture = here and is_image(name) and previewable_image(at, nil)
 				local item = {
 					id = chip_id("file"),
 					kind = if picture then "image" else "file",

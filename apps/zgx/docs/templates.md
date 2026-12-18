@@ -36,7 +36,7 @@ The line this holds is agents that reach Zeron only through its MCP tools, and a
 
 ```
 zeron-template.json    id, name, description, author, version, zeron_version
-theme.luau             your template's own theme, as data (see Colours and themes)
+theme.luau             your template's own theme and values, as data (see Colours and themes)
 app.luau               the root: the window, built from the rest
 screens/shell/         the window: init.luau (its frame), sidebar.luau, title_bar.luau,
                        page.luau (the routed page, its cards and split chats),
@@ -59,7 +59,7 @@ assets/                icons and art
 
 Zeron's interface is written in zgx. A template that follows these stays fast, keeps people's place and survives updates.
 
-1. **Values live in the theme.** Colours, type, spacing, radii and shadows are tokens (a raw colour doesn't follow the person's theme): `$text.primary`, `$space.3`, `$radius.lg`, and Zeron's own under `$zeron.…` (declared in `ds/tokens.luau`). Change the look in `ds/themes/*.json` and `ds/tokens.luau` first; every component follows. A deliberate raw value is `ui.raw(value, "why")`. `zgx lint` flags any other.
+1. **Values live in the theme.** Colours, type, spacing, radii and shadows are tokens (a raw colour doesn't follow the person's theme): `$text.primary`, `$space.3`, `$radius.lg`, and Zeron's own under `$zeron.…` (declared in `ds/tokens.luau`). Change the look through tokens first; every component follows. A value you only change goes in `theme.luau`'s `tokens` (see Colours and themes), not a copy of `ds/tokens.luau` or `ds/themes/*.json`, so you inherit the rest of those files as Zeron changes them. A deliberate raw value is `ui.raw(value, "why")`. `zgx lint` flags any other.
 2. **Corners are concentric.** Anything inside a rounded box takes its radius less the inset between them, hover washes and selections included. `control.nest(outer, inset…)` in `ds/control.luau` works it out.
 3. **Data changes in place.** A list is a keyed `ui.each` with its row as state (`function(item, i, row)`), so rows stay theirs as others come and go. A value that changes is read through a function or a state bound to its prop. `ui.presence`/`ui.switch` are for real swaps (loading, empty, one page to another), keyed by which kind shows, **never by data**: a key made from data rebuilds the part on every change, losing focus and scroll.
 4. **Reloads are cheap and quiet.** A reload rebuilds nodes but keeps keyed state. Nothing should animate or call the engine just because a reload happened. An effect owns what it makes: a timer started in an effect stops when the effect runs again.
@@ -72,9 +72,20 @@ The theme is the person's choice, not the template's. They pick one for light an
 
 - **Draw with tokens** (rule 1). A theme sets every colour token (`$text.primary`, `$accent`, `$border`, `$zeron.window`, `$zeron.syntax.*` and the rest) through `ds/palettes`. A raw colour, `ui.raw` included, stays as written under every theme.
 - **A theme of your own** goes in `theme.luau` at the template's root: `return { name = "Ink", dark = { … }, light = { … } }`, a palette for each scheme you have, in `ds/palettes`' shape: `background`, `raised`, `text`, `muted`, `faint`, `accent`, `danger`, `warning`, `success`, `syntax` (12 colours: comment, keyword, string, number, type, function, property, variable, punctuation, tag, attribute, invalid) and, if you like, `shell`, `card`, `terminal` and `ansi` (16). It must be data: a table of strings, numbers and tables, no code. Zeron reads it as data to list it on the Themes page as your template's theme.
+- **Values of your own** go in the same file's `tokens`, in a theme file's `tokens` shape: nested tables or dotted keys, and a value can refer to other tokens (`"{text.secondary}"`, `"alpha({accent}, 0.2)"`). They're your template's shape, not its colours, so they're worn in both schemes over whichever theme the person chose. A `theme.luau` with only `tokens` adds no theme to the Themes page.
+
+  ```lua
+  return {
+      tokens = {
+          font = { sans = "System Font" },
+          zeron = { menu = { blur = 24 } },
+          ["zeron.dropdown.chip.ink"] = "{text.secondary}",
+      },
+  }
+  ```
 - **Themes of the person's own** are made with the theme tools (`create_theme`, docs/themes.md), not with a template.
 - **It's a suggestion.** Your theme is worn for a scheme only while the person hasn't chosen one for that scheme. A theme with only `dark` fills only dark. Anyone can pick it on the Themes page and wear it with any template.
-- Your `ds/themes/zeron-{light,dark}.json` still sets the rest of the look (type, spacing, radii, glass), and its colours show wherever no theme is worn.
+- A copied `ds/themes/zeron-{light,dark}.json` still sets the rest of the look (type, spacing, radii, glass), and its colours show wherever no theme is worn.
 
 Zeron's built-in themes used to be templates (`theme-<key>`, colour-only). They aren't any more: a launch moves anyone on one to the default template with that theme chosen, and removes the folders Zeron wrote for them. A folder of yours under such an id is never touched.
 
@@ -97,22 +108,21 @@ Zeron's built-in themes used to be templates (`theme-<key>`, colour-only). They 
 
 ### Restyle the sidebar's rows through tokens
 
-A selected row in the sidebar is a flat surface (`ds/surface.luau`, `depth = "flat"`). Its fill is the token `zeron.selected.flat.bg`, and the gap between rows is `zeron.list.gap`. Change both in your template's `ds/tokens.luau` and every flat selection and list follows, in both themes:
+A selected row in the sidebar is a flat surface (`ds/surface.luau`, `depth = "flat"`). Its fill is the token `zeron.selected.flat.bg`, and the gap between rows is `zeron.list.gap`. Set both in your template's `theme.luau` and every flat selection and list follows, under every theme:
 
 ```lua
--- ds/tokens.luau, inside ui.theme.tokens { zeron = { … } }
-list = { gap = 4 },                                  -- was 2: rows breathe
-selected = {
-	bg = "{selection.item}",
-	ring = "{border}",
-	highlight = "0 0 0 0 #00000000",
-	lift = "0 0 0 0 #00000000",
-	-- Flat (sidebar rows): an accent wash, not the neutral one.
-	flat = { bg = "alpha({accent}, 0.18)" },
-},
+-- theme.luau
+return {
+	tokens = {
+		zeron = {
+			list = { gap = 4 },                                -- was 2: rows breathe
+			selected = { flat = { bg = "alpha({accent}, 0.18)" } }, -- an accent wash, not the neutral one
+		},
+	},
+}
 ```
 
-Keep only `ds/tokens.luau` (with this change) in the template, plus `zeron-template.json`. Everything else inherits Zeron's, so it stays current. For more, copy `ds/sidebar.luau` too: its constants (row heights, paddings) are at the top. Keep `class = "session-row"` and its `provide = { session = … }` so plugins still find each row.
+Keep only `theme.luau` in the template, plus `zeron-template.json`. Everything else inherits Zeron's, so it stays current. For more, copy `ds/sidebar.luau` too: its constants (row heights, paddings) are at the top. Keep `class = "session-row"` and its `provide = { session = … }` so plugins still find each row.
 
 ### Replace the new-chat page
 

@@ -164,6 +164,25 @@ test("a chat alone in a narrow window: anything opening its panel shows it, as i
 	expect(sidebar_shows(app)).to_be(true)
 end)
 
+test("the Files shortcut brings its second active Files tab back when fit hid the panel", function()
+	local app = split(880)
+	app:command("shell.toggle_files_tab")
+	app:frames(60)
+	expect(panel_w(app) > 1).to_be(true)
+	app:click('#panel-strip >> role:button "New Tab"')
+	app:click("#panel-open-files")
+	local session = (app:state("panel_sessions") :: any)["chat:a1"]
+	local second = session.tabs[2].id
+	expect(session.active).to_be(second)
+	toggle_sidebar(app)
+	expect(panel_w(app) <= 1).to_be(true)
+	expect((app:state("shell_panel_open") :: any).a1).to_be(true)
+	app:command("shell.toggle_files_tab")
+	app:frames(60)
+	expect(panel_w(app) > 1).to_be(true)
+	expect((app:state("panel_sessions") :: any)["chat:a1"].active).to_be(second)
+end)
+
 test("panes stacked are as wide as the page: one across, as a chat alone", function()
 	local app = split(1100, { kind = "col", children = { leaf("a1"), leaf("a2") } })
 	toggle(app)
