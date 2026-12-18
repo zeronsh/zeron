@@ -10,6 +10,7 @@ local status = require("@self/status")
 local material = require("@self/material")
 local control = require("@self/control")
 local cargo = require("@self/composer_cargo")
+local ComposerGoal = require("@self/composer_goal")
 local locale = require("@self/locale")
 local Grid = require("@self/grid")
 local SelectionMenu = require("@self/selection_menu")
@@ -19,6 +20,7 @@ local M = {}
 export type Queued = {
 	id: string,
 	text: string,
+	origin: { kind: string }?,
 	cargo: { cargo.Item }?,
 	editing: boolean?,
 	locked: string?,
@@ -27,6 +29,10 @@ export type Queued = {
 	removable: boolean?,
 	reconfigures: boolean?,
 }
+function M.goal_round(q: Queued): boolean
+	return q.origin ~= nil and q.origin.kind == "goal"
+end
+
 export type TodoState = "done" | "doing" | "pending"
 export type Todo = { id: string, text: string, state: TodoState }
 export type TaskKind = "terminal" | "agent" | "process"
@@ -44,7 +50,8 @@ export type Task = {
 }
 export type Answer = { id: string, label: string, primary: boolean? }
 export type Ask = { id: string?, words: string?, code: string?, options: boolean?, answers: { Answer } }
-export type Tray = "alerts" | "todos" | "agents" | "tasks" | "queue"
+export type Tray = "alerts" | "goal" | "todos" | "agents" | "tasks" | "queue"
+export type Goal = ComposerGoal.Props
 export type AlertTone = "info" | "warning" | "danger"
 export type GridColumn = Grid.Column
 export type Alert = {
@@ -66,6 +73,7 @@ export type Alert = {
 	quiet: boolean?,
 }
 export type Props = {
+	goal: Goal?,
 	queue: State<{ Queued }>?,
 	can_steer: (boolean | () -> boolean)?,
 	turn_running: (() -> boolean)?,
@@ -202,6 +210,7 @@ type Tab = {
 	body: Node,
 	present: () -> boolean,
 	pill_glyph: Node,
+	pill_detail: Node?,
 	tone: (() -> AlertTone)?,
 }
 
@@ -582,6 +591,9 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 						end
 						else nil,
 				},
+				if t.pill_detail then ui.show(function(): boolean
+					return not many() or (not narrow() and #present() <= 3)
+				end, t.pill_detail) else nil,
 			}))
 		end
 		table.insert(p, ui.button {
@@ -697,6 +709,21 @@ local function thumbs(items: { cargo.Item }, narrow: () -> boolean): Node?
 end
 
 local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: State<Queued>, props: Props, narrow: () -> boolean, height: number): Node
+	-- The controller owns round prompts. Their text here is just a label,
+	-- never an editable message or something to steer into another turn.
+	if M.goal_round(q) then
+		return ui.row {
+			role = "listitem",
+			label = q.text,
+			h = height,
+			px = "$space.2",
+			gap = "$space.2",
+			items = "center",
+			color = "$text.secondary",
+			Icon { name = "flag", size = 14 },
+			FadeText { q.text, literal = true, grow = 1, text_size = "$font.size.md" },
+		}
+	end
 	local hovered = ui.use_state(false)
 	local function now(): Queued
 		return row:get()
@@ -1509,6 +1536,8 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		local now = open:get()
 		if now == "queue" and not has_queue() then
 			open:set(nil)
+		elseif now == "goal" and (not props.goal or not props.goal.value:get()) then
+			open:set(nil)
 		elseif now == "todos" and (not has_todos() or (all_done() and not live())) then
 			open:set(nil)
 		elseif (now == "tasks" or now == "agents") and not has(now) then
@@ -1597,6 +1626,33 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 				return loud() > 0
 			end,
 			tone = worst,
+		})
+	end
+
+	if props.goal then
+		local goal = props.goal
+		table.insert(tabs, {
+			id = "goal" :: Tray,
+			glyph = ComposerGoal.glyph(goal, 16),
+			pill_glyph = ComposerGoal.glyph(goal, 14),
+			pill_detail = ComposerGoal.detail(goal),
+			title = "ds.goal.title",
+			count = function(): string
+				return ComposerGoal.count(goal.value:get())
+			end,
+			summary = function(): string
+				local g = goal.value:get()
+				return if g then g.summaryTitle or g.objective else ""
+			end,
+			present = function(): boolean
+				return goal.value:get() ~= nil
+			end,
+			body = ui.presence(function(): string?
+				local g = goal.value:get()
+				return if open:get() == "goal" and g then g.id else nil
+			end, function(): Node
+				return ComposerGoal.body(goal, narrow)
+			end),
 		})
 	end
 
@@ -1965,7 +2021,12 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 				animate = { duration = 220, ease = "outCubic" },
 				enter = { opacity = { 0, 1 }, y = { 6, 0 }, duration = 220, ease = "outCubic" },
 				exit = { opacity = 0, duration = 140 },
-				reorder = props.on_queue_reorder,
+				reorder = if props.on_queue_reorder then function(from: number, to: number)
+					local item = queue:peek()[from]
+					if item and not M.goal_round(item) then
+						(props.on_queue_reorder :: (number, number) -> ())(from, to)
+					end
+				end else nil,
 				item_label = function(q: Queued): string
 					return q.text
 				end,

@@ -33,6 +33,7 @@ pub const BLOCKED: &[&str] = &[
     "files.delete",
     "files.open_external",
     "chat.send",
+    "chat.goal",
     "chat.respond",
     "chat.respond_child",
     "chat.queue",
@@ -1535,7 +1536,7 @@ return ui.column { P {} }"#;
         set(None);
         assert!(refuse("terminal.start").is_ok(), "nothing in preview: all allowed");
         set(Some(Preview { id: "agent".into(), name: "Agent's".into() }));
-        for action in ["terminal.start", "terminal.write", "account.sign_out", "account.delete", "plugins.install", "templates.use", "files.write", "chat.send", "chat.respond", "chat.retry", "chat.queue_edit", "chat.queue_finish", "chat.configure", "files.open_external", "github.forget", "github.disconnect"] {
+        for action in ["terminal.start", "terminal.write", "account.sign_out", "account.delete", "plugins.install", "templates.use", "files.write", "chat.send", "chat.goal", "chat.respond", "chat.retry", "chat.queue_edit", "chat.queue_finish", "chat.configure", "files.open_external", "github.forget", "github.disconnect"] {
             assert!(refuse(action).is_err(), "{action}");
         }
         for action in ["files.read", "files.list", "chat.open", "appearance", "templates.review", "sessions.seen"] {
@@ -1803,10 +1804,12 @@ return ui.column {{
         let installed = |host: &ScriptHost| {
             crate::projects::install(host);
             crate::agents::install(host);
+            crate::chat::goal_action(host);
             crate::sessions::delete_action_for_tests(host);
             super::super::set_off_action_for_tests(host);
         };
         for (action, arg) in [
+            ("chat.goal", r#"{ id = "s1", command = { action = "clear" } }"#),
             ("sessions.delete", r#""s1""#),
             ("projects.delete", r#""p1""#),
             ("agents.remove", r#"{ id = "claude", account = "a1" }"#),

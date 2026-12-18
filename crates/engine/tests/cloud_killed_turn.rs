@@ -134,6 +134,7 @@ impl Disk {
     fn user_message(self, id: &str, created_at: i64) -> Self {
         self.doc
             .push_message(&SessionMessageEntry {
+                origin: None,
                 id: id.into(),
                 role: MessageRole::User,
                 parts: vec![MessagePart::Text {
@@ -153,6 +154,7 @@ impl Disk {
     fn streaming_reply(self, id: &str, created_at: i64) -> Self {
         self.doc
             .push_message(&SessionMessageEntry {
+                origin: None,
                 id: id.into(),
                 role: MessageRole::Assistant,
                 parts: vec![MessagePart::Text {

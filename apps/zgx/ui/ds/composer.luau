@@ -48,6 +48,7 @@ export type Device = {
 export type Notice = {
 	tone: ("neutral" | "info" | "success" | "warning" | "danger")?,
 	text: string,
+	body: string?,
 	spinner: boolean?,
 	action: string?,
 	dismissable: boolean?,
@@ -105,6 +106,7 @@ export type Props = {
 	reach: State<string?>?,
 	reach_default: (() -> string?)?,
 	on_send: ((text: string) -> ())?,
+	on_command: ((text: string) -> boolean)?,
 	on_stop: (() -> ())?,
 	on_escape: (() -> boolean)?,
 	on_attach: (() -> ())?,
@@ -134,6 +136,7 @@ export type Props = {
 	on_queue_save: ((id: string) -> ())?,
 	on_queue_cancel: ((id: string) -> ())?,
 	todos: State<{ dock.Todo }>?,
+	goal: dock.Goal?,
 	on_dismiss_todos: (() -> ())?,
 	tasks: State<{ dock.Task }>?,
 	on_stop_task: ((id: string) -> ())?,
@@ -973,6 +976,10 @@ return ui.component(function(props: Props): Node
 			return
 		end
 		if access_blocked() then
+			return
+		end
+		-- Local commands own the draft until accepted, including any retry.
+		if props.on_command and props.on_command(text) then
 			return
 		end
 		if props.on_send then
@@ -1972,10 +1979,11 @@ return ui.component(function(props: Props): Node
 					if e.key == "Enter" and not e.shift and not enter_breaks then
 						if e.cmd and not has_text() and not has_cargo() and props.queue and props.on_queue_send then
 							local list = props.queue:peek()
-							local newest = list[#list]
-							if newest then
-								props.on_queue_send(newest.id)
-								return true
+							for i = #list, 1, -1 do
+								if not dock.goal_round(list[i]) then
+									props.on_queue_send(list[i].id)
+									return true
+								end
 							end
 						end
 						if stopping() then
@@ -2331,6 +2339,7 @@ return ui.component(function(props: Props): Node
 					id = NOTICE,
 					tone = tone,
 					title = n.text,
+					body = n.body,
 					action = n.action,
 					spinner = n.spinner,
 					dismissable = n.dismissable == true,
@@ -2345,8 +2354,9 @@ return ui.component(function(props: Props): Node
 			return out
 		end)
 	end
-	if props.queue or props.todos or props.tasks or alerts then
+	if props.queue or props.todos or props.tasks or props.goal or alerts then
 		trays, tray_pill = dock.parts {
+			goal = props.goal,
 			queue = props.queue,
 			can_steer = props.can_steer,
 			turn_running = props.turn_running,

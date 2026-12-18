@@ -40,6 +40,21 @@ pub struct SessionMessageEntry {
     pub continuation_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
+    /// Engine-generated round prompts and lifecycle events have a marker.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_origin"
+    )]
+    pub origin: Option<zeron_proto::MessageOrigin>,
+}
+
+/// A damaged optional marker should never cost the message or its transcript frame.
+pub(crate) fn deserialize_origin<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<zeron_proto::MessageOrigin>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -622,6 +637,60 @@ impl SessionDoc {
     pub fn clear_context_usage(&self) -> Result<(), DocError> {
         self.doc.get_map("meta").delete("contextUsage")?;
         self.commit();
+        Ok(())
+    }
+
+    /// A cheap snapshot for watchers to compare before decoding the verdict history.
+    pub fn goal_json(&self) -> Option<loro::LoroStringValue> {
+        match self.doc.get_map("meta").get("goal") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(value))) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn goal(&self) -> Option<zeron_proto::Goal> {
+        serde_json::from_str(&self.goal_json()?).ok()
+    }
+
+    /// Host only. Store the entire round, verdict and budget ledger atomically.
+    /// An unchanged write must not wake the controller again.
+    pub fn set_goal(&self, goal: &zeron_proto::Goal) -> Result<(), DocError> {
+        if self.goal().as_ref() == Some(goal) {
+            return Ok(());
+        }
+        self.doc
+            .get_map("meta")
+            .insert("goal", serde_json::to_string(goal)?)?;
+        self.commit();
+        Ok(())
+    }
+
+    /// Host only. Returns whether the chat had a goal to clear.
+    pub fn clear_goal(&self) -> Result<bool, DocError> {
+        let meta = self.doc.get_map("meta");
+        if meta.get("goal").is_none() {
+            return Ok(false);
+        }
+        meta.delete("goal")?;
+        self.commit();
+        Ok(true)
+    }
+
+    /// A hidden verifier must never auto-resume as a regular chat after a restart.
+    pub fn ask_child(&self) -> Option<String> {
+        match self.doc.get_map("meta").get("askChild") {
+            Some(loro::ValueOrContainer::Value(LoroValue::String(value))) => {
+                Some(value.to_string())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn set_ask_child(&self, marker: &str) -> Result<(), DocError> {
+        if self.ask_child().as_deref() != Some(marker) {
+            self.doc.get_map("meta").insert("askChild", marker)?;
+            self.commit();
+        }
         Ok(())
     }
 
@@ -1428,6 +1497,9 @@ fn write_entry_scalar_fields(map: &LoroMap, entry: &SessionMessageEntry) -> Resu
     if let Some(duration_ms) = entry.duration_ms {
         map.insert("durationMs", duration_ms)?;
     }
+    if let Some(origin) = &entry.origin {
+        map.insert("origin", serde_json::to_value(origin)?)?;
+    }
     Ok(())
 }
 
@@ -1574,6 +1646,8 @@ fn entry_from_json(v: serde_json::Value) -> Result<SessionMessageEntry, DocError
         continuation_of: Option<String>,
         #[serde(default)]
         duration_ms: Option<i64>,
+        #[serde(default, deserialize_with = "deserialize_origin")]
+        origin: Option<zeron_proto::MessageOrigin>,
     }
     match serde_json::from_value::<RawEntry>(v.clone()) {
         Ok(raw) => Ok(SessionMessageEntry {
@@ -1585,6 +1659,7 @@ fn entry_from_json(v: serde_json::Value) -> Result<SessionMessageEntry, DocError
             status: raw.status,
             continuation_of: raw.continuation_of,
             duration_ms: raw.duration_ms,
+            origin: raw.origin,
         }),
         Err(strict_err) => salvage_entry(v, strict_err),
     }
@@ -1640,6 +1715,9 @@ fn salvage_entry(
             .and_then(|s| serde_json::from_value(s.clone()).ok()),
         continuation_of: str_field("continuationOf"),
         duration_ms: obj.get("durationMs").and_then(|x| x.as_i64()),
+        origin: obj
+            .get("origin")
+            .and_then(|value| zeron_proto::MessageOrigin::deserialize(value).ok()),
     })
 }
 
@@ -1816,6 +1894,7 @@ impl<'a> SegmentWriter<'a> {
         write_entry_scalar_fields(
             &map,
             &SessionMessageEntry {
+                origin: None,
                 id: entry_id.into(),
                 role: MessageRole::Assistant,
                 parts: vec![],
@@ -2147,6 +2226,7 @@ mod tests {
         let _slow = loro.subscribe_root(Arc::new(|_| std::thread::sleep(std::time::Duration::from_millis(3))));
         let doc = Arc::new(SessionDoc::from_doc(loro));
         let entry = |id: &str| SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text { id: format!("{id}-text"), text: "words".into() }],
@@ -2209,6 +2289,7 @@ mod tests {
     fn a_read_of_another_doc_during_an_import_still_checks_its_pending_changes() {
         use std::sync::{Arc, Mutex, OnceLock};
         let entry = |id: &str| SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text { id: format!("{id}-text"), text: "words".into() }],
@@ -2254,6 +2335,7 @@ mod tests {
     fn a_read_between_an_overlapping_import_and_its_events_is_whole() {
         use std::sync::{Arc, Mutex, OnceLock};
         let entry = |id: &str| SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text { id: format!("{id}-text"), text: "words".into() }],
@@ -2322,6 +2404,7 @@ mod tests {
             assert_eq!(doc.read_commands().unwrap(), doc.read_commands_whole().unwrap(), "commands, after {what}");
         };
         let entry = |id: &str, words: &str| SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text { id: format!("{id}-text"), text: words.into() }],
@@ -2347,6 +2430,7 @@ mod tests {
             edited_at: None,
             delivery_gate: None,
             config: None,
+            origin: None,
         };
         a.push_queued(&row("q1")).unwrap();
         a.set_queued_text("q1", "later, edited", 2).unwrap();
@@ -2434,6 +2518,7 @@ mod tests {
             cache.reads - before
         };
         let entry = |id: &str, continuation_of: Option<&str>| SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text { id: format!("{id}-text"), text: format!("{id} words") }],
@@ -2515,6 +2600,7 @@ mod tests {
             source_title: "Main conversation".into(),
         };
         doc.push_message(&SessionMessageEntry {
+            origin: None,
             duration_ms: None,
             id: "fork:side".into(),
             role: MessageRole::System,
@@ -2559,6 +2645,7 @@ mod tests {
             to_harness: Some("codex".into()),
         };
         doc.push_message(&SessionMessageEntry {
+            origin: None,
             duration_ms: None,
             id: "switch:1".into(),
             role: MessageRole::System,
@@ -2580,6 +2667,7 @@ mod tests {
         let doc = SessionDoc::init("whale").unwrap();
         for segment in 0..4 {
             doc.push_message(&SessionMessageEntry {
+                origin: None,
                 id: format!("segment-{segment}"),
                 role: MessageRole::Assistant,
                 parts: (0..100)
@@ -2620,6 +2708,7 @@ mod tests {
         let doc = SessionDoc::init("tail").unwrap();
         let push = |id: &str, parts: usize, continuation_of: Option<&str>| {
             doc.push_message(&SessionMessageEntry {
+                origin: None,
                 id: id.into(),
                 role: MessageRole::Assistant,
                 parts: (0..parts)
@@ -2731,6 +2820,7 @@ mod tests {
 
     fn user_entry(id: &str, text: &str) -> SessionMessageEntry {
         SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text {
@@ -2743,6 +2833,121 @@ mod tests {
             continuation_of: None,
             duration_ms: None,
         }
+    }
+
+    #[test]
+    fn goal_state_replicates_and_clears_without_redundant_commits() {
+        use zeron_proto::{Goal, GoalLimits, GoalReasonKind, GoalStatus};
+
+        let host = SessionDoc::init("chat").unwrap();
+        assert_eq!(host.goal(), None);
+        host.push_message(&user_entry("u1", "hello")).unwrap();
+        let cached = host.read_entries_shared().unwrap();
+        let reads = host.entries_read();
+        let mut goal = Goal::new("g", "Fix the build", &GoalLimits::default(), 1).unwrap();
+        host.set_goal(&goal).unwrap();
+        let replica = SessionDoc::from_doc(LoroDoc::new());
+        replica.import(&host.export_snapshot().unwrap()).unwrap();
+        assert_eq!(replica.goal().as_ref(), Some(&goal));
+
+        let before = host.doc().oplog_vv();
+        host.set_goal(&goal).unwrap();
+        assert_eq!(host.doc().oplog_vv(), before);
+        goal.stop(GoalStatus::Paused, GoalReasonKind::User, "Paused");
+        host.set_goal(&goal).unwrap();
+        replica
+            .import(&host.export(ExportMode::updates(&before)).unwrap())
+            .unwrap();
+        assert_eq!(replica.goal(), Some(goal));
+
+        let before = host.doc().oplog_vv();
+        assert!(host.clear_goal().unwrap());
+        let cleared = host.doc().oplog_vv();
+        assert!(!host.clear_goal().unwrap());
+        assert_eq!(host.doc().oplog_vv(), cleared);
+        replica
+            .import(&host.export(ExportMode::updates(&before)).unwrap())
+            .unwrap();
+        assert_eq!(replica.goal(), None);
+        // Goal-only changes leave cached transcript entries untouched.
+        let current = host.read_entries_shared().unwrap();
+        assert_eq!(host.entries_read(), reads);
+        assert!(std::sync::Arc::ptr_eq(&cached[0], &current[0]));
+    }
+
+    #[test]
+    fn goal_rebuild_preserves_future_fields_and_verifier_marker() {
+        let doc = SessionDoc::init("chat").unwrap();
+        let meta = doc.doc().get_map("meta");
+        meta.insert("goal", "{not-json").unwrap();
+        doc.commit();
+        assert!(doc.goal().is_none());
+        assert!(doc.clear_goal().unwrap());
+        let raw = r#"{"id":"g","objective":"ship","future":{"key":1}}"#;
+        meta.insert("goal", raw).unwrap();
+        doc.commit();
+        doc.set_goal(&doc.goal().unwrap()).unwrap();
+        let rebuilt = crate::rebuild_thin_doc(&doc).unwrap().doc;
+        assert_eq!(rebuilt.goal().unwrap().id, "g");
+        assert_eq!(rebuilt.goal_json().unwrap().as_str(), raw);
+
+        let verifier = SessionDoc::init("verifier").unwrap();
+        verifier.set_ask_child("verifier").unwrap();
+        let before = verifier.doc().oplog_vv();
+        verifier.set_ask_child("verifier").unwrap();
+        assert_eq!(verifier.doc().oplog_vv(), before);
+        let rebuilt = crate::rebuild_thin_doc(&verifier).unwrap().doc;
+        assert_eq!(rebuilt.ask_child().as_deref(), Some("verifier"));
+    }
+
+    #[test]
+    fn goal_origins_survive_rebuild_and_damaged_entries() {
+        use zeron_proto::{GoalEventKind, MessageOrigin};
+
+        let doc = SessionDoc::init("chat").unwrap();
+        let mut round = user_entry("goal-g-r1", "round prompt");
+        round.origin = Some(MessageOrigin::Goal {
+            goal_id: "g".into(),
+            round: 1,
+            title: "Fix the build".into(),
+        });
+        let mut event = user_entry("event", "verified");
+        event.role = MessageRole::System;
+        event.origin = Some(MessageOrigin::GoalEvent {
+            goal_id: "g".into(),
+            event: GoalEventKind::Complete,
+            round: 1,
+            title: "Fix the build".into(),
+            detail: "Build passed".into(),
+            verifier_chat_id: Some("verifier".into()),
+        });
+        let plain = user_entry("plain", "hello");
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("origin")
+                .is_none()
+        );
+        let expected = [round, event, plain];
+        for entry in &expected {
+            doc.push_message(entry).unwrap();
+        }
+        let rebuilt = crate::rebuild_thin_doc(&doc).unwrap().doc;
+        assert_eq!(rebuilt.read_entries().unwrap(), expected);
+        assert_eq!(rebuilt.read_entries_whole().unwrap(), expected);
+
+        let mut raw = serde_json::to_value(&expected[0]).unwrap();
+        raw["origin"] = serde_json::json!({"kind": "goal", "round": "invalid"});
+        let entry = decode_entry_json(raw.clone()).unwrap();
+        assert!(entry.origin.is_none());
+        assert_eq!(entry.parts, expected[0].parts);
+        assert_eq!(
+            serde_json::from_value::<SessionMessageEntry>(raw.clone()).unwrap(),
+            entry
+        );
+        raw["origin"] = serde_json::to_value(&expected[0].origin).unwrap();
+        raw.as_object_mut().unwrap().remove("deviceId");
+        assert_eq!(decode_entry_json(raw).unwrap().origin, expected[0].origin);
     }
 
     #[test]
@@ -2996,6 +3201,7 @@ mod tests {
         };
         let doc = SessionDoc::init("chat-1").unwrap();
         doc.push_message(&SessionMessageEntry {
+            origin: None,
             id: "m1".into(),
             role: MessageRole::Assistant,
             parts: vec![input("r1"), input("r2")],
@@ -3038,6 +3244,7 @@ mod tests {
         };
         let doc = SessionDoc::init("chat-1").unwrap();
         doc.push_message(&SessionMessageEntry {
+            origin: None,
             id: "m1".into(),
             role: MessageRole::Assistant,
             parts: vec![answered.clone()],
@@ -3436,6 +3643,7 @@ mod tests {
     fn pre_strip_doc_parts_still_round_trip() {
         let doc = SessionDoc::init("chat-3").unwrap();
         doc.push_message(&SessionMessageEntry {
+            origin: None,
             id: "m1".into(),
             role: MessageRole::Assistant,
             parts: vec![MessagePart::Tool {

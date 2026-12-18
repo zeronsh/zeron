@@ -1152,6 +1152,36 @@
         "attachments": "No attachments match “{q}”"
       },
       "placeholder": "Search files, chats, attachments"
+    },
+    "goal": {
+      "title": "Goal",
+      "active": "Active",
+      "verifying": "Verifying",
+      "paused": "Paused",
+      "complete": "Complete",
+      "budgetLimited": "Limit reached",
+      "unknown": "Unknown status",
+      "pause": "Pause",
+      "pause_goal": "Pause goal",
+      "resume": "Resume",
+      "resume_goal": "Resume goal",
+      "extend": "Extend and resume",
+      "extend_goal": "Extend limits and resume goal",
+      "clear": "Clear goal",
+      "round": "Round {n}",
+      "rounds": "Round {n} of {limit}",
+      "waiting": "Waiting to start",
+      "time_limit": "{used} of {limit}",
+      "tokens": "{used} tokens",
+      "token_limit": "{used} of {limit} tokens",
+      "verifier_provider": "Verifier · {name}",
+      "verifier_tokens": "{used} verifier tokens",
+      "verdicts": "Verifier results",
+      "pass": "Passed",
+      "notSatisfied": "Needs work",
+      "failed": "Verification failed",
+      "next": "Next step · {text}",
+      "open_verifier": "Open verifier chat"
     }
   },
   "settings": {
@@ -3170,7 +3200,8 @@
       "files": "Zeron: open project files",
       "terminal": "Zeron: open a terminal",
       "rename": "Zeron: rename this conversation",
-      "stop": "Zeron: stop the active run"
+      "stop": "Zeron: stop the active run",
+      "goal": "Set a goal or check progress"
     },
     "find": {
       "no_results": "No results",
@@ -3373,6 +3404,32 @@
       "other": "Something else",
       "failed": "Couldn't answer that subagent",
       "stop_failed": "Couldn't stop that subagent"
+    },
+    "goal": {
+      "empty": "No goal yet. Type /goal followed by an objective.",
+      "help": "/goal Fix the build and run the tests\nType your objective or pick an optional limit from the menu.",
+      "show": "Show goal progress",
+      "change": "Replace the current goal",
+      "five_rounds": "5 rounds",
+      "half_hour": "30 minutes",
+      "fifty_k": "50k tokens",
+      "separate": "Use as verifier",
+      "round_cap": "Stop after five rounds",
+      "token_cap": "Include verifier tokens",
+      "verifier_choice": "Send verification to codex, claude-code or opencode",
+      "time_cap": "Stop after 30 minutes",
+      "objective": "Add an objective after the limits.",
+      "flags": "Use --rounds, --tokens, --seconds or --verifier once each.",
+      "rounds": "Use a whole number from 1 to 200 after --rounds.",
+      "positive": "Use positive whole numbers for tokens and seconds.",
+      "overflow": "Desktop limits must be below 9,000,000,000,000,000.",
+      "replace": "Add the new objective after /goal replace.",
+      "exists": "This chat already has a goal. Use /goal replace followed by the new objective.",
+      "long": "Use 4,000 characters or fewer for the goal.",
+      "attachments": "Send or remove the attachments before setting a goal.",
+      "failed": "Couldn’t update the goal. Try again.",
+      "unsupported": "Update Zeron on this device and the chat’s host to use goals.",
+      "verifier": "Goal verifier · Round {n}"
     }
   },
   "panel": {

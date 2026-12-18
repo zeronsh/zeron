@@ -9,6 +9,7 @@ pub mod device_paths;
 pub mod entities;
 pub mod annotation;
 pub mod file_mentions;
+pub mod goal;
 pub mod invocation;
 pub mod mcp;
 pub mod motion;
@@ -32,6 +33,7 @@ pub use delegation::{
     DelegationBaseline, DelegationMode, DeliveryState, WakeItem, WakeKind, WakeNotice,
 };
 pub use entities::*;
+pub use goal::*;
 pub use mcp::*;
 pub use preview::*;
 pub use program_status::*;

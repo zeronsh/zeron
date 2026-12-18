@@ -261,6 +261,7 @@ pub(crate) fn entry(
     parts: Vec<MessagePart>,
 ) -> SessionMessageEntry {
     SessionMessageEntry {
+        origin: None,
         id: id.into(),
         role,
         parts,
