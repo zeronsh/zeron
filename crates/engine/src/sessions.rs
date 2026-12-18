@@ -1374,6 +1374,14 @@ impl SessionsEngine {
         request.disable_native_subagents = false;
         request.code_mode = false;
         request.zeron_mcp_only = false;
+        let harness = self.inner.registry.resolve(harness_id)?;
+        let requested = request.effective_access();
+        request.access = requested.honored_by(harness.access_modes()).ok_or_else(|| {
+            EngineError::Other(format!(
+                "This agent cannot run with {} permissions. Choose another access mode or agent.",
+                requested.label()
+            ))
+        })?;
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -1544,7 +1552,6 @@ impl SessionsEngine {
             return Ok(String::new());
         }
         tracing::debug!(target: "first_word", chat = %chat_id, "dispatch: fresh run");
-        let harness = self.inner.registry.resolve(harness_id)?;
         let handle = self.doc_handle(chat_id)?;
         let user_id = message_id.unwrap_or_else(new_id);
         let revival = {
@@ -5064,17 +5071,6 @@ fn subagent_chip_update(event: &AgentEvent) -> Option<&'static str> {
     }
 }
 
-fn auto_unavailable(
-    request: &RunRequest,
-    offered: &[zeron_proto::AccessMode],
-) -> Option<zeron_harness::HarnessError> {
-    (!request.auto_approve && request.access.honored_by(offered).is_none()).then(|| {
-        zeron_harness::HarnessError::Protocol(
-            "This agent can't run in Auto. Choose another access mode or agent.".into(),
-        )
-    })
-}
-
 fn cap_review_text(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", text[..at].trim_end()),
@@ -6265,9 +6261,7 @@ async fn drive_run(
         }
         crate::runner::mark_setup_shown();
     }
-    let prepared = if let Some(refused) = auto_unavailable(&request, harness.access_modes()) {
-        Err(refused)
-    } else if harness_id == HarnessId::Cursor {
+    let prepared = if harness_id == HarnessId::Cursor {
         cursor_unstarted_history(
             &doc,
             &resume_state.user_message_id,
@@ -9083,19 +9077,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auto_is_refused_where_it_would_become_full_access() {
-        use zeron_proto::AccessMode::{self, *};
-        let asking = |access: AccessMode, auto_approve: bool| RunRequest {
-            access,
-            auto_approve,
-            ..request()
-        };
-        assert!(auto_unavailable(&asking(Auto, false), &[FullAccess]).is_some());
-        assert!(auto_unavailable(&asking(Auto, true), &[FullAccess]).is_none());
-        assert!(auto_unavailable(&asking(Auto, false), &AccessMode::ALL).is_none());
-        assert!(auto_unavailable(&asking(Auto, false), &AccessMode::WITH_AUTO).is_none());
-        assert!(auto_unavailable(&asking(Supervised, false), &[FullAccess]).is_none());
+    #[tokio::test]
+    async fn restricted_requests_never_start_a_full_access_only_agent() {
+        use zeron_proto::AccessMode::*;
+        let temp = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let registry = crate::HarnessRegistry::new();
+        registry.register(Arc::new(IdleStartupFixture {
+            idle_calls: calls.clone(),
+            inference_calls: calls.clone(),
+            fail: false,
+        }));
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            Arc::new(registry),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.workspace
+            .create_chat("restricted", None, Some(&core.device_id), None, None)
+            .unwrap();
+        for access in [Supervised, AutoAcceptEdits, Auto] {
+            let req = RunRequest { access, auto_approve: false, ..request() };
+            let err = core.sessions.dispatch("restricted", HarnessId::Codex, req, None)
+                .await.unwrap_err();
+            assert!(err.to_string().contains(access.label()), "{err}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     fn request() -> RunRequest {

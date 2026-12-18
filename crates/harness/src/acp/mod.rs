@@ -2174,11 +2174,17 @@ impl AcpHarness {
     }
 
     fn access_for(&self, request: &RunRequest) -> Option<AccessMode> {
-        if request.auto_approve {
-            Some(AccessMode::FullAccess)
-        } else {
-            request.access.honored_by(self.spec.access_modes)
-        }
+        request.effective_access().honored_by(self.spec.access_modes)
+    }
+
+    fn require_access(&self, request: &RunRequest) -> Result<AccessMode, HarnessError> {
+        self.access_for(request).ok_or_else(|| {
+            HarnessError::Protocol(format!(
+                "{} cannot run with {} permissions. Choose another access mode or agent.",
+                self.spec.display_name,
+                request.effective_access().label()
+            ))
+        })
     }
 
     pub fn devin() -> Self {
@@ -4095,7 +4101,7 @@ impl Harness for AcpHarness {
 
     async fn prewarm(&self, key: &str, request: RunRequest) -> Result<(), HarnessError> {
         self.discard_warm(key).await;
-        let access = self.access_for(&request);
+        let access = Some(self.require_access(&request)?);
         let spawned = self
             .spawn_agent(
                 Some(&request.cwd),
@@ -4166,12 +4172,7 @@ impl AcpHarness {
         controls: RunControls,
         spawned: Option<Spawned>,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        let access = self.access_for(&request).ok_or_else(|| {
-            HarnessError::Protocol(format!(
-                "{} cannot run in Auto or a stricter access mode. Choose another agent or explicitly select Full access.",
-                self.spec.display_name
-            ))
-        })?;
+        let access = self.require_access(&request)?;
         let (guards, mut child, stderr_tail, sign_in_prompted) = match spawned {
             Some(spawned) => spawned,
             None => {

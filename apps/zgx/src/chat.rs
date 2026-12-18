@@ -3066,6 +3066,7 @@ pub(crate) fn made(params: &Json) {
 }
 
 fn catalog_of(listed: &[Json], by: &HashMap<String, Vec<Json>>, done: bool, device: Option<&str>) -> Value {
+    use zeron_proto::AccessMode;
     let any = by.values().any(|l| !l.is_empty());
     let state = if any || done { "ready" } else { "looking" };
     let mut harnesses = Vec::new();
@@ -3075,15 +3076,20 @@ fn catalog_of(listed: &[Json], by: &HashMap<String, Vec<Json>>, done: bool, devi
         let Some(list) = by.get(id).filter(|l| !l.is_empty()) else {
             continue;
         };
+        let modes: Vec<AccessMode> = h["accessModes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|mode| serde_json::from_value(mode.clone()).ok())
+            .collect();
         harnesses.push(Value::record([
             ("id", Value::from(id)),
             ("label", Value::from(h["name"].as_str().unwrap_or(id))),
             ("mark", Value::from(mark(id).as_str())),
             ("icon", h["icon"].as_str().map_or(Value::Nil, Value::from)),
-            (
-                "auto",
-                Value::Bool(h["accessModes"].as_array().is_some_and(|m| m.iter().any(|x| x == "auto"))),
-            ),
+            ("supervised", Value::Bool(modes.contains(&AccessMode::Supervised))),
+            ("edits", Value::Bool(AccessMode::AutoAcceptEdits.honored_by(&modes).is_some())),
+            ("auto", Value::Bool(modes.contains(&AccessMode::Auto))),
         ]));
         for m in list {
             models.push(model_value(id, m));
@@ -8071,6 +8077,24 @@ mod tests {
         assert!(super::held_elsewhere(Some("mac"), "phone"));
         assert!(!super::held_elsewhere(Some("mac"), "mac"));
         assert!(!super::held_elsewhere(None, "mac"));
+    }
+
+    #[test]
+    fn access_catalog_never_offers_restricted_modes_that_would_escalate() {
+        let models = HashMap::from([("agent".into(), vec![json!({ "id": "model" })])]);
+        for (modes, supervised, edits, auto) in [
+            (json!(["full-access"]), false, false, false),
+            (json!(["auto", "full-access"]), false, false, true),
+            (json!(["supervised", "full-access"]), true, true, false),
+            (json!(["auto-accept-edits", "full-access"]), false, true, false),
+        ] {
+            let agent = json!({ "id": "agent", "accessModes": modes });
+            let catalog = catalog_of(&[agent], &models, true, None);
+            let Some(Value::List(list)) = catalog.field("harnesses") else { panic!("harnesses") };
+            for (key, expected) in [("supervised", supervised), ("edits", edits), ("auto", auto)] {
+                assert_eq!(list[0].field(key), Some(&Value::Bool(expected)), "{modes}: {key}");
+            }
+        }
     }
 
     #[test]
