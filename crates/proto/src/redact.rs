@@ -1074,6 +1074,23 @@ mod tests {
     }
 
     #[test]
+    fn camel_case_credentials_stay_masked_in_compact_and_pretty_json() {
+        for redact in [redact_output, redact_command_output] {
+            for label in [
+                "accessToken",
+                "refreshToken",
+                "sessionToken",
+                "secretAccessKey",
+            ] {
+                for separator in [":", ": ", ":\n  "] {
+                    let field = |value: &str| format!(r#"{{"{label}"{separator}"{value}"}}"#);
+                    assert_eq!(redact(&field("short")), field(REDACTED));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn command_exceptions_do_not_override_secret_contexts() {
         for label in [
             "accessToken",
