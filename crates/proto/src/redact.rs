@@ -2,56 +2,7 @@ pub fn redact_output(text: &str) -> String {
     redact_with(&strip_ansi(text), Redactor::default())
 }
 
-pub const SHOW_SECRETS_FILE: &str = "show-secrets-in-output";
-
-static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-static HIDING: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
-
-pub fn follow_preference(data_dir: &std::path::Path) {
-    let _ = DATA_DIR.set(data_dir.to_path_buf());
-}
-
-pub fn shows_secrets(data_dir: &std::path::Path) -> bool {
-    data_dir.join(SHOW_SECRETS_FILE).exists()
-}
-
-pub fn set_show_secrets(data_dir: &std::path::Path, on: bool) -> std::io::Result<()> {
-    let marker = data_dir.join(SHOW_SECRETS_FILE);
-    let result = if on {
-        std::fs::create_dir_all(data_dir).and_then(|()| std::fs::write(marker, b""))
-    } else {
-        match std::fs::remove_file(marker) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        }
-    };
-    if let Ok(mut hiding) = HIDING.lock() {
-        *hiding = None;
-    }
-    result
-}
-
-pub fn hides_secrets() -> bool {
-    let Some(dir) = DATA_DIR.get() else {
-        return true;
-    };
-    let Ok(mut hiding) = HIDING.lock() else {
-        return true;
-    };
-    if let Some((at, hides)) = *hiding
-        && at.elapsed() < std::time::Duration::from_secs(2)
-    {
-        return hides;
-    }
-    let hides = !shows_secrets(dir);
-    *hiding = Some((std::time::Instant::now(), hides));
-    hides
-}
-
 pub fn redact_command_output(text: &str) -> String {
-    if !hides_secrets() {
-        return strip_ansi(text);
-    }
     let text = drop_private_keys(&strip_ansi(text));
     redact_with(
         &text,
@@ -95,7 +46,10 @@ enum State {
     Text,
     Separator(Label),
     Value(Label),
-    Hidden { quote: Option<char>, masked: bool },
+    Hidden {
+        quote: Option<char>,
+        masked: bool,
+    },
 }
 
 #[derive(Default)]
@@ -127,7 +81,14 @@ impl Redactor {
     }
 
     fn word(&mut self, word: &str) {
-        self.segment(word);
+        if self.command
+            && matches!(self.state, State::Text)
+            && ordinary_command_word(word, &self.previous, &self.space)
+        {
+            self.emit(word);
+        } else {
+            self.segment(word);
+        }
         self.previous = word.to_ascii_lowercase();
     }
 
@@ -155,6 +116,15 @@ impl Redactor {
                 }
                 self.state = State::Text;
                 match label {
+                    // A status in plain command output, never an OAuth assignment.
+                    Label::Secret
+                        if self.command
+                            && self.previous == "state:"
+                            && !self.space.contains('\n')
+                            && matches!(part, "open" | "closed" | "merged") =>
+                    {
+                        self.emit(part);
+                    }
                     Label::Secret => self.secret_value(part),
                     Label::Authorization => self.authorization_value(part),
                 }
@@ -164,14 +134,20 @@ impl Redactor {
     }
 
     fn text(&mut self, part: &str) {
+        if self.command && part.eq_ignore_ascii_case("author:") {
+            self.emit(part);
+            return;
+        }
         if let Some(parts) = parse_label(part) {
             let kind = label_kind(parts.key, &self.previous)
                 .or_else(|| {
                     (self.command && command_secret_key(parts.key)).then_some(Label::Secret)
                 })
                 .or_else(|| {
-                    (parts.quoted && JSON_SECRET_KEYS.contains(&parts.key.to_ascii_lowercase().as_str()))
-                        .then_some(Label::Secret)
+                    let assigned = parts.rest.is_some_and(|rest| {
+                        part[..part.len() - rest.len()].ends_with('=') && !rest.is_empty()
+                    });
+                    (self.command && assigned && is_env_key(parts.key)).then_some(Label::Secret)
                 });
             match (kind, parts.rest) {
                 (Some(label), None) => {
@@ -300,7 +276,6 @@ impl Redactor {
 struct LabelParts<'a> {
     key: &'a str,
     rest: Option<&'a str>,
-    quoted: bool,
 }
 
 fn parse_label(word: &str) -> Option<LabelParts<'_>> {
@@ -328,11 +303,7 @@ fn parse_label(word: &str) -> Option<LabelParts<'_>> {
         after = unquoted;
     }
     if after.is_empty() {
-        return Some(LabelParts {
-            key,
-            rest: None,
-            quoted: quote.is_some(),
-        });
+        return Some(LabelParts { key, rest: None });
     }
     let rest = strip_separator(after)?;
     if rest.starts_with("//") {
@@ -341,7 +312,6 @@ fn parse_label(word: &str) -> Option<LabelParts<'_>> {
     Some(LabelParts {
         key,
         rest: Some(rest),
-        quoted: quote.is_some(),
     })
 }
 
@@ -359,43 +329,8 @@ fn label_kind(key: &str, previous: &str) -> Option<Label> {
     {
         return None;
     }
-    secret_key_name(&key).then_some(Label::Secret)
-}
-
-fn secret_key_name(key: &str) -> bool {
-    let words: Vec<String> = split_key(key);
-    if words.iter().any(|w| SECRET_WORDS.contains(&w.as_str())) {
-        return true;
-    }
-    if SECRET_COMPOUNDS.iter().any(|joined| key.replace(['_', '-', '.'], "") == *joined) {
-        return true;
-    }
-    words.iter().any(|w| w == "key")
-        && words.iter().any(|w| KEY_KINDS.contains(&w.as_str()))
-}
-
-fn split_key(key: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut previous_lower = false;
-    for c in key.chars() {
-        if matches!(c, '_' | '-' | '.' | ' ') {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            previous_lower = false;
-            continue;
-        }
-        if c.is_ascii_uppercase() && previous_lower && !word.is_empty() {
-            words.push(std::mem::take(&mut word));
-        }
-        previous_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-        word.push(c.to_ascii_lowercase());
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
+    (EXACT_SECRET_KEYS.contains(&key.as_str()) || SECRET_KEYS.iter().any(|k| key.contains(k)))
+        .then_some(Label::Secret)
 }
 
 fn command_secret_key(key: &str) -> bool {
@@ -447,9 +382,6 @@ fn drop_private_keys(text: &str) -> String {
 }
 
 pub fn command_prints_secrets(command: &str) -> bool {
-    if !hides_secrets() {
-        return false;
-    }
     let flat: String = command
         .chars()
         .map(|c| {
@@ -496,8 +428,8 @@ fn segment_prints_secrets(words: Vec<&str>) -> bool {
         "env" => args.iter().all(|a| a.starts_with('-') || a.contains('=')),
         "export" | "declare" | "typeset" => args.is_empty() || has("-p") || has("-x"),
         "set" => args.is_empty(),
-        "cat" | "bat" | "less" | "more" | "head" | "tail" | "strings" | "xxd" | "nl" | "grep" | "rg"
-        | "sed" | "awk" | "cut" | "sort" | "jq" | "yq" | "od" | "hexdump" | "diff" => {
+        "cat" | "bat" | "less" | "more" | "head" | "tail" | "strings" | "xxd" | "nl" | "grep"
+        | "rg" | "sed" | "awk" | "cut" | "sort" | "jq" | "yq" | "od" | "hexdump" | "diff" => {
             args.iter().any(|a| secret_file(a))
         }
         "base64" => has("-d") || has("--decode") || has("-D"),
@@ -533,24 +465,27 @@ fn secret_file(arg: &str) -> bool {
         return false;
     }
     let base = arg.rsplit('/').next().unwrap_or(arg).to_ascii_lowercase();
-    if matches!(
-        base.as_str(),
-        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-    ) || base.ends_with(".pub")
-    {
-        return false;
-    }
-    base.starts_with(".env")
+    (base.starts_with(".env")
+        && !matches!(
+            base.as_str(),
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        ))
         || base.contains("credentials")
         || base.starts_with("secrets.")
         || arg.ends_with(".kube/config")
         || arg.ends_with(".docker/config.json")
         || base.ends_with(".pem")
         || base.ends_with(".key")
-        || base.starts_with("id_")
+        || (base.starts_with("id_") && !base.ends_with(".pub"))
         || matches!(
             base.as_str(),
-            ".netrc" | ".pgpass" | ".npmrc" | ".pypirc" | "grant.json" | ".git-credentials" | "auth.json"
+            ".netrc"
+                | ".pgpass"
+                | ".npmrc"
+                | ".pypirc"
+                | "grant.json"
+                | ".git-credentials"
+                | "auth.json"
         )
         || arg.contains("ZERON_RUN_FILE")
 }
@@ -635,30 +570,23 @@ fn redact_labeled_value(word: &str) -> String {
 
 const REDACTED: &str = "[redacted]";
 
-const JSON_SECRET_KEYS: &[&str] = &["access", "refresh"];
-
-const SECRET_WORDS: &[&str] = &[
+const SECRET_KEYS: &[&str] = &[
     "token",
-    "tokens",
     "secret",
-    "secrets",
     "password",
     "passwd",
-    "pwd",
-    "passphrase",
-    "credential",
-    "credentials",
-    "cookie",
-    "otp",
+    "key",
+    "code",
+    "state",
     "verifier",
-    "apikey",
-    "privatekey",
-    "sessionid",
+    "session",
+    "cookie",
+    "auth",
+    "credential",
+    "otp",
 ];
 
-const SECRET_COMPOUNDS: &[&str] = &["apikey", "privatekey", "secretkey", "accesskey", "clientsecret", "sessionid"];
-
-const KEY_KINDS: &[&str] = &["api", "private", "secret", "access", "signing", "encryption", "master", "license", "ssh"];
+const EXACT_SECRET_KEYS: &[&str] = &["access", "refresh"];
 
 const SECRET_PREFIXES: &[&str] = &[
     "sk-",
@@ -692,7 +620,7 @@ fn redact_word(word: &str, previous: &str) -> String {
         return word.to_string();
     }
     let prev = previous.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    let redacted = if prev == "bearer" || prev == "basic" || (SECRET_WORDS.contains(&prev) && looks_random(core)) {
+    let redacted = if prev == "bearer" || prev == "basic" {
         REDACTED.to_string()
     } else {
         redact_core(core)
@@ -709,7 +637,7 @@ fn redact_core(core: &str) -> String {
             let key = core[..at].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
             let value = &core[at + 1..];
             let lower = key.to_ascii_lowercase();
-            if !value.is_empty() && secret_key_name(&lower) {
+            if !value.is_empty() && SECRET_KEYS.iter().any(|k| lower.contains(k)) {
                 return format!("{}{sep}{REDACTED}", &core[..at]);
             }
         }
@@ -756,33 +684,78 @@ fn redact_url(url: &str, scheme_end: usize) -> String {
     format!("{scheme}{authority}{path}{tail}")
 }
 
-fn looks_like_secret(token: &str) -> bool {
+fn known_token(token: &str) -> bool {
     if token.starts_with("eyJ") && token.contains('.') && token.len() > 20 {
         return true;
     }
-    if SECRET_PREFIXES
+    SECRET_PREFIXES
         .iter()
         .any(|p| token.starts_with(p) && token.len() >= p.len() + 8)
+}
+
+// Limit exceptions to plain command output. Labelled values, URL segments,
+// and diagnostic logs still go through the full redactor.
+fn ordinary_command_word(word: &str, previous: &str, space: &str) -> bool {
+    if word.len() < 32 || known_token(word) || word.contains(['=', ':', '/', '+']) {
+        return false;
+    }
+    let new_line = space.contains(['\n', '\r']);
+    if !new_line
+        && previous == "commit"
+        && matches!(word.len(), 40 | 64)
+        && word.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return true;
     }
-    false
-}
-
-fn looks_random(token: &str) -> bool {
-    if token.len() < 16 || !token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-')) {
+    let previous = previous.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if matches!(previous, "bearer" | "basic")
+        || (!new_line && (label_kind(previous, "").is_some() || command_secret_key(previous)))
+    {
         return false;
     }
-    let mut switches = 0;
-    let mut last: Option<bool> = None;
-    for c in token.chars().filter(char::is_ascii_alphanumeric) {
-        let digit = c.is_ascii_digit();
-        if last.is_some_and(|was| was != digit) {
-            switches += 1;
-        }
-        last = Some(digit);
+    if word.len() == 36 && uuid::Uuid::try_parse(word).is_ok() {
+        return true;
     }
-    switches >= 4
+    let Some((stem, ext)) = word.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "md" | "txt"
+            | "rs"
+            | "toml"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "py"
+            | "luau"
+            | "png"
+            | "jpg"
+            | "svg"
+            | "pdf"
+    ) && stem.contains(['-', '_'])
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn looks_like_secret(token: &str) -> bool {
+    if known_token(token) {
+        return true;
+    }
+    if token.starts_with(['/', '~', '.']) || token.matches('/').count() >= 3 {
+        return false;
+    }
+    token.len() >= 32
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '_' | '-' | '.'))
+        && token.chars().any(|c| c.is_ascii_digit())
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+        && !token.contains("..")
 }
 
 fn looks_like_device_code(token: &str) -> bool {
@@ -840,7 +813,7 @@ mod tests {
     fn spaced_and_pretty_printed_labels_hide_their_values() {
         let cases = [
             ("token: abc123def", "token: [redacted]"),
-            ("state = secret-value", "state = secret-value"),
+            ("state = secret-value", "state = [redacted]"),
             ("password: hunter2", "password: [redacted]"),
             (
                 r#""access_token": "abc123""#,
@@ -860,7 +833,7 @@ mod tests {
     #[test]
     fn short_labelled_secrets_and_other_auth_schemes_are_redacted() {
         assert_eq!(redact_output("otp: 1234"), "otp: [redacted]");
-        assert_eq!(redact_output("state: 7"), "state: 7");
+        assert_eq!(redact_output("state: 7"), "state: [redacted]");
         assert_eq!(
             redact_output("Authorization: token abc123def"),
             "Authorization: token [redacted]"
@@ -1000,6 +973,7 @@ mod tests {
         for secret in [
             "abc/def",
             "gho_x",
+            "debug",
             "hunter2",
             "s3cret",
             "\"k\"",
@@ -1007,7 +981,6 @@ mod tests {
         ] {
             assert!(!out.contains(secret), "{secret} survived: {out}");
         }
-        assert!(out.contains("RUST_LOG=debug"), "{out}");
         assert!(out.contains("AWS_SECRET_ACCESS_KEY=[redacted]"), "{out}");
         assert!(out.contains("export GITHUB_TOKEN=[redacted]"), "{out}");
         assert!(
@@ -1067,7 +1040,7 @@ mod tests {
              sha: 0123456789abcdef0123456789abcdef01234567\n",
         );
         assert!(!out.contains("eyJ"), "{out}");
-        assert!(out.contains("0123456789abcdef0123456789abcdef01234567"), "{out}");
+        assert!(!out.contains("0123456789abcdef0123"), "{out}");
     }
 
     #[test]
@@ -1081,39 +1054,92 @@ mod tests {
         ] {
             assert!(command_prints_secrets(command), "{command}");
         }
-        for command in ["cat .env.example", "cat ~/.ssh/id_ed25519.pub", "grep TODO src/main.rs"] {
+        for command in [
+            "cat .env.example",
+            "cat ~/.ssh/id_ed25519.pub",
+            "grep TODO src/main.rs",
+        ] {
             assert!(!command_prints_secrets(command), "{command}");
         }
     }
 
     #[test]
-    fn showing_secrets_is_a_marker_in_the_data_dir() {
-        let dir = std::env::temp_dir().join(format!("zeron-show-secrets-{}", std::process::id()));
-        assert!(!shows_secrets(&dir));
-        set_show_secrets(&dir, true).unwrap();
-        assert!(shows_secrets(&dir));
-        set_show_secrets(&dir, false).unwrap();
-        assert!(!shows_secrets(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn ordinary_command_output_preserves_files_and_identifiers() {
+        let listing = "-rw-r--r-- 1 user staff 11374 Oct 30 14:21 DEEPMERGE_PATCH_CLAUDE_R1_20261030.md\n\
+            ENROLLMENT_LINK_FORMAT_VALIDATION_20261029.md\n\
+            2026-12-11-slate-groups-drag-review-notes-v2.md\n\
+            commit c71f2c42f8a9e3b1d4f6a7c8e9b0a1d2e3f4a5b6\n\
+            id 550e8400-e29b-41d4-a716-446655440000\nstate: open\nauthor: someone";
+        assert_eq!(redact_command_output(listing), listing);
     }
 
     #[test]
-    fn long_file_names_in_listings_are_kept() {
-        let listing = "-rw-r--r--@ 1 vipin staff 11374 Oct 30 14:21 DEEPMERGE_PATCH_CLAUDE_R1_20261030.md\n\
-            -rw-r--r--@ 1 vipin staff 6658 Oct 29 03:47 ENROLLMENT_LINK_FORMAT_VALIDATION_20261029.md\n\
-            2026-12-11-slate-groups-drag-review-notes-v2.md";
-        let out = redact_command_output(listing);
-        assert!(out.contains("DEEPMERGE_PATCH_CLAUDE_R1_20261030.md"), "{out}");
-        assert!(out.contains("ENROLLMENT_LINK_FORMAT_VALIDATION_20261029.md"), "{out}");
-        assert!(out.contains("2026-12-11-slate-groups-drag-review-notes-v2.md"), "{out}");
-        let token = redact_command_output("token aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
-        assert!(token.contains("[redacted]"), "{token}");
-        let kept = redact_command_output(
-            "commit c71f2c42f8a9e3b1d4f6a7c8e9b0a1d2e3f4a5b6\nid 550e8400-e29b-41d4-a716-446655440000\nstate: open\nauthor: someone\nkey: value-name",
-        );
-        for word in ["c71f2c42f8a9e3b1d4f6a7c8e9b0a1d2e3f4a5b6", "550e8400-e29b-41d4-a716-446655440000", "state: open", "author: someone", "key: value-name"] {
-            assert!(kept.contains(word), "{word} hidden: {kept}");
+    fn command_exceptions_do_not_override_secret_contexts() {
+        for label in [
+            "accessToken",
+            "refreshToken",
+            "sessionToken",
+            "secretAccessKey",
+            "auth",
+            "session",
+            "key",
+            "state",
+            "MY_CUSTOM_VAR",
+        ] {
+            assert_eq!(
+                redact_command_output(&format!("{label}=short")),
+                format!("{label}=[redacted]")
+            );
         }
+        for value in [
+            "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5",
+            "ghp_DEEPMERGE_PATCH_CLAUDE_R1_20261030.md",
+            "eyJfirst.second_0123456789abcdefgh.md",
+            "0123456789abcdef0123456789abcdef01234567",
+        ] {
+            assert_eq!(redact_command_output(value), REDACTED);
+            assert_eq!(
+                redact_command_output(&format!("https://example.org/{value}")),
+                "https://example.org/[redacted]"
+            );
+        }
+        for value in [
+            "DEEPMERGE_PATCH_CLAUDE_R1_20261030.md",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert_eq!(
+                redact_command_output(&format!("token: {value}")),
+                "token: [redacted]"
+            );
+            assert_eq!(
+                redact_command_output(&format!("https://example.org/{value}")),
+                "https://example.org/[redacted]"
+            );
+        }
+        assert_eq!(redact_command_output("state=open"), "state=[redacted]");
+        assert_eq!(redact_command_output("state: 7"), "state: [redacted]");
+        assert_eq!(redact_output("state: open"), "state: [redacted]");
+        assert_eq!(redact_output("Author: x"), "Author: [redacted]");
+        assert_eq!(redact_command_output("author=x"), "author=[redacted]");
+        assert_eq!(
+            redact_command_output("commit\n0123456789abcdef0123456789abcdef01234567"),
+            "commit\n[redacted]"
+        );
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        for prefix in [
+            "commit= ",
+            "commit value=",
+            "commit: ",
+            "token: ",
+            "digest ",
+        ] {
+            assert_eq!(
+                redact_command_output(&format!("{prefix}{hex}")),
+                format!("{prefix}[redacted]")
+            );
+        }
+        let listing = "token\nDEEPMERGE_PATCH_CLAUDE_R1_20261030.md";
+        assert_eq!(redact_command_output(listing), listing);
     }
 
     #[test]
@@ -1221,7 +1247,7 @@ mod tests {
         );
         assert_eq!(
             redact_output("refresh_token=r1 state=s2 ok"),
-            "refresh_token=[redacted] state=s2 ok"
+            "refresh_token=[redacted] state=[redacted] ok"
         );
         assert_eq!(
             redact_output(r#"{"access_token":"abc","expires_in":3600}"#),
@@ -1229,7 +1255,7 @@ mod tests {
         );
         assert_eq!(
             redact_output("digest 3f786850e387550fdab836ed7e6dc881de23001b"),
-            "digest 3f786850e387550fdab836ed7e6dc881de23001b"
+            "digest [redacted]"
         );
         let path = "/tmp/zeron/data/agent-accounts/.login-0123456789abcdef/auth.json";
         assert_eq!(redact_output(path), path);
