@@ -19,14 +19,50 @@ tapi.start = function(_target: any): any
 	term_note(`open:term-{opened}`)
 	return settle({ command = `bridge term-{opened}`, claim = `claim-{opened}` })
 end
+local claim_ready = ui.state("test_term_claim_ready", true)
 tapi.claimed = function(claim: string): any
-	return settle(`term-{string.match(claim, "%d+")}`)
+	local id = `term-{string.match(claim, "%d+")}`
+	if claim_ready:peek() then
+		return settle(id)
+	end
+	return {
+		after = function(_, done: (string) -> ())
+			ui.every(16, function(): boolean
+				if not claim_ready:peek() then
+					return true
+				end
+				done(id)
+				return false
+			end)
+		end,
+	}
 end
 tapi.command = function(id: string, _device: string?): any
 	return settle(`bridge {id}`)
 end
+local defer_status = ui.state("test_defer_term_status", false)
+local reply_status: (() -> ())? = nil
+ui.command {
+	id = "test.reply_term_status",
+	title = "Reply to Terminal Status",
+	run = function()
+		local reply = reply_status
+		reply_status = nil
+		if reply then
+			reply()
+		end
+	end,
+}
 tapi.status = function(_id: string, _device: string?): any
-	return settle({ busy = busy:peek(), exited = false })
+	local status = { busy = busy:peek(), exited = false }
+	if defer_status:peek() then
+		return { after = function(_, done: (any) -> ())
+			reply_status = function()
+				done(status)
+			end
+		end }
+	end
+	return settle(status)
 end
 tapi.close = function(id: string, _device: string?): any
 	term_note(`close:{id}`)
@@ -324,6 +360,14 @@ ui.command {
 		closed:set(tostring(Panel.close_active_tab()))
 	end,
 }
+ui.command {
+	id = "test.close_and_switch_chat",
+	title = "Close Tab and Switch Chat",
+	run = function()
+		Panel.close_active_tab()
+		session:set({ id = "chat-2", cwd = "/proj" })
+	end,
+}
 local stepped = ui.state("test_panel_stepped", "")
 ui.command {
 	id = "test.step_tab",
@@ -354,12 +398,15 @@ ui.command {
 	end,
 }
 local found = ui.state("test_find_in_browser", "")
+local function find_in_browser(): boolean
+	local handled = Panel.find_in_browser()
+	found:set(tostring(handled))
+	return handled
+end
 ui.command {
 	id = "test.find",
 	title = "Find",
-	run = function()
-		found:set(tostring(Panel.find_in_browser()))
-	end,
+	run = find_in_browser,
 }
 local open_url = ui.state("test_open_url", "")
 ui.command {
@@ -378,12 +425,13 @@ ui.command {
 		Panel.open_file(session:peek(), open_path:peek(), nil, open_at:peek())
 	end,
 }
+local git_session = ui.state("test_git_session", nil :: string?)
 ui.command {
 	id = "test.open_git",
 	title = "Open Git's Changes",
 	run = function()
-		local s = session:peek()
-		Panel.open_plugin_tab(s.id, { plugin = "git", kind = "git-changes", title = "Changes", icon = "file-diff", data = { session = s.id } })
+		local id = git_session:peek() or session:peek().id
+		Panel.open_plugin_tab(id, { plugin = "git", kind = "git-changes", title = "Changes", icon = "file-diff", data = { session = id } })
 	end,
 }
 ui.command {
@@ -413,6 +461,13 @@ return ui.column {
 		Panel.focus_moved()
 	end,
 	on_key = function(e): boolean
+		if e.cmd and string.lower(e.key) == "f" then
+			return find_in_browser()
+		end
+		if e.ctrl and string.lower(e.key) == "tab" then
+			stepped:set(tostring(Panel.step_tab(if e.shift then -1 else 1)))
+			return stepped:peek() == "true"
+		end
 		return Panel.home_key(e)
 	end,
 	ui.presence(function(): string
@@ -430,6 +485,7 @@ return ui.column {
 			project = { id = "p1", path = "/proj", name = "proj" },
 			on_last_closed = function()
 				panel_closed:set(panel_closed:peek() + 1)
+				require("@app/screens/shell/view").set_files(false)
 			end,
 			w_full = true,
 			h_full = true,

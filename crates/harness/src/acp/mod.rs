@@ -4,7 +4,7 @@ mod ccpa_thoughts;
 mod devin_models;
 mod hermes_names;
 const HERMES_NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-mod normalize;
+pub(crate) mod normalize;
 mod permission;
 mod subagent;
 mod subagent_devin;

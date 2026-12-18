@@ -1622,6 +1622,14 @@ impl SessionsEngine {
         let pending_inputs: PendingInputs = Arc::new(Mutex::new(HashMap::new()));
         let turn_state = Arc::new(Mutex::new(TurnState::new(idle)));
         let turn = TurnControl::default();
+        #[cfg(target_os = "macos")]
+        let turn = if harness_id == HarnessId::Codex {
+            // Local-only profiles don't start the sync path monitor at boot.
+            zeron_sync::net_path::spawn_path_monitor();
+            turn.with_resume_path(zeron_sync::wake::subscribe_resume_path())
+        } else {
+            turn
+        };
 
         let request_input = {
             let pending = pending_inputs.clone();

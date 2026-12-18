@@ -3,6 +3,7 @@ mod elicitation;
 mod normalize;
 pub mod npm_repair;
 pub mod realtime;
+mod recovery;
 mod subagents;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1805,10 +1806,16 @@ async fn run_session(session: Session) {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut torn_down: Vec<crate::process::Tracked> = Vec::new();
 
+    let mut recovery = recovery::Recovery::new(turn.resume_path.clone());
     'main: loop {
         tokio::select! {
             inc = incoming.recv() => match inc {
                 Some(Incoming::Notification { method, params }) => {
+                if method == "error" && request_slots.available_permits() != MAX_PENDING_SERVER_REQUESTS {
+                    recovery.progress();
+                } else {
+                    recovery.notification(&method, &params, &thread_id);
+                }
                 if let Some(nthread) = notification_thread_id(&method, &params)
                     && !nthread.is_empty()
                     && nthread != thread_id
@@ -1841,6 +1848,9 @@ async fn run_session(session: Session) {
                             }
                         }
                         router.note_started(id);
+                        if let Some(id) = router.active.as_deref() {
+                            recovery.started(id);
+                        }
                         if std::mem::take(&mut stop_when_announced)
                             && let Some(active) = router.active.clone()
                         {
@@ -2214,6 +2224,7 @@ async fn run_session(session: Session) {
                 }
 
                 Some(Incoming::Request { id, method, params }) => {
+                    recovery.progress();
                     handle_server_request(
                         &client,
                         id,
@@ -2229,8 +2240,32 @@ async fn run_session(session: Session) {
                 Some(Incoming::Eof) | None => break 'main,
             },
 
+            action = recovery.ready(), if recovery.pending() => {
+                if done_current || current_native || stopping || interrupted
+                    || !router.announced || interrupt.is_cancelled() || turn.stop_pending()
+                    || !incoming.is_empty() || !steering.is_empty() || !queued_steers.is_empty()
+                    || !accepted_steers.is_empty() || !open_commands.is_empty()
+                    || request_slots.available_permits() != MAX_PENDING_SERVER_REQUESTS
+                    || event_tx.is_closed()
+                {
+                    recovery.progress();
+                } else if let Some(params) = recovery.act(
+                    action, &thread_id, router.active.as_deref(), &request_input,
+                ) {
+                    // This action expires with the turn. Never pass it through the
+                    // regular steer path, which retries rejected input as a new turn.
+                    let response = client.request_now("turn/steer", params);
+                    tokio::spawn(async move {
+                        if let Err(e) = response.await {
+                            tracing::debug!(target: "zeron_harness::codex", "wake steer rejected: {e}");
+                        }
+                    });
+                }
+            },
+
             steer = steering.recv(), if steering_open && !interrupted => match steer {
                 Some(msg) => {
+                    recovery.progress();
                     let text = msg.prompt;
                     if !done_current
                         && (!queued_steers.is_empty()
@@ -2289,6 +2324,7 @@ async fn run_session(session: Session) {
             },
 
             _ = turn.stop_requested(), if !interrupted => {
+                recovery.progress();
                 queued_steers.clear();
                 match router.active.clone() {
                     Some(active) if !done_current => {
@@ -2336,6 +2372,7 @@ async fn run_session(session: Session) {
             },
 
             _ = interrupt.cancelled(), if !interrupt_sent => {
+                recovery.progress();
                 interrupt_sent = true;
                 interrupted = true;
                 #[cfg(unix)]
