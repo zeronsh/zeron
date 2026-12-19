@@ -900,10 +900,46 @@ fn enclosed(dest: &Path, name: &Path) -> Result<PathBuf, HarnessError> {
     Ok(dest.join(out))
 }
 
+fn enclosed_symlink_target(link_path: &Path, target: &Path) -> Result<(), HarnessError> {
+    use std::path::Component;
+    let mut stack = Vec::new();
+    for part in link_path.components() {
+        match part {
+            Component::Normal(p) => stack.push(p),
+            Component::CurDir => {}
+            _ => return Err(HarnessError::Install(format!("the archive has an unsafe path ({})", link_path.display()))),
+        }
+    }
+    stack.pop();
+    for part in target.components() {
+        match part {
+            Component::Normal(p) => stack.push(p),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(HarnessError::Install(format!(
+                        "the archive has an unsafe link ({})",
+                        link_path.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(HarnessError::Install(format!(
+                    "the archive has an unsafe link ({})",
+                    link_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_tar(reader: impl std::io::Read, dest: &Path) -> Result<(), HarnessError> {
     let bad = |e: std::io::Error| HarnessError::Install(format!("the archive is damaged: {e}"));
     let mut archive = tar::Archive::new(reader);
     let mut total = 0_u64;
+    #[cfg(unix)]
+    let mut symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (count, entry) in archive.entries().map_err(bad)?.enumerate() {
         if count >= MAX_ARCHIVE_ENTRIES {
             return Err(HarnessError::Install("the archive has too many files".into()));
@@ -917,6 +953,17 @@ fn extract_tar(reader: impl std::io::Read, dest: &Path) -> Result<(), HarnessErr
             continue;
         }
         if kind.is_pax_global_extensions() || kind.is_pax_local_extensions() || kind.is_gnu_longname() {
+            continue;
+        }
+        #[cfg(unix)]
+        if kind.is_symlink() {
+            let target = entry
+                .link_name()
+                .map_err(bad)?
+                .ok_or_else(|| HarnessError::Install(format!("the archive has a damaged link ({})", path.display())))?
+                .into_owned();
+            enclosed_symlink_target(&path, &target)?;
+            symlinks.push((output, target));
             continue;
         }
         if !kind.is_file() {
@@ -935,6 +982,28 @@ fn extract_tar(reader: impl std::io::Read, dest: &Path) -> Result<(), HarnessErr
         if let Ok(mode) = entry.header().mode() {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&output, std::fs::Permissions::from_mode(mode & 0o755 | 0o600));
+        }
+    }
+    #[cfg(unix)]
+    if !symlinks.is_empty() {
+        for (output, target) in &symlinks {
+            if let Some(parent) = output.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::os::unix::fs::symlink(target, output)?;
+        }
+        if let Ok(canon_dest) = std::fs::canonicalize(dest) {
+            for (output, _) in &symlinks {
+                if let Ok(canon_target) = std::fs::canonicalize(output)
+                    && !canon_target.starts_with(&canon_dest)
+                {
+                    let _ = std::fs::remove_file(output);
+                    return Err(HarnessError::Install(format!(
+                        "the archive has an unsafe link ({})",
+                        output.display()
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -1192,7 +1261,7 @@ mod tests {
     }
 
     #[test]
-    fn tar_archives_unpack_inside_and_refuse_links() {
+    fn tar_archives_unpack_inside_and_refuse_escaping_links() {
         let dir = tempfile::tempdir().unwrap();
         let mut built = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -1200,9 +1269,23 @@ mod tests {
         header.set_mode(0o755);
         header.set_cksum();
         built.append_data(&mut header, "pkg/agent", &b"#!/x"[..]).unwrap();
+        #[cfg(unix)]
+        {
+            let mut link_header = tar::Header::new_gnu();
+            link_header.set_entry_type(tar::EntryType::Symlink);
+            link_header.set_size(0);
+            link_header.set_cksum();
+            built.append_link(&mut link_header, "_internal/Python", "../pkg/agent").unwrap();
+        }
         let bytes = built.into_inner().unwrap();
         extract_tar(&bytes[..], dir.path()).unwrap();
         assert!(dir.path().join("pkg/agent").is_file());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("_internal/Python");
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(std::fs::read(&link).unwrap(), b"#!/x");
+        }
 
         let mut linked = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -1212,6 +1295,16 @@ mod tests {
         linked.append_link(&mut header, "evil", "/etc/passwd").unwrap();
         let bytes = linked.into_inner().unwrap();
         assert!(extract_tar(&bytes[..], dir.path()).is_err());
+
+        let mut escaping = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_cksum();
+        escaping.append_link(&mut header, "sub/evil", "../../etc/passwd").unwrap();
+        let bytes = escaping.into_inner().unwrap();
+        assert!(extract_tar(&bytes[..], dir.path()).is_err());
+
         assert!(enclosed(dir.path(), Path::new("../x")).is_err());
         assert!(enclosed(dir.path(), Path::new("/etc/x")).is_err());
         assert_eq!(relative_cmd("./goose-package\\goose.exe"), Some(PathBuf::from("goose-package/goose.exe")));
