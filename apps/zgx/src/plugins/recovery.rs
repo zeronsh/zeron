@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use zgx_script::Plugin;
+use super::Plugin;
 
 /// Normalize a path string for exact entry-path comparison across macOS
 /// `/private` aliases and Windows verbatim (`\\?\`) / separator differences.
@@ -105,9 +105,20 @@ pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
         .map(|p| p.name.clone())
 }
 
+const RUNTIME_ERROR: &str = "runtime error: ";
+
+pub fn after_runtime_error(error: &str) -> &str {
+    error.find(RUNTIME_ERROR).map_or(error, |at| &error[at + RUNTIME_ERROR.len()..])
+}
+
 fn located(error: &str) -> Option<&str> {
-    let line = error.lines().next()?;
-    let rest = line.split_once(" error: ").map_or(line, |(_, rest)| rest);
+    let rest = match error.contains(RUNTIME_ERROR) {
+        true => after_runtime_error(error).lines().next()?,
+        false => {
+            let line = error.lines().next()?;
+            line.split_once(" error: ").map_or(line, |(_, rest)| rest)
+        }
+    };
     let end = rest.find(".luau:")? + ".luau".len();
     rest[end + 1..].starts_with(|c: char| c.is_ascii_digit()).then(|| &rest[..end])
 }
@@ -167,46 +178,12 @@ impl Failures {
     }
 }
 
-/// Why a plugin failed, as its row in Settings → Plugins says it: zgx's rules
-/// for plugins in words its author can act on, any other error as it is.
 pub fn reason(error: &str) -> String {
-    let line = first_line(error);
-    rule_broken(&line).unwrap_or(line)
-}
-
-fn quoted<'a>(line: &'a str, start: &str) -> Option<&'a str> {
-    let rest = &line[line.find(start)? + start.len()..];
-    rest.split('`').next()
-}
-
-fn rule_broken(line: &str) -> Option<String> {
-    if line.contains("ui.slot `") {
-        let slot = quoted(line, "ui.slot `")?;
-        if let Some(owner) = quoted(line, "the plugin `").filter(|_| line.contains("offers only slots")) {
-            return Some(format!("It offers a slot named “{slot}”, but a plugin's slots start with its id. Call it “{owner}.{slot}”, or use zeron.slot(\"{slot}\")."));
-        }
-        return Some(format!("It offers a slot named “{slot}”, but names starting with “zeron” are Zeron's own."));
-    }
-    if line.contains("ui.command `") && line.contains("`key = \"") {
-        let command = quoted(line, "ui.command `")?;
-        let key = line[line.find("`key = \"")? + "`key = \"".len()..].split('"').next()?;
-        return Some(format!("Its command “{command}” has the shortcut “{key}” with no ⌘, ⌃ or ⌥, which would take that key from everything you type in. Add a modifier, like “cmd+shift+{key}”."));
-    }
-    if line.contains("ui.command `") && line.contains("names are the app's alone") {
-        let command = quoted(line, "ui.command `")?;
-        return Some(format!("Its command “{command}” starts with “zeron”, and those names are Zeron's own. Rename it."));
-    }
-    if line.contains("ui.override { module = \"") && line.contains("a trust grant") {
-        let module = line[line.find("module = \"")? + "module = \"".len()..].split('"').next()?;
-        return Some(format!("It replaces {module}, which its manifest doesn't list. Add it to \"ui\": {{ \"replace\": [] }} and ask for \"ui.replace\"."));
-    }
-    None
+    first_line(error)
 }
 
 pub fn first_line(error: &str) -> String {
-    let line = error.lines().next().unwrap_or(error);
-    let line = line.split(": runtime error: ").last().unwrap_or(line);
-    // A path: its file name onward (Unix `/` or Windows `\`).
+    let line = after_runtime_error(error).lines().next().unwrap_or(error);
     let line = match line.find(".luau:") {
         Some(at) => {
             let start = line[..at].rfind(['/', '\\', ' ']).map(|i| i + 1).unwrap_or(0);
@@ -223,7 +200,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn plugin(name: &str, entry: &str) -> Plugin {
-        Plugin { name: name.into(), entry: PathBuf::from(entry), grants: vec![] }
+        Plugin { name: name.into(), entry: PathBuf::from(entry) }
     }
 
     #[test]
@@ -275,16 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_person_reads_of_a_rule_broken() {
-        let slot = reason("plug: runtime error: init.luau:1: ui.slot `bar`: the plugin `plug` offers only slots of its own, named `plug.…`");
-        assert_eq!(slot, "It offers a slot named “bar”, but a plugin's slots start with its id. Call it “plug.bar”, or use zeron.slot(\"bar\").");
-        let reserved = reason("plug: runtime error: ui.slot `zeron.x`: `zeron.` names are the app's alone, not the plugin `plug`'s");
-        assert_eq!(reserved, "It offers a slot named “zeron.x”, but names starting with “zeron” are Zeron's own.");
-        let key = reason("plug: runtime error: ui.command `go`: `key = \"k\"`: a plugin's shortcut has a modifier, unless the host grants `Capability::Named(\"zgx.command.bare_keys\")`: a key alone would be taken from every field");
-        assert!(key.starts_with("Its command “go” has the shortcut “k” with no ⌘, ⌃ or ⌥"), "{key}");
-        assert!(!key.contains("Capability"), "{key}");
-        let module = reason("plug: runtime error: ui.override { module = \"@app/screens/chat\" }: plug needs OverrideModule(\"@app/screens/chat\"), a trust grant: the replacement runs as the app");
-        assert!(module.contains("@app/screens/chat") && module.contains("ui.replace") && !module.contains("OverrideModule"), "{module}");
+    fn a_plugin_s_reason_is_its_error_s_first_line() {
         assert_eq!(reason("plug: runtime error: init.luau:3: boom"), "init.luau:3: boom");
     }
 
