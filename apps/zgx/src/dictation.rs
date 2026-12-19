@@ -134,6 +134,11 @@ impl Service {
     fn dictating(&self) -> bool {
         self.session.is_some() || self.waiting.is_some() || self.asking.is_some()
     }
+    fn aim(&mut self, target: &str) {
+        if self.dictating() {
+            self.state["target"] = json!(target);
+        }
+    }
     fn needs_poll(&self) -> bool {
         self.dictating() || self.download.is_some()
     }
@@ -545,9 +550,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         if lease.is_none() {
             me.service.borrow_mut().cancel();
         } else if let Some(target) = value_json(&asked)["target"].as_str() {
-            if me.service.borrow().session.is_some() {
-                me.service.borrow_mut().state["target"] = json!(target);
-            }
+            me.service.borrow_mut().aim(target);
         }
         *me.lease.borrow_mut() = lease;
         me.publish();
@@ -819,6 +822,7 @@ mod tests {
         let started = s.start(&json!({})).unwrap();
         assert_eq!(started["phase"], "starting");
         assert_eq!(started["asking"], true);
+        s.aim("field-1");
         let asked_at = Instant::now();
         while opened.get() == 0 && asked_at.elapsed() < Duration::from_secs(5) {
             s.poll();
@@ -829,6 +833,7 @@ mod tests {
         events.borrow_mut().push_back(Event::Listening);
         s.poll();
         assert_eq!(s.state["phase"], "listening");
+        assert_eq!(s.state["target"], "field-1");
         let (mut s, opened, _) = asked(&root, false, Duration::from_millis(50));
         s.start(&json!({})).unwrap();
         std::thread::sleep(Duration::from_millis(150));

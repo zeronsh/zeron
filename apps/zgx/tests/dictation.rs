@@ -537,6 +537,9 @@ fn fetched(a: &mut TestApp, phase: &str) {
     a.frames(10);
     assert_eq!(a.error(), None);
 }
+fn toasts(a: &TestApp) -> String {
+    format!("{:?}", a.host.states().into_iter().find(|(k, _)| k.ends_with("ds_toasts")))
+}
 fn press(a: &mut TestApp) {
     let b = a.bounds("#dictation-microphone");
     let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
@@ -562,7 +565,7 @@ fn the_old_cohere_model_is_replaced_by_itself_with_parakeet_meanwhile() {
 fn with_no_model_meanwhile_the_microphone_says_the_download_is_under_way() {
     let (mut a, _) = upgrading(Rc::default());
     press(&mut a);
-    let toasts = format!("{:?}", a.host.states().into_iter().find(|(k, _)| k.ends_with("ds_toasts")));
+    let toasts = toasts(&a);
     assert!(toasts.contains("still downloading"), "{toasts}");
     assert_eq!(state(&a, UPGRADE), COHERE);
 }
@@ -579,11 +582,15 @@ fn a_replacement_cancelled_goes_to_an_installed_model_or_turns_dictation_off() {
 #[test]
 fn a_replacement_that_fails_is_tried_again_and_another_choice_is_kept() {
     let (mut a, heard) = upgrading(Rc::default());
+    assert!(toasts(&a).contains("dictation-upgrade\""), "{}", toasts(&a));
     fetched(&mut a, "download_failed");
+    assert!(!toasts(&a).contains("dictation-upgrade\""), "{}", toasts(&a));
     assert_eq!(state(&a, UPGRADE), COHERE);
     press(&mut a);
     assert!(a.wait_until(|_| ops(&heard, "download") == 2));
     a.host.set_state(MODEL, Value::from_json("\"parakeet-ultra-q8\"").unwrap()).unwrap();
+    a.frames(5);
+    assert_eq!(state(&a, UPGRADE), "");
     fetched(&mut a, "ready");
     assert_eq!(state(&a, MODEL), ULTRA);
     assert_eq!(state(&a, UPGRADE), "");

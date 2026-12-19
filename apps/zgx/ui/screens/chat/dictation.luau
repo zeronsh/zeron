@@ -112,11 +112,14 @@ local function status(done: (any) -> ())
 		ui.call("dictation.call", { op = "status" }):after(done, function() end)
 	end)
 end
+local upgrade_notice: number? = nil
 local function upgrade()
 	local id = prefs.dictation_upgrade:peek()
 	if id == "" then return end
 	if not prefs.dictation:peek() then prefs.dictation_upgrade:set("") return end
 	status(function(s: any)
+		if prefs.dictation_upgrade:peek() ~= id then return end
+		if not prefs.dictation:peek() then prefs.dictation_upgrade:set("") return end
 		local model: any = nil
 		for _, m in s.models or {} do
 			if m.id == id then model = m end
@@ -126,7 +129,8 @@ local function upgrade()
 			return
 		end
 		ui.call("dictation.call", { op = "download", model = id, upgrade = true }):after(function()
-			toast.show {
+			if M.download:peek().phase ~= "downloading" then return end
+			upgrade_notice = toast.show {
 				key = "dictation-upgrade", tone = "info", duration = 12000,
 				title = ui.t("chat.dictation.upgrade.title", { name = model.name }):get(),
 				body = ui.t("chat.dictation.upgrade.body", { size = size(model.size) }):get(),
@@ -148,7 +152,17 @@ local function upgrade_waits()
 	end
 end
 ui.effect(function()
+	local model = prefs.dictation_model:get()
+	local id = prefs.dictation_upgrade:peek()
+	if id ~= "" and model ~= id then prefs.dictation_upgrade:set("") end
+end)
+ui.effect(function()
 	local d = M.download:get()
+	if d.phase ~= "downloading" and upgrade_notice then
+		local id = upgrade_notice
+		upgrade_notice = nil
+		ui.after(0, function() toast.dismiss(id) end)
+	end
 	local id = prefs.dictation_upgrade:peek()
 	if id == "" or d.id ~= id then return end
 	if d.phase == "ready" then

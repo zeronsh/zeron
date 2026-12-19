@@ -73,8 +73,12 @@ end
 
 local fetching = ui.state("settings_voice_fetching", "")
 local switching = ui.state("settings_voice_switching", false)
+local function replacing(): boolean
+	local id, d = prefs.dictation_upgrade:get(), dictation.download:get()
+	return id ~= "" and not (d.id == id and d.phase == "download_failed")
+end
 ui.effect(function()
-	local now = (prefs.dictation:get() and (installed:get() or prefs.dictation_upgrade:get() ~= "")) or (switching:get() and fetching:get() ~= "")
+	local now = (prefs.dictation:get() and (installed:get() or replacing())) or (switching:get() and fetching:get() ~= "")
 	if on:peek() ~= now then
 		on:set(now)
 	end
