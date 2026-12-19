@@ -20,6 +20,7 @@ local SHORTCUT = "shell.dictate"
 search.index(M.ID, ui.t("settings.voice.title"), ui.t("settings.voice.terms"), {
 	{ key = "dictation", title = ui.t("settings.voice.dictation.label") },
 	{ key = "microphone", title = ui.t("settings.voice.microphone") },
+	{ key = "mode", title = ui.t("settings.voice.mode.label") },
 	{ key = "shortcut", title = ui.t("settings.voice.shortcut.label") },
 	{ key = "model", title = ui.t("settings.voice.model.title") },
 })
@@ -110,6 +111,80 @@ local function download(id: string, from_switch: boolean?)
 		refused(err)
 	end)
 end
+-- Online models (`cloud`): who the recording goes to, by name.
+local PROVIDERS = { elevenlabs = "ElevenLabs" }
+local function provider(m: any): string
+	return PROVIDERS[m.cloud] or tostring(m.cloud)
+end
+-- An online model's API key, asked in a dialog: for which model (by id),
+-- what's typed, and whether it's being kept.
+local key_open = ui.state("settings_voice_key_open", false)
+local key_for = ui.state("settings_voice_key_for", "")
+local key_value = ui.state("settings_voice_key_value", "")
+local key_saving = ui.state("settings_voice_key_saving", false)
+ui.effect(function()
+	if not key_open:get() then key_value:set("") end
+end)
+local function ask_key(id: string)
+	ui.batch(function()
+		key_for:set(id)
+		key_value:set("")
+		key_open:set(true)
+	end)
+end
+local function key_model(): any?
+	local id = key_for:get()
+	for _, m in models:get() do
+		if m.id == id then return m end
+	end
+	return nil
+end
+-- Kept, the model is the one in use and dictation goes on.
+local function save_key()
+	local id = key_for:peek()
+	key_saving:set(true)
+	host.call("dictation.call", { op = "key", model = id, key = key_value:peek() }):after(function()
+		ui.batch(function()
+			key_saving:set(false)
+			key_open:set(false)
+			key_value:set("")
+			prefs.dictation_model:set(id)
+			prefs.dictation:set(true)
+		end)
+		refresh()
+	end, function(err: any)
+		key_saving:set(false)
+		refused(err)
+	end)
+end
+local function key_dialog(): Node
+	return ds.Dialog {
+		open = key_open,
+		hold = function(): boolean return key_saving:get() end,
+		title = function(): string
+			local m = key_model()
+			return ui.t("settings.voice.key.title", { name = if m then provider(m) else "" }):get()
+		end,
+		body = function(): string
+			local m = key_model()
+			return ui.t("settings.voice.key.body", { name = if m then provider(m) else "" }):get()
+		end,
+		confirm = {
+			label = ui.t("settings.voice.key.save"),
+			on_click = save_key,
+			keep_open = true,
+			busy = function(): boolean return key_saving:get() end,
+			disabled = function(): boolean return key_value:get() == "" end,
+		},
+		ds.TextField {
+			value = key_value,
+			label = ui.t("settings.voice.key.label"),
+			password = true,
+			autofocus = true,
+			w_full = true,
+		},
+	}
+end
 local function cancel_download()
 	host.call("dictation.call", { op = "cancel" }):after(function() end, refused)
 end
@@ -119,6 +194,8 @@ local function flip(want: boolean)
 		cancel_download()
 	elseif installed:peek() or not want then
 		prefs.dictation:set(want)
+	elseif m and m.cloud then
+		ask_key(m.id)
 	elseif m then
 		download(m.id, true)
 	end
@@ -168,6 +245,9 @@ local function microphones(): { any }
 end
 
 local function about(m: any): string
+	if m.cloud then
+		return ui.t("settings.voice.model.about_cloud", { name = provider(m) }):get()
+	end
 	if not supported:get() then
 		return ui.t("settings.voice.model.unsupported"):get()
 	end
@@ -183,7 +263,14 @@ local function model_action(m: () -> any?): Node
 		ui.show(getting, ds.Button { ui.t("common.cancel"), tone = "secondary", size = "sm", on_click = cancel_download }),
 		ui.show(function(): boolean
 			local now = m()
-			return now ~= nil and not getting() and not now.installed and supported:get()
+			return now ~= nil and now.cloud ~= nil and not now.installed
+		end, ds.Button {
+			ui.t("settings.voice.model.add_key"), tone = "secondary", size = "sm",
+			on_click = function() ask_key(m().id) end,
+		}),
+		ui.show(function(): boolean
+			local now = m()
+			return now ~= nil and now.cloud == nil and not getting() and not now.installed and supported:get()
 		end, ds.Button {
 			ui.t("settings.voice.model.download"), tone = "secondary", size = "sm",
 			disabled = function(): boolean return fetching:get() ~= "" end,
@@ -224,7 +311,11 @@ local keep_choices = {
 	{ value = -1, key = "settings.voice.keep.always" },
 }
 local function keep_row(): Node
-	return ui.show(installed, ds.Settings.Group {
+	-- (An online model holds nothing here.)
+	return ui.show(function(): boolean
+		local m = chosen()
+		return installed:get() and m ~= nil and m.cloud == nil
+	end, ds.Settings.Group {
 		ds.Settings.Row {
 			label = ui.t("settings.voice.keep.label"),
 			description = function(): string
@@ -279,8 +370,27 @@ local function marks(list: { string }, size: number): Node
 end
 local function lead(m: () -> any): Node?
 	local list = m().marks or {}
-	if #list == 0 then return nil end
 	local size = 32
+	if m().cloud then
+		-- An online model: a cloud on a mark's disc.
+		return ui.row {
+			w = ui.raw(2 * size - math.floor(size * 0.3), "two overlapping marks, on every row"),
+			shrink = 0,
+			ui.row {
+				w = size,
+				h = size,
+				shrink = 0,
+				rounded = "$radius.full",
+				items = "center",
+				justify = "center",
+				bg = "$zeron.mark.bg",
+				border = 1,
+				border_color = "$zeron.mark.border",
+				ds.Icon { name = "cloud", size = math.floor(size * 0.55) },
+			},
+		}
+	end
+	if #list == 0 then return nil end
 	return ui.row {
 		w = ui.raw(2 * size - math.floor(size * 0.3), "two overlapping marks, on every row"),
 		shrink = 0,
@@ -321,18 +431,28 @@ function M.view(): Node
 	visits.once(M.ID, refresh)
 	return ds.Settings.Page {
 		title = ui.t("settings.voice.title"),
-		description = ui.t("settings.voice.description"),
+		-- (With an online model in use, where the recording goes.)
+		description = function(): string
+			local m = chosen()
+			if m and m.cloud and m.installed then
+				return ui.t("settings.voice.description_cloud", { name = provider(m) }):get()
+			end
+			return ui.t("settings.voice.description"):get()
+		end,
 		ds.Settings.Section {
 			ds.Settings.Group {
 				row("dictation", {
 					label = ui.t("settings.voice.dictation.label"),
 					description = function(): string
-						if not supported:get() then
+						local m = chosen()
+						if m and m.cloud and not installed:get() then
+							return ui.t("settings.voice.dictation.needs_key", { name = provider(m) }):get()
+						elseif not supported:get() and (not m or not m.cloud) then
 							return ui.t("settings.voice.model.unsupported"):get()
 						elseif not installed:get() then
 							return ui.t("settings.voice.dictation.needs_download", { total = weight(size:get()) }):get()
 						end
-						return ui.t("settings.voice.dictation.description"):get()
+						return ui.t(if prefs.dictation_mode:get() == "toggle" then "settings.voice.dictation.description_toggle" else "settings.voice.dictation.description"):get()
 					end,
 					control = ds.Switch { value = on, label = ui.t("settings.voice.dictation.label"), on_change = flip },
 				}),
@@ -352,9 +472,25 @@ function M.view(): Node
 						},
 					}
 				),
+				row("mode", {
+					label = ui.t("settings.voice.mode.label"),
+					control = ds.Select {
+						value = prefs.dictation_mode,
+						name = ui.t("settings.voice.mode.label"),
+						options = function(): { any }
+							return {
+								{ value = "hold", label = ui.t("settings.voice.mode.hold"):get() },
+								{ value = "toggle", label = ui.t("settings.voice.mode.toggle"):get() },
+							}
+						end,
+						w = 200,
+					},
+				}),
 				row("shortcut", {
 					label = ui.t("settings.voice.shortcut.label"),
-					description = ui.t("settings.voice.shortcut.description"),
+					description = function(): string
+						return ui.t(if prefs.dictation_mode:get() == "toggle" then "settings.voice.shortcut.description_toggle" else "settings.voice.shortcut.description"):get()
+					end,
 					control = Shortcut.Recorder {
 						value = function(): string
 							return keys.combo(SHORTCUT)
@@ -374,6 +510,7 @@ function M.view(): Node
 			},
 		},
 		model_rows(),
+		key_dialog(),
 	}
 end
 

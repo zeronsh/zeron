@@ -8870,6 +8870,7 @@ version = "0.3.33"
 dependencies = [
  "anyhow",
  "cpal 0.17.3",
+ "futures",
  "hound",
  "reqwest",
  "rubato",
@@ -8879,6 +8880,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "transcribe-cpp",
 ]
 

@@ -34,6 +34,93 @@ pub(crate) fn for_model(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>> {
     Ok(converted)
 }
 
+pub(crate) struct StreamResampler {
+    inner: Option<StreamInner>,
+}
+struct StreamInner {
+    resampler: FftFixedInOut<f32>,
+    chunk: usize,
+    pending: Vec<f32>,
+    input: Vec<Vec<f32>>,
+    output: Vec<Vec<f32>>,
+    delay_left: usize,
+}
+impl StreamResampler {
+    pub(crate) fn new(rate: u32) -> Result<Self> {
+        ensure!(
+            (8_000..=192_000).contains(&rate),
+            "Unsupported microphone sample rate"
+        );
+        if rate == MODEL_RATE {
+            return Ok(Self { inner: None });
+        }
+        let resampler = FftFixedInOut::<f32>::new(rate as usize, MODEL_RATE as usize, 1024, 1)?;
+        let delay_left = resampler.output_delay();
+        let chunk = resampler.input_frames_next();
+        let input = vec![vec![0.0; chunk]];
+        let output = resampler.output_buffer_allocate(true);
+        Ok(Self {
+            inner: Some(StreamInner {
+                resampler,
+                chunk,
+                pending: Vec::with_capacity(chunk * 2),
+                input,
+                output,
+                delay_left,
+            }),
+        })
+    }
+    pub(crate) fn push(&mut self, samples: &[f32]) -> Result<Vec<f32>> {
+        let Some(inner) = &mut self.inner else {
+            return Ok(samples.to_vec());
+        };
+        if samples.is_empty() {
+            return Ok(Vec::new());
+        }
+        inner.pending.extend_from_slice(samples);
+        let mut out = Vec::new();
+        while inner.pending.len() >= inner.chunk {
+            inner.input[0].copy_from_slice(&inner.pending[..inner.chunk]);
+            inner.pending.drain(..inner.chunk);
+            let (_, written) = inner
+                .resampler
+                .process_into_buffer(&inner.input, &mut inner.output, None)?;
+            let slice = &inner.output[0][..written];
+            if inner.delay_left > 0 {
+                let skip = inner.delay_left.min(slice.len());
+                inner.delay_left -= skip;
+                out.extend_from_slice(&slice[skip..]);
+            } else {
+                out.extend_from_slice(slice);
+            }
+        }
+        Ok(out)
+    }
+    pub(crate) fn flush(&mut self) -> Result<Vec<f32>> {
+        let Some(inner) = &mut self.inner else {
+            return Ok(Vec::new());
+        };
+        if inner.pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        inner.input[0].fill(0.0);
+        let n = inner.pending.len().min(inner.chunk);
+        inner.input[0][..n].copy_from_slice(&inner.pending[..n]);
+        inner.pending.clear();
+        let (_, written) = inner
+            .resampler
+            .process_into_buffer(&inner.input, &mut inner.output, None)?;
+        let slice = &inner.output[0][..written];
+        if inner.delay_left > 0 {
+            let skip = inner.delay_left.min(slice.len());
+            inner.delay_left -= skip;
+            Ok(slice[skip..].to_vec())
+        } else {
+            Ok(slice.to_vec())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
