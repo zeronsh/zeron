@@ -108,6 +108,7 @@ dialect and leaves the user's configured servers alone:
 | Claude  | `--mcp-config <inline json>` (no `--strict-mcp-config`)             |
 | ACP (Devin, Grok, Hermes, Antigravity) | `session/new` and `session/load` → `mcpServers: [{name, command, args, env}]` |
 | Pi | Per-run `--extension` bridges stdio MCP into Pi tools in the native RPC process |
+| Oh My Pi | Per-run `--extension` bridges stdio MCP into Oh My Pi tools, reusing Pi's bridge |
 | OpenCode | Child-only `OPENCODE_CONFIG_CONTENT`: `mcp.zeron` on 1.x, `mcp.servers.zeron` on 2.x |
 | Codex   | `thread/start` config overrides `mcp_servers.zeron.{command,args,env}` |
 | Cursor  | SDK `Agent.create` / `Agent.resume` → inline `mcpServers.zeron`, plus `local.settingSources: ["user", "team", "mdm", "plugins"]` so `~/.cursor/mcp.json` and plugin servers load (not `project`: the SDK skips MCP approvals, so repo-defined servers would run unprompted) |
@@ -453,7 +454,7 @@ By default, Zeron runs **CLI-first** (`RunRequest.mcp = None`) instead of inject
   - `zeron mcp tools [<server>] [--search <query>] [--refresh] [--json]`
   - `zeron mcp schema <server> <tool> [--json]`
   - `zeron mcp call <server> <tool> [<json_args>] [--stdin] [--json]`
-- **Compact developer instructions (~150 tokens)**: injected via native system/developer channels (`--append-system-prompt` on Claude Code and Pi, `developerInstructions` on Codex `thread/start` and `thread/resume`, and a first-turn `<zeron_cli>` block on ACP/Cursor/OpenCode/Muse), listing the CLI commands, connected external MCP server names, delegation rules, and `wait_on_background` guidance.
+- **Compact developer instructions (~150 tokens)**: injected via native system/developer channels (`--append-system-prompt` on Claude Code, Pi and Oh My Pi, `developerInstructions` on Codex `thread/start` and `thread/resume`, and a first-turn `<zeron_cli>` block on ACP/Cursor/OpenCode/Muse), listing the CLI commands, connected external MCP server names, delegation rules, and `wait_on_background` guidance.
 - **2-tool compact MCP bridge for sandboxed Codex**: macOS Seatbelt blocks loopback TCP in Codex `Auto` / `AutoAcceptEdits` / `Supervised` modes (`access != FullAccess`). For those sandboxed Codex runs only, Zeron attaches its loopback MCP server in `compact_bridge` mode, exposing **only 2 tiny tools** (~1.2 KB total instead of 58 tools / ~45 KB):
   - `zeron_discover { kind?: "zeron"|"mcp", server?, search?, tool?, refresh? }`
   - `zeron_call { kind?: "zeron"|"mcp", server?, tool, arguments? }`

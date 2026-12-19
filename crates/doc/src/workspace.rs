@@ -819,6 +819,8 @@ mod tests {
                 harness: HarnessId::Mock,
                 model: Some("mock-1".into()),
                 reasoning: None,
+                unrecognized_reasoning: None,
+                unrecognized_sandbox: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
                 access: Default::default(),
@@ -898,6 +900,8 @@ mod tests {
             harness: HarnessId::ClaudeCode,
             model: Some("claude-fable-5".into()),
             reasoning: Some(zeron_proto::ReasoningLevel::XHigh),
+            unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
             model_options: options,
             sandbox: SandboxLevel::WorkspaceWrite,
             access: Default::default(),
@@ -908,6 +912,78 @@ mod tests {
         assert_eq!(row.config, Some(config.clone()));
         assert!(!ws.set_chat_config("nope", &config).unwrap());
         assert!(ws.chat("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn chat_config_keeps_its_model_and_level_when_the_level_is_from_a_newer_peer() {
+        let ws = WorkspaceDoc::new();
+        ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+        let row = ws.existing_row("chats", "chat-1").unwrap();
+        row.insert(
+            "config",
+            LoroValue::from(serde_json::json!({
+                "harness": "codex",
+                "model": "gpt-6.3-astra",
+                "reasoning": "hyperfocus",
+                "modelOptions": {},
+                "sandbox": "workspace-write"
+            })),
+        )
+        .unwrap();
+        ws.doc.commit();
+        let config = ws
+            .chat("chat-1")
+            .unwrap()
+            .unwrap()
+            .config
+            .expect("an unknown level must not drop the whole config");
+        assert_eq!(config.harness, HarnessId::Codex);
+        assert_eq!(config.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(config.reasoning, None);
+        assert_eq!(config.reasoning_wire().as_deref(), Some("hyperfocus"));
+
+        let changed = ChatConfig {
+            model: Some("gpt-6.2-sol".into()),
+            ..config
+        };
+        assert!(ws.set_chat_config("chat-1", &changed).unwrap());
+        let config = ws.chat("chat-1").unwrap().unwrap().config.unwrap();
+        assert_eq!(config.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(config.reasoning_wire().as_deref(), Some("hyperfocus"));
+    }
+
+    #[test]
+    fn chat_config_keeps_its_model_when_the_provider_or_sandbox_is_from_a_newer_peer() {
+        let ws = WorkspaceDoc::new();
+        ws.upsert_chat(&chat("chat-1", "dev-a")).unwrap();
+        let raw = serde_json::json!({
+            "harness": "nova-code",
+            "model": "nova-2",
+            "reasoning": "persistent",
+            "modelOptions": {},
+            "sandbox": "network-jail",
+            "access": "supervised",
+            "plan": true
+        });
+        let row = ws.existing_row("chats", "chat-1").unwrap();
+        row.insert("config", LoroValue::from(raw.clone())).unwrap();
+        ws.doc.commit();
+        let config = ws
+            .chat("chat-1")
+            .unwrap()
+            .unwrap()
+            .config
+            .expect("an unknown provider or sandbox must not drop the whole config");
+        assert_eq!(config.harness.as_str(), "nova-code");
+        assert_eq!(config.model.as_deref(), Some("nova-2"));
+        assert_eq!(config.reasoning_wire().as_deref(), Some("persistent"));
+        assert_eq!(config.sandbox_wire(), "network-jail");
+        assert_eq!(config.access, zeron_proto::AccessMode::Supervised);
+        assert!(config.plan);
+
+        assert!(ws.set_chat_config("chat-1", &config).unwrap());
+        let back = ws.chat("chat-1").unwrap().unwrap().config.unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), raw);
     }
 
     #[test]

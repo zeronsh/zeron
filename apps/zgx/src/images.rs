@@ -39,6 +39,9 @@ fn path_of(arg: &Value) -> Result<String, String> {
 
 fn decode(path: &str) -> Result<Arc<zgx::image::ImageData>, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("The image isn't a regular file".into());
+    }
     if meta.len() > MAX_BYTES {
         return Err("The image is too large to copy".into());
     }

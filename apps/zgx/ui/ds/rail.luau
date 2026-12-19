@@ -183,13 +183,15 @@ return ui.component(function(props: Props): Node
 			absolute = true,
 			right = if horizontal then nil else SIDE,
 			bottom = if horizontal then SIDE else nil,
-			top = if horizontal
+			top = if horizontal then nil else 0,
+			left = if horizontal then 0 else nil,
+			y = if horizontal
 				then nil
 				else function(): number
 					local top = geometry()
 					return top or END
 				end,
-			left = if horizontal
+			x = if horizontal
 				then function(): number
 					local top = geometry()
 					return top or END

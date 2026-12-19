@@ -50,6 +50,7 @@ local NUM, SIGN = 34, 16
 
 local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
 local WHOLE_OUTPUTS = ui.state("tool_whole_outputs", {} :: { [string]: Blob })
+local MAX_CACHED_BLOBS = 128
 local asked = 0
 
 M.fetch = function(blob_ref: string): any
@@ -61,6 +62,23 @@ M.fetch_output = function(chat: string, id: string, execution_key: string?): any
 end
 
 local function put(store: State<{ [string]: Blob }>, key: string, blob: Blob)
+	local current = store:peek()
+	if current[key] == nil then
+		local count = 0
+		local oldest_key: string? = nil
+		local oldest_order = math.huge
+		for k, v in current do
+			count += 1
+			local ord = if type(v) == "table" and type(v.order) == "number" then v.order else 0
+			if ord < oldest_order then
+				oldest_order = ord
+				oldest_key = k
+			end
+		end
+		if count >= MAX_CACHED_BLOBS and oldest_key ~= nil then
+			store:set_key(oldest_key, nil :: any)
+		end
+	end
 	store:set_key(key, blob)
 end
 

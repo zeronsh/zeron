@@ -35,6 +35,34 @@ impl std::fmt::Debug for RegistryAgent {
     }
 }
 
+/// A provider slug from a newer peer that this build has no harness for. Only chat configs read
+/// from the workspace produce it; it never runs, and it is written back as-is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UnrecognizedHarness(&'static str);
+
+impl UnrecognizedHarness {
+    pub fn new(slug: &str) -> Option<Self> {
+        let valid = !slug.is_empty()
+            && slug.len() <= 64
+            && slug.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            })
+            && slug.as_bytes()[0].is_ascii_alphanumeric()
+            && HarnessId::from_slug(slug).is_none();
+        valid.then(|| Self(intern(slug)))
+    }
+
+    pub fn slug(self) -> &'static str {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for UnrecognizedHarness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 fn intern(slug: &str) -> &'static str {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
@@ -64,8 +92,10 @@ pub enum HarnessId {
     Opencode,
     Antigravity,
     Muse,
+    Omp,
     Mock,
     Registry(RegistryAgent),
+    Unrecognized(UnrecognizedHarness),
 }
 
 impl Serialize for HarnessId {
@@ -92,6 +122,7 @@ impl<'de> Deserialize<'de> for HarnessId {
                     "opencode",
                     "antigravity",
                     "muse",
+                    "omp",
                     "mock",
                     "acp.<registry id>",
                 ],
@@ -101,7 +132,7 @@ impl<'de> Deserialize<'de> for HarnessId {
 }
 
 impl HarnessId {
-    pub const ALL: [HarnessId; 12] = [
+    pub const ALL: [HarnessId; 13] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
@@ -113,6 +144,7 @@ impl HarnessId {
         HarnessId::Opencode,
         HarnessId::Antigravity,
         HarnessId::Muse,
+        HarnessId::Omp,
         HarnessId::Mock,
     ];
 
@@ -129,9 +161,22 @@ impl HarnessId {
             HarnessId::Opencode => "opencode",
             HarnessId::Antigravity => "antigravity",
             HarnessId::Muse => "muse",
+            HarnessId::Omp => "omp",
             HarnessId::Mock => "mock",
             HarnessId::Registry(agent) => agent.slug(),
+            HarnessId::Unrecognized(unknown) => unknown.slug(),
         }
+    }
+
+    /// Like [`HarnessId::from_slug`], but keeps a well-formed slug this build doesn't know as
+    /// [`HarnessId::Unrecognized`]. For values a newer peer wrote, never for user input.
+    pub fn from_peer_slug(slug: &str) -> Option<HarnessId> {
+        Self::from_slug(slug)
+            .or_else(|| UnrecognizedHarness::new(slug).map(HarnessId::Unrecognized))
+    }
+
+    pub fn is_recognized(self) -> bool {
+        !matches!(self, HarnessId::Unrecognized(_))
     }
 
     pub fn from_slug(slug: &str) -> Option<HarnessId> {
@@ -316,6 +361,7 @@ pub enum ReasoningLevel {
     XHigh,
     Max,
     Ultra,
+    Persistent,
     Ultracode,
     Ultrathink,
 }
@@ -517,6 +563,21 @@ impl RunRequest {
             AccessMode::FullAccess
         } else {
             self.access
+        }
+    }
+
+    /// Fills what a sender left unset from the chat's own config: a client that could not read
+    /// the config (or its level) must not run the chat on the harness's default model or level.
+    pub fn inherit_chat_config(&mut self, harness: HarnessId, config: &crate::ChatConfig) {
+        if config.harness != harness || self.reasoning.is_some() {
+            return;
+        }
+        if self.harness.is_none() && self.model.is_none() && self.model_options.is_empty() {
+            self.model = config.model.clone();
+            self.model_options = config.model_options.clone();
+        }
+        if self.model == config.model {
+            self.reasoning = config.reasoning;
         }
     }
 }
@@ -1089,6 +1150,125 @@ pub enum AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_request(harness: Option<HarnessId>, model: Option<&str>) -> RunRequest {
+        serde_json::from_value(serde_json::json!({
+            "prompt": "hi",
+            "harness": harness,
+            "model": model,
+            "reasoning": null,
+            "cwd": "~",
+            "sandbox": "workspace-write",
+            "resume": null,
+        }))
+        .unwrap()
+    }
+
+    fn astra_persistent() -> crate::ChatConfig {
+        serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "persistent",
+            "modelOptions": { "serviceTier": "fast" },
+            "sandbox": "workspace-write",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_send_from_a_client_that_could_not_read_the_config_runs_the_chats_model() {
+        let mut request = run_request(None, None);
+        request.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(request.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(request.reasoning, Some(ReasoningLevel::Persistent));
+        assert_eq!(request.model_options["serviceTier"], "fast");
+    }
+
+    #[test]
+    fn a_send_without_a_level_it_could_not_name_keeps_the_chats_level() {
+        let mut request = run_request(Some(HarnessId::Codex), Some("gpt-6.3-astra"));
+        request.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(request.reasoning, Some(ReasoningLevel::Persistent));
+        assert!(
+            request.model_options.is_empty(),
+            "the sender's options stand"
+        );
+    }
+
+    #[test]
+    fn an_explicit_model_level_or_provider_is_never_overridden() {
+        let mut other_model = run_request(Some(HarnessId::Codex), Some("gpt-6.2-sol"));
+        other_model.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(other_model.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(other_model.reasoning, None);
+
+        let mut leveled = run_request(Some(HarnessId::Codex), Some("gpt-6.3-astra"));
+        leveled.reasoning = Some(ReasoningLevel::Low);
+        leveled.inherit_chat_config(HarnessId::Codex, &astra_persistent());
+        assert_eq!(leveled.reasoning, Some(ReasoningLevel::Low));
+
+        let mut switched = run_request(Some(HarnessId::ClaudeCode), None);
+        switched.inherit_chat_config(HarnessId::ClaudeCode, &astra_persistent());
+        assert_eq!((switched.model, switched.reasoning), (None, None));
+    }
+
+    #[test]
+    fn chat_config_round_trips_a_provider_and_sandbox_from_a_newer_peer() {
+        let raw = serde_json::json!({
+            "harness": "nova-code",
+            "model": "nova-2",
+            "reasoning": "high",
+            "modelOptions": {},
+            "sandbox": "network-jail",
+            "access": "supervised",
+            "plan": true,
+        });
+        let config: crate::ChatConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!config.harness.is_recognized());
+        assert_eq!(config.harness.as_str(), "nova-code");
+        assert_ne!(config.harness, HarnessId::ClaudeCode);
+        assert_eq!(config.model.as_deref(), Some("nova-2"));
+        assert_eq!(config.reasoning, Some(ReasoningLevel::High));
+        assert_eq!(
+            config.sandbox,
+            SandboxLevel::ReadOnly,
+            "the strictest typed fallback"
+        );
+        assert_eq!(config.sandbox_wire(), "network-jail");
+        assert_eq!(config.access, AccessMode::Supervised);
+        assert!(config.plan);
+        assert_eq!(serde_json::to_value(&config).unwrap(), raw);
+
+        let malformed = serde_json::json!({ "harness": "Not A Slug", "sandbox": "read-only" });
+        assert!(serde_json::from_value::<crate::ChatConfig>(malformed).is_err());
+        assert!(
+            serde_json::from_value::<HarnessId>(serde_json::json!("nova-code")).is_err(),
+            "only chat configs from peers accept providers this build doesn't know"
+        );
+        assert_eq!(HarnessId::from_peer_slug("codex"), Some(HarnessId::Codex));
+        let gemini = HarnessId::from_peer_slug("acp.gemini").and_then(HarnessId::registry);
+        assert_eq!(gemini.map(RegistryAgent::registry_id), Some("gemini"));
+    }
+
+    #[test]
+    fn chat_config_round_trips_a_level_from_a_newer_peer() {
+        let raw = serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "hyperfocus",
+            "modelOptions": {},
+            "sandbox": "workspace-write",
+        });
+        let config: crate::ChatConfig = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(config.reasoning, None);
+        assert_eq!(config.unrecognized_reasoning.as_deref(), Some("hyperfocus"));
+        assert_eq!(config.reasoning_wire().as_deref(), Some("hyperfocus"));
+        assert_eq!(serde_json::to_value(&config).unwrap(), raw);
+        assert_eq!(
+            astra_persistent().reasoning_wire().as_deref(),
+            Some("persistent")
+        );
+    }
 
     #[test]
     fn auto_ranks_between_auto_accept_edits_and_full_access() {

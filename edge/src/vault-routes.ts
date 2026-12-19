@@ -24,7 +24,7 @@ import { cloudAccountName } from "./cloud/policy";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const MAX_BODY_BYTES = 64 * 1024;
+const MAX_BODY_BYTES = 512 * 1024;
 const MAX_AUTHORIZED_DEVICES = 64;
 const MAX_CONNECTION_BATCH = 100;
 
@@ -426,10 +426,13 @@ export const handleVaultRoute = async (
         }
         let scopes: string[] | undefined;
         if (b.scopes !== undefined) {
-          if (!Array.isArray(b.scopes) || !b.scopes.every((s) => typeof s === "string")) {
-            return bad("scopes must be a list of strings.");
+          if (typeof b.scopes === "string") {
+            scopes = b.scopes.split(/\s+/).filter(Boolean);
+          } else if (Array.isArray(b.scopes) && b.scopes.every((s) => typeof s === "string")) {
+            scopes = b.scopes as string[];
+          } else {
+            return bad("scopes must be a list of strings or one space-separated string.");
           }
-          scopes = b.scopes as string[];
         }
         const req: PutConnectionRequest = {
           name: b.name,

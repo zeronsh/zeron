@@ -336,9 +336,30 @@ fn a_session_is_renamed_in_its_row() {
 }
 
 fn shift_click(app: &mut TestApp, target: &str) {
+    held_click(app, target, Modifiers { shift: true, ..Modifiers::default() });
+}
+
+fn cmd_click(app: &mut TestApp, target: &str) {
+    held_click(app, target, cmd(false));
+}
+
+fn cmd_shift_click(app: &mut TestApp, target: &str) {
+    held_click(app, target, cmd(true));
+}
+
+/// ⌘ on macOS, Ctrl elsewhere: the platform's own.
+fn cmd(shift: bool) -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers { meta: true, shift, ..Modifiers::default() }
+    } else {
+        Modifiers { control: true, shift, ..Modifiers::default() }
+    }
+}
+
+fn held_click(app: &mut TestApp, target: &str, held: Modifiers) {
     let b = app.bounds(target);
     let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
-    let (button, held) = (PointerButton::Primary, Modifiers { shift: true, ..Modifiers::default() });
+    let button = PointerButton::Primary;
     app.ui.dispatch_with_modifiers(InputEvent::PointerMove { x, y }, held);
     app.ui.dispatch_with_modifiers(InputEvent::PointerDown { x, y, button }, held);
     app.ui.dispatch_with_modifiers(InputEvent::PointerUp { x, y, button }, held);
@@ -439,6 +460,74 @@ fn shift_clicked_sessions_are_acted_on_together() {
     app.click(&format!("{dialog} >> role:button \"Delete\""));
     assert!(app.wait_until(|app| [TESTS, RELEASE, REVIEW].iter().all(|row| app.find(row).is_none())), "all gone");
     assert!(app.find(DOCS).is_some(), "the rest stay");
+}
+
+#[test]
+fn cmd_clicked_sessions_are_picked_one_by_one() {
+    const BUILD: &str = "#sidebar >> role:button \"Fix the build\"";
+    const DOCS: &str = "#sidebar >> role:button \"Write the docs\"";
+    const TESTS: &str = "#sidebar >> role:button \"Tidy the tests\"";
+    const RELEASE: &str = "#sidebar >> role:button \"Ship the release\"";
+    const REVIEW: &str = "#sidebar >> role:button \"Answer the review\"";
+    let marks = |app: &TestApp| {
+        let text = state_text(app, "shell_sidebar_marked");
+        ["a1", "a2", "a3", "b1", "b2"].into_iter().filter(|id| text.contains(id)).collect::<Vec<_>>()
+    };
+    let mut app = mount();
+    app.click(RELEASE);
+    app.frames(20);
+    let open = state_text(&app, "shell_selected");
+    assert!(open.contains("b1"), "opened: {open}");
+
+    cmd_click(&mut app, BUILD);
+    assert_eq!(marks(&app), ["a1", "b1"], "the open one and it");
+    cmd_click(&mut app, TESTS);
+    assert_eq!(marks(&app), ["a1", "a3", "b1"], "one more, none between");
+    cmd_click(&mut app, BUILD);
+    assert_eq!(marks(&app), ["a3", "b1"], "taken away again");
+    assert_eq!(state_text(&app, "shell_selected"), open, "nothing opened");
+
+    cmd_click(&mut app, RELEASE);
+    assert_eq!(marks(&app), ["a3"], "the open one taken away, others kept");
+    let fill = |app: &mut TestApp, row: &str| {
+        let id = app.target(row).unwrap_or_else(|e| panic!("{row}: {e:?}"));
+        match app.ui.scene.borrow().kind(id) {
+            zgx::scene::NodeKind::Panel { quad, .. } | zgx::scene::NodeKind::Quad(quad) => quad.fill,
+            other => panic!("{row} paints no box: {other:?}"),
+        }
+    };
+    app.ui.dispatch_with_modifiers(InputEvent::PointerMove { x: W - 40., y: H / 2. }, Modifiers::default());
+    app.frames(40);
+    let (opened, plain, picked) = (fill(&mut app, RELEASE), fill(&mut app, BUILD), fill(&mut app, TESTS));
+    assert_ne!(opened, plain, "the open one unmarked still shows as open");
+    assert_ne!(opened, picked, "and not as marked");
+    cmd_click(&mut app, RELEASE);
+    assert_eq!(marks(&app), ["a3", "b1"], "back in");
+
+    cmd_click(&mut app, BUILD);
+    shift_click(&mut app, DOCS);
+    assert_eq!(marks(&app), ["a1", "a2"], "⇧ alone marks the run from the last one picked, and only it");
+
+    cmd_click(&mut app, REVIEW);
+    assert_eq!(marks(&app), ["a1", "a2", "b2"]);
+    cmd_shift_click(&mut app, RELEASE);
+    assert_eq!(marks(&app), ["a1", "a2", "b1", "b2"], "⌘⇧ adds the run, keeping the rest");
+    shift_click(&mut app, TESTS);
+    assert_eq!(marks(&app), ["a3", "b1", "b2"], "the anchor stayed where ⌘ last put it");
+    cmd_click(&mut app, TESTS);
+    assert_eq!(marks(&app), ["b1", "b2"], "one taken out of the run");
+
+    menu_on(&mut app, RELEASE, "role:menuitem \"Archive\"");
+    assert!(app.find("role:menuitem \"Move to\"").is_some(), "their menu:\n{}", app.tree());
+    assert!(app.find("role:menuitem \"Rename\"").is_none(), "not one session's");
+    app.key(zgx::input::Key::Escape);
+    app.frames(30);
+
+    app.click(BUILD);
+    app.frames(10);
+    assert!(marks(&app).is_empty(), "a plain click lets them go");
+    cmd_click(&mut app, BUILD);
+    assert!(marks(&app).is_empty(), "the open one alone, taken away, leaves none");
 }
 
 #[test]

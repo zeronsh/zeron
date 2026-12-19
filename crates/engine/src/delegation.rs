@@ -80,6 +80,7 @@ struct Store {
     waking: Mutex<HashSet<String>>,
     backoff: Mutex<HashMap<String, (u32, tokio::time::Instant)>>,
     asked: Mutex<HashMap<String, tokio::time::Instant>>,
+    last_live: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -114,6 +115,7 @@ impl Delegations {
                 waking: Mutex::default(),
                 backoff: Mutex::default(),
                 asked: Mutex::default(),
+                last_live: Mutex::default(),
             }),
         }
     }
@@ -358,10 +360,17 @@ impl Delegations {
     }
 
     pub fn parents_expecting(&self, now: DateTime<Utc>) -> usize {
+        let last_live = lock(&self.inner.last_live);
         lock(&self.inner.state)
             .tasks
             .iter()
-            .filter(|t| t.holds_parent() && now - t.updated_at < HOLDS_MACHINE)
+            .filter(|t| {
+                let fresh_at = last_live
+                    .get(&t.task_id)
+                    .copied()
+                    .map_or(t.updated_at, |seen| t.updated_at.max(seen));
+                t.holds_parent() && now - fresh_at < HOLDS_MACHINE
+            })
             .map(|t| t.parent_chat_id.as_str())
             .collect::<HashSet<_>>()
             .len()
@@ -456,6 +465,7 @@ impl Supervisor {
         let mut rows = self.workspace.merged_sessions_watch(self.sessions.watch_sessions());
         let mut chats = self.workspace.watch_chats();
         let mut changed = self.tasks.inner.changed.subscribe();
+        let mut wake = zeron_sync::wake::subscribe();
         let mut known: HashSet<String> = HashSet::new();
         self.redeliver().await;
         loop {
@@ -468,19 +478,25 @@ impl Supervisor {
                 self.sessions.refresh_delegated(parent);
             }
             known = parents;
+            let beat_in = self
+                .sessions
+                .heartbeat_and_next_in(known.iter().map(String::as_str));
+            let wake_in = match (next, beat_in) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let tick = async {
-                match (known.is_empty(), next) {
-                    (true, _) => std::future::pending().await,
-                    (false, next) => {
-                        tokio::time::sleep(next.unwrap_or(self.tasks.timing().tick).min(self.tasks.timing().tick)).await
-                    }
+                match wake_in {
+                    None => std::future::pending().await,
+                    Some(delay) => tokio::time::sleep(delay).await,
                 }
             };
             tokio::select! {
                 changed = rows.changed() => if changed.is_err() { return },
                 changed = chats.changed() => if changed.is_err() { return },
                 changed = changed.changed() => if changed.is_err() { return },
-                () = tick => for parent in &known { self.sessions.heartbeat(parent) },
+                _ = wake.recv(), if !known.is_empty() => {}
+                () = tick => {}
             }
         }
     }
@@ -544,6 +560,7 @@ impl Supervisor {
                 self.finalize(task, status);
                 continue;
             }
+            lock(&self.tasks.inner.last_live).insert(task.task_id.clone(), now);
             if status != task.status || (!task.saw_active && status == DelegatedStatus::Running) {
                 self.tasks.update_task(&task.task_id, |task| {
                     task.status = status;
@@ -560,6 +577,14 @@ impl Supervisor {
                 next = Some(QUESTION_RETRY);
             }
         }
+        let open_ids: HashSet<String> = self
+            .tasks
+            .held()
+            .into_iter()
+            .filter(DelegatedTask::is_open)
+            .map(|t| t.task_id)
+            .collect();
+        lock(&self.tasks.inner.last_live).retain(|id, _| open_ids.contains(id));
         for parent in self.tasks.parents() {
             if let Some(due) = self.wake(&parent) {
                 next = Some(next.map_or(due, |n| n.min(due)));
@@ -1127,5 +1152,117 @@ mod tests {
         let kept = store.of_parent("parent");
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].child_chat_id, "b");
+    }
+
+    #[test]
+    fn parents_expecting_follows_live_child_evidence_past_thirty_minutes() {
+        let (_dir, store) = store();
+        let task = store.register(new_task("a", "t1")).unwrap();
+        let now = Utc::now();
+        store.update(|state| {
+            state.tasks[0].updated_at = now - HOLDS_MACHINE - chrono::Duration::minutes(5);
+        });
+        assert_eq!(store.parents_expecting(now), 0);
+
+        lock(&store.inner.last_live).insert(task.task_id.clone(), now - chrono::Duration::seconds(10));
+        assert_eq!(store.parents_expecting(now), 1);
+
+        lock(&store.inner.last_live).insert(
+            task.task_id,
+            now - HOLDS_MACHINE - chrono::Duration::seconds(1),
+        );
+        assert_eq!(store.parents_expecting(now), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervisor_heartbeats_waiting_parent_even_under_constant_session_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble(
+            dir.path(),
+            Arc::new(crate::HarnessRegistry::new()),
+            HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        core.workspace
+            .create_chat("parent", None, Some(&core.device_id), None, None)
+            .unwrap();
+        core.workspace
+            .create_chat_with_parent("child", None, Some(&core.device_id), None, None, Some("parent".into()))
+            .unwrap();
+        core.workspace
+            .create_chat("noisy", None, Some(&core.device_id), None, None)
+            .unwrap();
+
+        core.sessions
+            .delegations()
+            .register(NewTask {
+                parent_chat_id: "parent".into(),
+                parent_turn_id: "t1".into(),
+                child_chat_id: "child".into(),
+                target_device_id: core.device_id.clone(),
+                message_id: "m1".into(),
+                harness: HarnessId::Mock,
+                model: None,
+                title: "Child work".into(),
+                mode: DelegationMode::Async,
+                completion_wake: CompletionWake::Always,
+                baseline: DelegationBaseline::default(),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !core
+                .sessions
+                .session_status("parent")
+                .is_some_and(|s| s.waiting.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("parent enters waiting");
+
+        let old = Utc::now()
+            - chrono::Duration::milliseconds(zeron_proto::view::SESSION_HEARTBEAT_MS + 5_000);
+        core.sessions.set_updated_at_for_tests("parent", old);
+
+        let churn_workspace = core.workspace.clone();
+        let churn_device = core.device_id.clone();
+        let churn = tokio::spawn(async move {
+            for i in 0..20 {
+                let mut noisy = row(if i % 2 == 0 {
+                    SessionStatus::Working
+                } else {
+                    SessionStatus::Idle
+                });
+                noisy.chat_id = "noisy".into();
+                noisy.device_id = churn_device.clone();
+                noisy.updated_at = Utc::now();
+                churn_workspace.record_session(&noisy);
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while core
+                .sessions
+                .session_status("parent")
+                .is_none_or(|s| s.updated_at <= old)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("parent heartbeat must not be starved by session churn");
+
+        let parent = core.sessions.session_status("parent").unwrap();
+        assert!(parent.waiting.is_some());
+        assert!(
+            zeron_proto::view::waiting(Some(&parent), Utc::now()).is_some(),
+            "parent waiting row remains fresh"
+        );
+        churn.abort();
+        core.shutdown().await;
     }
 }

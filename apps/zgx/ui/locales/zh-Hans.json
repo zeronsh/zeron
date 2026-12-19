@@ -669,7 +669,8 @@
         "capacity": "容量 {n} tokens",
         "waiting": "正在等待上下文用量",
         "unreported": "此智能体尚未报告上下文用量"
-      }
+      },
+      "focus_hint": "{shortcut} 聚焦"
     },
     "markdown": {
       "fit_content": "适合内容",
@@ -1324,6 +1325,11 @@
         "terms": "界面 字体 文字 大小 菜单 对话 放大 缩小 interface font typeface text size menus conversations bigger smaller",
         "description": "适用于菜单和对话。代码大小可在下方单独设置。"
       },
+      "heavier_text": {
+        "label": "加粗文字",
+        "terms": "字体平滑 加粗 粗细 可读性 辅助功能 font smoothing bold thick thin weight readability accessibility",
+        "description": "使用 macOS 较粗的字体平滑绘制文字，更易阅读。关闭时文字较细。"
+      },
       "code_font_size": {
         "label": "代码与差异字体大小",
         "terms": "等宽 字体 编辑器 文件 大小 磅 monospace typeface editor files size points",
@@ -1551,7 +1557,7 @@
     },
     "providers": {
       "title": "提供方",
-      "terms": "提供方 智能体 命令行 安装 启用 停用 账户 登录 harnesses agents cli claude code codex cursor devin grok hermes pi opencode antigravity muse install enable disable accounts sign in login",
+      "terms": "提供方 智能体 命令行 安装 启用 停用 账户 登录 harnesses agents cli claude code codex cursor devin grok hermes pi opencode antigravity muse omp oh my pi install enable disable accounts sign in login",
       "agent_settings": "智能体设置",
       "agents": {
         "label": "你的智能体",
@@ -2855,7 +2861,8 @@
         "shell_close": "关闭",
         "shell_reload": "重新启动 Zeron",
         "shell_reload_interface": "重新加载界面",
-        "shell_dictate": "按住听写"
+        "shell_dictate": "按住听写",
+        "shell_focus_composer": "聚焦输入框"
       },
       "group": {
         "sessions": "会话",
@@ -3180,6 +3187,7 @@
       "side_chat": "侧边对话",
       "placeholder": "询问侧边对话…",
       "didnt_send": "消息未发送",
+      "file_too_large": "文件太大，无法上传（最大 24 MB）。",
       "couldnt_fork": "无法分叉此对话",
       "forking": "正在分叉…",
       "retry": "重试"
@@ -3267,6 +3275,7 @@
       "edit_conflict": "队列中的消息已更改：你的编辑未保存",
       "edit_not_saved": "你的编辑未保存",
       "didnt_send": "消息未发送",
+      "file_too_large": "文件太大，无法上传（最大 24 MB）。",
       "didnt_remove": "无法移除这条消息",
       "starting_cloud": "正在启动 Cloud 设备…",
       "starting": "正在开始对话…",

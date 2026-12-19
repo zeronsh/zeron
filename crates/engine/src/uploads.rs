@@ -158,6 +158,10 @@ impl Uploads {
 
     pub fn append(&self, upload_id: &str, data: &str, seq: Option<u64>) -> Result<(), EngineError> {
         let dir = self.staging_dir(upload_id)?;
+        if (data.len() as u64).saturating_mul(3) / 4 > MAX_BYTES {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(EngineError::Other("Upload too large".into()));
+        }
         self.sweep();
         std::fs::create_dir_all(&dir)?;
         let at = match seq {
@@ -172,7 +176,12 @@ impl Uploads {
             .filter(|(seq, _)| *seq != at)
             .map(|(_, path)| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0))
             .sum();
-        if (staged + data.len() as u64) * 3 / 4 > MAX_BYTES {
+        if staged
+            .saturating_add(data.len() as u64)
+            .saturating_mul(3)
+            / 4
+            > MAX_BYTES
+        {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(EngineError::Other("Upload too large".into()));
         }
@@ -187,25 +196,33 @@ impl Uploads {
             return Err(EngineError::Other("Unknown or expired upload".into()));
         }
         parts.sort_by_key(|(seq, _)| *seq);
-        let mut joined = String::new();
-        for (i, (seq, path)) in parts.iter().enumerate() {
+        for (i, (seq, _)) in parts.iter().enumerate() {
             if *seq != i as u64 {
                 return Err(EngineError::Other("Upload is missing a chunk".into()));
             }
-            joined.push_str(std::fs::read_to_string(path)?.trim());
-        }
-        let bytes = BASE64
-            .decode(joined.as_bytes())
-            .map_err(|e| EngineError::Other(format!("upload is not valid base64: {e}")))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(EngineError::Other("Upload too large".into()));
         }
         std::fs::create_dir_all(&self.inner.dir)?;
+        std::fs::create_dir_all(&self.inner.tmp)?;
         let name = sanitize(file_name);
         let id8: String = upload_id.chars().take(8).collect();
         let path = self.inner.dir.join(format!("{id8}-{name}"));
-        std::fs::write(&path, &bytes)?;
+        let part = self.inner.tmp.join(format!("{upload_id}.commit"));
+
+        let result = decode_chunks_to_file(&parts, &part, MAX_BYTES);
+        if let Err(err) = result {
+            let _ = std::fs::remove_file(&part);
+            if matches!(err, DecodeUploadError::TooLarge) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(EngineError::Other("Upload too large".into()));
+            }
+            return Err(err.into_engine_error());
+        }
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(&path);
+        if let Err(err) = std::fs::rename(&part, &path) {
+            let _ = std::fs::remove_file(&part);
+            return Err(err.into());
+        }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(path.to_string_lossy().to_string())
     }
@@ -400,6 +417,116 @@ struct InspectedFile {
     name: String,
     mime_type: String,
     size: u64,
+}
+
+enum DecodeUploadError {
+    TooLarge,
+    InvalidBase64(String),
+    Io(std::io::Error),
+}
+
+impl DecodeUploadError {
+    fn into_engine_error(self) -> EngineError {
+        match self {
+            Self::TooLarge => EngineError::Other("Upload too large".into()),
+            Self::InvalidBase64(msg) => EngineError::Other(format!("upload is not valid base64: {msg}")),
+            Self::Io(err) => err.into(),
+        }
+    }
+}
+
+impl From<std::io::Error> for DecodeUploadError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn decode_chunks_to_file(
+    parts: &[(u64, PathBuf)],
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<(), DecodeUploadError> {
+    use std::io::Write as _;
+
+    const DECODE_SLICE: usize = 64 * 1024;
+    let file = std::fs::File::create(dest)?;
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut carry = Vec::<u8>::with_capacity(4);
+    let mut decoded = Vec::<u8>::with_capacity((DECODE_SLICE / 4) * 3);
+    let mut written = 0u64;
+    let mut saw_padding = false;
+
+    let mut decode_quantum_slice = |slice: &[u8]| -> Result<(), DecodeUploadError> {
+        decoded.clear();
+        BASE64
+            .decode_vec(slice, &mut decoded)
+            .map_err(|e| DecodeUploadError::InvalidBase64(e.to_string()))?;
+        written = written.saturating_add(decoded.len() as u64);
+        if written > max_bytes {
+            return Err(DecodeUploadError::TooLarge);
+        }
+        writer.write_all(&decoded)?;
+        Ok(())
+    };
+
+    for (_, path) in parts {
+        let text = std::fs::read_to_string(path)?;
+        let mut bytes = text.trim().as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        if saw_padding {
+            return Err(DecodeUploadError::InvalidBase64(
+                "trailing data after padding".into(),
+            ));
+        }
+        if !carry.is_empty() {
+            let need = (4 - carry.len()).min(bytes.len());
+            carry.extend_from_slice(&bytes[..need]);
+            bytes = &bytes[need..];
+            if carry.len() == 4 {
+                if carry.ends_with(b"=") {
+                    saw_padding = true;
+                }
+                decode_quantum_slice(&carry)?;
+                carry.clear();
+                if saw_padding && !bytes.is_empty() {
+                    return Err(DecodeUploadError::InvalidBase64(
+                        "trailing data after padding".into(),
+                    ));
+                }
+            }
+        }
+        let full = (bytes.len() / 4) * 4;
+        let rest = &bytes[full..];
+        for piece in bytes[..full].chunks(DECODE_SLICE) {
+            if saw_padding {
+                return Err(DecodeUploadError::InvalidBase64(
+                    "trailing data after padding".into(),
+                ));
+            }
+            if piece.ends_with(b"=") {
+                saw_padding = true;
+            }
+            decode_quantum_slice(piece)?;
+        }
+        if !rest.is_empty() {
+            if saw_padding {
+                return Err(DecodeUploadError::InvalidBase64(
+                    "trailing data after padding".into(),
+                ));
+            }
+            carry.extend_from_slice(rest);
+        }
+    }
+    if !carry.is_empty() {
+        decoded.clear();
+        BASE64
+            .decode_vec(&carry, &mut decoded)
+            .map_err(|e| DecodeUploadError::InvalidBase64(e.to_string()))?;
+    }
+    writer.flush()?;
+    Ok(())
 }
 
 fn jail(path: &str, roots: &[&Path]) -> Option<PathBuf> {
@@ -749,6 +876,55 @@ mod tests {
 
         assert_eq!(std::fs::read(&path).unwrap(), b"local");
         assert!(!dir.path().join("tmp").join("upload-1").exists());
+    }
+
+    #[test]
+    fn commit_streams_chunks_across_unaligned_base64_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = Uploads::from_root(dir.path());
+        let payload: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let encoded = BASE64.encode(&payload);
+
+        // Split deliberately at non-multiple-of-4 offsets with surrounding whitespace.
+        let cuts = [0, 5, 7, 100_003, encoded.len()];
+        for (seq, window) in cuts.windows(2).enumerate() {
+            let chunk = format!("  {}\n", &encoded[window[0]..window[1]]);
+            uploads
+                .append("stream-1", &chunk, Some(seq as u64))
+                .unwrap();
+        }
+
+        let path = uploads.commit("stream-1", "blob.bin").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        assert!(!dir.path().join("tmp").join("stream-1").exists());
+        assert!(!dir.path().join("tmp").join("stream-1.commit").exists());
+    }
+
+    #[test]
+    fn commit_rejects_trailing_data_after_padding_and_oversized_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = Uploads::from_root(dir.path());
+
+        uploads.append("bad-pad", "SGVsbG8=", Some(0)).unwrap();
+        uploads.append("bad-pad", "AAAA", Some(1)).unwrap();
+        assert!(uploads.commit("bad-pad", "a.bin").is_err());
+        assert!(!dir.path().join("tmp").join("bad-pad.commit").exists());
+
+        uploads.append("bad-len", "SGV", Some(0)).unwrap();
+        assert!(uploads.commit("bad-len", "a.bin").is_err());
+        assert!(!dir.path().join("tmp").join("bad-len.commit").exists());
+
+        // Single chunk over MAX_BYTES is rejected before writing staging files.
+        let huge = "A".repeat(((MAX_BYTES as usize) * 4 / 3) + 16);
+        assert!(uploads.append("too-big", &huge, Some(0)).is_err());
+        assert!(!dir.path().join("tmp").join("too-big").exists());
+
+        // Streaming decoder enforces exact byte limit and cleans up on error.
+        let chunk_file = dir.path().join("c0.b64");
+        std::fs::write(&chunk_file, BASE64.encode(b"0123456789")).unwrap();
+        let dest = dir.path().join("out.bin");
+        let err = decode_chunks_to_file(&[(0, chunk_file)], &dest, 8);
+        assert!(matches!(err, Err(DecodeUploadError::TooLarge)));
     }
 
     #[test]

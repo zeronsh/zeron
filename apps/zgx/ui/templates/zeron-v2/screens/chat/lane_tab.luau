@@ -76,6 +76,8 @@ end
 
 local finders: { [string]: any } = {}
 local pickers: { [string]: State<number> } = {}
+local focusers: { [string]: State<number> } = {}
+local composing: { [State<number>]: {} } = {}
 
 function M.open_find(tab: any): boolean
 	local find = finders[tab.id]
@@ -88,6 +90,15 @@ function M.open_model(tab: any): boolean
 		return false
 	end
 	picker:add(1)
+	return true
+end
+
+function M.focus_composer(tab: any): boolean
+	local focus = focusers[tab.id]
+	if not focus or not composing[focus] then
+		return false
+	end
+	focus:add(1)
 	return true
 end
 
@@ -121,6 +132,13 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			notice:set({ tone = tone, text = locale.s(key), dismissable = true })
 		end,
 	}
+	local made = {}
+	composing[focus] = made
+	ui.on_cleanup(function()
+		if composing[focus] == made then
+			composing[focus] = nil
+		end
+	end)
 	local tray = ui.state(`chat_split_tray_{chat}`, nil :: any)
 	local session = view.session
 	local machine = CloudTray.bind {
@@ -603,10 +621,13 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 					quotes:set(said_quotes)
 				end)
 				Shared.restore_cargo_of(chat, chips)
-				local why = if type(err) == "table" and err.message then tostring(err.message) else nil
+				local why = if type(err) == "table" and err.message then tostring(err.message) elseif type(err) == "string" then err else nil
 				notice:set({
 					tone = "danger",
-					text = if is_unsent and why then why else locale.s("chat.lane_tab.didnt_send"),
+					text = if why == "too_large"
+						then locale.s("chat.lane_tab.file_too_large")
+						elseif is_unsent and why then why
+						else locale.s("chat.lane_tab.didnt_send"),
 					dismissable = true,
 				})
 			end
@@ -718,9 +739,10 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		return true
 	end, `lane-find-{slot}`)
 	finders[slot], pickers[slot] = find, open_model
+	focusers[slot] = if tab.kind == "side_chat" then focus else nil
 	ui.on_cleanup(function()
 		if finders[slot] == find then
-			finders[slot], pickers[slot] = nil, nil
+			finders[slot], pickers[slot], focusers[slot] = nil, nil, nil
 		end
 	end)
 	local lane_draft = ui.state(`chat_lane_draft_{chat}`, "")

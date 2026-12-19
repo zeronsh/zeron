@@ -107,6 +107,8 @@ async fn steering_never_aborts_a_running_tool() {
                 harness: id,
                 model: model.clone(),
                 reasoning: None,
+                unrecognized_reasoning: None,
+                unrecognized_sandbox: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::DangerFullAccess,
                 access: Default::default(),
