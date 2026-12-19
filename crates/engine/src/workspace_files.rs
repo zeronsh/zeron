@@ -1776,7 +1776,7 @@ fn checked_file_metadata(
     std::fs::symlink_metadata(canonical).map_err(|error| WorkspaceFilesError::Io(error.to_string()))
 }
 
-fn non_text_file(
+pub(crate) fn non_text_file(
     path: String,
     metadata: &std::fs::Metadata,
     reason: WorkspaceReadOnlyReason,
@@ -1795,7 +1795,7 @@ fn non_text_file(
     }
 }
 
-fn classify_file_text(
+pub(crate) fn classify_file_text(
     path: String,
     bytes: Vec<u8>,
     metadata: &std::fs::Metadata,
@@ -1897,7 +1897,7 @@ fn hash_bytes(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-fn same_file_revision(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+pub(crate) fn same_file_revision(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
     if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
         return false;
     }
