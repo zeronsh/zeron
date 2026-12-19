@@ -65,9 +65,9 @@ local function toggle_in(full: boolean, tracked: boolean?): number
 		if side == "right" then
 			return ROW_PAD
 		elseif side == "left" then
-			return math.max(TOGGLE_IN, buttons.x + buttons.width)
+			return math.max(ROW_PAD, buttons.x + buttons.width)
 		end
-		return TOGGLE_IN
+		return if locale.platform() == "" then TOGGLE_IN else ROW_PAD
 	end
 	if full then
 		return FULL_SCREEN_IN
@@ -204,9 +204,13 @@ end
 local TitleBar = ui.component(function(props: Props): Node
 	local m = island.metrics()
 	local CONTROL, GROUP_GAP, CONTROL_GAP = m.control, m.group, m.gap
+	local function start_at(full: boolean, tracked: boolean?): number
+		local at = toggle_in(full, tracked)
+		return if props.lights then math.max(TOGGLE_IN, at) else at
+	end
 	local ISLAND_LEFT = m.inset
 	local function island_w(full: boolean, tracked: boolean?): number
-		local start = toggle_in(full, tracked)
+		local start = start_at(full, tracked)
 		return start + controls_w(start) - ISLAND_LEFT
 	end
 	local ISLAND_TO = island.thickness()
@@ -266,7 +270,7 @@ local TitleBar = ui.component(function(props: Props): Node
 	local row_ref = ui.ref()
 	follow(row_ref, {
 		left = function(full: boolean): number
-			return toggle_in(full)
+			return start_at(full)
 		end,
 		top = function(): number
 			return middle() - CONTROL / 2
@@ -282,7 +286,7 @@ local TitleBar = ui.component(function(props: Props): Node
 		ui.row {
 			ref = row_ref,
 			absolute = true,
-			left = toggle_in(full_screen_now(), false),
+			left = start_at(full_screen_now(), false),
 			top = middle(false) - CONTROL / 2,
 			items = "center",
 			pointer_events = "auto",
