@@ -669,6 +669,14 @@ fn parse_line(path: &Path, line: &str) -> Option<(u64, AgentEvent)> {
     parse_journal_line(path, line).map(|parsed| (parsed.seq, parsed.event))
 }
 
+// Importing a stale journal could auto-resume a turn from a different profile.
+pub(crate) fn finished_journal(path: &Path) -> Result<bool, JournalError> {
+    Ok(matches!(
+        last_valid_line(path)?,
+        Some((_, AgentEvent::Done { .. }))
+    ))
+}
+
 fn last_valid_line(path: &Path) -> Result<Option<(u64, AgentEvent)>, JournalError> {
     RevEvents::open(path)?.next().transpose()
 }

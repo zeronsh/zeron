@@ -435,7 +435,8 @@ async fn signed_in_with_chats_kept_local_opens_the_local_workspace_offline() {
         .await
         .unwrap();
     assert_eq!(runtime.workspace_scope(), WorkspaceScope::Local);
-    assert!(dir.path().join("profiles/local").is_dir());
+    assert!(dir.path().join("profiles/accounts").is_dir());
+    assert!(!dir.path().join("profiles/local").exists());
     assert!(!dir.path().join("orgs").exists());
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -457,6 +458,86 @@ async fn signed_in_with_chats_kept_local_opens_the_local_workspace_offline() {
     let synced = self::config(dir.path(), "http://127.0.0.1:9".into(), Some("client_test"), None);
     let auth = Engine::build_auth(&synced).await;
     assert_eq!(Engine::initial_workspace_scope(&auth), WorkspaceScope::Synced);
+}
+
+#[tokio::test]
+async fn oversized_account_cache_does_not_block_local_work_or_change_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("session.json"),
+        r#"{"refreshToken":"unused","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#,
+    )
+    .unwrap();
+    zeron_proto::set_keep_chats_local(dir.path(), true).unwrap();
+    let config = config(
+        dir.path(),
+        "http://127.0.0.1:1".into(),
+        Some("client_test"),
+        None,
+    );
+    let auth = Engine::build_auth(&config).await;
+    let profile = Engine::resolve_profile(&config, &auth, WorkspaceScope::Local)
+        .unwrap()
+        .unwrap();
+    let source = dir.path().join("orgs/org_1/user_1");
+    std::fs::create_dir_all(&source).unwrap();
+    let db = source.join("docs.sqlite3");
+    let bytes = 512 * 1024 * 1024 + 1;
+    std::fs::File::create(&db).unwrap().set_len(bytes).unwrap();
+    let core = zeron_engine::EngineCore::assemble_with_profile(
+        profile.clone(),
+        Arc::new(zeron_engine::default_registry()),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    core.workspace
+        .create_chat("local", None, Some(&core.device_id), None, None)
+        .unwrap();
+    assert!(!profile.store_root().join("account-cache.json").exists());
+    assert_eq!(db.metadata().unwrap().len(), bytes);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn private_profile_rejects_reads_during_a_switch_or_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("session.json"),
+        r#"{"refreshToken":"dead","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#,
+    )
+    .unwrap();
+    zeron_proto::set_keep_chats_local(dir.path(), true).unwrap();
+    let (edge_url, _, edge_task) = rejecting_edge().await;
+    let config = config(dir.path(), edge_url, Some("client_test"), None);
+    let auth = Engine::build_auth(&config).await;
+    let profile = Engine::resolve_profile(&config, &auth, WorkspaceScope::Local)
+        .unwrap()
+        .unwrap();
+    let core = zeron_engine::EngineCore::assemble_with_profile(
+        profile,
+        Arc::new(zeron_engine::default_registry()),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    core.set_auth(auth.clone());
+    let client = memory_client(core.rpc_service());
+    let read = || client.call(methods::ENGINE_INFO, serde_json::json!({}));
+    assert!(read().await.is_ok());
+    zeron_proto::set_keep_chats_local(dir.path(), false).unwrap();
+    assert!(read().await.is_err());
+    zeron_proto::set_keep_chats_local(dir.path(), true).unwrap();
+    assert!(read().await.is_ok());
+    let _ = auth.access_token().await;
+    assert_eq!(auth.state(), AuthState::SignedOut);
+    assert!(read().await.is_err());
+    let after = Engine::resolve_profile(&config, &auth, WorkspaceScope::Local)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.store_root(), dir.path().join("profiles/local"));
+    core.shutdown().await;
+    edge_task.abort();
 }
 
 #[tokio::test]

@@ -535,3 +535,240 @@ async fn interrupted_tool_policy_copy_never_publishes_partial_file_and_recovers_
     );
     synced.shutdown().await;
 }
+
+async fn device_profile(root: &std::path::Path, org: &str, user: &str) -> EngineProfile {
+    let config = zeron_engine::EngineConfig {
+        data_dir: root.to_owned(),
+        edge_url: "http://127.0.0.1:9".into(),
+        edge_token: None,
+        ipc_port: 0,
+        default_harness: HarnessId::Mock,
+        org_id: None,
+        workos_client_id: Some("client_test".into()),
+    };
+    let session = serde_json::json!({
+        "refreshToken": "unused",
+        "user": {"id": user, "email": "user@example.com"},
+        "orgId": org,
+    });
+    std::fs::write(root.join("session.json"), session.to_string()).unwrap();
+    zeron_proto::set_keep_chats_local(root, true).unwrap();
+    let auth = zeron_engine::Engine::build_auth(&config).await;
+    let scope = zeron_engine::Engine::initial_workspace_scope(&auth);
+    assert_eq!(scope, zeron_engine::WorkspaceScope::Local);
+    zeron_engine::Engine::resolve_profile(&config, &auth, scope)
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn carried_chats_stay_out_of_signed_out_and_other_accounts_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let a = assemble(EngineProfile::synced(root, "team", "alice"));
+    a.workspace
+        .create_space("project-a", &a.device_id, "/tmp/a", None, false)
+        .unwrap();
+    a.workspace
+        .create_chat("chat-a", Some("project-a"), None, None, None)
+        .unwrap();
+    a.shutdown().await;
+    drop(a);
+
+    let private = assemble(device_profile(root, "team", "alice").await);
+    assert!(private.workspace.chat("chat-a").unwrap().is_some());
+    assert!(private.workspace.space("project-a").unwrap().is_some());
+    private
+        .workspace
+        .create_chat("offline-a", None, Some(&private.device_id), None, None)
+        .unwrap();
+    private.shutdown().await;
+    drop(private);
+
+    std::fs::remove_file(root.join("session.json")).unwrap();
+    let signed_out = assemble(EngineProfile::local(root).unwrap());
+    assert!(signed_out.workspace.chat("chat-a").unwrap().is_none());
+    assert!(signed_out.workspace.chat("offline-a").unwrap().is_none());
+    assert!(signed_out.workspace.space("project-a").unwrap().is_none());
+    signed_out
+        .workspace
+        .create_chat("guest", None, Some(&signed_out.device_id), None, None)
+        .unwrap();
+    signed_out.shutdown().await;
+    drop(signed_out);
+
+    // Both the user and the organization are part of the boundary.
+    for (org, user) in [("team", "bob"), ("other", "alice")] {
+        let private = assemble(device_profile(root, org, user).await);
+        assert!(private.workspace.chat("chat-a").unwrap().is_none());
+        assert!(private.workspace.chat("offline-a").unwrap().is_none());
+        assert!(private.workspace.space("project-a").unwrap().is_none());
+        private.shutdown().await;
+        drop(private);
+
+        zeron_proto::set_keep_chats_local(root, false).unwrap();
+        let synced = assemble(EngineProfile::synced(root, org, user));
+        let status = synced.local_import.as_ref().unwrap().status().unwrap();
+        assert_eq!((status.available_chats, status.available_spaces), (1, 0));
+        assert_eq!(summary(&run_import(&synced)), (1, 0, 0, 0));
+        assert!(synced.workspace.chat("guest").unwrap().is_some());
+        assert!(synced.workspace.chat("chat-a").unwrap().is_none());
+        assert!(synced.workspace.chat("offline-a").unwrap().is_none());
+        synced.shutdown().await;
+        drop(synced);
+    }
+    let again = assemble(device_profile(root, "team", "alice").await);
+    assert!(again.workspace.chat("offline-a").unwrap().is_some());
+    again.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_reentry_adds_missing_chats_and_preserves_local_work_and_source_cursors() {
+    use zeron_proto::{AgentEvent, DoneStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = EngineProfile::synced(root, "team", "alice");
+    let synced = assemble(profile.clone());
+    synced
+        .workspace
+        .create_chat("parent", None, Some(&synced.device_id), None, None)
+        .unwrap();
+    synced.shutdown().await;
+    drop(synced);
+    let child = "parent--sub--tool";
+    let store = zeron_sync::DocsStore::open(profile.store_root()).unwrap();
+    for id in ["parent", child, "parent-other--sub--tool"] {
+        let bytes = SessionDoc::init(id).unwrap().export_snapshot().unwrap();
+        store.save_snapshot_with_cursor(id, &bytes, 17, 2).unwrap();
+    }
+    drop(store);
+    let journals = profile.store_root().join("journals");
+    let journal = zeron_engine::RunJournal::open(&journals).unwrap();
+    journal
+        .append(
+            "parent",
+            &AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: None,
+                error: None,
+                session_id: None,
+            },
+        )
+        .unwrap();
+    drop(journal);
+    std::fs::write(journal_paths(&journals, "parent").unwrap().resume, "1").unwrap();
+
+    let local_profile = device_profile(root, "team", "alice").await;
+    let local = assemble(local_profile.clone());
+    local
+        .workspace
+        .rename_chat("parent", "Local title")
+        .unwrap();
+    local.shutdown().await;
+    drop(local);
+    let local_store = zeron_sync::DocsStore::open(local_profile.store_root()).unwrap();
+    let source = zeron_sync::DocsStore::open(profile.store_root()).unwrap();
+    for id in ["parent", child] {
+        let (bytes, cursor, _) = source.load_snapshot_with_cursor(id).unwrap().unwrap();
+        assert_eq!(cursor, 17);
+        assert_eq!(local_store.load_snapshot(id).unwrap(), Some(bytes));
+    }
+    assert!(!local_store.has_snapshot("parent-other--sub--tool").unwrap());
+    drop((source, local_store));
+    let files = journal_paths(&local_profile.store_root().join("journals"), "parent").unwrap();
+    assert!(files.events.is_file());
+    assert!(!files.resume.exists());
+    assert!(marker_grants_read_root(root, "team", "alice").is_none());
+
+    zeron_proto::set_keep_chats_local(root, false).unwrap();
+    let synced = assemble(profile);
+    assert_ne!(
+        synced
+            .workspace
+            .chat("parent")
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Local title")
+    );
+    synced
+        .workspace
+        .create_chat("later", None, Some(&synced.device_id), None, None)
+        .unwrap();
+    synced.shutdown().await;
+    drop(synced);
+    let again = assemble(device_profile(root, "team", "alice").await);
+    assert!(again.workspace.chat("later").unwrap().is_some());
+    assert_eq!(
+        again
+            .workspace
+            .chat("parent")
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Local title")
+    );
+    again.shutdown().await;
+}
+
+#[tokio::test]
+async fn account_copy_cannot_replay_queued_prompts_or_pending_commands() {
+    use zeron_doc::{
+        QueuedMessage, SessionCommandEntry, SessionCommandPayload, SessionCommandStatus,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let profile = EngineProfile::synced(root, "team", "alice");
+    let synced = assemble(profile.clone());
+    let device = synced.device_id.clone();
+    synced
+        .workspace
+        .create_chat("chat", None, Some(&device), None, None)
+        .unwrap();
+    synced.shutdown().await;
+    drop(synced);
+
+    let ids = ["chat", "chat--sub--child"];
+    let source = zeron_sync::DocsStore::open(profile.store_root()).unwrap();
+    for id in ids {
+        let doc = SessionDoc::init(id).unwrap();
+        doc.push_queued(&QueuedMessage::new("q", "wait", &device))
+            .unwrap();
+        doc.queue_command(&SessionCommandEntry {
+            id: "command".into(),
+            payload: SessionCommandPayload::Interrupt {},
+            issued_by: device.clone(),
+            issued_at: 1,
+            based_on: None,
+            expires_at: None,
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+        })
+        .unwrap();
+        source
+            .save_snapshot_with_cursor(id, &doc.export_snapshot().unwrap(), 9, 2)
+            .unwrap();
+    }
+    drop(source);
+
+    let private = device_profile(root, "team", "alice").await;
+    let local = assemble(private.clone());
+    local.shutdown().await;
+    drop(local);
+    for (profile, status, queued) in [
+        (private, SessionCommandStatus::Cancelled, 0),
+        (profile, SessionCommandStatus::Pending, 1),
+    ] {
+        let store = zeron_sync::DocsStore::open(profile.store_root()).unwrap();
+        for id in ids {
+            let doc = SessionDoc::init(id).unwrap();
+            doc.import(&store.load_snapshot(id).unwrap().unwrap())
+                .unwrap();
+            assert_eq!(doc.read_commands_whole().unwrap()[0].status, status);
+            assert_eq!(doc.read_queue().unwrap().len(), queued);
+        }
+    }
+}
