@@ -1,5 +1,3 @@
-// Regenerate only deliberately: these persisted bytes must stay from 1.13.7.
-// Run from the repository root: node edge/scripts/loro-legacy-fixtures.cjs
 const { LoroDoc } = require('loro-crdt-legacy');
 const { version } = require('loro-crdt-legacy/package.json');
 const { writeFileSync } = require('node:fs');

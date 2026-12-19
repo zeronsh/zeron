@@ -1,8 +1,3 @@
--- The session chimes (screens/settings/chimes, issue #1437): "done" rings
--- when a turn finishes (its `turn` mark moving and standing a moment), never
--- for a chat turning "done" alone, which is only activity you haven't seen
--- and your own send makes too. Questions and failures ring at once.
-
 local function chat(id: string, status: string?, turn: string?, fresh: boolean?): any
 	return {
 		id = id,
@@ -40,7 +35,6 @@ local function played(app: any): { string }
 	return out
 end
 
--- Long enough for a finish to stand (chimes' SETTLE, 2 s).
 local function settle(app: any)
 	app:wait("#never-shown", { timeout_ms = 2400 })
 	app:frames(3)
@@ -54,21 +48,14 @@ end
 
 test("chimes: your own send never rings done", function()
 	local app = open({ chat("a", nil, "t1") })
-	-- The send lands: your message makes the chat unseen ("done") before the
-	-- live row says it's working; the turn mark hasn't moved.
 	publish(app, { chat("a", "done", "t1") })
 	publish(app, { chat("a", "working", "t1") })
-	-- A steer, or a queued message taken, as a turn ends: the end is
-	-- published with the next turn already running.
 	publish(app, { chat("a", "working", "t2") })
-	-- A send that replaces the runtime: the old turn's end lands idle, then
-	-- your turn starts a moment later.
 	publish(app, { chat("a", "done", "t3") })
 	publish(app, { chat("a", "working", "t3") })
 	settle(app)
 	expect(#played(app)).to_be(0)
 
-	-- The turn your message started finishing: that rings, once.
 	publish(app, { chat("a", "done", "t4") })
 	expect(#played(app)).to_be(0)
 	settle(app)
@@ -86,9 +73,7 @@ end)
 
 test("chimes: an old row coming back, or a session row returning, never rings", function()
 	local app = open({ chat("a", nil, "t1") })
-	-- A sync brings back an end published long ago.
 	publish(app, { chat("a", "done", "t2", false) })
-	-- The row goes away (a host restarting) and comes back as it was.
 	publish(app, { chat("a", nil, nil) })
 	publish(app, { chat("a", nil, "t2") })
 	settle(app)

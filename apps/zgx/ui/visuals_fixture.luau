@@ -1,10 +1,3 @@
--- Agent visuals in a reply, run by the real host (src/visuals.rs, the
--- shipping app's crates/visual): every node type, from the shipping app's
--- demo visuals (crates/client/src/demo/visuals.rs) and the visual crate's
--- own examples, and two that fail. For src/visuals_tests.rs and a look in
--- a window: `zeron-zgx fixture=visuals_fixture.luau --inspect`. Commands
--- switch the theme. `only=<name>` (an arg) shows one of them alone.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

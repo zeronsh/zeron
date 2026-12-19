@@ -1,9 +1,3 @@
--- A plugin or template waiting for you to allow it has a notice in the
--- window's corner, with a Review that opens its consent window, until it's
--- dealt with or put away (ds/toast, screens/plugins/waiting). Across a load
--- of the scripts, and a launch, in src/waiting_toast_tests.rs: this kit can't
--- reload. On ui/waiting_toasts_fixture.luau.
-
 local CUA = "Cua is waiting for you to allow it"
 local RANDOM = "Random Number is waiting for you to allow it"
 local REVIEW = 'role:status >> role:button "Review"'
@@ -30,8 +24,6 @@ local function calls(app: any): string
 	return table.concat(app:state("waiting_calls") or {}, ",")
 end
 
--- In the card that says `words`, the first node of `kind` called `name`: the
--- tree lists a card's words, then its buttons.
 local function in_card(app: any, words: string, kind: string, name: string): string
 	local seen = false
 	for line in string.gmatch(app:tree(), "[^\n]+") do
@@ -44,7 +36,6 @@ local function in_card(app: any, words: string, kind: string, name: string): str
 	error(`no {name} in the card saying {words}:\n{app:tree()}`)
 end
 
--- (After a click: what it set off has had its frames.)
 local function press(app: any, target: string)
 	app:click(target)
 	app:frames(30)
@@ -67,14 +58,11 @@ end)
 test("waiting: a notice stays: past an info toast's time, and after Review, until it's decided", function()
 	local app = open()
 	run(app, "waiting.two")
-	-- (Over twice an info toast's 4 seconds, at 60 frames a second.)
 	app:frames(500)
 	expect(shows(app, CUA)).to_be(true)
 	expect(shows(app, RANDOM)).to_be(true)
-	-- Review opens the window; nothing's decided yet.
 	press(app, in_card(app, CUA, "button", "Review"))
 	expect(shows(app, CUA)).to_be(true)
-	-- Allowed (wherever: the host's list says so): its notice goes, the other stays.
 	run(app, "waiting.allow_cua")
 	expect(shows(app, CUA)).to_be(false)
 	expect(shows(app, RANDOM)).to_be(true)
@@ -86,7 +74,6 @@ test("waiting: declined, a notice goes; the plugin's still reviewable on its pag
 	run(app, "waiting.decline_random")
 	expect(shows(app, RANDOM)).to_be(false)
 	expect(shows(app, CUA)).to_be(true)
-	-- (Cua's card, and each row on the page.)
 	run(app, "waiting.plugins_page")
 	expect(app:count('role:button "Review"')).to_be(3)
 end)
@@ -97,14 +84,11 @@ test("waiting: the × is always there, and what it puts away stays away while Pl
 	press(app, in_card(app, CUA, "button", "Dismiss"))
 	expect(shows(app, CUA)).to_be(false)
 	expect(shows(app, RANDOM)).to_be(true)
-	-- The list published again changes nothing.
 	run(app, "waiting.two")
 	expect(shows(app, CUA)).to_be(false)
-	-- Still findable: its own row and Review on the Plugins page.
 	run(app, "waiting.plugins_page")
 	expect(app:has('"Cua"')).to_be(true)
 	expect(app:count('role:button "Review"')).to_be(3)
-	-- A changed one speaks again.
 	run(app, "waiting.change_cua")
 	expect(shows(app, CUA)).to_be(true)
 end)
@@ -113,13 +97,11 @@ test("waiting: of five, the stack shows its four and the fifth waits its turn", 
 	local app = open()
 	run(app, "waiting.five")
 	expect(app:count(REVIEW)).to_be(4)
-	-- (The newest four; the first comes as one's dealt with.)
 	expect(shows(app, CUA)).to_be(false)
 	run(app, "waiting.five_less")
 	expect(shows(app, RANDOM)).to_be(false)
 	expect(shows(app, CUA)).to_be(true)
 	expect(app:count(REVIEW)).to_be(4)
-	-- Every one has its row and Review on the page all the same.
 	run(app, "waiting.five")
 	run(app, "waiting.plugins_page")
 	expect(app:count('role:button "Review"')).to_be(9)
@@ -163,6 +145,5 @@ test("waiting: an action no module declared shows no toast; a function's button 
 	run(app, "waiting.function_toast")
 	press(app, in_card(app, "Branch deleted", "button", "Undo"))
 	expect(calls(app)).to_be("undo")
-	-- (Pressed, it's done: this one goes.)
 	expect(app:has('"Branch deleted"')).to_be(false)
 end)

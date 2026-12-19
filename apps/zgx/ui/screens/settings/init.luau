@@ -1,14 +1,4 @@
--- Settings' pages: General, Appearance, Notifications and Profile (yours,
--- your account included); Providers (this Mac's agents), Devices and
--- Projects (the folders your sessions work in); Members (your
--- organization); Cloud and Billing (the account's Cloud, while it has one).
--- Each is a module of its own with `ID`, `TITLE` and `view`, added to the
--- shell's settings (screens/shell/settings: the list, the page beside it),
--- ahead of Plugins and the shell's Archived. Also the search atop the list (⌘F,
--- search.luau), and the sessions' chimes (chimes.luau).
---
--- The shell preloads this module (screens/shell/init.luau's list), so a
--- broken save here shows as that failure, not a blank window.
+-- Settings' pages: General, Appearance, Notifications and Profile (yours, your account included); Providers (this Mac's agents), Devices and Projects (the folders
 
 local settings = require("@app/screens/shell/settings")
 local route = require("@app/screens/shell/route")
@@ -23,6 +13,7 @@ local activity_page = require("@app/screens/settings/activity")
 local notifications = require("@app/screens/settings/notifications")
 local profile = require("@app/screens/settings/profile")
 local providers = require("@app/screens/settings/providers")
+local mcp_page = require("@app/screens/settings/mcp")
 local devices = require("@app/screens/settings/devices")
 local projects_page = require("@app/screens/settings/projects")
 local files = require("@app/screens/settings/files")
@@ -39,8 +30,6 @@ local cloud = require("@account/cloud")
 
 type Module = { ID: string, TITLE: string, view: () -> Node }
 
--- Ahead of the pages others add (Plugins, which joins Organization after
--- Members; the shell's Archived): whichever of them is listed first.
 local function ahead(): string
 	for _, id in settings.pages:peek() do
 		if id == "plugins" or id == "archived" then
@@ -56,7 +45,6 @@ local function add(m: Module, icon: string, group: string, private: boolean?)
 		title = m.TITLE,
 		icon = icon,
 		group = group,
-		-- (The shell centres each page in the room beside the list.)
 		view = m.view,
 		before = ahead(),
 		private = private,
@@ -72,16 +60,13 @@ add(files, "folder", "Personal")
 add(shortcuts, "keyboard", "Personal")
 add(appshots, "gallery", "Personal")
 add(profile, "user-rounded", "Personal")
--- The panel's browser, under a heading of its own (room for what it grows:
--- site data, permissions, downloads).
 add(browser, "global", "Browser")
 add(browser_history, "clock-circle", "Browser")
 add(providers, "widget", "Devices")
+add(mcp_page, "remote-server", "Devices", true)
 add(devices, "laptop", "Devices")
 add(projects_page, "folder-with-files", "Devices")
 add(members, "users-group-rounded", "Organization")
--- Last, under Zeron's own heading (the shipping app's About and its
--- updates, in its app menu): after everything, Archived too.
 settings.add {
 	id = about.ID,
 	title = about.TITLE,
@@ -90,9 +75,6 @@ settings.add {
 	view = about.view,
 }
 
--- Cloud and Billing, only while the account has Cloud (the shipping app's
--- `cloud_offered`): listed ahead of Zeron's own, and found by the search
--- only then.
 settings.extra("cloud", function(): { any }
 	if not cloud.offered() then
 		return {}
@@ -111,14 +93,10 @@ ui.effect(function()
 		search.unindex(billing_page.ID)
 	end
 end)
--- Cloud's status as the account signs in (whether it has Cloud lists the
--- pages, and the new chat's Work in offers it), and nothing of it kept
--- once signed out.
 local cloud_for = ui.state("settings_cloud_for", "")
 ui.effect(function()
 	local u = auth.user:get()
 	if auth.state:get() == "signed_in" and u then
-		-- (Again after a reload that dropped a read on its way.)
 		if cloud_for:peek() ~= u.id or cloud.now:peek().phase == "unknown" then
 			cloud_for:set(u.id)
 			cloud.load()
@@ -129,16 +107,12 @@ ui.effect(function()
 	end
 end)
 
--- The search: its field heads the list, and while something is typed its
--- results stand in the pages' place.
 settings.head(search.Field, {
 	replaces = function(): boolean
 		return search.query:get() ~= ""
 	end,
 })
 
--- Account is Profile's now: a way in to `settings/account` (a link, a
--- history entry, a saved route) lands there, on the account's rows.
 ui.effect(function()
 	local r = route.current:get()
 	if r.name == "settings" and r.page == "account" then
@@ -146,8 +120,6 @@ ui.effect(function()
 	end
 end)
 
--- Your profile once a run while signed in (the sidebar shows your photo
--- from it): kept over a reload, so a reload asks nothing again.
 local asked_me = ui.state("settings_me_asked_for", "")
 ui.effect(function()
 	local u = auth.user:get()
@@ -157,7 +129,6 @@ ui.effect(function()
 	end
 end)
 
--- Signed out, nothing of the account stays for the next one.
 ui.effect(function()
 	if auth.state:get() == "signed_out" then
 		store.forget()

@@ -1,4 +1,3 @@
-//! Ephemeral local voice contracts. These must never enter the document journal.
 use serde::{Deserialize, Serialize};
 pub mod remote;
 
@@ -6,13 +5,8 @@ pub const MAX_AUDIO_BYTES: usize = 16_384;
 pub const MEDIA_QUEUE_FRAMES: usize = 8;
 pub const MAX_TRANSCRIPT_BYTES: usize = 32_768;
 
-/// Id prefix of the hidden chat that hosts a voice orchestrator session. It
-/// never takes a sidebar row, and chats it creates are top-level sessions
-/// rather than its side chats.
 pub const ORCHESTRATOR_CHAT_PREFIX: &str = "voice-orchestrator-";
-/// Title of every orchestrator chat; transcripts never trigger a titler.
 pub const ORCHESTRATOR_CHAT_TITLE: &str = "Voice session";
-/// Codex voice styles offered before a host reports its own list.
 pub const DEFAULT_VOICES: &[&str] = &[
     "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove",
 ];
@@ -50,7 +44,6 @@ pub struct VoiceEligibility {
     pub available: bool,
     #[serde(default)]
     pub reason: Option<VoiceRejection>,
-    /// Provider-reported permission; None is unknown, never permission.
     #[serde(default)]
     pub ordinary_usage_allowed: Option<bool>,
     pub credits_excluded: bool,
@@ -58,7 +51,6 @@ pub struct VoiceEligibility {
     pub format: Option<VoiceFormat>,
     #[serde(default)]
     pub duplex_verified: bool,
-    /// Native subscription WebRTC transport; PCM never leaves the voice helper.
     #[serde(default)]
     pub native_webrtc: bool,
     #[serde(default)]
@@ -109,7 +101,6 @@ pub struct VoiceSnapshot {
     pub voices: Vec<String>,
 }
 
-/// Debug deliberately omits the bearer secret. Not a durable preference.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceLease {
@@ -148,7 +139,6 @@ impl VoiceFormat {
     }
 }
 
-/// Base64 PCM. No Debug implementation: audio must never be logged implicitly.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceFrame {

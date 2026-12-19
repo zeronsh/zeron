@@ -1,12 +1,4 @@
--- Settings → Browser → History: the pages you've visited in the panel's
--- browser, kept for your account on this Mac (screens/panel/browser_data).
--- One card for what's kept (whether, and clearing a span of it); under it
--- the pages themselves, searched from one field and laid out by day, as a
--- browser's history is read: each row the site's icon (its initial until
--- the tab has fetched one), the page's title and address, and the time it
--- was visited, at the row's end in the clock's figures. A page's × shows as
--- the row is pointed at or reached from the keys, so a long list reads as
--- pages, not as a column of buttons.
+-- Settings → Browser → History: the pages you've visited in the panel's browser, kept for your account on this Mac (screens/panel/browser_data).
 
 local ds = require("@ds")
 local toast = require("@ds/toast")
@@ -30,7 +22,6 @@ local function row(key: string, props: any): Node
 	return search.anchor(key, ds.Settings.Row(props))
 end
 
--- The spans history clears over, and how far back each reaches.
 local SPANS: { [string]: number? } = { hour = 3600, day = 86400, week = 7 * 86400, month = 28 * 86400, all = nil }
 local function span_options(): { { value: string, label: string } }
 	return {
@@ -43,11 +34,9 @@ local function span_options(): { { value: string, label: string } }
 end
 local span = ui.state("settings_browser_span", "hour")
 local query = ui.state("settings_browser_history_query", "")
--- How many visits the list shows (more as asked).
 local SHOWN = 50
 local shown = ui.state("settings_browser_history_shown", SHOWN)
 
--- The visits matching the filter, newest first, as many as shown.
 local visits = ui.computed(function(): { data.Visit }
 	local profile = data.profile()
 	if not profile then
@@ -71,15 +60,12 @@ local function total(): number
 	return if profile then #data.history(profile) else 0
 end
 
--- The start of `at`'s day, on this Mac's clock.
 local function day_of(at: number): number
 	local d = os.date("*t", math.floor(at)) :: any
 	d.hour, d.min, d.sec = 0, 0, 0
 	return os.time(d)
 end
 
--- What a day is called over its pages: Today, Yesterday, else its date
--- (with its year only when it isn't this one's).
 local function day_name(start: number, today: number): string
 	if start == today then
 		return ui.t("settings.browser_history.today"):get()
@@ -95,7 +81,6 @@ end
 
 type Day = { key: string, name: string, visits: { data.Visit } }
 
--- The visits shown, by day, the latest day first.
 local days = ui.computed(function(): { Day }
 	local today = day_of(os.time())
 	local out: { Day } = {}
@@ -127,7 +112,6 @@ local function host_of(url: string): string
 	return string.match(url, "^%a[%w+.-]*://([^/?#:]+)") or url
 end
 
--- A page's row (its visit followed in place: a title arriving, its icon).
 local VisitRow = ui.component(function(props: { visit: data.Visit, now: State<any> }): Node
 	local now = props.now
 	local over = ui.use_state(false)
@@ -162,8 +146,6 @@ local VisitRow = ui.component(function(props: { visit: data.Visit, now: State<an
 			description = function(): string
 				return data.short(it().url)
 			end,
-			-- When it was visited, on the controls' edge; pointed at (or
-			-- reached from the keys), the × to let it go in its place.
 			control = ui.div {
 				relative = true,
 				items = "end",
@@ -216,7 +198,6 @@ local function visit_row(v: data.Visit, _i: number, now: State<any>): Node
 	return VisitRow { visit = v, now = now }
 end
 
--- A day: its name over its card of pages.
 local function day_block(day: Day, _i: number, now: State<any>): Node
 	local pages = ui.computed(function(): { data.Visit }
 		return (now:get() :: Day).visits
@@ -234,8 +215,6 @@ local function day_block(day: Day, _i: number, now: State<any>): Node
 				end,
 			},
 		},
-		-- (Each washed edge to edge under the pointer, as every list of
-		-- things in a card is: Settings.CatalogRow.)
 		ds.Settings.Each(pages, visit_row, {
 			key = function(v: data.Visit): string
 				return v.url
@@ -286,7 +265,6 @@ function M.view(): Node
 		search.anchor("history", ui.column {
 			w_full = true,
 			gap = "$space.5",
-			-- Nothing kept: what will be here, or that it's off.
 			ui.show(function(): boolean
 				return total() == 0
 			end, ui.column {

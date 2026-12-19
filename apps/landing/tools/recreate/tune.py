@@ -1,6 +1,3 @@
-"""Move each placed node by what makes it meet the reference: for every text
-and icon, the whole-device-pixel shift (a few pixels at most) of the web render that
-best matches the app's pixels in its box. Adds to offsets.json."""
 import json, os, sys
 import numpy as np
 from PIL import Image

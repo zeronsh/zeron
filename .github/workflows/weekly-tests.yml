@@ -1,12 +1,5 @@
 name: Weekly coverage
 
-# Tests no other workflow runs, so they don't rot unnoticed:
-#   - zeron-engine's integration test binaries outside scripts/ci/test-core.sh
-#     (e2e, cloud_runner, run_recovery, m5_repos_diffs_terminals, ...); live ones
-#     stay #[ignore]d;
-#   - the crates whose own tests have no runner: term, syntax, theme, veil,
-#     visual, visual-gpu, zatex, notify.
-# Nothing here gates pull requests; a failure is a weekly signal to fix or delete.
 on:
   schedule:
     - cron: '41 5 * * 1'
@@ -23,7 +16,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/linux-ci
         with:
-          rust-cache: core # saved by core-tests (ci.yml); same dependency graph
+          rust-cache: core
       - name: Every zeron-engine test binary
         run: cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-fast -p zeron-engine --tests
 

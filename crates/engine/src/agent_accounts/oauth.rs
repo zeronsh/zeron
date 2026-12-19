@@ -1,74 +1,25 @@
-//! Sign-ins the engine drives itself for agents that keep one login per
-//! model provider (OpenCode, Pi) — the same flows those agents run in their
-//! own `/login`, with the result written in their own entry format.
-//!
-//! - **ChatGPT** (OpenCode `openai`, Pi `openai-codex`): OpenAI's PKCE
-//!   authorization-code flow with the Codex CLI's public client, redirecting
-//!   to `http://localhost:1455/auth/callback` — the port is FIXED by the
-//!   client registration, so this flow, `codex login` and the agents' own
-//!   logins can't overlap (a new one supersedes any of ours holding it).
-//!   Each login is a fresh grant: a refresh token is never shared with the
-//!   Codex slots (OpenAI rotates them, so sharing one logs the other out).
-//!   The callback port is reported, so a remote login tunnels it.
-//! - **Claude** (Pi `anthropic`): the Claude Pro/Max sign-in pi's `/login`
-//!   runs — Claude Code's public client, PKCE against our own loopback on
-//!   any free port, the code redeemed at Anthropic's token endpoint — saved
-//!   as pi saves it (`{type: "oauth", refresh, access, expires}`, `expires`
-//!   five minutes early). A fresh grant of its own: never Claude Code's
-//!   refresh token (single-use: sharing one would log the other out). Pi
-//!   refreshes it under its own lock, which every zeron swap takes too.
-//!   (OpenCode has no Claude sign-in: none offered.)
-//! - **GitHub Copilot** (`github-copilot`, OpenCode and Pi): GitHub's
-//!   device flow (scope `read:user`) — the dialog shows the code; no
-//!   loopback, so a remote login needs no tunnel. Each agent signs in with
-//!   its own OAuth app and keeps its own entry shape:
-//!   - OpenCode (its app): the GitHub token as both `access` and `refresh`,
-//!     `expires: 0`.
-//!   - Pi (the Copilot editor app pi's `/login` uses — Copilot's token
-//!     endpoint only serves that one): the GitHub token is `refresh`, and
-//!     `access` the Copilot session it's exchanged for at
-//!     `copilot_internal/v2/token`, with its `expires` — pi re-exchanges it
-//!     itself when it runs out. As pi's login does, the models the account
-//!     may pick but hasn't enabled yet (`policy.state: "unconfigured"`) are
-//!     enabled, and the ones it can use recorded as `availableModelIds`
-//!     (pi lists those). Both best effort: pi fills them on its next
-//!     refresh anyway. github.com only — an Enterprise host stays with pi.
-
 use super::stores::{Upstream, openai_detected, upstream_of};
 use super::*;
 
-/// OpenAI's OAuth issuer (`/oauth/authorize`, `/oauth/token`).
 pub(super) const OPENAI_AUTH: &str = "https://auth.openai.com";
-/// The Codex CLI's public client — the one OpenCode and Pi sign in with.
 const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-/// Fixed by the client's registered redirect.
 pub(super) const OPENAI_LOOPBACK_PORT: u16 = 1455;
 const OPENAI_SCOPES: &str = "openid profile email offline_access";
-/// OpenCode's GitHub OAuth app (its Copilot device flow).
 const OPENCODE_COPILOT_CLIENT_ID: &str = "Ov23li8tweQw6odWQebz";
-/// The Copilot editor app pi's `/login` signs in with (pi-ai
-/// `auth/oauth/github-copilot`): Copilot's token exchange serves its tokens.
 const PI_COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
-/// The headers pi's Copilot client sends (pi-ai `COPILOT_HEADERS`).
 const PI_COPILOT_HEADERS: [(&str, &str); 4] = [
     ("User-Agent", "GitHubCopilotChat/0.35.0"),
     ("Editor-Version", "vscode/1.107.0"),
     ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
     ("Copilot-Integration-Id", "vscode-chat"),
 ];
-/// Pi's Claude Pro/Max sign-in (pi-ai `auth/oauth/anthropic`): Claude
-/// Code's public client, claude.ai's authorize page, the scopes pi asks
-/// for. Any loopback port is accepted by the client registration.
 const PI_CLAUDE_AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
 const PI_CLAUDE_SCOPES: &str = "org:create_api_key user:profile user:inference \
      user:sessions:claude_code user:mcp_servers user:file_upload";
-/// Where an individual Copilot account's API is when its token names none.
 const COPILOT_INDIVIDUAL_API: &str = "https://api.individual.githubcopilot.com";
-/// How long a sign-in waits on the browser before giving up.
 const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
 
 impl AgentAccounts {
-    /// ChatGPT for OpenCode / Pi: PKCE against our own loopback on 1455.
     pub(super) async fn start_openai_login(
         &self,
         harness: HarnessId,
@@ -191,7 +142,6 @@ impl AgentAccounts {
         result
     }
 
-    /// Redeem the code and save the login in the agent's entry format.
     async fn redeem_openai_code(
         &self,
         harness: HarnessId,
@@ -220,7 +170,6 @@ impl AgentAccounts {
             .map_err(|e| EngineError::Other(format!("token exchange failed: {e}")))?;
         if !response.status().is_success() {
             let status = response.status();
-            // Never echo the body: it can carry token material on odd errors.
             return Err(EngineError::Other(format!(
                 "OpenAI rejected the sign-in ({status}) — try again."
             )));
@@ -267,7 +216,6 @@ impl AgentAccounts {
         self.save_new_login(harness, &detected).await
     }
 
-    /// Claude for Pi: pi's own Claude Pro/Max sign-in, on our loopback.
     pub(super) async fn start_pi_claude_login(&self) -> Result<AgentLoginStart, EngineError> {
         self.reap_spawned_flows(HarnessId::Pi);
         let listener = bind_loopback(0).await.map_err(|err| {
@@ -365,7 +313,6 @@ impl AgentAccounts {
         result
     }
 
-    /// Redeem the code as pi does and save the login in pi's entry format.
     async fn redeem_pi_claude_code(
         &self,
         code: &str,
@@ -391,7 +338,6 @@ impl AgentAccounts {
             .map_err(|e| EngineError::Other(format!("token exchange failed: {e}")))?;
         if !response.status().is_success() {
             let status = response.status();
-            // Never echo the body: it can carry token material on odd errors.
             return Err(EngineError::Other(format!(
                 "Anthropic rejected the sign-in ({status}) — try again."
             )));
@@ -418,9 +364,6 @@ impl AgentAccounts {
             "access": access,
             "expires": now_ms() + expires_in * 1000 - 5 * 60 * 1000,
         });
-        // The profile names the plan; the token response already names the
-        // account (as Claude Code's own sign-in reads it), so a profile call
-        // that fails (rate limited, say) still signs in, plan unnamed.
         let (account_key, profile) = match self.anthropic_identity("anthropic", &access).await {
             Some(identity) => identity,
             None => token_identity(&tokens).ok_or_else(|| {
@@ -431,9 +374,6 @@ impl AgentAccounts {
         self.save_new_login(HarnessId::Pi, &detected).await
     }
 
-    /// GitHub Copilot for OpenCode / Pi: GitHub's device flow, with the
-    /// agent's own OAuth app. The start asks GitHub for the code (the dialog
-    /// shows it), then a task polls until the user approves.
     pub(super) async fn start_copilot_login(
         &self,
         harness: HarnessId,
@@ -441,11 +381,6 @@ impl AgentAccounts {
         self.start_copilot_login_with(harness, None).await
     }
 
-    /// [`Self::start_copilot_login`]; with `capture` (Pi only: Copilot's
-    /// editor app, whose token Copilot's exchange serves), the GitHub token
-    /// goes there as a `copilot` vault upload (`{provider, material:
-    /// {copilotToken, login}, profile}`) once Copilot accepted it — never
-    /// into a slot or pi's store.
     pub(super) async fn start_copilot_login_with(
         &self,
         harness: HarnessId,
@@ -551,7 +486,6 @@ impl AgentAccounts {
                     Ok(reply) => reply,
                     Err(_) => continue,
                 },
-                // A blip while the user types the code: keep polling.
                 Err(_) => continue,
             };
             if let Some(token) = str_field(&reply, "access_token") {
@@ -578,8 +512,6 @@ impl AgentAccounts {
             }
         };
         if let Some(capture) = capture {
-            // Copilot's exchange refuses an account without Copilot: said
-            // now, not on Cloud's first run.
             self.pi_copilot_entry(&token).await?;
             let login = self.github_login(&token).await.ok_or_else(|| {
                 EngineError::Other("Could not identify the signed-in GitHub account.".into())
@@ -611,7 +543,6 @@ impl AgentAccounts {
         self.save_new_login(harness, &detected).await
     }
 
-    /// The GitHub login a github.com token belongs to (`GET /user`).
     async fn github_login(&self, github_token: &str) -> Option<String> {
         let api = self.inner.endpoints.github_api.trim_end_matches('/');
         let user: serde_json::Value = self
@@ -632,9 +563,6 @@ impl AgentAccounts {
         str_field(&user, "login")
     }
 
-    /// Pi's Copilot entry for a fresh GitHub token, as pi's `/login` writes
-    /// it: the token exchanged for a Copilot session (refused: the account
-    /// has no Copilot, said so), then the models it may use.
     async fn pi_copilot_entry(&self, github_token: &str) -> Result<serde_json::Value, EngineError> {
         let api = self.inner.endpoints.github_api.trim_end_matches('/');
         let mut request = self
@@ -658,7 +586,6 @@ impl AgentAccounts {
             ));
         }
         if !status.is_success() {
-            // Never echo the body: it may carry token material.
             return Err(EngineError::Other(format!(
                 "GitHub Copilot refused the sign-in ({status}) — try again."
             )));
@@ -679,7 +606,6 @@ impl AgentAccounts {
             "type": "oauth",
             "refresh": github_token,
             "access": access,
-            // pi re-exchanges five minutes early, as its own login sets it.
             "expires": expires_at * 1000 - 5 * 60 * 1000,
         });
         if let Some(models) = self.pi_copilot_models(&access).await
@@ -690,11 +616,6 @@ impl AgentAccounts {
         Ok(entry)
     }
 
-    /// The Copilot models a fresh Pi login may use (pi-ai
-    /// `parseGitHubCopilotModelCatalog` + `enableGitHubCopilotModels`):
-    /// those in the account's picker and not disabled by policy, plus the
-    /// ones it may pick but never enabled, enabled now. `None` when the
-    /// catalog can't be read (pi lists every model until it refreshes).
     async fn pi_copilot_models(&self, copilot_token: &str) -> Option<Vec<String>> {
         let base = match &self.inner.endpoints.copilot_api {
             Some(base) => base.trim_end_matches('/').to_string(),
@@ -738,7 +659,6 @@ impl AgentAccounts {
                         available.push(id);
                     }
                 }
-                // Rate limited: the rest stay as they are (pi stops too).
                 Ok(res) if res.status().as_u16() == 429 => break,
                 _ => {}
             }
@@ -747,10 +667,6 @@ impl AgentAccounts {
     }
 }
 
-/// The account a Claude token response names (`account.uuid`,
-/// `account.email_address`, `organization.name`), keyed as
-/// `anthropic_identity` keys it: the identity when the profile call fails.
-/// The plan isn't in it.
 fn token_identity(tokens: &serde_json::Value) -> Option<(String, SlotProfile)> {
     let account = tokens.get("account")?;
     let email = str_field(account, "email_address")?;
@@ -784,9 +700,6 @@ fn copilot_user_agent(harness: HarnessId) -> &'static str {
     }
 }
 
-/// A Copilot session's API root, from its token's `proxy-ep` (`proxy.X` →
-/// `https://api.X`) — only on GitHub Copilot's own hosts, or the individual
-/// default when the token names none.
 pub(super) fn copilot_api_from_token(token: &str) -> Option<String> {
     let Some(proxy) = token
         .split(';')
@@ -803,9 +716,6 @@ pub(super) fn copilot_api_from_token(token: &str) -> Option<String> {
         .then(|| format!("https://{host}"))
 }
 
-/// From a Copilot `/models` reply: the model ids the account can use now,
-/// and those it may pick but must enable first. `individual` admits pi's
-/// fallback for individual accounts whose picker flags are all off.
 pub(super) fn copilot_model_choices(
     catalog: &serde_json::Value,
     individual: bool,
@@ -857,8 +767,6 @@ pub(super) fn copilot_model_choices(
     Some((available, to_enable))
 }
 
-/// A loopback listener on `port` (0 = any): `localhost` resolves to either
-/// family, so bind IPv4 and fall back to IPv6.
 async fn bind_loopback(port: u16) -> std::io::Result<tokio::net::TcpListener> {
     match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
         Ok(listener) => Ok(listener),

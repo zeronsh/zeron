@@ -1,10 +1,3 @@
--- A chat left at its end comes back at its end (the latest), whatever came
--- meanwhile: replies landing while it was away, its rows measured anew (taller
--- than the list's estimate), its history arriving after its newest rows. One
--- left mid-scroll comes back to the same message at the same height. On the
--- chat fixture's s7 (tall replies) and s2.
-
--- The view's top and height.
 local function view(app: any): (number, number)
 	for line in app:tree("#transcript"):gmatch("[^\n]+") do
 		local y, h = line:match("#transcript scroll .-%-?%d+,(%-?%d+) %d+x(%d+)")
@@ -15,7 +8,6 @@ local function view(app: any): (number, number)
 	error("no transcript")
 end
 
--- Whether text `words` shows in the view (its line's top inside it).
 local function shows(app: any, words: string): boolean
 	local top, h = view(app)
 	for line in app:tree("#transcript"):gmatch("[^\n]+") do
@@ -29,7 +21,6 @@ local function shows(app: any, words: string): boolean
 	return false
 end
 
--- The first question in view and how far below the view's top it starts.
 local function place(app: any): string
 	local top, h = view(app)
 	local best, best_y = nil, 0
@@ -61,7 +52,6 @@ local function open(): any
 	return app
 end
 
--- Up a way and back down to the bottom, by hand.
 local function to_bottom_by_hand(app: any)
 	app:scroll("#transcript", -900)
 	app:frames(20)
@@ -87,7 +77,6 @@ local function away_and_back(app: any, meanwhile: { string }, via: string?)
 	settle(app)
 end
 
--- At its end: its last reply's last paragraph in view, no way back to the latest.
 local function at_end(app: any, last: string)
 	expect(`{last} shows: {shows(app, last)}`).to_be(`{last} shows: true`)
 	expect(app:has('role:button ~"Jump to latest"')).to_be(false)
@@ -111,7 +100,6 @@ for _, case in {
 			settle(app)
 			at_end(app, case.last)
 		end
-		-- And it stays there as its rows measure.
 		app:frames(60)
 		settle(app)
 		at_end(app, case.last)
@@ -132,7 +120,6 @@ test("a chat of tall replies left mid-scroll comes back to the same message, a r
 	expect(place(app)).to_be(before)
 end)
 
--- Away to a page that isn't a chat (a new chat, settings), and back.
 for _, via in { "go_new", "go_home" } do
 	for _, meanwhile in { {}, { "reply_away" }, { "tail_first", "reply_away" } } do
 		test(`a chat scrolled to its bottom comes back at its bottom from {via} ({#meanwhile} things meanwhile)`, function()
@@ -154,8 +141,6 @@ for _, via in { "go_new", "go_home" } do
 	end
 end
 
--- As the host opens a chat it no longer holds: the transcript emptied and
--- loading at once, the chat a moment later (and its newest rows first).
 for _, meanwhile in { { "slow_open" }, { "slow_open", "reply_away" }, { "slow_open", "tail_first", "reply_away" } } do
 	test(`a chat scrolled to its bottom comes back at its bottom as the host opens it ({table.concat(meanwhile, ", ")})`, function()
 		local app = open()
@@ -191,8 +176,6 @@ test("a chat left mid-scroll comes back to the same message as the host opens it
 	expect(place(app)).to_be(before)
 end)
 
--- By trackpad: wheel steps up a way, then down past the bottom, as a hand
--- flicks it there.
 test("a chat flicked to its bottom by trackpad comes back at its bottom, a reply landing meanwhile", function()
 	local app = open()
 	for _ = 1, 10 do

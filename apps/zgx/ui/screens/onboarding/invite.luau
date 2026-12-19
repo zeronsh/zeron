@@ -1,14 +1,3 @@
--- Inviting teammates, after naming the organization: emails become chips as
--- they're typed, one that can't be sent to stays and says so, and the way
--- on sends them (Zeron's `POST /auth/orgs/{id}/invitations`; Zeron sends
--- the emails, and they join as members). Optional: Skip for now stands
--- beside the way on until they've gone. The gallery's Invite your
--- teammates is the design, less its invite link (Zeron has none yet).
---
--- Sent, the step lists who got one; an address Zeron wouldn't send to
--- stays in the field with why, and the rest are listed as sent. Gone
--- wrong, the line under the title says so and nothing is sent.
-
 local ds = require("@ds")
 local PrivateText = require("@ds/private_text")
 local Onboarding = ds.Onboarding
@@ -30,21 +19,14 @@ local function bad(list: { string }): number
 	return n
 end
 
--- The edge's limit on one sending.
 local MAX = 20
 
--- Why Zeron wouldn't send to an address: the reasons the line has words
--- for (onboarding.invite.failed_*'s), any other said as couldn't be sent.
 local WHY: { [string]: boolean } = { invalid = true, exists = true }
 
--- What went wrong with the last sending, kept as plain words (state holds
--- no messages) and said where it's drawn: who and why, or Zeron's word.
 type Problem = { why: string?, email: string?, more: number?, word: string? }
 
 return function(props: Props): Node
 	local emails = ui.use_state({} :: { string })
-	-- Who's been sent one, in this run (kept by setup, so a return here
-	-- lists them again).
 	local sent = state.invited
 	local sending = ui.use_state(false)
 	local problem = ui.use_state(nil :: Problem?)
@@ -78,7 +60,6 @@ return function(props: Props): Node
 				table.insert(all, e)
 			end
 			sent:set(all)
-			-- Those it wouldn't send to stay, and the line says why.
 			local left: { string } = {}
 			for _, f in answer.failed do
 				table.insert(left, f.email)
@@ -87,7 +68,6 @@ return function(props: Props): Node
 			local first = answer.failed[1]
 			if first then
 				local why = if WHY[first.error] then first.error else "other"
-				-- (While addresses are hidden, the line names none.)
 				local email = if PrivateText.hidden:peek() then nil else first.email
 				problem:set({ why = why, email = email, more = #answer.failed - 1 })
 			end
@@ -105,7 +85,6 @@ return function(props: Props): Node
 		return #emails:get() > 0
 	end
 
-	-- Who got one, a row each: those sent before stay as more are sent.
 	local function invited(email: string): Node
 		return ds.Settings.Row {
 			label = email,

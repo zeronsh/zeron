@@ -1,4 +1,3 @@
-"""Ensure registry metadata can only advance the single stable SDK pin."""
 import contextlib
 import io
 import json

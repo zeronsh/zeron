@@ -1,8 +1,3 @@
--- The composer's draft as plugins read it (`zeron.draft`, "draft"): written
--- only while a plugin that's on may read it, so with none no key typed
--- copies the draft for no one; with one, it follows what's typed, its chat
--- and its chips by kind and name. On the shell in ui/shell_fixture.luau.
-
 local function open(): any
 	local app = mount("shell_fixture.luau")
 	app:resize(1400, 800)
@@ -26,7 +21,6 @@ test("with no plugin that reads the draft, typing publishes nothing", function()
 	app:type("#chat-composer >> role:textbox", "a private thought")
 	app:frames(5)
 	expect(app:state("zeron.draft")).to_be_nil()
-	-- One that's off reads nothing either.
 	with_plugin(app, "off")
 	app:type("#chat-composer >> role:textbox", "still private")
 	app:frames(5)
@@ -43,7 +37,6 @@ test("with a plugin on that reads the draft, it follows what's typed, and goes w
 	expect(d.text).to_be("first words")
 	expect(type(d.session)).to_be("string")
 	expect(#d.attachments).to_be(0)
-	-- Turned off: nothing kept out for it.
 	with_plugin(app, "off")
 	expect(app:state("zeron.draft")).to_be_nil()
 end)

@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-"""Initialize-only peer: models and commands must share one subprocess."""
 import json
 import pathlib
 import sys

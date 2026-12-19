@@ -1,9 +1,6 @@
 import XCTest
 @testable import Zeron
 
-/// Activity's rules (the desktop's `screens/shell/activity.luau`, on iOS):
-/// shelves, order, the woke alarm, Sleep's times, and what auto-archive
-/// leaves alone.
 final class ActivityTests: XCTestCase {
     private var calendar: Calendar = {
         var c = Calendar(identifier: .gregorian)
@@ -20,12 +17,9 @@ final class ActivityTests: XCTestCase {
         SessionRowVM(id: id, title: id, projectName: "p", hasProject: true, colorIndex: 0, harness: nil, branch: nil, pr: nil, prNumber: nil, status: status, timeLabel: "1h", unseen: false, pinned: pinned, sendFailed: false, waiting: waiting, sleepUntil: sleepUntil, wokeAt: wokeAt, lastActivity: Date(timeIntervalSince1970: last))
     }
 
-    /// Formatters put a narrow no-break space before AM/PM.
     private func plain(_ s: String) -> String {
         s.replacingOccurrences(of: "\u{202F}", with: " ").replacingOccurrences(of: "\u{00A0}", with: " ")
     }
-
-    // MARK: Shelves and order
 
     func testListShelvesAndOrder() {
         let now = Date(timeIntervalSince1970: 10_000)
@@ -39,12 +33,9 @@ final class ActivityTests: XCTestCase {
             row("soon", .completed, sleepUntil: Date(timeIntervalSince1970: 12_000)),
         ]
         let page = ActivityList.page(rows, workingShelf: true, now: now)
-        // Woke came back last: it stands at the top, with the alarm.
         XCTAssertEqual(page.list.map(\.id), ["woke", "new", "old"])
         XCTAssertEqual(page.list.first?.status, .woke)
-        // Under way, waiting too, fold into Working.
         XCTAssertEqual(page.working.map(\.id), ["running", "waiting"])
-        // Asleep by how soon it wakes; its corner says when.
         XCTAssertEqual(page.asleep.map(\.id), ["soon", "later"])
         XCTAssertEqual(page.asleep.map(\.timeLabel), ["34m", "12h"])
     }
@@ -80,10 +71,8 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(page.list.map(\.id), ["a"])
     }
 
-    // MARK: Sleep's times
-
     func testPresetsOnAWednesdayMorning() {
-        let now = date(2026, 11, 4, 10) // a Wednesday
+        let now = date(2026, 11, 4, 10)
         let p = ActivityList.presets(now: now, calendar: calendar, locale: locale)
         XCTAssertEqual(p.map(\.id), ["hour", "hours", "evening", "tomorrow", "week"])
         XCTAssertEqual(p.map(\.until), [date(2026, 11, 4, 11), date(2026, 11, 4, 13), date(2026, 11, 4, 18), date(2026, 11, 5, 9), date(2026, 11, 9, 9)])
@@ -91,7 +80,6 @@ final class ActivityTests: XCTestCase {
     }
 
     func testPresetsKeepOneAMinute() {
-        // In three hours is this evening: one row.
         let p = ActivityList.presets(now: date(2026, 11, 4, 15), calendar: calendar, locale: locale)
         XCTAssertEqual(p.filter { $0.until == date(2026, 11, 4, 18) }.count, 1)
     }
@@ -99,7 +87,6 @@ final class ActivityTests: XCTestCase {
     func testEveningOnlyWhileAhead() {
         let p = ActivityList.presets(now: date(2026, 11, 4, 19), calendar: calendar, locale: locale)
         XCTAssertFalse(p.contains { $0.id == "evening" })
-        // Late enough that three hours on is tomorrow: it names the day.
         let late = ActivityList.presets(now: date(2026, 11, 4, 23), calendar: calendar, locale: locale)
         XCTAssertEqual(late.first { $0.id == "hours" }.map { plain($0.detail) }, "Thu 2:00 AM")
     }
@@ -110,7 +97,6 @@ final class ActivityTests: XCTestCase {
     }
 
     func testPresetsAcrossDaylightSaving() {
-        // Nov 1 2026: clocks go back in Los Angeles. Tomorrow at 9 is 9 on the wall.
         let p = ActivityList.presets(now: date(2026, 10, 31, 22), calendar: calendar, locale: locale)
         XCTAssertEqual(calendar.component(.hour, from: p.first { $0.id == "tomorrow" }!.until), 9)
     }
@@ -126,8 +112,6 @@ final class ActivityTests: XCTestCase {
         XCTAssertEqual(ActivityList.wakesIn(Date(timeIntervalSince1970: 3 * 3600 - 60), now: now), "3h")
         XCTAssertEqual(ActivityList.wakesIn(Date(timeIntervalSince1970: 2 * 86_400), now: now), "2d")
     }
-
-    // MARK: Auto-archive
 
     func testAutoArchiveLeavesWhatNeedsYouAlone() {
         XCTAssertTrue(ActivityList.archivesWhenIdle(row("idle"), open: false))

@@ -1,5 +1,3 @@
-"""Stage B: which font each text node is set in, found by measuring it in
-the browser with the page's own font files against the app's box."""
 import os, pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 CHROME = os.environ.get("CHROME", "chromium")

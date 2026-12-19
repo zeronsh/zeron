@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// Claims a username for a rig engine's account on the staging edge (the
-// consent sheet names a plugin's author by it), unless it has one.
-//
-//   node username.mjs <port> <username>
-//
-// The engine's bearer (IPC AccessToken) is used once and never printed.
 
 import { Ipc, engineByPort } from "./lib.mjs";
 

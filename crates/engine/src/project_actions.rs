@@ -1,8 +1,3 @@
-//! Host-local project Actions and explicit `zeron.json` imports.
-//!
-//! Commands are intentionally stored outside the synced workspace registry. The
-//! owning engine is the only authority that can persist or execute them.
-
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -62,7 +57,6 @@ struct ProjectActionsStoreInner {
     setup_handoffs: Mutex<HashMap<String, StoredSetupHandoff>>,
 }
 
-/// Account-scoped storage for executable project Actions.
 #[derive(Clone)]
 pub struct ProjectActionsStore {
     inner: Arc<ProjectActionsStoreInner>,
@@ -242,9 +236,6 @@ impl ProjectActionsStore {
             .find(|action| action.run_on_worktree_create))
     }
 
-    /// Publish the non-durable UI handoff for setup launched while the durable
-    /// Run command is drained. The command remains the source of truth; this
-    /// cache only lets the sender attach the resulting terminal.
     pub fn complete_setup_handoff(
         &self,
         command_id: &str,
@@ -291,8 +282,6 @@ pub fn preferred_action<'a>(
         .or_else(|| actions.first())
 }
 
-/// Launch a saved Action in a fresh managed terminal using only host-resolved
-/// paths and environment values.
 pub fn launch_project_action(
     terminals: &Terminals,
     action: &ProjectAction,
@@ -304,8 +293,6 @@ pub fn launch_project_action(
     launch_project_action_with_environment(terminals, action, project_root, cwd, cols, rows, false)
 }
 
-/// Launch the setup Action for a newly created worktree. Setup always exposes
-/// both reserved paths, even if a future repository backend returns aliases.
 pub fn launch_project_setup_action(
     terminals: &Terminals,
     action: &ProjectAction,
@@ -556,9 +543,6 @@ fn read_project_file(project_root: &Path) -> (Vec<ProjectActionDraft>, Option<St
 }
 
 fn open_project_file(path: &Path) -> std::io::Result<std::fs::File> {
-    // Reject known special files before opening them. The handle check below
-    // is still required: the repository can replace this path after metadata.
-    // Windows metadata itself opens the target, so use the controlled open there.
     #[cfg(not(windows))]
     if !std::fs::metadata(path)?.is_file() {
         return Err(std::io::Error::other("expected a regular file"));
@@ -573,15 +557,12 @@ fn open_regular_project_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // A concurrent replacement with a FIFO must not wait for a writer.
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
-        // An untrusted path may resolve to a pipe; do not allow its server to
-        // impersonate this process even though we reject the resulting handle.
         options.security_qos_flags(SECURITY_IDENTIFICATION);
     }
     let file = options.open(path)?;
@@ -589,8 +570,6 @@ fn open_regular_project_file(path: &Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
-        // Windows metadata attributes alone do not distinguish all devices.
-        // SAFETY: the handle belongs to the live File and is only queried.
         if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
             return Err(invalid());
         }
@@ -602,8 +581,6 @@ fn open_regular_project_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 fn read_project_file_bytes(reader: impl Read) -> Result<Vec<u8>, String> {
-    // Bound the actual read, even if the file grows or reports an inaccurate
-    // size. The extra byte detects overflow without accepting truncated JSON.
     let mut bytes = Vec::new();
     reader
         .take(MAX_PROJECT_FILE_BYTES + 1)
@@ -862,8 +839,6 @@ mod tests {
         assert!(snapshot.project_file_issue.is_none());
         assert_eq!(snapshot.importable_actions.len(), 1);
 
-        // Grow a file after it has been opened and validated. A metadata-only
-        // limit would miss the extra bytes, which are still valid JSON whitespace.
         let file = open_project_file(&path).unwrap();
         std::fs::OpenOptions::new()
             .append(true)
@@ -877,7 +852,6 @@ mod tests {
                 .contains("exceeds")
         );
 
-        // Even a reader with no EOF must consume only the limit plus one byte.
         let mut stream = std::io::repeat(b' ').take(u64::MAX);
         assert!(
             read_project_file_bytes(&mut stream)
@@ -943,7 +917,6 @@ mod tests {
             let blocker = std::thread::spawn(move || {
                 let _guard = lock(&store.inner.state);
                 ready_tx.send(()).unwrap();
-                // A synchronous regression must fail, not deadlock the test.
                 release_rx.recv_timeout(Duration::from_secs(5)).is_ok()
             });
             ready_rx.recv().unwrap();
@@ -1007,7 +980,6 @@ mod tests {
             let path = project_root.join(PROJECT_FILE);
             let fifo = project_root.join("fifo");
             let fifo_name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-            // SAFETY: a valid NUL-terminated path in an isolated temporary directory.
             assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
             symlink(&fifo, &path).unwrap();
             let assert_rejected = || {
@@ -1022,8 +994,6 @@ mod tests {
             };
             assert_rejected();
             std::fs::remove_file(&path).unwrap();
-            // Simulate replacement after the preliminary metadata check. The
-            // open itself must not block, and must recheck the resulting handle.
             std::fs::write(&path, br#"{"actions":[]}"#).unwrap();
             assert!(std::fs::metadata(&path).unwrap().is_file());
             std::fs::rename(&fifo, &path).unwrap();
@@ -1043,8 +1013,6 @@ mod tests {
             assert_rejected();
             return;
         }
-        // Isolate potential blocking regressions so they fail instead of hanging
-        // the test runner forever. No FIFO writer is ever started.
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

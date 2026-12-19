@@ -1,6 +1,3 @@
-//! Generates a session-doc snapshot fixture for the cross-language compat check
-//! (`edge/scripts/compat-check.mjs`). Usage: `cargo run -p zeron-doc --example gen_fixture -- <out>`
-
 use zeron_doc::{
     MessagePart, MessageRole, MessageStatus, SegmentWriter, SessionCommandEntry,
     SessionCommandPayload, SessionCommandStatus, SessionDoc, SessionMessageEntry,
@@ -14,7 +11,6 @@ fn main() {
         .expect("usage: gen_fixture <out-path>");
     let doc = SessionDoc::init("chat-fixture-1").expect("init");
 
-    // User message.
     doc.push_message(&SessionMessageEntry {
         id: "m-user-1".into(),
         role: MessageRole::User,
@@ -30,7 +26,6 @@ fn main() {
     })
     .expect("push user message");
 
-    // Streamed assistant message: text -> tool -> result -> text, exactly as the engine writes it.
     let mut writer = SegmentWriter::begin(&doc, "m-assistant-1", "device-rust", 1_700_000_001_000)
         .expect("begin");
     let mut folded = Vec::new();
@@ -70,7 +65,6 @@ fn main() {
         .finish(&folded, MessageStatus::Complete)
         .expect("finish");
 
-    // A queued command with a host outcome.
     doc.queue_command(&SessionCommandEntry {
         id: "cmd-1".into(),
         payload: SessionCommandPayload::Steer {

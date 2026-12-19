@@ -1,7 +1,3 @@
--- The Transcript page's conversation: prompts, the tools that answer them
--- and replies in every kind of markdown, mixed into as many turns as asked
--- (the same turns each time: a seeded mix, not a random one).
-
 local M = {}
 
 local PROMPTS = {
@@ -225,7 +221,6 @@ local TOOLS: { { { any } } } = {
 	{},
 }
 
--- What came with some prompts: a log, a screenshot, a plan.
 local ATTACH: { [number]: { any } } = {
 	[9] = { { kind = "file", name = "crash-2026-10-29.log", meta = "Log · 3 KB" } },
 	[10] = {
@@ -236,7 +231,6 @@ local ATTACH: { [number]: { any } } = {
 }
 M.ATTACH = ATTACH
 
--- Who answers: mostly one agent, sometimes another.
 local AGENTS = {
 	{ harness = "claude", model = "Opus 5.5" },
 	{ harness = "claude", model = "Opus 5.5" },
@@ -245,7 +239,6 @@ local AGENTS = {
 }
 M.AGENTS = AGENTS
 
--- A clock's time of day, "9:41 AM", from minutes since midnight.
 local function clock(minutes: number): string
 	local m = minutes % (24 * 60)
 	local h = m // 60
@@ -255,7 +248,6 @@ local function clock(minutes: number): string
 end
 M.clock = clock
 
--- A seeded mix: the same sequence on every run.
 local function rng(seed: number): () -> number
 	local x = seed
 	return function(): number
@@ -280,7 +272,6 @@ function M.tools(i: number, tag: string): { any }
 	return out
 end
 
--- `turns` turns of prompt and reply (each reply's tools with it).
 function M.conversation(turns: number): { any }
 	local next = rng(7)
 	local out = {}
@@ -305,7 +296,6 @@ function M.conversation(turns: number): { any }
 	return out
 end
 
--- The next live turn's prompt, reply and tools, cycling through them.
 function M.live(n: number): (string, string, number)
 	local i = (n - 1) % #PROMPTS + 1
 	return PROMPTS[i], REPLIES[i], i

@@ -1,28 +1,3 @@
--- The ways to share a member card, as one quiet control: Share on X, Copy
--- link, Save image, each its glyph and its words, in one surface (the base
--- surface with a hairline, nothing like a screen's filled way on), a
--- hairline between each. A row of them under a card, or a column beside
--- one (`vertical`, with the width the column takes).
---
--- Each is a ghost pill that starts at its pad, not its middle, as wide as
--- its words at rest, and settles into its done word in place (Shared,
--- Copied: each shorter than the words it replaces), so the control keeps
--- its shape in every state. Which is done is the page's `state`
--- ("shared", "copied", anything else for neither); a click sets it, or
--- sets it back to "ready" (`on_share`, `on_copy`, `on_save` run first,
--- when given: the page's own share, clipboard and picture).
---
--- Its forms (`form`): "row" (under a card), "column" (beside one), and
--- "glyphs" (under a small card, a profile's preview): the glyphs alone in
--- a pill as wide as the card, three equal segments filling it, each glyph
--- centred in its own, the segment its button, the hairlines on the segments' boundaries; each its
--- words as a tooltip and its name to assistive technology, a check in a
--- glyph's place once done.
---
---   CardActions { state = shown }
---   CardActions { state = shown, form = "column", w = 152 }
---   CardActions { state = shown, form = "glyphs", w = 180 }
-
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 local control = require("@self/control")
@@ -32,23 +7,15 @@ export type Form = "row" | "column" | "glyphs"
 export type Props = {
 	state: State<string>,
 	form: Form?,
-	-- (The forms as flags, as the first pages asked for them.)
 	vertical: boolean?,
 	compact: boolean?,
-	-- The column's width (its pills fill it), or the glyph pill's (its
-	-- segments share it); a row of words is as wide as its pills.
 	w: number?,
-	-- The glyph pill's height, its edge included (as tall as the buttons
-	-- beside it: setup's footer); its segments take what's inside.
 	h: number?,
 	on_share: (() -> ())?,
 	on_copy: (() -> ())?,
 	on_save: (() -> ())?,
 }
 
--- Each way: its glyph (an icon, or a brand's own mark: X's), its words, its
--- done word and the state that means it was done, and its width at rest
--- (measured, with the glyph). The words are their messages' keys.
 type Action = { icon: Icon.Name, mark: string?, label: string, done: string?, state: string?, w: number }
 local ACTIONS: { Action } = {
 	{
@@ -68,18 +35,13 @@ return function(props: Props): Node
 	local form: Form = props.form or (if props.vertical then "column" elseif props.compact then "glyphs" else "row")
 	local vertical = form == "column"
 	local compact = form == "glyphs"
-	-- A segment's width: the pill's, less its edges and inset, and the two
-	-- hairlines with their room (zgx's buttons don't grow into a row).
 	local hair = (ui.theme.get("zeron.space.hair") :: number?) or 2
 	local segment = ((props.w or 180) - 2 - hair * 2 - (1 + hair * 2) * 2) / 3
-	-- A segment's height, when the pill's is set: inside its edge and inset.
 	local segment_h = if props.h then props.h - 2 - hair * 2 else nil
 	local function action(a: Action, run: (() -> ())?): Node
 		local function is_done(): boolean
 			return a.state ~= nil and shown:get() == a.state
 		end
-		-- Its glyph at rest: a brand's mark a little under the icons' box
-		-- (a mark fills its box; an icon's stroke doesn't), in the ink round it.
 		local function rest(): Node
 			if a.mark then
 				return ui.svg { src = a.mark, tint = "currentColor", w = 14, h = 14 }
@@ -95,9 +57,6 @@ return function(props: Props): Node
 			end
 		end
 		if compact then
-			-- Its segment: an equal share of the pill (no basis of its own, so
-			-- the three grow alike), all of it the button, so the pill's one
-			-- inset holds on every side of it.
 			return ui.div {
 				grow = 1,
 				basis = 0,
@@ -160,8 +119,6 @@ return function(props: Props): Node
 		shrink = 0,
 		table.unpack(kids),
 	}
-	-- Its pills take their corner from the box: pills in the pill, and in
-	-- the column's rounded box, that corner less the inset.
 	control.contain(box, { radius = if vertical then "$radius.lg" else "$radius.full", inset = "$zeron.space.hair", border = 1 })
 	return if vertical then ui.column(box) else ui.row(box)
 end

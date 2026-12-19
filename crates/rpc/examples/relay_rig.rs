@@ -1,14 +1,3 @@
-//! Drive a headless engine by hand while testing a phone against it
-//! (docs/design/relay-mobile.md). Each command prints one line.
-//!
-//! ```sh
-//! relay_rig <ipc port> <data dir> create              # a mock-harness chat: prints its id
-//! relay_rig <ipc port> <data dir> run <chat> <prompt> # queue a turn from the host's side
-//! relay_rig <ipc port> <data dir> gen <chat>          # the chat's room generation
-//! relay_rig <ipc port> <data dir> replies <chat>      # finished assistant entries
-//! relay_rig <ipc port> <data dir> has <chat> <text>   # does the doc hold this text?
-//! ```
-
 use std::time::{Duration, Instant};
 
 use zeron_rpc::{RpcClient, connect_ipc, methods};
@@ -18,7 +7,6 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// The first value `pick` accepts from a watch stream, within 20 s. `None`: it never did.
 async fn watch<T>(
     client: &RpcClient,
     method: &str,
@@ -65,7 +53,6 @@ async fn main() {
                 .await
                 .unwrap_or_else(|err| fail(&format!("LocalDevice: {err}")));
             let space = uuid::Uuid::new_v4().to_string();
-            // A folder of its own: a second space at the same path is the first one.
             let path = std::env::temp_dir().join(format!("relay-rig-{space}"));
             std::fs::create_dir_all(&path).unwrap_or_else(|err| fail(&format!("mkdir: {err}")));
             client
@@ -81,7 +68,6 @@ async fn main() {
                 .await
                 .unwrap_or_else(|err| fail(&format!("createSpace: {err}")));
             let chat = uuid::Uuid::new_v4().to_string();
-            // A space just created can take a moment to read back.
             let mut attempts = 0;
             loop {
                 let created = client

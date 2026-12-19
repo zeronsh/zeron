@@ -1,8 +1,6 @@
 use super::*;
 use serde_json::json;
 
-/// Ops that answer `run` with its args echoed (or refuse `refused`), and
-/// keep what's emitted and logged.
 #[derive(Default)]
 struct Echo {
     emitted: Mutex<Vec<(String, Json)>>,
@@ -44,6 +42,7 @@ fn spec(dir: &Path, limits: Limits) -> Spec {
     Spec {
         plugin: "svc".into(),
         dir: dir.to_path_buf(),
+        verified: None,
         entry: "service.luau".into(),
         device: json!({ "id": "dev-1", "name": "Laptop" }),
         store: Some(dir.join(".store.json")),
@@ -132,7 +131,6 @@ async fn a_service_loads_serves_and_awaits() {
     assert_eq!(ran["args"]["args"], json!(["hi"]));
     assert_eq!(ops.emitted.lock().unwrap().as_slice(), &[("ran".to_string(), json!({ "word": "hi" }))]);
 
-    // A refused op fails the handler that awaited it, with the reason.
     match ask(&vm, "refused", json!({})).await.unwrap() {
         Err(Failure::Error(why)) => assert!(why.contains("not allowed"), "{why}"),
         other => panic!("{other:?}"),
@@ -282,7 +280,6 @@ fn json_round_trips_through_luau() {
         json!(42),
     ] {
         let back = to_json(&to_lua(&lua, &value, 0).unwrap(), 0).unwrap();
-        // (null drops out of an object; an empty array reads back as {}.)
         let expected = match value.clone() {
             Json::Object(mut m) => {
                 m.insert("b".into(), json!({}));

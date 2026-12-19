@@ -1,13 +1,3 @@
--- Cloud's projects, a repository once: each Cloud chat runs on a machine of
--- its own, each with its own copy of the repository's project. Settings →
--- Projects lists them under one Cloud group, after your computers, one row
--- for each repository with every copy's sessions counted, and what that
--- row's ⋯ does (rename, change icon, remove) reaches every copy. Your
--- computers' groups and rows are as they were. A new chat's project, on
--- Cloud, lists the repository once too. On ui/shell_fixture.luau
--- (`fixture.cloud_projects`) and ui/chat_fixture.luau
--- (`fixture.cloud_copies`).
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
 local CLOUD = 'role:group "Cloud"'
@@ -41,7 +31,6 @@ local function count(hay: string, needle: string): number
 	end
 end
 
--- The headings of the page's groups, in order.
 local function headings(app: any): { string }
 	local out = {}
 	for line in app:tree("#setting-projects"):gmatch("[^\n]+") do
@@ -65,7 +54,6 @@ test("Cloud's machines are one Cloud group, after your computers, a repository o
 	expect(count(table.concat(heads, "|"), "Cloud")).to_be(1)
 	expect(heads[#heads]).to_be("Cloud")
 	local cloud = app:tree(CLOUD)
-	-- zeronsh/zeron on three machines: one row, 1 + 1 + 1 archived.
 	expect(count(cloud, "zeronsh/zeron")).to_be(1)
 	expect(cloud).to_contain("3 sessions · zeronsh/zeron")
 	expect(cloud).to_contain("No sessions · acme/app")
@@ -80,7 +68,6 @@ test("your computers' groups and rows are as they were", function()
 	local page = app:tree(PAGE)
 	expect(page).to_contain("4 sessions · /work/atlas")
 	expect(page).to_contain("2 sessions · /srv/borealis")
-	-- (This Mac's clone of zeronsh/zeron: its own row, its folder.)
 	expect(page).to_contain("No sessions · /work/zeron")
 	expect(app:tree(CLOUD)).never.to_contain("/work/zeron")
 end)
@@ -162,8 +149,6 @@ test("removing Cloud's row counts every copy's sessions, stops the running one, 
 	expect(app:tree(PAGE)).to_contain("/work/zeron")
 end)
 
--- A new chat's project, on Cloud ────────────────────────────────────────────
-
 test("a new chat on Cloud lists Cloud's copies of a repository once", function()
 	local app = mount("chat_fixture.luau")
 	app:resize(960, 760)
@@ -186,6 +171,5 @@ test("a new chat on Cloud lists Cloud's copies of a repository once", function()
 			options += 1
 		end
 	end
-	-- This Mac's Atlas, and Cloud's three copies as one.
 	expect(options).to_be(2)
 end)

@@ -1,13 +1,10 @@
-//! Native Pi JSONL RPC driver. See PROTOCOL.md for the legacy ACK barrier.
 mod catalog;
-/// A provider's name as people say it (`openai-codex` → Codex), for every
-/// agent that reaches models through several providers.
 pub(crate) use catalog::provider_name;
 mod mcp;
-mod normalize;
-mod rpc;
-mod sessions;
-mod ui;
+pub(crate) mod normalize;
+pub(crate) mod rpc;
+pub(crate) mod sessions;
+pub(crate) mod ui;
 
 use crate::{
     Harness, HarnessError, RunControls,
@@ -25,16 +22,8 @@ use std::{
 use tokio::sync::mpsc;
 use zeron_proto::{AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode};
 
-/// Bound on a state query (`get_state`, `get_entries`) a turn's end waits on.
-/// Pi answers them at once even mid-run; silence past this is a wedged
-/// process, which fails the run instead of leaving it Working forever.
-const STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
-/// Bound on applying a mid-session model or thinking change (several
-/// queries, one of which lists the available models).
-const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long an idle Pi may hold queued input before the turn settles as it
-/// stands. Pi starts queued input at once; input it leaves queued while idle
-/// has no settle event coming, so the barrier is re-polled until this bound.
+pub(crate) const STATE_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_QUEUE_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_QUEUE_POLL: Duration = Duration::from_millis(250);
 
@@ -62,6 +51,21 @@ impl Default for PiHarness {
         }
     }
 }
+const NO_MCP_SINCE: semver::Version = semver::Version::new(1, 0, 4);
+
+fn no_mcp_arg(version: Option<semver::Version>) -> Option<String> {
+    (version? >= NO_MCP_SINCE).then(|| "--no-mcp".to_owned())
+}
+
+pub(crate) fn append_system_prompt_args(request: &RunRequest) -> Vec<String> {
+    match request.system_instructions.as_deref().map(str::trim) {
+        Some(instr) if !instr.is_empty() => {
+            vec!["--append-system-prompt".into(), instr.to_owned()]
+        }
+        _ => Vec::new(),
+    }
+}
+
 impl PiHarness {
     pub fn new() -> Self {
         Self::default()
@@ -74,8 +78,6 @@ impl PiHarness {
         self.session_store = Some(path.into());
         self
     }
-    /// Pi's settings/credentials directory (`PI_CODING_AGENT_DIR`) for the
-    /// child and for Zeron's own reads of it; defaults to the inherited one.
     pub fn with_agent_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.agent_dir = Some(path.into());
         self
@@ -85,7 +87,6 @@ impl PiHarness {
         self.kill_grace = kill;
         self
     }
-    /// Tune the idle-with-queued-input bound (tests shrink it; default 15s).
     #[doc(hidden)]
     pub fn with_idle_queue_timeout(mut self, timeout: Duration) -> Self {
         self.idle_queue_timeout = timeout;
@@ -116,7 +117,6 @@ impl PiHarness {
         })
     }
     async fn probe(&self, cwd: &Path, models: bool) -> Result<Value, HarnessError> {
-        // (A Cloud machine's credential keys for Pi: crate::catalog_env.)
         let mut process = self.spawn(
             cwd,
             &["--no-session".into()],
@@ -158,57 +158,89 @@ impl PiHarness {
                 }
             }
         }
-        let mut cmd = Command::new(&exe);
-        // Process group plus the same env scrubbing the ACP launch applied.
-        crate::process::owned::configure(&mut cmd);
-        crate::compose_child_path(&mut cmd, &exe);
-        if let Some(dir) = &self.agent_dir {
-            cmd.env("PI_CODING_AGENT_DIR", dir);
-        }
-        crate::apply_run_env(&mut cmd, run_env);
-        cmd.args(["--mode", "rpc", "--no-themes"])
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let scratch = self::mcp::configure_all(&mut cmd, mcp, extra_mcp)?;
-        let child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
-            crate::executable::spawn_error(e, Some(cwd), || crate::executable::binary_hint(&exe))
-        })?;
-        let mut child = Child::new(child);
-        let tail = crate::StderrTail::default();
-        let mut lines = crate::lossy_lines::lossy_lines(child.stderr.take().expect("piped stderr"));
-        let stderr = tail.clone();
-        let stderr_task = tokio::spawn(async move {
-            while let Ok(Some(line)) = lines.next_line().await {
-                stderr.push(&line);
-            }
-            stderr.close();
-        });
-        let transport = rpc::Transport::new(
-            child.stdin.take().expect("piped stdin"),
-            child.stdout.take().expect("piped stdout"),
-        );
-        Ok(Process {
-            child,
-            _scratch: scratch,
-            transport,
-            tail,
-            stderr_task,
-            dialogs: Default::default(),
-            exit_deadline: None,
+        let mut all = vec!["--mode".into(), "rpc".into(), "--no-themes".into()];
+        all.extend_from_slice(args);
+        spawn(Launch {
+            label: "Pi",
+            exe: &exe,
+            args: all,
+            agent_dir: self.agent_dir.clone(),
+            unset: &[],
+            cwd,
+            mcp,
+            extra_mcp,
+            run_env,
         })
     }
 }
-struct Process {
-    child: Child,
+pub(crate) struct Launch<'a> {
+    pub label: &'static str,
+    pub exe: &'a Path,
+    pub args: Vec<String>,
+    pub agent_dir: Option<PathBuf>,
+    pub unset: &'static [&'static str],
+    pub cwd: &'a Path,
+    pub mcp: Option<&'a zeron_proto::McpServer>,
+    pub extra_mcp: &'a [zeron_proto::McpServer],
+    pub run_env: &'a std::collections::BTreeMap<String, String>,
+}
+pub(crate) fn spawn(launch: Launch<'_>) -> Result<Process, HarnessError> {
+    let mut cmd = Command::new(launch.exe);
+    crate::process::owned::configure(&mut cmd);
+    crate::compose_child_path(&mut cmd, launch.exe);
+    if let Some(dir) = &launch.agent_dir {
+        cmd.env("PI_CODING_AGENT_DIR", dir);
+        for key in launch.unset {
+            cmd.env_remove(key);
+        }
+    }
+    crate::apply_run_env(&mut cmd, launch.run_env);
+    cmd.args(&launch.args)
+        .current_dir(launch.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let scratch = self::mcp::configure_all(&mut cmd, launch.mcp, launch.extra_mcp)?;
+    let child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
+        crate::executable::spawn_error(e, Some(launch.cwd), || {
+            crate::executable::binary_hint(launch.exe)
+        })
+    })?;
+    let mut child = Child::new(child);
+    let tail = crate::StderrTail::default();
+    let mut lines = crate::lossy_lines::lossy_lines(child.stderr.take().expect("piped stderr"));
+    let stderr = tail.clone();
+    let stderr_task = tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            stderr.push(&line);
+        }
+        stderr.close();
+    });
+    let transport = rpc::Transport::new(
+        launch.label,
+        child.stdin.take().expect("piped stdin"),
+        child.stdout.take().expect("piped stdout"),
+    );
+    Ok(Process {
+        label: launch.label,
+        child,
+        _scratch: scratch,
+        transport,
+        tail,
+        stderr_task,
+        dialogs: ui::Dialogs::new(launch.label),
+        exit_deadline: None,
+    })
+}
+pub(crate) struct Process {
+    pub label: &'static str,
+    pub child: Child,
     _scratch: Option<crate::scratch::ScratchDir>,
-    transport: rpc::Transport,
-    tail: crate::StderrTail,
+    pub transport: rpc::Transport,
+    pub tail: crate::StderrTail,
     stderr_task: tokio::task::JoinHandle<()>,
-    dialogs: ui::Dialogs,
+    pub dialogs: ui::Dialogs,
     exit_deadline: Option<tokio::time::Instant>,
 }
 impl Drop for Process {
@@ -217,35 +249,31 @@ impl Drop for Process {
     }
 }
 impl Process {
-    async fn next(&mut self) -> Result<Value, HarnessError> {
+    pub async fn next(&mut self) -> Result<Value, HarnessError> {
         loop {
             tokio::select! {
-                // Drain buffered output before reporting process death. A descendant
-                // may retain stdout, so EOF alone cannot govern liveness.
                 biased;
                 _ = async {
                     match self.exit_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
-                } => return Err(HarnessError::Protocol("Pi exited".into())),
+                } => return Err(HarnessError::Protocol(format!("{} exited", self.label))),
                 status = self.child.wait(), if self.exit_deadline.is_none() => {
                     status?;
                     self.exit_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
                 }
-                frame = self.transport.incoming.recv() => return frame.unwrap_or_else(|| Err(HarnessError::Protocol("Pi disconnected".into()))),
+                frame = self.transport.incoming.recv() => return frame.unwrap_or_else(|| Err(HarnessError::Protocol(format!("{} disconnected", self.label)))),
             }
         }
     }
-    async fn query(
+    pub async fn query(
         &mut self,
         command: Value,
         backlog: &mut Vec<Value>,
     ) -> Result<Value, HarnessError> {
         self.try_query(command, backlog).await?
     }
-    /// [`Self::query`], keeping Pi's own refusal (the inner `Err`) apart
-    /// from a broken process or pipe (the outer `Err`).
     async fn try_query(
         &mut self,
         command: Value,
@@ -255,7 +283,7 @@ impl Process {
         loop {
             let frame = self.next().await?;
             if frame["type"] == "response" && frame["id"] == id {
-                return Ok(response_data(frame));
+                return Ok(response_data(frame, self.label));
             }
             if frame["type"] == "extension_ui_request" {
                 self.dialogs.request(self.transport.client.clone(), &frame);
@@ -264,13 +292,23 @@ impl Process {
             }
         }
     }
-    async fn shutdown(&mut self, grace: Duration) {
+    pub async fn failure_message(&mut self, error: HarnessError) -> String {
+        let status = tokio::time::timeout(Duration::from_millis(250), self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if status.is_none() {
+            return error.to_string();
+        }
+        self.tail.wait_closed().await;
+        crate::crash_message(self.label, status, &self.tail)
+    }
+    pub async fn shutdown(&mut self, grace: Duration) {
         self.dialogs.cancel(&self.transport.client);
         self.transport.close_input_for_teardown();
         self.child.shutdown(grace).await;
     }
 }
-/// Whether `request` picks a thinking level (an effort, or thinking off).
 fn thinking_selected(request: &RunRequest) -> bool {
     request.reasoning.is_some()
         || request
@@ -278,12 +316,12 @@ fn thinking_selected(request: &RunRequest) -> bool {
             .get("pi_thinking")
             .is_some_and(|v| v == "off")
 }
-fn response_data(frame: Value) -> Result<Value, HarnessError> {
+pub(crate) fn response_data(frame: Value, label: &str) -> Result<Value, HarnessError> {
     if frame["success"] == true {
         Ok(frame["data"].clone())
     } else {
         Err(HarnessError::Protocol(format!(
-            "Pi {}: {}",
+            "{label} {}: {}",
             string(&frame, "command"),
             frame["error"].as_str().unwrap_or("command failed")
         )))
@@ -315,8 +353,6 @@ impl Harness for PiHarness {
     fn deterministic_turn_end(&self) -> bool {
         true
     }
-    /// `set_model` and `set_thinking_level` change the live process. Clearing
-    /// either back to the default cannot be expressed that way.
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
         let model = |r: &RunRequest| r.model.as_deref().filter(|m| *m != "default").is_some();
         live.cwd == next.cwd
@@ -392,9 +428,6 @@ impl Harness for PiHarness {
         let args = match &request.resume {
             Some(id) => match store.resume_args(id, Path::new(&request.cwd)) {
                 Ok(args) => args,
-                // Like every other harness, a session that can no longer be
-                // reopened starts fresh with a visible notice. Failing instead
-                // would strand the chat: the engine resumes the same id forever.
                 Err(error) => {
                     lost_context = Some(format!(
                         "Pi could not restore session {id}; starting a new session without the previous context: {error}"
@@ -407,6 +440,15 @@ impl Harness for PiHarness {
         if lost_context.is_some() {
             request.resume = None;
         }
+        let mut args = args;
+        if request.zeron_mcp_only {
+            let version = self
+                .resolve_executable()
+                .ok()
+                .and_then(|exe| crate::executable::binary_version(&exe));
+            args.extend(no_mcp_arg(version));
+        }
+        args.extend(append_system_prompt_args(&request));
         let process = self.spawn(
             Path::new(&request.cwd),
             &args,
@@ -444,7 +486,6 @@ impl Harness for PiHarness {
                 idle_queue_deadline: None,
                 idle_poll: None,
             };
-            // The lease lives through shutdown even if the consumer drops its stream.
             let RunControls {
                 realtime: _,
                 execution_lease: _lease,
@@ -461,22 +502,7 @@ impl Harness for PiHarness {
                 _=consumer.closed()=>Ok(()),
             };
             if let Err(error) = result {
-                // The first symptom of a crash is usually the pipe's ("Pi
-                // stdout closed", EPIPE), racing the exit itself: give the exit
-                // and the stderr tail a moment so the message names the crash.
-                let status =
-                    tokio::time::timeout(Duration::from_millis(250), runner.process.child.wait())
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
-                if status.is_some() {
-                    runner.process.tail.wait_closed().await;
-                }
-                runner.norm.error = Some(if status.is_some() {
-                    crate::crash_message("Pi", status, &runner.process.tail)
-                } else {
-                    error.to_string()
-                });
+                runner.norm.error = Some(runner.process.failure_message(error).await);
             }
             runner.process.shutdown(kill_grace).await;
             let _ = runner.finish().await;
@@ -497,9 +523,7 @@ enum Pending {
 }
 struct Delivery {
     epoch: u64,
-    // Queue acceptance permits sending the next steer, but is not consumption.
     queued: bool,
-    // Sent while no turn ran: it starts its own turn rather than joining one.
     opens_turn: bool,
 }
 struct Runner {
@@ -521,17 +545,10 @@ struct Runner {
     session: String,
     assistant: String,
     lost_context: Option<String>,
-    /// The last state barrier found Pi busy (streaming, compacting, queued
-    /// input) with no settle event guaranteed to follow: re-check at the end
-    /// of compaction or of an automatic retry.
     recheck_state: bool,
-    /// When an outstanding state query gives up (see STATE_QUERY_TIMEOUT).
     state_deadline: Option<tokio::time::Instant>,
     idle_queue_timeout: Duration,
-    /// Since the barrier first found Pi idle with input queued: past it the
-    /// turn settles as it stands (see IDLE_QUEUE_TIMEOUT).
     idle_queue_deadline: Option<tokio::time::Instant>,
-    /// The next re-poll of that idle state.
     idle_poll: Option<tokio::time::Instant>,
 }
 impl Runner {
@@ -607,10 +624,6 @@ impl Runner {
         self.submit(text, images, false)
     }
     async fn bootstrap(&mut self, backlog: &mut Vec<Value>) -> Result<Value, HarnessError> {
-        // Pi defaults to one-at-a-time. Zeron's pending steers belong together
-        // at the next model step. Pi persists this in its global settings, so
-        // select it only while no mode is configured: an explicit choice (the
-        // user's, or `/steering` in a chat) is never overwritten.
         if !self
             .store
             .steering_mode_configured(Path::new(&self.request.cwd))
@@ -640,7 +653,6 @@ impl Runner {
             .query(json!({"type":"get_state"}), backlog)
             .await
     }
-    /// Select `request`'s model and thinking level on the live process.
     async fn configure(
         &mut self,
         request: &RunRequest,
@@ -717,7 +729,6 @@ impl Runner {
         steering: &mut mpsc::Receiver<crate::SteerMessage>,
     ) -> Result<(), HarnessError> {
         let mut backlog = vec![];
-        // Same budget the ACP handshake gave Pi: extensions can start cold.
         let state = tokio::time::timeout(Duration::from_secs(120), self.bootstrap(&mut backlog))
             .await
             .map_err(|_| HarnessError::Protocol("Pi startup timed out".into()))??;
@@ -776,8 +787,6 @@ impl Runner {
                             }))
                 }) {
                     if let Some(steer) = self.queued.pop_front() {
-                        // A changed model or thinking level applies on the
-                        // live process before the message it was sent with.
                         if let Some(next) = &steer.config {
                             let mut backlog = vec![];
                             tokio::time::timeout(
@@ -804,8 +813,6 @@ impl Runner {
                         }
                         self.epoch += 1;
                         self.active = true;
-                        // Atomic Pi operation: queue at a step boundary if busy, start if idle.
-                        // A separate get_state + steer pair would strand an input on the idle race.
                         let images = load_images(&steer.attachments).await;
                         self.submit(steer.prompt.clone(), images, true)?;
                         self.deliveries.push_back(Delivery {
@@ -895,7 +902,6 @@ impl Runner {
         })
         .await;
     }
-    /// Send a state query the turn's end depends on, under STATE_QUERY_TIMEOUT.
     fn query_state(&mut self, command: Value, pending: Pending) -> Result<(), HarnessError> {
         let id = self.process.transport.client.request(command)?;
         self.pending.insert(id, pending);
@@ -903,19 +909,14 @@ impl Runner {
         self.idle_poll = None;
         Ok(())
     }
-    /// Pi refused a submission: a steer it would not take, a failed command.
-    /// That fails the input, not the run. A turn the input joined goes on; a
-    /// turn it opened settles Errored through the usual state barrier.
     async fn rejected(&mut self, epoch: u64, error: HarnessError) -> Result<(), HarnessError> {
         let message = error.to_string();
         let opened = match self.deliveries.iter().position(|d| d.epoch == epoch) {
             Some(0) if self.deliveries[0].opens_turn => {
-                // Its own segment, as if consumed, so the error lands there.
                 self.confirm_delivery().await?;
                 true
             }
             Some(index) => {
-                // It will never see a consumption event.
                 self.deliveries.remove(index);
                 false
             }
@@ -960,9 +961,6 @@ impl Runner {
         }) {
             return Ok(());
         }
-        // Busy: the next agent_settled normally re-checks. Compaction and
-        // automatic retries can end without one, so remember to re-check
-        // when they end (see `frame`).
         let busy = data["isStreaming"] != false || data["isCompacting"] != false;
         let queued = data["pendingMessageCount"].as_u64().unwrap_or(0);
         if busy {
@@ -971,9 +969,6 @@ impl Runner {
             return Ok(());
         }
         if queued > 0 {
-            // Idle, yet input queued: Pi normally starts it at once, and that
-            // run settles. Input it leaves queued has no event coming, so poll
-            // the barrier, and past the bound settle as the turn stands.
             let now = tokio::time::Instant::now();
             let deadline = *self
                 .idle_queue_deadline
@@ -1009,8 +1004,6 @@ impl Runner {
         }
         self.initial_pending = false;
         if !self.interrupted {
-            // Only an unqueued input may have been handled without a model run.
-            // Never turn an accepted-but-unconsumed queued steer into a receipt.
             if self.deliveries.iter().any(|delivery| delivery.queued) {
                 return Err(HarnessError::Protocol(
                     "Pi settled with unconsumed steering messages".into(),
@@ -1030,9 +1023,6 @@ impl Runner {
                 .flatten()
                 .filter_map(|text| text.as_str().map(str::to_owned))
                 .collect();
-            // Preflight requests stay serialized through their ordered state
-            // barrier. An appended queue entry therefore belongs to the one
-            // submission in flight, including Pi's input/template expansions.
             if queue.len() > self.native_queue.len()
                 && queue.starts_with(&self.native_queue)
                 && let Some(delivery) = self.deliveries.back_mut()
@@ -1047,9 +1037,7 @@ impl Runner {
         }
         if frame["type"] == "extension_ui_request" {
             if !self.active {
-                // A background notification must not reopen a completed engine turn.
-                // No foreground run can own a dialog here, so cancel it explicitly.
-                ui::Dialogs::default().request(self.process.transport.client.clone(), &frame);
+                ui::Dialogs::new("Pi").request(self.process.transport.client.clone(), &frame);
                 tracing::debug!(method = %string(&frame, "method"), "Pi UI request outside a run");
                 return Ok(());
             }
@@ -1068,7 +1056,7 @@ impl Runner {
             let Some(pending) = self.pending.remove(string(&frame, "id")) else {
                 return Ok(());
             };
-            let data = match (response_data(frame), &pending) {
+            let data = match (response_data(frame, self.process.label), &pending) {
                 (Ok(data), _) => data,
                 (Err(error), Pending::Prompt(epoch) | Pending::Command(epoch)) => {
                     return self.rejected(*epoch, error).await;
@@ -1157,58 +1145,58 @@ impl Runner {
         Ok(())
     }
 }
-/// Inline attachments as native image blocks, best-effort like the Claude
-/// driver: the path refs already ride the prompt text, so an unreadable,
-/// oversized or non-inlinable file (SVG, HEIC, TIFF, ...) must not fail the turn.
-/// The blocks are ACP's image content shape, so the ACP driver shares them.
 pub(crate) async fn load_images(paths: &[String]) -> Value {
     load_images_capped(paths, 20 * 1024 * 1024, u64::MAX).await
 }
 
-/// [`load_images`] under a cap per file and a cap on all inlined files
-/// together, in bytes. A file over either rides as its path ref only.
 pub(crate) async fn load_images_capped(paths: &[String], each: u64, total: u64) -> Value {
     use base64::Engine;
     let mut images = vec![];
     let mut inlined = 0u64;
     for path in paths {
-        match tokio::fs::metadata(path).await {
-            Ok(meta) if meta.len() <= each && meta.len() <= total - inlined => {}
-            Ok(_) => {
-                tracing::debug!(%path, "Pi attachment over inline cap; path ref only");
-                continue;
+        let cap = each.min(total.saturating_sub(inlined));
+        let owned = std::path::PathBuf::from(path);
+        let read = tokio::task::spawn_blocking(move || {
+            crate::bounded_file::read_if_header(&owned, cap, 12, |head| {
+                if head.starts_with(b"\x89PNG") {
+                    Some("image/png")
+                } else if head.starts_with(b"\xff\xd8\xff") {
+                    Some("image/jpeg")
+                } else if head.starts_with(b"GIF8") {
+                    Some("image/gif")
+                } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
+                    Some("image/webp")
+                } else {
+                    None
+                }
+            })
+            .map(|found| {
+                found.map(|(mime, bytes)| {
+                    let len = bytes.len() as u64;
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    (mime, len, data)
+                })
+            })
+        })
+        .await;
+        match read {
+            Ok(Ok(Some((mime, len, data)))) => {
+                inlined += len;
+                images.push(json!({"type":"image","data":data,"mimeType":mime}));
+            }
+            Ok(Ok(None)) => {
+                tracing::debug!(%path, "Attachment is not an inlinable image; path ref only");
+            }
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                tracing::debug!(%path, "Attachment over inline cap; path ref only");
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%path, %error, "Attachment unreadable; path ref only");
             }
             Err(error) => {
-                tracing::warn!(%path, %error, "Pi attachment unreadable; path ref only");
-                continue;
+                tracing::warn!(%path, %error, "Attachment reader task failed; path ref only");
             }
         }
-        let bytes = match tokio::fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::warn!(%path, %error, "Pi attachment unreadable; path ref only");
-                continue;
-            }
-        };
-        let mime = if bytes.starts_with(b"\x89PNG") {
-            "image/png"
-        } else if bytes.starts_with(b"\xff\xd8\xff") {
-            "image/jpeg"
-        } else if bytes.starts_with(b"GIF8") {
-            "image/gif"
-        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-            "image/webp"
-        } else {
-            tracing::debug!(%path, "Pi attachment is not an inlinable image; path ref only");
-            continue;
-        };
-        // The file may have grown since its metadata was read.
-        if bytes.len() as u64 > each || bytes.len() as u64 > total - inlined {
-            tracing::debug!(%path, "Pi attachment over inline cap; path ref only");
-            continue;
-        }
-        inlined += bytes.len() as u64;
-        images.push(json!({"type":"image","data":base64::engine::general_purpose::STANDARD.encode(bytes),"mimeType":mime}));
     }
     Value::Array(images)
 }
@@ -1247,8 +1235,6 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             path.display().to_string()
         };
-        // 10 bytes each, 15 together: `big` is over its own cap, `third`
-        // over what is left of the total, `small` still fits.
         let paths = [
             png("first", 8),
             png("big", 12),
@@ -1268,5 +1254,45 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [8, 4]);
+    }
+
+    #[tokio::test]
+    async fn huge_and_non_regular_files_are_skipped_without_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("ok.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nbody").unwrap();
+
+        let huge = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+
+        let mut paths = vec![huge.display().to_string(), png.display().to_string()];
+        #[cfg(unix)]
+        {
+            let zero = dir.path().join("zero.png");
+            std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+            paths.push(zero.display().to_string());
+        }
+
+        let images = load_images(&paths).await;
+        let images = images.as_array().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0]["mimeType"], "image/png");
+    }
+}
+
+#[cfg(test)]
+mod zeron_mcp_only_tests {
+    use super::no_mcp_arg;
+
+    #[test]
+    fn no_mcp_only_where_pi_knows_it() {
+        let v = |s: &str| Some(semver::Version::parse(s).unwrap());
+        assert_eq!(no_mcp_arg(v("1.0.4")).as_deref(), Some("--no-mcp"));
+        assert_eq!(no_mcp_arg(v("1.2.0")).as_deref(), Some("--no-mcp"));
+        assert_eq!(no_mcp_arg(v("1.0.3")), None);
+        assert_eq!(no_mcp_arg(v("0.85.1")), None);
+        assert_eq!(no_mcp_arg(None), None);
     }
 }

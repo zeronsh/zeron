@@ -1,18 +1,11 @@
-//! glTF models for `s:model`: the default scene's meshes flattened to
-//! world-space triangles with their normals, texture coordinates, and PBR
-//! materials, plus the images those materials use.
-
 use std::sync::Arc;
 
 use crate::scene::{Material, TextureData, V3};
 
-/// A parsed model, ready to place into a scene.
 #[derive(Debug)]
 pub struct Model {
     pub(crate) triangles: Vec<Triangle>,
     pub(crate) materials: Vec<ModelMaterial>,
-    /// Encoded images (decoded, size-checked, only when drawn), indexed by
-    /// `ModelMaterial::texture`.
     pub(crate) images: Vec<TextureData>,
     pub(crate) bounds: (V3, V3),
 }
@@ -27,7 +20,6 @@ pub(crate) struct Triangle {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ModelMaterial {
-    /// sRGB `0xRRGGBB` and alpha.
     pub(crate) rgb: u32,
     pub(crate) alpha: f32,
     pub(crate) texture: Option<usize>,
@@ -35,10 +27,7 @@ pub(crate) struct ModelMaterial {
     pub(crate) double_sided: bool,
 }
 
-/// Most triangles one model may bring.
 const MAX_TRIANGLES: usize = 400_000;
-/// Most node visits while walking the scene (instancing can repeat nodes;
-/// a malformed file can loop).
 const MAX_NODE_VISITS: usize = 100_000;
 
 fn to_srgb(c: f32) -> f32 {
@@ -58,7 +47,6 @@ fn rgb_of(linear: [f32; 3]) -> u32 {
 type Mat4 = [[f32; 4]; 4];
 
 fn multiply(a: &Mat4, b: &Mat4) -> Mat4 {
-    // Column-major, as glTF stores them: (a * b)[col][row].
     let mut out = [[0.0; 4]; 4];
     for (col, out_col) in out.iter_mut().enumerate() {
         for (row, value) in out_col.iter_mut().enumerate() {
@@ -76,8 +64,6 @@ fn transform_point(m: &Mat4, p: [f32; 3]) -> V3 {
     ]
 }
 
-/// Normals transform by the matrix's linear part; uniform scales are by far
-/// the common case, and the shading normal is renormalized anyway.
 fn transform_normal(m: &Mat4, n: [f32; 3]) -> V3 {
     let v = [
         m[0][0] * n[0] + m[1][0] * n[1] + m[2][0] * n[2],
@@ -89,11 +75,7 @@ fn transform_normal(m: &Mat4, n: [f32; 3]) -> V3 {
 }
 
 impl Model {
-    /// Parse a `.glb` or self-contained `.gltf` (buffers and images embedded
-    /// or as data URIs; no external files).
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        // The glTF reader asserts on some malformed files rather than
-        // erroring; a model is untrusted, so that's an error here too.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             Self::parse_unguarded(bytes)
         }))
@@ -104,10 +86,7 @@ impl Model {
         let unusable = |e: gltf::Error| format!("not a usable glTF model: {e}");
         let gltf = gltf::Gltf::from_slice(bytes).map_err(unusable)?;
         let document = gltf.document;
-        // No base path: external files are refused, only embedded data loads.
         let buffers = gltf::import_buffers(&document, None, gltf.blob).map_err(unusable)?;
-        // Images stay encoded: the renderer decodes them with the same size
-        // limits as image assets (a small file can declare a huge image).
         let images = document
             .images()
             .map(|image| {
@@ -141,7 +120,6 @@ impl Model {
                 let strength = m.emissive_strength().unwrap_or(1.0);
                 let glow = emissive.iter().copied().fold(0.0f32, f32::max) * strength;
                 let mut rgb = rgb_of([base[0], base[1], base[2]]);
-                // An emitter whose base is dark shines its emissive color.
                 if glow > 0.0 && base[0].max(base[1]).max(base[2]) < 0.05 {
                     rgb = rgb_of(emissive);
                 }
@@ -149,8 +127,6 @@ impl Model {
                     .transmission()
                     .map(|t| t.transmission_factor())
                     .unwrap_or(0.0);
-                // OPAQUE ignores alpha, and MASK cuts rather than blends:
-                // only BLEND materials are see-through.
                 let alpha = match m.alpha_mode() {
                     gltf::material::AlphaMode::Blend => base[3],
                     gltf::material::AlphaMode::Opaque | gltf::material::AlphaMode::Mask => 1.0,
@@ -173,7 +149,6 @@ impl Model {
                 }
             })
             .chain(std::iter::once(ModelMaterial {
-                // Primitives without a material.
                 rgb: 0xcccccc,
                 alpha: 1.0,
                 texture: None,
@@ -213,7 +188,6 @@ impl Model {
                     if primitive.mode() != gltf::mesh::Mode::Triangles {
                         continue;
                     }
-                    // Only read attributes of the shape their meaning needs.
                     use gltf::accessor::{DataType, Dimensions};
                     use gltf::mesh::Semantic;
                     let shaped =
@@ -243,7 +217,6 @@ impl Model {
                     };
                     let positions: Vec<V3> =
                         positions.map(|p| transform_point(&world, p)).collect();
-                    // Attributes must cover every vertex; a short one is dropped.
                     let normals: Option<Vec<V3>> = normals_ok
                         .then(|| reader.read_normals())
                         .flatten()
@@ -297,7 +270,6 @@ impl Model {
     }
 }
 
-/// An `Arc`'d model for the scene's cache.
 pub(crate) fn parse_shared(bytes: &[u8]) -> Result<Arc<Model>, String> {
     Model::parse(bytes).map(Arc::new)
 }
@@ -306,8 +278,6 @@ pub(crate) fn parse_shared(bytes: &[u8]) -> Result<Arc<Model>, String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A binary glTF of one red, double-sided triangle under a node that
-    /// moves it up by 2 and doubles it.
     pub(crate) fn triangle_glb() -> Vec<u8> {
         let positions: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let bin: Vec<u8> = positions.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -324,7 +294,6 @@ pub(crate) mod tests {
         glb(&json, &bin)
     }
 
-    /// A binary glTF of `json` over `bin`.
     fn glb(json: &str, bin: &[u8]) -> Vec<u8> {
         let mut json = json.as_bytes().to_vec();
         while !json.len().is_multiple_of(4) {
@@ -344,7 +313,6 @@ pub(crate) mod tests {
         glb
     }
 
-    /// One triangle (3 positions, then `extra` bytes) and `rest` of the JSON.
     fn triangle_with(extra: &[u8], rest: &str) -> Vec<u8> {
         let positions: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let mut bin: Vec<u8> = positions.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -373,7 +341,6 @@ pub(crate) mod tests {
 
     #[test]
     fn attributes_shorter_than_the_positions_are_dropped() {
-        // POSITION has 3 vertices, NORMAL only 1.
         let normal: Vec<u8> = [0.0f32, 0.0, 1.0]
             .iter()
             .flat_map(|f| f.to_le_bytes())
@@ -392,7 +359,6 @@ pub(crate) mod tests {
 
     #[test]
     fn attributes_of_the_wrong_shape_are_skipped_not_read() {
-        // TEXCOORD_0 pointing at the VEC3 positions (the glTF reader asserts).
         let model = Model::parse(&triangle_with(
             &[],
             r#""nodes":[{"mesh":0}],
@@ -406,7 +372,6 @@ pub(crate) mod tests {
 
     #[test]
     fn embedded_images_stay_encoded_and_are_size_checked_when_drawn() {
-        // A tiny PNG declaring an image wider than any texture may be.
         let mut png = Vec::new();
         ::image::RgbaImage::new(20_000, 1)
             .write_to(

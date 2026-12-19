@@ -1,23 +1,8 @@
--- The shared machinery of every language's highlighter: the colours, span
--- building, and the lexer for C-like code driven by a language's table of
--- rules (its comments, strings, words and quirks). Languages with a shape
--- of their own (markup, shell, data) build on the helpers here.
---
--- A highlighter takes a line and what the line before left open, and
--- returns the line's spans (`{ from, to, color }`, bytes from 1) and what it
--- leaves the next line. What a line leaves is 0 (nothing open) or a short
--- string naming the open thing exactly (`"c2"`: a block comment two deep;
--- `"R]==]"`: a raw string waiting for `]==]`), so two lines leaving the
--- same thing compare equal and the editor stops re-colouring as soon as an
--- edit's effect settles.
-
 local M = {}
 
 export type Span = { any }
 export type Highlighter = (line: string, state: any) -> ({ Span }, any)
 
--- Every colour a highlighter gives: theme tokens, so each theme colours them
--- its own way (tokens.luau declares them; the themes pick palette hues).
 local C = {
 	text = "$zeron.syntax.text",
 	keyword = "$zeron.syntax.keyword",
@@ -52,7 +37,6 @@ M.C = C
 
 local byte, find, sub, lower = string.byte, string.find, string.sub, string.lower
 
--- A set from words separated by spaces.
 function M.set(words: string): { [string]: boolean }
 	local out = {}
 	for word in string.gmatch(words, "%S+") do
@@ -62,8 +46,6 @@ function M.set(words: string): { [string]: boolean }
 end
 local EMPTY: { [string]: boolean } = {}
 
--- Adds a span, folding it into the last when they touch in the same colour,
--- so a run of operators or a string with no escapes is one span.
 local function push(out: { Span }, a: number, b: number, color: string)
 	if b < a then
 		return
@@ -79,8 +61,6 @@ local function push(out: { Span }, a: number, b: number, color: string)
 end
 M.push = push
 
--- Adds another highlighter's spans for the part of a line from `at`
--- (embedded code: a script in HTML, a fenced block in markdown).
 function M.embed(out: { Span }, spans: { Span }, at: number)
 	local shift = at - 1
 	for _, s in spans do
@@ -88,7 +68,6 @@ function M.embed(out: { Span }, spans: { Span }, at: number)
 	end
 end
 
--- Embedded states inside a state string: 0 is written "0".
 function M.encode(state: any): string
 	return if state == 0 or state == nil then "0" else tostring(state)
 end
@@ -109,7 +88,6 @@ end
 M.is_digit = is_digit
 M.is_alpha = is_alpha
 
--- Operators and punctuation by byte.
 local OPERATOR: { [number]: boolean } = {}
 for _, b in { string.byte("+-*/%=<>!&|^~?:", 1, -1) } do
 	OPERATOR[b] = true
@@ -121,7 +99,23 @@ end
 M.OPERATOR = OPERATOR
 M.PUNCT = PUNCT
 
--- An escape in a string from `i` (its backslash): where it ends.
+local function utf8_char_end(s: string, i: number): number
+	local n = #s
+	if i >= n then
+		return n
+	end
+	local e = i
+	while e < n do
+		local b = byte(s, e + 1)
+		if not b or bit32.band(b, 0xC0) ~= 0x80 then
+			break
+		end
+		e += 1
+	end
+	return e
+end
+M.char_end = utf8_char_end
+
 local function escape_end(line: string, i: number): number
 	local _, e = find(line, "^\\u%{%x+%}", i)
 	if e then
@@ -143,12 +137,13 @@ local function escape_end(line: string, i: number): number
 	if e then
 		return e
 	end
-	return math.min(i + 1, #line)
+	if i >= #line then
+		return #line
+	end
+	return utf8_char_end(line, i + 1)
 end
 M.escape_end = escape_end
 
--- A number from `i`: where it ends (0x1F, 0b1010, 1_000, 3.14e-2, 10u32,
--- 2.5f), or nil. A `..` after digits (a range) is not a fraction.
 local function number_end(line: string, i: number): number?
 	local _, e = find(line, "^0[xX][%x_]+", i)
 	if e then
@@ -193,7 +188,6 @@ local function number_end(line: string, i: number): number?
 end
 M.number_end = number_end
 
--- Zig's arbitrary-width integer types: i0..i65535 and u0..u65535 (no leading zero).
 local function is_zig_int(w: string): boolean
 	local len = #w
 	if len < 2 or len > 6 then
@@ -220,7 +214,6 @@ local function is_zig_int(w: string): boolean
 	return n ~= nil and n <= 65535
 end
 
--- Keywords after `name ::` that declare a type in Odin.
 local ODIN_TYPE_DECLS: { [string]: boolean } = {
 	struct = true,
 	enum = true,
@@ -230,40 +223,6 @@ local ODIN_TYPE_DECLS: { [string]: boolean } = {
 	distinct = true,
 }
 
--- The lexer for C-like languages. `spec` names the language's rules:
---   line        line comment openers ({ "//" })
---   block       a block comment's { open, close }; `nest` if they nest
---   strings     string kinds, longest opener first: { open, close?, escape?
---               (true unless false), multi? (runs past a line's end),
---               interp? ("${", "{", "\\(", "$", "#{": code inside), raw? }
---   prefixes    words that make the quote after them a string variant
---               ("r": no escapes, "f": `{}` interpolation, as Python's)
---   keywords, types, constants, variables (self, this)    word sets
---   defs        keywords naming a function next (fn, def, func)
---   decls       keywords naming a type next (struct, class, enum)
---   fold        words match whatever their case (SQL)
---   ident       the identifier pattern
---   caps_type   a Capitalised word is a type; ALL_CAPS is a constant
---   chars       `'x'` is a character ('a, a Rust lifetime, if `lifetimes`)
---   macros      `name!` is a macro (Rust)
---   attributes  `#[...]` is an attribute (Rust)
---   decorators  `@name` is an attribute (Python, Swift, Kotlin, TS, WGSL, Odin)
---   preprocessor  `#word` starting a line is a directive (C, C#)
---   directives  `#word` anywhere on a line is a directive (Odin)
---   odin_attrs  `@(...)` is an attribute (Odin)
---   odin_decls  `name :: proc` / `struct` / `enum` / `union` / `bit_field` / `bit_set` / `distinct` (Odin)
---   zig_multiline  `\\...` to end of line is a multiline string (Zig)
---   zig_builtins   `@builtin` is a macro; `@"..."` is an escaped identifier (Zig)
---   zig_int_types  `i0`..`i65535` and `u0`..`u65535` are integer types (Zig)
---   long        Lua's long brackets: `[[...]]` strings, `--[[...]]` comments
---   rust_raw    Rust's `r#"..."#` (and `b`, `br`, `c` before a quote)
---   cpp_raw     C++'s `R"x(...)x"`
---   format      `{}` in strings is a placeholder (Rust's format strings)
---   regex       `/.../flags` where a value can't end (JavaScript)
---   jsx         `<Tag attr={...}>children</Tag>` (JSX, TSX)
---   key         a string or word before this (":" in JSON, "=" in TOML) is a key
---   headers     `[table]` starting a line is a heading (TOML, INI)
---   number      a pattern for numbers instead of the usual (TOML's dates)
 function M.code(spec: { [string]: any }): Highlighter
 	local keywords = spec.keywords or EMPTY
 	local types = spec.types or EMPTY
@@ -289,8 +248,6 @@ function M.code(spec: { [string]: any }): Highlighter
 	local odin_attrs = spec.odin_attrs == true
 	local odin_decls = spec.odin_decls == true
 
-	-- What can start something other than a plain word or symbol, so most
-	-- bytes skip every check below.
 	local starts: { [number]: boolean } = {}
 	for _, open in line_comments do
 		starts[byte(open)] = true
@@ -309,7 +266,6 @@ function M.code(spec: { [string]: any }): Highlighter
 		starts[BACKSLASH] = true
 	end
 
-	-- A kind made a variant by a prefix (`r"..."`, `f'...'`), made once.
 	local variants: { [string]: { [string]: any } } = {}
 	local function kind_of(base: number, flags: string): { [string]: any }
 		if flags == "" then
@@ -334,8 +290,6 @@ function M.code(spec: { [string]: any }): Highlighter
 	local scan: (line: string, i: number, out: { Span }, stop: number?, depth: number?) -> (number?, any, number)
 	local jsx: (line: string, j: number, out: { Span }, mode: string, depth: number, braces: number) -> (number?, any)
 
-	-- A string's body from `j` (past its opener): where it ends, or nil and
-	-- what the line leaves.
 	local function str(line: string, j: number, out: { Span }, base: number, flags: string): (number?, any)
 		local k = kind_of(base, flags)
 		local close: string = k.close
@@ -351,7 +305,6 @@ function M.code(spec: { [string]: any }): Highlighter
 			if b == BACKSLASH and esc and not (interp and b == i1 and sub(line, j, j + #interp - 1) == interp) then
 				push(out, from, j - 1, C.string)
 				if j == n then
-					-- A backslash ending the line runs the string on.
 					push(out, j, j, C.escape)
 					return nil, "s" .. base .. flags
 				end
@@ -365,7 +318,6 @@ function M.code(spec: { [string]: any }): Highlighter
 			elseif interp and b == i1 and sub(line, j, j + #interp - 1) == interp then
 				local after = j + #interp
 				if interp == "{" and byte(line, after) == LBRACE then
-					-- `{{` in an f-string is a brace.
 					push(out, from, j - 1, C.string)
 					push(out, j, after, C.escape)
 					j = after + 1
@@ -426,7 +378,6 @@ function M.code(spec: { [string]: any }): Highlighter
 		return nil, 0
 	end
 
-	-- A raw string or comment from `j`, waiting for `close`.
 	local function raw(line: string, j: number, out: { Span }, close: string, color: string, tag: string): (number?, any)
 		local _, e = find(line, close, j, true)
 		if e then
@@ -437,7 +388,6 @@ function M.code(spec: { [string]: any }): Highlighter
 		return nil, tag .. close
 	end
 
-	-- A nesting block comment from `j`, `depth` deep.
 	local function nested(line: string, j: number, out: { Span }, depth: number, start: number?): (number?, any)
 		local open, close = block[1], block[2]
 		local from = start or j
@@ -447,7 +397,6 @@ function M.code(spec: { [string]: any }): Highlighter
 			if not b then
 				push(out, from, #line, C.comment)
 				if a then
-					-- Openers after the last closer still deepen it.
 					local k = a
 					while k do
 						depth += 1
@@ -480,8 +429,6 @@ function M.code(spec: { [string]: any }): Highlighter
 			and byte(line, at + #key_suffix) ~= byte(key_suffix)
 	end
 
-	-- A regex literal from `i` (its slash): where it ends, or nil if it
-	-- isn't one (a division after all).
 	local function regex_end(line: string, i: number): number?
 		local j = i + 1
 		local class = false
@@ -489,7 +436,7 @@ function M.code(spec: { [string]: any }): Highlighter
 		while j <= n do
 			local b = byte(line, j)
 			if b == BACKSLASH then
-				j += 2
+				j = utf8_char_end(line, j + 1) + 1
 			elseif b == LBRACK then
 				class = true
 				j += 1
@@ -509,18 +456,11 @@ function M.code(spec: { [string]: any }): Highlighter
 		return nil
 	end
 
-	-- The code of a line from `i`. With `stop` (a closing brace or paren),
-	-- returns at the first unmatched one: the end of an interpolation or a
-	-- JSX expression. Returns where it stopped (or nil at the line's end),
-	-- what the line leaves, and how many braces are open.
 	function scan(line: string, i: number, out: { Span }, stop: number?, depth: number?): (number?, any, number)
 		local n = #line
 		local open = depth or 0
 		local opener = if stop == RPAREN then LPAREN else LBRACE
-		-- Whether the last thing could end a value: a slash after one is a
-		-- division, a `<` a comparison; elsewhere a regex or a tag.
 		local value = false
-		-- The keyword before (`fn`, `struct`): names the next word.
 		local naming: string? = nil
 		local first = (select(2, find(line, "^%s*")) :: number) + 1
 		while i <= n do
@@ -573,8 +513,6 @@ function M.code(spec: { [string]: any }): Highlighter
 					if b == byte(k.open) and sub(line, i, i + #k.open - 1) == k.open then
 						local p, st
 						if key_suffix then
-							-- A key ("name": in JSON): its whole string in the
-							-- key's colour.
 							local body: { Span } = {}
 							p, st = str(line, i + #k.open, body, base, "")
 							if p and is_key(line, p - 1) then
@@ -637,7 +575,6 @@ function M.code(spec: { [string]: any }): Highlighter
 			if s and e then
 				local w = sub(line, s, e)
 				local after = byte(line, e + 1)
-				-- A prefixed string: r"...", f'...', b"...".
 				if (after == QUOTE or after == APOS) and (prefixes[w] or prefixes[lower(w)]) then
 					for base, k in kinds do
 						if sub(line, e + 1, e + #k.open) == k.open then
@@ -661,7 +598,6 @@ function M.code(spec: { [string]: any }): Highlighter
 					local _, q, hashes = find(line, '^(#*)"', e + 1)
 					if q and hashes and (hashes == "" or (w ~= "b" and w ~= "c")) then
 						if w == "b" or w == "c" then
-							-- b"..." is an ordinary string with escapes.
 							push(out, s, q, C.string)
 							local p, st = str(line, q + 1, out, 1, "")
 							if not p then
@@ -698,7 +634,6 @@ function M.code(spec: { [string]: any }): Highlighter
 				local member = prev == DOT and byte(line, s - 2) ~= DOT
 				local color: string? = nil
 				local _, paren = find(line, "^%s*%(", e + 1)
-				-- `function M.name`, `fun String.ext`: the name is after the dot.
 				local qualified = naming and (after == DOT or (spec.long and after == COLON))
 				if member then
 					color = if paren then C["function"] else C.property
@@ -744,8 +679,6 @@ function M.code(spec: { [string]: any }): Highlighter
 					end
 				end
 				if color then
-					-- The solver leaves the refinement of this branch-assigned local
-					-- unsimplified (`(string?) & ~(false?)`); the check above proves it.
 					push(out, s, e, color :: string)
 				end
 				if not qualified then
@@ -784,7 +717,6 @@ function M.code(spec: { [string]: any }): Highlighter
 			end
 			if b == HASH then
 				if spec.attributes and (byte(line, i + 1) == LBRACK or sub(line, i + 1, i + 2) == "![") then
-					-- To its matching bracket.
 					local level, j = 0, i + 1
 					while j <= n do
 						local c = byte(line, j)
@@ -834,7 +766,7 @@ function M.code(spec: { [string]: any }): Highlighter
 						while j <= n do
 							local c = byte(line, j)
 							if c == BACKSLASH then
-								j += 2
+								j = utf8_char_end(line, j + 1) + 1
 							elseif c == QUOTE then
 								break
 							else
@@ -879,7 +811,7 @@ function M.code(spec: { [string]: any }): Highlighter
 							while j <= n do
 								local sc = byte(line, j)
 								if sc == BACKSLASH then
-									j += 2
+									j = utf8_char_end(line, j + 1) + 1
 								elseif sc == QUOTE then
 									break
 								else
@@ -954,17 +886,11 @@ function M.code(spec: { [string]: any }): Highlighter
 		return nil, 0, open
 	end
 
-	-- JSX: an element's tag and attributes, its children, and code in braces
-	-- in either. `depth` counts the elements open around; reaching 0 again
-	-- hands the line back to the code. States: "J<depth>" inside a tag,
-	-- "X<depth>" in children, "j<depth>:<braces>" and "x<depth>:<braces>" in
-	-- an attribute's or a child's braces.
 	function jsx(line: string, j: number, out: { Span }, mode: string, depth: number, braces: number): (number?, any)
 		local n = #line
 		local closing = false
 		while true do
 			if mode == "tag" then
-				-- `j` is at a `<`.
 				closing = byte(line, j + 1) == SLASH
 				local p = if closing then j + 1 else j
 				push(out, j, p, C.punctuation)
@@ -1044,7 +970,6 @@ function M.code(spec: { [string]: any }): Highlighter
 		end
 	end
 
-	-- A line, picking up what the line before left open.
 	return function(line: string, state: any): ({ Span }, any)
 		local out: { Span } = {}
 		local i = 1

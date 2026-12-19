@@ -1,10 +1,4 @@
 ---
-// The message box of a new chat with its "Work in" picker open on the list
-// of machines, in HTML: the composer's foot, its chips, and the two menus
-// that hang from the place chip, laid out to the point as the app lays
-// them (the numbers are those of the canvas drawing the earlier landing
-// page checked against the app: zeron/landing-newchat-hero,
-// public/hero/chrome.js `drawOver` and `drawPopups`). Not diffed again here.
 import api from "../../../tools/recreate/reference/artwork/api.svg?raw";
 import AgentMark from "../ui/AgentMark.astro";
 import Icon from "../ui/Icon.astro";
@@ -29,7 +23,6 @@ const label = "Zeron's message box with its Work in menu open: the machine, proj
 ---
 
 <Stage width={700} height={372} label={label} class={Astro.props.class}>
-  <!-- The composer's foot: the pill's last row, and the tray with its chips. -->
   <div class="tray" style="left:20px;top:24px;width:660px;height:76px"></div>
   <div class="pill" style="left:20px;top:-56px;width:660px;height:120px"></div>
   <span class="round attach" style="left:32px;top:24px"><Icon name="plus" size={18} /></span>
@@ -70,7 +63,6 @@ const label = "Zeron's message box with its Work in menu open: the machine, proj
         </div>
       ))
     }
-    <!-- Mac mini, offline: the whole row at 0.45, its two lines, the warning. -->
     <span class="glyph away" style="left:14px;top:111px"><Icon name="monitor" /></span>
     <span class="away-name" style="left:39px;top:110px">Mac mini</span>
     <span class="away-note" style="left:39px;top:130px">Offline · last seen 3 h ago</span>

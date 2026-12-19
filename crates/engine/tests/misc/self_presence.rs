@@ -1,11 +1,3 @@
-//! 2026-11-11 03:55, work-laptop: every socket reset at once. The registry
-//! room rejoined and the heartbeat kept going, but the Mac's own
-//! `lastSeenAt` (what list_devices and the app show for this device) froze
-//! at the rejoin instant: the room never echoes a device's beat back to the
-//! socket that sent it, so the self entry only ever came from a hello. The
-//! mock room now behaves as the DO does (no echo), and can drop every
-//! socket at once.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,8 +33,6 @@ fn assemble(dir: &std::path::Path, device_id: &str) -> EngineCore {
         .expect("engine assembles")
 }
 
-/// The client: after every socket drops, peers see a fresh beat without the
-/// host's next tick, and the sender's own view of its beat moves too.
 #[tokio::test]
 async fn presence_resumes_after_every_socket_drops_at_once() {
     let server = MockRegistryServer::start().await;
@@ -55,7 +45,6 @@ async fn presence_resumes_after_every_socket_drops_at_once() {
     a.set_presence(1_000);
     wait_for(|| b.presence().get("dev-a") == Some(&1_000), "b to hear a").await;
     wait_for(|| a.own_presence() == Some(1_000), "a's own beat").await;
-    // The room never sends a device its own beat.
     assert_eq!(a.presence().get("dev-a"), None);
 
     let before = now_ms();
@@ -82,7 +71,6 @@ async fn presence_resumes_after_every_socket_drops_at_once() {
     )
     .await;
 
-    // The steady heartbeat keeps moving the self view afterwards.
     let later = now_ms() + 60_000;
     a.set_presence(later);
     wait_for(|| a.own_presence() == Some(later), "a's next beat").await;
@@ -100,9 +88,6 @@ async fn rejoined(events: &mut tokio::sync::broadcast::Receiver<RegistryEvent>) 
     .expect("dropped and rejoined");
 }
 
-/// The phone stops beating in the background on purpose (each beat wakes
-/// the radio). A rejoin after a network change must not beat for it and
-/// show it online; a host still beating does beat at once on its rejoin.
 #[tokio::test]
 async fn a_client_that_stopped_beating_stays_quiet_after_a_rejoin() {
     let server = MockRegistryServer::start().await;
@@ -124,7 +109,6 @@ async fn a_client_that_stopped_beating_stays_quiet_after_a_rejoin() {
         "both first beats",
     )
     .await;
-    // The phone goes to the background: no beat for longer than its window.
     tokio::time::sleep(Duration::from_millis(600)).await;
 
     let before = now_ms();
@@ -137,7 +121,6 @@ async fn a_client_that_stopped_beating_stays_quiet_after_a_rejoin() {
         "the laptop's rejoin beat",
     )
     .await;
-    // Time for a rejoin beat from the phone, were one coming.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(server.presence_of("dev-phone"), Some(1_000), "the backgrounded phone stays quiet");
     assert_eq!(phone.own_presence(), Some(1_000));
@@ -145,8 +128,6 @@ async fn a_client_that_stopped_beating_stays_quiet_after_a_rejoin() {
     laptop.shutdown().await;
 }
 
-/// The engine: its own device row's `lastSeenAt` moves past the drop, here
-/// and on its peer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn own_last_seen_moves_after_every_socket_drops() {
     let dir_a = tempfile::tempdir().unwrap();

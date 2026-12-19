@@ -1,17 +1,3 @@
-//! A viewer that answers terminal queries itself (zgx's terminal, through
-//! `zeron-zgx terminal-bridge`) writes each answer as its own WriteTerminal
-//! call, in the order the program asked. The program must read them in that
-//! order: termenv (gh, glamour, lipgloss) asks for the background (OSC 11)
-//! and then the cursor (CSI 6n), and takes a cursor report first as "no
-//! OSC 11": it stops reading, and the colour answer that follows is read as
-//! typed keys (gh's prompt: "unexpected escape sequence from terminal:
-//! ['\x1b' ']']", and `;22R` left in the shell).
-//!
-//! Over the engine's own RPC dispatch (the memory transport is the same loop
-//! as the WebSocket's), a program in the PTY asks as termenv does, a viewer
-//! answers as Ghostty does (two writes, back to back, the moment it sees the
-//! query), and the program records which answer came first and how long each
-//! took. (A Perl script, as Perl is on every Unix runner.)
 #![cfg(unix)]
 
 use std::sync::Arc;
@@ -28,8 +14,6 @@ const QUERY: &[u8] = b"\x1b]11;?\x1b\\\x1b[6n";
 const COLOR: &[u8] = b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\";
 const CURSOR: &[u8] = b"\x1b[22;50R";
 
-/// termenv's query, `ROUNDS` times: each answer read a byte at a time, the
-/// first required to be the colour's (as `termStatusReport`), each timed.
 const PROBE: &str = r#"
 use strict;
 use warnings;
@@ -113,7 +97,6 @@ async fn a_self_answering_viewer_s_answers_reach_the_program_in_order() {
         .terminals
         .open_with_shell(&tmp.path().to_string_lossy(), 80, 24, Some("/bin/sh"))
         .expect("open sh");
-    // Closed however the test ends: its reader would keep the test running.
     struct Close<'a>(&'a zeron_engine::Terminals, String);
     impl Drop for Close<'_> {
         fn drop(&mut self) {
@@ -122,7 +105,6 @@ async fn a_self_answering_viewer_s_answers_reach_the_program_in_order() {
     }
     let _close = Close(&core.terminals, session.id.clone());
 
-    // The bridge's connection: raw frames, as it sends them.
     let (to_server, server_in) = tokio::sync::mpsc::channel::<String>(1024);
     let (server_out, mut from_server) = tokio::sync::mpsc::channel::<String>(1024);
     tokio::spawn(zeron_rpc::serve_connection(
@@ -154,7 +136,6 @@ async fn a_self_answering_viewer_s_answers_reach_the_program_in_order() {
         .await
         .unwrap();
 
-    // The viewer: each query answered as it's seen, as two writes.
     let mut output: Vec<u8> = Vec::new();
     let mut scanned = 0usize;
     let deadline = Instant::now() + Duration::from_secs(120);

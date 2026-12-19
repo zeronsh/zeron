@@ -1,8 +1,4 @@
 ---
-// A reply with a visual, as a session's transcript draws it, in HTML: the
-// same paragraph, title, legend and grouped bar chart, to the point, that
-// public/hero/chrome.js `drawReply` draws (and tools/native checked against
-// the app). The chart's labels are the system's face, as in the app.
 import Stage from "./Stage.astro";
 
 const SERIES = [
@@ -13,7 +9,6 @@ const SERIES = [
 const MONTHS = ["Jun", "Jul", "Aug", "Sep", "Oct", "Nov"];
 const lines = ["Compile is still the biggest share, but it has dropped since August,", "when the workspace was split. Here are the last six months, by", "step:"];
 
-// The column's left, the title's top, the visual's width (the app's numbers).
 const X = 24, Y = 108, CW = 464;
 const top = Y + 72, left = X + 32.93, pw = CW - 32.93 - 6, ph = 120;
 const vy = (v: number) => top + ph - (v / 60) * ph;

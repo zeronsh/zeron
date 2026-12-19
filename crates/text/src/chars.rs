@@ -1,12 +1,8 @@
-//! Character classes the analysis and measurement passes care about.
-
 use unicode_bidi::{BidiClass, bidi_class};
 
 pub(crate) const SOFT_HYPHEN: char = '\u{AD}';
 pub(crate) const OBJECT_REPLACEMENT: char = '\u{FFFC}';
 
-/// Characters that end a line unconditionally (UAX #14 BK/CR/LF/NL) once CR and FF have been
-/// normalized to `\n`.
 #[inline]
 pub(crate) fn is_hard_break(c: char) -> bool {
     matches!(
@@ -15,8 +11,6 @@ pub(crate) fn is_hard_break(c: char) -> bool {
     )
 }
 
-/// Default_Ignorable_Code_Point (DerivedCoreProperties). Shapers render these invisibly even when
-/// the face has no glyph, so they must not force a fallback measurement.
 #[inline]
 pub(crate) fn is_default_ignorable(c: char) -> bool {
     let u = c as u32;
@@ -42,19 +36,13 @@ pub(crate) fn is_default_ignorable(c: char) -> bool {
     )
 }
 
-/// Characters that force emoji presentation / keycaps. A face may carry a text glyph for the base
-/// (`↩`, `1`), but the platform renders these sequences with the emoji font, so the whole piece
-/// has to go through the fallback measurer.
 #[inline]
 pub(crate) fn forces_emoji(c: char) -> bool {
     matches!(c, '\u{FE0F}' | '\u{20E3}')
 }
 
-/// Strong right-to-left (bidi class R or AL).
 #[inline]
 pub(crate) fn is_strong_rtl(c: char) -> bool {
-    // Every R/AL code point lives in these blocks (Hebrew..NKo..Arabic Extended, RLM,
-    // presentation forms, the SMP RTL blocks); skip the table search for everything else.
     matches!(
         c as u32,
         0x0590..=0x08FF | 0x200F | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE | 0x10800..=0x10FFF

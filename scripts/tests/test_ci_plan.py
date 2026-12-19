@@ -1,5 +1,3 @@
-"""scripts/ci/plan.py: which suites a change selects, and the runners they reserve."""
-
 import json
 import pathlib
 import sys
@@ -75,7 +73,7 @@ class PlanTests(unittest.TestCase):
     def test_mobile_core_selects_ios_and_android(self):
         suites = plan.plan(files("crates/sync/src/lib.rs", patch="+let x = 1;"), "fast")
         self.assertTrue(suites["ios"])
-        self.assertFalse(suites["android"])  # the same Rust as the Linux suites test
+        self.assertFalse(suites["android"])
         self.assertFalse(suites["windows"])
         self.assertTrue(plan.plan(files("crates/mobile/src/lib.rs", patch="+let x = 1;"), "fast")["android"])
         self.assertTrue(plan.plan(files("crates/sync/src/lib.rs", patch="+x"), "full")["android"])
@@ -102,13 +100,11 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(selected(plan.plan(files("apps/zgx/plugins-sdk/zeron.luau"), "fast", zgx=zgx)), {"zgx"})
         self.assertIn("zgx", selected(plan.plan(files("crates/engine/src/plugins/mod.rs"), "fast", zgx=zgx)))
         self.assertNotIn("zgx", selected(plan.plan(files("crates/mobile/src/lib.rs"), "fast", zgx=zgx)))
-        # Without the workspace's closure: the static list.
         self.assertIn("zgx", selected(plan.plan(files("crates/visual/src/lib.rs"), "fast")))
 
     def test_edge_and_installer(self):
         self.assertEqual(selected(plan.plan(files("edge/src/coordinator.ts"), "fast")), {"edge"})
         self.assertEqual(selected(plan.plan(files("edge/src/install.sh"), "fast")), {"edge", "installer"})
-        # The macOS suite no longer runs the edge's preview server (that was the old app's fixture).
         self.assertFalse(plan.plan(files("edge/package-lock.json"), "full")["macos"])
 
     def test_version_bumps_select_nothing(self):
@@ -136,17 +132,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(full_flags, {})
 
     def test_optional_steps_for_their_own_files(self):
-        # No suite has optional steps at present: the mechanism, with made-up ones.
         self.addCleanup(setattr, plan, "FLAG_PATHS", plan.FLAG_PATHS)
         self.addCleanup(setattr, plan, "NIGHTLY_FLAGS", plan.NIGHTLY_FLAGS)
         plan.FLAG_PATHS = {("core", "slow"): ["crates/preview/**"], ("macos", "extra"): ["crates/text/**"]}
         plan.NIGHTLY_FLAGS = (("core", "slow"),)
         own = files("crates/preview/src/view.rs", patch='+let a = 1;')
-        self.assertEqual(plan.gated(own, "fast", plan.plan(own, "fast"))[1], {})  # "slow" runs nightly
+        self.assertEqual(plan.gated(own, "fast", plan.plan(own, "fast"))[1], {})
         self.assertEqual(plan.gated(own, "fast", plan.plan(own, "fast"), nightly=True)[1], {"core": ["slow"]})
         other = files("crates/mcp/src/server.rs", patch='+let a = 1;')
         self.assertEqual(plan.gated(other, "fast", plan.plan(other, "fast"), nightly=True)[1], {})
-        # The full tier turns on every one of a selected suite's (nightly ones only nightly).
         self.assertEqual(plan.gated(other, "full", plan.plan(other, "full"))[1], {"macos": ["extra"]})
         nightly = plan.gated(other, "full", plan.plan(other, "full", nightly=True), nightly=True)
         self.assertEqual(nightly[1], {"core": ["slow"], "macos": ["extra"]})
@@ -154,24 +148,20 @@ class PlanTests(unittest.TestCase):
     def test_reservation(self):
         suites = plan.plan(files("Cargo.lock"), "full", nightly=True)
         counts = plan.reservation(plan.jobs_to_run(suites), "pull_request", "refs/pull/1/merge")
-        # result + core + cursor + voice + ios-core + apk + zgx-linux; voice runtime + windows x2;
-        # native + ios-tests + zgx-macos
         self.assertEqual(counts, {"linux": 7, "windows": 3, "macos": 3})
         main = plan.reservation(plan.jobs_to_run(suites), "push", "refs/heads/main")
-        self.assertEqual(main["linux"], 8)  # + android publish
+        self.assertEqual(main["linux"], 8)
         self.assertEqual(plan.format_reservation(counts), "linux=7 windows=3 macos=3")
         daytime = plan.reservation(plan.jobs_to_run(plan.plan(files("Cargo.lock"), "full")), "push",
                                    "refs/heads/main")
-        self.assertEqual(daytime, {"linux": 7, "windows": 2, "macos": 3})  # no voice
+        self.assertEqual(daytime, {"linux": 7, "windows": 2, "macos": 3})
         self.assertEqual(plan.reservation(plan.jobs_to_run({s: False for s in plan.SUITE_JOBS}), "push",
                                           "refs/heads/main"),
                          {"linux": 1, "windows": 0, "macos": 0})
 
 
 class WorkflowConsistencyTests(unittest.TestCase):
-    """SUITE_JOBS must match the jobs the reusable workflows start."""
 
-    # suite -> (workflow, jobs of that workflow the suite turns on)
     SUITES = {
         "core": ("ui-tests.yml", ["core-tests"]),
         "cursor": ("cursor-compatibility.yml", ["cursor-compatibility"]),
@@ -186,7 +176,6 @@ class WorkflowConsistencyTests(unittest.TestCase):
     }
 
     def test_job_runners_match(self):
-        """Each suite's jobs and runners, and the name each records its pass under."""
         try:
             import yaml
         except ImportError:

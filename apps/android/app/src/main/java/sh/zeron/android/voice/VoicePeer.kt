@@ -31,18 +31,6 @@ import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/**
- * Native audio endpoint (iOS `CodexVoicePeer`). Credentials and tools stay on
- * the execution host. The ordered `oai-events` channel and gathered offer
- * mirror the pinned helper.
- *
- * Audio behaves like a phone call: loudspeaker while the phone is in hand,
- * the earpiece while it is held to the ear, and whatever headset or car the
- * user connected otherwise. The call survives the screen locking (a
- * microphone foreground service); losing audio focus to a phone call ends it.
- *
- * Main-thread only; WebRTC callbacks hop back to the main thread.
- */
 internal class VoicePeer(
     context: Context,
     private val controller: VoiceController,
@@ -57,11 +45,9 @@ internal class VoicePeer(
         private const val MAX_SDP = 65_536
         private val main = Handler(Looper.getMainLooper())
 
-        /** Peer connections close and free their native state off the main thread. */
         private val disposer = Executors.newSingleThreadExecutor { r -> Thread(r, "voice-rtc-dispose") }
         private var factory: PeerConnectionFactory? = null
 
-        /** The peer that owns the audio device right now (ADM errors fail it). */
         private var owner: WeakReference<VoicePeer>? = null
 
         private val external = buildSet {
@@ -73,7 +59,6 @@ internal class VoicePeer(
             if (Build.VERSION.SDK_INT >= 31) add(AudioDeviceInfo.TYPE_BLE_HEADSET)
         }
 
-        /** One factory and audio device module for the process, like iOS. */
         fun factory(context: Context): PeerConnectionFactory {
             factory?.let { return it }
             val app = context.applicationContext
@@ -125,7 +110,6 @@ internal class VoicePeer(
         if (closed) throw Failure(Failure.Kind.Closed)
         if (!controller.requestMicrophone()) throw Failure(Failure.Kind.PermissionDenied)
         if (closed || !foreground()) throw Failure(Failure.Kind.Closed)
-        // The call keeps its microphone with the screen off or the app behind.
         VoiceCallService.start(context)
         val factory = factory(context)
         val config = PeerConnection.RTCConfiguration(emptyList()).apply {
@@ -135,8 +119,6 @@ internal class VoicePeer(
         val connection = factory.createPeerConnection(config, observer) ?: throw Failure(Failure.Kind.Unavailable)
         peer = connection
         owner = WeakReference(this)
-        // Manual audio (iOS `useManualAudio`): nothing records or plays until
-        // the host confirms the current generation with the first SetMuted.
         connection.setAudioPlayout(false)
         connection.setAudioRecording(false)
         val source = factory.createAudioSource(MediaConstraints())
@@ -190,12 +172,10 @@ internal class VoicePeer(
         if (closed || peer == null || peer.connectionState() != PeerConnection.PeerConnectionState.CONNECTED) {
             throw Failure(Failure.Kind.Closed)
         }
-        // Called only after the host confirms the current generation.
         if (!active) activate(peer)
         track?.setEnabled(!muted)
     }
 
-    /** The proximity sensor: held to the ear, play through the earpiece. */
     fun setNearEar(near: Boolean) {
         if (nearEar == near) return
         nearEar = near
@@ -218,7 +198,6 @@ internal class VoicePeer(
                     .build(),
             )
             .setOnAudioFocusChangeListener({ change ->
-                // A phone call or an alarm takes the audio: end, never resume.
                 if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) fail()
             }, main)
             .build()
@@ -229,7 +208,6 @@ internal class VoicePeer(
         savedMode = audio.mode
         audio.mode = AudioManager.MODE_IN_COMMUNICATION
         val callback = object : AudioDeviceCallback() {
-            // A headset arriving or leaving re-routes the call.
             override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = applyRoute()
             override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = applyRoute()
         }
@@ -241,10 +219,6 @@ internal class VoicePeer(
         peer.setAudioRecording(true)
     }
 
-    /**
-     * Loudspeaker in hand (unless the user picked the earpiece), earpiece at
-     * the ear; a headset, Bluetooth or car route always wins.
-     */
     private fun applyRoute() {
         val audio = audio ?: return
         val wantsEarpiece = nearEar || !speakerOn
@@ -277,14 +251,12 @@ internal class VoicePeer(
         onRoute?.invoke(route)
     }
 
-    /** Normalized microphone and speaker peaks, as 0…65535. */
     suspend fun levels(): Pair<Int, Int> {
         val peer = peer ?: throw Failure(Failure.Kind.Closed)
         val state = peer.connectionState()
         if (closed || state == PeerConnection.PeerConnectionState.FAILED || state == PeerConnection.PeerConnectionState.CLOSED) {
             throw Failure(Failure.Kind.Closed)
         }
-        // Nobody sees the orb with the app behind; skip the statistics walk.
         if (!foreground()) return 0 to 0
         val report: RTCStatsReport = suspendCancellableCoroutine { cont ->
             peer.getStats { report -> if (cont.isActive) cont.resume(report) }
@@ -388,7 +360,6 @@ internal class VoicePeer(
         override fun onAddStream(stream: MediaStream?) = Unit
         override fun onRemoveStream(stream: MediaStream?) = Unit
 
-        // Only our own ordered channel carries events.
         override fun onDataChannel(channel: DataChannel?) {
             channel?.close()
         }
@@ -405,7 +376,6 @@ internal class VoicePeer(
             }
         }
 
-        // The host owns canonical transcripts and handoffs. Do not persist a second copy.
         override fun onMessage(buffer: DataChannel.Buffer?) = Unit
     }
 

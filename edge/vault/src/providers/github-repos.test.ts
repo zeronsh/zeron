@@ -8,7 +8,6 @@ describe("github repo listing helpers", () => {
     expect(nextPage(`<https://api.github.com/x?page=1>; rel="prev", <${next}>; rel="next"`)).toBe(next);
     expect(nextPage(`<https://api.github.com/x?page=9>; rel="last"`)).toBeUndefined();
     expect(nextPage(null)).toBeUndefined();
-    // A next link off-site would carry the bearer token with it.
     expect(nextPage(`<https://evil.example.com/steal?page=2>; rel="next"`)).toBeUndefined();
     expect(nextPage(`<http://api.github.com/x?page=2>; rel="next"`)).toBeUndefined();
     expect(nextPage(`<https://api.github.com.evil.example/x>; rel="next"`)).toBeUndefined();

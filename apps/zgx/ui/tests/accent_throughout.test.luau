@@ -1,10 +1,3 @@
--- "Accent color throughout" (Settings → Appearance, ds/look `accented`):
--- on by default, the accent in more places, as the shipping app has it (a
--- link, the working dot, a find's highlight, an @file token, a list
--- marker); off, each is what it was. Kept across a relaunch. On the shell
--- in ui/shell_fixture.luau, the window's theme read through
--- settings_stub.read_theme.
-
 local ON = "ds/look.luau::accent_throughout"
 local ROW = 'role:switch "Accent color throughout"'
 
@@ -35,7 +28,6 @@ end)
 test("on, a link, the working dot and a find's highlight take the accent; off, what they were", function()
 	local app = open()
 	local t = theme(app)
-	-- (The accent's own token is the theme's accent.)
 	expect(t.accented_ink).to_be(t.accent_ink)
 	expect(t.link).to_be("$zeron.accented.ink")
 	expect(t.working_dot).to_be("$zeron.accented.ink")
@@ -43,7 +35,6 @@ test("on, a link, the working dot and a find's highlight take the accent; off, w
 	expect(t.find).to_be("$zeron.accented.find")
 	expect(t.file_token).to_be("$zeron.accented.ink")
 	expect(t.marker).to_be("$zeron.accented.ink")
-	-- Switched off in Appearance: nothing overridden, the theme's own.
 	app:command("shell.settings")
 	app:frames(30)
 	app:click('#shell-settings >> role:tab "Appearance"')

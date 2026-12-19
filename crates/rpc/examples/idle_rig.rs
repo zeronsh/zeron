@@ -1,14 +1,3 @@
-//! Engine idle/streaming cost rig (not shipped): drives a headless engine over
-//! its IPC the way the app does, so its CPU and wakeups can be measured.
-//!
-//! ```sh
-//! idle_rig <port> <data dir> seed <n>                  # n mock chats with one finished turn each; prints ids
-//! idle_rig <port> <data dir> client <secs> [chat]      # the app at rest: its watches (and one viewed chat)
-//! idle_rig <port> <data dir> stream <secs> <chat>...   # a run in each chat, watched like the app
-//! idle_rig <port> <data dir> latency <rounds> <chat>   # QueueCommand → user echo / first assistant text
-//! idle_rig <a port> <a dir> sync <rounds> <chat> <b port> <b dir>  # A's run → B sees it
-//! ```
-
 use std::time::{Duration, Instant};
 
 use zeron_rpc::{RpcClient, connect_ipc, methods};
@@ -50,7 +39,6 @@ async fn queue_run(client: &RpcClient, chat: &str, prompt: &str) {
         .unwrap_or_else(|err| fail(&format!("QueueCommand: {err}")));
 }
 
-/// Keep a stream drained in the background; counts its items.
 fn drain(
     mut rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
     count: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -62,8 +50,6 @@ fn drain(
     });
 }
 
-/// The watches the zgx app holds at rest (apps/zgx/src/sessions.rs, chat.rs,
-/// plugins, updates), plus a viewed chat's when one is given.
 async fn app_watches(
     client: &RpcClient,
     chat: Option<&str>,
@@ -157,7 +143,6 @@ async fn create_chat(client: &RpcClient, space: &str) -> String {
     }
 }
 
-/// Wait until a doc-messages stream carries `needle`; the time it took.
 async fn wait_text(
     rx: &mut tokio::sync::mpsc::Receiver<serde_json::Value>,
     needle: &str,
@@ -207,7 +192,6 @@ async fn main() {
             for _ in 0..n {
                 chats.push(create_chat(&client, &space).await);
             }
-            // One finished turn each, so every chat has a transcript.
             for (i, chat) in chats.iter().enumerate() {
                 let mut rx = client
                     .subscribe(
@@ -217,7 +201,6 @@ async fn main() {
                     .await
                     .unwrap_or_else(|err| fail(&format!("watch: {err}")));
                 queue_run(&client, chat, &format!("seed turn {i}")).await;
-                // The mock's scripted reply ends with a complete status.
                 let _ = wait_text(&mut rx, "\"complete\"", Instant::now()).await;
                 println!("{chat}");
             }
@@ -238,7 +221,6 @@ async fn main() {
                 .unwrap_or_else(|err| fail(&format!("LocalDevice: {err}")));
             println!("{}", device["deviceId"].as_str().unwrap_or_default());
         }
-        // Forwarded calls to another device: each one's time (ms), one a line.
         ("call", [target, n, gap_ms]) => {
             let n: usize = n.parse().unwrap_or_else(|_| fail("bad n"));
             let gap: u64 = gap_ms.parse().unwrap_or_else(|_| fail("bad gap"));
@@ -257,7 +239,6 @@ async fn main() {
                 tokio::time::sleep(Duration::from_millis(gap)).await;
             }
         }
-        // Until a forwarded call to `target` succeeds: how long that took (ms).
         ("reachable", [target, timeout_s]) => {
             let timeout: u64 = timeout_s.parse().unwrap_or_else(|_| fail("bad timeout"));
             let start = Instant::now();
@@ -284,8 +265,6 @@ async fn main() {
         ("client", [secs, chat @ ..]) => {
             let secs: u64 = secs.parse().unwrap_or_else(|_| fail("bad secs"));
             let count = app_watches(&client, chat.first().map(String::as_str)).await;
-            // The app follows each other device's agent updates, as zgx's
-            // updates view does (`IDLE_RIG_PEERS`: their ids).
             for peer in std::env::var("IDLE_RIG_PEERS")
                 .unwrap_or_default()
                 .split_whitespace()
@@ -332,7 +311,6 @@ async fn main() {
                     )
                     .await
                     .unwrap_or_else(|err| fail(&format!("watch: {err}")));
-                // Let the opening frame pass.
                 let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 while rx.try_recv().is_ok() {}
@@ -343,12 +321,10 @@ async fn main() {
                     Some(d) => echo.push(d),
                     None => eprintln!("round {round}: no echo"),
                 }
-                // The mock's first text delta (crates/engine/src/registry.rs).
                 match wait_text(&mut rx, "Streaming pipeline", start).await {
                     Some(d) => first.push(d),
                     None => eprintln!("round {round}: no assistant text"),
                 }
-                // Let the run end before the next round (the mock's is instant).
                 tokio::time::sleep(Duration::from_millis(1000)).await;
             }
             summary("user echo", echo);

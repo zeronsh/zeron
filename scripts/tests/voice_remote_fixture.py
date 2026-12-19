@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Independent subprocess fixtures. No network, hardware, credentials or wire logs."""
 import json
 import struct
 import sys
@@ -35,7 +34,6 @@ def helper():
         responses = {'hello': 'ready', 'initializeRuntime': 'runtimeReady',
                      'startTransport': 'offer', 'applyAnswer': 'transportReady',
                      'close': 'closed'}
-        # Offline exercise must never open audio. Fail if it tries.
         if kind not in responses:
             raise RuntimeError('unexpected helper command')
         result = {'type': responses[kind]}
@@ -78,7 +76,7 @@ def server():
             assert p['transport'] == {'type': 'webrtc', 'sdp': SDP}
             assert p['clientManagedHandoffs'] is False and p['version'] == 'v3'
             if MODE == 'lost-start':
-                continue  # Still service stop after the caller's deadline.
+                continue
         send({'id': frame['id'], 'result': result})
         if method == 'thread/realtime/stop':
             send({'method': 'thread/realtime/closed', 'params': {

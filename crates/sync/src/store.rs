@@ -1,20 +1,13 @@
-//! `DocsStore` — local SQLite persistence for doc snapshots and the
-//! processed-command ledger (ARCHITECTURE §2 command plane: entries are marked
-//! processed BEFORE execution so a crash can never double-execute a command).
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-/// A doc's state on disk as a load found it, which a saver may adopt as
-/// the base for its deltas ([`DocsStore::adopt_loaded_base`]).
 #[derive(Debug, Clone)]
 pub struct LoadedBase {
     pub token: u64,
-    /// The row's lineage epoch: a saver only continues a chat2 (epoch 2) row.
     pub epoch: u32,
     pub version: loro::VersionVector,
     pub delta_rows: usize,
@@ -22,7 +15,6 @@ pub struct LoadedBase {
     pub base_bytes: usize,
 }
 
-/// Errors surfaced by [`DocsStore`].
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -32,17 +24,12 @@ pub enum StoreError {
 }
 
 impl From<rusqlite::Error> for StoreError {
-    /// Every store error passes here: one that says the file is damaged is
-    /// noted, so the engine can recover the store ([`crate::corruption_seen`]).
     fn from(err: rusqlite::Error) -> Self {
         crate::store_recovery::note_error(&err);
         Self::Sqlite(err)
     }
 }
 
-/// Synchronous command/doc callbacks still need commit-before-send semantics.
-/// Relinquish a multithread runtime's core BEFORE either SQLite or its mutex
-/// can block; moving only the snapshot writer leaves these contenders fatal.
 pub(crate) fn store_blocking<T>(f: impl FnOnce() -> T) -> T {
     if tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -53,10 +40,7 @@ pub(crate) fn store_blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Ordered, append-only migrations. Each entry runs once inside a transaction;
-/// `schema_migrations` records what has been applied.
 const MIGRATIONS: &[&str] = &[
-    // v1 — snapshots + processed-command ledger
     "CREATE TABLE snapshots (
         doc_id   TEXT PRIMARY KEY,
         bytes    BLOB NOT NULL,
@@ -66,14 +50,8 @@ const MIGRATIONS: &[&str] = &[
         command_id   TEXT PRIMARY KEY,
         processed_at INTEGER NOT NULL
      ) STRICT;",
-    // v2 — chat2 room cursor + doc epoch (docs/chat2-sync.md C2). The cursor
-    // is persisted in the SAME transaction as the snapshot bytes, so content
-    // and cursor cannot diverge (restored backups / copied devices simply
-    // redownload from their honest cursor). `epoch` marks rebuild lineage
-    // (M1/M3): 2 = thin chat2 rebuild; NULL/0 = pre-migration s2 doc.
     "ALTER TABLE snapshots ADD COLUMN cursor INTEGER;
      ALTER TABLE snapshots ADD COLUMN epoch INTEGER;",
-    // v3 — publication survives actor eviction and process restart.
     "CREATE TABLE chat_outbox (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
@@ -83,10 +61,7 @@ const MIGRATIONS: &[&str] = &[
      ) STRICT;
      CREATE INDEX chat_outbox_doc ON chat_outbox(doc_id,ordinal);
      CREATE TABLE chat_outbox_initialized (doc_id TEXT PRIMARY KEY) STRICT;",
-    // Older cursors may have advanced over parked imports. Trust only writes
-    // made by the causal-aware persister, not every legacy epoch-2 snapshot.
     "ALTER TABLE snapshots ADD COLUMN cursor_verified INTEGER NOT NULL DEFAULT 0;",
-    // Durable wake/recovery receipts, independent of live document handles.
     "CREATE TABLE chat_sync_jobs (
         doc_id TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -96,18 +71,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE sync_job_clock (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL) STRICT;
     INSERT INTO sync_job_clock VALUES (1,0);",
     "ALTER TABLE chat_sync_jobs ADD COLUMN cursor TEXT NOT NULL DEFAULT '';",
-    // Updates that came by relay, until a saved snapshot holds them. Nothing on
-    // the edge can give these back to a device that crashes before saving.
     "CREATE TABLE IF NOT EXISTS chat_inbox (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
         bytes BLOB NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS chat_inbox_doc ON chat_inbox(doc_id,ordinal);",
-    // Sends waiting for their attachment bytes to reach the edge
-    // (held_sends.rs). Ordinal order is send order, per chat.
-    // The relay inbox again: a pre-release build took the previous slot for
-    // this table, so a device that ran it skipped the inbox above.
     "CREATE TABLE IF NOT EXISTS held_sends (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         id TEXT NOT NULL UNIQUE,
@@ -123,10 +92,6 @@ const MIGRATIONS: &[&str] = &[
         bytes BLOB NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS chat_inbox_doc ON chat_inbox(doc_id,ordinal);",
-    // Loro updates saved on top of a doc's snapshot row, oldest first (see
-    // `append_snapshot_delta`). Each row carries the cursor its state covers.
-    // The snapshots row keeps its own bytes and cursor, so a build that
-    // predates this table reads a consistent (older) snapshot.
     "CREATE TABLE IF NOT EXISTS snapshot_deltas (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
@@ -134,19 +99,8 @@ const MIGRATIONS: &[&str] = &[
         cursor INTEGER NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS snapshot_deltas_doc ON snapshot_deltas(doc_id,ordinal);",
-    // The `saved_at` of the base a delta extends: a delta claims its cursor
-    // only while that base is the row on disk (an older build may rewrite it).
-    // Pre-release builds created the table with this column already; rows
-    // that predate it (0) never match a base.
     "ADD COLUMN IF MISSING snapshot_deltas base_saved_at INTEGER NOT NULL DEFAULT 0",
-    // A delta's place (1, 2, ...) in its base's chain: a missing number is a
-    // lost row, even when the rows after it import cleanly. Rows that predate
-    // it (0) end the chain, and go to the parked inbox.
     "ADD COLUMN IF MISSING snapshot_deltas seq INTEGER NOT NULL DEFAULT 0",
-    // Opaque row-level deltas over a non-Loro snapshot (the registry's JSON
-    // replica): each holds what changed since the save before it, chained
-    // (seq 1, 2, ...) on the base whose saved_at it names. A whole save of
-    // the doc clears them; a build without this table reads the base alone.
     "CREATE TABLE IF NOT EXISTS row_deltas (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
@@ -155,76 +109,336 @@ const MIGRATIONS: &[&str] = &[
         seq INTEGER NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS row_deltas_doc ON row_deltas(doc_id,ordinal);",
+    "CREATE TABLE IF NOT EXISTS sidecar_blobs (
+        blob_key     TEXT PRIMARY KEY,
+        chat_id      TEXT NOT NULL,
+        part_id      TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        rev          INTEGER NOT NULL,
+        pending_body BLOB
+     ) STRICT;",
+    "ADD COLUMN IF MISSING sidecar_blobs pending_rev INTEGER",
+    "UPDATE sidecar_blobs
+     SET rev = rev + 1, pending_rev = rev + 1
+     WHERE pending_body IS NOT NULL AND pending_rev IS NULL;",
 ];
 
 const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSY_RETRY_DEADLINE: Duration = Duration::from_secs(20);
+const BUSY_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const BUSY_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(200);
+const OUTBOX_YIELD_MAX_WAIT: Duration = Duration::from_millis(500);
 
-/// WAL size retained after a checkpoint resets the log. SQLite's default (-1)
-/// keeps the file at its all-time high-water mark (observed: 400 MB). Steady
-/// state never reaches this — auto-checkpoint folds the log every ~4 MB
-/// (1000 pages) — so the cap only bites after a large burst (a multi-MB
-/// snapshot, a VACUUM). 64 MiB bounds idle disk use while sparing ordinary
-/// bursts a truncate/re-extend cycle on every write.
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-/// VACUUM ([`DocsStore::reclaim_free_space`]) only when free pages are BOTH a large share of the file
-/// and a meaningful absolute size: a healthy database never pays the rewrite.
 const VACUUM_MIN_FREE_BYTES: i64 = 32 * 1024 * 1024;
-/// `freelist_count / page_count` above which reclaiming is worth a rewrite.
 const VACUUM_MIN_FREE_DENOMINATOR: i64 = 4;
 
-/// Maintenance is skipped (and logged) rather than waited on when another
-/// connection holds a lock.
 const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+const MAINTENANCE_YIELD_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+const SLEEP_FLUSH_MAINTENANCE_WAIT: Duration = Duration::from_secs(5);
+const INCREMENTAL_VACUUM_PAGES: i64 = 256;
 
-/// SQLite-backed store under a data directory (`{data_dir}/docs.sqlite3`).
-///
-/// Holds warm-open doc snapshots (the DO room is authoritative; these make
-/// cold starts instant and offline restarts possible) and the command ledger
-/// that gives command execution mark-BEFORE-execute idempotence.
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(inner, _)
+            if matches!(
+                inner.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+pub(crate) struct TimedMutex<T> {
+    state: Mutex<Option<T>>,
+    released: Condvar,
+}
+
+pub(crate) struct TimedMutexGuard<'a, T> {
+    lock: &'a TimedMutex<T>,
+    value: Option<T>,
+}
+
+impl<T> std::ops::Deref for TimedMutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.value.as_ref().expect("timed mutex held")
+    }
+}
+
+impl<T> std::ops::DerefMut for TimedMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value.as_mut().expect("timed mutex held")
+    }
+}
+
+impl<T> Drop for TimedMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        let mut slot = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = self.value.take();
+        self.lock.released.notify_one();
+    }
+}
+
+impl<T> TimedMutex<T> {
+    fn new(value: T) -> Self {
+        Self {
+            state: Mutex::new(Some(value)),
+            released: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> TimedMutexGuard<'_, T> {
+        let mut slot = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(value) = slot.take() {
+                return TimedMutexGuard {
+                    lock: self,
+                    value: Some(value),
+                };
+            }
+            slot = self
+                .released
+                .wait(slot)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn try_lock_until(&self, deadline_at: Instant) -> Option<TimedMutexGuard<'_, T>> {
+        let mut slot = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(value) = slot.take() {
+                return Some(TimedMutexGuard {
+                    lock: self,
+                    value: Some(value),
+                });
+            }
+            let remaining = deadline_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, _) = self
+                .released
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            slot = guard;
+        }
+    }
+}
+
+fn sqlite_busy_err() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        None,
+    )
+}
+
+fn retry_locked_conn<T>(
+    mutex: &TimedMutex<Connection>,
+    deadline: Duration,
+    before_lock: impl Fn(),
+    after_lock_yield: impl Fn() -> bool,
+    busy_cap: impl Fn() -> Option<Duration>,
+    on_busy: impl Fn(),
+    op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    let deadline_at = Instant::now() + deadline;
+    let mut backoff = BUSY_RETRY_INITIAL_BACKOFF;
+    let mut last_busy: Option<rusqlite::Error> = None;
+    let mut yielded = false;
+    loop {
+        before_lock();
+        let Some(mut conn) = mutex.try_lock_until(deadline_at) else {
+            return Err(last_busy.unwrap_or_else(sqlite_busy_err).into());
+        };
+        if !yielded && after_lock_yield() {
+            yielded = true;
+            drop(conn);
+            continue;
+        }
+        let remaining = deadline_at.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_busy.unwrap_or_else(sqlite_busy_err).into());
+        }
+        let attempt_cap = busy_cap().map_or(remaining, |cap| remaining.min(cap));
+        let guard = BusyTimeoutRestore::bounded(&mut conn, attempt_cap);
+        match op(guard.conn) {
+            Ok(value) => return Ok(value),
+            Err(err) if is_sqlite_busy(&err) => {
+                drop(guard);
+                drop(conn);
+                on_busy();
+                let left = deadline_at.saturating_duration_since(Instant::now());
+                if left <= backoff {
+                    return Err(err.into());
+                }
+                std::thread::sleep(backoff);
+                if Instant::now() >= deadline_at {
+                    return Err(err.into());
+                }
+                backoff = (backoff * 2).min(BUSY_RETRY_MAX_BACKOFF);
+                last_busy = Some(err);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+struct BusyTimeoutRestore<'a> {
+    conn: &'a mut Connection,
+    restore_to: Option<Duration>,
+}
+
+impl<'a> BusyTimeoutRestore<'a> {
+    fn bounded(conn: &'a mut Connection, remaining: Duration) -> Self {
+        if remaining >= STORE_BUSY_TIMEOUT {
+            return Self {
+                conn,
+                restore_to: None,
+            };
+        }
+        let current_ms = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get::<_, i64>(0))
+            .unwrap_or(STORE_BUSY_TIMEOUT.as_millis() as i64)
+            .max(0) as u64;
+        let current = Duration::from_millis(current_ms);
+        if remaining < current && conn.busy_timeout(remaining).is_ok() {
+            Self {
+                conn,
+                restore_to: Some(current),
+            }
+        } else {
+            Self {
+                conn,
+                restore_to: None,
+            }
+        }
+    }
+}
+
+impl Drop for BusyTimeoutRestore<'_> {
+    fn drop(&mut self) {
+        if let Some(timeout) = self.restore_to
+            && let Err(err) = self.conn.busy_timeout(timeout)
+        {
+            tracing::warn!(%err, "docs store: busy timeout not restored");
+        }
+    }
+}
+
+struct OutboxGate {
+    waiters: usize,
+    sleep_flushes: usize,
+    maintenance: Option<rusqlite::InterruptHandle>,
+}
+
+struct OutboxWaiterGuard<'a>(&'a (Mutex<OutboxGate>, Condvar));
+
+impl<'a> OutboxWaiterGuard<'a> {
+    fn enter(gate: &'a (Mutex<OutboxGate>, Condvar)) -> Self {
+        let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiters += 1;
+        if let Some(handle) = &state.maintenance {
+            handle.interrupt();
+        }
+        Self(gate)
+    }
+}
+
+impl Drop for OutboxWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.waiters = state.waiters.saturating_sub(1);
+        if state.waiters == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
+struct MaintenanceGuard<'a>(&'a (Mutex<OutboxGate>, Condvar));
+
+impl<'a> MaintenanceGuard<'a> {
+    fn try_enter(gate: &'a (Mutex<OutboxGate>, Condvar), conn: &Connection) -> Option<Self> {
+        let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.waiters > 0 || state.sleep_flushes > 0 || state.maintenance.is_some() {
+            return None;
+        }
+        state.maintenance = Some(conn.get_interrupt_handle());
+        Some(Self(gate))
+    }
+}
+
+impl Drop for MaintenanceGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.maintenance = None;
+        self.0.1.notify_all();
+    }
+}
+
+struct SleepFlushGuard<'a>(&'a (Mutex<OutboxGate>, Condvar));
+
+impl<'a> SleepFlushGuard<'a> {
+    fn enter(gate: &'a (Mutex<OutboxGate>, Condvar)) -> Self {
+        let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.sleep_flushes += 1;
+        let deadline = Instant::now() + SLEEP_FLUSH_MAINTENANCE_WAIT;
+        while let Some(handle) = &state.maintenance {
+            handle.interrupt();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.min(MAINTENANCE_YIELD_BUSY_TIMEOUT);
+            let (next_state, _) = gate
+                .1
+                .wait_timeout_while(state, slice, |s| s.maintenance.is_some())
+                .unwrap_or_else(PoisonError::into_inner);
+            state = next_state;
+        }
+        drop(state);
+        Self(gate)
+    }
+}
+
+impl Drop for SleepFlushGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.sleep_flushes = state.sleep_flushes.saturating_sub(1);
+        if state.sleep_flushes == 0 {
+            self.0.1.notify_all();
+        }
+    }
+}
+
 pub struct DocsStore {
-    conn: Mutex<Connection>,
-    /// Snapshot reads and writes: a whole-snapshot write no longer holds the
-    /// connection every commit's outbox write needs. SQLite still runs one
-    /// writer at a time, so those writes are kept small (deltas).
-    snap_conn: Mutex<Connection>,
+    conn: TimedMutex<Connection>,
+    snap_conn: TimedMutex<Connection>,
+    outbox_gate: (Mutex<OutboxGate>, Condvar),
     failed_publications: Mutex<HashSet<String>>,
-    /// Snapshot jobs wait here asynchronously before entering the blocking pool.
     pub snapshot_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// A token per doc, new with every full snapshot write. A delta is only
-    /// accepted on top of the base it was taken against. Only one process
-    /// opens a store (the engine's instance lock), so memory is enough.
-    /// Token and `saved_at` of each doc's current base.
     bases: Mutex<std::collections::HashMap<String, (u64, i64)>>,
     next_base: std::sync::atomic::AtomicU64,
-    /// Set before a restart into another version: every save from then on
-    /// is a whole snapshot ([`Self::stop_snapshot_deltas`]).
     deltas_stopped: std::sync::atomic::AtomicBool,
-    /// What a load found on disk, for a saver to adopt as its delta base.
     loaded: Mutex<std::collections::HashMap<String, LoadedBase>>,
-    /// Loads that merged snapshot deltas (diagnostics: each costs a whole
-    /// import and export of the doc).
     delta_merges: std::sync::atomic::AtomicU64,
     path: PathBuf,
-    /// This open found the file damaged and rebuilt the store.
     recovery: Option<crate::store_recovery::Recovery>,
-    /// Bumped whenever `chat_sync_jobs` gains, renews or loses a row. The
-    /// engine's sync dispatchers wait on this instead of polling the table.
     sync_jobs_changed: tokio::sync::watch::Sender<u64>,
-    /// Bumped whenever `chat_outbox` gains rows (a durable batch to send).
     outbox_changed: tokio::sync::watch::Sender<u64>,
-    /// The docs whose outbox rows were added since [`Self::take_outbox_changes`].
     outbox_changed_docs: Mutex<HashSet<String>>,
 }
 
 impl DocsStore {
-    /// Open (creating directory, database, and schema as needed).
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let data_dir = data_dir.as_ref();
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join("docs.sqlite3");
-        // A damaged file is moved aside before anything reads it; what can
-        // still be read of it is copied into the fresh store below.
         let damaged = path
             .exists()
             .then(|| crate::store_recovery::damage(&path))
@@ -235,16 +449,16 @@ impl DocsStore {
             })
             .transpose()?;
         let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
+        let page_count: i64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        if page_count == 0 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
-        conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         migrate(&mut conn)?;
-        // Best-effort hygiene must never stall boot behind another connection.
         conn.busy_timeout(MAINTENANCE_BUSY_TIMEOUT)?;
-        // Only the cheap WAL truncate here: open sits on boot paths (engine
-        // assembly, the iOS client), and a VACUUM's cost is linear in the
-        // live size. Callers run `reclaim_free_space` off those paths.
         checkpoint_truncate(&conn, &path, "open");
         conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         let recovery = damaged.map(|(reason, kept_at)| {
@@ -258,12 +472,20 @@ impl DocsStore {
             crate::store_recovery::Recovery { reason, kept_at, salvaged_rows, damaged_tables }
         });
         let snap_conn = Connection::open(&path)?;
+        snap_conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         snap_conn.pragma_update(None, "synchronous", "NORMAL")?;
         snap_conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
-        snap_conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         Ok(Self {
-            conn: Mutex::new(conn),
-            snap_conn: Mutex::new(snap_conn),
+            conn: TimedMutex::new(conn),
+            snap_conn: TimedMutex::new(snap_conn),
+            outbox_gate: (
+                Mutex::new(OutboxGate {
+                    waiters: 0,
+                    sleep_flushes: 0,
+                    maintenance: None,
+                }),
+                Condvar::new(),
+            ),
             failed_publications: Mutex::new(HashSet::new()),
             snapshot_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             bases: Mutex::new(std::collections::HashMap::new()),
@@ -279,14 +501,58 @@ impl DocsStore {
         })
     }
 
-    /// Changes whenever durable sync jobs (`schedule_sync_job`,
-    /// `reconcile_page`, `complete_sync_job`) change. Wait on it rather than
-    /// polling `pending_sync_jobs`.
+    fn has_outbox_waiters(&self) -> bool {
+        self.outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .waiters
+            > 0
+    }
+
+    fn maintenance_should_yield(&self) -> bool {
+        let state = self
+            .outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiters > 0 || state.sleep_flushes > 0
+    }
+
+    fn interrupt_maintenance(&self) -> bool {
+        let state = self
+            .outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = &state.maintenance {
+            handle.interrupt();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait_for_outbox(&self) {
+        let state = self
+            .outbox_gate
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.waiters == 0 {
+            return;
+        }
+        let _ = self
+            .outbox_gate
+            .1
+            .wait_timeout_while(state, OUTBOX_YIELD_MAX_WAIT, |s| s.waiters > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
     pub fn watch_sync_jobs(&self) -> tokio::sync::watch::Receiver<u64> {
         self.sync_jobs_changed.subscribe()
     }
 
-    /// Changes whenever the chat outbox gains rows.
     pub fn watch_outbox(&self) -> tokio::sync::watch::Receiver<u64> {
         self.outbox_changed.subscribe()
     }
@@ -308,8 +574,6 @@ impl DocsStore {
         self.outbox_changed.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// Which docs had outbox rows added since the last call: the change
-    /// signal ([`Self::watch_outbox`]) says only that some did.
     pub fn take_outbox_changes(&self) -> HashSet<String> {
         std::mem::take(
             &mut *self
@@ -319,32 +583,28 @@ impl DocsStore {
         )
     }
 
-    /// What this open found and did, when the file was damaged.
     pub fn recovery(&self) -> Option<&crate::store_recovery::Recovery> {
         self.recovery.as_ref()
     }
 
-    /// Before the machine sleeps (its disk snapshotted from outside, at any
-    /// moment after) or the process stops: everything in the WAL goes into the
-    /// database file and the WAL is emptied, so the file alone is the store.
-    /// Returns whether the checkpoint completed.
     pub fn flush_for_sleep(&self) -> bool {
-        // Both connections held (snapshot one first, the order every path
-        // takes): no snapshot write can land between the checkpoint and the
-        // sleep, so the WAL is empty when the disk is snapshotted.
-        let _snapshots = self.snap_conn();
-        let conn = self.conn();
-        checkpoint_truncate(&conn, &self.path, "sleep");
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get::<_, i64>(0))
-            .is_ok_and(|busy| busy == 0)
+        self.flush_for_sleep_inner(|| {})
     }
 
-    /// The database file.
+    fn flush_for_sleep_inner(&self, on_ready: impl FnOnce()) -> bool {
+        store_blocking(|| {
+            let _sleep = SleepFlushGuard::enter(&self.outbox_gate);
+            on_ready();
+            let _snapshots = self.snap_conn();
+            let conn = self.conn();
+            checkpoint_truncate(&conn, &self.path, "sleep")
+        })
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Insert before sending. Stable IDs make crash-after-ACK replay idempotent.
     pub fn enqueue_chat_update(
         &self,
         doc_id: &str,
@@ -354,16 +614,97 @@ impl DocsStore {
         store_blocking(|| self.enqueue_chat_update_blocking(doc_id, batch_id, bytes))
     }
 
+    pub fn enqueue_chat_updates(
+        &self,
+        doc_id: &str,
+        updates: &[(String, Vec<u8>)],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            let entries: Vec<(&str, &[u8], bool)> = updates
+                .iter()
+                .map(|(batch_id, bytes)| (batch_id.as_str(), bytes.as_slice(), false))
+                .collect();
+            self.enqueue_chat_outbox_entries_blocking(doc_id, &entries)
+        })
+    }
+
+    pub fn enqueue_chat_outbox_entries(
+        &self,
+        doc_id: &str,
+        entries: &[(&str, &[u8], bool)],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| self.enqueue_chat_outbox_entries_blocking(doc_id, entries))
+    }
+
+    #[cfg(feature = "mock-server")]
+    pub fn exec_sql_for_test(&self, sql: &str) -> Result<(), StoreError> {
+        store_blocking(|| {
+            self.conn().execute_batch(sql)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn retry_conn<T>(
+        &self,
+        mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.retry_conn_for(BUSY_RETRY_DEADLINE, &mut op)
+    }
+
+    fn retry_conn_for<T>(
+        &self,
+        deadline: Duration,
+        op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        retry_locked_conn(
+            &self.conn,
+            deadline,
+            || {},
+            || false,
+            || {
+                self.interrupt_maintenance()
+                    .then_some(MAINTENANCE_YIELD_BUSY_TIMEOUT)
+            },
+            || {
+                let _ = self.interrupt_maintenance();
+            },
+            op,
+        )
+    }
+
+    fn retry_snap_conn<T>(
+        &self,
+        mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        retry_locked_conn(
+            &self.snap_conn,
+            BUSY_RETRY_DEADLINE,
+            || self.wait_for_outbox(),
+            || self.has_outbox_waiters(),
+            || {
+                self.interrupt_maintenance()
+                    .then_some(MAINTENANCE_YIELD_BUSY_TIMEOUT)
+            },
+            || {
+                let _ = self.interrupt_maintenance();
+            },
+            &mut op,
+        )
+    }
+
     fn enqueue_chat_update_blocking(
         &self,
         doc_id: &str,
         batch_id: &str,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        let result = self.conn().execute(
-            "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
-            params![doc_id, batch_id, bytes],
-        );
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        let result = self.retry_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
+                params![doc_id, batch_id, bytes],
+            )
+        });
         if matches!(result, Ok(n) if n > 0) {
             self.note_outbox_changed(doc_id);
         }
@@ -381,7 +722,52 @@ impl DocsStore {
         store_blocking(|| self.pending_chat_updates_blocking(doc_id))
     }
 
-    /// Admission/lifetime checks must not copy the pending payloads.
+    pub fn pending_non_rejected_chat_updates(
+        &self,
+        doc_id: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT batch_id,bytes FROM chat_outbox WHERE doc_id=?1 AND needs_checkpoint=0 ORDER BY ordinal",
+            )?;
+            Ok(stmt
+                .query_map(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn pending_uploadable_chat_updates(
+        &self,
+        doc_id: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT batch_id,bytes FROM chat_outbox \
+                 WHERE doc_id=?1 AND needs_checkpoint=0 \
+                 AND ordinal < COALESCE(\
+                     (SELECT MIN(ordinal) FROM chat_outbox WHERE doc_id=?1 AND needs_checkpoint=1),\
+                     9223372036854775807\
+                 ) \
+                 ORDER BY ordinal",
+            )?;
+            Ok(stmt
+                .query_map(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn has_rejected_chat_updates(&self, doc_id: &str) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            Ok(self.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_outbox WHERE doc_id=?1 AND needs_checkpoint=1)",
+                params![doc_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn has_pending_chat_updates(&self, doc_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| {
             Ok(self.conn().query_row(
@@ -404,15 +790,123 @@ impl DocsStore {
             .collect::<Result<_, _>>()?)
     }
 
+    fn enqueue_chat_outbox_entries_blocking(
+        &self,
+        doc_id: &str,
+        entries: &[(&str, &[u8], bool)],
+    ) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let [(batch_id, bytes, needs_checkpoint)] = entries {
+            return if *needs_checkpoint {
+                self.enqueue_rejected_chat_update_blocking(doc_id, batch_id, bytes)
+            } else {
+                self.enqueue_chat_update_blocking(doc_id, batch_id, bytes)
+            };
+        }
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        let result = self.retry_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut inserted = 0usize;
+            for &(batch_id, bytes, needs_checkpoint) in entries {
+                inserted += tx.execute(
+                    "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,?4)",
+                    params![doc_id, batch_id, bytes, i64::from(needs_checkpoint)],
+                )?;
+            }
+            tx.commit()?;
+            Ok(inserted)
+        });
+        if matches!(result, Ok(n) if n > 0) {
+            self.note_outbox_changed(doc_id);
+        }
+        if result.is_err() {
+            self.failed_publications
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(doc_id.to_string());
+        }
+        result?;
+        Ok(())
+    }
+
+    pub fn enqueue_rejected_chat_update(
+        &self,
+        doc_id: &str,
+        batch_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| self.enqueue_rejected_chat_update_blocking(doc_id, batch_id, bytes))
+    }
+
+    fn enqueue_rejected_chat_update_blocking(
+        &self,
+        doc_id: &str,
+        batch_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        let result = self.retry_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,1)",
+                params![doc_id, batch_id, bytes],
+            )
+        });
+        if matches!(result, Ok(n) if n > 0) {
+            self.note_outbox_changed(doc_id);
+        }
+        if result.is_err() {
+            self.failed_publications
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(doc_id.to_string());
+        }
+        result?;
+        Ok(())
+    }
+
+    pub fn initialize_chat_outbox_rejected(
+        &self,
+        doc_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            let inserted = self.retry_conn(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let changed = tx.execute(
+                    "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
+                    params![doc_id],
+                )?;
+                if changed != 0 {
+                    tx.execute(
+                        "INSERT INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,1)",
+                        params![doc_id, uuid::Uuid::new_v4().to_string(), bytes],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(changed != 0)
+            })?;
+            if inserted {
+                self.note_outbox_changed(doc_id);
+            }
+            Ok(())
+        })
+    }
+
     pub fn reject_chat_update(&self, doc_id: &str, batch_id: &str) -> Result<(), StoreError> {
         store_blocking(|| self.reject_chat_update_blocking(doc_id, batch_id))
     }
 
     fn reject_chat_update_blocking(&self, doc_id: &str, batch_id: &str) -> Result<(), StoreError> {
-        self.conn().execute(
-            "UPDATE chat_outbox SET needs_checkpoint=1 WHERE doc_id=?1 AND batch_id=?2",
-            params![doc_id, batch_id],
-        )?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        self.retry_conn(|conn| {
+            conn.execute(
+                "UPDATE chat_outbox SET needs_checkpoint=1 WHERE doc_id=?1 AND batch_id=?2",
+                params![doc_id, batch_id],
+            )
+        })?;
         Ok(())
     }
 
@@ -434,20 +928,19 @@ impl DocsStore {
             .collect::<Result<_, _>>()?)
     }
 
-    /// Keep an update that arrived by relay until a saved snapshot covers it.
-    /// Returns its position, for [`Self::retire_chat_inbox`].
     pub fn journal_chat_inbox(&self, doc_id: &str, bytes: &[u8]) -> Result<i64, StoreError> {
         store_blocking(|| {
-            let conn = self.conn();
-            conn.execute(
-                "INSERT INTO chat_inbox(doc_id,bytes) VALUES (?1,?2)",
-                params![doc_id, bytes],
-            )?;
-            Ok(conn.last_insert_rowid())
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            self.retry_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO chat_inbox(doc_id,bytes) VALUES (?1,?2)",
+                    params![doc_id, bytes],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
         })
     }
 
-    /// What a crash left unsaved, oldest first, with the newest position.
     pub fn pending_chat_inbox(&self, doc_id: &str) -> Result<(Vec<Vec<u8>>, i64), StoreError> {
         store_blocking(|| {
             let conn = self.conn();
@@ -467,13 +960,15 @@ impl DocsStore {
         })
     }
 
-    /// A saved snapshot holds everything up to `through`.
     pub fn retire_chat_inbox(&self, doc_id: &str, through: i64) -> Result<(), StoreError> {
         store_blocking(|| {
-            self.conn().execute(
-                "DELETE FROM chat_inbox WHERE doc_id=?1 AND ordinal<=?2",
-                params![doc_id, through],
-            )?;
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            self.retry_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM chat_inbox WHERE doc_id=?1 AND ordinal<=?2",
+                    params![doc_id, through],
+                )
+            })?;
             Ok(())
         })
     }
@@ -482,24 +977,38 @@ impl DocsStore {
         store_blocking(|| self.acknowledge_chat_update_blocking(doc_id, batch_id))
     }
 
-    /// [`Self::acknowledge_chat_update`] for several rows, in one transaction.
-    pub fn acknowledge_chat_updates(&self, doc_id: &str, batch_ids: &[String]) -> Result<(), StoreError> {
+    pub fn retire_non_rejected_chat_updates(
+        &self,
+        doc_id: &str,
+        batch_ids: &[String],
+    ) -> Result<(), StoreError> {
         if batch_ids.is_empty() {
             return Ok(());
         }
         store_blocking(|| {
-            let mut conn = self.conn();
-            let tx = conn.transaction()?;
-            {
-                let mut delete =
-                    tx.prepare_cached("DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2")?;
-                for batch_id in batch_ids {
-                    delete.execute(params![doc_id, batch_id])?;
+            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+            self.retry_conn(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                {
+                    let mut delete = tx.prepare_cached(
+                        "DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2 AND needs_checkpoint=0",
+                    )?;
+                    for batch_id in batch_ids {
+                        delete.execute(params![doc_id, batch_id])?;
+                    }
                 }
-            }
-            tx.commit()?;
+                tx.commit()
+            })?;
             Ok(())
         })
+    }
+
+    pub fn acknowledge_chat_updates(
+        &self,
+        doc_id: &str,
+        batch_ids: &[String],
+    ) -> Result<(), StoreError> {
+        self.retire_non_rejected_chat_updates(doc_id, batch_ids)
     }
 
     fn acknowledge_chat_update_blocking(
@@ -507,10 +1016,13 @@ impl DocsStore {
         doc_id: &str,
         batch_id: &str,
     ) -> Result<(), StoreError> {
-        self.conn().execute(
-            "DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2",
-            params![doc_id, batch_id],
-        )?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        self.retry_conn(|conn| {
+            conn.execute(
+                "DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2",
+                params![doc_id, batch_id],
+            )
+        })?;
         Ok(())
     }
 
@@ -530,8 +1042,6 @@ impl DocsStore {
             .is_some())
     }
 
-    /// Upgrade legacy snapshots (including orphaned local history) once. The
-    /// marker and complete replay obligation commit together; never reset cursors.
     pub fn initialize_chat_outbox(
         &self,
         doc_id: &str,
@@ -545,28 +1055,29 @@ impl DocsStore {
         doc_id: &str,
         updates: &[Vec<u8>],
     ) -> Result<(), StoreError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        if tx.execute(
-            "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
-            params![doc_id],
-        )? != 0
-        {
-            for bytes in updates {
-                tx.execute(
-                    "INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
-                    params![doc_id, uuid::Uuid::new_v4().to_string(), bytes],
-                )?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        self.retry_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.execute(
+                "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
+                params![doc_id],
+            )? != 0
+            {
+                for bytes in updates {
+                    tx.execute(
+                        "INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
+                        params![doc_id, uuid::Uuid::new_v4().to_string(), bytes],
+                    )?;
+                }
             }
-        }
-        tx.commit()?;
+            tx.commit()
+        })?;
         if !updates.is_empty() {
             self.note_outbox_changed(doc_id);
         }
         Ok(())
     }
 
-    /// Latest saved snapshot for `doc_id`, if any.
     pub fn load_snapshot(&self, doc_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         store_blocking(|| self.load_snapshot_blocking(doc_id))
     }
@@ -575,30 +1086,19 @@ impl DocsStore {
         Ok(self.load_merged(doc_id)?.map(|(bytes, _, _)| bytes))
     }
 
-    /// How many loads have merged snapshot deltas so far.
     pub fn delta_merges(&self) -> u64 {
         self.delta_merges.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// From now on, refuse deltas: savers write whole snapshots, which every
-    /// version of Zeron reads. For the last moments before a restart into
-    /// another version (which may be an older one).
     pub fn stop_snapshot_deltas(&self) {
         self.deltas_stopped
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Whether [`Self::stop_snapshot_deltas`] has been called.
     pub fn snapshot_deltas_stopped(&self) -> bool {
         self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Save Loro updates on top of `doc_id`'s snapshot, with the cursor the
-    /// doc's state covers once they are applied. `base` is the token the
-    /// caller's last full save returned ([`Self::save_base_snapshot`]); any
-    /// full write since then (another writer, a rebuild, a delete) replaced
-    /// that base, and this returns `Ok(false)` without writing: the caller
-    /// saves a full snapshot instead.
     pub fn append_snapshot_delta(
         &self,
         doc_id: &str,
@@ -610,39 +1110,47 @@ impl DocsStore {
             if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(false);
             }
-            let mut conn = self.snap_conn();
-            // From memory, not the row: `saved_at` sits after the blob, and
-            // reading it walks the whole snapshot's overflow pages.
-            let saved_at = match self.bases.lock().unwrap_or_else(PoisonError::into_inner).get(doc_id) {
-                Some(&(token, saved_at)) if token == base => saved_at,
-                _ => return Ok(false),
-            };
-            // IMMEDIATE: take the write lock up front, so a busy store waits
-            // out its busy timeout here instead of failing at the INSERT.
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            // The primary key alone: no read of the blob.
-            let has_base: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM snapshots WHERE doc_id = ?1)",
-                params![doc_id],
-                |row| row.get(0),
-            )?;
-            if !has_base {
-                return Ok(false);
-            }
-            tx.execute(
-                "INSERT INTO snapshot_deltas (doc_id, bytes, cursor, base_saved_at, seq)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) + 1 FROM snapshot_deltas
-                                          WHERE doc_id = ?1 AND base_saved_at = ?4))",
-                params![doc_id, bytes, cursor as i64, saved_at],
-            )?;
-            self.invalidate_failed_publication(&tx, doc_id)?;
-            tx.commit()?;
-            Ok(true)
+            self.wait_for_outbox();
+            self.retry_snap_conn(|conn| {
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let saved_at = match self
+                    .bases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(doc_id)
+                {
+                    Some(&(token, saved_at)) if token == base => saved_at,
+                    _ => return Ok(false),
+                };
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let current: Option<i64> = tx
+                    .query_row(
+                        "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
+                        params![doc_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if current != Some(saved_at) {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO snapshot_deltas (doc_id, bytes, cursor, base_saved_at, seq)
+                     VALUES (?1, ?2, ?3, ?4, (SELECT COALESCE(MAX(seq), 0) + 1 FROM snapshot_deltas
+                                              WHERE doc_id = ?1 AND base_saved_at = ?4))",
+                    params![doc_id, bytes, cursor as i64, saved_at],
+                )?;
+                self.invalidate_failed_publication(&tx, doc_id)?;
+                tx.commit()?;
+                Ok(true)
+            })
         })
     }
 
-    /// Like [`Self::save_verified_snapshot_with_cursor`], and returns the base
-    /// token deltas on top of this snapshot must name.
     pub fn save_base_snapshot(
         &self,
         doc_id: &str,
@@ -655,7 +1163,6 @@ impl DocsStore {
         })
     }
 
-    /// (rows, bytes) of saved deltas, for diagnostics and tests.
     pub fn snapshot_delta_stats(&self, doc_id: &str) -> Result<(u64, u64), StoreError> {
         store_blocking(|| {
             Ok(self.snap_conn().query_row(
@@ -666,15 +1173,12 @@ impl DocsStore {
         })
     }
 
-    /// A full write replaced `doc_id`'s base: its deltas go in the same
-    /// transaction, and earlier base tokens stop matching.
-    fn replace_base(&self, tx: &rusqlite::Transaction<'_>, doc_id: &str) -> Result<(), StoreError> {
+    fn replace_base(&self, tx: &rusqlite::Transaction<'_>, doc_id: &str) -> rusqlite::Result<()> {
         tx.execute("DELETE FROM snapshot_deltas WHERE doc_id = ?1", params![doc_id])?;
         tx.execute("DELETE FROM row_deltas WHERE doc_id = ?1", params![doc_id])?;
         Ok(())
     }
 
-    /// Called after the full write commits, with the connection still held.
     fn new_base(&self, doc_id: &str, saved_at: i64) -> u64 {
         self.loaded
             .lock()
@@ -690,7 +1194,6 @@ impl DocsStore {
         token
     }
 
-    /// Save (upsert) the snapshot for `doc_id`.
     pub fn save_snapshot(&self, doc_id: &str, bytes: &[u8]) -> Result<(), StoreError> {
         store_blocking(|| self.save_snapshot_blocking(doc_id, bytes))
     }
@@ -699,57 +1202,55 @@ impl DocsStore {
         self.save_snapshot_inner(doc_id, bytes).map(drop)
     }
 
-    /// Like [`Self::save_snapshot`], and returns the base token row deltas
-    /// on top of this snapshot must name ([`Self::append_row_delta`]).
     pub fn save_snapshot_base(&self, doc_id: &str, bytes: &[u8]) -> Result<u64, StoreError> {
         store_blocking(|| self.save_snapshot_inner(doc_id, bytes))
     }
 
-    /// Store what changed since the last save of `doc_id`, after its whole
-    /// snapshot. `base` is the token that snapshot's save returned; any full
-    /// write since (another writer, a delete), or a coming version change
-    /// ([`Self::stop_snapshot_deltas`]), refuses with `Ok(false)` and the
-    /// caller saves whole.
     pub fn append_row_delta(&self, doc_id: &str, base: u64, bytes: &[u8]) -> Result<bool, StoreError> {
         store_blocking(|| {
             if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(false);
             }
-            let mut conn = self.snap_conn();
-            let saved_at = match self.bases.lock().unwrap_or_else(PoisonError::into_inner).get(doc_id) {
-                Some(&(token, saved_at)) if token == base => saved_at,
-                _ => return Ok(false),
-            };
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            // The base on disk must still be the one the token names: another
-            // process writing the same file (an older build) may have replaced
-            // it, and deltas on a stale base would never load. (Row-delta docs
-            // are small JSON replicas: reading past their blob is cheap.)
-            let current: Option<i64> = tx
-                .query_row(
-                    "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
-                    params![doc_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if current != Some(saved_at) {
-                return Ok(false);
-            }
-            tx.execute(
-                "INSERT INTO row_deltas (doc_id, bytes, base_saved_at, seq)
-                 VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM row_deltas
-                                      WHERE doc_id = ?1 AND base_saved_at = ?3))",
-                params![doc_id, bytes, saved_at],
-            )?;
-            tx.commit()?;
-            Ok(true)
+            self.wait_for_outbox();
+            self.retry_snap_conn(|conn| {
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let saved_at = match self
+                    .bases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(doc_id)
+                {
+                    Some(&(token, saved_at)) if token == base => saved_at,
+                    _ => return Ok(false),
+                };
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(false);
+                }
+                let current: Option<i64> = tx
+                    .query_row(
+                        "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
+                        params![doc_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if current != Some(saved_at) {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO row_deltas (doc_id, bytes, base_saved_at, seq)
+                     VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(seq), 0) + 1 FROM row_deltas
+                                          WHERE doc_id = ?1 AND base_saved_at = ?3))",
+                    params![doc_id, bytes, saved_at],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            })
         })
     }
 
-    /// `doc_id`'s whole snapshot and the row deltas saved on it: the chain
-    /// (contiguous from seq 1, oldest first) and any rows after a break
-    /// (a lost row). Deltas on a base something else rewrote (a build
-    /// without this table) are left out. One read transaction.
     #[allow(clippy::type_complexity)]
     pub fn load_row_deltas(
         &self,
@@ -786,7 +1287,6 @@ impl DocsStore {
         })
     }
 
-    /// (rows, bytes) of row deltas saved for `doc_id` (diagnostics, tests).
     pub fn row_delta_stats(&self, doc_id: &str) -> Result<(u64, u64), StoreError> {
         store_blocking(|| {
             Ok(self.snap_conn().query_row(
@@ -798,23 +1298,22 @@ impl DocsStore {
     }
 
     fn save_snapshot_inner(&self, doc_id: &str, bytes: &[u8]) -> Result<u64, StoreError> {
-        let mut conn = self.snap_conn();
-        let saved_at = now_ms();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (doc_id, bytes, saved_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at",
-            params![doc_id, bytes, saved_at],
-        )?;
-        self.replace_base(&tx, doc_id)?;
-        self.invalidate_failed_publication(&tx, doc_id)?;
-        tx.commit()?;
-        Ok(self.new_base(doc_id, saved_at))
+        self.wait_for_outbox();
+        self.retry_snap_conn(|conn| {
+            let saved_at = now_ms();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO snapshots (doc_id, bytes, saved_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at",
+                params![doc_id, bytes, saved_at],
+            )?;
+            self.replace_base(&tx, doc_id)?;
+            self.invalidate_failed_publication(&tx, doc_id)?;
+            tx.commit()?;
+            Ok(self.new_base(doc_id, saved_at))
+        })
     }
 
-    /// Save the snapshot together with its chat2 room cursor and doc epoch —
-    /// ONE transaction, so bytes and cursor can never disagree (the C2 rule;
-    /// a divergent pair is exactly the restored-backup redownload bug).
     pub fn save_snapshot_with_cursor(
         &self,
         doc_id: &str,
@@ -832,20 +1331,22 @@ impl DocsStore {
         cursor: u64,
         epoch: u32,
     ) -> Result<(), StoreError> {
-        let mut conn = self.snap_conn();
-        let saved_at = now_ms();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
-                 cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 0",
-            params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
-        )?;
-        self.replace_base(&tx, doc_id)?;
-        self.invalidate_failed_publication(&tx, doc_id)?;
-        tx.commit()?;
-        self.new_base(doc_id, saved_at);
-        Ok(())
+        self.wait_for_outbox();
+        self.retry_snap_conn(|conn| {
+            let saved_at = now_ms();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
+                     cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 0",
+                params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
+            )?;
+            self.replace_base(&tx, doc_id)?;
+            self.invalidate_failed_publication(&tx, doc_id)?;
+            tx.commit()?;
+            self.new_base(doc_id, saved_at);
+            Ok(())
+        })
     }
 
     pub fn save_verified_snapshot_with_cursor(
@@ -868,26 +1369,23 @@ impl DocsStore {
         cursor: u64,
         epoch: u32,
     ) -> Result<u64, StoreError> {
-        let mut conn = self.snap_conn();
-        let saved_at = now_ms();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch, cursor_verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)
-             ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
-                 cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 1",
-            params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
-        )?;
-        self.replace_base(&tx, doc_id)?;
-        self.invalidate_failed_publication(&tx, doc_id)?;
-        tx.commit()?;
-        Ok(self.new_base(doc_id, saved_at))
+        self.wait_for_outbox();
+        self.retry_snap_conn(|conn| {
+            let saved_at = now_ms();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO snapshots (doc_id, bytes, saved_at, cursor, epoch, cursor_verified) VALUES (?1, ?2, ?3, ?4, ?5, 1)
+                 ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at,
+                     cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 1",
+                params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
+            )?;
+            self.replace_base(&tx, doc_id)?;
+            self.invalidate_failed_publication(&tx, doc_id)?;
+            tx.commit()?;
+            Ok(self.new_base(doc_id, saved_at))
+        })
     }
 
-    /// The cursor of the newest saved state: the last delta's when there are
-    /// deltas (a reset may have lowered it), else the snapshot row's.
-    /// The cursor a load of `doc_id` comes back with
-    /// ([`Self::load_snapshot_with_cursor`]): with deltas on disk only a merge
-    /// can tell which ones apply, so it runs one (a chat open's rare case).
     pub fn snapshot_cursor(&self, doc_id: &str) -> Result<u64, StoreError> {
         store_blocking(|| {
             let has_deltas = self
@@ -930,8 +1428,6 @@ impl DocsStore {
             .unwrap_or(false))
     }
 
-    /// Snapshot + chat2 cursor + epoch. Pre-migration rows (or rows written
-    /// by [`Self::save_snapshot`]) read back as `(bytes, 0, 0)`.
     pub fn load_snapshot_with_cursor(
         &self,
         doc_id: &str,
@@ -939,7 +1435,6 @@ impl DocsStore {
         store_blocking(|| self.load_snapshot_with_cursor_blocking(doc_id))
     }
 
-    /// Read admission metadata without fetching or decoding the snapshot blob.
     pub fn snapshot_epoch(&self, doc_id: &str) -> Result<u32, StoreError> {
         store_blocking(|| {
             Ok(self
@@ -961,17 +1456,8 @@ impl DocsStore {
         self.load_merged(doc_id)
     }
 
-    /// The snapshot row with the clean run of its deltas applied, and the
-    /// cursor that state covers. Bytes and cursor stay a pair: the merged
-    /// state goes with the last APPLIED delta's cursor (and only if it was
-    /// saved on this base: an older build may have rewritten the row), an
-    /// unmergeable one with the base's own. Rows after a stop are moved to
-    /// the doc's parked inbox, which an open replays until nothing waits:
-    /// they may hold ops (relay rows, local ops) nothing else still has.
     fn load_merged(&self, doc_id: &str) -> Result<Option<(Vec<u8>, u64, u32)>, StoreError> {
         let mut conn = self.snap_conn();
-        // The row and its deltas from ONE read transaction: a write on the
-        // other connection between the two reads can't pair them wrongly.
         let read = conn.transaction()?;
         let row = read
             .query_row(
@@ -1003,8 +1489,6 @@ impl DocsStore {
         if let Some((at, kind)) = merge.stop {
             self.park_delta_tail(doc_id, &deltas[at..], kind)?;
         }
-        // New deltas may follow these only if the whole chain merged and
-        // all of it extends this base; else the next save is whole.
         if merge.stop.is_none()
             && let Some(version) = &merge.version
             && deltas.iter().all(|delta| delta.base_saved_at == saved_at)
@@ -1022,9 +1506,6 @@ impl DocsStore {
         }))
     }
 
-    /// Record a loaded state as a delta base, unless this process already
-    /// tracks a base for the doc (a live saver's, or a newer full write):
-    /// never displace one.
     fn offer_base(
         &self,
         doc_id: &str,
@@ -1052,9 +1533,6 @@ impl DocsStore {
             );
     }
 
-    /// The state a load of `doc_id` found on disk, if it is still the doc's
-    /// current base: a saver that adopts it writes deltas from there instead
-    /// of a whole first save. Taken once.
     pub fn adopt_loaded_base(&self, doc_id: &str) -> Option<LoadedBase> {
         let loaded = self
             .loaded
@@ -1070,52 +1548,54 @@ impl DocsStore {
         (current == Some(loaded.token)).then_some(loaded)
     }
 
-    /// Move the rows from a merge's stop onward out of the delta chain, into
-    /// the doc's parked inbox (an undecodable row is dropped: nothing can
-    /// read it). One transaction: the chain then ends at its clean run.
     fn park_delta_tail(&self, doc_id: &str, tail: &[Delta], kind: MergeStop) -> Result<(), StoreError> {
-        let mut conn = self.snap_conn();
-        let tx = conn.transaction()?;
-        let parked = format!("{doc_id}#parked");
-        for (i, delta) in tail.iter().enumerate() {
-            if !(i == 0 && kind == MergeStop::Undecodable) {
+        self.wait_for_outbox();
+        self.retry_snap_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let parked = format!("{doc_id}#parked");
+            for (i, delta) in tail.iter().enumerate() {
+                if !(i == 0 && kind == MergeStop::Undecodable) {
+                    tx.execute(
+                        "INSERT INTO chat_inbox (doc_id, bytes) VALUES (?1, ?2)",
+                        params![parked, delta.bytes],
+                    )?;
+                }
                 tx.execute(
-                    "INSERT INTO chat_inbox (doc_id, bytes) VALUES (?1, ?2)",
-                    params![parked, delta.bytes],
+                    "DELETE FROM snapshot_deltas WHERE ordinal = ?1",
+                    params![delta.ordinal],
                 )?;
             }
-            tx.execute("DELETE FROM snapshot_deltas WHERE ordinal = ?1", params![delta.ordinal])?;
-        }
-        tx.commit()?;
+            tx.commit()
+        })?;
         tracing::warn!(doc = doc_id, rows = tail.len(), ?kind, "snapshot deltas after a gap moved to the parked inbox");
         Ok(())
     }
 
-    /// Delete the snapshot row for `doc_id` (destructive schema breaks: the
-    /// legacy `workspace` row is dropped on open). Missing rows are a no-op.
     pub fn delete_snapshot(&self, doc_id: &str) -> Result<(), StoreError> {
         store_blocking(|| self.delete_snapshot_blocking(doc_id))
     }
 
     fn delete_snapshot_blocking(&self, doc_id: &str) -> Result<(), StoreError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM snapshots WHERE doc_id = ?1", params![doc_id])?;
-        self.replace_base(&tx, doc_id)?;
-        tx.execute("DELETE FROM chat_outbox WHERE doc_id = ?1", params![doc_id])?;
-        tx.execute(
-            "DELETE FROM chat_inbox WHERE doc_id = ?1 OR doc_id = ?1 || '#parked'",
-            params![doc_id],
-        )?;
-        tx.execute(
-            "DELETE FROM chat_sync_jobs WHERE doc_id = ?1",
-            params![doc_id],
-        )?;
-        tx.execute(
-            "DELETE FROM chat_outbox_initialized WHERE doc_id = ?1",
-            params![doc_id],
-        )?;
-        tx.commit()?;
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        self.retry_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM snapshots WHERE doc_id = ?1", params![doc_id])?;
+            self.replace_base(&tx, doc_id)?;
+            tx.execute("DELETE FROM chat_outbox WHERE doc_id = ?1", params![doc_id])?;
+            tx.execute(
+                "DELETE FROM chat_inbox WHERE doc_id = ?1 OR doc_id = ?1 || '#parked'",
+                params![doc_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_sync_jobs WHERE doc_id = ?1",
+                params![doc_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chat_outbox_initialized WHERE doc_id = ?1",
+                params![doc_id],
+            )?;
+            tx.commit()
+        })?;
         self.bases
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1127,7 +1607,6 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Whether a snapshot row exists for `doc_id` — presence only, no blob read.
     pub fn has_snapshot(&self, doc_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| self.has_snapshot_blocking(doc_id))
     }
@@ -1144,8 +1623,6 @@ impl DocsStore {
         Ok(hit.is_some())
     }
 
-    /// The full command ledger — profile-import reads the source's claims so
-    /// imported pending commands can never re-execute under the new profile.
     pub fn processed_commands(&self) -> Result<Vec<(String, i64)>, StoreError> {
         store_blocking(|| self.processed_commands_blocking())
     }
@@ -1159,8 +1636,6 @@ impl DocsStore {
         Ok(rows)
     }
 
-    /// Merge foreign ledger claims (profile import). Existing claims win;
-    /// returns how many rows were newly inserted.
     pub fn import_processed_commands(&self, rows: &[(String, i64)]) -> Result<usize, StoreError> {
         store_blocking(|| self.import_processed_commands_blocking(rows))
     }
@@ -1169,18 +1644,25 @@ impl DocsStore {
         &self,
         rows: &[(String, i64)],
     ) -> Result<usize, StoreError> {
-        let mut inserted = 0;
-        let conn = self.conn();
-        for (command_id, processed_at) in rows {
-            inserted += conn.execute(
-                "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
-                params![command_id, processed_at],
-            )?;
+        if rows.is_empty() {
+            return Ok(0);
         }
-        Ok(inserted)
+        self.retry_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut inserted = 0;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
+                )?;
+                for (command_id, processed_at) in rows {
+                    inserted += stmt.execute(params![command_id, processed_at])?;
+                }
+            }
+            tx.commit()?;
+            Ok(inserted)
+        })
     }
 
-    /// Whether `command_id` has already been claimed for execution.
     pub fn is_processed(&self, command_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| self.is_processed_blocking(command_id))
     }
@@ -1197,29 +1679,25 @@ impl DocsStore {
         Ok(hit.is_some())
     }
 
-    /// Claim `command_id` for execution — call BEFORE executing (ledger rule:
-    /// a crash mid-execution must never re-run the command). Returns `true`
-    /// if this call claimed it, `false` if it was already processed.
     pub fn mark_processed(&self, command_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| self.mark_processed_blocking(command_id))
     }
 
     fn mark_processed_blocking(&self, command_id: &str) -> Result<bool, StoreError> {
-        let changed = self.conn().execute(
-            "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
-            params![command_id, now_ms()],
-        )?;
+        let changed = self.retry_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
+                params![command_id, now_ms()],
+            )
+        })?;
         Ok(changed > 0)
     }
 
-    // Every snapshot path, including ACK/cursor persistence, must retain a
-    // replay obligation for operations whose outbox write failed. Invalidate
-    // the marker atomically with those operations becoming durable in a snapshot.
     fn invalidate_failed_publication(
         &self,
         tx: &rusqlite::Transaction<'_>,
         doc_id: &str,
-    ) -> Result<(), StoreError> {
+    ) -> rusqlite::Result<()> {
         if self
             .failed_publications
             .lock()
@@ -1234,40 +1712,140 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Reclaim free space: WAL truncate, then a VACUUM only past the
-    /// free-page thresholds, under a short busy timeout. Cheap when there is
-    /// nothing to reclaim. Blocking and holds the store for the VACUUM (it
-    /// rewrites the live database) — run it off any latency-sensitive path;
-    /// best-effort — problems are logged, never returned.
     pub fn reclaim_free_space(&self) {
+        self.reclaim_free_space_inner(|| {});
+    }
+
+    fn reclaim_free_space_inner(&self, on_enter: impl FnOnce()) {
         store_blocking(|| {
-            let conn = self.conn();
-            let Some(path) = conn.path().map(std::path::PathBuf::from) else {
+            if self.maintenance_should_yield() {
                 return;
+            }
+            let conn = match Connection::open(&self.path) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    tracing::warn!(%err, "docs store: reclaim skipped");
+                    return;
+                }
             };
             if let Err(err) = conn.busy_timeout(MAINTENANCE_BUSY_TIMEOUT) {
                 tracing::warn!(%err, "docs store: reclaim skipped");
                 return;
             }
-            maintain(&conn, &path);
-            if let Err(err) = conn.busy_timeout(STORE_BUSY_TIMEOUT) {
-                tracing::warn!(%err, "docs store: busy timeout not restored after reclaim");
-            }
+            let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+            let _ = conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES);
+            let Some(guard) = MaintenanceGuard::try_enter(&self.outbox_gate, &conn) else {
+                return;
+            };
+            on_enter();
+            maintain_with(&conn, &self.path, || self.maintenance_should_yield());
+            drop(conn);
+            drop(guard);
         });
     }
 
-    fn snap_conn(&self) -> MutexGuard<'_, Connection> {
-        self.snap_conn.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn next_sidecar_rev(
+        &self,
+        blob_key: &str,
+        chat_id: &str,
+        part_id: &str,
+        content_type: &str,
+        durable_body: Option<&[u8]>,
+    ) -> Result<u64, StoreError> {
+        store_blocking(|| {
+            let rev: i64 = self.retry_conn(|conn| {
+                conn.query_row(
+                    "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_rev, pending_body)
+                     VALUES (?1, ?2, ?3, ?4, 1, CASE WHEN ?5 IS NOT NULL THEN 1 ELSE NULL END, ?5)
+                     ON CONFLICT(blob_key) DO UPDATE SET
+                        chat_id = excluded.chat_id,
+                        part_id = excluded.part_id,
+                        content_type = CASE
+                            WHEN excluded.pending_body IS NOT NULL THEN excluded.content_type
+                            ELSE sidecar_blobs.content_type
+                        END,
+                        rev = sidecar_blobs.rev + 1,
+                        pending_rev = CASE
+                            WHEN excluded.pending_body IS NOT NULL THEN sidecar_blobs.rev + 1
+                            ELSE sidecar_blobs.pending_rev
+                        END,
+                        pending_body = CASE
+                            WHEN excluded.pending_body IS NOT NULL THEN excluded.pending_body
+                            ELSE sidecar_blobs.pending_body
+                        END
+                     RETURNING rev",
+                    params![blob_key, chat_id, part_id, content_type, durable_body],
+                    |row| row.get(0),
+                )
+            })?;
+            Ok(rev as u64)
+        })
     }
 
-    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
-        // A poisoned lock only means another thread panicked mid-query; the
-        // connection itself is still usable.
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn ack_sidecar_correction(
+        &self,
+        blob_key: &str,
+        acked_rev: u64,
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            self.retry_conn(|conn| {
+                conn.execute(
+                    "UPDATE sidecar_blobs
+                     SET pending_rev = NULL, pending_body = NULL
+                     WHERE blob_key = ?1 AND pending_rev IS NOT NULL AND pending_rev <= ?2",
+                    params![blob_key, acked_rev as i64],
+                )
+            })?;
+            Ok(())
+        })
+    }
+
+    pub fn list_pending_sidecar_corrections(
+        &self,
+    ) -> Result<Vec<PendingSidecarCorrection>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT blob_key, chat_id, part_id, content_type, pending_rev, pending_body
+                 FROM sidecar_blobs
+                 WHERE pending_body IS NOT NULL AND pending_rev IS NOT NULL
+                 ORDER BY pending_rev ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PendingSidecarCorrection {
+                        blob_key: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        part_id: row.get(2)?,
+                        content_type: row.get(3)?,
+                        rev: row.get::<_, i64>(4)? as u64,
+                        body: row.get(5)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    fn snap_conn(&self) -> TimedMutexGuard<'_, Connection> {
+        self.snap_conn.lock()
+    }
+
+    pub(crate) fn conn(&self) -> TimedMutexGuard<'_, Connection> {
+        self.conn.lock()
     }
 }
 
-/// One saved delta row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSidecarCorrection {
+    pub blob_key: String,
+    pub chat_id: String,
+    pub part_id: String,
+    pub content_type: String,
+    pub rev: u64,
+    pub body: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 struct Delta {
     ordinal: i64,
@@ -1277,7 +1855,6 @@ struct Delta {
     seq: i64,
 }
 
-/// `doc_id`'s saved deltas, oldest first.
 fn load_deltas(conn: &Connection, doc_id: &str) -> Result<Vec<Delta>, StoreError> {
     let mut q = conn.prepare_cached(
         "SELECT ordinal, bytes, cursor, base_saved_at, seq FROM snapshot_deltas WHERE doc_id = ?1 ORDER BY ordinal",
@@ -1296,33 +1873,20 @@ fn load_deltas(conn: &Connection, doc_id: &str) -> Result<Vec<Delta>, StoreError
     Ok(rows)
 }
 
-/// Why a merge stopped before the end of the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeStop {
-    /// A number missing from the chain: a lost row.
     Gap,
-    /// Ops that build on ops the store doesn't hold.
     Pending,
-    /// Bytes that don't decode.
     Undecodable,
 }
 
 struct Merge {
     merged: Option<Vec<u8>>,
-    /// The merged state's version.
     version: Option<loro::VersionVector>,
-    /// How many deltas, from the first, applied cleanly.
     applied: usize,
-    /// Where the run stopped, and why.
     stop: Option<(usize, MergeStop)>,
 }
 
-/// The base with the longest run of its deltas that applies cleanly, in
-/// order. The run ends at a missing chain number (a lost row: rows after it
-/// may import cleanly, being concurrent ops, yet the cursor would then mark
-/// the lost ops received), at a delta whose ops build on ops the store
-/// doesn't hold (Loro parks them and an export drops them), or at one that
-/// doesn't decode. `merged` is `None` when not one delta applies.
 fn merge_deltas(doc_id: &str, base: &[u8], deltas: &[Delta]) -> Merge {
     let none = |stop| Merge { merged: None, version: None, applied: 0, stop };
     let doc = loro::LoroDoc::new();
@@ -1361,7 +1925,6 @@ fn merge_deltas(doc_id: &str, base: &[u8], deltas: &[Delta]) -> Merge {
     if applied == 0 {
         return none(stop);
     }
-    // A stop may have left parked ops inside `doc`: rebuild from the clean run.
     let doc = if stop.is_some() {
         let clean = loro::LoroDoc::new();
         if clean.import(base).is_err() {
@@ -1402,10 +1965,8 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         if version <= current {
             continue;
         }
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(column) = sql.strip_prefix("ADD COLUMN IF MISSING ") {
-            // `table column declaration`: an earlier build may have the
-            // column already (pre-release schemas were edited in place).
             let mut parts = column.splitn(3, ' ');
             let (Some(table), Some(name), Some(declaration)) =
                 (parts.next(), parts.next(), parts.next())
@@ -1433,23 +1994,26 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Fold and truncate a bloated WAL, then reclaim free pages if they dominate
-/// the file. Every step is best-effort — failures (including SQLITE_BUSY from
-/// another connection) are logged. Steady-state WAL growth is handled by
-/// SQLite's auto-checkpoint plus `journal_size_limit`, so there is no
-/// periodic pass.
-fn maintain(conn: &Connection, path: &Path) {
+fn maintain_with(conn: &Connection, path: &Path, should_yield: impl Fn() -> bool) {
+    if should_yield() {
+        return;
+    }
     checkpoint_truncate(conn, path, "open");
-    match reclaim_free_pages(conn) {
-        // VACUUM in WAL mode writes the whole live database into the WAL.
-        Ok(true) => checkpoint_truncate(conn, path, "vacuum"),
+    if should_yield() {
+        return;
+    }
+    match reclaim_free_pages_with(conn, &should_yield) {
+        Ok(true) => {
+            if !should_yield() {
+                checkpoint_truncate(conn, path, "vacuum");
+            }
+        }
         Ok(false) => {}
         Err(err) => tracing::warn!(%err, "docs store: VACUUM skipped"),
     }
 }
 
-/// `PRAGMA wal_checkpoint(TRUNCATE)`; logs instead of failing.
-fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) {
+fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) -> bool {
     let wal_path = path.with_extension("sqlite3-wal");
     let wal_bytes = || std::fs::metadata(&wal_path).map_or(0, |m| m.len());
     let before = wal_bytes();
@@ -1467,22 +2031,36 @@ fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) {
                     "docs store: WAL checkpointed and truncated"
                 );
             }
+            true
         }
-        Ok((_, frames)) => tracing::warn!(
-            reason,
-            frames,
-            wal_bytes = before,
-            "docs store: WAL checkpoint busy (another connection is active); left for later"
-        ),
-        Err(err) => tracing::warn!(reason, %err, "docs store: WAL checkpoint failed"),
+        Ok((_, frames)) => {
+            tracing::warn!(
+                reason,
+                frames,
+                wal_bytes = before,
+                "docs store: WAL checkpoint busy (another connection is active); left for later"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(reason, %err, "docs store: WAL checkpoint failed");
+            false
+        }
     }
 }
 
-/// VACUUM when free pages are both a large fraction of the file and above an
-/// absolute floor. Returns whether a VACUUM ran. Rewrite cost is linear in the
-/// LIVE size (~0.6 s for 150 MB live / 70 MB free on an M-series SSD, warm
-/// cache); healthy databases skip it entirely.
+#[cfg(test)]
 fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<bool> {
+    reclaim_free_pages_with(conn, || false)
+}
+
+fn reclaim_free_pages_with(
+    conn: &Connection,
+    should_yield: impl Fn() -> bool,
+) -> rusqlite::Result<bool> {
+    if should_yield() {
+        return Ok(false);
+    }
     let pragma = |name: &str| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
     let page_size = pragma("page_size")?;
     let page_count = pragma("page_count")?;
@@ -1491,6 +2069,41 @@ fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<bool> {
         return Ok(false);
     }
     let started = Instant::now();
+    let auto_vacuum = pragma("auto_vacuum")?;
+    if auto_vacuum == 2 {
+        let mut reclaimed_any = false;
+        let mut remaining = freelist;
+        while remaining > 0 {
+            if should_yield() {
+                tracing::info!(
+                    remaining_free_bytes = remaining * page_size,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "docs store: incremental vacuum yielded to outbox write"
+                );
+                return Ok(reclaimed_any);
+            }
+            run_incremental_vacuum_chunk(conn, INCREMENTAL_VACUUM_PAGES)?;
+            reclaimed_any = true;
+            let next = pragma("freelist_count")?;
+            if next >= remaining {
+                break;
+            }
+            remaining = next;
+        }
+        let after = pragma("page_count")? * page_size;
+        tracing::info!(
+            bytes_before = page_count * page_size,
+            bytes_after = after,
+            free_bytes = (freelist - remaining) * page_size,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "docs store: reclaimed free pages with incremental_vacuum"
+        );
+        return Ok(reclaimed_any);
+    }
+    if should_yield() {
+        return Ok(false);
+    }
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.execute_batch("VACUUM")?;
     let after = pragma("page_count")? * page_size;
     tracing::info!(
@@ -1498,9 +2111,16 @@ fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<bool> {
         bytes_after = after,
         free_bytes = freelist * page_size,
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "docs store: reclaimed free pages with VACUUM"
+        "docs store: reclaimed free pages with VACUUM and enabled incremental auto_vacuum"
     );
     Ok(true)
+}
+
+fn run_incremental_vacuum_chunk(conn: &Connection, pages: i64) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA incremental_vacuum({pages})"))?;
+    let mut rows = stmt.query([])?;
+    while rows.next()?.is_some() {}
+    Ok(())
 }
 
 fn worth_vacuuming(page_size: i64, page_count: i64, freelist: i64) -> bool {
@@ -1523,9 +2143,6 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
-    /// A build that predates `snapshot_deltas` reads only the snapshots row.
-    /// Its bytes and cursor must stay a pair: the base's own cursor, never
-    /// one only the deltas reach. New readers see base + deltas.
     #[test]
     fn deltas_leave_the_snapshot_row_an_honest_older_pair() {
         let dir = tempfile::tempdir().unwrap();
@@ -1559,7 +2176,6 @@ mod tests {
         assert_eq!(plain.get_text("t").to_string(), "base + delta");
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 12);
 
-        // A stale base token writes nothing; a delete forgets the base.
         store.save_snapshot("chat", &bytes).unwrap();
         assert!(!store.append_snapshot_delta("chat", base, &update, 13).unwrap());
         assert_eq!(store.snapshot_delta_stats("chat").unwrap(), (0, 0));
@@ -1567,10 +2183,6 @@ mod tests {
         assert!(store.load_snapshot("chat").unwrap().is_none());
     }
 
-    /// beta → stable → beta: a build without `snapshot_deltas` rewrites the
-    /// snapshots row (here after a room reset, with a LOWER cursor) and
-    /// leaves the deltas behind. Back on this build, their ops still merge
-    /// (same doc), but their older-room cursor must not be believed.
     #[test]
     fn a_downgrade_rewrite_strips_stale_deltas_of_their_cursor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1587,7 +2199,6 @@ mod tests {
         let update = doc.export(loro::ExportMode::updates(&base_vv)).unwrap();
         assert!(store.append_snapshot_delta("chat", base, &update, 950).unwrap());
 
-        // The older build: plain upsert of the row, nothing else.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let stable = loro::LoroDoc::new();
         stable.get_text("other").insert(0, "stable's own edit").unwrap();
@@ -1608,8 +2219,6 @@ mod tests {
         assert_eq!(loaded.get_text("other").to_string(), "stable's own edit");
     }
 
-    /// base (cursor 10) with three chained deltas (cursors 11, 12, 13), each
-    /// exported from the version the one before it left.
     fn chained_deltas(store: &DocsStore) -> (u64, Vec<Vec<u8>>) {
         let doc = loro::LoroDoc::new();
         let text = doc.get_text("t");
@@ -1635,10 +2244,6 @@ mod tests {
         (doc.get_text("t").to_string(), cursor)
     }
 
-    /// A lost middle row (salvage after damage, a second writer) leaves a
-    /// later delta whose ops build on ops nobody holds. Its cursor must not
-    /// count: the load ends at the last delta that applied, and the room
-    /// resends everything after it.
     #[test]
     fn a_lost_middle_delta_ends_the_load_at_the_last_whole_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1654,7 +2259,6 @@ mod tests {
             .unwrap();
         assert_eq!(loaded_text(&store), ("base one".into(), 11));
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 11);
-        // The intact row after the gap waits in the parked inbox.
         assert_eq!(store.pending_chat_inbox("chat#parked").unwrap().0, vec![deltas[2].clone()]);
         assert_eq!(store.snapshot_delta_stats("chat").unwrap().0, 1);
         let plain = loro::LoroDoc::new();
@@ -1662,10 +2266,6 @@ mod tests {
         assert_eq!(plain.get_text("t").to_string(), "base one");
     }
 
-    /// Pre-release builds created snapshot_deltas without base_saved_at, or
-    /// without seq, or with both under one migration. Each store opens, its
-    /// old rows can't claim a cursor (they go to the parked inbox), and new
-    /// deltas work.
     #[test]
     fn stores_from_earlier_delta_schemas_open_and_work() {
         let shapes = [
@@ -1690,14 +2290,13 @@ mod tests {
                 (base, old, doc.export(loro::ExportMode::updates(&vv)).unwrap())
             };
             {
-                // The earlier build: its table, its rows, its migration count.
                 let store = DocsStore::open(dir.path()).unwrap();
                 store.save_verified_snapshot_with_cursor("chat", &base_bytes, 10, 2).unwrap();
                 let conn = store.conn();
                 conn.execute_batch(&format!(
                     "DROP TABLE snapshot_deltas;
                      CREATE TABLE snapshot_deltas ({columns}) STRICT;
-                     DELETE FROM schema_migrations WHERE version > (SELECT MAX(version) - 3 FROM schema_migrations);"
+                     DELETE FROM schema_migrations WHERE version > 9;"
                 ))
                 .unwrap();
                 let fields = match shape {
@@ -1722,10 +2321,7 @@ mod tests {
             let loaded = loro::LoroDoc::new();
             loaded.import(&bytes).unwrap();
             let text = loaded.get_text("t").to_string();
-            // Shape 2's old row is a clean chain start on a stale base: its
-            // ops merge, its cursor doesn't count. The others park it.
             assert!(text == "base" || text == "base old", "shape {shape}: {text}");
-            // New deltas on a fresh base work.
             let reloaded = loro::LoroDoc::new();
             reloaded.import(&bytes).unwrap();
             for parked in store.pending_chat_inbox("chat#parked").unwrap().0 {
@@ -1747,10 +2343,6 @@ mod tests {
         }
     }
 
-    /// A lost row is not always a causal gap. Row 12 (peer P) is lost; row
-    /// 13 (peer Q, concurrent, not built on P) imports cleanly. The chain
-    /// number shows the loss: the cursor stays at 11, so the room resends
-    /// P's ops, and Q's row waits in the parked inbox.
     #[test]
     fn a_lost_row_before_a_concurrent_row_keeps_the_cursor_before_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1777,7 +2369,6 @@ mod tests {
         };
         let p = concurrent(2, "p");
         let q = concurrent(3, "q");
-        // Q doesn't depend on P: on its own it imports with nothing pending.
         let check = loro::LoroDoc::new();
         check.import(&doc.export(loro::ExportMode::Snapshot).unwrap()).unwrap();
         assert!(check.import(&q).unwrap().pending.is_none());
@@ -1796,16 +2387,12 @@ mod tests {
         assert_eq!(store.pending_chat_inbox("chat#parked").unwrap().0, vec![q]);
     }
 
-    /// A stop on missing dependencies (with the chain intact: a second
-    /// writer) moves the intact rows to the parked inbox, so the next whole
-    /// save, which clears the delta chain, can't take them with it.
     #[test]
     fn rows_after_a_pending_stop_survive_the_next_whole_save() {
         let dir = tempfile::tempdir().unwrap();
         let store = DocsStore::open(dir.path()).unwrap();
         let (base, deltas) = chained_deltas(&store);
         assert!(store.append_snapshot_delta("chat", base, &deltas[0], 11).unwrap());
-        // Skips " two": its ops build on ops no row holds.
         assert!(store.append_snapshot_delta("chat", base, &deltas[2], 13).unwrap());
         assert_eq!(loaded_text(&store), ("base one".into(), 11));
         assert_eq!(store.pending_chat_inbox("chat#parked").unwrap().0, vec![deltas[2].clone()]);
@@ -1819,8 +2406,6 @@ mod tests {
         );
     }
 
-    /// One undecodable delta between good ones: the load keeps the good one
-    /// before it (not just the base) and stops there.
     #[test]
     fn good_then_garbage_then_good_stops_at_the_garbage() {
         let dir = tempfile::tempdir().unwrap();
@@ -1833,8 +2418,6 @@ mod tests {
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 11);
     }
 
-    /// Deltas that don't apply leave the base and ITS cursor, not the
-    /// deltas' newer cursor with older bytes.
     #[test]
     fn unappliable_deltas_fall_back_to_the_base_pair() {
         let dir = tempfile::tempdir().unwrap();
@@ -1871,7 +2454,6 @@ mod tests {
         let b = tokio::spawn(async move {
             read.load_snapshot("registry1").unwrap();
         });
-        // Both contenders have a chance to enter the shared connection wait.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(
             started.elapsed() < std::time::Duration::from_millis(300),
@@ -1936,7 +2518,6 @@ mod tests {
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"v2-longer-bytes"[..])
         );
-        // Distinct docs do not collide.
         store.save_snapshot("chat-2", b"other").unwrap();
         assert_eq!(
             store.load_snapshot("chat-1").unwrap().as_deref(),
@@ -1949,13 +2530,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = DocsStore::open(dir.path()).unwrap();
 
-        // Plain saves (pre-chat2 path) read back with cursor/epoch 0.
         store.save_snapshot("chat-1", b"v1").unwrap();
         assert_eq!(
             store.load_snapshot_with_cursor("chat-1").unwrap(),
             Some((b"v1".to_vec(), 0, 0))
         );
-        // Cursor and bytes land together; a re-save moves both.
         store
             .save_snapshot_with_cursor("chat-1", b"v2", 41, 2)
             .unwrap();
@@ -1963,12 +2542,10 @@ mod tests {
             store.load_snapshot_with_cursor("chat-1").unwrap(),
             Some((b"v2".to_vec(), 41, 2))
         );
-        // Plain load still works for cursor-written rows.
         assert_eq!(
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"v2"[..])
         );
-        // A plain save (legacy caller) clears nothing — cursor persists…
         store.save_snapshot("chat-1", b"v3").unwrap();
         let (bytes, cursor, epoch) = store.load_snapshot_with_cursor("chat-1").unwrap().unwrap();
         assert_eq!((bytes.as_slice(), cursor, epoch), (&b"v3"[..], 41, 2));
@@ -1996,7 +2573,7 @@ mod tests {
             store.save_snapshot("chat-1", b"persisted").unwrap();
             store.mark_processed("cmd-1").unwrap();
         }
-        let store = DocsStore::open(dir.path()).unwrap(); // re-runs migrate()
+        let store = DocsStore::open(dir.path()).unwrap();
         assert_eq!(
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"persisted"[..])
@@ -2057,9 +2634,6 @@ mod publication_tests {
 mod publication_failure_tests {
     use super::*;
 
-    /// Outbox writes (every commit's, inside the commit callback) while a
-    /// 50 MB whole snapshot is saved on another thread: their latency.
-    /// Returns (max, p99) in ms over the save's duration.
     fn outbox_latency_during_a_whole_save(store: std::sync::Arc<DocsStore>) -> (f64, f64, f64) {
         outbox_latency_with_saver(store.clone(), store)
     }
@@ -2074,7 +2648,6 @@ mod publication_failure_tests {
                 seed.to_le_bytes()
             })
             .collect();
-        // Warm: the row exists, as for a chat saved before.
         store.save_snapshot_with_cursor("whale", &blob, 1, 2).unwrap();
         store.initialize_chat_outbox("busy", &[]).unwrap();
         let saving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2120,9 +2693,6 @@ mod publication_failure_tests {
         eprintln!("same, saver on its own connection: max {max:.1} ms, p99 {p99:.1} ms (save {save_ms:.0} ms)");
     }
 
-    /// A relay chat whose outbox write failed must replay its operations
-    /// unless a save made them durable. A delta is such a save: it clears the
-    /// replay obligation in its own transaction, and only if it commits.
     #[test]
     fn a_delta_save_retires_a_failed_publication_only_when_it_commits() {
         let dir = tempfile::tempdir().unwrap();
@@ -2141,13 +2711,11 @@ mod publication_failure_tests {
         doc.commit();
         let update = doc.export(loro::ExportMode::updates(&vv)).unwrap();
 
-        // The delta's own write fails: the obligation stays.
         store.conn().execute_batch("CREATE TRIGGER fail_delta BEFORE INSERT ON snapshot_deltas BEGIN SELECT RAISE(FAIL, 'injected disk failure'); END;").unwrap();
         assert!(store.append_snapshot_delta("chat", base, &update, 43).is_err());
         assert!(store.chat_outbox_initialized("chat").unwrap());
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 42);
 
-        // It commits: obligation and delta go together.
         store.conn().execute_batch("DROP TRIGGER fail_delta;").unwrap();
         assert!(store.append_snapshot_delta("chat", base, &update, 43).unwrap());
         drop(store);
@@ -2189,6 +2757,31 @@ mod publication_failure_tests {
             );
         }
     }
+
+    #[test]
+    fn enqueue_chat_update_retries_through_busy_lock_beyond_single_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(DocsStore::open(dir.path()).unwrap());
+        store.initialize_chat_outbox("chat", &[]).unwrap();
+        store
+            .conn()
+            .busy_timeout(Duration::from_millis(50))
+            .unwrap();
+        let other = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES ('other','lock-holder',X'01');").unwrap();
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || store.enqueue_chat_update("chat", "retried-batch", b"payload"))
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        other.execute_batch("COMMIT;").unwrap();
+        writer
+            .join()
+            .unwrap()
+            .expect("outbox write must retry across busy lock contention");
+        let pending = store.pending_chat_updates("chat").unwrap();
+        assert_eq!(pending, vec![("retried-batch".into(), b"payload".to_vec())]);
+    }
 }
 
 #[cfg(test)]
@@ -2206,7 +2799,6 @@ mod maintenance_tests {
         std::fs::metadata(path).map_or(0, |m| m.len())
     }
 
-    /// 48 MiB of snapshots, 40 MiB of them deleted: well past both thresholds.
     fn fragmented_store(dir: &Path) {
         let store = DocsStore::open(dir).unwrap();
         for i in 0..48 {
@@ -2230,7 +2822,6 @@ mod maintenance_tests {
         let dir = tempfile::tempdir().unwrap();
         drop(DocsStore::open(dir.path()).unwrap());
         let wal = dir.path().join("docs.sqlite3-wal");
-        // A live connection keeps the WAL from being cleaned up on close.
         let other = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
         other.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
         for i in 0..8 {
@@ -2260,7 +2851,6 @@ mod maintenance_tests {
         let before = file_len(&db);
 
         let store = DocsStore::open(dir.path()).unwrap();
-        // Open never pays for the rewrite; the reclaim pass does.
         assert!(pragma(&store.conn(), "freelist_count") > 0);
         store.reclaim_free_space();
         assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
@@ -2277,7 +2867,6 @@ mod maintenance_tests {
     fn reclaim_after_a_post_open_shrink_vacuums_without_a_relaunch() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("docs.sqlite3");
-        // Open-time maintenance finds nothing to do; the shrink happens after.
         let store = DocsStore::open(dir.path()).unwrap();
         store
             .save_snapshot("registry1", &vec![7; 48 * MIB])
@@ -2294,10 +2883,8 @@ mod maintenance_tests {
             store.load_snapshot("registry1").unwrap().unwrap().len(),
             MIB
         );
-        // The busy timeout is back at the store's normal wait.
         let busy: i64 = pragma(&store.conn(), "busy_timeout");
         assert_eq!(busy, STORE_BUSY_TIMEOUT.as_millis() as i64);
-        // Idempotent and cheap once compact.
         store.reclaim_free_space();
         assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
     }
@@ -2328,7 +2915,6 @@ mod maintenance_tests {
 
     #[test]
     fn maintenance_yields_to_a_connection_holding_the_database() {
-        // WAL lets VACUUM proceed beside a reader; a held write lock defers it.
         for (lock, vacuumed) in [
             ("BEGIN; SELECT count(*) FROM snapshots;", true),
             ("BEGIN IMMEDIATE;", false),
@@ -2356,10 +2942,700 @@ mod maintenance_tests {
             store.save_snapshot("after", b"ok").unwrap();
             assert!(store.has_snapshot("after").unwrap());
             drop(store);
-            // A deferred VACUUM simply runs on the next uncontended pass.
             let store = DocsStore::open(dir.path()).unwrap();
             store.reclaim_free_space();
             assert_eq!(pragma(&store.conn(), "freelist_count"), 0, "{lock}");
         }
+    }
+
+    #[test]
+    fn sidecar_revs_are_monotonic_across_restarts_and_ack_guards_newer_corrections() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let key = "chat1/chat1--sub--t1";
+        let r1 = store
+            .next_sidecar_rev(key, "chat1", "chat1--sub--t1", "text/plain; charset=utf-8", None)
+            .unwrap();
+        assert_eq!(r1, 1);
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+
+        let r2 = store
+            .next_sidecar_rev(
+                key,
+                "chat1",
+                "chat1--sub--t1",
+                "text/plain; charset=utf-8",
+                Some(b"redacted-v2"),
+            )
+            .unwrap();
+        assert_eq!(r2, 2);
+
+        drop(store);
+        let store = DocsStore::open(dir.path()).unwrap();
+        let pending = store.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].rev, 2);
+        assert_eq!(pending[0].body, b"redacted-v2");
+
+        let r3_routine = store
+            .next_sidecar_rev(key, "chat1", "chat1--sub--t1", "text/plain; charset=utf-8", None)
+            .unwrap();
+        assert_eq!(r3_routine, 3);
+        drop(store);
+        let store = DocsStore::open(dir.path()).unwrap();
+        let pending_after_routine = store.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(pending_after_routine.len(), 1);
+        assert_eq!(pending_after_routine[0].rev, 2);
+        assert_eq!(pending_after_routine[0].body, b"redacted-v2");
+
+        store.ack_sidecar_correction(key, r2).unwrap();
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+
+        let r4 = store
+            .next_sidecar_rev(
+                key,
+                "chat1",
+                "chat1--sub--t1",
+                "text/plain; charset=utf-8",
+                Some(b"redacted-v4"),
+            )
+            .unwrap();
+        assert_eq!(r4, 4);
+        store.ack_sidecar_correction(key, r2).unwrap();
+        let still_pending = store.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(still_pending.len(), 1);
+        assert_eq!(still_pending[0].rev, 4);
+        assert_eq!(still_pending[0].body, b"redacted-v4");
+
+        store.ack_sidecar_correction(key, r4).unwrap();
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+        let r5 = store
+            .next_sidecar_rev(key, "chat1", "chat1--sub--t1", "text/plain; charset=utf-8", None)
+            .unwrap();
+        assert_eq!(r5, 5);
+    }
+
+    #[test]
+    fn sidecar_blobs_upgrades_from_prior_v13_schema_and_reconciles_pending_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = DocsStore::open(dir.path()).unwrap();
+            let conn = store.conn();
+            conn.execute_batch(
+                "DROP TABLE sidecar_blobs;
+                 CREATE TABLE sidecar_blobs (
+                     blob_key     TEXT PRIMARY KEY,
+                     chat_id      TEXT NOT NULL,
+                     part_id      TEXT NOT NULL,
+                     content_type TEXT NOT NULL,
+                     rev          INTEGER NOT NULL,
+                     pending_body BLOB
+                 ) STRICT;
+                 DELETE FROM schema_migrations WHERE version > 13;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    "chat1/chat1--sub--legacy",
+                    "chat1",
+                    "chat1--sub--legacy",
+                    "text/plain; charset=utf-8",
+                    3i64,
+                    &b"legacy-redacted"[..],
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_body)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![
+                    "chat1/chat1--sub--acked",
+                    "chat1",
+                    "chat1--sub--acked",
+                    "text/plain; charset=utf-8",
+                    5i64,
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = DocsStore::open(dir.path()).unwrap();
+        let pending = store.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].blob_key, "chat1/chat1--sub--legacy");
+        assert_eq!(pending[0].rev, 4);
+        assert_eq!(pending[0].body, b"legacy-redacted");
+
+        store
+            .ack_sidecar_correction("chat1/chat1--sub--legacy", 4)
+            .unwrap();
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+        let next_legacy = store
+            .next_sidecar_rev(
+                "chat1/chat1--sub--legacy",
+                "chat1",
+                "chat1--sub--legacy",
+                "text/plain; charset=utf-8",
+                Some(b"fresh-v5"),
+            )
+            .unwrap();
+        assert_eq!(next_legacy, 5);
+        store
+            .ack_sidecar_correction("chat1/chat1--sub--legacy", 5)
+            .unwrap();
+        assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
+
+        let next_acked = store
+            .next_sidecar_rev(
+                "chat1/chat1--sub--acked",
+                "chat1",
+                "chat1--sub--acked",
+                "text/plain; charset=utf-8",
+                None,
+            )
+            .unwrap();
+        assert_eq!(next_acked, 6);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        {
+            let store2 = DocsStore::open(dir2.path()).unwrap();
+            let rev = store2
+                .next_sidecar_rev(
+                    "chat2/p1",
+                    "chat2",
+                    "p1",
+                    "text/plain; charset=utf-8",
+                    Some(b"already-keyed"),
+                )
+                .unwrap();
+            assert_eq!(rev, 1);
+            store2
+                .conn()
+                .execute("DELETE FROM schema_migrations WHERE version > 13", [])
+                .unwrap();
+        }
+        let store2 = DocsStore::open(dir2.path()).unwrap();
+        let pending2 = store2.list_pending_sidecar_corrections().unwrap();
+        assert_eq!(pending2.len(), 1);
+        assert_eq!(pending2[0].rev, 1);
+        assert_eq!(pending2[0].body, b"already-keyed");
+    }
+
+    #[test]
+    fn append_snapshot_delta_rejects_stale_saved_at_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let doc = loro::LoroDoc::new();
+        doc.get_text("t").insert(0, "base").unwrap();
+        doc.commit();
+        let base_vv = doc.oplog_vv();
+        let token = store
+            .save_base_snapshot("chat", &doc.export(loro::ExportMode::Snapshot).unwrap(), 10, 1)
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE snapshots SET saved_at = saved_at + 1000 WHERE doc_id = 'chat'",
+                [],
+            )
+            .unwrap();
+        doc.get_text("t").insert(4, "-next").unwrap();
+        doc.commit();
+        let delta = doc.export(loro::ExportMode::updates(&base_vv)).unwrap();
+        assert!(!store.append_snapshot_delta("chat", token, &delta, 11).unwrap());
+        assert_eq!(store.snapshot_delta_stats("chat").unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn delta_appends_abort_retry_when_deltas_stopped_during_busy_lock() {
+        use std::sync::{Arc, Barrier};
+
+        for is_row in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+            store
+                .snap_conn()
+                .busy_timeout(Duration::from_millis(50))
+                .unwrap();
+            let doc = loro::LoroDoc::new();
+            doc.get_text("t").insert(0, "base").unwrap();
+            doc.commit();
+            let base_vv = doc.oplog_vv();
+            let token = store
+                .save_base_snapshot("chat", &doc.export(loro::ExportMode::Snapshot).unwrap(), 10, 1)
+                .unwrap();
+            doc.get_text("t").insert(4, "-next").unwrap();
+            doc.commit();
+            let delta = doc.export(loro::ExportMode::updates(&base_vv)).unwrap();
+
+            let blocker = Connection::open(store.path()).unwrap();
+            blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+            let started = Arc::new(Barrier::new(2));
+            let started_worker = started.clone();
+            let store_worker = store.clone();
+            let worker = std::thread::spawn(move || {
+                started_worker.wait();
+                if is_row {
+                    store_worker.append_row_delta("chat", token, &delta).unwrap()
+                } else {
+                    store_worker
+                        .append_snapshot_delta("chat", token, &delta, 11)
+                        .unwrap()
+                }
+            });
+
+            started.wait();
+            std::thread::sleep(Duration::from_millis(120));
+            store.stop_snapshot_deltas();
+            blocker.execute_batch("COMMIT").unwrap();
+
+            assert!(!worker.join().unwrap());
+            assert_eq!(store.snapshot_delta_stats("chat").unwrap(), (0, 0));
+            assert_eq!(store.row_delta_stats("chat").unwrap(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn bulk_outbox_retirement_preserves_checkpoint_obligations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        store
+            .enqueue_chat_update("chat", "ordinary-1", b"small")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("chat", "checkpoint-1", b"oversized")
+            .unwrap();
+
+        let ordinary = store.pending_non_rejected_chat_updates("chat").unwrap();
+        assert_eq!(ordinary, vec![("ordinary-1".to_string(), b"small".to_vec())]);
+
+        store
+            .acknowledge_chat_updates(
+                "chat",
+                &["ordinary-1".to_string(), "checkpoint-1".to_string()],
+            )
+            .unwrap();
+
+        assert!(store.pending_non_rejected_chat_updates("chat").unwrap().is_empty());
+        assert_eq!(
+            store.rejected_chat_updates("chat").unwrap(),
+            vec![("checkpoint-1".to_string(), b"oversized".to_vec())]
+        );
+
+        store.acknowledge_chat_update("chat", "checkpoint-1").unwrap();
+        assert!(store.rejected_chat_updates("chat").unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_conn_never_starts_attempt_after_deadline_and_restores_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let blocker = Connection::open(store.path()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let deadline = Duration::from_millis(180);
+        let started = Instant::now();
+        let mut attempts = 0usize;
+        let err = store
+            .retry_conn_for(deadline, &mut |conn| {
+                attempts += 1;
+                assert!(
+                    started.elapsed() <= deadline + Duration::from_millis(50),
+                    "attempt {attempts} started past deadline ({:?})",
+                    started.elapsed()
+                );
+                conn.execute(
+                    "INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES ('c','b',X'01')",
+                    [],
+                )
+            })
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        assert!(matches!(err, StoreError::Sqlite(ref e) if is_sqlite_busy(e)));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded busy timeout must keep total wait near deadline, got {elapsed:?}"
+        );
+        let restored_ms: i64 = store
+            .conn()
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(restored_ms, STORE_BUSY_TIMEOUT.as_millis() as i64);
+    }
+
+    #[test]
+    fn retry_conn_skips_sql_when_mutex_wait_consumes_deadline() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+
+        let holder_store = store.clone();
+        let holder = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            let _ = waiting_tx.send(());
+            let _guard = holder_store.conn();
+            std::thread::sleep(Duration::from_millis(450));
+        });
+
+        let started = Instant::now();
+        let attempts_cb = attempts.clone();
+        let err = store
+            .retry_conn_for(Duration::from_millis(120), &mut |_conn| {
+                let count = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 1 {
+                    let _ = start_tx.send(());
+                    waiting_rx.recv().unwrap();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err::<(), _>(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ))
+            })
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        holder.join().unwrap();
+
+        assert!(matches!(err, StoreError::Sqlite(ref e) if is_sqlite_busy(e)));
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "retry mutex wait must time out at deadline instead of waiting out the holder ({elapsed:?})"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "retry must not execute SQL after mutex wait exceeds deadline"
+        );
+    }
+
+    #[test]
+    fn retry_conn_first_attempt_times_out_before_sql_when_mutex_held_past_deadline() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+
+        let holder_store = store.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_store.conn();
+            let _ = locked_tx.send(());
+            std::thread::sleep(Duration::from_millis(450));
+        });
+        locked_rx.recv().unwrap();
+
+        let started = Instant::now();
+        let attempts_cb = attempts.clone();
+        let err = store
+            .retry_conn_for(Duration::from_millis(100), &mut |_conn| {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), _>(())
+            })
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        holder.join().unwrap();
+
+        assert!(matches!(err, StoreError::Sqlite(ref e) if is_sqlite_busy(e)));
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "first attempt must time out at deadline while waiting for connection mutex ({elapsed:?})"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "first attempt must not execute SQL after deadline expires waiting for mutex"
+        );
+    }
+
+    #[test]
+    fn enqueue_chat_updates_is_atomic_across_multi_chunk_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let db = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_second_chunk BEFORE INSERT ON chat_outbox \
+             WHEN NEW.batch_id='chunk-2' BEGIN SELECT RAISE(FAIL,'fail second chunk'); END;",
+        )
+        .unwrap();
+
+        let batch = vec![
+            ("chunk-1".to_string(), b"first".to_vec()),
+            ("chunk-2".to_string(), b"second".to_vec()),
+        ];
+        assert!(store.enqueue_chat_updates("atomic-chat", &batch).is_err());
+        assert!(
+            store.pending_chat_updates("atomic-chat").unwrap().is_empty(),
+            "failed multi-chunk write must roll back earlier chunks"
+        );
+
+        db.execute_batch("DROP TRIGGER fail_second_chunk;").unwrap();
+        store.enqueue_chat_updates("atomic-chat", &batch).unwrap();
+        assert_eq!(store.pending_chat_updates("atomic-chat").unwrap(), batch);
+    }
+
+    #[test]
+    fn pending_uploadable_chat_updates_holds_rows_after_earliest_checkpoint_obligation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+
+        store
+            .enqueue_chat_update("barrier", "before-1", b"b1")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("barrier", "big-1", b"o1")
+            .unwrap();
+        store
+            .enqueue_chat_update("barrier", "after-1", b"a1")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("barrier", "big-2", b"o2")
+            .unwrap();
+        store
+            .enqueue_chat_update("barrier", "after-2", b"a2")
+            .unwrap();
+
+        assert!(store.has_rejected_chat_updates("barrier").unwrap());
+        assert_eq!(
+            store.pending_uploadable_chat_updates("barrier").unwrap(),
+            vec![("before-1".to_string(), b"b1".to_vec())]
+        );
+
+        store.acknowledge_chat_update("barrier", "big-1").unwrap();
+        assert!(store.has_rejected_chat_updates("barrier").unwrap());
+        assert_eq!(
+            store.pending_uploadable_chat_updates("barrier").unwrap(),
+            vec![
+                ("before-1".to_string(), b"b1".to_vec()),
+                ("after-1".to_string(), b"a1".to_vec()),
+            ]
+        );
+
+        store.acknowledge_chat_update("barrier", "big-2").unwrap();
+        assert!(!store.has_rejected_chat_updates("barrier").unwrap());
+        assert_eq!(
+            store.pending_uploadable_chat_updates("barrier").unwrap(),
+            vec![
+                ("before-1".to_string(), b"b1".to_vec()),
+                ("after-1".to_string(), b"a1".to_vec()),
+                ("after-2".to_string(), b"a2".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn reclaim_free_space_yields_to_concurrent_outbox_writes_for_incremental_and_legacy_stores() {
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            fragmented_store(dir.path());
+            if legacy {
+                let raw = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+                raw.pragma_update(None, "auto_vacuum", "NONE").unwrap();
+                raw.execute_batch("VACUUM").unwrap();
+                drop(raw);
+                let store = DocsStore::open(dir.path()).unwrap();
+                for i in 0..48 {
+                    store
+                        .save_snapshot(&format!("legacy-{i}"), &vec![9; MIB])
+                        .unwrap();
+                }
+                for i in 0..40 {
+                    store.delete_snapshot(&format!("legacy-{i}")).unwrap();
+                }
+                assert_eq!(pragma(&store.conn(), "auto_vacuum"), 0);
+            }
+
+            let store = std::sync::Arc::new(DocsStore::open(dir.path()).unwrap());
+            let reclaim_store = store.clone();
+            let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let started_reclaim = started.clone();
+            let reclaim = std::thread::spawn(move || {
+                started_reclaim.wait();
+                reclaim_store.reclaim_free_space();
+            });
+
+            started.wait();
+            let write_started = Instant::now();
+            for i in 0..20 {
+                let batch = vec![(format!("b-{legacy}-{i}"), vec![1u8; 256])];
+                store
+                    .enqueue_chat_updates("active-chat", &batch)
+                    .expect("outbox write must not fail with database is locked during reclaim");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let elapsed = write_started.elapsed();
+            reclaim.join().unwrap();
+
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "legacy={legacy}: outbox writes waited too long during reclaim ({elapsed:?})"
+            );
+            assert_eq!(store.pending_chat_updates("active-chat").unwrap().len(), 20);
+
+            store.reclaim_free_space();
+            assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
+            assert_eq!(pragma(&store.conn(), "auto_vacuum"), 2);
+        }
+    }
+
+    #[test]
+    fn queued_snapshot_saves_yield_to_waiting_outbox_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(DocsStore::open(dir.path()).unwrap());
+        let payload = vec![5u8; 8 * MIB];
+        store.save_snapshot("snap-0", &payload).unwrap();
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut savers = Vec::new();
+        for worker in 0..2 {
+            let s = store.clone();
+            let p = payload.clone();
+            let d = done.clone();
+            savers.push(std::thread::spawn(move || {
+                for n in 0..4 {
+                    if d.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    s.save_snapshot(&format!("snap-{worker}-{n}"), &p).unwrap();
+                }
+            }));
+        }
+
+        let started = Instant::now();
+        for i in 0..10 {
+            let batch = vec![(format!("queued-{i}"), b"msg".to_vec())];
+            store
+                .enqueue_chat_updates("chat-snap-contention", &batch)
+                .expect("outbox write must succeed under concurrent snapshot saves");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        for saver in savers {
+            saver.join().unwrap();
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            store
+                .pending_chat_updates("chat-snap-contention")
+                .unwrap()
+                .len(),
+            10
+        );
+    }
+
+    #[test]
+    fn flush_for_sleep_and_reclaim_free_space_never_overlap() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        let dir = tempfile::tempdir().unwrap();
+        fragmented_store(dir.path());
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        store
+            .enqueue_chat_update("sleep-chat", "b-before", b"hello")
+            .unwrap();
+
+        let (reclaim_entered_tx, reclaim_entered_rx) = std::sync::mpsc::channel();
+        let reclaim_exited = Arc::new(AtomicBool::new(false));
+        let reclaim_store = store.clone();
+        let reclaim_exited_bg = reclaim_exited.clone();
+        let reclaim_thread = std::thread::spawn(move || {
+            reclaim_store.reclaim_free_space_inner(|| {
+                reclaim_entered_tx.send(()).unwrap();
+                let wait_until = Instant::now() + Duration::from_secs(2);
+                while !reclaim_store.maintenance_should_yield() && Instant::now() < wait_until {
+                    std::thread::yield_now();
+                }
+            });
+            reclaim_exited_bg.store(true, SeqCst);
+        });
+
+        reclaim_entered_rx.recv().unwrap();
+        let maintenance_clear_at_checkpoint = Arc::new(AtomicBool::new(false));
+        let check_flag = maintenance_clear_at_checkpoint.clone();
+        let flushed = store.flush_for_sleep_inner(|| {
+            let state = store
+                .outbox_gate
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            check_flag.store(
+                state.maintenance.is_none() && state.sleep_flushes == 1,
+                SeqCst,
+            );
+        });
+        reclaim_thread.join().unwrap();
+        assert!(flushed);
+        assert!(maintenance_clear_at_checkpoint.load(SeqCst));
+        assert!(reclaim_exited.load(SeqCst));
+
+        let (sleep_entered_tx, sleep_entered_rx) = std::sync::mpsc::channel();
+        let (sleep_release_tx, sleep_release_rx) = std::sync::mpsc::channel();
+        let sleep_store = store.clone();
+        let sleep_thread = std::thread::spawn(move || {
+            sleep_store.flush_for_sleep_inner(|| {
+                sleep_entered_tx.send(()).unwrap();
+                sleep_release_rx.recv().unwrap();
+            })
+        });
+
+        sleep_entered_rx.recv().unwrap();
+        let reclaim_during_sleep = AtomicBool::new(false);
+        store.reclaim_free_space_inner(|| {
+            reclaim_during_sleep.store(true, SeqCst);
+        });
+        assert!(!reclaim_during_sleep.load(SeqCst));
+
+        sleep_release_tx.send(()).unwrap();
+        assert!(sleep_thread.join().unwrap());
+
+        let reclaim_after_sleep = AtomicBool::new(false);
+        store.reclaim_free_space_inner(|| {
+            reclaim_after_sleep.store(true, SeqCst);
+        });
+        assert!(reclaim_after_sleep.load(SeqCst));
+        assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
+    }
+
+    #[test]
+    fn incremental_vacuum_chunk_reclaims_requested_page_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        fragmented_store(dir.path());
+        let conn = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        assert_eq!(pragma(&conn, "auto_vacuum"), 2);
+        let before = pragma(&conn, "freelist_count");
+        assert!(
+            before > INCREMENTAL_VACUUM_PAGES * 2,
+            "expected fixture to have >{} free pages, got {before}",
+            INCREMENTAL_VACUUM_PAGES * 2
+        );
+
+        run_incremental_vacuum_chunk(&conn, INCREMENTAL_VACUUM_PAGES).unwrap();
+
+        let after = pragma(&conn, "freelist_count");
+        let freed = before - after;
+        assert!(
+            freed >= INCREMENTAL_VACUUM_PAGES,
+            "expected a single chunk to free at least {INCREMENTAL_VACUUM_PAGES} pages, freed {freed} ({before} -> {after})"
+        );
+        assert!(
+            after > 0,
+            "expected bounded chunk to leave remaining free pages for later steps"
+        );
     }
 }

@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Mirror the desktop's icons into the iOS asset catalog (vector SVG imagesets).
-
-- Tool icons (assets/icons/<name>.svg) → ToolIcons/tool-<name>
-  as template images (currentColor → black; the painter tints them).
-- File icons (assets/file-icons/{files,folders}/*.svg) → FileIcons/
-  fileicon-<dir>-<name>, polychrome, with a dark-appearance variant using the
-  desktop's palette lift (file_icons.rs `dark_icon_svg`).
-
-Re-run after the desktop icon sets change:  python3 scripts/ios/gen-icons.py
-"""
 import json, os, re, shutil, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))

@@ -80,7 +80,6 @@ export interface SessionView {
 export const status = async (u: TestUser) =>
   (await call("GET", `/cloud/${u.orgId}`, userBearer(u))).json() as Promise<AccountStatus>;
 
-/** As a current client: it names the states an older one can't parse. */
 export const CURRENT_CLIENT = { "x-zeron-cloud-states": "data_expired" };
 
 export const sessions = async (u: TestUser) =>
@@ -93,7 +92,6 @@ export const waitForState = async (u: TestUser, state: string, timeout = 15_000)
   return status(u);
 };
 
-/** Poll one session's state (`gone` = the session no longer exists). */
 export const waitForSession = async (u: TestUser, chatId: string, state: string, timeout = 15_000) => {
   await expect
     .poll(async () => (await session(u, chatId))?.state ?? "gone", { timeout, interval: 50 })
@@ -101,11 +99,8 @@ export const waitForSession = async (u: TestUser, chatId: string, state: string,
   return session(u, chatId);
 };
 
-/** The GitHub repository the test project's origin names. */
 export const REPO = { fullName: "acme/app", cloneUrl: "https://github.com/acme/app.git", defaultBranch: "main" };
 
-/** Turn Cloud on; returns the logical device id and a project (a laptop's
- * space) whose chats run on Cloud. */
 export const enableCloud = async (u: TestUser, spaceId = `sp-${crypto.randomUUID().slice(0, 8)}`) => {
   const enabled = await call("POST", `/cloud/${u.orgId}/enable`, userBearer(u), {});
   expect(enabled.status, await enabled.clone().text()).toBe(200);
@@ -127,7 +122,6 @@ export const createSession = (
     ...(branch !== undefined ? { branch } : {})
   });
 
-/** The sandbox the fake created for this device (env carries the enrollment). */
 export const sandboxFor = async (deviceId: string) => {
   let found: FakeState["sandboxes"][number] | undefined;
   await expect
@@ -171,8 +165,6 @@ export const requestToken = async (u: TestUser, deviceId: string, key: RunnerKey
     sig: await key.sign(runnerTokenMessage(u.orgId, u.userId, deviceId, ts))
   });
 
-/** A chat on a Cloud project → its own sandbox (against the fake) → enroll →
- * ready. Enables Cloud and adds a project first unless `project` is given. */
 export const readySession = async (
   u: TestUser,
   chatId = `chat-${crypto.randomUUID().slice(0, 8)}`,

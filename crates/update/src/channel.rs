@@ -1,43 +1,10 @@
-//! Release channels: `stable` (everyone) and `beta` (Zeron.app testers).
-//!
-//! The channel an install follows is kept in the data dir,
-//! `update-channel.json`, where every updater reads it on each check: the
-//! app's own (whichever interface is installed) and the engine's report. It is
-//! a file, not the environment, so it survives the app replacing itself and an
-//! engine never inherits a channel from whoever started it.
-//!
-//! macOS app installs follow it. On Windows and the Linux desktop only a beta
-//! build does (`InstallKind::follows_channels`), which is how a tester goes
-//! back to Stable. Stable builds there, headless daemons and source builds are
-//! always on stable.
-//!
-//!   stable  `{edge}/releases/manifest.json` (and `latest.txt`), unchanged
-//!   beta    `{edge}/releases/beta/manifest.json`
-//!
-//! Opting in: a "Get beta updates" choice in the app (`select`), or a beta
-//! download whose first launch claims the channel (`claim_for_beta_build`).
-//! A build that claimed it once never claims it again, so choosing Stable in
-//! a beta build sticks until the app is replaced.
-//!
-//! A claim lasts until a stable release reaches the install (the beta
-//! channel carries every release): that stable build's first launch moves an
-//! install that's on beta only by a claim to stable
-//! (`release_claim_for_stable_build`). One whose person chose beta stays.
-//! (A choice made in a beta build from before `chosen` was recorded reads as
-//! a claim.)
-
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-/// The file in the data dir that holds the channel.
 pub const FILE: &str = "update-channel.json";
 
-/// The oldest macOS a beta build runs on: 13.0, the floor of Ghostty, which
-/// draws the zgx interface's terminals (its build targets macOS 13; zgx's own
-/// newer-macOS calls fall back). The opt-in refuses older systems, and so
-/// does the updater when a manifest says `minimumMacOS`.
 pub const BETA_MINIMUM_MACOS: &str = "13.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -64,8 +31,6 @@ impl Channel {
         }
     }
 
-    /// The channel a build of `version` belongs to: a `-beta.N` prerelease
-    /// is beta's, anything else stable's.
     pub fn of_version(version: &str) -> Self {
         match version.trim().split_once('-') {
             Some((_, pre)) if pre.to_ascii_lowercase().starts_with("beta") => Self::Beta,
@@ -73,8 +38,6 @@ impl Channel {
         }
     }
 
-    /// The release feed's base for this channel, under `stable` (the edge's
-    /// `/releases` or `ZERON_RELEASES_URL`).
     pub fn base(self, stable: &str) -> String {
         let stable = stable.trim_end_matches('/');
         match self {
@@ -84,25 +47,19 @@ impl Channel {
     }
 }
 
-/// `update-channel.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelRecord {
     #[serde(default)]
     pub channel: Channel,
-    /// The beta build whose first launch claimed the channel, if one did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_by: Option<String>,
-    /// The channel is the person's choice (`select`), not a download's claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chosen: bool,
-    /// Stable because a stable release ended a claim, not by choice
-    /// ([`release_claim_for_stable_build`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub released: bool,
 }
 
-/// The record in `data_dir` (stable when it's missing or unreadable).
 pub fn read(data_dir: &Path) -> ChannelRecord {
     std::fs::read(data_dir.join(FILE))
         .ok()
@@ -110,7 +67,6 @@ pub fn read(data_dir: &Path) -> ChannelRecord {
         .unwrap_or_default()
 }
 
-/// Write the record, atomically (temp file + rename).
 pub fn write(data_dir: &Path, record: &ChannelRecord) -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(FILE);
@@ -122,8 +78,6 @@ pub fn write(data_dir: &Path, record: &ChannelRecord) -> std::io::Result<()> {
     })
 }
 
-/// The user's choice ("Get beta updates", About's switch). Keeps the claim,
-/// so the build that made it doesn't claim again.
 pub fn select(data_dir: &Path, channel: Channel) -> std::io::Result<()> {
     let mut record = read(data_dir);
     record.channel = channel;
@@ -132,20 +86,13 @@ pub fn select(data_dir: &Path, channel: Channel) -> std::io::Result<()> {
     write(data_dir, &record)
 }
 
-/// A beta build's first launch: claim the beta channel unless this build
-/// claimed it before (and the user may have chosen Stable since). Whether it
-/// changed anything.
 pub fn claim_for_beta_build(data_dir: &Path, build: &str) -> std::io::Result<bool> {
     let record = recorded(data_dir);
     if let Some(record) = &record {
-        // Beta with no claim was chosen: only the switch ever wrote that,
-        // the old app's included, before `chosen` was recorded. Kept, and
-        // said so now.
         if record.channel == Channel::Beta && record.claimed_by.is_none() && !record.chosen {
             write(data_dir, &ChannelRecord { chosen: true, ..record.clone() })?;
             return Ok(false);
         }
-        // (On beta by choice already: a claim would only make it look like one.)
         if record.claimed_by.as_deref() == Some(build) || (record.chosen && record.channel == Channel::Beta) {
             return Ok(false);
         }
@@ -161,9 +108,6 @@ pub fn claim_for_beta_build(data_dir: &Path, build: &str) -> std::io::Result<boo
     Ok(true)
 }
 
-/// A stable build's first launch: an install on beta only because a beta
-/// download claimed it moves to stable, now that a stable release has reached
-/// it. One whose person chose beta stays. Whether it changed anything.
 pub fn release_claim_for_stable_build(data_dir: &Path) -> std::io::Result<bool> {
     match recorded(data_dir) {
         Some(record) if is_claim_only(&record) => {
@@ -176,19 +120,14 @@ pub fn release_claim_for_stable_build(data_dir: &Path) -> std::io::Result<bool> 
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Where this process reads the channel from: the data dir, set once at
-/// startup by the app and by the engine. Unset, it's stable.
 pub fn set_data_dir(dir: &Path) {
     let _ = DATA_DIR.set(dir.to_path_buf());
 }
 
-/// The data dir [`set_data_dir`] named, if any.
 pub fn data_dir() -> Option<&'static Path> {
     DATA_DIR.get().map(PathBuf::as_path)
 }
 
-/// The channel this process's updater follows: the record's on an install
-/// that follows channels, stable everywhere else.
 pub fn selected() -> Channel {
     let install = crate::detect_install();
     if !install.follows_channels() {
@@ -201,9 +140,6 @@ pub fn selected() -> Channel {
     choice_for(data_dir().and_then(recorded), app_version.as_deref())
 }
 
-/// Whether Stable is a choice on record: the only thing that takes a beta
-/// build back to an older stable (crates/update `offer`). A record saying
-/// stable is one, unless a stable release wrote it ending a claim.
 pub fn stable_on_record() -> bool {
     data_dir().is_some_and(stable_on_record_in)
 }
@@ -212,19 +148,10 @@ fn stable_on_record_in(dir: &Path) -> bool {
     recorded(dir).is_some_and(|record| record.channel == Channel::Stable && !record.released)
 }
 
-/// What's recorded, when there's a record to read.
 fn recorded(dir: &Path) -> Option<ChannelRecord> {
     serde_json::from_slice(&std::fs::read(dir.join(FILE)).ok()?).ok()
 }
 
-/// A choice someone made stands. With none on record (the app hasn't run since it
-/// was installed, say) an app stays on the channel it was built for: an update
-/// asked from another device must not move a beta app off beta by default.
-///
-/// A download's claim ends where a stable build is installed, as
-/// [`release_claim_for_stable_build`] records at its first launch: read so
-/// before that too, so that an update asked from another device (the engine
-/// reads this, never launching the app) keeps the same rule.
 fn choice_for(record: Option<ChannelRecord>, app_version: Option<&str>) -> Channel {
     let stable_build = app_version.map(Channel::of_version) == Some(Channel::Stable);
     match record {
@@ -234,12 +161,10 @@ fn choice_for(record: Option<ChannelRecord>, app_version: Option<&str>) -> Chann
     }
 }
 
-/// On beta only because a beta download claimed it.
 fn is_claim_only(record: &ChannelRecord) -> bool {
     record.channel == Channel::Beta && record.claimed_by.is_some() && !record.chosen
 }
 
-/// This Mac's macOS version (`sw_vers -productVersion`), once.
 pub fn macos_version() -> Option<&'static str> {
     static VERSION: OnceLock<Option<String>> = OnceLock::new();
     VERSION
@@ -259,8 +184,6 @@ pub fn macos_version() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Whether `system` is at least `minimum` (dotted numbers; a version that
-/// doesn't parse is not).
 pub fn macos_at_least(system: &str, minimum: &str) -> bool {
     let parts = |v: &str| -> Option<Vec<u64>> { v.trim().split('.').map(|p| p.parse().ok()).collect() };
     match (parts(system), parts(minimum)) {
@@ -274,9 +197,6 @@ pub fn macos_at_least(system: &str, minimum: &str) -> bool {
     }
 }
 
-/// Why this install can't take beta updates, in words for the person: it
-/// doesn't follow channels, or it's a Mac on macOS older than
-/// [`BETA_MINIMUM_MACOS`] (the floor is macOS's alone).
 pub fn beta_unavailable() -> Option<String> {
     let install = crate::detect_install();
     if !install.follows_channels() {
@@ -314,14 +234,11 @@ mod tests {
     #[test]
     fn a_choice_stands_and_without_one_an_app_stays_on_its_own_channel() {
         let chose = |channel| Some(ChannelRecord { channel, chosen: true, ..ChannelRecord::default() });
-        // Someone turned beta off at that Mac: their choice, on a beta build.
         assert_eq!(choice_for(chose(Channel::Stable), Some("0.2.136-beta.1")), Channel::Stable);
         assert_eq!(choice_for(chose(Channel::Beta), Some("0.2.136")), Channel::Beta);
         assert_eq!(choice_for(None, Some("0.2.136-beta.1")), Channel::Beta);
         assert_eq!(choice_for(None, Some("0.2.136")), Channel::Stable);
         assert_eq!(choice_for(None, None), Channel::Stable);
-        // A download's claim holds on its beta build and ends on a stable one,
-        // before that build's first launch records it.
         let claimed = || Some(ChannelRecord { channel: Channel::Beta, claimed_by: Some("0.2.139-beta.6".into()), ..ChannelRecord::default() });
         assert_eq!(choice_for(claimed(), Some("0.2.139-beta.6")), Channel::Beta);
         assert_eq!(choice_for(claimed(), Some("0.2.139")), Channel::Stable);
@@ -344,45 +261,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(claim_for_beta_build(dir.path(), "0.2.136-beta.1").unwrap());
         assert_eq!(read(dir.path()).channel, Channel::Beta);
-        // The person picks Stable in that build: its next launch leaves it.
         select(dir.path(), Channel::Stable).unwrap();
         assert!(!claim_for_beta_build(dir.path(), "0.2.136-beta.1").unwrap());
         assert_eq!(read(dir.path()).channel, Channel::Stable);
-        // A beta downloaded afresh claims again.
         assert!(claim_for_beta_build(dir.path(), "0.2.136-beta.2").unwrap());
         assert_eq!(read(dir.path()).channel, Channel::Beta);
     }
 
-    /// The website's downloads are betas: when a stable release reaches one,
-    /// it moves to stable unless its person chose beta.
     #[test]
     fn a_stable_build_ends_a_claim_but_not_a_choice() {
         let dir = tempfile::tempdir().unwrap();
-        // No record: nothing to do.
         assert!(!release_claim_for_stable_build(dir.path()).unwrap());
-        // A beta download's claim.
         claim_for_beta_build(dir.path(), "0.2.139-beta.6").unwrap();
         assert!(release_claim_for_stable_build(dir.path()).unwrap());
         assert_eq!(read(dir.path()).channel, Channel::Stable);
         assert!(!stable_on_record_in(dir.path()), "a released claim isn't a choice of Stable");
         assert!(!release_claim_for_stable_build(dir.path()).unwrap());
-        // Beta chosen in the app, on a stable build (the old app's records
-        // have no claim, and no `chosen` either): the beta it installs keeps
-        // it a choice.
         std::fs::write(dir.path().join(FILE), br#"{"channel":"beta"}"#).unwrap();
         assert!(!release_claim_for_stable_build(dir.path()).unwrap());
         assert!(!claim_for_beta_build(dir.path(), "0.2.139-beta.7").unwrap());
         assert!(read(dir.path()).chosen);
         assert!(!release_claim_for_stable_build(dir.path()).unwrap());
         assert_eq!(read(dir.path()).channel, Channel::Beta);
-        // Beta chosen after a claim: it stays, through later betas' claims too.
         claim_for_beta_build(dir.path(), "0.2.139-beta.6").unwrap();
         select(dir.path(), Channel::Stable).unwrap();
         select(dir.path(), Channel::Beta).unwrap();
         assert!(!claim_for_beta_build(dir.path(), "0.2.140-beta.1").unwrap());
         assert!(!release_claim_for_stable_build(dir.path()).unwrap());
         assert_eq!(read(dir.path()).channel, Channel::Beta);
-        // Stable chosen in a beta build: left as it is.
         claim_for_beta_build(dir.path(), "0.2.140-beta.2").unwrap();
         select(dir.path(), Channel::Stable).unwrap();
         assert!(!release_claim_for_stable_build(dir.path()).unwrap());

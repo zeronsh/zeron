@@ -67,15 +67,13 @@ describe("image checks (R24)", () => {
 
   it("refuses broken or oversized PNGs", () => {
     const huge = PNG.slice();
-    huge.set([0, 0, 0x40, 0x01], 16); // width 16385
+    huge.set([0, 0, 0x40, 0x01], 16);
     expect(cleanPng(huge)).toBeUndefined();
-    expect(cleanPng(PNG.subarray(0, PNG.length - 12))).toBeUndefined(); // no IEND
+    expect(cleanPng(PNG.subarray(0, PNG.length - 12))).toBeUndefined();
     expect(cleanPng(join(PNG.subarray(0, 33), chunk("ABCD", [1]), PNG.subarray(33)))).toBeUndefined();
     expect(cleanPng(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBeUndefined();
   });
 
-  /** A structurally sound JPEG: SOI, APP0 JFIF, `extra` segments, DQT, SOF0
-   * 1×1, DHT, SOS, data, EOI, then `trailer`. */
   const jpeg = (extra: number[] = [], trailer: number[] = [], width = 1) =>
     join(
       [0xff, 0xd8],
@@ -93,7 +91,6 @@ describe("image checks (R24)", () => {
   it("drops EXIF, comments and trailers from a JPEG, keeping its orientation", () => {
     expect(cleanJpeg(jpeg())).toEqual(jpeg());
     const gps = new TextEncoder().encode("GPS 51.5N 0.12W");
-    // APP1 EXIF (big-endian) with orientation 6 and some other tag, plus a comment.
     const tiff = [0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 2, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0x88, 0x25, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
     const exifBody = [...new TextEncoder().encode("Exif"), 0, 0, ...tiff, ...gps];
     const app1 = [0xff, 0xe1, (exifBody.length + 2) >> 8, (exifBody.length + 2) & 0xff, ...exifBody];
@@ -104,7 +101,6 @@ describe("image checks (R24)", () => {
     expect(text).not.toContain("GPS");
     expect(text).toContain("Exif");
     expect(out.subarray(-2)).toEqual(new Uint8Array([0xff, 0xd9]));
-    // Orientation 6 survives in the minimal EXIF.
     const at = text.indexOf("Exif");
     expect(out[at + 6 + 18]).toBe(6);
   });

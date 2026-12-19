@@ -1,139 +1,4 @@
 --!strict
--- Zeron's helpers for a plugin. A copy sits in every plugin Zeron makes
--- (`zeron plugin new`, New plugin, or an agent's create_plugin), and it is
--- part of what the plugin's signature covers. Use it from init.luau:
---
---   local zeron = require("./zeron")("my-plugin")   -- the plugin's own id
---
--- Where your plugin shows, by selector: any element of Zeron's by its id, its
--- class or its role and name (`describe_elements`, one of Zeron's MCP tools,
--- lists them, and what each part of the window gives to what sits in it):
---
---   zeron.place { at = ".session-row", after = Badge }
---   zeron.place { at = "#session-header", before = Timer }
---   zeron.place { at = 'role:button "Send"', after = Hint }
---   zeron.place { at = "#chat-home", replace = Welcome }   (needs "ui.change"
---                                                           on that selector)
---   zeron.place { at = "slot:git.branch", after = PrButton }  (a slot another
---                                                           plugin offers:
---                                                           zeron.slot("branch"))
---
--- `Badge` is a function that builds a node (`function() return ui.text { … }
--- end`): it's built where each match is, once per match (a badge per session
--- row), as a component of its own (`ui.use_state` works in it), and reads
--- what that place gives it:
---
---   zeron.context("session")   the session there, or nil where there's none
---                              (in a tool: the one open in the window)
---   zeron.need("session")      the same, or: draw nothing here, and Settings
---                              → Plugins says "Focus timer needs a session,
---                              but it's in the title bar"
---
--- What's given: `session` (a sidebar row; the session page and all in it),
--- `sessions` (the sidebar), `message` (a message), `file` (a file's row or
--- tab), `panel` (a panel's tab), `code` (a reply's code block: { lang,
--- source }; `.md-code.lang-mermaid` is one in that language), `tex` (its
--- math), `tab` and `page` (your own tabs and pages), and everywhere
--- `profile`, `appearance`, `route`. A node that replaces another stands
--- where it stood and reads what's given above it: Zeron gives each of
--- these on what holds the element you replace. A record carries only what you were allowed (fields you weren't
--- are absent, not an error):
---
---   session   { id }  + title, status, project, device, updated, created
---                       with "sessions.read"
---   message   { id }  + role, text with "messages.read"
---   profile   { }     + id, name, username, avatar with "profile.read",
---                       email with "account.email" (unless you hide emails)
---   file      { id }  + path, name with "files.read" (else an id of its own)
---   appearance "light" | "dark";  route { name, session?, page? }
---
--- What else each part needs, in zeron-plugin.json's `permissions`:
---
---   zeron.place                  "ui.add" (adding), "ui.change" (replacing)
---   zeron.tool { name, run }
---       a tool agents can call; `run(args, call)` returns the answer, or
---       runs as a task and returns it later; error() fails the call
---       (the tool is listed in the manifest's "tools") ("tools")
---   zeron.menu { kind, id, label, run }
---       an item in Zeron's menus: kind "session" (a session's row; run
---       gets { id }), "file" (a file's row; { path, session }), or a menu
---       another plugin offers ("git.commit": a History row's) ("ui.add")
---   zeron.menu_entries(name, context)
---       the items others added to a menu this plugin offers ("<id>.<name>"),
---       as ContextMenu entries, run in their plugin with `context`
---   zeron.send(to, data)
---       data (anything JSON, 64 KB at most) to the same plugin on another of
---       your devices (a device id), or to all of them ("*"); a promise of
---       what happened on each: delivered, not_installed, not_allowed,
---       not_open or offline                                  ("devices")
---   zeron.on_message(function(message) end)
---       what arrives: { from = { id, name }, data, at }      ("devices")
---   zeron.open(route)    "home", { session = id }, { settings = page } ("navigate")
---   zeron.compose(text, { replace?, session? })
---                        text into the message box, for you to send: after
---                        what's there, or in place of its words (`replace =
---                        true`, its chips kept); the chat shown's draft, or
---                        `session`'s                                ("compose")
---   zeron.compose_comment { file, line, note, to?, side?, snippet?, key?, session? }
---                        a review comment chip on a session's draft, sent as
---                        Zeron's review comments block (file:line, the note,
---                        the code under it)                              ("compose")
---   zeron.composed()     in a build: your comments still on a draft, by key
---                        ({ [key] = { session, hovered } }), reactive    ("compose")
---   zeron.draft()        the composer's draft as you type it: { session?,
---                        text, attachments = { { kind, name } } }, reactive
---                                                                 ("draft")
---   zeron.take_draft(key), zeron.put_draft(key), zeron.swap_draft(key),
---   zeron.drop_draft(key)
---                        the draft taken whole (words, chips, quotes) and
---                        kept by Zeron under your key, the composer
---                        cleared; put back on the draft shown; the two
---                        traded; let go                           ("draft")
---   zeron.drafts()       what Zeron keeps for you, by key: { session?, text,
---                        attachments, at }, reactive              ("draft")
---   zeron.draft_of(session)
---                        a promise of another chat's draft, as `draft()`
---                        says it, read once ("" a new chat's)     ("draft")
---   zeron.toast(text)    a short note at the window's foot   (always)
---   zeron.notify { title, body?, session? }  a notification, as Zeron's
---                        own (Settings → Notifications)     ("notifications")
---   zeron.open_url(url)  a web link, where you open links (Settings →
---                        Links: the browser beside the chat, or yours)
---                                                            ("links.open")
---   zeron.need("panel").open_tab { kind, title, icon?, data? }
---       a tab of your own in the open chat's panel (on a page of yours,
---       the page's own panel), kept with its tabs
---                                                            ("panel.tabs")
---   zeron.tab(kind, function(tab) return <node> end)
---       how a kind of your tabs draws; `tab` is { kind, title, data }
---                                                            ("panel.tabs")
---   zeron.page { id, title, icon?, build = function(page) return <node> end }
---       a page of your own, listed in the sidebar           ("pages.add")
---       (What a place gives, `page` and `tab` among it, is read-only: hand
---       a component props of its own, `Board { page = page }`, not `page`.)
---   zeron.store(key, default)  what it keeps between runs: :get(), :set(v)
---   zeron.db.exec(sql, params) / zeron.db.query(sql, params)  its own
---       SQLite database (no permission; a promise)
---   zeron.run(program, args, { cwd, stdin, timeout, env })  a program its
---       manifest's "commands" names, as you: { status, stdout, stderr } ("commands")
---   zeron.settings()           its settings' values by id (declared in
---       zeron-plugin.json's "settings"; Zeron draws their page in Settings,
---       under Plugins, while the plugin is on), followed where read
---   zeron.setting(id)          one of them: :get() (followed), :peek()
---   zeron.on_setting(function(id, value, was) end)  told as one changes
---   zeron.set_status(id, { badge, tone?, text? })  what Zeron says of one
---       beside its control: a short badge in a tone ("neutral", "success",
---       "warning", "danger") and words in its description's place, plain
---       text; nil clears it
---   zeron.every(seconds, fn)   now and then, 30 seconds at least
---   zeron.github.watch_pr(session_id)  in a build function: a function
---       reading that session's pull request as it changes ("github"; your
---       GitHub sign-in stays Zeron's: no token reaches the plugin)
---
--- zgx's own plugin API works too (ui.contribute, ui.filter, ui.override);
--- zeron.place is ui.contribute with what's above around it. Some elements
--- are never reachable, whatever the selector: signing in, allowing plugins,
--- plugin and template settings.
 
 type Call = { id: string, kind: string, tool: string?, item: string?, args: any, chat: string? }
 type Message = { seq: number, from: { id: string, name: string }, data: any, at: number }
@@ -143,11 +8,6 @@ type Item = { kind: string, id: string, label: string, run: (context: any) -> ()
 local made: { [string]: any } = {}
 
 return function(id: string): any
-	-- In the plugin's service (service.luau, run headless by the engine on
-	-- each device), the engine's own helpers: zeron.serve, zeron.tool,
-	-- zeron.every, zeron.on_stop, zeron.emit, zeron.run, zeron.fetch,
-	-- zeron.notify, zeron.sleep, zeron.task, zeron.store, zeron.json,
-	-- zeron.device (see the guide's "Services").
 	local service = (_G :: any).zeron_service
 	if service then
 		return service(id)
@@ -158,27 +18,11 @@ return function(id: string): any
 	local prefix = `plugin.{id}`
 	local M = {}
 
-	-- What each place gives, read where a node of this plugin is built: the
-	-- app's `provide` above it (zgx carries it into a plugin's node), read
-	-- as the build function runs. Outside a placed node (a tool, a menu
-	-- item) it's the window's: its route, its look, you, and the session
-	-- open in it. `M.read` is how, and a test may replace it.
-	--
-	-- Read what you need at the top of a build function and close over it:
-	-- a function run later (a reactive prop) is outside the build, so it
-	-- reads the window's. A record that changes (a session's status) is
-	-- read in such a function by its id: `zeron.context_of("session", id)`;
-	-- a list that moves (the sidebar's `sessions`) by `zeron.live(name)`.
 	local building: string? = nil
 	local spent: (at: string, ms: number) -> ()
-	-- What the node being built has read of its place, by name: the
-	-- provided value or state, kept so the node is built again as a state
-	-- changes (a header's session as you switch).
 	local capturing: { [string]: any }? = nil
 	local NONE = {}
-	-- A provide is a value or a state of one (a computed): its value, followed.
 	local function unwrap(v: any): any
-		-- (`type`, not `typeof`: a state's typeof is its own name.)
 		local t = type(v)
 		if t == "userdata" or t == "table" then
 			local ok, get = pcall(function()
@@ -212,11 +56,8 @@ return function(id: string): any
 		return nil
 	end
 
-	-- What you were allowed of each, kept by Zeron for this plugin alone.
 	local records = ui.shared(`{prefix}.records`, {} :: any)
 
-	-- An id of this plugin's own for a file: the same file, the same id,
-	-- for this plugin alone (another plugin's id for it differs).
 	local function own_id(path: string): string
 		local h = 5381
 		for i = 1, #id do
@@ -228,8 +69,6 @@ return function(id: string): any
 		return string.format("f%08x", h)
 	end
 
-	-- What's behind a token a place gave (a file's, a block's), as this
-	-- plugin may read it: nil when it may not.
 	local function behind(kind: string, token: any): any
 		if type(token) ~= "string" then
 			return nil
@@ -239,19 +78,14 @@ return function(id: string): any
 	end
 
 	function M.context(name: string): any
-		-- You, as you allowed it (your account's id and name with
-		-- "profile.read"): never from a place, which gives no account.
 		if name == "profile" then
 			return table.clone((records:get() or {}).profile or {})
 		end
 		local value = M.read(name)
 		if name == "panel" then
 			if type(value) == "table" and type(value.page) == "table" then
-				-- A plugin's page's own panel (the page provides it).
 				value = { page = { plugin = value.page.plugin, id = value.page.id } }
 			else
-				-- The panel of the session where this is (a tab of it, inside
-				-- the panel; else the session there, or the window's).
 				local session = M.read("session") or ui.shared("zeron.page_session", nil :: any):get()
 				if session == nil then
 					return nil
@@ -263,8 +97,6 @@ return function(id: string): any
 			return nil
 		end
 		local r = records:get() or {}
-		-- (A project's, as `.project-icon` gives it: its name, device and
-		-- icon with "sessions.read".)
 		if name == "session" or name == "message" or name == "project" then
 			local found = (r[name .. "s"] or {})[value]
 			local out = { id = value }
@@ -279,8 +111,6 @@ return function(id: string): any
 			end
 			return out
 		elseif name == "panel_branch" or name == "panel_details" then
-			-- The session, by its id: its device, branch and folder as its
-			-- record holds them ("sessions.read"; the folder "files.read"'s).
 			local sid = if type(value) == "table" then value.session else nil
 			if type(sid) ~= "string" then
 				return nil
@@ -288,14 +118,9 @@ return function(id: string): any
 			local s = (r.sessions or {})[sid] or {}
 			return { session = sid, device = s.device, cwd = s.cwd, branch = s.branch }
 		elseif name == "code" or name == "tex" then
-			-- A reply's block ("messages.read", or a plugin allowed to change
-			-- how such blocks show): `{ lang, source }`, or the TeX.
 			return behind("block", value)
 		elseif name == "panel" then
-			-- Plain data, and what can be done with it: a tab of this
-			-- plugin's own ("panel.tabs").
 			local panel = value
-			-- (A session's panel, or a page's: a plugin's page has its own.)
 			local session, page = panel.session, panel.page
 			panel.open_tab = function(tab: { kind: string, title: string, icon: string?, data: any? })
 				ui.invoke(`{prefix}.open_tab`, {
@@ -309,8 +134,6 @@ return function(id: string): any
 			end
 			return panel
 		elseif name == "file" then
-			-- A token: its path with "files.read", else an id of this
-			-- plugin's own (the same file, the same id, this run).
 			local f = if r.files_read then behind("file", value) else nil
 			if type(f) == "table" and type(f.path) == "string" then
 				return { id = f.path, path = f.path, name = f.name or (string.match(f.path, "([^/]+)$") or f.path) }
@@ -320,9 +143,6 @@ return function(id: string): any
 		return value
 	end
 
-	-- What a place gives, as it changes, for a reactive function: called in
-	-- a build function, it returns a function reading `name` there as
-	-- `zeron.context` does, live (the sidebar's `sessions` as they move).
 	function M.live(name: string): () -> any
 		local at, held = building, capturing
 		M.read(name)
@@ -335,7 +155,6 @@ return function(id: string): any
 		end
 	end
 
-	-- `name`'s record for `value` (a session in a list of them).
 	function M.context_of(name: string, value: any): any
 		local found = ((records:get() or {})[name .. "s"] or {})[value]
 		local out = { id = value }
@@ -345,7 +164,6 @@ return function(id: string): any
 		return out
 	end
 
-	-- What a node needs, or it draws nothing (and Settings says why).
 	local NEED = {}
 	function M.need(name: string): any
 		local found = M.context(name)
@@ -355,18 +173,8 @@ return function(id: string): any
 		return found
 	end
 
-	-- A node placed by selector: built at each match by `before`, `after` or
-	-- `replace` (a function that builds it, run inside a component of its
-	-- own, so `ui.use_state` works there), kept to itself: what fails in it
-	-- draws nothing, and is said once, as this plugin's.
 	type Build = (props: any) -> Node
-	-- `fill`: what it puts there fills the room the element it replaces
-	-- had (a panel's tab, a page), rather than taking only what it needs.
 	type Place = { at: string, before: Build?, after: Build?, replace: Build?, fill: boolean? }
-	-- What building this plugin's nodes costs, by place: how many builds,
-	-- their time in all and at most, and the most time in one frame (a
-	-- frame: builds within 16 ms of each other). Told to Zeron at most twice
-	-- a second, so Settings can say when a plugin is slow.
 	local costs: { [string]: { builds: number, total: number, most: number } } = {}
 	local frame = { at = -1, ms = 0, most = 0 }
 	local telling = false
@@ -396,8 +204,6 @@ return function(id: string): any
 		end
 	end
 
-	-- Each place this plugin made, and the ref its nodes carry: where they
-	-- are, for an agent asking (`plugin_status`).
 	local placed: { { at: string, how: string, ref: any } } = {}
 	function M.place(p: Place)
 		local inner = p.before or p.after or p.replace
@@ -424,11 +230,6 @@ return function(id: string): any
 				return ui.div {}
 			end
 			local first = build()
-			-- The states it read that name one thing (an id: the session in
-			-- a header as you switch): built again as one changes, a new
-			-- thing in its place. A list or a record is never a reason to
-			-- build again (its node's state would go each time it moved):
-			-- `zeron.live(name)` reads those as they change.
 			local states = {}
 			for _, raw in captured do
 				local t = type(raw)
@@ -463,9 +264,6 @@ return function(id: string): any
 				return build()
 			end)
 		end)
-		-- Another plugin's slot (`slot:<plugin>.<name>`, which that plugin
-		-- offers with `zeron.slot`): added to it, in plugin order, reading
-		-- what that plugin provides there.
 		local slot = string.match(p.at, "^slot:(.+)$")
 		if slot then
 			if p.replace then
@@ -487,8 +285,6 @@ return function(id: string): any
 			else
 				spec.replace = Guard {}
 			end
-			-- A place zgx refuses (a list's row, say) is said as this
-			-- plugin's problem; its other places stand.
 			local ok, why = pcall(ui.contribute, spec)
 			if not ok then
 				ui.invoke(`{prefix}.problem`, { error = tostring(why), at = p.at })
@@ -496,21 +292,10 @@ return function(id: string): any
 		end
 	end
 
-	-- A place of this plugin's own where other plugins add things: a
-	-- column holding what each adds (`zeron.place { at = "slot:<id>.<name>",
-	-- after = … }`, "ui.add"), in plugin order, each reading what's
-	-- provided around the slot (`provide = { … }` on an element above it:
-	-- plain data, or a state of it, never a function). Named under this
-	-- plugin's id, so no other plugin can offer the same one; `props` style
-	-- the column.
 	function M.slot(name: string, props: { [string]: any }?): Node
 		return ui.slot(`{id}.{name}`, props or {})
 	end
 
-	-- Tabs of this plugin's own in a chat's panel ("panel.tabs"): one opens
-	-- with `zeron.need("panel").open_tab { kind, title, icon?, data? }`, and
-	-- Zeron keeps it with the panel's own tabs (closing, reordering, as the
-	-- app restarts). `build` draws it: `tab` is { kind, title, data }.
 	local tab_kinds: { [string]: (tab: any) -> Node } = {}
 	local tabs_placed = false
 	function M.tab(kind: string, build: (tab: any) -> Node)
@@ -533,13 +318,8 @@ return function(id: string): any
 		}
 	end
 
-	-- A page of this plugin's own, listed in the sidebar ("pages.add").
-	-- `build` draws it: `page` is { id, title }.
 	local pages: { [string]: (page: any) -> Node } = {}
 	local pages_placed = false
-	-- (`title` a string, or a function of one: `zeron.t("page.title")`, its
-	-- sidebar entry then following the language, as it changes, by being
-	-- listed again under the same id.)
 	function M.page(page: { id: string, title: string | () -> string, icon: string?, build: (page: any) -> Node })
 		pages[page.id] = page.build
 		if type(page.title) == "function" then
@@ -573,13 +353,6 @@ return function(id: string): any
 		}
 	end
 
-	-- GitHub, through Zeron's sign-in ("github"): the plugin never holds a
-	-- token. `zeron.github.watch_pr(session_id)`, in a build function, keeps
-	-- that session's pull request watched while the node shows (the engine
-	-- pushes changes; nothing polls) and returns a function reading it:
-	-- `{ number, title, url, state = "open" | "merged" | "closed", base,
-	-- head }`, or nil for none (or not heard yet). It follows that session
-	-- alone: another's moving tells it nothing.
 	local github_heard = ui.shared(`{prefix}.github`, {} :: any)
 	local watched: { [string]: number } = {}
 	local asking = false
@@ -601,23 +374,15 @@ return function(id: string): any
 		end
 	end
 	M.github = {}
-	-- A pull request itself, by its address on GitHub: a promise of what
-	-- GitHub says of it (its title, body, state, author, branches, checks,
-	-- files, comments and reviews, as Zeron's own viewer reads them), or of
-	-- its diff. `refresh` asks GitHub again rather than what Zeron holds.
 	function M.github.pr(url: string, refresh: boolean?): any
 		return ui.call(`{prefix}.github_call`, { op = "pr", url = url, refresh = refresh == true })
 	end
-	-- A file's place in a pull request's changes on GitHub: a promise of
-	-- its link (for `zeron.open_url`).
 	function M.github.file_url(url: string, path: string): any
 		return ui.call(`{prefix}.github_call`, { op = "file_url", url = url, path = path })
 	end
-	-- A comment on a pull request, as you ("github.write"): a promise.
 	function M.github.comment(url: string, body: string): any
 		return ui.call(`{prefix}.github_call`, { op = "comment", url = url, body = body })
 	end
-	-- (`at`: { head, base } commit ids, the diff at those revisions.)
 	function M.github.diff(url: string, refresh: boolean?, at: { head: string?, base: string? }?): any
 		return ui.call(`{prefix}.github_call`, {
 			op = "diff",
@@ -627,13 +392,6 @@ return function(id: string): any
 			baseRefOid = if at and at.base then at.base else ui.null,
 		})
 	end
-	-- The same calls for a session's pull request, asked on the device its
-	-- checkout lives on: `zeron.github.at(session_id).pr(url)`, and as you
-	-- ("github.write"): `.line_comment(url, { path, line, side = "RIGHT" |
-	-- "LEFT", commit }, body)`, `.reply(url, thread_id, body)`,
-	-- `.resolve(url, thread_id, resolved)`.
-	-- (`project`: for a pull request opened from a project's list, not a
-	-- session; asked on the project's device.)
 	function M.github.at(session: string?, project: string?): any
 		local function ask(fields: { [string]: any }): any
 			fields.session = session or ui.null
@@ -679,11 +437,6 @@ return function(id: string): any
 		return on
 	end
 
-	-- A project's repository on GitHub (`owner/name`, or nil), found from
-	-- its folder where it lives (the folder stays Zeron's), and that
-	-- repository's open pull requests a page at a time: `filter` is
-	-- "authored", "reviewing" or "all"; `after`, the last page's
-	-- `nextCursor`; `cached`, the first page as Zeron last kept it.
 	function M.github.repository(project: string): any
 		return ui.call(`{prefix}.github_call`, { op = "repository", project = project })
 	end
@@ -700,13 +453,10 @@ return function(id: string): any
 		})
 	end
 
-	-- Your sessions by id (each as `zeron.context_of("session", id)` reads
-	-- it; "sessions.read"), as they change.
 	function M.sessions(): { [string]: any }
 		return (records:get() or {}).sessions or {}
 	end
 
-	-- Your projects by id (`{ name, device }`; "sessions.read"), as they change.
 	function M.projects(): { [string]: any }
 		return (records:get() or {}).projects or {}
 	end
@@ -719,8 +469,6 @@ return function(id: string): any
 			watched[session] = if n > 0 then n else nil
 			soon()
 		end)
-		-- (That session's entry alone: a pull request moving for another
-		-- session changes nothing the caller reads, so its node isn't told.)
 		local mine = ui.computed(function(): any
 			local pr = (github_heard:get() or {})[session]
 			return if pr == false then nil else pr
@@ -730,30 +478,15 @@ return function(id: string): any
 		end
 	end
 
-	-- Every watched session's pull request as last heard (`{ [session] =
-	-- pr | false }`), read as a state is: for the plugin's own bookkeeping
-	-- (what to notify of), never for a row's drawing (`watch_pr`'s, its own).
 	function M.github.heard(): any
 		return github_heard:get() or {}
 	end
 
-	-- A program its manifest names (`"commands": ["gh"]`, "commands"), run
-	-- as you on this Mac, with `args` passed as they are (no shell):
-	--   zeron.run("gh", { "api", "user" }):after(function(r) … r.stdout … end)
-	-- A promise of { status, stdout, stderr }; `opts`: { cwd, stdin,
-	-- timeout } (seconds, 60 unless said, 300 at most).
 	function M.run(program: string, args: { string }?, opts: { cwd: string?, stdin: string?, timeout: number?, env: { [string]: string }? }?): any
 		local o = opts or {}
 		return ui.call(`{prefix}.run`, { program = program, args = args or {}, cwd = o.cwd, stdin = o.stdin, timeout = o.timeout, env = o.env })
 	end
 
-	-- This plugin's own database (SQLite; no permission, removed with the
-	-- plugin, 100 MB at most). Parameters are bound, never put in the SQL:
-	--   zeron.db.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
-	--   zeron.db.exec("INSERT OR REPLACE INTO kv VALUES (?, ?)", { k, v })
-	--   zeron.db.query("SELECT v FROM kv WHERE k = ?", { k }):after(function(rows) … end)
-	-- `exec` answers { changes, last_id } (no params: a script of several
-	-- statements); `query`, its rows, each { column = value }.
 	M.db = {
 		exec = function(sql: string, params: { any }?): any
 			return ui.call(`{prefix}.db`, { op = "exec", sql = sql, params = params or {} })
@@ -763,10 +496,6 @@ return function(id: string): any
 		end,
 	}
 
-	-- What this plugin keeps between runs, for it alone (Zeron keeps it, a
-	-- megabyte at most; removing the plugin removes it):
-	--   local seen = zeron.store("seen", {})
-	--   seen:get()      (followed where it's read)   seen:set(value)
 	local kept = ui.shared(`{prefix}.store`, {} :: any)
 	function M.store(key: string, default: any): any
 		local box = {}
@@ -784,19 +513,7 @@ return function(id: string): any
 		return box
 	end
 
-	-- Its own words, in the language Zeron shows (Settings → General →
-	-- Language): `locales/<locale>.json` beside zeron-plugin.json, `en.json`
-	-- the source, nested keys, ICU messages (`{name}`, `{n, plural, one {#
-	-- item} other {# items}}`, `{x, select, … other {…}}`):
-	--   ui.text { zeron.t("timer.start") }          follows the language
-	--   ui.text { zeron.t("timer.left", { n = 3 }) }
-	--   tooltip = zeron.s("timer.hint")             the text now, a string
-	-- A language the plugin lacks, or a key, falls back to its English (then
-	-- the key itself). Without a locales folder it all says the key: use
-	-- plain strings instead. (Zeron's own words, the design system's, follow
-	-- the language by themselves.)
 	local words = ui.shared(`{prefix}.locales`, {} :: any)
-	-- (The locale Zeron shows, as it shares it.)
 	local locale_shown = ui.shared("zeron.locale", "en")
 	local function shown(): string
 		local locale = locale_shown:get()
@@ -814,7 +531,6 @@ return function(id: string): any
 	end
 	function M.s(key: string, args: { [string]: any }?): string
 		local all = words:get() or {}
-		-- The locale shown, its parents (zh-Hans, then zh), then English.
 		local locale: string? = shown()
 		while locale and locale ~= "" do
 			local these = all[locale]
@@ -835,14 +551,6 @@ return function(id: string): any
 		end
 	end
 
-	-- Its settings: declared in zeron-plugin.json's "settings", each
-	-- `{ id, kind, label, description?, default? }` (kinds: switch, choice,
-	-- text, number, shortcut, folder). Zeron draws their page and keeps
-	-- what the person sets, for this plugin alone; a setting never touched
-	-- reads its default. Read only here: only the person sets them.
-	--   zeron.settings().tone      every value, followed where it's read
-	--   zeron.setting("tone"):get()
-	--   zeron.on_setting(function(id, value, was) … end)
 	local settings_now = ui.shared(`{prefix}.settings`, {} :: any)
 	function M.settings(): { [string]: any }
 		return table.clone(settings_now:get() or {})
@@ -857,7 +565,6 @@ return function(id: string): any
 		end
 		return box
 	end
-	-- Told of each change as it comes (not of the values it starts with).
 	local setting_listeners: { (id: string, value: any, was: any) -> () } = {}
 	local setting_seen: { [string]: any }? = nil
 	local function tell_setting(key: string, value: any, was: any)
@@ -868,9 +575,6 @@ return function(id: string): any
 			end
 		end
 	end
-	-- A status for one of its settings, drawn by Zeron beside its control
-	-- (gone when the plugin is off): `{ badge = "Ready", tone = "success" }`,
-	-- `text` in the setting's description's place; nil clears it.
 	function M.set_status(key: string, status: { badge: string?, tone: string?, text: string? }?)
 		ui.invoke(`{prefix}.setting_status`, { id = key, status = if status == nil then ui.null else status })
 	end
@@ -884,7 +588,6 @@ return function(id: string): any
 			local now = settings_now:get() or {}
 			local was = setting_seen or {}
 			setting_seen = table.clone(now)
-			-- (Its values arriving at first are what it starts with.)
 			if next(was) == nil then
 				return
 			end
@@ -901,9 +604,6 @@ return function(id: string): any
 		end)
 	end
 
-	-- Something to do now and then, with no window part (a check that has
-	-- nothing to push it): every `seconds`, 30 at least; what fails in it is
-	-- said, and it goes on. Returns a function that stops it.
 	function M.every(seconds: number, run: () -> ()): () -> ()
 		return ui.every(math.max(30, seconds) * 1000, function()
 			local ok, why = pcall(run)
@@ -924,8 +624,6 @@ return function(id: string): any
 		end
 	end
 
-	-- Where this plugin's nodes are now: each place, how many it matched,
-	-- and their boxes in the window.
 	local function where(): any
 		local out = {}
 		for _, p in placed do
@@ -962,18 +660,13 @@ return function(id: string): any
 			answer(call, false, `{id} has no tool {call.tool}`)
 			return
 		end
-		-- A task, so a tool can await (a fetch) before it answers.
 		ui.task(function()
 			local ok, value = pcall(tool.run, call.args or {}, { chat = call.chat })
 			answer(call, ok, value)
 		end)
 	end
 
-	-- Calls waiting for this plugin (tools, menu items): each run once, as
-	-- it arrives. The host takes a call off the list once it's answered.
 	local calls = ui.shared(`{prefix}.calls`, {} :: { Call })
-	-- (Those started are kept across a reload of the plugin, so a call
-	-- still running isn't run again.)
 	local running = ui.state(`{prefix}.started`, {} :: { [string]: boolean })
 	ui.effect(function()
 		local now = calls:get()
@@ -1018,11 +711,6 @@ return function(id: string): any
 		publish_items()
 	end
 
-	-- Menus this plugin offers others (`<id>.<name>`: a row's own menu):
-	-- what other plugins added to `name` (`zeron.menu { kind =
-	-- "<id>.<name>", … }`), as ContextMenu entries under each plugin's
-	-- name, run there with `context` (plain data) as chosen. Read as the
-	-- menu opens.
 	local offered = ui.shared(`{prefix}.menu_items`, {} :: { any })
 	function M.menu_entries(name: string, context: { [string]: any }?): { any }
 		local kind = `{id}.{name}`
@@ -1046,18 +734,13 @@ return function(id: string): any
 		return out
 	end
 
-	-- Its service's events (`zeron.emit` in service.luau), by device
-	-- (`@here`: this device's) and event.
 	local service_listeners: { [string]: { [string]: { (any, any) -> () } } } = {}
-	-- Its `zeron.on` listeners (usage, accounts, models, turns), by key.
 	local agent_listeners: { [string]: { event: string, opts: any, fn: (any, string) -> () } } = {}
 	local function heard_event(message: any)
-		-- Zeron's own (`zeron:<event>`), for one of its listeners.
 		local event = message.event
 		if type(event) == "string" and string.sub(event, 1, 6) == "zeron:" then
 			local wrapped = message.data or {}
 			if wrapped.listener == "@notice" then
-				-- What Zeron says of it (a listener failing, a loop stopped): its row says so.
 				local notice = (wrapped.data and wrapped.data.notice) or "A listener failed"
 				ui.invoke(`{prefix}.problem`, { error = notice, at = "zeron.on" })
 				return
@@ -1086,7 +769,6 @@ return function(id: string): any
 		end
 	end
 
-	-- Messages from your other devices, each heard once, in order.
 	local inbox = ui.shared(`{prefix}.inbox`, {} :: { Message })
 	local listeners: { (Message) -> () } = {}
 	local heard = 0
@@ -1124,12 +806,6 @@ return function(id: string): any
 		return ui.shared("zeron.devices", {} :: { any })
 	end
 
-	-- The window it's drawn in: whether it shows (not hidden, minimised or
-	-- covered by another) and whether it's the one in front. Read as a
-	-- state is (an effect or computed reading them runs again as they
-	-- change); true where the app doesn't say. Leave work no one would see
-	-- for when it shows. (`peek`: read as `:peek()` reads, followed by
-	-- nothing.)
 	function M.window(peek: boolean?): { shown: boolean, active: boolean }
 		local ok, shown, active = pcall(function(): (any, any)
 			local s, a = ui.shared("zgx.window.shown", true), ui.shared("zgx.window.active", true)
@@ -1144,17 +820,6 @@ return function(id: string): any
 		return { shown = shown ~= false, active = active ~= false }
 	end
 
-	-- Its service ("service": "service.luau", with the "service"
-	-- permission): on this device (no device), or on another of yours by
-	-- its id (`zeron.devices()`). Each device runs it only if it allowed
-	-- the plugin there, in the same version.
-	--   local git = zeron.service(session.device)
-	--   git:call("status", { cwd = session.worktree }):after(function(s) … end,
-	--       function(err) if zeron.reason(err) == "offline" then … end end)
-	--   git:on("progress", function(data) … end)   -- its zeron.emit("progress", …)
-	-- `:call(method, args, { timeout })` is a promise of what the method
-	-- returned (30 s unless said, 300 at most); a refusal fails it with
-	-- "<reason>: <words>" (`zeron.reason(err)` reads the reason).
 	local services: { [string]: any } = {}
 	function M.service(device: string?): any
 		local key = device or "@here"
@@ -1170,8 +835,6 @@ return function(id: string): any
 				timeout = (opts and opts.timeout) or ui.null,
 			})
 		end
-		-- `fn(data, event)` for each `zeron.emit(event, data)` it makes;
-		-- returns a function that stops listening.
 		function service.on(_self: any, event: string, fn: (any, any) -> ()): () -> ()
 			local by_event = service_listeners[key] or {}
 			service_listeners[key] = by_event
@@ -1179,7 +842,6 @@ return function(id: string): any
 			by_event[event] = list
 			table.insert(list, fn)
 			if device then
-				-- (Another device's events reach this one while it's watched.)
 				ui.call(`{prefix}.service_call`, { device = device, method = "@watch", args = ui.null, timeout = ui.null })
 					:after(nil, function(why)
 						print(`{id}: watching {device}'s service: {why}`)
@@ -1196,12 +858,6 @@ return function(id: string): any
 		return service
 	end
 
-	-- ── Agents: usage, accounts, models, and their events ─────────────────
-	-- Each asks the engine, which checks what this device (or `device`,
-	-- another of yours) allowed this plugin: "usage.read", "accounts.read",
-	-- "accounts.switch", "accounts.pin", "models.read", "models.set". Each is a promise; a
-	-- refusal fails it with "<reason>: <words>" (`zeron.reason(err)`:
-	-- not_allowed, paced, already, loop, not_found, offline, …).
 	local function agents(op: string, args: any?, device: string?): any
 		return ui.call(`{prefix}.agents`, {
 			op = op,
@@ -1210,80 +866,53 @@ return function(id: string): any
 		})
 	end
 
-	-- Each provider's accounts' usage, as Zeron last read it (never a new
-	-- read): { { provider, account, active, plan?, fetched_at?, error?,
-	-- windows = { { label, used, remaining, resets_at? } } } }.
 	function M.usage(opts: { provider: string?, device: string? }?): any
 		local o = opts or {}
 		return agents("usage", { provider = o.provider }, o.device)
 	end
 
-	-- Read usage again now (once every 5 minutes, per plugin).
 	function M.usage_refresh(opts: { device: string? }?): any
 		return agents("usage_refresh", {}, opts and opts.device)
 	end
 
-	-- The saved accounts ("accounts.read"): { { provider, account, active,
-	-- switchable, email?, name?, organization?, plan? } }.
 	function M.accounts(opts: { provider: string?, device: string? }?): any
 		local o = opts or {}
 		return agents("accounts", { provider = o.provider }, o.device)
 	end
 
-	-- Make a saved account the active one ("accounts.switch"), on this
-	-- device or `device`, at once; with `when_idle`, once that provider's
-	-- chats there are done.
 	function M.switch_account(s: { provider: string, account: string, when_idle: boolean?, device: string? }): any
 		return agents("switch_account", { provider = s.provider, account = s.account, when_idle = s.when_idle }, s.device)
 	end
 
-	-- Run one chat on a saved account of its own ("accounts.pin"), on this
-	-- device or `device`, while the active account stays as it is. No
-	-- `account` takes the pin back. { provider, chat, account? }.
 	function M.pin_account(s: { provider: string, chat: string, account: string?, device: string? }): any
 		return agents("pin_account", { provider = s.provider, chat = s.chat, account = s.account }, s.device)
 	end
 
-	-- The chats pinned to an account ("accounts.read"): { { provider,
-	-- account, since, chat? } } (`chat` with "sessions.read").
 	function M.pins(opts: { provider: string?, device: string? }?): any
 		local o = opts or {}
 		return agents("pins", { provider = o.provider }, o.device)
 	end
 
-	-- A harness's models ("models.read"): { { id, label, efforts, options } }.
 	function M.models(harness: string, opts: { device: string? }?): any
 		return agents("models", { harness = harness }, opts and opts.device)
 	end
 
-	-- A chat's model, effort and options ("models.read").
 	function M.chat_model(chat: string): any
 		return agents("chat_model", { chat = chat })
 	end
 
-	-- Set a chat's model, effort or options ("models.set"), for its next
-	-- turn, on the provider it has.
 	function M.set_model(s: { chat: string, model: string?, effort: string?, options: { [string]: string }? }): any
 		return agents("set_model", { chat = s.chat, model = s.model, effort = s.effort, options = s.options })
 	end
 
-	-- What a new chat starts with here ("models.set").
 	function M.set_default_model(s: { harness: string, model: string, effort: string? }): any
 		return agents("set_default_model", { harness = s.harness, model = s.model, effort = s.effort })
 	end
 
-	-- A message into a chat ("messages.send"), as you'd send it from the
-	-- composer: a turn of its own when nothing runs; while a turn runs,
-	-- queued for its end (`mode = "queue"`, the default) or steering it
-	-- (`"steer"`). `attachments`: files' paths on the chat's device (they
-	-- need "files.read" too). A promise of { status, chat, delivery, id }.
 	function M.send_message(s: { chat: string, text: string, attachments: { string }?, mode: string? }): any
 		return agents("send_message", { chat = s.chat, text = s.text, attachments = s.attachments, mode = s.mode })
 	end
 
-	-- A new chat, sent its first message ("messages.send"): `device`,
-	-- `project` (a project's id), `harness`, `model`, `effort`, `cwd` as you'd
-	-- pick them. A promise of { status, chat, id }, `chat` the new chat's id.
 	function M.new_chat(s: { prompt: string, device: string?, project: string?, harness: string?, model: string?, effort: string?, cwd: string? }): any
 		return agents("new_chat", {
 			prompt = s.prompt,
@@ -1296,22 +925,10 @@ return function(id: string): any
 		})
 	end
 
-	-- The question (or approval) a chat waits on, answered ("messages.send"):
-	-- `answers` by question id, `{ [question] = label or { labels } }` (or a
-	-- list of { question, labels }); `request` names one, else the latest.
 	function M.answer(s: { chat: string, answers: any, request: string? }): any
 		return agents("answer", { chat = s.chat, answers = s.answers, request = s.request })
 	end
 
-	-- `fn(data, event)` for each `event` on this device while a window is
-	-- open: "usage.changed", "usage.threshold" (`opts.below`: percent
-	-- remaining), "usage.reset", "limit.hit", "account.switched",
-	-- "account.signed_out", "login.expired", "model.changed",
-	-- "models.updated", "turn.started", "turn.finished", "turn.errored",
-	-- "chat.awaiting_input", "chat.input_answered". `opts.provider`,
-	-- `account`, `window` and `chat` narrow it. Told as it changes, never
-	-- by polling. Returns a function that stops it. (A service's own
-	-- `zeron.on` hears them with no window open.)
 	local next_listener = 0
 	local function listen_all()
 		local list = {}
@@ -1338,8 +955,6 @@ return function(id: string): any
 		end
 	end
 
-	-- A failed service call's reason: "offline", "not_installed",
-	-- "not_approved", "off", "version_mismatch", "timeout", "failed", …
 	function M.reason(err: any): string
 		local text = tostring(err)
 		return string.match(text, "^([%a_]+):") or string.match(text, "^([%a_]+)$") or "failed"
@@ -1349,10 +964,6 @@ return function(id: string): any
 		ui.invoke("zeron.open", route)
 	end
 
-	-- A notification, as Zeron's own banners show ("notifications"): under
-	-- Settings → Notifications (off, or held while Zeron is in front), a few
-	-- a minute at most; `session`, the session a click opens. A promise of
-	-- what came of it: "posted", "off", "held", "paced" or "unavailable".
 	function M.notify(n: { title: string, body: string?, session: string? }): any
 		return ui.call(`{prefix}.notify`, { title = n.title, body = n.body or "", session = n.session or ui.null })
 	end
@@ -1361,10 +972,6 @@ return function(id: string): any
 		ui.invoke(`{prefix}.open_url`, url)
 	end
 
-	-- `text` into a chat's draft, for the person to send ("compose"): after
-	-- what's there, on a line of its own; with `replace = true`, in place of
-	-- its words (what it carries stays). The chat shown's draft, or
-	-- `session`'s ("" a new chat's).
 	function M.compose(text: string, opts: { replace: boolean?, session: string? }?)
 		if opts and (opts.replace or opts.session) then
 			ui.invoke("zeron.compose.insert", { text = text, replace = opts.replace == true, session = opts.session or ui.null })
@@ -1373,12 +980,6 @@ return function(id: string): any
 		end
 	end
 
-	-- A review comment on a file or a diff, as a chip on a session's draft
-	-- (the one shown without `session`): `file` the project's path, `line`
-	-- (and a range's last, `to`), `side` "L" (the original file's line) or
-	-- "R" (the changed one's) on a diff, `snippet` the code it's on, `note`
-	-- what you say. Sent as Zeron's review comments block. `key`: yours, to
-	-- know it by in `composed()` while it's carried.
 	function M.compose_comment(c: { file: string, line: number, note: string, to: number?, side: string?, snippet: string?, key: string?, session: string? })
 		ui.invoke(`{prefix}.compose_comment`, {
 			file = c.file,
@@ -1392,61 +993,38 @@ return function(id: string): any
 		})
 	end
 
-	-- Your comments still on a draft (not sent, not taken off), by their
-	-- `key`: the session's draft each is on, and whether its chip is under
-	-- the pointer. Read in a build: it changes as they do.
 	local composed = ui.shared(`{prefix}.composed`, {} :: { [string]: any })
 	function M.composed(): { [string]: { session: string?, hovered: boolean } }
 		return composed:get() or {}
 	end
 
-	-- The composer's draft as you type it: the chat it's for (nil, a new
-	-- chat), its words, and what it carries, each chip's kind ("file",
-	-- "image", "chat", …) and name, never a file's path. Read in a build or
-	-- an effect: it changes as the draft does. Nil until Zeron says.
-	-- (Reached on first read: only a plugin allowed "draft" may.)
 	local draft: any = nil
 	function M.draft(): { session: string?, text: string, attachments: { { kind: string, name: string } } }?
 		draft = draft or ui.shared("zeron.draft", nil :: any)
 		return draft:get()
 	end
 
-	-- The draft shown, taken whole (its words, its chips, the passages
-	-- quoted in it) and kept by Zeron under `key`, yours, the composer
-	-- cleared; what that key kept before is replaced. An empty draft isn't
-	-- taken. Up to 16 kept at once.
 	function M.take_draft(key: string)
 		ui.invoke(`{prefix}.draft`, { op = "take", key = key })
 	end
 
-	-- What `key` kept, put back on the draft shown as it was taken (after
-	-- what's there, if the composer isn't empty), and no longer kept.
 	function M.put_draft(key: string)
 		ui.invoke(`{prefix}.draft`, { op = "put", key = key })
 	end
 
-	-- The draft shown and what `key` keeps, traded: either may be empty, so
-	-- one call sets the draft aside, brings it back, or swaps the two.
 	function M.swap_draft(key: string)
 		ui.invoke(`{prefix}.draft`, { op = "swap", key = key })
 	end
 
-	-- What `key` kept, let go of.
 	function M.drop_draft(key: string)
 		ui.invoke(`{prefix}.draft`, { op = "drop", key = key })
 	end
 
-	-- What Zeron keeps for you, by key: the chat each was taken from, its
-	-- words, what it carries (as `draft()` says it) and when (os.time).
-	-- Read in a build: it changes as you take and put back.
 	local drafts = ui.shared(`{prefix}.drafts`, {} :: { [string]: any })
 	function M.drafts(): { [string]: { session: string?, text: string, attachments: { { kind: string, name: string } }, at: number } }
 		return drafts:get() or {}
 	end
 
-	-- Chat `session`'s draft as it is now, unsent: shown or not (`draft()`
-	-- follows the one shown). A promise of { session?, text, attachments }
-	-- as `draft()` says it ("" a new chat's draft, with no session).
 	function M.draft_of(session: string): any
 		return ui.call(`{prefix}.draft_of`, session)
 	end

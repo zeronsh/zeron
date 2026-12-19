@@ -1,8 +1,3 @@
-/**
- * Models a Cloud machine discovered with Cloud's credentials
- * (`POST /runner/models`), kept per account and served by
- * `GET /cloud/{orgId}/models` while every machine sleeps.
- */
 import { describe, expect, it } from "vitest";
 import { MAX_PUBLISHED_MODELS, parsePublishedModels } from "../../src/cloud/models";
 import { call, newUser, readySession, runnerToken, userBearer } from "./cloud-helpers";
@@ -29,15 +24,12 @@ describe("published catalogs", () => {
 
     const models = await listed(userBearer(u));
     expect(Object.keys(models).sort()).toEqual(["claude-code", "codex", "pi"]);
-    // A reasoning level an older client couldn't parse is dropped, not the catalog.
     expect(models.pi?.map((m) => [m.id, m.reasoningLevels])).toEqual([
       ["openai-codex/gpt-6.1-sol", ["low", "high"]],
       ["anthropic/claude-opus-5-5", []]
     ]);
-    // Another user sees none of it.
     expect(Object.keys(await listed(userBearer(newUser())))).toEqual(["claude-code", "codex"]);
 
-    // The latest publish wins.
     expect((await publish(runner, { harness: "pi", models: [piModels[1]], credential: "codex:5" })).status).toBe(200);
     expect((await listed(userBearer(u))).pi?.map((m) => m.id)).toEqual(["anthropic/claude-opus-5-5"]);
   });
@@ -51,7 +43,6 @@ describe("published catalogs", () => {
     expect((await call("POST", "/runner/models", runner, { ...ok, harness: "acp.gemini" })).status).toBe(400);
     expect((await call("POST", "/runner/models", runner, { ...ok, credential: "" })).status).toBe(400);
     expect((await call("POST", "/runner/models", runner, { ...ok, models: [{ label: "no id" }] })).status).toBe(400);
-    // A machine can't replace the hand-kept lists.
     expect((await call("POST", "/runner/models", runner, { ...ok, harness: "codex" })).status).toBe(200);
     const models = await listed(userBearer(u));
     expect(models.codex?.some((m) => m.id === "openai-codex/gpt-6.1-sol")).toBe(false);
@@ -71,7 +62,6 @@ describe("catalogs per account", () => {
     const runner = `Bearer ${await runnerToken(u, deviceId, key)}`;
     const publish = (body: unknown) => call("POST", "/runner/models", runner, body);
     const grok = (id: string) => [{ id, label: id, reasoningLevels: [], options: [] }];
-    // A free account's one model, then a paid one's four: both kept, by account.
     expect((await publish({ harness: "grok", models: grok("grok-4.7"), credential: "grok@free:1", accounts: "grok@free" })).status).toBe(200);
     expect((await publish({ harness: "grok", models: grok("grok-4.7-build-fast"), credential: "grok@paid:2", accounts: "grok@paid" })).status).toBe(200);
     const kept = (await catalogs(userBearer(u))).grok;
@@ -79,9 +69,7 @@ describe("catalogs per account", () => {
       ["grok@paid", ["grok-4.7-build-fast"]],
       ["grok@free", ["grok-4.7"]]
     ]);
-    // The newest is still what an older client reads.
     expect((await listed(userBearer(u))).grok?.map((m) => m.id)).toEqual(["grok-4.7-build-fast"]);
-    // A refresh of one account's catalog replaces it in place.
     expect((await publish({ harness: "grok", models: grok("grok-4.8"), credential: "grok@free:3", accounts: "grok@free" })).status).toBe(200);
     expect((await catalogs(userBearer(u))).grok?.map((c) => [c.accounts, c.models[0]?.id])).toEqual([
       ["grok@free", "grok-4.8"],
@@ -93,7 +81,6 @@ describe("catalogs per account", () => {
     const bounded = (await catalogs(userBearer(u))).grok ?? [];
     expect(bounded.length).toBe(8);
     expect(bounded[0]?.accounts).toBe("grok@s9");
-    // Another user sees none of it.
     expect(await catalogs(userBearer(newUser()))).toEqual({});
   });
 
@@ -103,7 +90,6 @@ describe("catalogs per account", () => {
     const body = { harness: "antigravity", models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon", reasoningLevels: ["low", "xhigh"], options: [] }], accounts: "antigravity@g1" };
     expect((await call("POST", "/cloud/org1/models", userBearer(u), body)).status).toBe(200);
     expect((await catalogs(userBearer(u))).antigravity?.map((c) => c.accounts)).toEqual(["antigravity@g1"]);
-    // With no machine's yet, it's also the newest.
     expect((await listed(userBearer(u))).antigravity?.map((m) => m.id)).toEqual(["gemini-4-neon"]);
     for (const accounts of ["", "antigravity", "b@x,a@y", "antigravity@g 1", 7]) {
       expect((await call("POST", "/cloud/org1/models", userBearer(u), { ...body, accounts })).status, String(accounts)).toBe(400);
@@ -157,7 +143,6 @@ describe("parsePublishedModels", () => {
     const kept = parsePublishedModels([...many, { id: "m-1", label: "dup" }])!;
     expect(kept.length).toBeLessThanOrEqual(MAX_PUBLISHED_MODELS);
     expect(JSON.stringify(kept).length).toBeLessThanOrEqual(100 * 1024);
-    // Too big with descriptions: descriptions go before models do.
     expect(kept.every((m) => m.description === undefined)).toBe(true);
     expect(kept.length).toBe(MAX_PUBLISHED_MODELS);
     expect(parsePublishedModels([{ id: "x", label: "X", options: [{ id: "o", label: "O", choices: [{ id: 1 }], defaultChoice: "a" }] }]))

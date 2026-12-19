@@ -1,6 +1,3 @@
-//! Windows-only native agent launcher. A job-contained inert parent supplies
-//! creation-time membership and stdio; no post-creation assignment or local
-//! inheritable handles can escape into unrelated subprocess launches.
 mod command;
 mod escrow;
 mod stdio;
@@ -10,9 +7,6 @@ pub use command::Command;
 pub use stdio::Stdio;
 pub type ChildStdout = tokio::fs::File;
 
-/// The parent's end of a child's stdin pipe. Dropping it is the EOF an agent
-/// waiting on its input exits on; the [`Child`] learns of that through
-/// `_open` (its receiver sees the sender go).
 #[derive(Debug)]
 pub struct ChildStdin {
     file: tokio::fs::File,
@@ -41,9 +35,6 @@ impl tokio::io::AsyncWrite for ChildStdin {
     }
 }
 
-/// How long a teardown waits for a stdin its driver handed to a writer task
-/// to actually close: the driver closes it just before the teardown, and the
-/// task drops it a moment later.
 const STDIN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 use crate::windows_process::Job;
@@ -71,9 +62,7 @@ pub struct Child {
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<tokio::fs::File>,
-    /// Open while the stdin pipe's [`ChildStdin`] lives; `None` without a pipe.
     stdin_open: Option<tokio::sync::watch::Receiver<()>>,
-    /// The agent does not exit on stdin EOF (see [`Child::ignore_stdin_eof`]).
     ignores_stdin_eof: bool,
 }
 impl Drop for Child {
@@ -85,16 +74,9 @@ impl Child {
     pub fn id(&self) -> Option<u32> {
         self.status.is_none().then_some(self.pid)
     }
-    /// Mark an agent that does not exit promptly once its stdin closes, so a
-    /// teardown terminates it without waiting out a grace for nothing.
     pub fn ignore_stdin_eof(&mut self) {
         self.ignores_stdin_eof = true;
     }
-    /// Whether a teardown's wait for this child to exit on stdin EOF can pay
-    /// off: it reads a pipe, the pipe is closed (or [`Self::wait`] closes it,
-    /// still holding it), and the agent exits on EOF. A stdin handed to a
-    /// writer task gets [`STDIN_CLOSE_WAIT`] to be dropped; one still held
-    /// elsewhere means no EOF is coming.
     pub(crate) async fn stdin_eof_coming(&mut self) -> bool {
         if self.ignores_stdin_eof {
             return false;
@@ -105,7 +87,6 @@ impl Child {
         let Some(open) = &mut self.stdin_open else {
             return false;
         };
-        // Nothing is ever sent: `changed` ends only once the sender is gone.
         matches!(
             tokio::time::timeout(STDIN_CLOSE_WAIT, open.changed()).await,
             Ok(Err(_))
@@ -133,7 +114,6 @@ impl Child {
         }
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
-        // Closing stdin allows children waiting for EOF to exit, like Tokio.
         drop(self.stdin.take());
         if let Some(status) = self.try_wait()? {
             return Ok(status);
@@ -172,9 +152,6 @@ impl Child {
 }
 
 impl Command {
-    /// Launch the command. Creation that fails while the image is locked
-    /// (the malware scanner on a just-updated CLI) is retried with a short
-    /// backoff.
     pub fn spawn(&mut self) -> io::Result<Child> {
         let mut delays = super::SPAWN_RETRY_DELAYS.into_iter();
         loop {
@@ -186,7 +163,6 @@ impl Command {
                         return Err(error);
                     };
                     tracing::debug!(%error, image = %launched.display(), "retrying agent launch");
-                    // Rare and short; callers are synchronous by signature.
                     super::sleep_off_runtime(delay);
                 }
                 result => return result,
@@ -200,8 +176,6 @@ impl Command {
     }
 }
 
-// A private hook makes the critical interval testable: the process exists but
-// is still suspended, and no monitor has been started. Production uses a no-op.
 #[cfg(test)]
 fn spawn_prepared(
     command: &Command,
@@ -238,8 +212,6 @@ fn launch(
     startup.StartupInfo.hStdError = handles[2];
     startup.lpAttributeList = attrs.ptr();
     let mut info = PROCESS_INFORMATION::default();
-    // SAFETY: buffers/attribute values and all borrowed handles remain alive
-    // through creation. The job handle is excluded from inherited handles.
     if unsafe {
         CreateProcessW(
             prepared.executable.as_ptr(),
@@ -263,8 +235,6 @@ fn launch(
     {
         return Err(io::Error::last_os_error());
     }
-    // Child owns the job immediately: every subsequent fallible setup step is
-    // protected by Drop. A hard owner crash is protected by kernel job membership.
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
     let (done, exited) = tokio::sync::oneshot::channel();
@@ -292,7 +262,6 @@ fn launch(
     after_create(&child)?;
     let process = child.process.try_clone()?;
     let cleanup_job = child.job.clone();
-    // Do not consume Tokio blocking capacity needed by the child's own pipes.
     std::thread::Builder::new()
         .name("agent-exit".into())
         .spawn(move || {

@@ -1,4 +1,3 @@
--- Long lines outside the mounted slice must still set the horizontal range.
 local ds = require("@ds")
 ds.setup()
 local Changes = require("@ds/git_changes")
@@ -16,7 +15,6 @@ local short = git.parse({ "@@ -1 +1 @@", " short" })
 local file = Changes.file("src/scroll.rs", "modified", 2, 1)
 return ui.column {
 	w_full = true, h_full = true,
-	-- A second instance covers the bare (wide viewer) path with the same data.
 	ui.presence(function(): string return if bare:get() then "bare" else "inline" end, function(mode: string): Node
 		return Changes.list {
 			id = "scroll-diff", files = function()

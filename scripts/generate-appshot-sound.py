@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Generate the original rounded Appshot confirmation cue.
-
-Three separated shutter clicks followed by a single smooth C4-F4 resonance, adapted
-from the rounded sound-family auditions. Standard-library-only, deterministic
-stereo PCM; no external samples, noise bed or upward normalization.
-"""
 from pathlib import Path
 import math
 import struct
@@ -16,7 +10,6 @@ COLORS = {
     'felt': [(1, 1, 1), (2, .075, .55), (3, .018, .35)],
     'clear': [(1, 1, 1), (2, .10, .55), (3, .035, .32)],
 }
-# Clicks: onset, amplitude, width. Notes: onset, Hz, amplitude, decay, color.
 APPSHOT = (
     'appshot', 'Appshot captured', 'Round shutter triple and blended confirmation', .67,
     [(.009, .19, .00075), (.079, .21, .00058), (.149, .18, .00068)],

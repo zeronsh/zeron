@@ -1,11 +1,7 @@
-//! Durable work discovery uses metadata only; no document/network is opened
-//! until the engine admits a bounded page. Conditional completion cannot erase
-//! a newer wakeup that arrived during a catch-up.
 use crate::store::{DocsStore, StoreError, store_blocking};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 impl DocsStore {
-    /// Counts only; diagnostics must not materialize queued payloads.
     pub fn sync_work_counts(&self) -> Result<(u64, u64), StoreError> {
         store_blocking(|| {
             Ok(self.conn().query_row(
@@ -18,15 +14,16 @@ impl DocsStore {
 
     pub fn schedule_sync_job(&self, doc: &str, kind: &str) -> Result<(), StoreError> {
         store_blocking(|| {
-            let mut conn = self.conn();
-            let tx = conn.transaction()?;
-            tx.execute("UPDATE sync_job_clock SET value=value+1 WHERE id=1", [])?;
-            tx.execute(
-                "INSERT INTO chat_sync_jobs(doc_id,kind,version) SELECT ?1,?2,value FROM sync_job_clock WHERE id=1
-                 ON CONFLICT(doc_id,kind) DO UPDATE SET version=excluded.version,cursor=''",
-                params![doc, kind],
-            )?;
-            tx.commit()?;
+            self.retry_conn(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute("UPDATE sync_job_clock SET value=value+1 WHERE id=1", [])?;
+                tx.execute(
+                    "INSERT INTO chat_sync_jobs(doc_id,kind,version) SELECT ?1,?2,value FROM sync_job_clock WHERE id=1
+                     ON CONFLICT(doc_id,kind) DO UPDATE SET version=excluded.version,cursor=''",
+                    params![doc, kind],
+                )?;
+                tx.commit()
+            })?;
             self.note_sync_jobs_changed();
             Ok(())
         })
@@ -41,42 +38,41 @@ impl DocsStore {
         })
     }
 
-    /// Atomically accept one bounded page and advance the durable scan cursor.
     pub fn reconcile_page(&self, version: i64, ids: &[String]) -> Result<(), StoreError> {
         store_blocking(|| {
-            let mut conn = self.conn();
-            // IMMEDIATE: it reads, then writes. A deferred transaction whose
-            // read predates another connection's commit (the snapshot
-            // connection's) fails its first write at once with
-            // SQLITE_BUSY_SNAPSHOT; this one waits for the write lock first.
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let current: Option<i64> = tx
-                .query_row(
-                    "SELECT version FROM chat_sync_jobs WHERE doc_id='*' AND kind='reconcile'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if current != Some(version) {
-                return Ok(());
-            }
-            if let Some(last) = ids.last() {
-                tx.execute("UPDATE sync_job_clock SET value=value+1 WHERE id=1", [])?;
-                for id in ids {
-                    tx.execute("INSERT INTO chat_sync_jobs(doc_id,kind,version) SELECT ?1,'wake',value FROM sync_job_clock WHERE id=1 ON CONFLICT(doc_id,kind) DO UPDATE SET version=excluded.version", params![id])?;
+            let updated = self.retry_conn(|conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let current: Option<i64> = tx
+                    .query_row(
+                        "SELECT version FROM chat_sync_jobs WHERE doc_id='*' AND kind='reconcile'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if current != Some(version) {
+                    return Ok(false);
                 }
-                tx.execute(
-                    "UPDATE chat_sync_jobs SET cursor=?1 WHERE doc_id='*' AND kind='reconcile'",
-                    params![last],
-                )?;
-            } else {
-                tx.execute(
-                    "DELETE FROM chat_sync_jobs WHERE doc_id='*' AND kind='reconcile'",
-                    [],
-                )?;
+                if let Some(last) = ids.last() {
+                    tx.execute("UPDATE sync_job_clock SET value=value+1 WHERE id=1", [])?;
+                    for id in ids {
+                        tx.execute("INSERT INTO chat_sync_jobs(doc_id,kind,version) SELECT ?1,'wake',value FROM sync_job_clock WHERE id=1 ON CONFLICT(doc_id,kind) DO UPDATE SET version=excluded.version", params![id])?;
+                    }
+                    tx.execute(
+                        "UPDATE chat_sync_jobs SET cursor=?1 WHERE doc_id='*' AND kind='reconcile'",
+                        params![last],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM chat_sync_jobs WHERE doc_id='*' AND kind='reconcile'",
+                        [],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(true)
+            })?;
+            if updated {
+                self.note_sync_jobs_changed();
             }
-            tx.commit()?;
-            self.note_sync_jobs_changed();
             Ok(())
         })
     }
@@ -96,10 +92,12 @@ impl DocsStore {
 
     pub fn complete_sync_job(&self, doc: &str, kind: &str, version: i64) -> Result<(), StoreError> {
         store_blocking(|| {
-            let removed = self.conn().execute(
-                "DELETE FROM chat_sync_jobs WHERE doc_id=?1 AND kind=?2 AND version=?3",
-                params![doc, kind, version],
-            )?;
+            let removed = self.retry_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM chat_sync_jobs WHERE doc_id=?1 AND kind=?2 AND version=?3",
+                    params![doc, kind, version],
+                )
+            })?;
             if removed > 0 {
                 self.note_sync_jobs_changed();
             }
@@ -123,8 +121,6 @@ impl DocsStore {
         })
     }
 
-    /// Thin-client delivery discovery includes an unacknowledged host wake
-    /// even after the room has ACKed every outgoing row.
     pub fn pending_viewer_deliveries(
         &self,
         after: &str,
@@ -209,9 +205,6 @@ mod tests {
         );
     }
 
-    /// Another connection commits while a page is starting (the snapshot
-    /// connection, on every save): the page waits for the write lock and
-    /// lands, rather than failing with SQLITE_BUSY_SNAPSHOT.
     #[test]
     fn a_reconcile_page_waits_out_another_connections_commit() {
         let dir = tempfile::tempdir().unwrap();

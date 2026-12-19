@@ -1,16 +1,3 @@
-//! Agent visuals (`show_visual` Luau scripts) on mobile.
-//!
-//! Each visual in a transcript gets one worker thread that owns its Luau
-//! runtime, lays its node tree out (text measured with the bundled faces),
-//! draws canvases and charts as vector paint, and renders scenes and shaders
-//! on the GPU. Nothing here runs on the platform's UI thread: the platform
-//! receives finished display lists and frames through [`VisualListener`],
-//! paints them, and forwards touches. The transcript learns each visual's
-//! height from its worker, so rows are measured before they're painted.
-//!
-//! Semantics follow the desktop (`crates/ui/src/visuals.rs`); a touch
-//! stands in for the pointer.
-
 mod chart;
 mod layout;
 mod paint;
@@ -31,9 +18,6 @@ use layout::{Action, ActionArg, Laid, SurfaceNode, SurfaceSpec};
 use paint::{Face, Paint, TextCtx};
 use palette::Palette;
 
-// ---- FFI ----------------------------------------------------------------------
-
-/// sRGB, straight alpha, 0–1.
 #[derive(Debug, Clone, Copy, PartialEq, Default, uniffi::Record)]
 pub struct Rgba {
     pub r: f32,
@@ -42,7 +26,6 @@ pub struct Rgba {
     pub a: f32,
 }
 
-/// `text[start..start+len]` (UTF-16) in `style`, its origin at (x, baseline).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct VisualRun {
     pub start: u32,
@@ -64,19 +47,16 @@ pub enum VisualShape {
         radius: f32,
         color: Rgba,
     },
-    /// A polyline: `points` holds x, y pairs.
     Path {
         points: Vec<f32>,
         closed: bool,
         fill: Option<Rgba>,
         stroke: Option<Rgba>,
         line_width: f32,
-        /// Dash and gap length.
         dash: Option<f32>,
     },
 }
 
-/// One layer of vector paint: shapes, then text over them.
 #[derive(Debug, Clone, PartialEq, Default, uniffi::Record)]
 pub struct VisualPaint {
     pub text: String,
@@ -84,24 +64,16 @@ pub struct VisualPaint {
     pub shapes: Vec<VisualShape>,
 }
 
-/// How a surface takes touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SurfaceGesture {
-    /// Not interactive: drags scroll the transcript.
     None,
-    /// Taps only.
     Tap,
-    /// Takes drags in any direction (orbits, pointer-driven drawings).
     Drag,
-    /// Takes mostly-horizontal drags (scrubbing a chart); vertical ones
-    /// scroll.
     HorizontalDrag,
 }
 
-/// A region the worker redraws on its own (canvas, chart, scene, shader).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct VisualSurface {
-    /// Stable across renders: frames and touches address it.
     pub id: u64,
     pub x: f32,
     pub y: f32,
@@ -121,7 +93,6 @@ pub enum ControlKind {
     Toggle {
         on: bool,
     },
-    /// The track runs from `track_x` for `track_w` points.
     Slider {
         value: f64,
         min: f64,
@@ -132,29 +103,23 @@ pub enum ControlKind {
         track_w: f32,
         shown: String,
     },
-    /// Opened by the platform.
     Link {
         url: String,
     },
-    /// A tappable stack.
     Tap,
 }
 
-/// A touch target over painted control art.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct VisualControl {
-    /// Stable across renders.
     pub id: u64,
     pub kind: ControlKind,
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    /// Accessibility label.
     pub label: String,
 }
 
-/// A visual laid out at one width.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct VisualDisplay {
     pub revision: u64,
@@ -164,12 +129,9 @@ pub struct VisualDisplay {
     pub paint: VisualPaint,
     pub surfaces: Vec<VisualSurface>,
     pub controls: Vec<VisualControl>,
-    /// Style id → face and size, for every run so far.
     pub styles: Vec<StyleDesc>,
 }
 
-/// Premultiplied BGRA8, top row first (CoreGraphics' native
-/// `byteOrder32Little | premultipliedFirst`).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FrameImage {
     pub width: u32,
@@ -177,8 +139,6 @@ pub struct FrameImage {
     pub bgra: Vec<u8>,
 }
 
-/// A surface's latest picture: an image (scenes, shaders) under vector
-/// paint (canvas drawings, charts, scene labels), in surface coordinates.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct SurfaceFrame {
     pub surface: u64,
@@ -195,16 +155,12 @@ pub enum PointerPhase {
     Cancel,
 }
 
-/// Where a visual's output goes (called on its worker thread).
 #[uniffi::export(with_foreign)]
 pub trait VisualListener: Send + Sync {
     fn display(&self, display: VisualDisplay);
     fn frame(&self, frame: SurfaceFrame);
 }
 
-// ---- transcript side --------------------------------------------------------
-
-/// A visual row's link to its worker: the height it measured.
 pub(crate) struct VisualSlot {
     pub id: String,
     pub path: String,
@@ -224,12 +180,10 @@ impl VisualSlot {
         })
     }
 
-    /// The measured height (at the latest width the worker laid out).
     pub fn height(&self) -> Option<f32> {
         self.snapshot().1
     }
 
-    /// The epoch and the height it belongs to, read together.
     pub fn snapshot(&self) -> (u64, Option<f32>) {
         let measured = self.measured.lock().unwrap();
         (self.epoch.load(Ordering::Relaxed), measured.map(|(_, h)| h))
@@ -249,7 +203,6 @@ impl VisualSlot {
     }
 }
 
-/// Reads a file beside the chat (the script, its manifest and assets).
 type Fetch = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
 #[derive(Clone)]
@@ -258,14 +211,11 @@ struct Source {
     pixel_scale: f32,
 }
 
-/// One transcript's visuals: their workers, by visual id.
 pub(crate) struct VisualHub {
     text: Arc<TextSystem>,
-    /// Set once the transcript closes: no new workers after that.
     closed: std::sync::atomic::AtomicBool,
     source: Mutex<Option<Source>>,
     sessions: Mutex<HashMap<String, Arc<VisualSession>>>,
-    /// Ask the transcript to remeasure a row (its key).
     changed: Arc<dyn Fn(u64) + Send + Sync>,
 }
 
@@ -280,7 +230,6 @@ impl VisualHub {
         }
     }
 
-    /// Where scripts load from: the chat's host device.
     pub fn set_source(&self, client: zeron_client::Client, device: String, pixel_scale: f32) {
         let fetch: Fetch = Arc::new(move |path: &str| {
             let (client, device, path) = (client.clone(), device.clone(), path.to_owned());
@@ -298,7 +247,6 @@ impl VisualHub {
         *self.source.lock().unwrap() = Some(Source { fetch, pixel_scale });
     }
 
-    /// Start (or keep) a visual's worker and lay it out at `width`.
     pub fn ensure(&self, slot: &Arc<VisualSlot>, row_key: u64, width: f32, text_scale: f32) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -345,8 +293,6 @@ impl Drop for VisualHub {
     }
 }
 
-// ---- session ------------------------------------------------------------------
-
 enum Cmd {
     Layout {
         width: f32,
@@ -377,7 +323,6 @@ enum Cmd {
     Shutdown,
 }
 
-/// One visual: the handle the platform paints and touches through.
 #[derive(uniffi::Object)]
 pub struct VisualSession {
     tx: Mutex<Sender<Cmd>>,
@@ -412,7 +357,6 @@ impl VisualSession {
 
 #[uniffi::export]
 impl VisualSession {
-    /// Start delivering displays and frames (replacing any listener).
     pub fn attach(&self, listener: Arc<dyn VisualListener>, dark: bool, reduce_motion: bool) {
         self.send(Cmd::Attach {
             listener,
@@ -421,7 +365,6 @@ impl VisualSession {
         });
     }
 
-    /// Stop delivering (offscreen); animation pauses.
     pub fn detach(&self) {
         self.send(Cmd::Detach);
     }
@@ -430,7 +373,6 @@ impl VisualSession {
         self.send(Cmd::Appearance { dark });
     }
 
-    /// A touch on a surface, in its coordinates.
     pub fn pointer(&self, surface: u64, phase: PointerPhase, x: f32, y: f32) {
         self.send(Cmd::Pointer {
             surface,
@@ -440,12 +382,10 @@ impl VisualSession {
         });
     }
 
-    /// Tap a button, tab, toggle or tappable stack.
     pub fn activate(&self, control: u64) {
         self.send(Cmd::Activate { control });
     }
 
-    /// Move a slider to `fraction` (0–1) of its track.
     pub fn slide(&self, control: u64, fraction: f32) {
         self.send(Cmd::Slide { control, fraction });
     }
@@ -455,12 +395,7 @@ impl VisualSession {
     }
 }
 
-// ---- worker -----------------------------------------------------------------------
-
-/// Frames for animated surfaces come this often at most.
 const FRAME: Duration = Duration::from_micros(16_667);
-/// GPU surfaces render at most this dense (3× phones would quadruple the
-/// pixels for little visible gain, and every frame crosses to the platform).
 const MAX_GPU_SCALE: f32 = 2.0;
 
 enum Load {
@@ -473,7 +408,6 @@ struct Orbit {
     yaw: f32,
     pitch: f32,
     spin_epoch: Instant,
-    /// Touch start and the camera then.
     drag: Option<([f32; 2], f32, f32)>,
 }
 
@@ -486,11 +420,9 @@ impl Orbit {
     }
 }
 
-/// One surface's state between frames.
 struct SurfaceState {
     spec: SurfaceSpec,
     dirty: bool,
-    /// Touch position and whether it's down.
     pointer: Option<[f32; 2]>,
     down: bool,
     press: Option<[f32; 2]>,
@@ -498,7 +430,6 @@ struct SurfaceState {
     reads_pointer: bool,
     orbit: Option<Orbit>,
     shader: Option<zeron_visual_gpu::ShaderState>,
-    /// A scene's GPU targets, kept while its size holds.
     scene_gpu: Option<zeron_visual_gpu::SceneState>,
     shader_frame: u32,
     shader_time: f64,
@@ -553,7 +484,6 @@ struct Worker {
     load: Load,
     visual: Option<Visual>,
     tree: Option<Node>,
-    /// Bumped on every tree render: scene drawings key on it.
     generation: u64,
     error: Option<String>,
     width: f32,
@@ -567,8 +497,6 @@ struct Worker {
     surfaces: HashMap<u64, SurfaceState>,
     started: Instant,
     last_frame: Instant,
-    /// When to try loading again after the host couldn't be reached, and
-    /// how many tries so far.
     retry: Option<(Instant, u32)>,
 }
 
@@ -610,8 +538,6 @@ impl Worker {
     }
 
     fn run(mut self) {
-        // Measure the loading line first, so the row has a height while the
-        // script and its files arrive.
         let queued: Vec<Cmd> = self.rx.try_iter().collect();
         if !self.drain(queued) {
             return;
@@ -643,7 +569,6 @@ impl Worker {
         }
     }
 
-    /// Apply commands; false on shutdown.
     fn drain(&mut self, cmds: Vec<Cmd>) -> bool {
         let mut relayout = false;
         for cmd in cmds {
@@ -692,8 +617,6 @@ impl Worker {
                     phase,
                     x,
                     y,
-                    // A handler re-renders the tree; the next command must find
-                    // its controls (and handler ids) in that tree.
                 } => {
                     if self.pointer(surface, phase, [x, y]) {
                         self.relayout();
@@ -717,8 +640,6 @@ impl Worker {
         true
     }
 
-    // ---- loading ---------------------------------------------------------------
-
     fn fetch(&self, path: String) -> Option<Vec<u8>> {
         (self.source.fetch)(&path)
     }
@@ -729,7 +650,6 @@ impl Worker {
             .fetch(path.clone())
             .and_then(|b| String::from_utf8(b).ok())
         else {
-            // The host may be briefly out of reach: try again, backing off.
             let tries = self.retry.map_or(0, |(_, tries)| tries) + 1;
             let wait = Duration::from_secs([2, 5, 15, 30][(tries as usize - 1).min(3)]);
             self.retry = Some((Instant::now() + wait, tries));
@@ -737,8 +657,6 @@ impl Worker {
             return;
         };
         self.retry = None;
-        // Its files sit beside it, listed in `{id}-assets.json` (absent for
-        // a visual without any).
         let mut files = HashMap::new();
         if let Some(stem) = path.strip_suffix("-visual.luau")
             && let Some(names) = self
@@ -755,7 +673,6 @@ impl Worker {
                 }
             }
         }
-        // Seeded like the engine's check, so the reader sees the same data.
         let seed = zeron_visual::seed_for(&self.slot.id);
         match Visual::load(&script, seed) {
             Ok(visual) => {
@@ -767,9 +684,6 @@ impl Worker {
         }
     }
 
-    // ---- tree, layout, display -------------------------------------------------
-
-    /// Re-run the view function after state changed.
     fn rerender(&mut self) {
         let Some(visual) = self.visual.as_mut() else {
             return;
@@ -851,7 +765,6 @@ impl Worker {
             laid.height =
                 top + self.status(&format!("Visual error: {error}"), color, &mut laid, top);
         }
-        // Keep each surface's state (camera, buffers, touch) across renders.
         let mut surfaces = HashMap::with_capacity(laid.surfaces.len());
         for spec in &laid.surfaces {
             let state = match self.surfaces.remove(&spec.id) {
@@ -866,7 +779,6 @@ impl Worker {
             };
             surfaces.insert(spec.id, state);
         }
-        // A new tree or palette changes what every surface draws.
         for state in surfaces.values_mut() {
             state.dirty = true;
         }
@@ -912,13 +824,10 @@ impl Worker {
         }
     }
 
-    /// Send what changed: the display, then due frames.
     fn publish(&mut self) {
         let Some(listener) = self.listener.clone() else {
             return;
         };
-        // Frames first learn whether a canvas reads the pointer, which the
-        // display reports; a draw error is laid out under the visual.
         let error = self.error.clone();
         let mut frames = self.frames();
         if self.error != error {
@@ -954,8 +863,6 @@ impl Worker {
         }
     }
 
-    /// How long to wait for commands before the next animation frame (or
-    /// load retry).
     fn next_frame(&self) -> Option<Duration> {
         let retry = self
             .retry
@@ -972,8 +879,6 @@ impl Worker {
         }
     }
 
-    // ---- frames -------------------------------------------------------------------
-
     fn frames(&mut self) -> Vec<SurfaceFrame> {
         let ids: Vec<u64> = self.laid.surfaces.iter().map(|s| s.id).collect();
         let mut out = Vec::new();
@@ -982,8 +887,6 @@ impl Worker {
             let Some(state) = self.surfaces.get(&id) else {
                 continue;
             };
-            // Moving surfaces draw at the frame rate, however often commands
-            // wake the worker; changed ones draw now.
             if !(state.dirty || self.moving(state) && self.last_frame.elapsed() >= FRAME) {
                 continue;
             }
@@ -1157,7 +1060,6 @@ impl Worker {
                     )
                 }
                 None => {
-                    // No GPU: the software renderer, rougher while it moves.
                     let quality = if self.moving(state) || orbit.drag.is_some() {
                         zeron_visual::Quality::Draft
                     } else {
@@ -1219,8 +1121,6 @@ impl Worker {
         let spin = if self.reduce_motion { 0.0 } else { node.spin };
         let orbit = state.orbit.as_ref()?;
         let yaw = orbit.yaw(spin);
-        // Shadertoy's mouse: pixels from the bottom-left; xy where the touch
-        // is, zw where it went down while it's down (negative after).
         let device = |[x, y]: [f32; 2]| [x * scale, size.1 as f32 - y * scale];
         let mouse = match (state.pointer, state.press) {
             (Some(now), Some(start)) if state.down => {
@@ -1258,7 +1158,6 @@ impl Worker {
         let textures: Vec<zeron_visual::TextureData> = node
             .textures
             .iter()
-            // A missing one keeps its slot (and samples as clear).
             .map(|name| {
                 zeron_visual::TextureData::Encoded(
                     assets.get(name).unwrap_or_else(|| Arc::from([])),
@@ -1296,9 +1195,6 @@ impl Worker {
         }
     }
 
-    // ---- input ------------------------------------------------------------------
-
-    /// A touch on a surface; true when the tree must be laid out again.
     fn pointer(&mut self, id: u64, phase: PointerPhase, at: [f32; 2]) -> bool {
         let Some(mut state) = self.surfaces.remove(&id) else {
             return false;
@@ -1355,7 +1251,6 @@ impl Worker {
                             .map(|h| (h, HandlerArg::Point(at[0], at[1])));
                     }
                     SurfaceNode::Scene(_) if tap => {
-                        // Labels a touch lands near, a fingertip wide.
                         state.hint = state
                             .hints
                             .iter()
@@ -1429,7 +1324,6 @@ impl Worker {
     }
 }
 
-/// The value at `fraction` of a slider's track, on its steps.
 fn slider_value(min: f64, max: f64, step: f64, fraction: f32) -> f64 {
     let mut value = min + (max - min) * f64::from(fraction.clamp(0.0, 1.0));
     if step > 0.0 {
@@ -1438,7 +1332,6 @@ fn slider_value(min: f64, max: f64, step: f64, fraction: f32) -> f64 {
     value.clamp(min, max)
 }
 
-/// Straight BGRA from the renderers → premultiplied for the platform.
 fn image_of(width: u32, height: u32, mut bgra: Vec<u8>) -> FrameImage {
     for px in bgra.chunks_exact_mut(4) {
         let a = u16::from(px[3]);
@@ -1455,7 +1348,6 @@ fn image_of(width: u32, height: u32, mut bgra: Vec<u8>) -> FrameImage {
     }
 }
 
-/// Drive a future to completion on this (non-async) thread.
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Wake, Waker};
     struct Unpark(std::thread::Thread);

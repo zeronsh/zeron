@@ -1,12 +1,3 @@
-//! Files carried over a chat drop anywhere on it, as Zeron's conversation
-//! takes them (crates/ui shell/chat_dropzone.rs): the whole chat dims under
-//! "Drop to attach" while files are over it, a drop on the transcript
-//! attaches them to the composer, and a drag that isn't files shows
-//! nothing. The page is the chat fixture (`ui/chat_fixture.luau`), mounted
-//! headless; files from outside arrive as the platform delivers them
-//! (`FileHover`, `FileDrop`, `FileHoverCancelled`), which the Lua test kit
-//! can't send.
-
 use std::path::PathBuf;
 
 use zgx::input::{InputEvent, PointerButton};
@@ -18,7 +9,6 @@ fn ui_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
 }
 
-/// The chat fixture on session `s6`, 960 by 700.
 fn session() -> TestApp {
     let app = TestApp::new(|runtime| ScriptHost::new(runtime, ui_dir().join("chat_fixture.luau")));
     app.ui.scene.borrow_mut().resize(960., 700.);
@@ -28,13 +18,11 @@ fn session() -> TestApp {
     app
 }
 
-/// The middle of `target`'s box.
 fn middle(app: &mut TestApp, target: &str) -> (f32, f32) {
     let r = app.bounds(target);
     (r.x + r.width / 2., r.y + r.height / 2.)
 }
 
-/// Over the transcript, well above the composer.
 fn over_transcript(app: &mut TestApp) -> (f32, f32) {
     let r = app.bounds("#transcript");
     (r.x + r.width / 2., r.y + r.height * 0.3)
@@ -48,7 +36,6 @@ fn has(app: &mut TestApp, target: &str) -> bool {
     app.find(target).is_some()
 }
 
-/// The draft, as the message box holds it.
 fn draft(app: &mut TestApp) -> String {
     let tree = app.tree();
     tree.lines()
@@ -90,8 +77,6 @@ fn files_leaving_the_window_take_the_overlay_with_them() {
     assert!(!has(&mut app, r#"#chat-composer >> ~"a.png""#), "nothing attached");
 }
 
-/// Pressed on `from`, carried past the drag threshold to `to` in steps,
-/// and held there: what the chat shows mid-drag. Then released.
 fn carry(app: &mut TestApp, from: (f32, f32), to: (f32, f32), during: impl FnOnce(&mut TestApp)) {
     let button = PointerButton::Primary;
     let (x, y) = from;

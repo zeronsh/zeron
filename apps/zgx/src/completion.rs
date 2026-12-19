@@ -1,18 +1,3 @@
-//! What the composer's `/` and `$` offer: an agent's slash commands and
-//! skills for a chat's (or project's) folder on its device, as the shipping
-//! composer finds them (crates/ui/src/composer.rs: `ListCommands` and
-//! `ListSkills`, merged by `invocation_candidates`), each with the canonical
-//! reference a pick puts in the prompt (`zeron_proto::invocation`'s
-//! `Invocation::link`), which the engine reads at send.
-//!
-//!   chat.invocations { harness, target = { chat? | space?, device?, path? } }
-//!       { rows = { { kind = "command" | "skill", name, label, detail, link } },
-//!         warning? }     or an error when neither list could be had
-//!
-//! Commands come first in the agent's order, then its enabled skills; a
-//! command that is a skill's own alias is left to the skill. Names and paths
-//! the canonical reference couldn't carry are left out.
-
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, task::Poll};
 
 use serde_json::{Map, Value as Json, json};
@@ -33,7 +18,6 @@ fn text(value: Option<&Value>) -> String {
     value.map(crate::auth::text).unwrap_or_default()
 }
 
-/// This engine's device (a target there needs no `targetDeviceId`).
 async fn local_device(cache: &RefCell<Option<String>>) -> Option<String> {
     if let Some(id) = cache.borrow().clone() {
         return Some(id);
@@ -82,7 +66,6 @@ async fn invocations(arg: Value, local: Rc<RefCell<Option<String>>>) -> Result<V
     Ok(Value::record(fields))
 }
 
-/// Both futures, run together.
 async fn join<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
     let mut a: Pin<Box<dyn Future<Output = A> + '_>> = Box::pin(a);
     let mut b: Pin<Box<dyn Future<Output = B> + '_>> = Box::pin(b);
@@ -126,11 +109,8 @@ fn row_value(row: Row) -> Value {
     ])
 }
 
-/// The shipping composer's `merge_invocation_results`: both lists, or the one
-/// that came with a word about the other, or why neither came.
 fn merge(commands: Result<Json, String>, skills: Result<Json, String>) -> Result<(Vec<Row>, Option<String>), String> {
     let commands = commands.map(|v| v.as_array().cloned().unwrap_or_default());
-    // (`null`: the agent has no skills to list.)
     let skills = skills.map(|v| v.as_array().cloned());
     match (commands, skills) {
         (Ok(commands), Ok(skills)) => Ok((candidates(&commands, &skills.unwrap_or_default()), None)),
@@ -144,8 +124,6 @@ fn merge(commands: Result<Json, String>, skills: Result<Json, String>) -> Result
     }
 }
 
-/// `zeron_proto::invocation`'s name and path rules: what the canonical
-/// reference carries unchanged.
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
@@ -159,8 +137,6 @@ fn native_skill(path: &str) -> bool {
     path.starts_with("opencode-skill:") || path.starts_with("harness-skill:")
 }
 
-/// A skill's name as people read it: its last `:` part, its words
-/// capitalized (`code-review` → "Code Review").
 fn display_name(name: &str) -> String {
     name.rsplit(':')
         .next()
@@ -177,7 +153,6 @@ fn display_name(name: &str) -> String {
 }
 
 
-/// The shipping composer's `invocation_candidates`.
 fn candidates(commands: &[Json], skills: &[Json]) -> Vec<Row> {
     let skills: Vec<&Json> = skills
         .iter()
@@ -214,10 +189,6 @@ fn candidates(commands: &[Json], skills: &[Json]) -> Vec<Row> {
         let name = s["name"].as_str().unwrap_or("");
         let path = s["path"].as_str().unwrap_or("");
         let description = s["description"].as_str().unwrap_or("");
-        // The engine's own reference, byte for byte: it reads only a link
-        // that is exactly what `Invocation::link` writes, and leaves any
-        // other as the words it is (a skill's slash command, with its keys
-        // in another order, reached Claude Code as a bare link).
         let invocation = Invocation::Skill {
             name: name.to_string(),
             path: path.to_string(),
@@ -280,11 +251,6 @@ mod tests {
         assert_eq!(decode(&rows[1].link), json!({ "kind": "skill", "name": "a[b]", "path": "/s/x.md" }));
     }
 
-    /// A picked chip reaches the agent as if its slash command were typed:
-    /// the engine reads the reference and Claude Code gets `/plugin:skill
-    /// args` at the start of the message (the only way a skill only its
-    /// user may start, `disable-model-invocation`, runs), for a plugin's
-    /// skill and a plain one, and a command, alike.
     #[test]
     fn a_picked_skill_reaches_claude_code_as_its_slash_command() {
         use zeron_proto::{
@@ -307,15 +273,10 @@ mod tests {
         assert_eq!(sent("Poteto Mode"), "/pstack:poteto-mode focus on tests");
         assert_eq!(sent("Tidy"), "/tidy focus on tests");
         assert_eq!(sent("/review"), "/review focus on tests");
-        // Codex keeps the reference: it builds its own skill input from it.
         let poteto = &rows.iter().find(|r| r.label == "Poteto Mode").unwrap().link;
         assert_eq!(invocation_links(&harness_prompt(poteto, HarnessId::Codex)).len(), 1);
     }
 
-    /// Real lists from a live engine, when `ZGX_LIVE_INVOCATIONS` names a
-    /// folder of `ListCommands-<harness>.json` and `ListSkills-<harness>.json`
-    /// (an isolated engine's answers): every row merges, and every link reads
-    /// back as the invocation it was made from.
     #[test]
     fn live_lists_merge_and_their_links_read_back() {
         let Some(dir) = std::env::var_os("ZGX_LIVE_INVOCATIONS") else {

@@ -27,6 +27,8 @@
   // serves the landing page.
   "routes": [
     { "pattern": "edge.zeron.sh", "custom_domain": true },
+    { "pattern": "admin.zeron.sh", "custom_domain": true },
+    { "pattern": "pages.zeron.sh", "custom_domain": true },
     { "pattern": "zeron.sh/install.sh", "zone_name": "zeron.sh" },
     { "pattern": "zeron.sh/releases/*", "zone_name": "zeron.sh" },
     { "pattern": "zeron.sh/@*", "zone_name": "zeron.sh" },
@@ -41,11 +43,16 @@
   ],
   // Serve src/install.sh as a string (the /install.sh route).
   "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
-  // The member card pages' static files at /card/* (apps/card-web/site and
-  // its art), copied into public/ by `npm run card-assets` before a deploy;
-  // the folder isn't committed. Paths that aren't files fall through to the
-  // worker.
-  "assets": { "directory": "public" },
+  // Static files at /card/* (apps/card-web) and /admin/* (apps/admin-web),
+  // copied into public/ by `npm run card-assets` and `npm run admin-assets`
+  // before a deploy; the folder isn't committed. `/admin/*` runs the Worker
+  // first so `pages.zeron.sh` enforces host isolation before static assets are
+  // served, while `admin.zeron.sh` serves `/admin/*` via `env.ASSETS`.
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/admin", "/admin/*"]
+  },
   // Browser Run draws each card's still picture (src/card-image.ts).
   "browser": { "binding": "BROWSER" },
   // loro-crdt's default entry loads its WASM via URL fetch, which workerd
@@ -67,7 +74,9 @@
       // index1 — every user who ever had Cloud (billing walk list).
       { "name": "CLOUD_INDEX", "class_name": "CloudIndex" },
       // users1 — every WorkOS user and organization (user-directory.ts).
-      { "name": "USER_DIRECTORY", "class_name": "UserDirectory" }
+      { "name": "USER_DIRECTORY", "class_name": "UserDirectory" },
+      // rev/{reviewId} — PR review harness DO with on-demand Boat.dev VM (pr-reviewer-do.ts).
+      { "name": "PR_REVIEWERS", "class_name": "PrReviewer" }
     ]
   },
   "migrations": [
@@ -89,7 +98,8 @@
     },
     { "tag": "v4", "new_sqlite_classes": ["PreviewRoom"] },
     { "tag": "v5", "new_sqlite_classes": ["CloudAccount", "CloudIndex"] },
-    { "tag": "v6", "new_sqlite_classes": ["UserDirectory"] }
+    { "tag": "v6", "new_sqlite_classes": ["UserDirectory"] },
+    { "tag": "v7", "new_sqlite_classes": ["PrReviewer"] }
   ],
   // Cloud device lifecycle (src/cloud/workflows.ts). Workflow names are
   // account-wide: the dev/test wrangler configs must never reuse them.
@@ -98,7 +108,8 @@
     { "name": "zeron-cloud-wake", "binding": "CLOUD_WAKE", "class_name": "WakeWorkflow" },
     { "name": "zeron-cloud-sleep", "binding": "CLOUD_SLEEP", "class_name": "SleepWorkflow" },
     // Explicit delete: stop → final usage read → DELETE (billing-exact).
-    { "name": "zeron-cloud-delete", "binding": "CLOUD_DELETE", "class_name": "DeleteWorkflow" }
+    { "name": "zeron-cloud-delete", "binding": "CLOUD_DELETE", "class_name": "DeleteWorkflow" },
+    { "name": "zeron-account-purge", "binding": "ACCOUNT_PURGE", "class_name": "AccountPurgeWorkflow" }
   ],
   // The credential vault (edge/vault, deployed by its own job BEFORE this
   // worker: a service binding to a missing worker fails the deploy). It has
@@ -107,9 +118,22 @@
   // Hourly: Cloud usage reconcile backstop + daily orphan scan (00:17 UTC) +
   // closed-month exports to R2 usage/{YYYY-MM}.json (src/cloud/billing.ts).
   "triggers": { "crons": ["17 * * * *"] },
-  // Public card reads per client IP a minute, per Cloudflare location
-  // (src/card-gate.ts). Namespace ids are account-wide: staging has its own.
-  "ratelimits": [{ "name": "CARD_READS", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } }],
+  // Public card reads & error ingest per client IP a minute, per Cloudflare
+  // location (src/card-gate.ts, src/errors.ts). Namespace ids are account-wide:
+  // staging has its own.
+  "ratelimits": [
+    { "name": "CARD_READS", "namespace_id": "1001", "simple": { "limit": 60, "period": 60 } },
+    { "name": "ERROR_INGEST", "namespace_id": "1003", "simple": { "limit": 60, "period": 60 } }
+  ],
+  // Error & crash telemetry D1 database (migrations/0001_errors.sql).
+  "d1_databases": [
+    {
+      "binding": "ERRORS_DB",
+      "database_name": "zeron-errors",
+      "database_id": "7c9cdcb9-3b48-4c90-ad0b-962cf526e25d",
+      "migrations_dir": "migrations"
+    }
+  ],
   "r2_buckets": [
     {
       "binding": "BLOBS",
@@ -136,6 +160,17 @@
     // `wrangler secret put APNS_KEY_P8` (the AuthKey_XXXX.p8 file's contents)
     // and `wrangler secret put APNS_KEY_ID`. Unset ⇒ decided and logged on
     // /registry/:org/stats, not sent.
+    //
+    // Admin dashboard (`admin.zeron.sh`, src/admin-auth.ts, src/admin-errors.ts):
+    //   ADMIN_ACCESS            who may sign in with a WorkOS account: user ids
+    //                           (`user_…`), emails (`alice@zeron.sh`), domains
+    //                           (`@zeron.sh`), or org ids (`org_…`) separated
+    //                           by commas or spaces. Unset ⇒ nobody. A secret
+    //                           so access changes take effect immediately.
+    //   ADMIN_SESSION_SECRET    optional HMAC secret for admin session cookies
+    //                           (defaults to key derived from WORKOS_API_KEY).
+    //   WorkOS redirect URI:    add `https://admin.zeron.sh/auth/callback` in
+    //                           the WorkOS AuthKit dashboard.
     //
     // Cloud device secrets (unset ⇒ /cloud answers `available: false`):
     //   BOAT_API_KEY            Boat provider API key. A scoped key needs:
@@ -231,7 +266,7 @@
   // Staging: the whole stack beside production on this account — its own
   // Workers, Durable Objects, R2 buckets and Workflows (Workflow names are
   // account-wide, hence the prefix), WorkOS's test environment (its own
-  // users and orgs), Stripe in test mode and Boat. Deploy: `npx wrangler deploy --env staging` (vault first).
+  // users and orgs), Stripe in test mode and Boat. Deploy: `npm run deploy:staging` (runs D1 migrations on zeron-errors-staging first; deploy vault first).
   // Secrets: as production's Cloud list above, set with `--env staging`.
   "env": {
     "staging": {
@@ -241,7 +276,11 @@
       // on the zeron.sh zone (its record wins over the zone's *.zeron.sh
       // wildcard for this one name).
       "workers_dev": true,
-      "routes": [{ "pattern": "staging.zeron.sh", "custom_domain": true }],
+      "routes": [
+        { "pattern": "staging.zeron.sh", "custom_domain": true },
+        { "pattern": "admin-staging.zeron.sh", "custom_domain": true },
+        { "pattern": "pages-staging.zeron.sh", "custom_domain": true }
+      ],
       "durable_objects": {
         "bindings": [
           { "name": "SESSION_ROOMS", "class_name": "SessionRoom" },
@@ -251,18 +290,31 @@
           { "name": "CHAT_ROOMS", "class_name": "ChatRoom" },
           { "name": "CLOUD_ACCOUNTS", "class_name": "CloudAccount" },
           { "name": "CLOUD_INDEX", "class_name": "CloudIndex" },
-          { "name": "USER_DIRECTORY", "class_name": "UserDirectory" }
+          { "name": "USER_DIRECTORY", "class_name": "UserDirectory" },
+          { "name": "PR_REVIEWERS", "class_name": "PrReviewer" }
         ]
       },
       "workflows": [
         { "name": "zeron-staging-cloud-provision", "binding": "CLOUD_PROVISION", "class_name": "ProvisionWorkflow" },
         { "name": "zeron-staging-cloud-wake", "binding": "CLOUD_WAKE", "class_name": "WakeWorkflow" },
         { "name": "zeron-staging-cloud-sleep", "binding": "CLOUD_SLEEP", "class_name": "SleepWorkflow" },
-        { "name": "zeron-staging-cloud-delete", "binding": "CLOUD_DELETE", "class_name": "DeleteWorkflow" }
+        { "name": "zeron-staging-cloud-delete", "binding": "CLOUD_DELETE", "class_name": "DeleteWorkflow" },
+        { "name": "zeron-staging-account-purge", "binding": "ACCOUNT_PURGE", "class_name": "AccountPurgeWorkflow" }
       ],
       "services": [{ "binding": "VAULT", "service": "zeron-vault-staging", "entrypoint": "VaultApi" }],
       "triggers": { "crons": ["17 * * * *"] },
-      "ratelimits": [{ "name": "CARD_READS", "namespace_id": "1002", "simple": { "limit": 60, "period": 60 } }],
+      "ratelimits": [
+        { "name": "CARD_READS", "namespace_id": "1002", "simple": { "limit": 60, "period": 60 } },
+        { "name": "ERROR_INGEST", "namespace_id": "1004", "simple": { "limit": 60, "period": 60 } }
+      ],
+      "d1_databases": [
+        {
+          "binding": "ERRORS_DB",
+          "database_name": "zeron-errors-staging",
+          "database_id": "ab0a2372-8d6b-475c-9b9f-1b756eac3c8e",
+          "migrations_dir": "migrations"
+        }
+      ],
       "r2_buckets": [
         { "binding": "BLOBS", "bucket_name": "zeron-staging-blobs" },
         { "binding": "RELEASES", "bucket_name": "zeron-staging-releases" },

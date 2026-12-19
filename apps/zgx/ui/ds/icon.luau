@@ -1,7 +1,3 @@
--- Icons: Zeron's own (assets/icons, Solar Linear), drawn in the
--- colour of the text around them (a button's, hover included).
--- `Icon { name = "plus", size = 16 }`.
-
 export type Name =
 	"plus"
 	| "arrow-right"
@@ -79,8 +75,6 @@ export type Name =
 	| "side-chat"
 	| "folder-with-files"
 	| "widget"
-	-- The emoji picker's kinds (smileys, people, nature, food, travel,
-	-- activities, objects, symbols, flags) and an upload.
 	| "emoji-funny-circle"
 	| "hand-shake"
 	| "leaf"
@@ -108,7 +102,6 @@ export type Name =
 	| "minus"
 	| "wrap-text"
 	| "danger-triangle"
-	-- A row's grip, dragged to reorder it (the view menu's Organize rows).
 	| "grip"
 	| "grip-horizontal"
 	| "file-code"
@@ -122,19 +115,13 @@ export type Name =
 	| "tag"
 	| "inbox"
 	| "chat-add"
-	-- Settings' pages, as Zeron's settings sidebar names them: a person, a
-	-- group of people, tuning dials, a plug, a wallet.
 	| "user-rounded"
 	| "users-group-rounded"
 	| "tuning"
 	| "plug-circle"
 	| "wallet"
 	| "smartphone"
-	-- A picture to keep (saving a card as an image).
 	| "gallery"
-	-- The composer's cargo and trays: an element picked on a page (an
-	-- annotation), a skill, a command, a queued row's grip, a file attached,
-	-- and trying again.
 	| "cursor"
 	| "magic-stick"
 	| "command"
@@ -143,13 +130,6 @@ export type Name =
 	| "restart"
 	| "scissors"
 
--- `name` may be a function: the icon follows it (a checkout's folder or
--- worktree).
--- `glyph_stroke`: its lines in the theme's glyph stroke, not its own: for an
--- icon that stands beside the panel toggles (ds/sidebar_icon), so it weighs as
--- they do in either theme.
--- `absolute`, `left`, `top` and `color`: placed and coloured itself, with no
--- box around it to do that (a row of thousands' glyph: one node, not three).
 export type Props = {
 	name: Name | () -> Name,
 	size: number?,
@@ -160,12 +140,7 @@ export type Props = {
 	color: any?,
 }
 
--- One glyph for search everywhere: the sidebar's (an older name for the
--- magnifying glass draws it too).
 local SAME: { [string]: string } = { magnifer = "search" }
--- Each glyph's SVG travels as code (ds/icon_svgs, made from
--- assets/icons/ui by tools/icon_svgs.py): a plugin lent the design system
--- loads no file outside its own folder, and draws these all the same.
 local SVGS: { [string]: string } = require("@ds/icon_svgs")
 local function file(name: string): string
 	local key = SAME[name] or name
@@ -173,8 +148,6 @@ local function file(name: string): string
 	return if code then `code:{code}` else `assets/icons/ui/{key}.svg`
 end
 
--- `src`, its stroke the theme's, those points at any `size`. (The source is
--- 24 units across, drawn `size` points across.)
 local function in_glyph_stroke(src: string, size: number): string
 	local points = (ui.theme.get("zeron.glyph.stroke") :: number?) or 1.1667
 	return (string.gsub(src, 'stroke%-width="[%d%.]+"', `stroke-width="{points * 24 / size}"`))
@@ -194,7 +167,6 @@ return function(props: Props): Node
 		w = size,
 		h = size,
 		shrink = 0,
-		-- A glyph says nothing a screen reader needs: what holds it is named.
 		aria_hidden = true,
 		tint = "currentColor",
 		absolute = props.absolute,

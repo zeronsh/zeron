@@ -1,42 +1,22 @@
-/**
- * Plan usage of a stored subscription login, read by the vault itself (the
- * token never leaves it): the same endpoints the engine probes for a device's
- * own logins, so the engine parses the body with the code it already has.
- *
- * - Claude: `GET https://api.anthropic.com/api/oauth/usage` (5-hour session
- *   and weekly buckets).
- * - Codex: `GET https://chatgpt.com/backend-api/wham/usage` (primary and
- *   secondary windows, plus the live plan).
- * - Antigravity: Google Code Assist's `loadCodeAssist` (the account's tiers
- *   and project) then `retrieveUserQuotaSummary` for that project (each group
- *   of models' limits), answered as one body: the summary's `groups` with
- *   the tiers beside them, as the engine's own probe builds it.
- *
- * A rejection here never marks the credential: a usage endpoint answering
- * 401/403 (a setup token without the profile scope, a plan without a usage
- * view) says nothing about whether grants still work.
- */
 import type { VaultProviderId } from "../api";
 import { readJsonObject, upstream, type FetchFn, type GrantMaterial } from "./types";
 
 export const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-/** The Code Assist host Antigravity runs on, and counts its use at: the
- * production host (`cloudcode-pa`) answers the same account untouched limits. */
-const ANTIGRAVITY_API = "https://daily-cloudcode-pa.googleapis.com";
-export const ANTIGRAVITY_TIER_URL = `${ANTIGRAVITY_API}/v1internal:loadCodeAssist`;
-export const ANTIGRAVITY_USAGE_URL = `${ANTIGRAVITY_API}/v1internal:retrieveUserQuotaSummary`;
+const ANTIGRAVITY_PROD_API = "https://cloudcode-pa.googleapis.com";
+const ANTIGRAVITY_DAILY_API = "https://daily-cloudcode-pa.googleapis.com";
+export const ANTIGRAVITY_TIER_URL = `${ANTIGRAVITY_PROD_API}/v1internal:loadCodeAssist`;
+export const ANTIGRAVITY_USAGE_URL = `${ANTIGRAVITY_DAILY_API}/v1internal:retrieveUserQuotaSummary`;
+export const ANTIGRAVITY_PROD_USAGE_URL = `${ANTIGRAVITY_PROD_API}/v1internal:retrieveUserQuotaSummary`;
 
 export type UsageOutcome =
   | { readonly kind: "ok"; readonly body: Record<string, unknown> }
   | { readonly kind: "unsupported" }
   | { readonly kind: "failed"; readonly reason: string };
 
-/** Whether `provider` has a usage view at all (API keys and GitHub don't). */
 export const hasUsage = (provider: VaultProviderId): boolean =>
-  provider === "claude" || provider === "codex" || provider === "antigravity";
+  provider === "anthropic-key" || provider === "claude" || provider === "codex" || provider === "antigravity";
 
-/** Why an upstream usage reply isn't one; `undefined` when it is (2xx). */
 const refusal = (response: Response | undefined): UsageOutcome | undefined => {
   if (!response) return { kind: "failed", reason: "usage request timed out" };
   if (response.status === 429) return { kind: "failed", reason: "Rate limited — try again in a minute" };
@@ -51,7 +31,6 @@ const refusal = (response: Response | undefined): UsageOutcome | undefined => {
 
 const NOT_JSON: UsageOutcome = { kind: "failed", reason: "usage reply was not JSON" };
 
-/** The Code Assist project `loadCodeAssist` names (a string, or `{id}`). */
 const assistProject = (assist: Record<string, unknown>): string | undefined => {
   const project = assist.cloudaicompanionProject;
   if (typeof project === "string") return project || undefined;
@@ -59,9 +38,6 @@ const assistProject = (assist: Record<string, unknown>): string | undefined => {
   return undefined;
 };
 
-/** Google answers Antigravity's limits only to an Antigravity client ("You do
- * not have a valid license of this product" to any other): its server sends
- * `antigravity/acp/<version>`. */
 export const ANTIGRAVITY_USER_AGENT = "antigravity/acp/zeron";
 
 const antigravityUsage = async (material: GrantMaterial, fetchFn: FetchFn): Promise<UsageOutcome> => {
@@ -81,7 +57,12 @@ const antigravityUsage = async (material: GrantMaterial, fetchFn: FetchFn): Prom
   if (!assist) return NOT_JSON;
   const project = material.settings?.project_id || assistProject(assist);
   if (!project) return { kind: "failed", reason: "Google named no project for this login" };
-  const usageResponse = await upstream(fetchFn, ANTIGRAVITY_USAGE_URL, {
+  const usesGcpTos =
+    typeof assist.paidTier === "object" &&
+    assist.paidTier !== null &&
+    (assist.paidTier as Record<string, unknown>).usesGcpTos === true;
+  const usageUrl = usesGcpTos ? ANTIGRAVITY_PROD_USAGE_URL : ANTIGRAVITY_USAGE_URL;
+  const usageResponse = await upstream(fetchFn, usageUrl, {
     method: "POST",
     headers,
     body: JSON.stringify({ project })
@@ -100,11 +81,63 @@ const antigravityUsage = async (material: GrantMaterial, fetchFn: FetchFn): Prom
   };
 };
 
+const gatewayUsage = async (material: GrantMaterial, fetchFn: FetchFn): Promise<UsageOutcome> => {
+  const base = material.settings?.baseUrl;
+  const unavailable: UsageOutcome = { kind: "ok", body: { supported: false } };
+  if (!base) return unavailable;
+  const url = new URL(base);
+  // Cloud probes public HTTPS hosts. Device probes also support local development URLs.
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
+      !host.includes(".") || /^(?:[\d.]+|\[.*\])$/.test(host) ||
+      /\.(?:localhost|local|internal|test)$/.test(host)) return unavailable;
+  const response = await upstream(fetchFn, base + "/usage", {
+    headers: { "x-api-key": material.accessToken }, redirect: "manual"
+  });
+  if (response?.status === 404 || response?.status === 405) return unavailable;
+  const refused = refusal(response);
+  if (refused) return refused;
+  const reader = response?.body?.getReader();
+  if (!reader) return NOT_JSON;
+  try {
+    const decoder = new TextDecoder();
+    let size = 0;
+    let text = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 65536) {
+        await reader.cancel();
+        return NOT_JSON;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    const body = JSON.parse(text + decoder.decode());
+    if (body?.schema !== "zeron.claude-usage.v1" || !Array.isArray(body.keys) || body.keys.length > 64) return NOT_JSON;
+    // The account view consumes only this summary. Never relay arbitrary gateway response fields.
+    const keys = body.keys.map((k: Record<string, unknown>) => {
+      const month = k.month as { requests?: unknown } | undefined;
+      return {
+        label: typeof k.label === "string" ? k.label.slice(0, 48) : "",
+        month: { requests: Number.isSafeInteger(month?.requests) ? month?.requests : null },
+        starting_credit_usd: typeof k.starting_credit_usd === "number" ? k.starting_credit_usd : null,
+        estimated_remaining_usd: typeof k.estimated_remaining_usd === "number" ? k.estimated_remaining_usd : null
+      };
+    });
+    if (body.active_key !== null && !keys.some((k: { label: string }) => k.label === body.active_key)) return NOT_JSON;
+    return { kind: "ok", body: { schema: body.schema, active_key: body.active_key, keys } };
+  } catch {
+    return NOT_JSON;
+  }
+};
+
 export const fetchUsage = async (
   provider: VaultProviderId,
   material: GrantMaterial,
   fetchFn: FetchFn
 ): Promise<UsageOutcome> => {
+  if (provider === "anthropic-key") return gatewayUsage(material, fetchFn);
   let response: Response | undefined;
   if (provider === "claude") {
     response = await upstream(fetchFn, CLAUDE_USAGE_URL, {

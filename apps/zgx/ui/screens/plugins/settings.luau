@@ -1,30 +1,4 @@
 --!strict
--- Plugins' settings: a page each in Settings, under "Plugins" after
--- Zeron's own pages, for every plugin that's on and declares settings in
--- its manifest (`settings`, src/plugins/settings.rs). Zeron draws each
--- page with the same Page, Section, Group and Row every built-in page
--- uses: a plugin declares, it never draws here, and no plugin reaches
--- these pages (`private`). The host publishes the list (`plugins.settings`,
--- the app's alone), by name:
---
---   { { plugin, name, settings = { Setting }, values = { [id]: value } } }
---
--- A setting is `{ id, kind, label, description?, section?, default }` and,
--- by kind: a choice's `options` ({ value, label }) and `style` ("select" or
--- "segmented"); text's `placeholder`; a number's `min`, `max`, `step`,
--- `unit`. Kinds: switch, choice, text, number, shortcut, folder, and
--- `permission` (Zeron's own plugins alone, `{ id, kind, permission }`: a
--- macOS permission's row, every word and button Zeron's, screens/plugins/
--- permissions). An option may carry a `description`, said in the
--- setting's place while it's chosen.
---
--- `status` holds what the plugin reports of its settings, by id (`{ badge?,
--- tone, text? }`, plain text in a fixed tone): Zeron draws the badge beside
--- the control and the text in the description's place.
---
--- What's set goes to the host (`M.set`, `M.choose_folder`: a fixture
--- answers them itself), which keeps it for that plugin alone and tells
--- the plugin (`plugin.<id>.settings`). Each page is in Settings search.
 
 local ds = require("@ds")
 local shell = require("@app/screens/shell/settings")
@@ -43,7 +17,6 @@ export type Status = { badge: string?, tone: string?, text: string? }
 export type Setting = {
 	id: string,
 	kind: string,
-	-- (None on a permission row: Zeron's words.)
 	label: string?,
 	permission: string?,
 	description: string?,
@@ -63,20 +36,15 @@ export type Entry = {
 	settings: { Setting },
 	values: { [string]: any },
 	status: { [string]: Status }?,
-	-- What its page says under its title (the manifest's
-	-- `settings_description`, plain); none, Zeron's own line.
 	description: string?,
 }
 
 M.list = ui.shared("plugins.settings", {} :: { Entry })
 
--- A plugin's page, by its id.
 function M.page_id(plugin: string): string
 	return `plugin-{plugin}`
 end
 
--- A plugin's entry now (followed where it's read), or nil: it's off, or
--- has no settings.
 function M.of(plugin: string): Entry?
 	for _, e in M.list:get() do
 		if e.plugin == plugin then
@@ -90,12 +58,10 @@ function M.has(plugin: string): boolean
 	return M.of(plugin) ~= nil
 end
 
--- Its page, opened.
 function M.open(plugin: string)
 	route.settings(M.page_id(plugin))
 end
 
--- What a page asks of the host.
 function M.set(plugin: string, id: string, value: any)
 	ui.invoke("plugins.setting_set", { plugin = plugin, id = id, value = if value == nil then ui.null else value })
 end
@@ -104,20 +70,17 @@ function M.choose_folder(plugin: string, id: string, title: string): any
 	return ui.call("plugins.setting_folder", { plugin = plugin, id = id, title = title })
 end
 
--- A setting's value now, followed.
 local function value_of(plugin: string, id: string): any
 	local e = M.of(plugin)
 	return if e then e.values[id] else nil
 end
 
--- What the plugin reports of a setting now (followed), or nil.
 local function status_of(plugin: string, id: string): Status?
 	local e = M.of(plugin)
 	local st = if e and e.status then e.status[id] else nil
 	return if type(st) == "table" then st else nil
 end
 
--- A setting's label: its own, or Zeron's for a permission or the wallpaper.
 local function label_of(s: Setting): string
 	if s.kind == "wallpaper" then
 		return ui.t("plugins.settings.wallpaper.label"):get()
@@ -129,8 +92,6 @@ local function label_of(s: Setting): string
 	return s.label or s.id
 end
 
--- What a row says under its label, as it changes: what the plugin reports,
--- else the chosen option's own words, else the setting's.
 local function description_of(plugin: string, s: Setting): () -> string
 	return function(): string
 		local st = status_of(plugin, s.id)
@@ -149,7 +110,6 @@ local function description_of(plugin: string, s: Setting): () -> string
 	end
 end
 
--- The badge a plugin reports beside a control, while it reports one.
 local TONES = { neutral = true, success = true, warning = true, danger = true }
 local function status_badge(plugin: string, id: string): Node
 	local function badge(): string
@@ -168,8 +128,6 @@ local function status_badge(plugin: string, id: string): Node
 	} :: any)
 end
 
--- A permission's row control, every part Zeron's: granted or not, the way
--- to grant it (macOS's prompt, then System Settings), and Check again.
 local PermissionControl = ui.component(function(props: { permission: string }): Node
 	local p = permissions.KNOWN[props.permission]
 	local asked = ui.use_state(false)
@@ -209,8 +167,6 @@ local PermissionControl = ui.component(function(props: { permission: string }): 
 	}
 end)
 
--- A state of a setting's value for a control: it follows the host's, and
--- what the person sets in it goes to the host.
 local function bound(plugin: string, s: Setting): State<any>
 	local now = ui.use_state(value_of(plugin, s.id))
 	ui.effect(function()
@@ -228,7 +184,6 @@ local function bound(plugin: string, s: Setting): State<any>
 	return now
 end
 
--- A number as a field shows it: whole ones without a point.
 local function number_text(n: any): string
 	if type(n) ~= "number" then
 		return ""
@@ -236,7 +191,6 @@ local function number_text(n: any): string
 	return if n == math.floor(n) then string.format("%d", n) else tostring(n)
 end
 
--- Why a typed number won't do, or nil.
 local function number_problem(s: Setting, text: string): string?
 	local trimmed = string.match(text, "^%s*(.-)%s*$") or ""
 	local n = tonumber(trimmed)
@@ -250,14 +204,12 @@ local function number_problem(s: Setting, text: string): string?
 	return nil
 end
 
--- The control at a row's end, by its setting's kind.
 local Control = ui.component(function(props: { plugin: string, setting: Setting, name: string }): Node
 	local plugin, s = props.plugin, props.setting
 	if s.kind == "permission" then
 		if not permissions.KNOWN[s.permission or ""] then
 			return ui.div {}
 		end
-		-- (Read afresh as the page opens.)
 		ui.on_mount(permissions.refresh)
 		return PermissionControl { permission = s.permission :: string }
 	end
@@ -288,8 +240,6 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 				text:set(held)
 			end
 		end)
-		-- (Kept a moment after the typing stops, and at once on Enter or
-		-- leaving the field.)
 		ui.effect(function()
 			local typed = text:get()
 			if typed == value_of(plugin, s.id) then
@@ -408,7 +358,6 @@ local Control = ui.component(function(props: { plugin: string, setting: Setting,
 	return ui.div {}
 end)
 
--- The settings in runs of their section (in the manifest's order).
 local function sections(list: { Setting }): { { title: string?, settings: { Setting } } }
 	local out: { { title: string?, settings: { Setting } } } = {}
 	for _, s in list do
@@ -422,8 +371,6 @@ local function sections(list: { Setting }): { { title: string?, settings: { Sett
 	return out
 end
 
--- What a page is made of, as a key: a plugin updated to declare other
--- settings is another page; values changing never are.
 local function shape(e: Entry?): string
 	if not e then
 		return ""
@@ -439,9 +386,6 @@ local function shape(e: Entry?): string
 	return table.concat(parts, "\0")
 end
 
--- A plugin's wallpaper (a `wallpaper` row, Zeron's words): used as a new
--- chat's, in place of Appearance's (one plugin's at a time: turning it on
--- here takes over from another's), and Zeron's effect over it while it is.
 local WallpaperRows = ui.component(function(props: { plugin: string, setting: Setting, name: string }): Node
 	local plugin, s, name = props.plugin, props.setting, props.name
 	local on = ui.use_state(appearance.plugin:peek() == plugin)
@@ -495,13 +439,11 @@ local WallpaperRows = ui.component(function(props: { plugin: string, setting: Se
 	}
 end)
 
--- A plugin's page.
 local function view(plugin: string): Node
 	local function name(): string
 		local e = M.of(plugin)
 		return if e then e.name else plugin
 	end
-	-- Its item as the page lists it (who made it).
 	local function item(): any
 		for _, p in require("@app/screens/plugins/state").now:get().list or {} do
 			if p.id == plugin then
@@ -512,8 +454,6 @@ local function view(plugin: string): Node
 	end
 	return ds.Settings.Page {
 		title = name,
-		-- Unverified, at the top right, for one whose maker Zeron can't
-		-- vouch for (as its row says).
 		trail = ui.show(function(): boolean
 			return words.unverified(item())
 		end, ds.Badge { ui.t("plugins.words.unverified"), tone = "warning", class = "plugin-unverified" }),
@@ -546,7 +486,6 @@ local function view(plugin: string): Node
 						search.anchor(
 							s.id,
 							ds.Settings.Row {
-								-- (A permission's words Zeron's, read as they're drawn.)
 								label = if permission
 									then function(): string
 										return label_of(s)
@@ -567,7 +506,6 @@ local function view(plugin: string): Node
 						)
 					)
 				end
-				-- (Zeron's note under permission rows: whose permissions they are.)
 				local asks = false
 				for _, s in run.settings do
 					asks = asks or s.kind == "permission"
@@ -583,9 +521,6 @@ local function view(plugin: string): Node
 	}
 end
 
--- The pages, after Zeron's own, under "Plugins". (A template whose
--- Settings shell predates pages that come and go lists none.)
--- A plugin's own icon (the SVG the host read from it), if it ships one.
 local function icon_of(plugin: string): string?
 	local list = require("@app/screens/plugins/state").now:get().list or {}
 	for _, p in list do
@@ -618,7 +553,6 @@ if extra then
 	extra("plugins", pages)
 end
 
--- In Settings search, as they come and go.
 local indexed: { [string]: boolean } = {}
 ui.effect(function()
 	local now: { [string]: boolean } = {}

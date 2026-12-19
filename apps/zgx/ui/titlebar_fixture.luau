@@ -1,8 +1,3 @@
--- The title bar's page controls over a new chat's wallpaper, holding what a
--- plugin adds (a "Focus" button), for src/shell_tests.rs and a look: their
--- island of glass shows while they stand on art and hold anything. The
--- command `art` takes the picture away (a session's page).
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -29,7 +24,6 @@ return ui.column {
 	h_full = true,
 	relative = true,
 	bg = "$background",
-	-- Bright art (a JPEG: a plain zgx-run decodes no WebP).
 	ui.show(
 		function(): boolean
 			return on_art:get()

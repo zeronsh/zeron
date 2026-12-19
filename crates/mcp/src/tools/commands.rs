@@ -1,19 +1,3 @@
-//! Shell commands on this device or any other of the person's online
-//! devices, as an agent's own shell tool runs them on its machine: run one to
-//! its end (`run_command`), or leave one running in the background and read
-//! (`command_output`), stop (`stop_command`) or list (`list_commands`) it.
-//! The engine's `RunCommand` & co., sent to another device by
-//! `targetDeviceId`. The device that runs a command bounds it: its output,
-//! its time, and everything it started, which ends at a timeout, a stop, or
-//! when this chat is archived or deleted (crates/engine/src/commands.rs).
-//! The engine allows it only from a chat with full access
-//! (rpc/agent_gate.rs).
-//!
-//! Kept here: each device's folder after the last command, so `cd` carries
-//! over to the next command there, as in a shell (one short path per device).
-//! A background command's id names its device (`cmd-…@device`), so nothing
-//! else is kept.
-
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -31,7 +15,6 @@ pub(super) const NAMES: [&str; 4] = [RUN_COMMAND, COMMAND_OUTPUT, STOP_COMMAND, 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 
-/// Each device's folder after this chat's last command there.
 #[derive(Default)]
 pub(super) struct CommandState {
     cwd: tokio::sync::Mutex<HashMap<String, String>>,
@@ -105,7 +88,6 @@ fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))
 }
 
-/// An engine error in words to act on.
 fn said(error: RpcError) -> anyhow::Error {
     match error {
         RpcError::UnknownMethod(_) => anyhow::anyhow!(
@@ -130,7 +112,6 @@ impl Tools {
         result.map_err(|e| format!("{e:#}"))
     }
 
-    /// The device to send to (`None`: this engine's), and how a reply names it.
     async fn command_device(&self, key: Option<&str>) -> anyhow::Result<(Option<String>, Value)> {
         let (devices, local) =
             tokio::try_join!(self.zeron.devices(), self.zeron.local_device_id())?;
@@ -176,7 +157,6 @@ impl Tools {
             self.zeron.call_rpc(methods::RUN_COMMAND, params)
         };
         let reply = match send(asked.as_ref().or(remembered.as_ref())).await {
-            // The folder it was left in is gone: start where a first one would.
             Err(RpcError::Failed(message))
                 if remembered.is_some() && message.starts_with("No folder") =>
             {
@@ -197,7 +177,6 @@ impl Tools {
                 .await
                 .insert(device_id, cwd.to_owned());
         } else if let Some(asked) = asked {
-            // A shell that doesn't say where it ended: where it was asked.
             self.command_state.cwd.lock().await.insert(device_id, asked);
         }
         outcome["device"] = device;
@@ -251,8 +230,6 @@ mod tests {
     use super::*;
     use crate::zeron::{Origin, Zeron};
 
-    /// Two devices. `RunCommand` ends wherever `cd` took it; the rest answer
-    /// with what they were asked.
     struct Engine {
         calls: std::sync::Mutex<Vec<(String, Value)>>,
         old_remote: bool,
@@ -347,7 +324,6 @@ mod tests {
             last(&engine).1,
             json!({ "command": "echo hi", "cwd": "/srv", "timeoutMs": 5000, "chatId": "chat-1", "targetDeviceId": "dev-remote" })
         );
-        // cd there sticks there, and only there.
         tools
             .call(
                 RUN_COMMAND,
@@ -373,7 +349,6 @@ mod tests {
             "{here}"
         );
         assert_eq!(here["timeoutMs"], MAX_TIMEOUT_SECS * 1000);
-        // A folder that's gone: back to where a first command starts.
         tools
             .call(RUN_COMMAND, json!({ "command": "cd /gone" }))
             .await

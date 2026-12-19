@@ -1,30 +1,14 @@
--- Setup for someone who already belongs somewhere: the organizations
--- they're in, the last used picked, a click picking another, and an
--- invitation waiting, answered in its row. The way on says where you'll
--- work ("Continue in Halcyon Labs": the pill as wide as its widest name, so
--- nothing jumps as the pick changes); a double click or Enter on a row goes
--- on at once. A sibling of Name and Invite: the same title in the same
--- place, the same measure, the same quiet surface (rows on hairlines, no
--- panel), everything in the window at its real size. Someone has one
--- organization of their own, so there's no making another here: shown only
--- when there is something to choose, and someone with neither an
--- organization nor an invitation goes straight to naming theirs.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 
 local shown = ui.state("ex_orgs_state", "ready")
--- The invitation: waiting, accepted (its row joins the organizations), or
--- declined (its row goes).
 local invite = ui.state("ex_orgs_invite", "waiting")
--- The organization picked (its place in the list): the last used, first.
 local pick = ui.state("ex_orgs_pick", 1)
 
 local ORGS = {
 	{ id = "halcyon", name = "Halcyon Labs", detail = "Owner · 12 members" },
 	{ id = "northwind", name = "Northwind Robotics", detail = "Member · 48 members" },
 }
--- Five, for a list longer than the card holds (it scrolls inside it).
 local FIVE = {
 	ORGS[1],
 	ORGS[2],
@@ -32,7 +16,6 @@ local FIVE = {
 	{ id = "orbital", name = "Orbital Freight", detail = "Admin · 31 members" },
 	{ id = "kestrel", name = "Kestrel Studio", detail = "Member · 6 members" },
 }
--- Twelve, for a long list (the whole list scrolls, as Your agents does).
 local TWELVE = table.clone(FIVE)
 for _, o in {
 	{ id = "fjord", name = "Fjord Analytics", detail = "Member · 74 members" },
@@ -45,17 +28,12 @@ for _, o in {
 } do
 	table.insert(TWELVE, o)
 end
--- The organizations the state shows: one, five, twelve, or the two.
 local function orgs(): { any }
 	local s = shown:get()
 	return if s == "one" then { ORGS[1] } elseif s == "five" then FIVE elseif s == "twelve" then TWELVE else ORGS
 end
 local INVITATION = { id = "finch", name = "Finch & Co", from = "Jonas Weber", when = "2 days ago", members = 9 }
 
--- The list, as the invitation stands (ds.OrgList, setup's own): the
--- organizations (left out with an invitation waiting and nothing else),
--- then the invitation, waiting or accepted. Each row is its entry's: the
--- invitation answered, the rows above it stay as they were.
 type Entry = { key: string, org: { name: string, detail: string? }?, at: number }
 local function entries(): { Entry }
 	local out: { Entry } = {}
@@ -64,7 +42,6 @@ local function entries(): { Entry }
 			table.insert(out, { key = o.id, org = o, at = i })
 		end
 	end
-	-- (The invitation only where there is one: Ready, Invitation only.)
 	local s = shown:get()
 	local state = if s == "ready" or s == "invited" then invite:get() else "none"
 	if state == "accepted" then
@@ -109,8 +86,6 @@ local function list(): Node
 	})
 end
 
--- What the way on can say: "Continue in" each organization (the accepted
--- invitation's too).
 local function choices(): { string }
 	local out: { string } = {}
 	if shown:get() ~= "invited" then
@@ -146,8 +121,6 @@ return {
 					},
 				}
 			end
-			-- (The organizations as the state shows them, the invitation as it
-			-- stands, each answered in place.)
 			return list()
 		end
 		return kit.stage {
@@ -166,9 +139,6 @@ return {
 			kit.scroll_step {
 				back = kit.back {},
 				aside = kit.quiet { label = "Sign out" },
-				-- "Continue in" the one picked; with only an invitation, it opens
-				-- once the invitation is accepted (its organization joins the
-				-- list); while the list loads or fails, nothing to go on to.
 				continue = {
 					label = "Continue",
 					choices = function()
@@ -184,12 +154,8 @@ return {
 						return s == "loading" or s == "failed" or (s == "invited" and invite:get() ~= "accepted")
 					end,
 				},
-				-- The organization's first step, as Name's is when there is
-				-- none to choose.
 				step = 1,
 				count = 3,
-				-- The words and the list scroll together (the app's step's,
-				-- ds.Onboarding.ScrollStep), as Your agents' do.
 				form = {
 					measure = ds.Onboarding.LIST_MEASURE,
 					title = "Choose an organization",

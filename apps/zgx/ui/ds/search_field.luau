@@ -1,11 +1,3 @@
--- A search field: a text field with the magnifying glass before it, a
--- clear button once something is typed, and Escape clearing it. `shortcut`
--- shows the keys that reach it while it is empty (⌘F), and `count` how
--- many results the search has (a list's filter: "12").
---
--- `SearchField { value = query, placeholder = "Search branches", shortcut = "cmd+f" }`.
--- `shape = "pill"` rounds it fully (a toolbar's search).
-
 local Kbd = require("@self/kbd")
 local TextField = require("@self/text_field")
 local control = require("@self/control")
@@ -15,14 +7,10 @@ export type Props = {
 	value: State<string>,
 	placeholder: (string | Message)?,
 	shortcut: string?,
-	-- How many results there are, shown at its end while something is
-	-- typed.
 	results: (() -> number)?,
 	size: control.Size?,
 	shape: ("rounded" | "pill")?,
-	-- No frame: a row of what holds it (a list's filter in its card).
 	quiet: boolean?,
-	-- Room before the glyph (TextField's `pl`).
 	pl: number?,
 	name: (string | Message)?,
 	autofocus: boolean?,

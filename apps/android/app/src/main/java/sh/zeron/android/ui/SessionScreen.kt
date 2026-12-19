@@ -104,24 +104,18 @@ fun SessionScreen(
     onOpenVoice: () -> Unit = {},
     onVoiceSettings: () -> Unit = {},
     onOpenSideChat: (String) -> Unit = {},
-    /** An agent message's sender caption: the chat that sent it. */
     onOpenChat: (String) -> Unit = {},
     onOpenTerminal: (chatId: String, terminalId: String?) -> Unit = { _, _ -> },
     onOpenSubagent: (parentId: String, docId: String, title: String, running: Boolean) -> Unit = { _, _, _, _ -> },
-    /** Debug launch extra: open a companion once the session is up (`companions`, `terminal`, `side-chat:<id>`, `subagent:<tool id>`). */
     openCompanion: String? = null,
-    /** Debug launch extra: send this once the session is open. */
     sendOnOpen: String? = null,
-    /** An agent's logins (an error card's "Log in": `signIn` starts one at once). */
     onOpenAccounts: (AccountsTarget, signIn: Boolean) -> Unit = { _, _ -> },
     onOpenBilling: () -> Unit = {},
-    /** Companions open beside the session (the large-screen inspector) instead of over it. */
     onShowCompanions: ((CompanionSection?) -> Unit)? = null,
 ) {
     val client by model.client.collectAsState()
     val core = client ?: return
     val handle: SessionHandle = remember(chatId) { runCatching { core.openSession(chatId) }.getOrNull() } ?: run {
-        // Never a stand-in transcript: back to Sessions with a note.
         LaunchedEffect(chatId) {
             model.toast("Couldn't open session. Try again.")
             onBack()
@@ -132,7 +126,6 @@ fun SessionScreen(
     val density = LocalDensity.current.density
     DisposableEffect(chatId) {
         transcript.engine.attach(core, chatId)
-        // Agent visuals run their scripts from the chat's host.
         model.row(chatId)?.deviceId?.let { transcript.setVisualSource(core, it, maxOf(2f, density)) }
         handle.setViewAttached(true)
         model.markSeen(chatId)
@@ -141,9 +134,7 @@ fun SessionScreen(
             model.openChats.remove(chatId)
             handle.setViewAttached(false)
             transcript.close()
-            // What arrived while it was open has been seen too.
             model.markSeen(chatId)
-            // A side chat started here and left without a word: gone.
             val unused = runCatching { handle.transcriptStatus().let { it.entryCount == 0u && it.pendingCount == 0u } && handle.composer().queue.isEmpty() }.getOrDefault(false)
             if (model.isFreshSideChat(chatId) && unused && model.drafts.load(chatId).isEmpty() && model.row(chatId)?.preview == null) {
                 model.forgetFreshSideChat(chatId)
@@ -152,21 +143,19 @@ fun SessionScreen(
         }
     }
 
-    // Composer-facing state: re-pulled on this chat's events.
     var composer by remember(chatId) { mutableStateOf(handle.composer()) }
     val workspace by model.workspace.collectAsState()
     val connectivity by model.connectivity.collectAsState()
     LaunchedEffect(chatId) {
-        // Attaching changed it, possibly before this was listening.
         composer = handle.composer()
         model.sessionEvents.collect { if (it == chatId) composer = handle.composer() }
     }
+    LaunchedEffect(chatId) { model.workspace.collect { runCatching { transcript.engine.workspaceChanged() } } }
     LaunchedEffect(chatId) {
         val text = sendOnOpen ?: return@LaunchedEffect
         runCatching { handle.send(uniffi.zeron_core.SendRequest(text, emptyList(), null, uniffi.zeron_core.BusyPolicy.QUEUE)) }
         model.noteDeliveryActivity()
     }
-    // Upload rings on pending thumbnails follow the escort.
     LaunchedEffect(composer.transferProgress) { transcript.uploadProgress = composer.transferProgress }
     val row = remember(workspace, chatId) { model.row(chatId) }
 
@@ -188,9 +177,7 @@ fun SessionScreen(
                 val uri = Uri.parse(url)
                 when (uri.scheme) {
                     "http", "https" -> CustomTabsIntent.Builder().build().launchUrl(context, uri)
-                    // An image chip opens its upload full size, as its thumbnail did.
                     "zeron-preview" -> uri.getQueryParameter("ref")?.let(open)
-                    // A sender caption opens the chat that sent the message.
                     "zeron-chat" -> uri.getQueryParameter("id")?.takeIf { it != chatId }?.let(onOpenChat)
                     else -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                 }
@@ -199,13 +186,10 @@ fun SessionScreen(
             showText = { title, text, mono -> sheet = TextSheet(title, text, mono) },
             openImage = open,
             openSubagent = { doc, title, running -> onOpenSubagent(chatId, doc, title, running) },
-            // An error card's "Log in": that agent's sign-in, started at once.
             act = { action -> if (action == "sign-in") signInTarget(model, chatId)?.let { onOpenAccounts(it, true) } },
         )
     }
-    // The composer's draft outlives the panel that replaces it while the agent asks.
     val draft = remember(chatId) { ComposerModel(model.drafts.load(chatId)) }
-    // Text handed to this chat (a terminal's output) lands after what's typed.
     DisposableEffect(chatId) {
         model.composerSinks[chatId] = { text ->
             val current = draft.text
@@ -215,9 +199,7 @@ fun SessionScreen(
         onDispose { model.composerSinks.remove(chatId) }
     }
 
-    // Companions: subagents, side chats (a side chat's siblings live with its parent), terminals.
     val parentId = row?.parentChatId
-    // `companion model-picker` (screenshots): the model picker opens once the session is up.
     val openPicker = remember(chatId) { openCompanion == "model-picker" }
     val isCloud = row?.isCloud == true
     val cloudOutOfCredits = isCloud && model.cloud.outOfCredits
@@ -255,7 +237,7 @@ fun SessionScreen(
             which.startsWith("subagent:") -> {
                 val tool = which.removePrefix("subagent:")
                 model.sessionSubagents(chatId).firstOrNull { it.id == tool || it.docId?.endsWith(tool) == true }?.let { a ->
-                    a.docId?.let { onOpenSubagent(chatId, it, a.title, a.state == uniffi.zeron_core.SubagentState.RUNNING) }
+                    a.chatId?.let(onOpenSideChat) ?: a.docId?.let { onOpenSubagent(chatId, it, a.title, a.state == uniffi.zeron_core.SubagentState.RUNNING) }
                 }
             }
         }
@@ -263,15 +245,11 @@ fun SessionScreen(
 
     val project = row?.project?.name ?: "No project"
     val parentTitle = remember(workspace, parentId) { parentId?.let { model.row(it)?.title } }
-    // A side chat heads itself as one, under its parent's title.
-    val headerTitle = if (parentId != null) "Side chat" else composer.title
+    val headerTitle = if (parentId != null) childHeading(row) else composer.title
     val subtitle = parentTitle ?: composer.host.name?.let { "$project @ $it" } ?: project
     var overflow by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
 
-    // Flat Material chrome: the header sits on the page and takes the
-    // container tone once the transcript scrolls under it; the transcript
-    // ends where the composer begins (nothing streams behind it).
     val scrolled by remember { derivedStateOf { transcript.offset > 1f } }
     val headerColor by animateColorAsState(
         if (scrolled) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.background,
@@ -292,15 +270,15 @@ fun SessionScreen(
                     Text(headerTitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMediumEmphasized)
                     Text(subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                // The session has its own composer; the call stays a tap away up here.
                 if (sh.zeron.android.voice.rememberVoiceVisible(model.voice)) {
                     sh.zeron.android.voice.VoiceHeaderButton(model.voice, onOpenStage = onOpenVoice, onOpenSettings = onVoiceSettings)
                     androidx.compose.foundation.layout.Spacer(Modifier.size(8.dp))
                 }
-                // Agents, side chats and terminals; a badge while agents work.
                 androidx.compose.material3.BadgedBox(
                     badge = {
-                        if (companions.runningAgents > 0) {
+                        if (companions.askingAgents > 0) {
+                            androidx.compose.material3.Badge(containerColor = warningColor(), contentColor = MaterialTheme.colorScheme.surface) { Text("${companions.askingAgents}") }
+                        } else if (companions.runningAgents > 0) {
                             androidx.compose.material3.Badge(containerColor = MaterialTheme.colorScheme.primary) { Text("${companions.runningAgents}") }
                         }
                     },
@@ -335,14 +313,11 @@ fun SessionScreen(
                 }
             }
         }
-        // The transcript runs on under the chips and composer and fades out
-        // behind them (iOS's edge fade), instead of stopping at a hard line.
         Box(Modifier.weight(1f).fillMaxWidth()) {
             val density = LocalDensity.current
             var stack by remember { mutableStateOf(0.dp) }
             LaunchedEffect(stack) { transcript.bottomInset = stack.value + 12f }
             Transcript(transcript, actions, Modifier.fillMaxSize())
-            // Why a transcript with nothing in it has nothing in it.
             androidx.compose.animation.Crossfade(
                 EmptyNotice.of(composer.transcriptLoad),
                 Modifier.align(Alignment.Center).padding(bottom = stack),
@@ -375,12 +350,10 @@ fun SessionScreen(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    // Measured with the keyboard and navigation bar: the last row scrolls clear of all of it.
                     .onSizeChanged { stack = with(density) { it.height.toDp() } }
                     .imePadding()
                     .navigationBarsPadding(),
             ) {
-                // A Cloud chat out of credits says so once, above the composer.
                 androidx.compose.animation.AnimatedVisibility(cloudOutOfCredits) {
                     CloudCreditsNotice(nudges, onAddCredits = onOpenBilling)
                 }
@@ -389,12 +362,10 @@ fun SessionScreen(
                     CompanionStrip(companions, onTap = { section -> onShowCompanions?.invoke(section) ?: run { companionsSheet = section; showCompanions = true } }, modifier = if (companions.isEmpty) Modifier else Modifier.padding(vertical = 6.dp))
                 }
                 val input = composer.openInput
-                // The panel replaces the composer while the agent asks.
                 if (input != null) {
                     QuestionPanel(input) { answers -> runCatching { handle.respondInput(input.requestId, answers) } }
                 } else {
                     Composer(model, core, handle, composer, row, transcript, draft, openModelPicker = openPicker, beforeSend = {
-                        // Out of credits, a Cloud send can't wake its machine: say so instead of a send that never lands.
                         if (cloudOutOfCredits) nudges++
                         !cloudOutOfCredits
                     })
@@ -409,7 +380,7 @@ fun SessionScreen(
         CompanionsSheet(
             model,
             chatId,
-            title = if (parentId != null) "Side chat" else composer.title,
+            title = if (parentId != null) childHeading(row) else composer.title,
             initialSection = companionsSheet,
             onDismiss = {
                 showCompanions = false
@@ -422,7 +393,6 @@ fun SessionScreen(
     }
 
     if (confirmDelete) {
-        // Permanent, like the desktop's dialog; a Cloud session's machine goes with it.
         val name = row?.takeIf { it.hasTitle }?.title ?: "New session"
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -463,13 +433,12 @@ fun SessionScreen(
     }
 }
 
-/** How far above the chips and composer the transcript starts to fade. */
+internal fun childHeading(row: uniffi.zeron_core.SessionRow?): String = if (row?.delegated == true) "Subagent" else "Side chat"
+
 private val FADE = 44.dp
 
-/** The status pill above the composer (iOS SessionChrome banner). */
 @Composable
 private fun Banner(c: ComposerState, connectivity: ConnectivityState?, onRetry: () -> Unit, cloud: sh.zeron.android.core.CloudStore? = null, chatId: String = "", deviceId: String? = null) {
-    // Reconnect countdowns tick each second.
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val retryAt = c.room.retryAtMs
     if (!c.room.connected && retryAt != null) {
@@ -480,8 +449,6 @@ private fun Banner(c: ComposerState, connectivity: ConnectivityState?, onRetry: 
             }
         }
     }
-    // A Cloud chat whose send can't land says why: out of credits the notice
-    // above already does; a failed machine is named.
     if (cloud != null && c.sendState == SendState.FAILED) {
         LaunchedEffect(Unit) { cloud.refreshSessions() }
         if (cloud.outOfCredits) return
@@ -491,7 +458,6 @@ private fun Banner(c: ComposerState, connectivity: ConnectivityState?, onRetry: 
     StatusBanner(text, if (c.sendState == SendState.FAILED) "Retry" to onRetry else null)
 }
 
-/** The status pill's words. Send state outranks the connection: it's about something the user did. */
 internal fun bannerText(
     send: SendState?,
     hostName: String?,
@@ -503,14 +469,12 @@ internal fun bannerText(
 ): String? = when {
     send == SendState.FAILED -> "Not delivered"
     connectivity == ConnectivityState.OFFLINE -> "Offline — sends are saved"
-    // A Cloud chat's message waits for its machine to start or wake: the transcript's setup step says so.
     send == SendState.QUEUED -> if (isCloud) null else "${hostName ?: "Host"} is offline — will send when it's back"
     send == SendState.SENDING -> "Sending to host…"
     !roomConnected && retryAtMs != null -> "Reconnecting in ${maxOf(1L, (retryAtMs - nowMs) / 1000)}s"
     else -> null
 }
 
-/** A chat this device has nothing of. Anything it has stored always shows. */
 internal enum class EmptyNotice(val text: String, val working: Boolean) {
     Syncing("Syncing…", true),
     Reconnecting("Reconnecting…", true),
@@ -528,10 +492,6 @@ internal enum class EmptyNotice(val text: String, val working: Boolean) {
     }
 }
 
-/**
- * Centered where a transcript would start. A spinner only while this app is doing something:
- * otherwise it would promise progress that isn't happening, so it gets the amber dot.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun EmptyTranscriptNotice(notice: EmptyNotice) {
@@ -554,7 +514,6 @@ private fun EmptyTranscriptNotice(notice: EmptyNotice) {
     }
 }
 
-/** Whose logins an error card's "Log in" opens: Cloud's for a Cloud chat, else the host's. */
 fun signInTarget(model: AppModel, chatId: String): AccountsTarget? {
     val row = model.row(chatId) ?: return null
     val harness = row.harness ?: "claude-code"
@@ -563,7 +522,6 @@ fun signInTarget(model: AppModel, chatId: String): AccountsTarget? {
     return AccountsTarget.Device(row.deviceId, model.deviceName(row.deviceId), harness, label)
 }
 
-/** "Out of Cloud credits" with its one way forward; a refused send shakes it. */
 @Composable
 private fun CloudCreditsNotice(nudges: Int, onAddCredits: () -> Unit) {
     val shake = remember { androidx.compose.animation.core.Animatable(0f) }

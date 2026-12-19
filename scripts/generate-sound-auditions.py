@@ -12,14 +12,12 @@ import argparse
 
 RATE = 48000
 MASTER = .55
-# Harmonics are quiet, harmonic and rapidly damped; no noise or metallic modes.
 COLORS = {
     'felt': [(1, 1, 1), (2, .075, .55), (3, .018, .35)],
     'warm': [(1, 1, 1), (2, .16, .60)],
     'clear': [(1, 1, 1), (2, .10, .55), (3, .035, .32)],
     'hollow': [(1, 1, 1), (3, .09, .40)],
 }
-# Clicks: onset, amplitude, width. Notes: onset, Hz, amplitude, decay, color.
 CUES = [
 ('01-send', 'Send accepted', 'One compact click with a tiny muted note.', .30,
  [( .009,.20,.00062)], [(.040,293.66,.036,.045,'felt')]),

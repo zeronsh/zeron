@@ -1,26 +1,4 @@
 --!strict
--- Pull requests: a page of the GitHub plugin's own, in the sidebar
--- ("pages.add"), as Zeron's pull request board (crates/ui/src/
--- pull_requests.rs), drawn from Zeron's design system as it is lent to
--- plugins (`@ds`): a project's repository on GitHub, its open pull
--- requests under three filters (Authored, Reviewing, All), searched as you
--- type, newest updates first, a page at a time; a row opens the pull
--- request in the page's own panel (Zeron's right pane: resized, expanded,
--- tabbed as a chat's), the viewer drawing it (viewer.luau). GitHub is asked
--- through gh on this Mac (pulls.luau).
---
--- The page is a settings-like column: its title (and a way to ask again),
--- under it the project's picker and the repository it found, the filters
--- as the design system's tabs, and the pull requests as rows of one card
--- headed by its search (a quiet field, as the changes panel's filter):
--- each row its title, what it changes, its state and number, who opened
--- it (their GitHub picture by their name) and its status line (the board's
--- `row_status`), washed edge to edge under the pointer, the one open on
--- the selection wash. Nothing in the head needs room (a title and a chip),
--- so it holds at a pane's width; there the gutters tighten.
---
--- What it was looking at (the project, the filter) is kept between runs
--- (`zeron.store`), so a reload or a relaunch finds it as it was.
 
 local git = require("@ds/git")
 local Badge = require("@ds/badge")
@@ -54,26 +32,18 @@ export type Item = {
 
 local FILTER_KEYS = { "authored", "reviewing", "all" }
 
--- The plugin's words (the SDK's `s`), set as the board is made.
 local T: any = nil
 
--- What the board says when a filter has nothing (Zeron's words).
 local function empty_words(filter: string): { string }
 	return { T.s(`board.empty.{filter}_title`), T.s(`board.empty.{filter}_body`) }
 end
 
--- A kept first page younger than this is shown as is; an older one is
--- shown and asked again behind it (Zeron's five minutes: GitHub's rate
--- limits are tight).
 local FRESH_SECONDS = 5 * 60
 
--- Under this width (a pane's), the page's gutters tighten.
 local NARROW = 640
 
 local CI: { [string]: string } = { failed = "ci_failing", pending = "ci_pending", passed = "ci_passed" }
 
--- A row's status line, as the board's (`row_status`): Draft, what blocks
--- it, Approved, and where its checks stand.
 local function status(item: Item): string
 	local out = {}
 	if item.isDraft then
@@ -95,7 +65,6 @@ local function status(item: Item): string
 	return table.concat(out, " · ")
 end
 
--- Whether every word of `query` is in what the row says (the board's).
 local function matches(item: Item, query: string): boolean
 	local text = string.lower(`{item.title} {item.repository or ""} #{item.number} {status(item)} {(item.author and item.author.login) or ""}`)
 	for word in string.gmatch(string.lower(query), "%S+") do
@@ -106,7 +75,6 @@ local function matches(item: Item, query: string): boolean
 	return true
 end
 
--- An ISO time's age in seconds (nil if it can't be read).
 local function age(iso: string?): number?
 	local y, mo, d, h, mi, se = string.match(iso or "", "^(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
 	if not y then
@@ -117,13 +85,8 @@ local function age(iso: string?): number?
 	return utc_now - t
 end
 
--- Someone's GitHub picture (as the viewer's): GitHub's address for it,
--- loaded as any remote image is ("network"), their gradient under it
--- until it's here.
 local function who(login: string?, avatar: string?): people.Who
 	local name = login or "someone"
-	-- (GitHub's own address for it, on its picture servers; else its
-	-- address by login, which GitHub sends on there.)
 	local own = if type(avatar) == "string" and string.match(avatar, "^https://avatars%.githubusercontent%.com/") then avatar else nil
 	local src = own or (if login and #login <= 39 and string.match(login, "^%w[%w%-]*$") then `https://github.com/{login}.png?size=96` else nil)
 	return {
@@ -137,9 +100,6 @@ local function who(login: string?, avatar: string?): people.Who
 	}
 end
 
--- A pull request as a row of the board: its title and what it changes;
--- under them who opened it (their picture by their name) and where it
--- stands, its state and number at the end.
 local function row_body(item: Item): Node
 	local login = item.author and item.author.login
 	local s = status(item)
@@ -159,14 +119,11 @@ local function row_body(item: Item): Node
 			w_full = true,
 			gap = "$space.2",
 			items = "center",
-			-- (Who first, at the row's edge, so every face stands in one
-			-- column; the state and number at the end, under what it changes.)
 			ui.row {
 				grow = 1,
 				min_w = 0,
 				gap = "$space.1",
 				items = "center",
-				-- (No author known: no picture, the words where it would be.)
 				ui.show(login ~= nil, people.face(who(login, item.author and item.author.avatarUrl), 16)),
 				Text { if s ~= "" then `{login or ""} · {s}` else (login or ""), style = "caption", tone = "tertiary", truncate = true, grow = 1, min_w = 0 },
 			},
@@ -175,13 +132,8 @@ local function row_body(item: Item): Node
 	}
 end
 
--- A row of the card: the whole row washes under the pointer, edge to edge
--- (the card's corner clips the first and the last), the open one on the
--- selection wash.
 local Row = function(props: { item: Item, chosen: () -> boolean, on_click: () -> () }): Node
 	local item = props.item
-	-- (The design system's list row, ds/list_row: the one way a list's
-	-- rows answer the pointer, here as in Zeron's own lists.)
 	return ListRow {
 		class = "github-board-row",
 		label = `#{item.number} {item.title}`,
@@ -208,13 +160,8 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 		local failed = ui.use_state(nil :: string?)
 		local open = ui.use_state(nil :: Item?)
 		local width = ui.use_state(0)
-		-- (Answers to an older ask are let go: the newest wins.)
 		local asked = 0
 
-		-- The repositories to choose from: a project's clones and worktrees, on
-		-- any device, are one (a project with no repository is its own). Each by
-		-- its oldest's name, as the sidebar's project reads everywhere, opened
-		-- from the one on this device if there is one, else the oldest.
 		local function repositories(): { [string]: { value: string, label: string } }
 			local function older(a: any, b: any): boolean
 				local x, y = a.p.created or math.huge, b.p.created or math.huge
@@ -246,21 +193,15 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 			end
 			return out
 		end
-		-- The project that speaks for `id`'s repository (`id`, if it's gone).
 		local function speaking_for(id: string?): string?
 			local row = if id then repositories()[id] else nil
 			return if row then row.value else id
 		end
 
-		-- (What's chosen, as chosen now: storage answers a beat later.)
 		local chosen = { project = speaking_for((kept:peek() or {}).project), filter = (kept:peek() or {}).filter or "authored" }
-		-- The picker's and the tabs' own states, following what's kept.
 		local project_value = ui.use_state(chosen.project :: string?)
 		local filter_value = ui.use_state(chosen.filter)
 
-		-- The list, asked: kept (at once, if it's here), GitHub's anew
-		-- (`refresh`), or the next page (`more`). `quiet`: asked behind what's
-		-- showing, which stays (no skeleton), and stays if the ask fails.
 		local function load(how: { refresh: boolean?, more: boolean?, quiet: boolean? }?)
 			local h = how or {}
 			local p, r = chosen.project, repo:peek()
@@ -289,7 +230,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 				paging:set({ next = page.nextCursor, total = page.totalCount })
 				failed:set(nil)
 				state:set("ready")
-				-- Kept, and older than five minutes: shown, and asked again.
 				local old = age(page.fetchedAt)
 				if not h.more and not h.refresh and old and old > FRESH_SECONDS then
 					load({ refresh = true, quiet = true })
@@ -306,7 +246,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 			end)
 		end
 
-		-- The project's repository, then its list.
 		local function find_repository()
 			local p = chosen.project
 			repo:set(nil)
@@ -317,7 +256,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 				return
 			end
 			state:set("loading")
-			-- (Its folder on this Mac: gh says which repository it is.)
 			local folder = (zeron.context_of("project", p) or {}).path
 			pulls.repository(folder):after(function(r: any)
 				if chosen.project ~= p then
@@ -337,8 +275,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 			end)
 		end
 		find_repository()
-		-- (The clone that speaks for it changing: one added here, or the records
-		-- come in after what was kept, which may be another of its clones.)
 		ui.effect(function()
 			local p = speaking_for(chosen.project)
 			if p ~= chosen.project then
@@ -365,7 +301,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 			load()
 		end
 
-		-- The projects to choose from (yours, by name): one row a repository.
 		local function project_options(): { any }
 			local sorted: { { value: string, label: string } } = {}
 			local seen: { [string]: boolean } = {}
@@ -381,9 +316,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 			return sorted
 		end
 
-		-- The page's head: its title and a way to ask again; under it the
-		-- project's picker (a chip) and the repository it shows (or what to
-		-- do first).
 		local function head(): Node
 			return ui.column {
 			w_full = true,
@@ -435,7 +367,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 		}
 		end
 
-		-- The filters as the design system's tabs.
 		local function filters(): Node
 			local options = {}
 			for _, f in FILTER_KEYS do
@@ -455,9 +386,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 		}
 		end
 
-		-- The search: a quiet field heading the card, its words on the rows'
-		-- column; inset evenly, with the corner that inset gives it inside
-		-- the card (for its focus ring), as the changes panel's filter.
 		local function search(): Node
 			return ui.div {
 			w_full = true,
@@ -476,7 +404,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 					return now ~= nil and now.url == item.url
 				end,
 				on_click = function()
-					-- In the page's panel, as a tab (one already open comes forward).
 					open:set(item)
 					if props.panel then
 						props.panel.open_tab {
@@ -490,9 +417,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 			}
 		end
 
-		-- The rows that match the search (or what it says when none do):
-		-- drawn again as the search or the list changes, the search field
-		-- above them staying as it is (it keeps the keys).
 		local function rows(): Node
 			return ui.presence(function(): string
 				local q = query:get()
@@ -516,8 +440,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 				end
 				if #list == 0 then
 					local said = if q ~= "" then { zeron.s("board.empty.nomatch_title", { q = q }), zeron.s("board.empty.nomatch_body") } else empty_words(chosen.filter)
-					-- (In from the card's sides, as Settings.Catalog's empty states
-					-- are: its words wrap inside the card, never against its edge.)
 					return ui.column {
 						w_full = true,
 						py = "$space.6",
@@ -612,11 +534,9 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 				class = "github-board",
 				w_full = true,
 				h_full = true,
-				-- (Its words can be selected and copied, as a chat's can.)
 				selectable = true,
 				on_resize = function(size)
 
-					-- (No width at all is no width: the page's column closing.)
 					local w = math.floor(size.w)
 					if w > 0 and w ~= width:peek() then
 						width:set(w)
@@ -634,8 +554,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 						px = gutter,
 						pt = gutter,
 						pb = "$space.6",
-						-- (A column the gallery's git pages' width at most, centred: on
-						-- a wide window the rows hold together rather than stretch.)
 						ui.column {
 							w_full = true,
 							max_w = ui.raw(960, "the gallery's git window"),
@@ -649,8 +567,6 @@ return function(zeron: any, pulls: any, _Viewer: any): (props: { page: any, pane
 			}
 		end
 
-		-- (The language shown: tabs and placeholders take words, not
-		-- functions, so the page is built again as it changes.)
 		local locale = ui.shared("zeron.locale", "en")
 		return ui.presence(function(): string
 			local l = locale:get()

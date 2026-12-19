@@ -1,8 +1,3 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Density profiles + the multiplier machinery that scales them.
-
-/// Hard ceilings for count-like knobs. Preset values sit well below these;
-/// they only bite adversarial or mistaken power-user inputs.
 pub const MAX_LATTICE_RINGS: f32 = 128.0;
 pub const MAX_LON_DENSITY: f32 = 256.0;
 pub const MAX_ORBIT_N: f32 = 64.0;
@@ -15,36 +10,13 @@ pub const MAX_LANES: f32 = 32.0;
 pub const MAX_SEGS: f32 = 512.0;
 pub const MAX_MOVE_COUNT: f32 = 64.0;
 pub const MAX_ICON_D: f32 = 8.0;
-/// Max dots the Morph painter will emit after `icon_d` is applied.
 pub const MAX_MORPH_DOTS: usize = 512;
-/// Logical size (px) accepted by [`crate::engine::draw_mode_into`].
 pub const MIN_SIZE: f32 = 1.0;
 pub const MAX_SIZE: f32 = 1024.0;
 
-/// Free-form numeric knobs for mode painters (mirrors upstream `ModeOpts`).
-///
-/// **Power-user / advanced API.** The normal path is the host widget /
-/// [`crate::resolve_preset`], which only ever pass hand-tuned finite values.
-///
-/// If you build a [`ModeOpts`] yourself and pass it to
-/// [`crate::engine::draw_mode`] / [`crate::engine::draw_mode_into`], every count-like field is
-/// clamped by [`sanitize_mode_opts`] before geometry runs:
-///
-/// | Field family | Range after sanitize |
-/// |--------------|----------------------|
-/// | lattice rings / density | 1…128 / 1…256 |
-/// | `orbit_n`, `ghost_n`, `particles` | 0…64 / 0…512 / 0…16 |
-/// | `node_n`, `signals` | 0…128 / 0…64 |
-/// | `strand_n`, `lanes`, `segs` | 0…256 / 1…32 / 1…512 |
-/// | `move_count` | 0…64 |
-/// | `icon_d` | 0.02…8 |
-///
-/// Non-finite values fall back to the field default used by the painter.
-/// New fields may be added without a major version bump.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct ModeOpts {
-    // lattice
     pub lat_rings: Option<f32>,
     pub lon_density: Option<f32>,
     pub rings: Option<f32>,
@@ -59,7 +31,6 @@ pub struct ModeOpts {
     pub move_count: Option<f32>,
     pub scan_mul: Option<f32>,
     pub dim_base: Option<f32>,
-    // orbits
     pub orbit_n: Option<f32>,
     pub ghost_n: Option<f32>,
     pub ghost_r: Option<f32>,
@@ -67,31 +38,26 @@ pub struct ModeOpts {
     pub particles: Option<f32>,
     pub part_r: Option<f32>,
     pub part_r_depth: Option<f32>,
-    // web
     pub node_n: Option<f32>,
     pub thr: Option<f32>,
     pub signals: Option<f32>,
     pub node_r: Option<f32>,
     pub node_r_depth: Option<f32>,
     pub line_w: Option<f32>,
-    // braid
     pub strand_n: Option<f32>,
     pub turns: Option<f32>,
-    // ribbon / ring
     pub lanes: Option<f32>,
     pub segs: Option<f32>,
     pub face_on: Option<f32>,
     pub spin: Option<f32>,
     pub band_mul: Option<f32>,
     pub wob_mul: Option<f32>,
-    // morph
     pub r_dot: Option<f32>,
     pub icon_d: Option<f32>,
     pub spread: Option<f32>,
     pub r_size_mul: Option<f32>,
 }
 
-/// Clamp a free-form float option into a finite range, or leave `None`.
 fn clamp_opt(v: Option<f32>, min: f32, max: f32) -> Option<f32> {
     v.and_then(|x| {
         if x.is_finite() {
@@ -102,11 +68,6 @@ fn clamp_opt(v: Option<f32>, min: f32, max: f32) -> Option<f32> {
     })
 }
 
-/// Return a safe copy of `opts` with every count-like / radius-like knob
-/// finite and within the hard ceilings above.
-///
-/// Called automatically by [`crate::engine::draw_mode_into`]. Safe to call yourself
-/// when composing custom profiles.
 pub fn sanitize_mode_opts(opts: &ModeOpts) -> ModeOpts {
     ModeOpts {
         lat_rings: clamp_opt(opts.lat_rings, 1.0, MAX_LATTICE_RINGS),
@@ -151,7 +112,6 @@ pub fn sanitize_mode_opts(opts: &ModeOpts) -> ModeOpts {
     }
 }
 
-/// Clamp the logical paint size in pixels.
 pub fn sanitize_size(size: f32) -> f32 {
     if size.is_finite() {
         size.clamp(MIN_SIZE, MAX_SIZE)
@@ -160,10 +120,6 @@ pub fn sanitize_size(size: f32) -> f32 {
     }
 }
 
-/// Interpret a count-like option as `usize` after sanitization has run.
-///
-/// Prefer calling this on already-sanitized opts. Non-finite / missing use
-/// `default`; the result is always in `min..=max`.
 #[inline]
 pub fn count_usize(v: Option<f32>, default: f32, min: usize, max: usize) -> usize {
     let x = match v {
@@ -175,8 +131,6 @@ pub fn count_usize(v: Option<f32>, default: f32, min: usize, max: usize) -> usiz
     (x.round().clamp(lo, hi)) as usize
 }
 
-/// Scale total dot density. 2-D lattices (rings × dots-per-ring) take √scale
-/// each side so the TOTAL scales by `scale`. Flat lists scale linearly.
 pub fn scale_counts(opts: &ModeOpts, scale: f32) -> ModeOpts {
     let mut out = opts.clone();
     let scale = if scale.is_finite() && scale > 0.0 {
@@ -186,8 +140,6 @@ pub fn scale_counts(opts: &ModeOpts, scale: f32) -> ModeOpts {
     };
     let rt = scale.sqrt();
 
-    // Upstream COUNT_PAIRS: latRings×lonDensity first (owns lonDensity),
-    // then rings×lonDensity only if latRings was absent.
     if let (Some(va), Some(vb)) = (out.lat_rings, out.lon_density) {
         out.lat_rings = Some((va * rt).round().clamp(2.0, MAX_LATTICE_RINGS));
         out.lon_density = Some((vb * rt).round().clamp(2.0, MAX_LON_DENSITY));
@@ -195,13 +147,11 @@ pub fn scale_counts(opts: &ModeOpts, scale: f32) -> ModeOpts {
         out.rings = Some((va * rt).round().clamp(2.0, MAX_LATTICE_RINGS));
         out.lon_density = Some((vb * rt).round().clamp(2.0, MAX_LON_DENSITY));
     }
-    // lanes × segs pair
     if let (Some(va), Some(vb)) = (out.lanes, out.segs) {
         out.lanes = Some((va * rt).round().clamp(2.0, MAX_LANES));
         out.segs = Some((vb * rt).round().clamp(2.0, MAX_SEGS));
     }
 
-    // linear count keys (0 means opt-out — do not resurrect)
     let scale_key = |v: Option<f32>, max: f32| match v {
         Some(0.0) => Some(0.0),
         Some(v) if v.is_finite() => Some((v * scale).round().clamp(1.0, max)),
@@ -224,7 +174,6 @@ pub fn scale_counts(opts: &ModeOpts, scale: f32) -> ModeOpts {
     out
 }
 
-/// Scale every key that sets a dot's rendered radius.
 pub fn scale_radii(opts: &ModeOpts, scale: f32) -> ModeOpts {
     let mut out = opts.clone();
     let scale = if scale.is_finite() { scale } else { 1.0 };
@@ -243,10 +192,6 @@ pub fn scale_radii(opts: &ModeOpts, scale: f32) -> ModeOpts {
 }
 
 impl ModeOpts {
-    /// The base profile for `mode`, then hand the mutable options over for the
-    /// power-user tweaks a preset cannot express. The struct is
-    /// `#[non_exhaustive]`, so this is the only way to build one outside the
-    /// crate.
     pub fn fill(mode: crate::types::ModeKey, f: impl FnOnce(&mut Self)) -> Self {
         let mut opts = base_profile(mode);
         f(&mut opts);
@@ -254,7 +199,6 @@ impl ModeOpts {
     }
 }
 
-/// Base (fine) profiles per mode, before preset multipliers.
 pub fn base_profile(mode: crate::types::ModeKey) -> ModeOpts {
     use crate::types::ModeKey::*;
     match mode {

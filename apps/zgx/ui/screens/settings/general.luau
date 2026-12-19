@@ -1,12 +1,4 @@
--- Settings → General: how the composer and conversations behave, where
--- pull requests open, which model names threads, and this Mac's git
--- settings: the shipping app's General (crates/ui settings/shortcuts.rs's
--- page, thread_naming.rs, worktrees.rs), in the gallery's Settings parts.
---
--- The composer's and the links' are this Mac's preferences (prefs.luau),
--- read where they apply. Thread naming, commit credit and the worktree
--- folder are the engine's (`settings.engine`): asked once a visit, each
--- change shown at once and put back if the engine refuses it.
+-- Settings → General: how the composer and conversations behave, where pull requests open, which model names threads, and this Mac's git settings: the shipping ap
 
 local host = require("@app/screens/settings/host")
 local ds = require("@ds")
@@ -31,12 +23,12 @@ search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"
 	{ key = "keep_running", title = ui.t("settings.general.keep_running.label"), terms = ui.t("settings.general.keep_running.terms") },
 	{ key = "hide_emails", title = ui.t("settings.general.hide_emails.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.hide_emails.terms") },
 	{ key = "keep_chats_local", title = ui.t("settings.general.keep_chats_local.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.keep_chats_local.terms") },
+	{ key = "error_reporting", title = ui.t("settings.general.error_reporting.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.error_reporting.terms") },
 	{ key = "thread_naming", title = ui.t("settings.general.thread_naming.label"), terms = ui.t("settings.general.thread_naming.terms") },
 	{ key = "worktrees", title = ui.t("settings.general.worktrees.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.worktrees.terms") },
 	{ key = "commit_credit", title = ui.t("settings.general.commit_credit.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.commit_credit.terms") },
 })
 
--- The engine's settings for this Mac, as last heard: nil until asked.
 type Credit = { enabled: boolean, cloud: boolean? }
 type Worktrees = {
 	settings: { useCustomDirectory: boolean?, customDirectory: string? },
@@ -48,10 +40,8 @@ type Titles = { harness: string?, model: string? }
 local credit = ui.state("settings_commit_credit", nil :: Credit?)
 local worktrees = ui.state("settings_worktrees", nil :: Worktrees?)
 local titles = ui.state("settings_titles", nil :: Titles?)
--- Whether the engine outlives the app (src/quit_prompt.rs).
 type Background = { keepRunningAfterQuit: boolean }
 local background = ui.state("settings_background", nil :: Background?)
--- Why one couldn't be had (an outcome word), by name.
 local failed = ui.state("settings_engine_failed", {} :: { [string]: string })
 
 local function engine(method: string, params: { [string]: any }?): any
@@ -76,16 +66,28 @@ local function load(name: string, method: string, into: State<any>)
 	end)
 end
 
--- Whether this device keeps its chats local while signed in (the host's,
--- beside the engine: it decides which workspace the engine opens).
 local keep_local = ui.state("settings_keep_chats_local", nil :: boolean?)
+type ErrorReporting = { enabled: boolean, envDisabled: boolean? }
+local error_reporting = ui.state("settings_error_reporting", nil :: ErrorReporting?)
 
 local function set_keep_local(on: boolean)
 	local before = keep_local:peek()
 	keep_local:set(on)
-	-- The engine starts again on the other workspace; the window reconnects.
 	host.call("account.keep_chats_local", on):after(function() end, function(err: any)
 		keep_local:set(before)
+		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
+	end)
+end
+
+local function set_error_reporting(on: boolean)
+	local before = error_reporting:peek()
+	error_reporting:set({ enabled = on, envDisabled = if before then before.envDisabled else false })
+	host.call("errors.set", on):after(function(v: any)
+		if type(v) == "table" then
+			error_reporting:set({ enabled = v.enabled == true, envDisabled = v.envDisabled == true })
+		end
+	end, function(err: any)
+		error_reporting:set(before)
 		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
 	end)
 end
@@ -94,13 +96,17 @@ local function load_all()
 	host.call("account.keeps_chats_local"):after(function(on: any)
 		keep_local:set(on == true)
 	end, function() end)
+	host.call("errors.get"):after(function(v: any)
+		if type(v) == "table" then
+			error_reporting:set({ enabled = v.enabled == true, envDisabled = v.envDisabled == true })
+		end
+	end, function() end)
 	load("credit", "GetCommitCredit", credit)
 	load("worktrees", "GetWorktreeSettings", worktrees)
 	load("titles", "GetTitleSettings", titles)
 	load("background", "GetBackgroundSettings", background)
 end
 
--- A change to the engine's: shown now, back as it was if refused.
 local function change(name: string, into: State<any>, next: any, method: string, params: { [string]: any })
 	local before = into:peek()
 	into:set(next)
@@ -114,8 +120,6 @@ local function change(name: string, into: State<any>, next: any, method: string,
 	end)
 end
 
--- A switch on the engine's setting: it follows what the engine says, and
--- a flip goes to it.
 local function engine_switch(label: Message, read: () -> boolean?, write: (on: boolean) -> (), disabled: (() -> boolean)?): Node
 	return ui.component(function(): Node
 		local on = ui.use_state(read() or false)
@@ -136,7 +140,6 @@ local function engine_switch(label: Message, read: () -> boolean?, write: (on: b
 				value = on,
 				label = label,
 				on_change = function(v: boolean)
-					-- (Not this Mac's to change: it stays as the engine says.)
 					if disabled and disabled() then
 						on:set(not v)
 						return
@@ -148,7 +151,6 @@ local function engine_switch(label: Message, read: () -> boolean?, write: (on: b
 	end)({})
 end
 
--- Thread naming: the session's own agent, or one model for every title.
 local AUTO = "auto"
 local function title_value(): string
 	local t = titles:get()
@@ -158,8 +160,6 @@ local function title_value(): string
 	return AUTO
 end
 local function naming(): Node
-	-- (The choices are the models offered, followed as they arrive: built
-	-- once.)
 	local function options(): { any }
 		local out: { any } = { { value = AUTO, label = ui.t("settings.general.thread_naming.session_agent"):get() } }
 		local catalog = chat.catalog:get()
@@ -200,8 +200,6 @@ local function naming(): Node
 	end)()
 end
 
--- The worktree folder: off, worktrees go where Zeron puts them; on, under
--- the folder typed (kept even while it's off).
 local folder = ui.state("settings_worktree_folder", "")
 local function custom(): boolean
 	local w = worktrees:get()
@@ -247,7 +245,6 @@ function M.view(): Node
 							then ui.t("settings.general.language.system"):get()
 							else ui.t("settings.general.language.chosen"):get()
 					end,
-					-- (Its own id: its name is in whichever language it shows.)
 					control = ui.div {
 						id = "settings-language",
 						ds.Select { value = language.chosen, name = ui.t("settings.general.language.label"), w = 180, options = language.options },
@@ -314,6 +311,23 @@ function M.view(): Node
 						return keep_local:get()
 					end, set_keep_local),
 				}),
+				row("error_reporting", {
+					label = ui.t("settings.general.error_reporting.label"),
+					description = function()
+						local e = error_reporting:get()
+						if e and e.envDisabled then
+							return ui.t("settings.general.error_reporting.env"):get()
+						end
+						return ui.t("settings.general.error_reporting.description"):get()
+					end,
+					control = engine_switch(ui.t("settings.general.error_reporting.label"), function(): boolean?
+						local e = error_reporting:get()
+						return if e then (e.enabled and not e.envDisabled) else nil
+					end, set_error_reporting, function()
+						local e = error_reporting:get()
+						return e == nil or e.envDisabled == true
+					end),
+				}),
 			},
 		},
 		ds.Settings.Section {
@@ -336,12 +350,8 @@ function M.view(): Node
 			title = ui.t("settings.general.git"),
 			description = ui.t("settings.general.git_description"),
 			ds.Settings.Group {
-				-- The switch, and the folder under it while it's on (one
-				-- row of the card: the rule between them comes and goes
-				-- with the folder).
 				ui.column { w_full = true, row("worktrees", {
 					label = ui.t("settings.general.worktrees.label"),
-					-- (A folder's path runs long: it fades, the switch stays.)
 					truncate = true,
 					description = function()
 						if failed:get().worktrees then

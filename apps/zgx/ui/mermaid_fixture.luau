@@ -1,11 +1,3 @@
--- Mermaid fences in a reply streaming in, for tests/mermaid.test.luau. A
--- test's host has no `mermaid.render` (src/mermaid.rs): a stand-in draws
--- any source naming a diagram type as a picture from assets, and fails the
--- rest as the renderer would. `test_mermaid_calls` counts what it was
--- asked to draw; `test.append` adds the next piece of the reply.
--- (`zeron-zgx fixture=mermaid_fixture.luau --inspect` shows the same reply
--- drawn by the real host: the stand-in is only put in where there's none.)
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -45,7 +37,6 @@ Mermaid.render = function(arg: { [string]: any }): any
 	}
 end
 
--- Whether fences are told as still being written (tests' last case).
 local flow = "flowchart TD\n  A --> B"
 local told = {}
 for _, case in {
@@ -59,7 +50,6 @@ for _, case in {
 end
 ui.state("test_mermaid_writing", ""):set(table.concat(told, " "))
 
--- The reply, a piece at a time.
 local PIECES = {
 	"Here's the flow:\n\n```mermaid\nflowchart TD\n  A[Start] --> B{Ready?}\n",
 	"  B -->|yes| C[Ship it]\n  B -->|no| D[Fix]\n",

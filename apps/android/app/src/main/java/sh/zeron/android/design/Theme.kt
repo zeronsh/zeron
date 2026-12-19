@@ -24,7 +24,6 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-/** Zeron Light / Zeron Dark (crates/theme builtins): cool neutrals, violet accent. */
 private val ZeronLight = lightColorScheme(
     primary = Color(0xFF5B43E8),
     onPrimary = Color.White,
@@ -103,7 +102,6 @@ private val ZeronDark = darkColorScheme(
     scrim = Color.Black,
 )
 
-/** Geist, from the same asset bytes the transcript measures. */
 val Geist: FontFamily by lazy {
     FontFamily(
     Font("Geist.ttf", LocalAssets.manager, FontWeight.Normal),
@@ -122,7 +120,6 @@ val GeistMono: FontFamily by lazy {
     )
 }
 
-/** App-wide AssetManager for font families declared at top level. */
 object LocalAssets {
     lateinit var manager: android.content.res.AssetManager
 }
@@ -171,7 +168,6 @@ enum class ThemeMode { System, Light, Dark }
 
 data class Appearance(val mode: ThemeMode = ThemeMode.System, val dynamicColor: Boolean = false)
 
-/** Whether the resolved theme is dark (the transcript palette follows it). */
 val LocalDarkTheme = staticCompositionLocalOf { false }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

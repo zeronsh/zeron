@@ -1,34 +1,12 @@
-// Zeron's member card for the web: a port of apps/zgx/ui/ds/member_card.luau
-// (the native card) to WebGL2, drawing the same picture from the same
-// numbers. The card is 300 by 420 points: layered art, the sky in the
-// intro's characters, paper rising from below under the member's name,
-// badges and the day they joined, tilting toward the pointer, its foil (one
-// of five finishes) catching the light. Text is set by the browser (Canvas
-// 2D) into a texture; everything else is the native shaders' maths.
-//
-//   mountCard(container, card, options) -> controller
-//
-// `card`: the public card the edge serves (`username`, `firstName`,
-// `userNumber`, `joinedOn`, `badges`, `scene`, `holo`, `sky`) with its `art`
-// resolved from the scenes manifest (`artFor`), and `tagline` if there is
-// one. Options: `theme` (dark | light | auto), `caption` (the print's caption
-// under the card, off by default: a member's page shows only what the public
-// read returns), `arrive`, `still`
-// (true, false or "auto" for the system's Reduce motion), `scale` ("fit" or
-// a number), `origin` ({x, y} in CSS px, or null to centre), `dpr`, and
-// `rig` (a frozen pose for captures: {pose: [x, y] | null, lit, strength,
-// drift: [d1, d2, d3] | ms, t}). No dependencies, no framework.
-
 export const W = 300;
 export const H = 420;
 const BORDER = 1;
 const RADIUS = 16;
 const TILT = 12;
 const PAD = 16;
-const MARGIN = 2; // the card texture's resampling edge, in points
+const MARGIN = 2;
 export const HOLOS = ["aurora", "reverse", "secret", "starlight", "glyph"];
 
-// `zeron.card.*` tokens: the same in either theme (a printed object).
 const TOKENS = {
   paper: [0xf1, 0xef, 0xe8],
   ink: "#161616",
@@ -40,36 +18,22 @@ const TOKENS = {
   shadow: { x: 0, y: 24, sigma: 24, color: [0, 0, 0, 0x4d] },
   size: { name: 34, tagline: 12, number: 12, mark: 16, caption: 11, badge: 10 }
 };
-// What the themes give: the window behind the card and the caption's ink.
 export const THEMES = {
   dark: { window: "#0e0e10", caption: "rgba(237,237,239,0.42)" },
   light: { window: "#f6f6f7", caption: "rgba(27,27,29,0.45)" }
 };
-// The paper: a vertical gradient, stops as the native card's.
 const PAPER_STOPS = [[0.28, 0], [0.38, 0x1a], [0.46, 0x4d], [0.54, 0x99], [0.61, 0xd1], [0.68, 0xf0], [0.76, 0xff]];
-// A foil badge's gradient (120 degrees).
 const FOIL_STOPS = [[0xc9, 0xd6, 0xff, 0xcc], [0xef, 0xd0, 0xf2, 0xcc], [0xff, 0xe0, 0xc6, 0xcc], [0xcd, 0xf1, 0xe6, 0xcc]];
 
-// How the public read's badges map onto the card's pills. The read gives an
-// id, a name and a free-form icon; the card wants a style (ink, outline or
-// foil) and, if any, one of the intro's characters. Maintainer is a dark
-// (ink) pill; every other badge the server gives is an outline pill with
-// no glyph, as the native app draws a served card (zgx account/api.luau, which
-// keeps the same table); an id this table doesn't know is an outline pill too.
-// The read's order is the card's (maintainer first, then the order the badges
-// were defined), so two cards with the same badges show them alike.
 export const BADGE_STYLES = { maintainer: "ink", "cloud-tester": "outline", "v3-beta": "outline" };
 export const BADGE_GLYPHS = { hash: "#", at: "@", sparkle: "+", star: "x", plus: "+", dot: ".", dash: "-" };
 
-// `since` as the card prints it: "Oct 4, 2023" from "2023-10-04" (UTC).
 export function sinceOf(joinedOn) {
   const d = new Date(`${joinedOn}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return String(joinedOn);
   return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" });
 }
 
-// The art for `scene` (0-based, into the manifest ordered by `number`), its
-// files under `base`.
 export function artFor(manifest, scene, base = "/card/art") {
   const scenes = [...manifest].sort((a, b) => a.number - b.number);
   const s = scenes[((scene % scenes.length) + scenes.length) % scenes.length];
@@ -82,10 +46,6 @@ export function artFor(manifest, scene, base = "/card/art") {
   };
 }
 
-// ---------------------------------------------------------------- motion
-
-// zgx's spring (zgx-script anim.rs): semi-implicit Euler at the frame's
-// interval, capped at a 30th of a second, settling within a thousandth.
 class Spring {
   constructor(value, stiffness, damping) {
     this.x = value; this.goal = value; this.v = 0; this.k = stiffness; this.c = damping;
@@ -105,8 +65,6 @@ class Spring {
     }
   }
 }
-// A tween toward a goal over `ms` with an ease; retargeting restarts from
-// where it is.
 class Tween {
   constructor(value, ms, ease) { this.x = value; this.goal = value; this.ms = ms; this.ease = ease; this.t0 = null; this.from = value; }
   set(goal, now) { if (goal === this.goal) return; this.goal = goal; this.from = this.x; this.t0 = now; }
@@ -121,8 +79,6 @@ const outQuad = (t) => 1 - (1 - t) * (1 - t);
 const outCubic = (t) => 1 - (1 - t) ** 3;
 const inOutSine = (t) => -(Math.cos(Math.PI * t) - 1) / 2;
 const lerp = (a, b, t) => a + (b - a) * t;
-
-// ---------------------------------------------------------------- shaders
 
 const GLYPHS = `
 uvec2 glyph(uint i) {
@@ -184,14 +140,10 @@ void main() {
   v_uv = a_uv;
 }`;
 
-// A premultiplied texture over the box, through the clip.
 const FRAG_IMAGE = PRELUDE + `
 uniform sampler2D u_tex;
 void main() { o = texture(u_tex, v_uv) * u_opacity * clipK(ppt()); }`;
 
-// The sky in characters (member_card.luau's \`sky\` layer shader): each cell
-// a glyph picked by the picture's brightness there, lit in its colour, over
-// the picture a little dimmed.
 const FRAG_SKY = PRELUDE + GLYPHS + `
 uniform sampler2D u_tex; uniform vec2 u_node; uniform float u_px; uniform vec2 u_grid;
 vec4 sampleSky(vec2 p) { vec4 t = texture(u_tex, p / u_node); return t.a > 0.0 ? vec4(t.rgb / t.a, t.a) : vec4(0.0); }
@@ -216,7 +168,6 @@ void main() {
   o = vec4(c.rgb * c.a, c.a) * u_opacity * clipK(pc);
 }`;
 
-// The paper: a vertical gradient over the node, premultiplied.
 const FRAG_PAPER = PRELUDE + `
 uniform vec2 u_node; uniform vec3 u_paper; uniform float u_stops[14];
 void main() {
@@ -231,8 +182,6 @@ void main() {
   o = vec4(u_paper * a, a) * u_opacity * clipK(pc);
 }`;
 
-// A box: fill and border with rounded corners, antialiased as zgx's quad
-// shader does it (\`shade\`'s fill branch), optionally a gradient fill.
 const FRAG_BOX = PRELUDE + `
 uniform vec4 u_box; uniform float u_radius; uniform float u_border;
 uniform vec4 u_fill; uniform vec4 u_borderColor;
@@ -263,8 +212,6 @@ void main() {
   o = (fill * inner + border * (outer - inner)) * u_opacity * clipK(pc);
 }`;
 
-// The card's own border: a ring (zgx's \`ring_quad\`), outer corners at the
-// card's radius, inner ones less the border.
 const FRAG_RING = PRELUDE + `
 uniform vec4 u_box; uniform float u_radius; uniform float u_width; uniform vec4 u_color;
 void main() {
@@ -285,8 +232,6 @@ void main() {
   o = vec4(u_color.rgb * k, k);
 }`;
 
-// The box shadow: the box blurred (zgx's shadow branch: erfc of the signed
-// distance over sigma, hw covered at the edge).
 const FRAG_SHADOW = PRELUDE + `
 uniform vec4 u_box; uniform float u_radius; uniform float u_sigma; uniform vec4 u_color;
 void main() {
@@ -300,8 +245,6 @@ void main() {
   o = vec4(u_color.rgb * k, k);
 }`;
 
-// The foil: the shine (one of five finishes) under the glare, each at its
-// own opacity, over the node (member_card.luau's \`shine\` and \`glare\`).
 const FRAG_FOIL = PRELUDE + GLYPHS + `
 uniform vec2 u_node; uniform vec2 u_at; uniform float u_k; uniform int u_finish;
 vec3 spectrum(float t) { return vec3(0.5) + 0.5 * cos(6.2831853 * (vec3(fract(t)) + vec3(0.0, 0.33, 0.67))); }
@@ -370,8 +313,6 @@ void main() {
   o = (gp + sp * (1.0 - gp.a)) * clipK(pc);
 }`;
 
-// ---------------------------------------------------------------- GL plumbing
-
 function compile(gl, type, src) {
   const sh = gl.createShader(type);
   gl.shaderSource(sh, src);
@@ -435,7 +376,6 @@ class Gfx {
     if (width) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     return t;
   }
-  // A premultiplied texture from an image or canvas (row 0 at v = 0, the top).
   upload(source) {
     const gl = this.gl;
     const t = this.texture();
@@ -445,8 +385,6 @@ class Gfx {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     return t;
   }
-  // An offscreen target `w` by `h` points at `s` device pixels a point, its
-  // content origin `origin` points in.
   target(wpt, hpt, s, origin) {
     const gl = this.gl;
     const width = Math.max(1, Math.round(wpt * s)), height = Math.max(1, Math.round(hpt * s));
@@ -468,9 +406,6 @@ class Gfx {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
-  // Draws the quad `x, y, w, h` (points in the current target's content space)
-  // with program `name`, `set` filling its own uniforms. `clip`: a rounded
-  // box {x, y, w, h, r} or null; `m`: a projective 3x3 (column-major) or null.
   draw(name, x, y, w, h, set, { clip = null, opacity = 1, m = null, uv = [0, 0, 1, 1] } = {}) {
     const gl = this.gl, t = this.current, pr = this.programs[name];
     gl.useProgram(pr.p);
@@ -499,23 +434,14 @@ class Gfx {
   }
 }
 
-// ---------------------------------------------------------------- text
-
-// The card's type: Geist's ascent and descent (1.005 and 0.295 em), its
-// lines zgx's normal pitch (1.4 em, rounded up) unless given.
 const ASCENT = 1.005, DESCENT = 0.295;
 const lineOf = (size) => Math.ceil(size * 1.4);
 const baselineIn = (top, line, size) => top + (line - (ASCENT + DESCENT) * size) / 2 + ASCENT * size;
-// Geist Mono's advance, 0.6 em; letter spacing follows every glyph, the
-// last one too, as zgx's shaper adds it.
 const monoWidth = (text, size, spacing) => [...text].length * (0.6 * size + spacing);
 
 const FONT_SANS = "Geist", FONT_MONO = "Geist Mono";
 const supportsLetterSpacing = typeof CanvasRenderingContext2D !== "undefined" && "letterSpacing" in CanvasRenderingContext2D.prototype;
 
-// Draws a text run at `x`, `baseline` (points) into `ctx` at `s` pixels a
-// point. Mono runs place each glyph on its own advance; sans runs let the
-// browser shape the whole string with its spacing.
 function fillRun(ctx, s, run) {
   const { text, x, baseline, size, family, weight, color, spacing = 0, mono = false } = run;
   ctx.font = `${weight} ${size * s}px "${family}"`;
@@ -541,13 +467,6 @@ function fillRun(ctx, s, run) {
   }
 }
 
-// ---------------------------------------------------------------- the card
-
-// Where everything sits on the card, in points from its top-left corner
-// (the native card's layout: a 1-point border, 16 of padding, pills 22
-// high, badges 20, Geist Mono at 0.6 em).
-// "004·182": six digits, a centred dot between their halves (the native
-// card's `numbered`).
 export function serial(n) {
   const v = Math.max(0, Math.trunc(Number(n) || 0));
   const pad = (x) => String(x % 1000).padStart(3, "0");
@@ -561,7 +480,6 @@ export function layoutCard(card) {
   const x0 = BORDER + PAD, x1 = W - BORDER - PAD, y0 = BORDER + PAD, y1 = H - BORDER - PAD;
   const runs = [], boxes = [];
   const sz = TOKENS.size;
-  // The mark and the number, on the sky.
   const markLine = lineOf(sz.mark);
   runs.push({ text: "zeron", x: x0, baseline: baselineIn(y0, markLine, sz.mark), size: sz.mark, family: FONT_SANS, weight: 700, color: TOKENS.light });
   const rowH = Math.max(markLine, 22);
@@ -569,7 +487,6 @@ export function layoutCard(card) {
   const numBox = { x: x1 - numW, y: y0 + (rowH - 22) / 2, w: numW, h: 22, r: 9999, fill: TOKENS.pill };
   boxes.push(numBox);
   runs.push({ text: number, x: numBox.x + 8, baseline: baselineIn(numBox.y + (22 - lineOf(sz.number)) / 2, lineOf(sz.number), sz.number), size: sz.number, family: FONT_MONO, weight: 400, color: TOKENS.light, spacing: 1, mono: true });
-  // From the bottom up: the day they joined, the tagline, the name, the badges.
   const sinceW = PAD + monoWidth(since, sz.number, 1);
   const sinceBox = { x: x0, y: y1 - 22, w: sinceW, h: 22, r: 9999, fill: TOKENS.pill };
   boxes.push(sinceBox);
@@ -586,7 +503,6 @@ export function layoutCard(card) {
   runs.push({ text: name, x: x0, baseline: baselineIn(top, nameLine, sz.name), size: sz.name, family: FONT_SANS, weight: 600, color: TOKENS.ink, spacing: -1 });
   const badges = (card.badges || []).map(badgeOf);
   if (badges.length) {
-    // Wrapped into rows 20 high, 4 apart, as the flex row wraps them.
     const rows = [[]];
     let rowW = 0;
     for (const b of badges) {
@@ -633,16 +549,11 @@ export function captionOf(art) {
   return `${String(art.number).padStart(2, "0")} — ${art.title} · ${art.finish}`;
 }
 
-// The projective map of a card tilted `rx`, `ry` radians about its centre,
-// seen from `perspective` points away (zgx's LocalTransform::projective),
-// as a column-major 3x3 for the vertex shader.
 function tiltMatrix(rx, ry, perspective, w, h) {
   const ox = w / 2, oy = h / 2;
   const sx = Math.sin(rx), cx = Math.cos(rx), sy = Math.sin(ry), cy = Math.cos(ry);
   const depth = perspective > 0 ? 1 / perspective : 0;
-  // rows of T(o) · tilt · T(-o)
   const a = cy, b = sx * sy, c = 0, d = cx, px = cx * sy * depth, py = -sx * depth;
-  // x' = a(x-ox) + c(y-oy) + ox·w ; y' = b(x-ox) + d(y-oy) + oy·w ; w = px(x-ox) + py(y-oy) + 1
   const m = [
     a + ox * px, b + oy * px, px,
     c + ox * py, d + oy * py, py,
@@ -659,9 +570,6 @@ export function mountCard(container, card, options = {}) {
   const still = opts.still === "auto" ? reduced : !!opts.still;
   const arriving = !!opts.arrive && !reduced && !opts.rig;
   const finish = Math.max(0, HOLOS.indexOf(card.holo));
-  // Where the character field's grid starts: the card's \`sky\`, within one
-  // cell (the native card's \`sky_origin\`), so two cards of one scene read
-  // differently.
   const sky = Number(card.sky) >>> 0;
   const skyOrigin = [sky % 9, Math.floor(sky / 9) % 12];
   const number = Number(card.userNumber) || 0;
@@ -696,10 +604,6 @@ export function mountCard(container, card, options = {}) {
       document.removeEventListener("visibilitychange", onVisibility);
       canvas.remove();
     },
-    // For captures: a frozen pose. `pose` [x, y] on the card (0 to 1) or null
-    // for the pointer away; `lit`, `strength`; `drift` an array of offsets in
-    // points per layer or the milliseconds since mount; `tilt` false keeps the
-    // card flat in that pose (the foil and parallax at the pointer, no turn).
     rig(r) { applyRig(r); render(); },
     tick: null
   };
@@ -713,8 +617,6 @@ export function mountCard(container, card, options = {}) {
     return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches ? THEMES.light : THEMES.dark;
   }
 
-  // The frame: the container's box; the card scaled to fit it with room for
-  // its shadow, or at the scale asked.
   function measure() {
     const rect = container.getBoundingClientRect();
     const fw = Math.max(1, Math.round(rect.width)), fh = Math.max(1, Math.round(rect.height));
@@ -747,8 +649,6 @@ export function mountCard(container, card, options = {}) {
     await Promise.all(want.map((f) => document.fonts.load(f).catch(() => null)));
   }
 
-  // The static pictures at the card's current scale: the sky through its
-  // characters, the words, the caption.
   function buildStatic() {
     const gl = gfx.gl;
     const s = state.z * state.dpr;
@@ -760,7 +660,6 @@ export function mountCard(container, card, options = {}) {
       textures[key] = null;
     }
     const node = [W - 2 * BORDER, H - 2 * BORDER];
-    // The still sky: the layers at depth 0, as painted, over the node's box.
     const sky = gfx.target(node[0], node[1], s, [-BORDER, -BORDER]);
     gfx.bind(sky); gfx.clear();
     art.layers.forEach((l, i) => {
@@ -768,7 +667,6 @@ export function mountCard(container, card, options = {}) {
       const r = layerRect(i, 0, 0);
       gfx.image(textures.layers[i].tex, r.x, r.y, r.w, r.h);
     });
-    // Through the characters.
     const glyphs = gfx.target(node[0], node[1], s, [-BORDER, -BORDER]);
     gfx.bind(glyphs); gfx.clear();
     gfx.draw("sky", BORDER, BORDER, node[0], node[1], (u) => {
@@ -779,7 +677,6 @@ export function mountCard(container, card, options = {}) {
     gl.deleteFramebuffer(sky.fbo); gl.deleteTexture(sky.tex);
     textures.sky = null;
     textures.glyphs = glyphs;
-    // The words, set by the browser.
     const words = document.createElement("canvas");
     words.width = glyphs.width; words.height = glyphs.height;
     const ctx = words.getContext("2d");
@@ -797,8 +694,6 @@ export function mountCard(container, card, options = {}) {
     sizes = { s };
   }
 
-  // Layer `i`'s picture: its box hangs 24 and 16 past the node, the picture
-  // covering it (scaled up to fill, centred), shifted by `dx`, `dy`.
   function layerRect(i, dx, dy) {
     const img = textures.layers[i];
     const bw = W - 2 * BORDER + 48, bh = H - 2 * BORDER + 32;
@@ -807,8 +702,6 @@ export function mountCard(container, card, options = {}) {
     return { x: BORDER - 24 + (bw - w) / 2 + dx, y: BORDER - 16 + (bh - h) / 2 + dy, w, h };
   }
 
-  // A layer's drift: anime's alternate loop between -5d and 5d on inOutSine,
-  // over 16000/d ms plus the member's number's share.
   function driftOf(depth, ms) {
     if (depth <= 0 || still) return 0;
     const duration = 16000 / depth + (number % 5) * 900;
@@ -833,7 +726,6 @@ export function mountCard(container, card, options = {}) {
     const lift = state.arrive ? (state.arrive.t0 == null ? 36 : lerp(36, 0, outCubic(arriveT))) : 0;
     const node = [W - 2 * BORDER, H - 2 * BORDER];
 
-    // The card, into its own picture.
     const cardFbo = textures.cardFbo;
     gfx.bind(cardFbo); gfx.clear();
     gfx.image(textures.glyphs.tex, BORDER, BORDER, node[0], node[1], { clip, opacity });
@@ -864,7 +756,6 @@ export function mountCard(container, card, options = {}) {
       gl.uniform4f(u.u_color, TOKENS.edge[0] / 255, TOKENS.edge[1] / 255, TOKENS.edge[2] / 255, TOKENS.edge[3] / 255);
     }, { opacity });
 
-    // The screen: the shadow under the card, the card tilted, the caption.
     const screen = { fbo: null, width: canvas.width, height: canvas.height, s, origin: [state.origin.x / state.z, state.origin.y / state.z + lift], flip: 1 };
     gfx.bind(screen); gfx.clear();
     if (opts.shadow) {
@@ -885,7 +776,6 @@ export function mountCard(container, card, options = {}) {
       gfx.image(c.tex, (W - c.w) / 2, H + PAD, c.w, c.h);
     }
     gl.flush();
-    // The last frames' cost on the main thread (the GPU's own is apart).
     state.renderMs.push(performance.now() - began);
     if (state.renderMs.length > 240) state.renderMs.shift();
     if (state.lastFrame != null) { state.frameGapMs.push(now - state.lastFrame); if (state.frameGapMs.length > 240) state.frameGapMs.shift(); }
@@ -907,8 +797,6 @@ export function mountCard(container, card, options = {}) {
     }, { clip, opacity });
   }
 
-  // The pointer's place on the card, -0.5 to 0.5 each way, aimed at: the
-  // springs chase it, the foil is there at once.
   function aim(x, y) {
     state.px = x + 0.5; state.py = y + 0.5;
     state.rotX.goal = lerp(TILT, -TILT, state.py);
@@ -965,7 +853,6 @@ export function mountCard(container, card, options = {}) {
     state.arrive = null; state.arrived = true;
   }
 
-  // What keeps moving: the springs, the strength, the drift, the arrival.
   function moving() {
     if (state.rigged) return false;
     if (state.arrive && !state.arrived) return true;
@@ -1034,7 +921,6 @@ export function mountCard(container, card, options = {}) {
       if (opts.rig) applyRig(opts.rig);
       state.ready = true;
       if (state.arrive) {
-        // Dealt onto the screen: up from below, its foil sweeping once.
         state.arrive.t0 = performance.now();
         state.lit = true;
         later(16, () => { state.strength.set(1, performance.now()); state.sweep = { t0: performance.now() }; });

@@ -92,11 +92,6 @@ import uniffi.zeron_core.reasoningLabel
 
 private enum class Delivery(val label: String) { Queue("Queue"), Steer("Steer"), Interrupt("Stop & send") }
 
-/**
- * The session composer: the shared surface plus this chat's context chips,
- * staged photos, `@` mentions, and editing of messages queued behind the
- * live turn (a host lease, renewed while the edit is open).
- */
 @Composable
 fun Composer(
     model: AppModel,
@@ -106,13 +101,10 @@ fun Composer(
     row: SessionRow?,
     transcript: TranscriptState,
     draft: ComposerModel,
-    /** Asked before a new message goes out; false keeps it (a Cloud chat out of credits). */
     beforeSend: () -> Boolean = { true },
-    /** Open the model picker once (a debug launch extra, for screenshots). */
     openModelPicker: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
-    // The model picker lives here, not in the chips: those leave with the expanded card.
     var picker by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         if (openModelPicker) {
@@ -124,12 +116,9 @@ fun Composer(
     val focus = remember { FocusRequester() }
     var error by remember { mutableStateOf<String?>(null) }
     var delivery by remember { mutableStateOf(Delivery.Queue) }
-    // A turn saved mid-stream with no path or no host reads as running, but a stop would
-    // only wait in the doc and could land on a later turn.
     val running = c.live.turnRunning && c.live.canInterrupt
     val canSteer = c.host.capabilities.midTurnSteering == true
 
-    // Queue editing: the row being edited, its lease, and the user's own draft parked meanwhile.
     var editingId by remember { mutableStateOf<String?>(null) }
     var lease by remember { mutableStateOf<QueueEditLease?>(null) }
     var editBase by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -153,7 +142,6 @@ fun Composer(
         lease = null
         editBase = null
         editingId = null
-        // Unchanged: release the row as it was (a commit would drop what the composer never showed).
         val body = if (text != null && base != null) {
             if (text == base.second) null else replacingVisible(base.first, base.second, text)
         } else {
@@ -223,16 +211,12 @@ fun Composer(
             model.drafts.save(c.chatId, "")
             error = null
             delivery = Delivery.Queue
-            // An immediate send gets the runway; one queued behind a live turn
-            // takes it over once its bubble lands.
             if (queued) transcript.expectQueuedTurn() else transcript.beginOwnTurn()
         } catch (e: Exception) {
             error = "Couldn't send: ${e.message}"
         }
     }
 
-    // The user's own draft (never a queued message being edited) is kept
-    // across navigation, the question panel, and the app going away.
     fun saveDraft() = model.drafts.save(c.chatId, stash?.first ?: draft.text)
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     DisposableEffect(c.chatId, lifecycle) {
@@ -243,7 +227,6 @@ fun Composer(
         onDispose {
             lifecycle.removeObserver(observer)
             saveDraft()
-            // Leaving the session gives an edited row straight back.
             if (editingId != null) {
                 finishEdit(null)
                 restoreStash()
@@ -284,12 +267,10 @@ fun Composer(
     }
 }
 
-/** The row's raw text with its visible part replaced, keeping the hidden context after it. */
 private fun replacingVisible(raw: String, visible: String, edited: String): String {
     if (edited.isBlank() || raw == visible) return edited
     val body = raw.trimStart()
     if (body.startsWith(visible)) return edited + body.substring(visible.length)
-    // Attachment-only rows show a placeholder: all of the raw text is context.
     return if (body.isEmpty()) edited else edited + "\n\n" + body
 }
 
@@ -339,7 +320,6 @@ private fun SessionChips(client: CoreClient, c: ComposerState, row: SessionRow?,
         runCatching { client.setSessionConfig(c.chatId, change(current)) }
     }
 
-    // No model of its own: it runs the provider's default, so that's the one named.
     val fallback = remember(harness) { fallbackModels(harness).firstOrNull() }
     val modelLabel = row?.modelLabel ?: fallback?.label ?: row?.harnessLabel
     if (modelLabel != null) {
@@ -401,7 +381,6 @@ fun StatusBanner(text: String, action: Pair<String, () -> Unit>?) {
     }
 }
 
-/** Messages queued behind the live turn (shared across devices). */
 @Composable
 fun QueuePanel(queue: List<QueueItem>, handle: SessionHandle, editingId: String?, onEdit: (String) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -456,11 +435,6 @@ private fun gate(item: QueueItem): String? = when (val g = item.gate) {
 }
 
 
-/**
- * The session's model picker (iOS `CoreSessionSource.modelPicker`): the
- * chat's provider first, then — between turns, on a host that can switch —
- * the others it offers, each noting the chat continues there.
- */
 @Composable
 private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: SessionRow?, open: Boolean, onDismiss: () -> Unit) {
     val harness = row?.harness ?: "claude-code"
@@ -468,29 +442,24 @@ private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: Sessio
         val current = client.sessionConfig(c.chatId) ?: ChatConfig(harness, row?.model, row?.reasoning, emptyMap(), SandboxLevel.WORKSPACE_WRITE)
         runCatching { client.setSessionConfig(c.chatId, change(current)) }
     }
-    // Another provider only between turns, on a host that can switch (and not while a send is on its way).
     val sendPending = c.sendState == uniffi.zeron_core.SendState.SENDING || c.sendState == uniffi.zeron_core.SendState.QUEUED
     val hostSwitches = c.host.capabilities.providerSwitch
     val canSwitch = hostSwitches && !c.live.turnRunning && !sendPending
     val cloud = row?.isCloud == true
-    // The host's providers, read ahead so the picker opens with its tabs.
     var hostHarnesses by remember { mutableStateOf<List<uniffi.zeron_core.HarnessInfo>>(emptyList()) }
     LaunchedEffect(c.host.deviceId, canSwitch, cloud) {
         if (canSwitch && !cloud && hostHarnesses.isEmpty()) hostHarnesses = runCatching { client.listHarnesses(c.host.deviceId) }.getOrNull().orEmpty()
     }
-    // No model of its own: it runs the provider's default, so that's the one named and ticked.
     val fallback = remember(harness) { fallbackModels(harness).firstOrNull() }
     val currentModel = row?.model ?: fallback?.id
     if (open) {
         suspend fun rowsFor(h: String): List<ModelPickerRow> {
-            // A host that doesn't answer gets the built-in catalog, as one that errors does.
             val listed = within(5_000) {
                 if (cloud) runCatching { client.cloudModels(h) }.getOrNull() else runCatching { client.listModels(c.host.deviceId, h) }.getOrNull()
             }
             return (listed?.takeIf { it.isNotEmpty() } ?: fallbackModels(h)).map { ModelPickerRow(it.id, it.label, it.description) }
         }
         val label = row?.harnessLabel ?: uniffi.zeron_core.agentLoginRules(harness).name.ifEmpty { harness }
-        // A computer offers what it reports; Cloud runs the agents it has accounts for.
         val others = if (!canSwitch) emptyList() else if (cloud) {
             sh.zeron.android.core.CloudStore.agents.map { it.harness to it.name }
         } else {
@@ -512,10 +481,8 @@ private fun SessionModelPicker(client: CoreClient, c: ComposerState, row: Sessio
             hostIcon = if (cloud) ZIcons.Cloud else ZIcons.Laptop,
             note = note,
             onPick = { picked, model ->
-                // Re-checked at the pick: a turn may have started since the sheet opened.
                 if (picked == harness || canSwitch) {
                     setConfig {
-                        // The old provider's effort and options don't carry over.
                         val switched = if (picked != it.harness) it.copy(harness = picked, reasoning = null, modelOptions = emptyMap()) else it
                         switched.copy(model = model.id)
                     }

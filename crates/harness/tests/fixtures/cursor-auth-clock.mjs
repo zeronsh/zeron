@@ -1,5 +1,3 @@
-// Opt-in live-test preload. Advance only this test process's clock and record
-// token exchange timing, never credentials or response bodies.
 import fs from 'node:fs';
 const control = process.env.ZERON_CURSOR_AUTH_CLOCK;
 if (!control) throw new Error('Set an isolated ZERON_CURSOR_AUTH_CLOCK file');

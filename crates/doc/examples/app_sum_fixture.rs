@@ -1,10 +1,3 @@
-//! Writes apps/zgx/src/live_frames_fixture.json: a reply as the engine sends
-//! it while it's written (a reset, then text appends, part patches and an
-//! upsert, from the engine's own diff), with the engine's `entry_sum` of
-//! every entry after each frame. The app's test applies the frames and
-//! checks its sums agree; otherwise every reopen would silently be a reset.
-//!
-//! cargo run -p zeron-doc --example app_sum_fixture > apps/zgx/src/live_frames_fixture.json
 use serde_json::json;
 use zeron_doc::*;
 

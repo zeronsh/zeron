@@ -18,7 +18,6 @@ const oauthBlob = (expiresInMs: number) => ({
   subscriptionType: "max"
 });
 
-/** A user whose Claude OAuth login expires in `expiresInMs`. */
 const withClaude = async (expiresInMs: number) => {
   const ctx = await setup();
   const blob = oauthBlob(expiresInMs);
@@ -55,7 +54,6 @@ describe("claude OAuth login", () => {
     expect(upstream.calls).toHaveLength(0);
     const status = value(await vault().status(caller));
     expect(status.connections.find((c) => c.provider === "claude")).toMatchObject({ status: "connected", account: "max" });
-    // The grant names the account it comes from: the active one.
     const accounts = value(await vault().accounts(caller, "claude"));
     expect(grant.slot).toBe(accounts.find((a) => a.active)?.slot);
   });
@@ -69,9 +67,7 @@ describe("claude OAuth login", () => {
     const held = new Promise<void>((resolve) => (release = resolve));
     const refreshTokensSeen: string[] = [];
     const answers = [
-      // Rotates the refresh token; short lifetime so the canary below can refresh again.
       () => json({ access_token: "sk-ant-oat01-second", refresh_token: "sk-ant-ort01-rotated", expires_in: 3600, scope: "user:inference" }),
-      // No refresh token in the answer: the rotated one must be kept.
       () => json({ access_token: "sk-ant-oat01-third", expires_in: 3600 })
     ];
     const upstream = mockUpstream({
@@ -104,8 +100,6 @@ describe("claude OAuth login", () => {
     });
     expect((await stored(userId))?.generation).toBe(2);
 
-    // The next refresh (forced by the canary) uses the ROTATED token, and an
-    // answer without a refresh token keeps it.
     const [, claudeResult] = await runCanary({ ...env, CANARY_USER_ID: userId });
     expect(claudeResult).toMatchObject({ provider: "claude", ok: true, status: "refreshed" });
     expect(refreshTokensSeen).toEqual([blob.refreshToken, "sk-ant-ort01-rotated"]);
@@ -179,7 +173,6 @@ describe("claude setup token", () => {
       })
     );
     await new Promise((resolve) => setTimeout(resolve, 80));
-    // Visible in status without any grant having to notice first.
     let status = value(await vault().status(caller));
     expect(status.connections.find((c) => c.provider === "claude")?.status).toBe("needsReconnect");
     expect(await vault().grant(caller, await signedGrant(device, userId, "claude"))).toMatchObject({
@@ -199,7 +192,6 @@ describe("claude setup token", () => {
         authorizedDevices: [device.deviceId]
       })
     );
-    // The canary also checks the GitHub App: answer that here, not from the network.
     mockUpstream({ "https://api.github.com/app": () => json({ slug: "zeron-test" }) });
     const [, claudeResult] = await runCanary({ ...env, CANARY_USER_ID: userId });
     expect(claudeResult).toMatchObject({ provider: "claude", ok: false, status: "expiring" });

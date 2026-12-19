@@ -32,13 +32,14 @@ describe("/vault routes → VAULT service binding", () => {
     const grant = { provider: "github", deviceId: "laptop-2", ts: 1_800_000_000_000, sig: "c2ln", repo: "octocat/app" };
     expect(await (await call("POST", "/vault/org1/grant", bearer, grant)).json()).toMatchObject({ provider: "github", accessToken: "tok" });
     expect((await lastCall("grant")).args).toEqual([caller, grant]);
+    const forcedGrant = { provider: "antigravity", deviceId: "laptop-2", ts: 1_800_000_000_000, sig: "c2ln", forceRefresh: true };
+    expect((await call("POST", "/vault/org1/grant", bearer, forcedGrant)).status).toBe(200);
+    expect((await lastCall("grant")).args).toEqual([caller, forcedGrant]);
 
     expect(await (await call("POST", "/vault/org1/github/device", bearer, { authorizedDevices: ["cloud-1"] })).json()).toMatchObject({ flowId: "f1" });
     expect((await call("POST", "/vault/org1/github/device/f1", bearer)).status).toBe(200);
     expect((await lastCall("githubDevicePoll")).args).toEqual([caller, "f1"]);
 
-    // The repositories across logins, as an old client still parses them, with
-    // the App installations they come through alongside.
     const listing = (await (await call("GET", "/vault/org1/github/repos?q=app", bearer)).json()) as {
       repos: Record<string, unknown>[];
       installations: Record<string, unknown>[];
@@ -55,8 +56,6 @@ describe("/vault routes → VAULT service binding", () => {
     expect(listing.installations).toEqual([{ id: 7, target: "acme", targetType: "Organization", reachedBy: ["ada"] }]);
     expect((await lastCall("githubListing")).args).toEqual([caller, "app"]);
 
-    // A login is forgotten by its own route, and a user's grant names no parent
-    // whatever its body says.
     expect(await (await call("DELETE", "/vault/org1/accounts/github/a1", bearer)).json()).toEqual({ accounts: [] });
     expect((await lastCall("forgetAccount")).args).toEqual([caller, "github", "a1"]);
     expect((await call("POST", "/vault/org1/grant", bearer, { ...grant, inheritFrom: "cloud-other" })).status).toBe(200);
@@ -77,6 +76,13 @@ describe("/vault routes → VAULT service binding", () => {
     expect((await lastCall("activateAccount")).args).toEqual([caller, "codex", null]);
     expect(await (await call("DELETE", "/vault/org1/accounts/anthropic-key/a1", bearer)).json()).toEqual({ accounts: [] });
     expect((await lastCall("forgetAccount")).args).toEqual([caller, "anthropic-key", "a1"]);
+    expect((await call("PATCH", "/vault/org1/accounts/anthropic-key/a1", bearer, { displayName: "Work" })).status).toBe(200);
+    expect((await lastCall("renameAccount")).args).toEqual([caller, "anthropic-key", "a1", "Work"]);
+    expect((await call("PATCH", "/vault/org1/accounts/anthropic-key/a1", bearer, { displayName: null })).status).toBe(200);
+    expect((await lastCall("renameAccount")).args).toEqual([caller, "anthropic-key", "a1", null]);
+    for (const displayName of [7, "x".repeat(201), undefined]) {
+      expect((await call("PATCH", "/vault/org1/accounts/anthropic-key/a1", bearer, { displayName })).status).toBe(400);
+    }
     expect(await (await call("GET", "/vault/org1/accounts/claude/a1/usage", bearer)).json()).toMatchObject({
       body: { five_hour: { utilization: 10 } }
     });
@@ -106,14 +112,12 @@ describe("/vault routes → VAULT service binding", () => {
       ((await (await call("GET", "/vault/org1", bearer, undefined, headers)).json()) as { connections: { provider: string }[] }).connections.map(
         (c) => c.provider
       );
-    // A client from before the header: the original five only.
     expect(await providers()).toEqual(["codex"]);
     expect(await providers({ "x-zeron-vault-providers": "codex, grok,openrouter-key,some-later-key" })).toEqual([
       "codex",
       "grok",
       "openrouter-key"
     ]);
-    // Every status a change answers with is filtered the same way.
     const patched = (await (
       await call("PATCH", "/vault/org1/credentials/grok", bearer, { authorizedDevices: ["cloud-1"] })
     ).json()) as { connections: { provider: string }[] };
@@ -134,12 +138,14 @@ describe("/vault routes → VAULT service binding", () => {
     await bad("POST", "/vault/org1/grant", { provider: "nope", deviceId: "d", ts: 1, sig: "s" });
     await bad("POST", "/vault/org1/grant", { provider: "codex", deviceId: "d", ts: "1", sig: "s" });
     await bad("POST", "/vault/org1/grant", { provider: "github", deviceId: "d", ts: 1, sig: "c2ln", repo: 7 });
+    await bad("POST", "/vault/org1/grant", { provider: "antigravity", deviceId: "d", ts: 1, sig: "c2ln", forceRefresh: "yes" });
+    await bad("POST", "/vault/org1/grant", { provider: "antigravity", deviceId: "d", ts: 1, sig: "c2ln", slot: "bad slot!" });
     await bad("GET", "/vault/org1/github/branches");
     await bad("GET", "/vault/org1/accounts/bogus");
     await bad("POST", "/vault/org1/accounts/codex/active", { slot: "bad id!" });
     await bad("POST", "/vault/org1/accounts/codex/active", {});
     await bad("DELETE", "/vault/org1/accounts/codex/bad%20id");
-    await bad("PUT", "/vault/org1/credentials/codex", { material: { key: "x".repeat(70_000) }, authorizedDevices: [] });
+    await bad("PUT", "/vault/org1/credentials/codex", { material: { key: "x".repeat(600_000) }, authorizedDevices: [] });
     expect((await call("GET", "/vault/other-org", bearer)).status).toBe(403);
     expect((await call("GET", "/vault/org1/nope", bearer)).status).toBe(404);
   });
@@ -157,7 +163,65 @@ describe("/vault routes → VAULT service binding", () => {
     expect(thrown.status).toBe(503);
     expect(await thrown.json()).toMatchObject({ error: "unavailable" });
 
-    // A non-error status on a failed result is a contract bug: bad gateway.
     expect((await call("GET", "/vault/org1", userBearer(newUser("vault-weird")))).status).toBe(502);
+  });
+
+  it("maps /vault/{orgId}/connections routes to VaultConnections RPCs and validates shapes", async () => {
+    const u = newUser();
+    const bearer = userBearer(u);
+    const caller = { userId: u.userId, orgId: "org1", kind: "user" };
+
+    expect(await (await call("GET", "/vault/org1/connections", bearer)).json()).toEqual({ disabled: false, connections: [] });
+    expect((await lastCall("listConnections")).args).toEqual([caller, undefined]);
+
+    expect((await call("GET", "/vault/org1/connections?kind=mcp", bearer)).status).toBe(200);
+    expect((await lastCall("listConnections")).args).toEqual([caller, "mcp"]);
+    expect((await call("GET", "/vault/org1/connections?kind=bogus", bearer)).status).toBe(400);
+
+    const putBody = {
+      name: "Linear",
+      url: "https://mcp.linear.app/sse",
+      transport: "sse",
+      authKind: "headers",
+      authorizedDevices: ["*"],
+      material: { kind: "headers", headers: { Authorization: "Bearer tok" } }
+    };
+    const putRes = await call("PUT", "/vault/org1/connections/mcp:linear", bearer, putBody);
+    expect(putRes.status).toBe(200);
+    expect(await putRes.json()).toMatchObject({ id: "mcp:linear", kind: "mcp", name: "Linear" });
+    expect((await lastCall("putConnection")).args).toEqual([caller, "mcp:linear", putBody]);
+
+    const granted = Array.from({ length: 405 }, (_, i) => `account.zone-${i}:read`);
+    const oauthBody = { name: "Cloudflare", url: "https://mcp.cloudflare.com/mcp", authKind: "oauth" };
+    expect((await call("PUT", "/vault/org1/connections/mcp:cloudflare", bearer, { ...oauthBody, scopes: granted.join(" ") })).status).toBe(200);
+    expect((await lastCall("putConnection")).args).toEqual([caller, "mcp:cloudflare", { ...oauthBody, scopes: granted }]);
+    expect((await call("PUT", "/vault/org1/connections/mcp:cloudflare", bearer, { ...oauthBody, scopes: 7 })).status).toBe(400);
+
+    expect((await call("PATCH", "/vault/org1/connections/mcp%3Alinear", bearer, { enabled: false, accountLabel: null })).status).toBe(200);
+    expect((await lastCall("updateConnection")).args).toEqual([caller, "mcp:linear", { enabled: false, accountLabel: null }]);
+
+    expect((await call("POST", "/vault/org1/connections/mcp:linear/disconnect", bearer)).status).toBe(200);
+    expect((await lastCall("disconnectConnectionAuth")).args).toEqual([caller, "mcp:linear"]);
+
+    expect(await (await call("DELETE", "/vault/org1/connections/mcp:linear", bearer)).json()).toEqual({ deleted: true });
+    expect((await lastCall("deleteConnection")).args).toEqual([caller, "mcp:linear"]);
+
+    const grantBody = { id: "mcp:linear", deviceId: "laptop-1", ts: 1_800_000_000_000, sig: "c2ln", forceRefresh: true };
+    expect(await (await call("POST", "/vault/org1/connections/grant", bearer, grantBody)).json()).toMatchObject({
+      id: "mcp:linear",
+      headers: { Authorization: "Bearer conn-tok" }
+    });
+    expect((await lastCall("grantConnection")).args).toEqual([caller, grantBody]);
+
+    const batchBody = { ids: ["mcp:linear", "plugin:slack"], deviceId: "laptop-1", ts: 1_800_000_000_001, sig: "c2ln" };
+    expect(await (await call("POST", "/vault/org1/connections/grants", bearer, batchBody)).json()).toMatchObject({
+      grants: [expect.objectContaining({ id: "mcp:linear" }), expect.objectContaining({ id: "plugin:slack" })],
+      missing: []
+    });
+    expect((await lastCall("grantConnections")).args).toEqual([caller, batchBody]);
+
+    expect((await call("PUT", "/vault/org1/connections/bogus:id", bearer, putBody)).status).toBe(400);
+    expect((await call("POST", "/vault/org1/connections/grant", bearer, { ...grantBody, id: "nope" })).status).toBe(400);
+    expect((await call("POST", "/vault/org1/connections/grants", bearer, { ...batchBody, ids: [] })).status).toBe(400);
   });
 });

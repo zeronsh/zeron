@@ -1,15 +1,9 @@
--- An open group of tool calls alone, for what a row costs to build
--- (src/activity_cost_tests.rs `activity_row_cost`): `bench.rows` calls,
--- closed, of the kinds a reply's are, in a window tall enough to show them.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local Activity = require("@ds/activity")
 
 local count = ui.shared("bench.rows", 0)
--- (Shown once its calls are there: they're made as rows coming into view are,
--- not as calls arriving.)
 local shown = ui.shared("bench.shown", false)
 local KINDS = {
 	{ kind = "exec", verb = "Ran", target = "cargo test --package part -- --nocapture" },

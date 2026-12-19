@@ -1,15 +1,4 @@
--- Settings → Shortcuts: every shortcut Zeron has, grouped as the shipping
--- app's page groups them, each with its keys. The list is the shell's own
--- table (screens/shell/keys `LIST`: `{ id, title, key, group, menu }` in
--- display order), which its `ui.command`s are declared from, so the page can't
--- drift from what the keys do. Each shortcut is searchable.
---
--- Rebinding, as the shipping app's page (crates/ui settings/shortcuts.rs):
--- click a combination and press a new one (Escape cancels); one another
--- command holds is refused, the page saying whose it is (`ui.shortcut_owner`,
--- through keys.owner); Reset on a row rebound, Restore defaults for all.
--- The commands' keys follow the bindings (keys.key), so a rebind works at
--- once, menu bar and all, with no reload.
+-- Settings → Shortcuts: every shortcut Zeron has, grouped as the shipping app's page groups them, each with its keys.
 
 local ds = require("@ds")
 local Shortcut = require("@ds/shortcut_recorder")
@@ -22,15 +11,12 @@ M.TITLE = "Shortcuts"
 
 export type Key = { id: string, title: string, key: string?, group: string?, menu: string? }
 
--- The shell's table, or none while it isn't there yet.
 local function keys(): { Key }
 	local ok, shell_keys = pcall(require, "@app/screens/shell/keys")
 	local list = if ok and type(shell_keys) == "table" then (shell_keys :: any).LIST else nil
 	return if type(list) == "table" then list :: { Key } else {}
 end
 
--- The shell's names for a shortcut and a group in the locale shown
--- (keys.title, keys.group_title: read where they're drawn), else as given.
 local function shell_keys(): any
 	local ok, k = pcall(require, "@app/screens/shell/keys")
 	return if ok and type(k) == "table" then k else nil
@@ -43,15 +29,12 @@ local function group_of(group: string): string
 	local s = shell_keys()
 	return if s and s.group_title then s.group_title(group) else group
 end
--- The same as messages, for the search (read in the locale it's run in): a
--- shortcut's, where the catalog has one, else its English.
 local function title_message(k: Key): string | Message
 	local n = string.match(k.id, "^shell%.session_(%d+)$")
 	if n then
 		return ui.t("shell.keys.title.session_n", { i = n })
 	end
 	local key = `shell.keys.title.{(string.gsub(k.id, "%.", "_"))}`
-	-- (Asked once, to know it's there: not drawn.)
 	return if ui.t(key):get() ~= key then ui.t(key) else k.title
 end
 local GROUP_KEYS: { [string]: string } = {
@@ -65,7 +48,6 @@ local function group_message(group: string?): (string | Message)?
 	return if key then ui.t(key) else group
 end
 
--- The groups, in the shipping app's order; any other after them.
 local ORDER = { "Sessions", "Panels", "Go", "App" }
 
 local function grouped(): { { name: string, keys: { Key } } }
@@ -97,7 +79,6 @@ local function grouped(): { { name: string, keys: { Key } } }
 	return out
 end
 
--- Each shortcut, searchable by its name and its group.
 do
 	local rows = {}
 	for _, k in keys() do
@@ -114,9 +95,6 @@ do
 	search.index(M.ID, ui.t("settings.shortcuts.title"), ui.t("settings.shortcuts.terms"), rows)
 end
 
--- The Appshot hotkey (screens/chat/appshots): the host's, working while
--- another app is in front, not a menu command, so not in the shell's table.
--- Shown while Appshots are on, as it stands; changed in Settings → Appshots.
 local function appshot(): Node?
 	local ok, appshots = pcall(require, "@app/screens/chat/appshots")
 	if not ok or type(appshots) ~= "table" or not (appshots :: any).shortcut then
@@ -132,7 +110,6 @@ local function appshot(): Node?
 				control = ui.row {
 					gap = "$space.2",
 					items = "center",
-					-- (The keys as set: a new one is a new Kbd.)
 					ui.presence(function(): string
 						return a.shortcut:get()
 					end, function(keys: string): Node
@@ -152,19 +129,15 @@ local function appshot(): Node?
 	})
 end
 
--- The shortcut being recorded (its id), and what the last refused one said.
 local recording = ui.state("settings_shortcuts_recording", nil :: string?)
 local notice = ui.state("settings_shortcuts_notice", nil :: string?)
 
--- Who holds a combination, by name: a shortcut of the shell's in the
--- locale shown, else the command's id (a plugin's).
 local function owner_name(owner: string): string
 	local s = shell_keys()
 	local k = if s then s.get(owner) else nil
 	return if k then title_of(k) else owner
 end
 
--- `id`'s keys: Reset while rebound, then its recorder.
 local function binding(k: Key): Node
 	local s = shell_keys()
 	if not (s and s.combo) then
@@ -188,8 +161,6 @@ local function binding(k: Key): Node
 				s.reset(id)
 			end,
 		}),
-		-- (While it records, every key comes to it, a command's ⌘B included:
-		-- ds/shortcut_recorder's `capture_keys`.)
 		Shortcut.Recorder {
 			value = function(): string
 				return s.combo(id)
@@ -218,8 +189,6 @@ local function binding(k: Key): Node
 	}
 end
 
--- Restore defaults: every shortcut back as Zeron has it, shown while any
--- is rebound.
 local function restore(): Node?
 	local s = shell_keys()
 	if not (s and s.reset_all) then
@@ -273,7 +242,6 @@ function M.view(): Node
 	end
 	return ds.Settings.Page {
 		title = ui.t("settings.shortcuts.title") :: any,
-		-- (While one records, how to stop; a refusal, whose it is.)
 		description = function(): string
 			if recording:get() then
 				return ui.t("settings.shortcuts.recording"):get()

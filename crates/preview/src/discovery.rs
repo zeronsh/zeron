@@ -1,8 +1,3 @@
-//! Observe only this user's listeners, and attribute each to the Zeron agent
-//! run or terminal that started it (see [`zeron_proto::ORIGIN_ENV`]). HTTP probes
-//! run only after that origin is established and commands performing
-//! authentication, and test runs with their fixture servers, have been
-//! excluded.
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -20,30 +15,15 @@ pub struct Listener {
     pub args: Vec<String>,
     pub started_at: u64,
     pub address: SocketAddr,
-    /// Started, directly or through any ancestor, by a Zeron agent run or
-    /// terminal.
     pub zeron_owned: bool,
-    /// What started it: the origin marker's value (`chat:…`, `terminal:…`).
     pub origin: Option<String>,
-    /// The chat that owns [`Self::origin`], once resolved against the chats
-    /// and terminals this device hosts.
     pub chat_id: Option<String>,
-    /// Part of an agent's sign-in (its process, or an ancestor, carries
-    /// [`SIGN_IN_ENV`]): a browser callback, never probed (Gemini CLI's
-    /// OAuth server ends the sign-in on the first request that isn't the
-    /// callback).
     pub signing_in: bool,
-    /// An ancestor of its process (up to this engine) runs a test runner
-    /// ([`is_test_command`]): a fixture server the test spawned, never probed.
-    /// Its own command is checked by [`Self::is_test_run`].
     pub test_run: bool,
 }
 
-/// What an engine sets on an agent's sign-in (the file its browser's page
-/// is recorded in): a listener under it is that sign-in's callback.
 pub const SIGN_IN_ENV: &str = "ZERON_LOGIN_URL_FILE";
 
-/// Programs that are test runners whatever their arguments.
 const TEST_RUNNERS: &[&str] = &[
     "vitest",
     "jest",
@@ -53,8 +33,6 @@ const TEST_RUNNERS: &[&str] = &[
     "py.test",
     "cargo-nextest",
 ];
-/// Test runners' packages, as a path's `node_modules/<package>` (a runner's
-/// own entry point or a worker it forks, run by `node`).
 const TEST_RUNNER_PACKAGES: &[&str] = &[
     "vitest",
     "@vitest",
@@ -64,16 +42,11 @@ const TEST_RUNNER_PACKAGES: &[&str] = &[
     "@jest",
     "mocha",
 ];
-/// Programs that run the next word as the command: `npx vitest`,
-/// `python3 -m pytest`, `node /…/npm test`, `uv run pytest`.
 const LAUNCHERS: &[&str] = &[
     "node", "nodejs", "npx", "bunx", "pnpx", "tsx", "ts-node", "env", "uv", "poetry", "pipenv",
     "exec", "x", "dlx", "run", "sh", "bash", "zsh",
 ];
 
-/// A program word's name: its file name, lowercased, without a script or
-/// executable extension (`/…/node_modules/.bin/vitest.cmd` → `vitest`,
-/// `/…/npm-cli.js` → `npm-cli`).
 fn program_name(word: &str) -> String {
     let name = Path::new(word)
         .file_name()
@@ -93,9 +66,6 @@ fn is_python(name: &str) -> bool {
         .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-/// A Rust test binary: cargo builds tests (unit and integration alike) into
-/// `<target>/[<triple>/]<profile>/deps/<crate>-<16 hex digits>`, and runs
-/// them from there; binaries an app runs (`cargo run`) sit one level up.
 fn is_rust_test_binary(program: &str) -> bool {
     let path = Path::new(program);
     if path.parent().and_then(Path::file_name) != Some(std::ffi::OsStr::new("deps")) {
@@ -110,13 +80,6 @@ fn is_rust_test_binary(program: &str) -> bool {
     hashed || path.components().any(|c| c.as_os_str() == "target")
 }
 
-/// Whether `args` (a process's command line) runs tests: a Rust test binary
-/// or libtest's flags, `cargo test`/`cargo nextest`, `go test` and its
-/// `*.test` binaries, `bun test`, `deno test`, `npm|pnpm|yarn|bun [run] test`,
-/// vitest, jest, mocha or pytest. Whole words and path components only, never
-/// substrings: `node -e "require('vitest')"` or a project folder named
-/// `tests` is no test run. Arguments after `--` belong to the program a
-/// launcher runs, not to it, and are not read.
 pub fn is_test_command(args: &[String]) -> bool {
     let Some(program) = args.first() else {
         return false;
@@ -129,7 +92,6 @@ pub fn is_test_command(args: &[String]) -> bool {
     {
         return true;
     }
-    // Go's test binaries: `go test` builds `<package>.test` and runs it.
     if Path::new(program)
         .file_name()
         .and_then(|n| n.to_str())
@@ -138,8 +100,6 @@ pub fn is_test_command(args: &[String]) -> bool {
     {
         return true;
     }
-    // The command's words: its arguments up to `--`, flags (and cargo's
-    // `+toolchain`) left out.
     let words: Vec<&str> = args
         .iter()
         .map(String::as_str)
@@ -151,7 +111,6 @@ pub fn is_test_command(args: &[String]) -> bool {
         name.is_some_and(|name| name == "test" || name.starts_with("test:"))
     };
     for (i, name) in names.iter().enumerate() {
-        // A word naming a program: the first, or one a launcher runs.
         let command = i == 0
             || LAUNCHERS.contains(&names[i - 1].as_str())
             || is_python(&names[i - 1]);
@@ -193,11 +152,6 @@ impl Listener {
         self.cwd.starts_with(root)
     }
 
-    /// A login CLI may open an HTTP listener in the project's cwd, but that
-    /// listener is a browser callback, not a development server. Some (such as
-    /// Infisical) abort the login on an unsolicited HEAD, so exclude explicit
-    /// authentication commands before connecting at all. Match whole arguments,
-    /// not paths, URLs or source strings that happen to mention authentication.
     pub(crate) fn is_authentication_command(&self) -> bool {
         self.args
             .iter()
@@ -218,17 +172,11 @@ impl Listener {
             })
     }
 
-    /// A test suite's listener: its own command runs tests, or an ancestor's
-    /// does ([`Self::test_run`]). Test suites start scripted fixture servers
-    /// on loopback that answer a fixed number of connections; a probe would
-    /// take one of them and fail the test, so these are never connected to.
     pub(crate) fn is_test_run(&self) -> bool {
         self.test_run || is_test_command(&self.args)
     }
 }
 
-/// Preserve a useful framework label without advertising process arguments,
-/// which may contain credentials. Rank frontends above generic HTTP services.
 pub fn framework(args: &[String]) -> (&'static str, u8) {
     for (needle, name) in [
         ("vite", "Vite"),
@@ -256,7 +204,6 @@ pub fn framework(args: &[String]) -> (&'static str, u8) {
     }
 }
 
-/// Port flags are operational settings, never part of a service identity.
 pub fn command_identity(args: &[String]) -> String {
     let mut skip = false;
     let python_http = args.iter().any(|arg| arg == "http.server");
@@ -314,42 +261,21 @@ pub async fn is_http(address: SocketAddr) -> bool {
     .is_some()
 }
 
-/// One process in the scan: enough to walk ancestry and to key the origin
-/// cache by process identity (a recycled pid is a different process).
 #[derive(Clone, Copy)]
 struct Process {
     parent: u32,
     started_at: u64,
 }
 
-/// Each process's origin marker, read once per process lifetime: a process's
-/// environment is fixed when it execs, so neither the verdict nor the cost of
-/// reading it repeats every scan, and a later transient read failure (the
-/// process exiting mid-scan, a busy sysctl) cannot drop a server already
-/// attributed.
 #[derive(Default)]
 pub struct Origins {
-    /// `Some(origin)` when the marker is present, and whether the process
-    /// is an agent's sign-in.
     markers: HashMap<(u32, u64), (Option<String>, bool)>,
-    /// [`Origins::owned`] reads failed, or read an empty environment, this
-    /// many times (a process mid-exec, a zombie). It gives up after
-    /// [`UNREADABLE_TRIES`], so such a process can't cost a read every scan
-    /// (one read empty that often is taken to have no environment);
-    /// [`Origins::resolve`] still retries.
     unreadable: HashMap<(u32, u64), u8>,
-    /// Whether each ancestor of a listener [`Origins::under_test_run`] read
-    /// runs tests, read once per process lifetime as the markers are.
     test_commands: HashMap<(u32, u64), bool>,
 }
 
 const UNREADABLE_TRIES: u8 = 3;
 
-/// What Zeron started here and still runs: each process whose own origin
-/// marker the scope accepts (an agent, a terminal's shell, anything they
-/// left running), and everything below it. Only these can own a listener
-/// discovery lists, so the socket scan looks at nothing else, and none
-/// alive means there is nothing to scan for.
 #[derive(Default)]
 pub struct Owned {
     processes: HashMap<u32, Process>,
@@ -360,8 +286,6 @@ impl Owned {
     pub fn is_empty(&self) -> bool {
         self.pids.is_empty()
     }
-    /// Which processes these are (each pid with its start): equal while the
-    /// same ones live, whatever order they were found in.
     pub fn signature(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut pids: Vec<(u32, u64)> = self
@@ -380,12 +304,6 @@ impl Owned {
 }
 
 impl Origins {
-    /// What started `pid`: its own marker, else the nearest
-    /// ancestor's, so a server whose launcher scrubbed its environment still
-    /// counts while that launcher lives. The walk stops at this engine: an
-    /// engine itself started by an agent (a nested development build) must
-    /// not lend that outer chat to everything it spawns.
-    /// Also whether it, or an ancestor on the way, is an agent's sign-in.
     fn resolve(
         &mut self,
         pid: u32,
@@ -411,11 +329,6 @@ impl Origins {
                         self.markers.insert(key, marker.clone());
                         marker
                     }
-                    // Unreadable, or read empty (mid-exec, most likely): not
-                    // known yet, so retried next scan, never cached. A
-                    // process whose environment really is empty (`env -i`)
-                    // is settled by [`Self::owned`], which every scan runs
-                    // first.
                     _ => (None, false),
                 },
             };
@@ -431,11 +344,6 @@ impl Origins {
         (None, signing_in)
     }
 
-    /// [`Owned`] from a process table: reads the marker of each of this
-    /// user's processes not seen before (once per process lifetime, so a
-    /// scan reads only what started since the last one), keeps those whose
-    /// marker `accept`s, and adds their descendants (a launcher may scrub
-    /// its environment). Stops at this engine, as [`Self::resolve`] does.
     fn owned(
         &mut self,
         processes: HashMap<u32, Process>,
@@ -461,12 +369,6 @@ impl Origins {
                         self.unreadable.remove(&key);
                         marker
                     }
-                    // Read empty: a process caught mid-exec reads so (seen
-                    // with Xcode's `python3` launcher), and caching that
-                    // would hide everything it serves for its lifetime. It
-                    // is unknown until a later scan reads its environment;
-                    // read empty every time, it has none (`env -i`), and
-                    // that is its verdict.
                     Some(_) => {
                         let tries = self.unreadable.entry(key).or_default();
                         *tries += 1;
@@ -523,13 +425,6 @@ impl Origins {
         Owned { processes, pids }
     }
 
-    /// Whether an ancestor of `pid` (its parent, and so on up to launchd or
-    /// this engine's own children) runs tests ([`is_test_command`]): a
-    /// fixture server is the
-    /// test process itself or something it started, often a plain `python3`
-    /// or `node` script whose own command says nothing. Each ancestor's
-    /// command is read once per process lifetime; an unreadable one is
-    /// retried next scan.
     fn under_test_run(
         &mut self,
         pid: u32,
@@ -547,10 +442,6 @@ impl Origins {
             let Some(process) = processes.get(&pid) else {
                 return false;
             };
-            // This engine's own children — an agent, a terminal's shell — are
-            // never judged: an agent may carry its prompt in its arguments
-            // ("run npm test, then start the dev server"), and everything
-            // it starts would be hidden for its lifetime.
             if process.parent == engine {
                 return false;
             }
@@ -577,8 +468,6 @@ impl Origins {
         false
     }
 
-    /// Attribute `listeners`, then forget processes no longer running.
-    /// `arguments`: a process's command line, for [`Self::under_test_run`].
     fn attribute(
         &mut self,
         listeners: &mut [Listener],
@@ -591,7 +480,6 @@ impl Origins {
             listener.signing_in = signing_in;
             listener.zeron_owned = origin.is_some();
             listener.origin = origin.filter(|origin| !origin.is_empty());
-            // (Only for what could be listed: nothing else's ancestry is read.)
             listener.test_run = listener.zeron_owned
                 && !signing_in
                 && self.under_test_run(listener.pid, processes, &mut arguments);
@@ -605,13 +493,11 @@ impl Origins {
     }
 }
 
-/// Whether a NUL-separated environment block sets `name`.
 fn has_variable(environment: &[u8], name: &str) -> bool {
     let prefix = format!("{name}=");
     environment.split(|b| *b == 0).any(|entry| entry.starts_with(prefix.as_bytes()))
 }
 
-/// The origin marker's value in a NUL-separated environment block.
 fn origin_marker(environment: &[u8]) -> Option<String> {
     let prefix = format!("{ORIGIN_ENV}=");
     environment
@@ -620,8 +506,6 @@ fn origin_marker(environment: &[u8]) -> Option<String> {
         .map(|value| String::from_utf8_lossy(value).into_owned())
 }
 
-/// Process start in ms since the epoch, derived the same way for the scanner
-/// and for [`same_process`] so the two agree exactly.
 #[cfg(target_os = "linux")]
 fn linux_clock() -> (u64, u64) {
     let boot = std::fs::read_to_string("/proc/stat")
@@ -647,10 +531,6 @@ fn linux_started_at(stat_fields: &[&str], boot: u64, ticks: u64) -> u64 {
             / ticks
 }
 
-/// Whether `pid` is still the process the scanner observed with `started_at`.
-/// Cheap enough to run per proxied connection; a full [`listeners`] pass
-/// walks every process (and spawns lsof/ps on macOS), which the proxy used
-/// to do for every asset a remote page requested.
 #[cfg(target_os = "linux")]
 pub fn same_process(pid: u32, started_at: u64) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -664,15 +544,11 @@ pub fn same_process(pid: u32, started_at: u64) -> bool {
     linux_started_at(&fields, boot, ticks) == started_at
 }
 
-/// This user's loopback-reachable TCP listeners, attributed to their origin
-/// chat. `None` when the process table itself could not be read: the caller
-/// keeps what it last saw rather than reading a failed scan as "nothing runs".
 #[cfg(target_os = "linux")]
 pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
     linux_listeners(origins, None)
 }
 
-/// See the macOS variant.
 #[cfg(target_os = "linux")]
 pub fn owned(origins: &mut Origins, accept: &dyn Fn(&str) -> bool) -> Option<Owned> {
     use std::{fs, os::unix::fs::MetadataExt};
@@ -705,7 +581,6 @@ pub fn owned(origins: &mut Origins, accept: &dyn Fn(&str) -> bool) -> Option<Own
     }))
 }
 
-/// [`listeners`], looking only at `owned`'s processes.
 #[cfg(target_os = "linux")]
 pub fn owned_listeners(origins: &mut Origins, owned: &Owned) -> Option<Vec<Listener>> {
     if owned.is_empty() {
@@ -763,8 +638,6 @@ fn linux_listeners(origins: &mut Origins, only: Option<&HashSet<u32>>) -> Option
         if only.is_some_and(|only| !only.contains(&pid)) {
             continue;
         }
-        // Sockets first: most processes listen on nothing, and need neither
-        // their cwd nor their arguments read.
         let Ok(fds) = fs::read_dir(path.join("fd")) else {
             continue;
         };
@@ -811,7 +684,6 @@ fn linux_listeners(origins: &mut Origins, only: Option<&HashSet<u32>>) -> Option
     Some(result)
 }
 
-/// `pid`'s command line, by argument.
 #[cfg(target_os = "linux")]
 fn linux_arguments(pid: u32) -> Option<Vec<String>> {
     Some(
@@ -863,7 +735,6 @@ fn proc_address(value: &str, ipv6: bool) -> Option<SocketAddr> {
     ))
 }
 
-/// `ps lstart=` tokens ("Thu Sep 11 16:14:42 2026") to ms since the epoch.
 #[cfg(target_os = "macos")]
 fn parse_lstart(parts: &[&str]) -> u64 {
     use chrono::TimeZone;
@@ -874,18 +745,11 @@ fn parse_lstart(parts: &[&str]) -> u64 {
         .unwrap_or(0)
 }
 
-/// See the Linux variant. Its start time asked of the kernel, as the scan
-/// reads it (whole seconds, as `ps lstart` gave them): no process started.
 #[cfg(target_os = "macos")]
 pub fn same_process(pid: u32, started_at: u64) -> bool {
     libproc::started_at(pid).is_some_and(|at| at == started_at)
 }
 
-/// See the Linux variant. Read from the kernel (libproc and `sysctl`), as
-/// lsof and ps read it, without starting either: the scan runs every 2 s
-/// while a chat here has a folder, and two lsof passes and a `ps -ax` each
-/// time kept the Mac busy for nothing. Should the kernel's socket record
-/// ever change shape, that scan is lsof's again.
 #[cfg(target_os = "macos")]
 pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
     let Some(sockets) = libproc::listening_sockets(None) else {
@@ -899,10 +763,6 @@ pub fn listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
     Some(macos_listeners(origins, sockets, &processes))
 }
 
-/// The processes Zeron started here and still runs ([`Owned`]): one
-/// process-table read, plus the environment of each process new since the
-/// last call. `accept` says which origin markers count (the chats and
-/// terminals this device hosts).
 #[cfg(target_os = "macos")]
 pub fn owned(origins: &mut Origins, accept: &dyn Fn(&str) -> bool) -> Option<Owned> {
     let processes = libproc::process_table()?;
@@ -910,8 +770,6 @@ pub fn owned(origins: &mut Origins, accept: &dyn Fn(&str) -> bool) -> Option<Own
     Some(origins.owned(processes, &mine, accept, environment))
 }
 
-/// [`listeners`], looking only at `owned`'s processes: their sockets are
-/// the only ones discovery could list.
 #[cfg(target_os = "macos")]
 pub fn owned_listeners(origins: &mut Origins, owned: &Owned) -> Option<Vec<Listener>> {
     if owned.is_empty() {
@@ -935,7 +793,6 @@ fn macos_listeners(
     let mut result = Vec::new();
     for (pid, ip, port) in sockets {
         let addresses = match ip {
-            // Any address (lsof's `*:port`): reachable on both loopbacks.
             None => vec![
                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
                 SocketAddr::new(Ipv6Addr::LOCALHOST.into(), port),
@@ -974,10 +831,6 @@ fn macos_listeners(
     result
 }
 
-/// `program`'s stdout, or `None` when it could not run or outlived
-/// `timeout` (lsof can block on an unresponsive network mount; a stuck scan
-/// would otherwise freeze discovery for good). The exit status is not
-/// checked: lsof exits 1 when it simply found nothing.
 #[cfg(target_os = "macos")]
 fn command_output(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     use std::{io::Read, process::Stdio};
@@ -1012,15 +865,11 @@ fn command_output(program: &str, args: &[&str], timeout: Duration) -> Option<Vec
     reader.join().ok()
 }
 
-/// `pid`'s environment as a NUL-separated block, read the way `ps -E` does
-/// (`KERN_PROCARGS2`: argc, the exec path, padding, argv, then envp). Only
-/// this user's processes are readable, which is all discovery looks at.
 #[cfg(target_os = "macos")]
 fn environment(pid: u32) -> Option<Vec<u8>> {
     procargs(pid).and_then(|buffer| procargs_environment(&buffer))
 }
 
-/// `pid`'s `KERN_PROCARGS2` buffer.
 #[cfg(target_os = "macos")]
 fn procargs(pid: u32) -> Option<Vec<u8>> {
     let mut argmax: libc::c_int = 0;
@@ -1060,8 +909,6 @@ fn procargs(pid: u32) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-/// The argv section of a `KERN_PROCARGS2` buffer, as `ps -o command=`
-/// showed it and the scan split it: joined by spaces, split on whitespace.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn procargs_arguments(buffer: &[u8]) -> Option<Vec<String>> {
     let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
@@ -1076,12 +923,10 @@ fn procargs_arguments(buffer: &[u8]) -> Option<Vec<String>> {
     Some(argv.join(" ").split_whitespace().map(str::to_owned).collect())
 }
 
-/// The envp section of a `KERN_PROCARGS2` buffer.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn procargs_environment(buffer: &[u8]) -> Option<Vec<u8>> {
     let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
     let rest = buffer.get(4..)?;
-    // The exec path, then the NUL padding after it.
     let rest = &rest[rest.iter().position(|b| *b == 0)?..];
     let rest = &rest[rest.iter().position(|b| *b != 0).unwrap_or(rest.len())..];
     let mut entries = rest.split(|b| *b == 0);
@@ -1096,7 +941,6 @@ fn procargs_environment(buffer: &[u8]) -> Option<Vec<u8>> {
     Some(environment)
 }
 
-/// The scan as lsof and ps give it: what [`listeners`] falls back to.
 #[cfg(target_os = "macos")]
 fn lsof_listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1188,7 +1032,6 @@ fn lsof_listeners(origins: &mut Origins) -> Option<Vec<Listener>> {
     Some(result)
 }
 
-/// What lsof and ps read, asked of the kernel directly.
 #[cfg(target_os = "macos")]
 mod libproc {
     use super::Process;
@@ -1200,8 +1043,6 @@ mod libproc {
         path::PathBuf,
     };
 
-    // `struct socket_fdinfo` (sys/proc_info.h), which libc doesn't carry:
-    // its size, and where the fields read here sit in it.
     const PROC_PIDFDSOCKETINFO: c_int = 3;
     const SOCKET_FDINFO_SIZE: usize = 792;
     const SOI_FAMILY: usize = 184;
@@ -1214,7 +1055,6 @@ mod libproc {
     const TSI_S_LISTEN: i32 = 1;
     const PROC_UID_ONLY: u32 = 4;
 
-    // `struct kinfo_proc` (sys/sysctl.h), likewise.
     const KINFO_PROC_SIZE: usize = 648;
     const P_STARTTIME_SEC: usize = 0;
     const P_PID: usize = 40;
@@ -1224,10 +1064,6 @@ mod libproc {
         i32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap())
     }
 
-    /// This user's TCP listening sockets: (pid, address, port), the address
-    /// `None` for any (lsof's `*`). `None` when the kernel's socket record
-    /// isn't the size known here: its fields can't be trusted.
-    /// `only`: look at just these processes.
     pub fn listening_sockets(
         only: Option<&std::collections::HashSet<u32>>,
     ) -> Option<Vec<(u32, Option<IpAddr>, u16)>> {
@@ -1250,8 +1086,6 @@ mod libproc {
                     )
                 };
                 if read <= 0 {
-                    // Closed since it was listed, or (ENOMEM) a record
-                    // larger than this one.
                     if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
                         return None;
                     }
@@ -1270,13 +1104,10 @@ mod libproc {
         Some(sockets)
     }
 
-    /// A `socket_fdinfo` record's address and port, when it's a listening
-    /// TCP socket.
     fn tcp_listener(record: &[u8]) -> Option<(Option<IpAddr>, u16)> {
         if i32_at(record, SOI_KIND) != SOCKINFO_TCP || i32_at(record, TCPSI_STATE) != TSI_S_LISTEN {
             return None;
         }
-        // (In network order, in the int's first two bytes.)
         let port = u16::from_be_bytes([record[INSI_LPORT], record[INSI_LPORT + 1]]);
         let ip: IpAddr = match i32_at(record, SOI_FAMILY) {
             libc::AF_INET => {
@@ -1292,13 +1123,11 @@ mod libproc {
         Some(((!ip.is_unspecified()).then_some(ip), port))
     }
 
-    /// This user's processes.
     pub fn pids(uid: libc::uid_t) -> Vec<u32> {
         let needed = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
         if needed <= 0 {
             return Vec::new();
         }
-        // (Room for a few started meanwhile.)
         let mut pids = vec![0 as c_int; needed as usize / 4 + 64];
         let read = unsafe {
             libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), (pids.len() * 4) as c_int)
@@ -1307,7 +1136,6 @@ mod libproc {
         pids.into_iter().filter(|pid| *pid > 0).map(|pid| pid as u32).collect()
     }
 
-    /// `pid`'s open sockets, by descriptor.
     fn socket_fds(pid: u32) -> Vec<c_int> {
         let entry = std::mem::size_of::<libc::proc_fdinfo>();
         let needed =
@@ -1332,9 +1160,6 @@ mod libproc {
             .collect()
     }
 
-    /// Every process's parent and start (ms since the epoch, whole seconds,
-    /// as `ps lstart` gave it), in one `sysctl` as ps reads it. `None` when
-    /// it can't be read.
     pub fn process_table() -> Option<HashMap<u32, Process>> {
         let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
         for _ in 0..3 {
@@ -1352,7 +1177,6 @@ mod libproc {
                 libc::sysctl(mib.as_mut_ptr(), 3, buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0)
             } != 0
             {
-                // (More processes than room: asked again.)
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) {
                     continue;
                 }
@@ -1383,7 +1207,6 @@ mod libproc {
         None
     }
 
-    /// When `pid` started, as [`process_table`] reads it.
     pub fn started_at(pid: u32) -> Option<u64> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
@@ -1393,7 +1216,6 @@ mod libproc {
         (read == size).then_some(info.pbi_start_tvsec * 1000)
     }
 
-    /// `pid`'s working directory.
     pub fn cwd(pid: u32) -> Option<PathBuf> {
         let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as c_int;
@@ -1416,7 +1238,6 @@ mod libproc {
         (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path)))
     }
 
-    /// `pid`'s command line, as the scan split ps's.
     pub fn arguments(pid: u32) -> Option<Vec<String>> {
         super::procargs(pid).and_then(|buffer| super::procargs_arguments(&buffer))
     }
@@ -1500,8 +1321,6 @@ mod tests {
             ..listener_of(1)
         };
         for args in [
-            // Rust: a test binary (unit or integration), libtest's flags,
-            // cargo and nextest themselves.
             vec!["/work/app/target/debug/deps/app-0123456789abcdef"],
             vec!["/work/app/target/debug/deps/api_tests-89ab01cd23ef4567", "--nocapture"],
             vec!["/tmp/cargo-target/aarch64-apple-darwin/release/deps/app-0123456789abcdef"],
@@ -1513,7 +1332,6 @@ mod tests {
             vec!["cargo", "t"],
             vec!["cargo", "nextest", "run"],
             vec!["/Users/me/.cargo/bin/cargo-nextest", "nextest", "run"],
-            // JavaScript.
             vec!["bun", "test"],
             vec!["/Users/me/.bun/bin/bun", "test", "--watch"],
             vec!["bun", "run", "test"],
@@ -1538,7 +1356,6 @@ mod tests {
             vec!["mocha", "test/**/*.spec.js"],
             vec!["node", "/work/app/node_modules/mocha/bin/_mocha"],
             vec!["deno", "test", "--allow-net"],
-            // Python and Go.
             vec!["pytest", "-x", "tests/"],
             vec!["/work/app/.venv/bin/pytest"],
             vec!["python3", "-m", "pytest", "-k", "fixture"],
@@ -1552,7 +1369,6 @@ mod tests {
         }
         for args in [
             vec![],
-            // Dev servers stay eligible.
             vec!["vite"],
             vec!["node", "/work/app/node_modules/vite/bin/vite.js", "--port", "5173"],
             vec!["node", "/work/app/node_modules/.bin/next", "dev"],
@@ -1571,7 +1387,6 @@ mod tests {
             vec!["/work/app/target/debug/server"],
             vec!["cargo", "run", "--bin", "server"],
             vec!["cargo", "watch", "-x", "run"],
-            // Whole words and path components, not substrings.
             vec!["node", "-e", "require('vitest')"],
             vec!["node", "/work/tests/server.js"],
             vec!["node", "/work/app/test/fixtures/server.js"],
@@ -1586,22 +1401,13 @@ mod tests {
         ] {
             assert!(!listener(&args).is_test_run(), "{args:?}");
         }
-        // An ancestor found running tests counts too.
         let fixture = Listener { args: vec!["python3".into(), "fixture.py".into()], test_run: true, ..listener_of(1) };
         assert!(fixture.is_test_run());
     }
-    /// A fixture server is the test process itself or something it started:
-    /// any ancestor running tests excludes it, up to (not including) the
-    /// agent or terminal this engine started, whose arguments may carry a
-    /// prompt that merely mentions tests.
     #[test]
     fn a_listener_under_a_test_runner_is_a_test_run() {
         let engine = std::process::id();
         let p = |parent, started_at| Process { parent, started_at };
-        // 100: an agent (its prompt in its arguments) → 101 its shell →
-        // 102 `npm test` → 103 `node fixture.js`, listening. 104: a dev
-        // server the shell started. 105: the agent's own listener.
-        // 106: a test child left running, adopted by launchd.
         let processes: HashMap<u32, Process> = [
             (100, p(engine, 1)),
             (101, p(100, 2)),
@@ -1631,7 +1437,6 @@ mod tests {
         let verdicts: Vec<_> = listeners.iter().map(|l| (l.pid, l.test_run)).collect();
         assert_eq!(verdicts, [(103, true), (104, false), (105, false), (106, false)]);
         assert!(!reads.borrow().contains(&100), "the agent is never judged");
-        // Each ancestor's command is read once in its lifetime.
         reads.borrow_mut().clear();
         origins.attribute(&mut listeners, &processes, marked, arguments);
         assert!(reads.borrow().is_empty(), "{:?}", reads.borrow());
@@ -1663,8 +1468,6 @@ mod tests {
     #[test]
     fn origin_is_the_nearest_marked_process_and_never_the_engine() {
         let engine = std::process::id();
-        // shell (agent's chat) → env-scrubbed server; an unrelated server;
-        // and a server whose ancestry reaches this engine before any marker.
         let processes: HashMap<u32, Process> = [
             (
                 100,
@@ -1723,12 +1526,10 @@ mod tests {
             !reads.borrow().contains(&engine),
             "the engine's own environment is never consulted"
         );
-        // A process's verdict is read once for its lifetime.
         let first = reads.borrow().len();
         origins.attribute(&mut listeners, &processes, &mut read, |_| None);
         assert_eq!(reads.borrow().len(), first);
         assert_eq!(listeners[0].origin.as_deref(), Some("terminal:b"));
-        // A recycled pid is a different process: read afresh.
         let mut recycled = processes.clone();
         recycled.insert(
             102,
@@ -1743,8 +1544,6 @@ mod tests {
     }
     #[test]
     fn an_agents_sign_in_is_never_probed() {
-        // A chat's engine (zeron-owned, chat:a) runs an agent's sign-in
-        // (the marker on it); the agent's callback server is its child.
         let processes: HashMap<u32, Process> = [
             (100, Process { parent: 1, started_at: 1 }),
             (101, Process { parent: 100, started_at: 2 }),
@@ -1789,16 +1588,9 @@ mod tests {
         );
         assert_eq!(listeners[0].origin.as_deref(), Some("chat:c"));
     }
-    /// A process caught mid-exec reads an empty environment. That is not
-    /// "no marker": it is read again on later scans, so the chat's server is
-    /// found once its environment reads. One that reads empty every time
-    /// (`env -i`) is settled after a few scans, still owned through the
-    /// marked process that started it.
     #[test]
     fn an_empty_environment_is_unknown_not_unmarked() {
         let p = |parent, started_at| Process { parent, started_at };
-        // 100: an agent (chat:a). 200: a server caught mid-exec on the first
-        // scan, marked once it reads. 300: the agent's `env -i` child.
         let processes: HashMap<u32, Process> =
             [(100, p(1, 1)), (200, p(1, 2)), (300, p(100, 3))].into();
         let mine: HashSet<u32> = processes.keys().copied().collect();
@@ -1817,7 +1609,6 @@ mod tests {
         let mut pids: Vec<_> = owned.pids.iter().copied().collect();
         pids.sort();
         assert_eq!(pids, [100, 300], "the one read empty is not yet known");
-        // Its listener is not attributed while unknown, nor remembered so.
         let mut listeners = vec![listener_of(200)];
         origins.attribute(&mut listeners, &processes, read, |_| None);
         assert!(!listeners[0].zeron_owned);
@@ -1828,7 +1619,6 @@ mod tests {
         assert_eq!(pids, [100, 200, 300], "found once its environment reads");
         origins.attribute(&mut listeners, &processes, read, |_| None);
         assert_eq!(listeners[0].origin.as_deref(), Some("chat:a"));
-        // `env -i`: read empty a few scans, then settled, never read again.
         for _ in 0..UNREADABLE_TRIES + 2 {
             origins.owned(processes.clone(), &mine, &accept, read);
         }
@@ -1838,18 +1628,10 @@ mod tests {
         assert!(owned.pids.contains(&300), "still owned through its agent");
         assert_eq!(reads.borrow().iter().filter(|pid| **pid == 300).count(), empty_reads);
     }
-    /// Owned = processes whose own marker is in scope, plus everything
-    /// below them; never the engine or what it starts unmarked; each
-    /// process's environment read once, an unreadable one a few times.
     #[test]
     fn owned_processes_are_the_marked_trees_in_scope() {
         let engine = std::process::id();
         let p = |parent, started_at| Process { parent, started_at };
-        // 100: an agent (chat:a) → 101 a shell → 102 a scrubbed server.
-        // 110: a server an agent of chat:a left running, adopted by launchd.
-        // 200: another engine's chat (chat:z, not hosted here) → 201.
-        // 300: the user's own server; 400: started by this engine, unmarked.
-        // 500: unreadable.
         let processes: HashMap<u32, Process> = [
             (100, p(engine, 1)),
             (101, p(100, 2)),
@@ -1880,8 +1662,6 @@ mod tests {
         pids.sort();
         assert_eq!(pids, [100, 101, 102, 110]);
         assert!(!reads.borrow().contains(&engine));
-        // The next sweep reads nothing new: every verdict is kept for the
-        // process's lifetime, and an unreadable one is retried, not forever.
         for _ in 0..UNREADABLE_TRIES + 2 {
             reads.borrow_mut().clear();
             let again = origins.owned(processes.clone(), &mine, &accept, read);
@@ -1891,14 +1671,11 @@ mod tests {
         reads.borrow_mut().clear();
         origins.owned(processes.clone(), &mine, &accept, read);
         assert!(reads.borrow().is_empty(), "gave up on the unreadable process");
-        // With the agent and its leftovers gone, nothing is owned: the scan
-        // has nothing to look for.
         let rest: HashMap<u32, Process> = processes
             .into_iter()
             .filter(|(pid, _)| ![100, 101, 102, 110].contains(pid))
             .collect();
         assert!(origins.owned(rest, &mine, &accept, read).is_empty());
-        // Other users' processes are never read.
         reads.borrow_mut().clear();
         let theirs: HashMap<u32, Process> = [(700, p(1, 10))].into();
         assert!(origins.owned(theirs, &HashSet::new(), &accept, read).is_empty());
@@ -1968,8 +1745,6 @@ mod tests {
             }
         }
         let _guard = Kill(child);
-        // `listeners()` only reports sockets; derive the scanner's start time
-        // through the same platform path it uses.
         #[cfg(target_os = "linux")]
         let started_at = {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -2012,7 +1787,6 @@ mod tests {
         );
         assert!(procargs_arguments(&[1, 0]).is_none());
     }
-    /// The kernel's answer is lsof's: this process's listener, by port.
     #[cfg(target_os = "macos")]
     #[test]
     fn libproc_finds_the_listeners_lsof_finds() {
@@ -2044,7 +1818,6 @@ mod tests {
             })
             .collect();
         theirs.sort();
-        // (Only these: other tests in this process listen meanwhile.)
         let ports: Vec<String> = [&v4, &v6, &any]
             .iter()
             .map(|l| format!(":{}", l.local_addr().unwrap().port()))
@@ -2076,9 +1849,6 @@ mod tests {
         let text = String::from_utf8_lossy(&output.stdout);
         let parts: Vec<_> = text.split_whitespace().collect();
         assert_eq!(parse_lstart(&parts[..5]), me.started_at);
-        // Every process ps lists, the table has: read before and after it,
-        // ps itself aside (bar a few that came and went in between, on a
-        // busy machine).
         let before = libproc::process_table().unwrap();
         let ps = std::process::Command::new("/bin/ps")
             .args(["-axo", "pid="])
@@ -2098,7 +1868,6 @@ mod tests {
             .count();
         assert!(missing <= 2, "{missing} of {} missing", listed.len());
     }
-    /// `cargo test -p zeron-preview --release -- --ignored scan_cost --nocapture`
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore]

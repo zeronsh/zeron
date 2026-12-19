@@ -1,5 +1,3 @@
-//! Host-side discovery for providers without a typed skills catalog. Only
-//! configured skill roots are traversed; bodies stay on the host until invoked.
 use crate::HarnessError;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -9,9 +7,6 @@ use zeron_proto::{HarnessId, invocation::Skill};
 
 const MAX_DISCOVERY_ENTRIES: usize = 4096;
 
-/// Commands and skill metadata both need the provider's advertised catalog.
-/// Share an overlapping probe, but refresh on a later open so provider account,
-/// plugin and workspace changes are not hidden behind a persistent host cache.
 #[derive(Default)]
 pub(crate) struct CommandDiscovery {
     latest:
@@ -48,7 +43,6 @@ pub(crate) async fn discover(harness: HarnessId, cwd: &Path) -> Result<Vec<Skill
         .map_err(|error| HarnessError::Protocol(error.to_string()))?
 }
 
-/// Shared Agent Skills do not establish a provider-native command identity.
 pub(crate) fn is_shared_skill(path: &str) -> bool {
     Path::new(path).ancestors().any(|dir| {
         dir.file_name().is_some_and(|name| name == "skills")
@@ -59,8 +53,6 @@ pub(crate) fn is_shared_skill(path: &str) -> bool {
     })
 }
 
-/// ACP has no standard skill catalog. Pi labels its skill commands explicitly;
-/// other agents can bind a discovered skill only to a command they advertised.
 pub(crate) fn attach_advertised_commands(
     harness: HarnessId,
     skills: &mut Vec<Skill>,
@@ -71,7 +63,8 @@ pub(crate) fn attach_advertised_commands(
         if !zeron_proto::invocation::valid_skill_command_name(&command.name) {
             continue;
         }
-        let name = if harness == HarnessId::Pi {
+        let labelled = matches!(harness, HarnessId::Pi | HarnessId::Omp);
+        let name = if labelled {
             let Some(name) = command.name.strip_prefix("skill:") else {
                 continue;
             };
@@ -80,20 +73,22 @@ pub(crate) fn attach_advertised_commands(
             command.name.as_str()
         };
         if let Some(skill) = skills.iter_mut().find(|skill| skill.name == name) {
-            // A shared skill named `compact` is not evidence that the
-            // provider's built-in /compact invokes that file. Pi's explicit
-            // skill: namespace supplies the classification other ACP catalogs lack.
-            if harness != HarnessId::Pi && is_shared_skill(&skill.path) {
+            if !labelled && is_shared_skill(&skill.path) {
                 continue;
             }
             skill.command = Some(SkillCommand {
                 name: command.name.clone(),
                 harness,
             });
-        } else if harness == HarnessId::Pi && !name.is_empty() {
+        } else if labelled && !name.is_empty() {
+            let prefix = if harness == HarnessId::Omp {
+                "omp"
+            } else {
+                "pi"
+            };
             skills.push(Skill {
                 name: name.into(),
-                path: format!("harness-skill:pi:{name}"),
+                path: format!("harness-skill:{prefix}:{name}"),
                 description: command.description.clone(),
                 enabled: true,
                 command: Some(SkillCommand {
@@ -119,13 +114,17 @@ fn project_dirs(harness: HarnessId) -> &'static [&'static str] {
         HarnessId::Hermes => &[".agents/skills"],
         HarnessId::Fx => &[".agents/skills", ".claude/skills", ".fx/skills"],
         HarnessId::Pi => &[".agents/skills", ".pi/skills"],
+        HarnessId::Omp => &[
+            ".codex/skills",
+            ".agents/skills",
+            ".claude/skills",
+            ".omp/skills",
+        ],
         HarnessId::Devin => &[".agents/skills"],
         HarnessId::Antigravity => &[".agents/skills", ".gemini/skills"],
         HarnessId::Codex => &[".agents/skills", ".codex/skills"],
         HarnessId::Muse => &[".agents/skills", ".codex/skills", ".claude/skills"],
-        HarnessId::Mock => &[],
-        // The cross-agent convention: what a registry agent loads of its own
-        // isn't known to Zeron.
+        HarnessId::Mock | HarnessId::Unrecognized(_) => &[],
         HarnessId::Registry(_) => &[".agents/skills"],
     }
 }
@@ -147,6 +146,11 @@ fn discover_at(harness: HarnessId, cwd: &Path, home: &Path) -> Result<Vec<Skill>
             std::env::var_os("PI_CODING_AGENT_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".pi/agent"))
+                .join("skills"),
+            String::new(),
+        )),
+        HarnessId::Omp => roots.push((
+            crate::omp::sessions::agent_dir_in(None, home, &|key| std::env::var_os(key))
                 .join("skills"),
             String::new(),
         )),
@@ -177,7 +181,6 @@ fn discover_at(harness: HarnessId, cwd: &Path, home: &Path) -> Result<Vec<Skill>
                 .unwrap_or_else(|| home.join(".claude"));
             roots.push((config.join("commands"), String::new()));
             roots.push((config.join("skills"), String::new()));
-            // Only installed plugin locations; never crawl caches or marketplaces.
             if let Ok(bytes) = std::fs::read(config.join("plugins/installed_plugins.json")) {
                 if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                     if let Some(plugins) = value.get("plugins").and_then(|v| v.as_object()) {
@@ -211,8 +214,6 @@ fn discover_at(harness: HarnessId, cwd: &Path, home: &Path) -> Result<Vec<Skill>
         }
         _ => {}
     }
-    // Project scope stops at the nearest worktree root; nested directories
-    // override ancestors, and project skills override global skills by name.
     let mut ancestors = Vec::new();
     for dir in cwd.ancestors() {
         ancestors.push(dir);
@@ -271,8 +272,6 @@ fn scan_root(
             }
         };
         let mut children: Vec<_> = children
-            // Charge directory entries before filtering, allocation and sorting.
-            // Failed entries also consume work; all roots share this budget.
             .take(*remaining)
             .inspect(|_| *remaining -= 1)
             .filter_map(|entry| match entry {
@@ -298,8 +297,6 @@ fn scan_root(
             {
                 continue;
             }
-            // One stale symlink or unreadable file must not discard the rest
-            // of the global and project catalog.
             let skill = match read_skill(&path) {
                 Ok(skill) => skill,
                 Err(error) => {
@@ -324,7 +321,6 @@ fn scan_root(
 
 fn read_skill(path: &Path) -> Result<Option<Skill>, HarnessError> {
     use std::io::Read;
-    // Keep regular-file symlinks working, but never open known devices/pipes.
     if !std::fs::metadata(path)?.is_file() {
         return Ok(None);
     }
@@ -333,21 +329,17 @@ fn read_skill(path: &Path) -> Result<Option<Skill>, HarnessError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // A regular file can be replaced with a FIFO after the metadata check.
         options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
-    // Bound reads even if the file grows between metadata and read.
     let mut bytes = Vec::new();
     file.take(256 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 256 * 1024 {
         return Ok(None);
     }
-    // A malformed skill must not hide every other completion. Decode only
-    // after checking the byte bound, which can end inside a UTF-8 character.
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Ok(None);
     };
@@ -476,7 +468,6 @@ mod tests {
         assert_eq!(skills.len(), MAX_DISCOVERY_ENTRIES);
         assert!(skills.iter().any(|skill| skill.name == "global"));
 
-        // Directories count too; pending nested work cannot restart the budget.
         let mut found = BTreeMap::new();
         let mut remaining = 1;
         scan_root(&repo, "", HarnessId::Pi, &mut found, &mut remaining).unwrap();
@@ -489,7 +480,6 @@ mod tests {
     fn discovery_skips_special_files_without_blocking() {
         const CHILD: &str = "ZERON_SKILL_SPECIAL_FILE_TEST";
         if std::env::var_os(CHILD).is_none() {
-            // Isolate the probe so a regression cannot strand the test runner.
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -589,6 +579,7 @@ mod tests {
             HarnessId::Hermes,
             HarnessId::Antigravity,
             HarnessId::Pi,
+            HarnessId::Omp,
         ] {
             let mut skills = vec![Skill {
                 name: "compact".into(),
@@ -604,7 +595,7 @@ mod tests {
             };
             attach_advertised_commands(harness, &mut skills, &[command("compact")]);
             assert!(skills[0].command.is_none(), "{harness:?}");
-            if harness == HarnessId::Pi {
+            if matches!(harness, HarnessId::Pi | HarnessId::Omp) {
                 attach_advertised_commands(harness, &mut skills, &[command("skill:compact")]);
                 assert_eq!(skills[0].command.as_ref().unwrap().name, "skill:compact");
             }
@@ -737,6 +728,7 @@ mod tests {
             HarnessId::Grok,
             HarnessId::Hermes,
             HarnessId::Pi,
+            HarnessId::Omp,
             HarnessId::Antigravity,
             HarnessId::Opencode,
         ] {
@@ -755,7 +747,6 @@ mod tests {
         write(&root, "valid/SKILL.md", "---\nname: valid\n---\nBody");
         let invalid = write(&root, "invalid/SKILL.md", "");
         std::fs::write(invalid, [0xff, 0xfe]).unwrap();
-        // The bounded read ends partway through this last character.
         let oversized = format!("{}é", "x".repeat(256 * 1024));
         write(&root, "oversized/SKILL.md", &oversized);
         for harness in [
@@ -766,6 +757,7 @@ mod tests {
             HarnessId::Grok,
             HarnessId::Hermes,
             HarnessId::Pi,
+            HarnessId::Omp,
             HarnessId::Antigravity,
             HarnessId::Opencode,
         ] {
@@ -801,6 +793,7 @@ mod tests {
             (HarnessId::Cursor, ".cursor"),
             (HarnessId::Grok, ".grok"),
             (HarnessId::Pi, ".pi"),
+            (HarnessId::Omp, ".omp"),
             (HarnessId::Opencode, ".opencode"),
         ] {
             let native_path = write(
@@ -810,8 +803,6 @@ mod tests {
             );
             let skills = discover_at(harness, &repo, &home).unwrap();
             let skill = skills.iter().find(|skill| skill.name == "review").unwrap();
-            // Directory traversal uses native separators; the fixture path
-            // may contain forward slashes on Windows. Compare path identity.
             assert_eq!(Path::new(&skill.path), native_path.as_path());
             assert_eq!(skill.description, "Native multiline description");
             assert!(skill.enabled, "model invocation is not user invocation");
@@ -876,8 +867,6 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         write(&home, ".agents/skills/global/SKILL.md", "Global");
         write(&repo, ".agents/skills/project/SKILL.md", "Project");
-        // Exercise both an inaccessible root and a nested directory; the
-        // provider's other roots must survive.
         for denied in [
             home.join(".cursor/skills"),
             home.join(".agents/skills/private"),
@@ -921,8 +910,6 @@ mod tests {
 
         let denied = write(&repo, ".agents/skills/denied/SKILL.md", "Private");
         std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0)).unwrap();
-        // Root can read mode-000 files; missing and cyclic links still exercise
-        // per-file I/O failures on privileged test runners.
         let denied_is_readable = std::fs::File::open(&denied).is_ok();
         let result = discover_at(HarnessId::Cursor, &repo, &home);
         std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o600)).unwrap();

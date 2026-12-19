@@ -1,4 +1,3 @@
-//! Client-owned media: host state contains signaling and canonical text only.
 use super::*;
 use tokio::sync::watch;
 use zeron_proto::voice::remote as wire;
@@ -26,7 +25,6 @@ pub(super) struct RemoteSlot {
 }
 
 impl VoiceManager {
-    /// Registers before spawning preparation, so cancel-before-prepare is terminal.
     pub(crate) fn begin_attempt(
         &self,
         request: &wire::Prepare,
@@ -147,7 +145,6 @@ impl VoiceManager {
         self.own(lease.voice)
     }
     pub(crate) fn stop_remote(&self, lease: &wire::Lease) -> Result<(), VoiceRejection> {
-        // An old authenticated lease is harmless once retired; never stop a successor.
         if self.validate_remote(lease).is_ok() {
             self.stop(&lease.voice)?;
         }
@@ -388,7 +385,6 @@ impl VoiceManager {
             bridge.abort_voice(lease.generation);
             let _ = bridge.stop().await;
             let _ = manager.finish(&lease, result.err());
-            // A terminal attempt cannot replay a successful but dead lease.
             attempt.cancel();
             let empty = doc.watch_messages().borrow().entries.is_empty();
             if !attempted.load(Ordering::Acquire) && empty {

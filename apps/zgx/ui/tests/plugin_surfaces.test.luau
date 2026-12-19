@@ -1,9 +1,3 @@
--- Plugins' pages and tabs in the main window (ui/plugin_surfaces_fixture):
--- a listed page is a row under Search that opens it over the chats, its
--- placeholder there for the plugin to fill (`.plugin-page.plugin-<id>`); a
--- tab opens in the open session's panel, once however often it's asked,
--- its placeholder there (`.plugin-tab.plugin-<id>`).
-
 local function open(): any
 	local app = mount("plugin_surfaces_fixture.luau")
 	app:resize(1200, 800)
@@ -21,7 +15,6 @@ test("a plugin's page is a row in the sidebar that opens it over the chats", fun
 	app:frames(30)
 	expect(app:has(".plugin-page.plugin-prs")).to_be(true)
 	expect(app:tree()).to_contain("Its plugin isn't on right now.")
-	-- A session again: the page goes, the chats as they were.
 	app:click('#shell-sidebar >> role:button "Fix the build"')
 	app:frames(30)
 	expect(app:has(".plugin-page.plugin-prs")).to_be(false)

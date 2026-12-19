@@ -23,8 +23,6 @@ const webhook = async (event: string, data: Record<string, unknown>) => {
   });
 };
 
-/** A member with a username: signed up through the webhook (first and last
- * name, an email), then claimed as `ada-pages` with dev auth. */
 const member = async (): Promise<PublicCard> => {
   await webhook("user.created", {
     object: "user",
@@ -48,15 +46,12 @@ const member = async (): Promise<PublicCard> => {
   return (await read.json()) as PublicCard;
 };
 
-/** The `#card` data block of a page, parsed. */
 const dataBlock = (html: string): Record<string, unknown> => {
   const m = /<script type="application\/json" id="card">(.*?)<\/script>/s.exec(html);
   if (!m) throw new Error("no data block");
   return JSON.parse(m[1]!) as Record<string, unknown>;
 };
 
-/** Nothing a page serves may name what the public card doesn't: the last
- * name, the email, the user id, a picture URL. */
 const PRIVATE = ["Lovelace", EMAIL, USER, "workoscdn", "profile_picture", "email_verified"];
 const scan = (text: string) => {
   for (const word of PRIVATE) expect(text, `found ${word}`).not.toContain(word);
@@ -104,8 +99,6 @@ describe("member card pages", () => {
     expect(before.status).toBe(404);
     expect(before.headers.get("cache-control")).toBe("public, max-age=60");
 
-    // A picture with a text chunk, as a browser might write one: served as
-    // stored (the drawing path strips chunks before storing).
     const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]);
     await env.CARD_IMAGES!.put(await imageKey(card), bytes, { httpMetadata: { contentType: "image/png" } });
     const after = await SELF.fetch("https://edge.test/@ada-pages/card.png");

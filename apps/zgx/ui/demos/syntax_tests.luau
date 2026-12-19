@@ -1,15 +1,7 @@
--- Checks of the tricky lexing (nested comments, escapes, raw strings,
--- interpolation over lines, heredocs, embedded languages, states that
--- settle), run by the Syntax highlighting page as it opens: it shows how
--- many pass and names any that fail. zgx has no Luau test runner, so the
--- page is the runner; the checks run in the app's own Luau.
-
 local Syntax = require("@ds/syntax")
 
 type Result = { passed: number, failed: { string } }
 
--- The colour (a token's last part: "keyword") of the first byte of `needle`
--- on line `at` of `lines`, highlighted in order; "text" where uncoloured.
 local function color(language: string, lines: { string }, at: number, needle: string): string
 	local h = Syntax.highlighter(language)
 	assert(h, language)
@@ -31,8 +23,6 @@ local function color(language: string, lines: { string }, at: number, needle: st
 	return "none"
 end
 
--- What the last of `lines` leaves the next, as the lexer names it (the
--- textarea gets it as a number: `Syntax.state` names a number back).
 local function leaves(language: string, lines: { string }): any
 	local h = Syntax.highlighter(language)
 	assert(h, language)
@@ -46,7 +36,6 @@ local function leaves(language: string, lines: { string }): any
 end
 
 local CASES: { { any } } = {
-	-- name, language, lines, line, needle, colour
 	{ "rust: nested block comment", "rust", { "/* a /* b */ still", "comment */ fn x() {}" }, 1, "still", "comment" },
 	{ "rust: nested comment closes", "rust", { "/* a /* b */ still", "comment */ fn x() {}" }, 2, "fn", "keyword" },
 	{ "rust: raw string keeps quotes", "rust", { [[let s = r#"a "q" \n"#; let t = 1;]] }, 1, "q", "string" },
@@ -186,7 +175,6 @@ local CASES: { { any } } = {
 	{ "markdown: odin fence", "markdown", { "```odin", "main :: proc() {}", "```" }, 2, "main", "function" },
 }
 
--- States: what a line leaves, exactly, so the engine stops re-colouring.
 local STATES: { { any } } = {
 	{ "a plain line leaves 0", "rust", { "let x = 1;" }, 0 },
 	{ "inside a nested comment", "rust", { "/* a /* b" }, "c2" },
@@ -221,7 +209,6 @@ function M.run(): Result
 		local ok, got = pcall(leaves, c[2], c[3])
 		check(c[1], ok and got == c[4], `wanted {tostring(c[4])}, got {tostring(got)}`)
 	end
-	-- A path and its language (nil: none).
 	local langs: { { path: string, language: string? } } = {
 		{ path = "src/main.rs", language = "rust" },
 		{ path = "App.tsx", language = "tsx" },
@@ -244,8 +231,6 @@ function M.run(): Result
 	check("odin has line and block comments", odin_c ~= nil and odin_c.line == "//" and odin_c.block ~= nil, tostring(odin_c))
 	check("zig display name", Syntax.name("zig") == "Zig", Syntax.name("zig"))
 	check("odin display name", Syntax.name("odin") == "Odin", Syntax.name("odin"))
-	-- Every sample's spans are well formed: numbers, in order, inside
-	-- the line, never overlapping, each a token.
 	local samples = require("@demos/syntax_samples")
 	for _, l in Syntax.languages() do
 		local h = Syntax.highlighter(l.id)
@@ -281,7 +266,6 @@ function M.run(): Result
 			check(`{l.id} sample spans`, bad == nil, bad or "")
 		end
 	end
-	-- Lines give back the text, run for run.
 	local text = "fn a() {}\n\n/* b */ let c = \"d\";"
 	local joined = {}
 	for _, line in Syntax.lines(text, "rust") do

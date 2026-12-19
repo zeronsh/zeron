@@ -1,9 +1,3 @@
-// Cross-language compat gate: a snapshot written by the Rust `zeron-doc` crate must load in
-// loro-crdt JS and materialize the same tail shape the edge serves.
-//
-// Usage: node scripts/compat-check.mjs <snapshot-path>
-// (Generate the snapshot with: cargo run -p zeron-doc --example gen_fixture -- /tmp/fixture.loro)
-
 import { readFileSync } from "node:fs";
 import { LoroDoc } from "loro-crdt";
 
@@ -64,8 +58,6 @@ check("one command", commands.length === 1);
 check("command outcome applied", commands[0]?.status === "applied", JSON.stringify(commands[0]));
 check("command payload kind", commands[0]?.payload?.kind === "steer", JSON.stringify(commands[0]?.payload));
 
-// Tail materialization through the edge's own vendored code path (plain JSON walk equivalent):
-// replicate materializeTail's join+slice here to keep this script dependency-light.
 const joined = messages.filter((m) => !m.continuationOf);
 check("tail joins cleanly", joined.length === 2);
 

@@ -39,7 +39,7 @@ async fn independent_streams_large_bodies_half_close_and_cancellation() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let active = Arc::new(AtomicUsize::new(0));
         let stop = CancellationToken::new();
-        let mux = mux::local(Arc::new(Echo(active.clone())), stop.clone());
+        let mux = mux::local(Arc::new(Echo(active.clone())), stop.clone()).unwrap();
         assert!(mux.open("unknown", false).await.is_err());
         let blocked = mux.open("echo", false).await.unwrap();
         let (blocked_read, mut blocked_write) = tokio::io::split(blocked);

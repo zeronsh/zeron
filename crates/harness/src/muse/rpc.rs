@@ -1,12 +1,3 @@
-//! MSP framing: newline-delimited JSON-RPC 2.0 on the host's stdio.
-//!
-//! Requests carry integer ids the client mints; every state-changing method
-//! is a COMMAND whose params also carry a client-minted UUIDv7 `commandId`
-//! (the server's idempotency handle — it never mints one itself, and a
-//! fresh turn's id IS its `turn/start` command id). Queries (`initialize`,
-//! `model/list`) carry no `commandId`. The host also sends requests of its
-//! own (`approval/request`, `userInput/request`), answered on the same
-//! stream.
 use crate::HarnessError;
 use serde_json::{Value, json};
 use std::sync::{
@@ -19,10 +10,8 @@ use tokio::{
     task::JoinHandle,
 };
 
-/// The host's own inbound frame limit (10 MiB).
 const MAX_FRAME: usize = 10 * 1024 * 1024;
 
-/// Methods that are queries, not commands: no `commandId`.
 const QUERIES: &[&str] = &["initialize", "model/list", "session/read"];
 
 #[derive(Clone)]
@@ -38,9 +27,6 @@ impl Client {
             .map_err(|_| HarnessError::Protocol("Muse stdin closed".into()))
     }
 
-    /// Send `method`; commands get a fresh `commandId` unless `params`
-    /// already carry one (a turn's id is chosen before it is sent). Returns
-    /// the JSON-RPC id the response will answer.
     pub fn request(&self, method: &str, mut params: Value) -> Result<u64, HarnessError> {
         if !QUERIES.contains(&method) && params.get("commandId").is_none() {
             params["commandId"] = json!(command_id());
@@ -54,7 +40,6 @@ impl Client {
         self.send(json!({"jsonrpc":"2.0","method":method}))
     }
 
-    /// Answer a host request.
     pub fn reply(&self, id: Value, result: Value) -> Result<(), HarnessError> {
         self.send(json!({"jsonrpc":"2.0","id":id,"result":result}))
     }
@@ -72,8 +57,6 @@ impl Client {
     }
 }
 
-/// A UUIDv7: the 48-bit Unix-millisecond timestamp, version 7, then random
-/// bits — the form MSP requires for every `commandId` and session id.
 pub(super) fn command_id() -> String {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -86,16 +69,12 @@ pub(super) fn command_id() -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
-/// One decoded inbound frame.
 #[derive(Debug)]
 pub(super) enum Inbound {
-    /// A response to one of our requests.
     Response {
         id: u64,
         result: Result<Value, Failure>,
     },
-    /// The host asking us something (`approval/request`, …). What it asks
-    /// also arrives as a notification, which is where the run acts on it.
     Request {
         id: Value,
         method: String,
@@ -106,7 +85,6 @@ pub(super) enum Inbound {
     },
 }
 
-/// A server-authored MSP error: its `data.kind` is the machine-readable cause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Failure {
     pub kind: String,
@@ -155,7 +133,6 @@ impl Transport {
             let mut reader = BufReader::new(output);
             let mut bytes = Vec::new();
             loop {
-                // fill_buf bounds allocation before a noisy peer sends LF.
                 let chunk = match reader.fill_buf().await {
                     Ok([]) => {
                         let _ = tx
@@ -187,8 +164,6 @@ impl Transport {
                     continue;
                 }
                 if !bytes.iter().all(u8::is_ascii_whitespace) {
-                    // A stray non-UTF-8 byte (raw tool output echoed into a
-                    // frame) costs that character, never the session.
                     let frame = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes))
                         .map_err(|e| HarnessError::Protocol(format!("Invalid Muse JSON: {e}")))
                         .and_then(decode);

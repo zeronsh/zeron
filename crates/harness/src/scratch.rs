@@ -1,42 +1,20 @@
-//! A private temp root for one managed adapter run.
-//!
-//! Archive-installed adapters ship as PyInstaller one-file bundles. The bundle
-//! bootloader unpacks its payload (the Antigravity adapter unpacks ~1 GB) into
-//! a fresh `_MEI<random>` directory under the child's temp root on every
-//! launch, and removes that directory only when the bootloader process exits
-//! normally. Adapters are reaped through `TerminateJobObject`, which skips that
-//! path entirely, so the unpack directory outlives the run and accumulates on
-//! disk — one gigabyte per Antigravity session.
-//!
-//! Pointing the child's temp variables at a directory this process owns moves
-//! the payload somewhere it can delete itself once the job is gone. Removal is
-//! retried briefly: the guard drops after the job is terminated, but the killed
-//! processes may still be closing handles on the way out.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Temp variables the child reads to pick its unpack location. `TMPDIR` is the
-/// Unix name PyInstaller honors; `TEMP`/`TMP` are the Windows pair.
 const TEMP_VARS: [&str; 3] = ["TEMP", "TMP", "TMPDIR"];
 
-/// How long to keep retrying a removal the child is still holding open.
 const REMOVAL_ATTEMPTS: u32 = 10;
 const REMOVAL_BACKOFF: Duration = Duration::from_millis(50);
 
 static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
-/// Owns one child's temp root and removes it on drop.
 #[derive(Debug)]
 pub(crate) struct ScratchDir {
     path: PathBuf,
 }
 
 impl ScratchDir {
-    /// Create a uniquely named temp root for a single child process. The label
-    /// only aids debugging; the pid and a process-local counter keep concurrent
-    /// runs of the same adapter apart.
     pub(crate) fn new(label: &str) -> std::io::Result<Self> {
         let label: String = label
             .chars()
@@ -66,7 +44,6 @@ impl ScratchDir {
         &self.path
     }
 
-    /// Route the child's temp files into this directory.
     pub(crate) fn apply(&self, command: &mut crate::process::Command) {
         for key in TEMP_VARS {
             command.env(key, self.path());
@@ -79,7 +56,6 @@ impl Drop for ScratchDir {
         for attempt in 1..=REMOVAL_ATTEMPTS {
             match std::fs::remove_dir_all(&self.path) {
                 Ok(()) => return,
-                // Already gone: nothing to clean up and nothing to report.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
                 Err(error) => {
                     if attempt == REMOVAL_ATTEMPTS {
@@ -101,8 +77,6 @@ impl Drop for ScratchDir {
 mod tests {
     use super::*;
 
-    /// The guard's real job: a terminated adapter leaves its `_MEI*` unpack
-    /// directory behind, and the whole tree must go when the guard drops.
     #[test]
     fn drop_removes_the_unpack_tree_a_killed_child_leaves_behind() {
         let root = {
@@ -124,8 +98,6 @@ mod tests {
         assert!(first.path().is_dir() && second.path().is_dir());
     }
 
-    /// `apply` is the half that decides *where* the child unpacks. Read the
-    /// environment the command would hand the child instead of trusting it.
     #[test]
     fn apply_points_every_temp_variable_at_the_scratch_dir() {
         let dir = ScratchDir::new("unit").unwrap();

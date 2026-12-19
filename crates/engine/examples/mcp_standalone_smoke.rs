@@ -1,7 +1,3 @@
-//! Isolated MCP stdio instance for manual discovery/create/converse smoke tests.
-//! Run with `cargo run -p zeron-engine --example mcp_standalone_smoke`.
-//! Uses a temporary profile and scripted harness, never the user's workspace.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -43,7 +39,6 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A scripted, installed Codex adapter: the production catalog excludes Mock.
 struct SmokeHarness;
 
 #[async_trait]

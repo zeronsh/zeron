@@ -1,15 +1,3 @@
-/**
- * Devin sign-ins (`devin`): the `credentials.toml` Devin's own browser
- * sign-in writes, uploaded as a table. It holds a long-lived key
- * (`windsurf_api_key`; `devin_api_key` in older CLIs) and the servers that key
- * belongs to. There is no refresh token and nothing to refresh.
- *
- * Only string fields are kept (the file holds nothing else), bounded in
- * number and size, and every url must be an `https` Devin / Windsurf /
- * Codeium host: a grant hands them to a machine, which sends the key there.
- * The key goes out as the grant's token; every other field rides
- * `settings`, for the machine to write the file back as it was.
- */
 import { keyId } from "../crypto";
 import { utf8 } from "../encoding";
 import { keyLabel } from "./keys";
@@ -17,7 +5,6 @@ import { HOUR_MS, isObject, type ParseResult, type ProviderAdapter } from "./typ
 
 export interface DevinSecret {
   readonly key: string;
-  /** Every other string field of `credentials.toml`, as written. */
   readonly fields: Readonly<Record<string, string>>;
 }
 
@@ -26,7 +13,6 @@ const KEY_RE = /^[\x21-\x7e]{8,1024}$/;
 const FIELD_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_FIELDS = 32;
 const MAX_VALUE = 2048;
-/** Where Devin's servers live (a field named `*_url` must point at one). */
 export const DEVIN_DOMAINS = ["devin.ai", "windsurf.com", "codeium.com"] as const;
 
 export const isDevinUrl = (value: string): boolean => {

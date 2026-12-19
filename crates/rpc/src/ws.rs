@@ -1,5 +1,3 @@
-//! The socket <-> string-channel pump both ends of the local RPC WebSocket run.
-
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -9,15 +7,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
 
-/// Largest single frame we write. tungstenite refuses any *frame* over 16 MiB
-/// by default, and one watch reply carries a whole transcript — a long chat's
-/// is past that, and the peer dropping the socket on it then repeats on every
-/// reconnect. Fragmenting keeps every frame small, so even a peer built
-/// before this still reassembles the message (up to its 64 MiB message cap).
 const FRAGMENT_BYTES: usize = 1 << 20;
 
-/// Largest message (and, from older peers that don't fragment, frame) we
-/// accept. Local IPC behind the bearer token: the cap only stops runaways.
 const MAX_MESSAGE_BYTES: usize = 512 << 20;
 
 pub(crate) fn config() -> WebSocketConfig {
@@ -28,8 +19,6 @@ pub(crate) fn config() -> WebSocketConfig {
     }
 }
 
-/// Shuttle frames between `ws` and the string channels until either side
-/// closes. Returns why the socket went away when it wasn't a clean close.
 pub(crate) async fn pump<S>(
     ws: WebSocketStream<S>,
     mut out: mpsc::Receiver<String>,
@@ -60,7 +49,7 @@ where
                 }
                 Some(Ok(WsMessage::Close(_))) | None => return None,
                 Some(Err(error)) => return Some(format!("reading the socket failed: {error}")),
-                Some(Ok(_)) => {} // ping/pong/binary — ignored
+                Some(Ok(_)) => {}
             },
         }
     }
@@ -76,8 +65,6 @@ where
     if text.len() <= FRAGMENT_BYTES {
         return sink.send(WsMessage::Text(text)).await;
     }
-    // A text message may split mid-codepoint: the receiver validates UTF-8
-    // over the reassembled message, not per fragment.
     let bytes = text.into_bytes();
     let mut chunks = bytes.chunks(FRAGMENT_BYTES).peekable();
     let mut opcode = OpCode::Data(Data::Text);

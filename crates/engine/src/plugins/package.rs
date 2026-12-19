@@ -1,14 +1,3 @@
-//! Signed packages: one JSON file carrying a signed manifest and the files
-//! it covers, `{format, manifest, files: {rel: base64}}`. Plugins
-//! (`.zeron-plugin`, the plugin domain) and templates (`.zeron-template`,
-//! the template domain) share it. Each kind brings its format, its signing
-//! prefix, which paths it keeps, and its words for a refusal.
-//!
-//! Reading a package checks everything before anything is written: the
-//! format, every path, the sizes, and the signature over every file's
-//! sha256. What's done after (setting files aside, installing) is the
-//! kind's own, on what was verified.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -19,23 +8,17 @@ use serde_json::{Value, json};
 use super::files::{MAX_BYTES, MAX_FILES};
 use super::signing::{self, FileHashes, SigCheck};
 
-/// A package's largest size on disk: its files' limit, as base64, and room.
 pub const MAX_PACKAGE_BYTES: u64 = MAX_BYTES * 4 / 3 + 1024 * 1024;
 
-/// What a kind says when it refuses a package.
 pub struct Words {
     pub not_a_package: &'static str,
     pub unsigned: &'static str,
     pub tampered: &'static str,
     pub bad_signature: &'static str,
     pub too_big: &'static str,
-    /// Of a file it won't write (`{rel}` in it is the file's name).
     pub bad_file: &'static str,
 }
 
-/// A package, read and verified: its signed manifest, the key that signed
-/// it, every file it carries, and the package as read with its sha256 (what
-/// you're shown is what's installed).
 #[derive(Debug, Clone)]
 pub struct Verified {
     pub manifest: Value,
@@ -45,7 +28,6 @@ pub struct Verified {
     pub hash: String,
 }
 
-/// `manifest` (signed over `files`' hashes) and `files` as a package.
 pub fn pack(format: &str, manifest: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, String> {
     let package = json!({
         "format": format,
@@ -55,7 +37,6 @@ pub fn pack(format: &str, manifest: &Value, files: &BTreeMap<String, Vec<u8>>) -
     serde_json::to_vec(&package).map_err(|e| format!("Couldn't write it: {e}"))
 }
 
-/// The bytes of the package file at `path`, if it's one and not too big.
 pub fn read(path: &Path, words: &Words) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|_| "That file can't be found.".to_string())?;
     if !meta.is_file() {
@@ -67,8 +48,6 @@ pub fn read(path: &Path, words: &Words) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("Couldn't read it: {e}"))
 }
 
-/// The package `raw`, of `format`, signed in `prefix`'s domain, its paths
-/// each kept by `keep_path`: verified, or why not.
 pub fn parse(raw: Vec<u8>, format: &str, prefix: &str, keep_path: impl Fn(&str) -> bool, words: &Words) -> Result<Verified, String> {
     if raw.len() as u64 > MAX_PACKAGE_BYTES {
         return Err(words.too_big.into());
@@ -112,15 +91,10 @@ pub fn parse(raw: Vec<u8>, format: &str, prefix: &str, keep_path: impl Fn(&str) 
     Ok(Verified { manifest, key, files: decoded, raw, hash })
 }
 
-/// Each file's sha256, as a signature covers them.
 pub fn hashes(files: &BTreeMap<String, Vec<u8>>) -> FileHashes {
     files.iter().map(|(rel, bytes)| (rel.clone(), signing::sha256_hex(bytes))).collect()
 }
 
-/// A plain relative path: `/`-separated parts, none empty, `.` or `..`, and
-/// none starting with a dot (dot entries are never part of what's signed);
-/// and one that stays in its folder on every system (no `C:`, device
-/// names or trailing dots: crates/plugin-guard's `path`).
 pub fn plain_path(rel: &str) -> bool {
     zeron_plugin_guard::path::is_safe(rel) && rel.split('/').all(|part| !part.starts_with('.'))
 }
@@ -152,7 +126,6 @@ mod tests {
         let (raw, key) = signed();
         let v = parse(raw.clone(), "zeron-plugin:v1", PAYLOAD_PREFIX, plain_path, &WORDS).unwrap();
         assert_eq!((v.key, v.files.len(), v.hash), (key, 1, signing::sha256_hex(&raw)));
-        // Another kind's format, a file changed, a path outside, unsigned.
         assert_eq!(parse(raw.clone(), "zeron-template:v1", PAYLOAD_PREFIX, plain_path, &WORDS).unwrap_err(), "not a package");
         let mut value: Value = serde_json::from_slice(&raw).unwrap();
         value["files"]["init.luau"] = json!(B64.encode(b"return 2"));
@@ -165,10 +138,6 @@ mod tests {
         assert_eq!(parse(serde_json::to_vec(&value).unwrap(), "zeron-plugin:v1", PAYLOAD_PREFIX, plain_path, &WORDS).unwrap_err(), "unsigned");
     }
 
-    /// R9: a signed package naming a drive-relative path (`D:x.cmd`, or
-    /// `C:../…/Startup/x.cmd`), a device name or a trailing dot is refused
-    /// before anything is written: on Windows each would land outside the
-    /// staging folder.
     #[test]
     fn a_package_path_that_escapes_on_windows_is_refused() {
         let (key, _) = SigningKey::generate().unwrap();

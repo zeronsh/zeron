@@ -1,20 +1,3 @@
-//! An engine served before its profile is open. Identity (`EngineInfo`) and
-//! the auth surface answer at once; every other call waits until the profile
-//! assembles — immediately for local, development and already-resolved
-//! synced profiles, after the viewport finishes organization onboarding for a
-//! captured synced session that doesn't have one yet. Existing subscriptions
-//! attach to the assembled service without reconnecting.
-//!
-//! While the account still has setup to finish (signed in, no organization
-//! chosen: [`DeferredState::Onboarding`]), plugin and template calls answer
-//! at once with `setup_incomplete` (`RpcError::Capability`), the app's cue
-//! to say "Finish setting up your account", instead of hanging until setup
-//! ends. Every other call waits exactly as before (the GPUI app's onboarding
-//! relies on it).
-//!
-//! Both owners of a desktop engine use it: the app's background engine
-//! ([`crate::Engine::run_managed`]) and the app's in-process fallback.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,20 +9,14 @@ use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
 use crate::rpc::AuthRpc;
 use crate::{Auth, Engine, EngineConfig, EngineProfile, EngineRuntime, InstanceLock};
 
-/// Where assembly stands.
 #[derive(Clone, Debug)]
 pub enum DeferredState {
-    /// Signed in, but the account's setup isn't finished (no organization
-    /// chosen): assembly hasn't started and may not for a long while.
     Onboarding,
-    /// Assembling (or about to): data calls wait, briefly.
     Waiting,
     Ready,
     Failed(String),
 }
 
-/// Serves engine identity and AuthRpc immediately, then holds data calls only
-/// until the runtime assembles.
 struct DeferredEngineRpc {
     auth: AuthRpc,
     engine_info: EngineInfo,
@@ -85,11 +62,8 @@ impl RpcService for DeferredEngineRpc {
     }
 }
 
-/// What a call that needs the workspace answers while the account's setup
-/// isn't finished: the app says "Finish setting up your account".
 pub const SETUP_INCOMPLETE: &str = "setup_incomplete";
 
-/// Wait for assembly's outcome.
 pub async fn wait(state: &mut watch::Receiver<DeferredState>) -> Result<(), String> {
     loop {
         let current = { state.borrow().clone() };
@@ -105,18 +79,12 @@ pub async fn wait(state: &mut watch::Receiver<DeferredState>) -> Result<(), Stri
     }
 }
 
-/// A desktop engine between "identity known" and "profile open".
 pub struct DeferredEngine {
-    /// The service to serve — over the in-memory transport, the IPC port, or
-    /// both. Identity and auth now; everything else once assembled.
     pub service: Arc<dyn RpcService>,
     pub engine_info: EngineInfo,
     pub auth: Auth,
     pub workspace_scope: WorkspaceScope,
-    /// The profile was known at startup: no onboarding stands between
-    /// startup and assembly.
     pub profile_is_resolved: bool,
-    /// The assembled runtime, once there is one.
     pub runtime: Arc<Mutex<Option<EngineRuntime>>>,
     pub refresh_task: JoinHandle<()>,
     state_tx: Option<watch::Sender<DeferredState>>,
@@ -126,7 +94,6 @@ pub struct DeferredEngine {
 }
 
 impl DeferredEngine {
-    /// Resolve auth and identity (no stores opened yet).
     pub async fn prepare(config: &EngineConfig) -> anyhow::Result<Self> {
         let auth = Engine::build_auth(config).await;
         let workspace_scope = Engine::initial_workspace_scope(&auth);
@@ -161,16 +128,10 @@ impl DeferredEngine {
         })
     }
 
-    /// Watch assembly's outcome.
     pub fn state(&self) -> watch::Receiver<DeferredState> {
         self.state.clone()
     }
 
-    /// Assemble in the background: first waiting for sign-in to pick an
-    /// organization when the captured session has none. `served_ipc_port` is
-    /// the port this process actually serves (agents' injected MCP server
-    /// dials it); `on_ready` runs once the runtime is open, before data
-    /// calls are released. Call once.
     pub fn spawn_boot(
         &mut self,
         config: EngineConfig,
@@ -187,11 +148,7 @@ impl DeferredEngine {
         let workspace_scope = self.workspace_scope;
         let runtime_slot = self.runtime.clone();
         let assembled = self.assembled.clone();
-        // Agents' MCP servers get the scoped token, never the app's.
         let ipc_token_file = zeron_rpc::ipc_auth::agent_token_path(&config.data_dir);
-        // The instance lock rides into the boot task and is consumed by
-        // assembly — held through sign-in onboarding too, because this
-        // process owns the data dir from the moment it decided to host it.
         tokio::spawn(async move {
             let profile = match initial_profile {
                 Some(profile) => profile,
@@ -207,7 +164,6 @@ impl DeferredEngine {
                     }
                     match Engine::resolve_profile(&config, &auth, workspace_scope) {
                         Ok(Some(profile)) => {
-                            // Set up: assembling now, so calls wait for it.
                             state_tx.send_replace(DeferredState::Waiting);
                             profile
                         }
@@ -229,16 +185,12 @@ impl DeferredEngine {
                 Ok(runtime) => {
                     let service: Arc<dyn RpcService> = runtime.core().rpc_service();
                     if let Some(port) = served_ipc_port {
-                        // (Its bearer first: a run revived on boot waits
-                        // on the port, then reads both.)
                         runtime.core().sessions.set_ipc_token_file(ipc_token_file);
-                        // Agents' Zeron tools come from this engine itself.
                         if let Err(err) = runtime.core().sessions.serve_mcp_endpoint(service.clone()).await {
                             tracing::warn!(error = %err, "agent MCP endpoint not served; agents get `zeron mcp`");
                         }
                         runtime.core().sessions.set_ipc_port(port);
                     } else {
-                        // None is coming: a revived run needn't wait for one.
                         runtime.core().sessions.set_no_ipc_port();
                     }
                     on_ready(&runtime);
@@ -283,9 +235,6 @@ mod tests {
         (dir, rpc)
     }
 
-    /// The staging pass: signed in with no organization chosen, plugin and
-    /// template calls answer at once with `setup_incomplete` instead of
-    /// hanging until setup finishes; every other call waits as it always did.
     #[tokio::test]
     async fn calls_answer_setup_incomplete_while_the_account_is_being_set_up() {
         let (state_tx, state) = watch::channel(DeferredState::Onboarding);
@@ -308,18 +257,15 @@ mod tests {
                 answered.err()
             );
         }
-        // Identity still answers; everything else waits, unanswered, as before.
         assert!(rpc.handle(methods::ENGINE_INFO, serde_json::json!({})).await.is_ok());
         for method in [methods::WATCH_CHATS, methods::LIST_HARNESSES, methods::MUTATE, methods::QUEUE_MESSAGE] {
             let waiting = tokio::time::timeout(Duration::from_millis(100), rpc.handle(method, serde_json::json!({}))).await;
             assert!(waiting.is_err(), "{method} waits for the workspace");
         }
 
-        // Set up and assembling: calls wait (briefly) for it, as before.
         state_tx.send_replace(DeferredState::Waiting);
         let waiting = tokio::time::timeout(Duration::from_millis(100), rpc.handle(methods::LIST_PLUGINS, serde_json::json!({}))).await;
         assert!(waiting.is_err(), "assembling: waits rather than refusing");
-        // And a failed assembly still answers its reason.
         state_tx.send_replace(DeferredState::Failed("boom".into()));
         let failed = rpc.handle(methods::LIST_PLUGINS, serde_json::json!({})).await;
         assert!(matches!(failed, Err(RpcError::Failed(m)) if m == "boom"));

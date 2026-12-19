@@ -19,11 +19,6 @@ import sh.zeron.android.core.AppModel
 import sh.zeron.android.core.CloudStore
 import sh.zeron.android.design.ZIcons
 
-/**
- * Settings → Cloud (iOS `CloudSettingsViewController`): GitHub and the
- * repositories Cloud sessions can open, the agents' Cloud logins, and the
- * plan and credits that keep its machines running.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun CloudSettingsScreen(
@@ -70,7 +65,6 @@ fun CloudSettingsScreen(
         }
         cloud.problem?.let { problem -> item("problem") { ProblemCard(problem, onBilling = onOpenBilling) } }
 
-        // GitHub: the account Cloud clones and pushes as.
         cloudSection("GitHub", footer = "Cloud agents clone and push to the repositories the Zeron GitHub App is installed on.") {
             Box {
                 CloudRow(
@@ -94,7 +88,6 @@ fun CloudSettingsScreen(
             }
         }
 
-        // Repositories Cloud reaches (the GitHub App's installs).
         if (cloud.githubConnected) {
             val repos = cloud.repos.orEmpty().sortedByDescending { it.pushedAtMs }
             val shown = repos.take(8)
@@ -133,7 +126,6 @@ fun CloudSettingsScreen(
             }
         }
 
-        // The agents Cloud runs, and the login each uses there.
         cloudSection("Agents", footer = "Cloud runs these agents on your own subscriptions or API keys.") {
             CloudStore.agents.forEachIndexed { i, agent ->
                 val active = cloud.activeAccount(agent)
@@ -164,7 +156,6 @@ fun CloudSettingsScreen(
             }
         }
 
-        // Plan and credits (the machines run on them).
         cloudSection("Billing") {
             val billing = cloud.billing
             val plan = billing?.plan?.let { "${it.name} plan" }

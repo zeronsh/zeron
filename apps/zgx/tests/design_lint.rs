@@ -1,12 +1,3 @@
-//! The design lint finds nothing: no hard-coded colour, spacing, radius,
-//! type size or shadow anywhere the app builds (README, "The design
-//! system's rules", 4).
-//!
-//! The lint runs as nodes are built (`ui.theme.strict("warn")`), so it sees
-//! only what mounts. This mounts the gallery and opens every page of it,
-//! the main window, and setup at each of its steps, every host action a
-//! stub, and gathers what `ScriptHost::warnings()` kept.
-
 use std::{collections::BTreeSet, path::PathBuf};
 
 use zgx_script::{ScriptHost, Value, testing::TestApp};
@@ -17,10 +8,6 @@ fn ui_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
 }
 
-/// Every host action the scripts name (`ui.call("…")`, `ui.invoke("…")`,
-/// or through a wrapper's `call("…")`), read from them, so a new one needs
-/// no list kept here. Each is stubbed both ways (calls and invokes are kept
-/// apart, so one name can be both).
 fn actions() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut dirs = vec![ui_dir()];
@@ -47,17 +34,14 @@ fn actions() -> BTreeSet<String> {
             }
         }
     }
-    // The host's own window actions, which scripts reach in other ways.
     for name in ["appearance", "close", "interactive", "prepare", "reveal", "done"] {
         names.insert(name.to_owned());
     }
     names
 }
 
-/// What the stubs answer where nothing won't do (a list the script walks).
 const ANSWERS: &[(&str, &str)] = &[("account.orgs", "[]"), ("account.onboarding", "[]")];
 
-/// `entry` mounted headless, every action a stub answering nothing.
 fn mount(entry: &str, shared: &[(&'static str, &'static str)]) -> TestApp {
     let entry = entry.to_owned();
     let shared = shared.to_vec();
@@ -83,26 +67,21 @@ fn mount(entry: &str, shared: &[(&'static str, &'static str)]) -> TestApp {
     })
 }
 
-/// The window made `w` by `h` points, as a person's would be: an action
-/// acts where a person would, so a target off the window does nothing.
 fn resize(app: &TestApp, w: f32, h: f32) {
     app.ui.scene.borrow_mut().resize(w, h);
     app.frames(2);
 }
 
-/// The design lint's findings so far, a line each.
 fn findings(app: &TestApp) -> Vec<String> {
     app.host.warnings().into_iter().filter(|w| w.contains("design lint")).collect()
 }
 
-/// The gallery's pages, by their names in its sidebar.
 fn gallery_pages(app: &mut TestApp) -> Vec<String> {
     let tree = app.tree();
     let mut names = Vec::new();
     let mut in_nav = false;
     for line in tree.lines() {
         let depth = line.len() - line.trim_start().len();
-        // Its sidebar: the first scroll under the root, a button a page.
         if !in_nav && line.trim_start().contains(" scroll ") && depth <= 4 {
             in_nav = true;
             continue;
@@ -123,7 +102,6 @@ fn gallery_pages(app: &mut TestApp) -> Vec<String> {
     names
 }
 
-/// The options of the radio group named `group`, as the tree shows them.
 fn radios(app: &mut TestApp, group: &str) -> Vec<String> {
     let tree = app.tree();
     let mut out = Vec::new();
@@ -152,9 +130,7 @@ fn radios(app: &mut TestApp, group: &str) -> Vec<String> {
 fn nothing_hard_codes_a_style() {
     let mut all: BTreeSet<String> = BTreeSet::new();
 
-    // The gallery: every page opened.
     let mut gallery = mount("gallery.luau", &[]);
-    // Tall enough for every page's name in its sidebar to be on the window.
     resize(&gallery, 1400., 2800.);
     gallery.frames(30);
     let pages = gallery_pages(&mut gallery);
@@ -163,12 +139,9 @@ fn nothing_hard_codes_a_style() {
         gallery.click(&format!("role:button \"{page}\"[1]"));
         gallery.frames(20);
         assert!(gallery.error().is_none(), "the gallery's {page} page failed: {:?}", gallery.error());
-        // (`ZERON_ZGX_TEST_DUMP=1`: each page's laid-out tree, to compare
-        // two copies of the scripts.)
         if std::env::var_os("ZERON_ZGX_TEST_DUMP").is_some() {
             eprintln!("PAGE {page}\n{}", gallery.tree());
         }
-        // An example's states (its "State" switch), each shown in turn.
         for state in radios(&mut gallery, "State") {
             gallery.click(&format!("role:radiogroup \"State\" >> role:radio \"{state}\""));
             gallery.frames(10);
@@ -176,7 +149,6 @@ fn nothing_hard_codes_a_style() {
     }
     all.extend(findings(&gallery));
 
-    // The main window, and setup at each of its steps.
     let main = mount("app.luau", &[("window", "main")]);
     resize(&main, 1280., 800.);
     main.frames(60);

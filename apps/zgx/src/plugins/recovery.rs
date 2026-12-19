@@ -12,29 +12,99 @@
 //!
 //! Each failure is told once (`Failures::fail` answers whether it's new).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use zgx_script::Plugin;
 
+/// Normalize a path string for exact entry-path comparison across macOS
+/// `/private` aliases and Windows verbatim (`\\?\`) / separator differences.
+fn normalized_entry_key(path: &str) -> String {
+    let slashes = path.replace('\\', "/");
+    let unprefixed = if let Some(unc) = slashes.strip_prefix("//?/UNC/") {
+        format!("//{unc}")
+    } else if let Some(rest) = slashes.strip_prefix("//?/") {
+        rest.to_owned()
+    } else {
+        slashes
+    };
+    let unpriv = unprefixed.strip_prefix("/private").unwrap_or(&unprefixed);
+    if cfg!(windows) {
+        unpriv.to_ascii_lowercase()
+    } else {
+        unpriv.to_owned()
+    }
+}
+
+pub fn same_entry_path(a: &Path, b: &Path) -> bool {
+    normalized_entry_key(&a.to_string_lossy()) == normalized_entry_key(&b.to_string_lossy())
+}
+
+/// Match a direct file-open error line emitted by zgx-script's loader
+/// (`<exact plugin.entry>: <OS error>`), returning `(plugin_id, entry_path)`.
+/// Matches ONLY at column 0 against a loaded plugin's exact entry path so one
+/// plugin can never frame another by mentioning its path inside an error
+/// message (R26).
+fn direct_entry_match(line: &str, plugins: &[Plugin]) -> Option<(String, PathBuf)> {
+    let line_norm = normalized_entry_key(line);
+    for plugin in plugins {
+        let entry_norm = normalized_entry_key(&plugin.entry.to_string_lossy());
+        if !entry_norm.is_empty()
+            && line_norm
+                .strip_prefix(&entry_norm)
+                .is_some_and(|rest| rest.starts_with(": "))
+        {
+            return Some((plugin.name.clone(), plugin.entry.clone()));
+        }
+    }
+    None
+}
+
+/// All plugins blamed by a contiguous leading block of direct loader
+/// entry-open diagnostics (`<entry>: <os error>`, possibly multiline when
+/// several plugins failed to open in the same load pass, e.g. localized
+/// Windows `os error 3` after an engine restart).
+///
+/// Stops at the first non-matching line so a mixed report containing a VM or
+/// app runtime error whose body/traceback happens to mention another plugin's
+/// entry path can never withdraw an unrelated plugin (R26).
+pub fn missing_entry_failures(error: &str, plugins: &[Plugin]) -> Vec<(String, PathBuf)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in error.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Some((id, entry)) = direct_entry_match(line, plugins) else {
+            break;
+        };
+        if seen.insert(id.clone()) {
+            out.push((id, entry));
+        }
+    }
+    out
+}
+
 /// The plugin `error` is on, of those loaded, if any: the VM it names
-/// first (a plugin's own), else the file it's at, exactly (a module a
+/// first (a plugin's own), else a direct loader entry-open failure
+/// (`<plugin.entry>: <os error>`), else the file it's at, exactly (a module a
 /// plugin replaced, run as the app's), never words anywhere in it (one
 /// plugin's message naming another's snapshot once had that one withdrawn).
 pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
-    // Its own VM's error: named for it, first thing.
     if let Some(plugin) = plugins.iter().find(|p| error.starts_with(&format!("{}: ", p.name))) {
         return Some(plugin.name.clone());
     }
+    // Direct entry-open error from zgx-script (no VM prefix, no `:line:`).
+    if let Some(first) = error.lines().map(str::trim).find(|l| !l.is_empty())
+        && let Some((id, _)) = direct_entry_match(first, plugins)
+    {
+        return Some(id);
+    }
     // A file of its snapshot, run as the app's: where the error is.
-    let at = std::path::Path::new(located(error)?);
+    let at = Path::new(located(error)?);
     plugins
         .iter()
         .find(|p| p.entry.parent().is_some_and(|dir| within(at, dir)))
         .map(|p| p.name.clone())
 }
 
-/// The file an app's error is at: after its VM's preamble (`app.luau:
-/// runtime error: `), up to `.luau:<line>`.
 fn located(error: &str) -> Option<&str> {
     let line = error.lines().next()?;
     let rest = line.split_once(" error: ").map_or(line, |(_, rest)| rest);
@@ -42,22 +112,25 @@ fn located(error: &str) -> Option<&str> {
     rest[end + 1..].starts_with(|c: char| c.is_ascii_digit()).then(|| &rest[..end])
 }
 
-/// Whether `file` is in `dir`, by whole parts (`/var` and `/private/var`
-/// are one folder on macOS).
 fn within(file: &std::path::Path, dir: &std::path::Path) -> bool {
-    let bare = |p: &std::path::Path| p.strip_prefix("/private").map(|rest| std::path::Path::new("/").join(rest)).unwrap_or_else(|_| p.to_path_buf());
-    bare(file).starts_with(bare(dir))
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    let f = normalized_entry_key(&file.to_string_lossy());
+    let d = normalized_entry_key(&dir.to_string_lossy());
+    let d = d.trim_end_matches('/');
+    !d.is_empty()
+        && f.strip_prefix(d).is_some_and(|rest| {
+            (rest.is_empty() || rest.starts_with('/')) && !rest.split('/').any(|s| s == "..")
+        })
 }
 
-/// What failed, by name, with what it was when it failed (its file's print,
-/// a plugin's hash) and why: told once, tried again once it changes.
 #[derive(Default)]
 pub struct Failures {
     by: HashMap<String, (String, String)>,
 }
 
 impl Failures {
-    /// `what` failed as of `version`: whether that's news (to be told).
     pub fn fail(&mut self, what: &str, version: &str, why: &str) -> bool {
         match self.by.get(what) {
             Some((v, _)) if v == version => false,
@@ -68,8 +141,6 @@ impl Failures {
         }
     }
 
-    /// Whether `what`, as of `version`, stays out. One that has changed
-    /// since it failed is forgotten, to be tried again.
     pub fn holds(&mut self, what: &str, version: &str) -> bool {
         match self.by.get(what) {
             Some((v, _)) if v == version => true,
@@ -81,13 +152,10 @@ impl Failures {
         }
     }
 
-    /// `what` is gone (removed): a new one of that name starts afresh.
     pub fn forget(&mut self, what: &str) {
         self.by.remove(what);
     }
 
-    /// Everything named under `prefix` is forgotten, to be tried again:
-    /// whether any was.
     pub fn forget_under(&mut self, prefix: &str) -> bool {
         let before = self.by.len();
         self.by.retain(|what, _| !what.starts_with(prefix));
@@ -106,13 +174,11 @@ pub fn reason(error: &str) -> String {
     rule_broken(&line).unwrap_or(line)
 }
 
-/// What's between the first pair of backticks after `start`.
 fn quoted<'a>(line: &'a str, start: &str) -> Option<&'a str> {
     let rest = &line[line.find(start)? + start.len()..];
     rest.split('`').next()
 }
 
-/// `line` (zgx's words) in plain ones, if it's a rule a plugin broke.
 fn rule_broken(line: &str) -> Option<String> {
     if line.contains("ui.slot `") {
         let slot = quoted(line, "ui.slot `")?;
@@ -137,15 +203,13 @@ fn rule_broken(line: &str) -> Option<String> {
     None
 }
 
-/// An error's first line, without the VM's preamble and the copy's path: what
-/// a person reads ("sidebar.luau:12: attempt to index nil").
 pub fn first_line(error: &str) -> String {
     let line = error.lines().next().unwrap_or(error);
     let line = line.split(": runtime error: ").last().unwrap_or(line);
-    // A path: its file name onward.
+    // A path: its file name onward (Unix `/` or Windows `\`).
     let line = match line.find(".luau:") {
         Some(at) => {
-            let start = line[..at].rfind(['/', ' ']).map(|i| i + 1).unwrap_or(0);
+            let start = line[..at].rfind(['/', '\\', ' ']).map(|i| i + 1).unwrap_or(0);
             &line[start..]
         }
         None => line,
@@ -168,15 +232,12 @@ mod tests {
         assert_eq!(blame("focus: runtime error: focus:3: filter broke", &plugins).as_deref(), Some("focus"));
         let replaced = "app.luau: runtime error: /d/plugins/.loaded/focus/0123/sidebar.luau:9: nil";
         assert_eq!(blame(replaced, &plugins).as_deref(), Some("focus"));
-        // The app's own, or a plugin whose name only starts another's: nobody's.
         assert_eq!(blame("app.luau: runtime error: screens/card.luau:3: oops", &plugins), None);
         assert_eq!(blame("focused: runtime error: x", &plugins), None);
         let private = "app.luau: runtime error: /private/d/plugins/.loaded/focus/0123/a.luau:2: x";
         assert_eq!(blame(private, &plugins).as_deref(), Some("focus"));
     }
 
-    /// R26: one plugin can't get another withdrawn by naming its snapshot
-    /// in an error of its own (or of a module it replaced).
     #[test]
     fn an_error_naming_another_plugin_s_files_is_never_blamed_on_it() {
         let plugins = vec![
@@ -189,7 +250,6 @@ mod tests {
         assert_eq!(blame(replaced, &plugins).as_deref(), Some("evil"));
         let app = "app.luau: runtime error: screens/x.luau:3: see /d/plugins/.loaded/victim/aa/init.luau:1";
         assert_eq!(blame(app, &plugins), None);
-        // (A folder whose name only starts another's isn't in it.)
         let near = "app.luau: runtime error: /d/plugins/.loaded/victim/aaa/x.luau:3: x";
         assert_eq!(blame(near, &plugins), None);
     }
@@ -201,7 +261,6 @@ mod tests {
         assert!(!f.fail("focus", "h1", "focus: runtime error: focus:3: filter broke"));
         assert!(f.holds("focus", "h1"));
         assert_eq!(f.why("focus"), Some("focus:3: filter broke"));
-        // A new version: tried again, and told again if it fails again.
         assert!(!f.holds("focus", "h2"));
         assert!(f.fail("focus", "h2", "again"));
     }
@@ -215,8 +274,6 @@ mod tests {
         assert_eq!(first_line("focus: runtime error: focus:3: filter broke"), "focus:3: filter broke");
     }
 
-    /// zgx's words for its rules, as a plugin's row says them; anything else
-    /// as it is. (`loading_tests` holds these to what zgx really says.)
     #[test]
     fn what_a_person_reads_of_a_rule_broken() {
         let slot = reason("plug: runtime error: init.luau:1: ui.slot `bar`: the plugin `plug` offers only slots of its own, named `plug.…`");
@@ -229,5 +286,76 @@ mod tests {
         let module = reason("plug: runtime error: ui.override { module = \"@app/screens/chat\" }: plug needs OverrideModule(\"@app/screens/chat\"), a trust grant: the replacement runs as the app");
         assert!(module.contains("@app/screens/chat") && module.contains("ui.replace") && !module.contains("OverrideModule"), "{module}");
         assert_eq!(reason("plug: runtime error: init.luau:3: boom"), "init.luau:3: boom");
+    }
+
+    #[test]
+    fn windows_multiline_localized_missing_entry_errors_attribute_all_plugins_while_keeping_r26() {
+        let plugins = vec![
+            plugin("git", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+            plugin("github", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau"),
+            plugin("parallax-scenes", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\parallax-scenes\f492f20219cdd185\init.luau"),
+            plugin("evil", r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\evil\deadbeef00000000\init.luau"),
+        ];
+        let prod = concat!(
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: 系统找不到指定的路径。 (os error 3)",
+            "\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau: 系统找不到指定的路径。 (os error 3)",
+            "\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\parallax-scenes\f492f20219cdd185\init.luau: 系统找不到指定的路径。 (os error 3)",
+        );
+        let hits: Vec<String> = missing_entry_failures(prod, &plugins).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(hits, vec!["git", "github", "parallax-scenes"]);
+        assert_eq!(blame(prod, &plugins).as_deref(), Some("git"));
+        assert_eq!(
+            first_line(prod),
+            "init.luau: 系统找不到指定的路径。 (os error 3)"
+        );
+
+        // R26: a malicious plugin emitting another plugin's exact entry path on line 2
+        // must NOT trigger missing_entry_failures or blame the victim.
+        let framed = concat!(
+            "evil: runtime error: init.luau:1: oops\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+        );
+        assert!(missing_entry_failures(framed, &plugins).is_empty());
+        assert_eq!(blame(framed, &plugins).as_deref(), Some("evil"));
+
+        // Mixed report: line 1 is a genuine missing entry for `git`, line 2 is a
+        // VM error from `evil`, and line 3 inside `evil`'s body quotes `github`'s
+        // exact entry path. Recovery MUST stop at the first non-matching line and
+        // never touch `github`.
+        let mixed = concat!(
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+            "\n",
+            "evil: runtime error: init.luau:1: oops\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\github\8f26b3bf96644efb\init.luau: os error 3",
+        );
+        let mixed_hits: Vec<String> = missing_entry_failures(mixed, &plugins)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(mixed_hits, vec!["git"]);
+
+        // App error mentioning a plugin path does not trigger missing_entry_failures either.
+        let app_msg = concat!(
+            "app.luau: runtime error: screens/x.luau:3: failed\n",
+            r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: os error 3",
+        );
+        assert!(missing_entry_failures(app_msg, &plugins).is_empty());
+        assert_eq!(blame(app_msg, &plugins), None);
+
+        // Windows verbatim `\\?\` prefix emitted by canonicalize() still matches.
+        let verbatim = r"\\?\C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau: The system cannot find the file specified. (os error 2)";
+        assert_eq!(
+            missing_entry_failures(verbatim, &plugins),
+            vec![(
+                "git".to_string(),
+                PathBuf::from(r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+            )]
+        );
+        assert!(same_entry_path(
+            Path::new(r"\\?\C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+            Path::new(r"C:\Users\Alice\AppData\Local\Zeron\plugins\.loaded\git\c93beb96069425cf\init.luau"),
+        ));
     }
 }

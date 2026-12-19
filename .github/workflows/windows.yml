@@ -1,7 +1,5 @@
 name: Windows tests
 
-# Called by ci.yml (which decides when Windows runs and holds the runners for
-# it, see scripts/ci/admit.py).
 on:
   workflow_call:
     inputs:
@@ -22,24 +20,22 @@ defaults:
   run:
     shell: pwsh
 
-# Pull requests and main leave out slow and soak tests (scripts/ci/nextest.toml `ci` profile).
 env:
   NEXTEST_PROFILE: ${{ github.event_name == 'schedule' && 'default' || 'ci' }}
   ZERON_STRESS_ROUNDS: ${{ github.event_name == 'schedule' && '100' || '14' }}
 
 jobs:
-  # Every Windows crate suite in ONE build: separate `cargo test` invocations
-  # with different package sets each recompiled the shared dependency graph
-  # (they used to be three jobs, ~20 min each, almost all of it compiling).
   tests:
     if: ${{ !contains(fromJSON(inputs.skip || '[]'), 'tests') }}
     runs-on: windows-2022
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/windows-ci-setup
         with:
           save-rust-cache: 'true'
+          sccache-write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
       - name: Build tests
         run: >-
           cargo nextest run --config-file scripts/ci/nextest.toml --no-run --release --locked
@@ -49,11 +45,6 @@ jobs:
           --test codex_availability --test windows_native --test opencode --test cursor_shim --test pi_rpc
           --test background_engine --test noop_browser
           --test worktree_on_run --test codex_catalog --test codex_login_resolution --test auth
-      # Same selection as the old commands:
-      #   native harness security/integration + portable driver suites (OpenCode HTTP/SSE,
-      #     the Cursor shim, Pi RPC; the shell- and python-fixture suites are unix-only)
-      #   the `zeron` binary and updater, worktree paths, engine unit/catalog/login/auth
-      #   voice-media (runtime resolution; used to be its own build in voice-tests.yml)
       - name: Harness, command line, updater and engine tests
         env:
           RUST_BACKTRACE: '1'
@@ -66,6 +57,11 @@ jobs:
           --test background_engine --test noop_browser
           --test worktree_on_run --test codex_catalog --test codex_login_resolution --test auth
           -E "package(zeron-harness) | package(zeron) | package(zeron-update) | (package(zeron-voice-media) & kind(lib)) | (package(zeron-proto) & test(device_paths)) | (package(zeron-engine) & (kind(lib) | binary_id(zeron-engine::codex_catalog) | binary_id(zeron-engine::codex_login_resolution) | binary_id(zeron-engine::auth) | (binary_id(zeron-engine::worktree_on_run) & test(worktree_location_))))"
+      - name: Compiler cache stats
+        if: always()
+        run: |
+          try { sccache --show-stats } catch {}
+          $global:LASTEXITCODE = 0
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -73,17 +69,17 @@ jobs:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-tests
 
-  # Restores the cache `tests` saves: the same dependencies, built with the same profile.
   app:
     if: ${{ !contains(fromJSON(inputs.skip || '[]'), 'app') }}
     runs-on: windows-2022
+    environment: ${{ github.ref == 'refs/heads/main' && 'ci-cache' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/windows-ci-setup
+        with:
+          sccache-write-token: ${{ secrets.CI_CACHE_WRITE_TOKEN }}
       - name: Build the zeron binary
-        # (Luau without its asserts, as scripts/package-windows.ps1 builds it
-        # next: the same flags, so it doesn't build it again.)
         env:
           LUAU_CXXFLAGS: -DNDEBUG
         run: cargo build --release --locked -p zeron
@@ -93,8 +89,6 @@ jobs:
         run: ./scripts/test-windows-installer.ps1
       - name: CLI startup without HOME
         run: |
-          # Exercise real path resolution without touching the runner's account.
-          # Port zero cannot connect to another running engine.
           $env:HOME = $null
           $env:ZERON_DATA_DIR = $null
           $env:ZERON_EDGE_TOKEN = $null
@@ -126,6 +120,11 @@ jobs:
           if (-not ($output -match '^Mode:\s+local only$')) {
             throw 'An isolated Windows startup must select local-only mode'
           }
+      - name: Compiler cache stats
+        if: always()
+        run: |
+          try { sccache --show-stats } catch {}
+          $global:LASTEXITCODE = 0
       - name: Record the pass (CI skips this job while its inputs stay the same)
         if: inputs.pass-key != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0

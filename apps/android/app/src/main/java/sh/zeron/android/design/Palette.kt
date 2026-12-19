@@ -5,11 +5,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import uniffi.zeron_core.ColorRole
 
-/**
- * Transcript paint roles → ARGB for one appearance. Paint-only: nothing here
- * affects layout. Neutrals are Zeron's (the iOS palette); accent roles follow
- * the Material scheme so wallpaper colors flow into links and quotes.
- */
 class TranscriptPalette(dark: Boolean, scheme: ColorScheme) {
     private val colors = IntArray(ColorRole.entries.size)
 
@@ -77,7 +72,6 @@ class TranscriptPalette(dark: Boolean, scheme: ColorScheme) {
     }
 }
 
-/** Project tones — the desktop's monogram palette, by `project_color_index`. */
 object ProjectColors {
     private val light = longArrayOf(0x475569, 0x2563EB, 0x7C3AED, 0xBE123C, 0xA16207, 0x047857, 0x0F766E, 0xC2410C)
     private val dark = longArrayOf(0x94A3B8, 0x93C5FD, 0xC4B5FD, 0xFDA4AF, 0xFCD34D, 0x6EE7B7, 0x5EEAD4, 0xFDBA74)

@@ -1,8 +1,3 @@
--- The model picker's accounts, as Zeron's composer has them: an Account row and
--- a usage ring on the chip, for the composer's device (this one or another),
--- reading the fuller window (Cursor's, the pool of the model chosen); no usage
--- reported, no ring; one that can't be switched to, not offered.
-
 local function window(label: string, used: number): any
 	return { label = label, used = used }
 end
@@ -48,7 +43,6 @@ test("Hide email addresses hides them in the row and the list, and a press still
 	local all = app:tree()
 	expect(string.find(all, "wing@example.test", 1, true)).to_be(nil)
 	expect(string.find(all, "work@example.test", 1, true)).to_be(nil)
-	-- (Its usage still says, and no switch to show it takes the press.)
 	expect(app:has('~"Pro · 5h 5% · Week 91%"')).to_be(true)
 	expect(app:has('role:switch "Show email"')).to_be(false)
 	app:click('~"Pro · 5h 5% · Week 91%"')
@@ -91,9 +85,6 @@ test("a chat on another computer reads that computer's accounts", function()
 	expect(app:state("calls")).to_contain("switch_on:box:claude-code:b2")
 end)
 
--- A chat on a Cloud machine: its accounts are Cloud's, the vault's (as
--- Settings → Providers shows them under Cloud), never the machine's own,
--- which isn't asked (it would be woken).
 test("a chat on a Cloud machine reads and switches Cloud's accounts", function()
 	local app = with_accounts({
 		[""] = { ["claude-code"] = accounts() },
@@ -160,8 +151,6 @@ test("one not in use says what's wrong with it; one that can't be switched to is
 	expect(string.find(app:state("calls"), "switch_on", 1, true)).to_be(nil)
 end)
 
--- How many words the chip's model is drawn as: one at rest, one a letter
--- while it rolls.
 local function letters(app: any): number
 	local _, n = string.gsub(app:tree('role:button "Model"'), "\n", "")
 	return n
@@ -174,13 +163,11 @@ test("the chip's model doesn't roll for a change from elsewhere, and does for a 
 	app:key("Escape")
 	app:frames(60)
 	local at_rest = letters(app)
-	-- (As moving to a chat on another model, or refocusing a pane, does.)
 	app:set_state("chat_model", "sonnet")
 	app:frames(3)
 	expect(letters(app)).to_be(at_rest)
 	expect(app:tree('role:button "Model"')).to_contain("Sonnet")
 	app:frames(60)
-	-- Picked in its panel: it rolls.
 	app:click('role:button "Model"')
 	app:frames(30)
 	app:set_state("chat_model", "opus")
@@ -196,7 +183,6 @@ test("an agent with no accounts has neither", function()
 	expect(app:has("#model-picker-account")).to_be(false)
 end)
 
--- A line's box (x, y, w, h) in the tree: the first line holding `find`.
 local function box_of(app: any, find: string): { y: number, h: number }?
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(find, 1, true) then
@@ -210,8 +196,6 @@ local function box_of(app: any, find: string): { y: number, h: number }?
 end
 
 test("an agent Zeron can't add an account to ends its list at its last account", function()
-	-- (Claude Code: no "Add … account" action, so no rule and no gap under
-	-- the last row.)
 	local app = with_accounts(here(accounts()))
 	app:click('role:button "Model"')
 	app:frames(30)
@@ -221,7 +205,6 @@ test("an agent Zeron can't add an account to ends its list at its last account",
 	local last = box_of(app, ' option "work@example.test') :: any
 	expect(list).never.to_be_nil()
 	expect(last).never.to_be_nil()
-	-- The list's foot is the last row's, give or take the list's own inset.
 	local under = (list.y + list.h) - (last.y + last.h)
 	expect(under <= 8).to_be(true)
 	expect(app:error()).to_be(nil)

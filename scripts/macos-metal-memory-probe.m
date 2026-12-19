@@ -1,8 +1,3 @@
-// Standalone graphics-driver footprint reproduction; no window or app data.
-// clang -fobjc-arc -Wall -Wextra -framework Foundation -framework Metal \
-//   -framework MetalPerformanceShaders scripts/macos-metal-memory-probe.m \
-//   -o /tmp/metal-memory-probe
-// /tmp/metal-memory-probe [blit|render|mixed|blur]
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
@@ -64,8 +59,6 @@ int main(int argc, const char **argv) {
         }
         if (blit && !buffer) return 1;
         puts("sample,footprintMiB,metalAllocatedMiB");
-        // Three isolated submissions, separated by 15 seconds of no GPU work.
-        // Sample every 500 ms, including the driver's post-completion release.
         for (int sample = 0; sample < 80; sample++) {
             @autoreleasepool {
                 if (sample % 30 == 0) {

@@ -1,9 +1,3 @@
-//! Markdown's blocks as places for plugins: a reply (ui/md_blocks_fixture.luau)
-//! with plugins-dev/md-hello loaded as the bridge loads a snapshot, or not.
-//! Each ```hello block is the plugin's card, built from the `code` its block
-//! gives, block by block and as a block streams in; with the plugin off,
-//! each is the code block it was.
-
 use std::path::PathBuf;
 
 use serde_json::json;
@@ -22,7 +16,6 @@ fn md_hello(status: &str) -> Item {
     }
 }
 
-/// The reply, with `items` loaded (those that are on).
 fn reply(items: Vec<Item>) -> TestApp {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/md_blocks_fixture.luau");
     let app = TestApp::new(move |runtime| {
@@ -31,8 +24,6 @@ fn reply(items: Vec<Item>) -> TestApp {
         let mut plugins = Vec::new();
         for item in &items {
             expose_own(&host, item.id());
-            // Its records, as the bridge publishes them: allowed to change
-            // how its blocks show, it reads what they hold.
             let records = records::records_with(&item.permissions(), &item.change(), &Default::default());
             host.shared(&format!("plugin.{}.records", item.id()), zgx_script::Value::Nil).set(json_value(&records));
             for name in ["problem", "result", "ack", "cost"] {
@@ -57,10 +48,8 @@ fn a_plugin_replaces_each_block_of_its_language_and_reads_its_source() {
     let mut app = reply(vec![md_hello("on")]);
     assert_eq!(app.error(), None, "the reply with the plugin failed");
     let tree = app.tree();
-    // Both ```hello blocks are its cards, each with its own source.
     assert_eq!(count(&tree, "text \"Hello\""), 2, "{tree}");
     assert!(tree.contains("\"first block\"") && tree.contains("\"second\""), "{tree}");
-    // The Lua block is still a code block (the only one with Copy left).
     assert_eq!(count(&tree, "button \"Copy code\""), 1, "{tree}");
     assert!(tree.contains("print(1)"), "{tree}");
 }

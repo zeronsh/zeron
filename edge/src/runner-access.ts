@@ -1,38 +1,19 @@
-/**
- * The Worker's gate for a runner bearer (a Cloud machine) reaching another
- * chat's data — `/chat2/{chatId}/*` (transcripts, the commands its host
- * runs), `/blob/{chatId}/*` (tool outputs, attachments) — or another
- * device's room as a client (`/device/{id}/ws`, `/nudge`: that device's
- * RPC surface).
- *
- * What it may reach is its session's reach, which the registry keeps and
- * answers for (`/runner-admit`, registry-runner.ts): in any reach its own
- * chats, its delegates' and their machines; with `devices` reach (the
- * default) every chat and device the person has, at a revocation epoch the
- * forward carries, so isolating the session closes it out of them
- * (runner-revocation.ts).
- *
- * Only what holds in every reach is cached (per isolate, ≤5 minutes; a
- * chat's host rarely changes): a reach the person can change is asked of
- * the registry on every request, so a change takes effect at once.
- * Refusals are never cached: a chat the machine created moments ago works
- * as soon as its row lands.
- */
 import type { Verified } from "./auth";
 import { AUTH_USER_HEADER, type Env } from "./env";
+import {
+  CloudflareInternalDurableObjectError,
+  isCloudflareInternalDurableObjectError,
+  isOverloadedDurableObjectError,
+  OverloadedDurableObjectError
+} from "./errors";
 import { json } from "./http";
 
 const OWN_TTL_MS = 5 * 60_000;
 const MAX_CACHE = 10_000;
 const own = new Map<string, number>();
 
-/** A subagent's transcript doc is `{chatId}--sub--{toolUseId}` (nested ones
- * are named after the root chat too) and has no registry row of its own: it
- * belongs to whoever hosts the chat that spawned it. */
 export const gatedChat = (chatId: string): string => chatId.split("--sub--", 1)[0] || chatId;
 
-/** What the gate decided: a refusal to send back, or an admission and the
- * epoch it is revocable at (none: it holds in every reach). */
 export type RunnerAdmission = { readonly refused: Response } | { readonly refused?: undefined; readonly epoch?: number };
 
 const ADMITTED: RunnerAdmission = {};
@@ -61,6 +42,12 @@ const admit = async (
     if (!reply.ok) throw new Error(`registry ${reply.status}`);
     answer = (await reply.json()) as typeof answer;
   } catch (e) {
+    if (isOverloadedDurableObjectError(e)) {
+      throw new OverloadedDurableObjectError(e);
+    }
+    if (isCloudflareInternalDurableObjectError(e)) {
+      throw new CloudflareInternalDurableObjectError(e, { safeToRetry: false, afterRetry: false });
+    }
     console.warn("runner gate: registry unavailable", String(e));
     return {
       refused: json(
@@ -79,7 +66,6 @@ const admit = async (
   return ADMITTED;
 };
 
-/** Gate a runner on chat `chatId`'s data. Other bearers pass. */
 export const runnerChatGate = (
   env: Pick<Env, "REGISTRY_ROOMS">,
   auth: Verified,
@@ -98,8 +84,6 @@ export const runnerChatGate = (
   return admit(env, auth, { chat: gatedChat(chatId) }, refusal, now);
 };
 
-/** Gate a runner on another device's room (a client link, a nudge). Its own
- * room, and read-only liveness, never reach here (runner-policy.ts). */
 export const runnerDeviceGate = (
   env: Pick<Env, "REGISTRY_ROOMS">,
   auth: Verified,

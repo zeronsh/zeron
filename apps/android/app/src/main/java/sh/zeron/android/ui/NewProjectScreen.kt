@@ -50,11 +50,6 @@ import sh.zeron.android.design.ZIcons
 import uniffi.zeron_core.DeviceView
 import uniffi.zeron_core.FolderListing
 
-/**
- * Create a project (a device + folder pair): pick a host, browse its folders
- * over the device relay (git repos badged), and use the current folder.
- * [onCreated] gets the new project's id (the new-session page selects it).
- */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun NewProjectScreen(model: AppModel, onDismiss: () -> Unit, onCreated: (String) -> Unit) {
@@ -67,7 +62,6 @@ fun NewProjectScreen(model: AppModel, onDismiss: () -> Unit, onCreated: (String)
         var device by remember { mutableStateOf<DeviceView?>(null) }
         LaunchedEffect(hosts.isNotEmpty()) { if (device == null) device = hosts.firstOrNull { it.online } ?: hosts.firstOrNull() }
         var listing by remember { mutableStateOf<FolderListing?>(null) }
-        // The device `listing` came from: the path must be one this device listed.
         var listingDevice by remember { mutableStateOf<String?>(null) }
         var path by remember { mutableStateOf<String?>(null) }
         var loading by remember { mutableStateOf(false) }
@@ -84,7 +78,6 @@ fun NewProjectScreen(model: AppModel, onDismiss: () -> Unit, onCreated: (String)
             val mine = ++generation
             scope.launch {
                 val result = runCatching { c.listFolders(d.id, at) }.getOrNull()
-                // A newer load (another device or folder) superseded this one.
                 if (mine != generation) return@launch
                 loading = false
                 if (result == null) {
@@ -221,7 +214,6 @@ private fun FolderRow(index: Int, count: Int, title: String, icon: Int, repo: Bo
     ) { Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
 }
 
-/** The folder above [path], or null at the root. */
 private fun parentOf(path: String): String? {
     val trimmed = if (path.endsWith("/") && path.length > 1) path.dropLast(1) else path
     if (trimmed == "/" || !trimmed.contains('/')) return null

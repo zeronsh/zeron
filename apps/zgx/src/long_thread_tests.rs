@@ -1,16 +1,3 @@
-//! A long thread, as ademark's A11 makes it: one reply of a thousand steps,
-//! each a short text (one in five with a code block) and a call reading a
-//! file, about 2,000 blocks, its last text holding `LONGTHREAD-END` (the
-//! engine's mock `/longthread`). Its rows built by src/chat.rs from the
-//! engine's entry, as the app builds them.
-//!
-//! Opening it costs what its end costs: a reply's blocks are windowed in runs
-//! (ds/transcript's `blocks_of`), so the scripts a thousand steps call and
-//! the nodes they make are about a hundred steps'. (Nov 13: 0.3.4 built all
-//! 2,000 blocks' rows on every open, 44,000 script runs in one frame, about
-//! 380 ms on an M1 where 0.2 took 96 ms.) Scrolled up, it passes through
-//! every step to its first.
-
 use std::path::PathBuf;
 
 use serde_json::{Value as Json, json};
@@ -22,12 +9,8 @@ fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
-/// What holds a long reply's blocks while its rows show (src/chat.rs
-/// `set_aside`).
 type Held = Vec<std::rc::Rc<dyn std::any::Any>>;
 
-/// The thread as the engine holds it (`/longthread <steps>`), built into its
-/// rows as a chat's view builds them, and what holds what they set aside.
 fn long_thread(steps: usize) -> (Value, Held) {
     let mut parts: Vec<Json> = Vec::with_capacity(steps * 2 + 1);
     for n in 1..=steps {
@@ -60,10 +43,6 @@ fn long_thread(steps: usize) -> (Value, Held) {
     (Value::List(rows.into()), held)
 }
 
-/// The chat page on another chat, then the thread of `steps` opened in it:
-/// the app, the script calls its opening took (until it rests), the nodes
-/// its window holds then, the values its rows handed the scripts, and what
-/// holds its reply's blocks.
 fn opened(steps: usize) -> (TestApp, u64, usize, u64, Held) {
     let fixture = ui().join("chat_fixture.luau");
     let mut app = TestApp::with_spare_time(move |runtime| {
@@ -102,28 +81,15 @@ fn a_long_threads_open_costs_what_its_end_costs() {
     eprintln!(
         "open: 1000 steps {calls} calls, {nodes} nodes, {converted} values; 100 steps {short_calls} calls, {short_nodes} nodes, {short_converted} values"
     );
-    // What its rows hand the scripts is its end's too: its blocks are the
-    // host's, a run asked for as it's built. (Before, every one of its
-    // blocks and tools, and again laid out compact: 22,117 values for 1000
-    // steps, 4,896 for 100. Now 1,886 and 3,350.)
     assert!(converted < short_converted * 5 / 4, "1000 steps handed the scripts {converted} values, 100 {short_converted}");
     assert!(converted < 3_000, "1000 steps handed the scripts {converted} values as it opened");
-    // Ten times the steps, not ten times the nodes: a held run is a box.
-    // (Before the window, all their blocks built: 1000 steps held 18,340
-    // nodes and took 43,091 calls; 100, 2,148 and 4,383. Now 782 and 962;
-    // 985 and 1,583.)
     assert!(nodes < short_nodes * 5 / 4, "1000 steps held {nodes} nodes once open, 100 held {short_nodes}");
-    // Budgets of its own, about twice what it takes now.
     assert!(nodes < 2_000, "1000 steps held {nodes} nodes once open");
     assert!(calls < 2_500, "1000 steps took {calls} script calls to open");
-    // Its end shows, opened there.
     let end = shown(&mut long);
     assert!(end.iter().any(|(words, _)| words == "All steps done. LONGTHREAD-END"), "the end shows: {end:?}");
 }
 
-/// Up from its end a trackpad's step a refresh, what shows moves by the step
-/// each time (runs built as they come near, held ones above measured without
-/// moving the view), through to its first step; and back to its end.
 #[test]
 fn a_long_thread_scrolled_up_passes_through_every_step_to_its_first() {
     let steps = 300;
@@ -150,7 +116,6 @@ fn a_long_thread_scrolled_up_passes_through_every_step_to_its_first() {
     assert_eq!(app.error(), None);
     assert!(skips.is_empty(), "each step of {step} moved the view by {step}:\n{}", skips.join("\n"));
     assert!(first, "its first step came into view");
-    // And from its very top, Jump to latest takes it back to its end.
     for _ in 0..30 {
         app.spend_spare_time();
         app.frame();

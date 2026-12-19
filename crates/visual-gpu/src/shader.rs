@@ -1,6 +1,3 @@
-//! `ui.shader` on the GPU: buffer passes with feedback, the image pass, then
-//! optional bloom and compositing by blend mode, read back as an image.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -9,30 +6,21 @@ use zeron_visual::shader::{Blend, MAX_BUFFERS, ShaderUniforms};
 
 use crate::{EDGE_FADE, FORMAT, Frame, gpu};
 
-/// Passes render in float, so feedback buffers keep precision and values
-/// above 1 survive to the bloom.
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const NOISE_SIZE: u32 = 256;
 
-/// What to run: the image pass, its buffers, and how it composites.
 pub struct ShaderSpec<'a> {
     pub image: &'a str,
     pub buffers: &'a [String],
-    /// Named float inputs, in slot order.
     pub inputs: &'a [String],
     pub blend: Blend,
     pub bloom: f32,
-    /// Images sampled as `iTexture0`-`3`.
     pub textures: &'a [zeron_visual::TextureData],
 }
 
-/// One shader's textures between frames: each buffer's previous and
-/// current frame, the image, and the post targets. Recreated when the size
-/// or the number of buffers changes.
 pub struct ShaderState {
     size: (u32, u32),
     buffers: Vec<[wgpu::Texture; 2]>,
-    /// Which of each pair holds the latest frame.
     latest: usize,
     image: wgpu::Texture,
     bloom: [wgpu::Texture; 2],
@@ -231,13 +219,10 @@ impl Pipelines {
                 address_mode_v: address,
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
-                // Image textures have mips; channels and noise have one level.
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 ..Default::default()
             })
         };
-        // Independent random RGBA per texel, fixed so a shader looks the
-        // same on every device.
         let mut state = 0x2545_f491_u32;
         let noise_bytes: Vec<u8> = (0..NOISE_SIZE * NOISE_SIZE * 4)
             .map(|_| {
@@ -301,7 +286,6 @@ impl Pipelines {
         }
     }
 
-    /// The pipeline for one complete fragment program, compiled once.
     fn pass(
         &self,
         device: &wgpu::Device,
@@ -349,7 +333,6 @@ impl Pipelines {
         let result = compiled
             .map(Arc::new)
             .map_err(|error| format!("shader: {error}"));
-        // Keep the cache bounded; a session rarely holds more than a few.
         if passes.len() > 64 {
             passes.clear();
         }
@@ -407,8 +390,6 @@ impl ShaderState {
     }
 }
 
-/// Run one frame of a `ui.shader` at `width` by `height` device pixels.
-/// `state` carries the buffers between frames; pass the same one each frame.
 pub fn render_shader(
     spec: &ShaderSpec,
     uniforms: &ShaderUniforms,
@@ -429,7 +410,6 @@ pub fn render_shader(
     let pipelines = gpu
         .shaders
         .get_or_init(|| Pipelines::new(device, &gpu.queue));
-    // Compile every pass first, so an error leaves the state untouched.
     let mut programs = Vec::with_capacity(buffers + 1);
     for code in spec
         .buffers
@@ -474,8 +454,6 @@ pub fn render_shader(
                 .map_or_else(|| empty.clone(), |loaded| loaded.view)
         })
         .collect();
-    // Channel `j` as pass `pass` sees it: an earlier buffer's frame from
-    // this frame, its own and later ones' from the last.
     let channel = |pass: usize, j: usize| -> wgpu::TextureView {
         if j >= buffers {
             return empty.clone();
@@ -566,7 +544,6 @@ pub fn render_shader(
         rp.draw(0..3, 0..1);
     }
 
-    // Post: bloom, then composite by blend mode.
     let post_uniform = |values: [f32; 4]| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("shader post"),
@@ -670,7 +647,6 @@ pub fn render_shader(
 }
 
 fn uniform_bytes(values: &[f32; 4]) -> &[u8] {
-    // SAFETY: four `f32`s.
     unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), 16) }
 }
 
@@ -721,8 +697,6 @@ mod tests {
             &mut None,
         )
         .unwrap();
-        // Red grows to the right; green grows upward (Shadertoy's origin is
-        // bottom-left), so the top row is the greenest.
         assert!(px(&frame, 60, 16)[0] > px(&frame, 4, 16)[0]);
         assert!(px(&frame, 32, 2)[1] > px(&frame, 32, 29)[1]);
         assert!(
@@ -739,7 +713,6 @@ mod tests {
         let code = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
             fragColor = texture(iTexture0, fragCoord / iResolution.xy);\n\
         }";
-        // Left texel red, right texel a mid blue (stored values, not sRGB).
         let textures = [zeron_visual::TextureData::Rgba {
             width: 2,
             height: 1,
@@ -754,7 +727,6 @@ mod tests {
             ..Default::default()
         };
         let frame = render_shader(&spec, &uniforms, 64, 16, &mut None).unwrap();
-        // At the texel centers (it repeats, so edges blend with the far side).
         let left = px(&frame, 16, 8);
         assert!(left[0] > 245 && left[2] < 8, "{left:?}");
         let right = px(&frame, 48, 8);
@@ -772,7 +744,6 @@ mod tests {
         let code = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
             fragColor = texture(iTexture0, fragCoord / iResolution.xy);\n\
         }";
-        // Top texel red, bottom texel blue, as an image stores them.
         let textures = [zeron_visual::TextureData::Rgba {
             width: 1,
             height: 2,
@@ -797,7 +768,6 @@ mod tests {
         if !crate::available() {
             return;
         }
-        // A bright disc on black, as light-only art draws it.
         let code = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
             float d = length(fragCoord - iResolution.xy * 0.5);\n\
             fragColor = vec4(vec3(d < 8.0 ? 1.0 : 0.0), 1.0);\n\
@@ -817,7 +787,6 @@ mod tests {
         if !crate::available() {
             return;
         }
-        // White everywhere, like a beam running off the frame.
         let code = "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
             fragColor = vec4(1.0);\n\
         }";
@@ -828,8 +797,6 @@ mod tests {
         let render =
             |blend| render_shader(&spec(code, &[], blend), &uniforms, 200, 100, &mut None).unwrap();
         let light = render(Blend::Light);
-        // The ramp is 15 px (15% of 100): clear at the edge, solid inside,
-        // rising steadily in between.
         let row: Vec<u8> = (0..20).map(|x| px(&light, x, 50)[3]).collect();
         assert!(row[0] < 3, "{row:?}");
         assert_eq!(row[16], 255, "{row:?}");
@@ -845,8 +812,6 @@ mod tests {
         if !crate::available() {
             return;
         }
-        // Buffer A counts frames by adding 0.25 to what it wrote last time;
-        // the image shows it.
         let buffer = vec![
             "void mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
             vec4 last = texture(iChannel0, fragCoord / iResolution.xy);\n\

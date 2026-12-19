@@ -1,33 +1,3 @@
-//! Plugins in the main window. The engine decides what loads: it reads the
-//! plugins folder, checks each plugin's signature, keeps what you allowed,
-//! and copies each plugin it may run into a snapshot that never changes
-//! (`WatchPlugins`). This side only shows it: the plugins it says are on
-//! load from their snapshots into zgx (`set_plugins`, each with the grants
-//! its permissions map to, `grants`), so nothing edited runs before the
-//! engine has checked it again. A change reloads the window's scripts,
-//! keeping their state.
-//!
-//! The window itself runs your active template (`live`): Zeron's own
-//! interface with the template's files on top, in `<data>/templates/.live/`,
-//! rewritten as you switch or save and reloaded in place.
-//!
-//! What plugins reach of Zeron, besides the hooks and screens zgx gives
-//! them (`grants::HOOKS`): read-only shared state the app keeps
-//! (`grants::SHARED_READ`, screens/plugins), the app's actions
-//! (`grants::ACTIONS`), and their own calls and actions, `plugin.<id>.*`:
-//!
-//! - `plugin.<id>.calls` (shared, read only): what's waiting for the
-//!   plugin, an agent's tool calls (from the engine's `ServePluginTools`)
-//!   and menu items chosen; the plugin answers each with
-//!   `plugin.<id>.result { id, ok, value?, error? }`.
-//! - `plugin.<id>.inbox` (shared, read only): what its copies on your
-//!   other devices sent (`WatchPluginChannel`), `{ seq, from, data, at }`,
-//!   until it says it heard them (`plugin.<id>.ack(seq)`);
-//!   `plugin.<id>.send { to, data }` sends (`PluginSend`).
-//! - `plugin.<id>.menus(items)`: its menu items; `plugin.<id>.toast(text)`.
-//!
-//! Allowing a plugin happens in a window of its own (`consent`).
-
 pub mod consent;
 pub mod elements;
 #[cfg(target_os = "macos")]
@@ -76,25 +46,16 @@ use crate::engine::{
     rpc::{Rpc, Watch},
 };
 
-/// How often the templates folder is looked at for a change, where the
-/// kernel doesn't say (not macOS or Windows, or its watch couldn't be made). A look
-/// that finds nothing changed is a stat of each file, off the UI thread,
-/// and composes nothing.
 const TEMPLATES_LOOK: Duration = Duration::from_secs(2);
-/// How long the main window runs before its launch counts as one that
-/// didn't crash.
+const MISSING_ENTRY_RESCAN_TIMEOUT: Duration = Duration::from_secs(10);
+const MISSING_SNAPSHOT_PROBLEM: &str = "Its snapshot files are missing on disk; it wasn't loaded.";
+const OFFLINE_MISSING_SNAPSHOT_PROBLEM: &str =
+    "Its snapshot files are missing on disk; it will reload when the engine reconnects.";
 const LAUNCH_SETTLES: Duration = Duration::from_secs(20);
-/// The messages a plugin's inbox holds before the oldest go.
 const INBOX: usize = 256;
-/// How many of the requests to the app are kept (the app has run every
-/// earlier one).
 const REQUESTS: usize = 32;
-/// The most a menu item's label says.
 const LABEL: usize = 60;
-/// Plugin ids that are Zeron's own.
 const RESERVED: &[&str] = &["templates", "zeron", "app"];
-/// How many of a template's files may fall back in a run before the whole
-/// template is set aside (it isn't converging: its root depends on them).
 const MOST_FALLBACKS: usize = 12;
 
 pub(crate) fn json_value(json: &Json) -> Value {
@@ -105,7 +66,6 @@ pub(crate) fn value_json(value: &Value) -> Json {
     serde_json::from_str(&value.to_json()).unwrap_or(Json::Null)
 }
 
-/// A plugin as the engine lists it (the parts this side reads).
 #[derive(Clone, Debug, Default)]
 pub struct Item {
     pub json: Json,
@@ -128,6 +88,9 @@ impl Item {
     pub fn hash(&self) -> &str {
         self.str("hash")
     }
+    pub fn builtin(&self) -> bool {
+        self.json["builtin"].as_bool().unwrap_or(false)
+    }
     fn list(&self, at: &Json) -> Vec<String> {
         at.as_array()
             .into_iter()
@@ -138,21 +101,15 @@ impl Item {
     pub fn permissions(&self) -> Vec<String> {
         self.list(&self.json["permissions"])
     }
-    /// The hosts its requests may reach, as its manifest names them (none:
-    /// any public address). What the window's requests are held to
-    /// (`network`), and the engine's for its service.
     pub fn network_hosts(&self) -> Vec<String> {
         self.list(&self.json["network_hosts"])
     }
-    /// Its "ui.change" targets, as its manifest lists them.
     pub fn change(&self) -> Vec<String> {
         self.list(&self.json["ui"]["change"])
     }
-    /// Whether it runs, with `permission` among what it was allowed.
     pub fn may(&self, permission: &str) -> bool {
         self.status() == "on" && self.permissions().iter().any(|p| p == permission)
     }
-    /// What it loads as, if it runs: its snapshot's entry and its grants.
     pub fn plugin(&self) -> Option<Plugin> {
         if self.status() != "on" || RESERVED.contains(&self.id()) {
             return None;
@@ -179,7 +136,6 @@ impl Item {
 #[derive(Default)]
 struct Calls {
     shared: Option<Shared>,
-    /// Waiting for the plugin, by id: each call's kind, and what to say back.
     list: Vec<(String, Value)>,
 }
 
@@ -190,11 +146,8 @@ struct Inbox {
     seq: u64,
 }
 
-/// A plugin's storage: its `plugin.<id>.store`, and what it holds.
 type Store = (Shared, serde_json::Map<String, Json>);
 
-/// A plugin's GitHub: its `plugin.<id>.github` and the watches behind it,
-/// by session.
 #[derive(Default)]
 struct Gh {
     shared: Option<Shared>,
@@ -202,18 +155,13 @@ struct Gh {
     watches: github::Watches<Watch>,
 }
 
-/// How long Settings → Plugins waits for what asked it to settle: past the
-/// launch (its first publish), then a moment.
 const PAGE_SETTLE_LAUNCH: std::time::Duration = std::time::Duration::from_millis(1500);
 const PAGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 
 pub struct Bridge {
     host: ScriptHost,
-    /// A publish of Settings → Plugins on its way (`publish_page`), and
-    /// whether one has been made.
     page_due: Cell<bool>,
     page_published: Cell<bool>,
-    /// Where each plugin's requests may go, as its manifest names them.
     network: network::Network,
     windows: WindowFactory,
     page: Shared,
@@ -224,108 +172,65 @@ pub struct Bridge {
     state: Cell<&'static str>,
     items: RefCell<Vec<Item>>,
     dirs: RefCell<Option<(PathBuf, PathBuf)>>,
-    /// What zgx loads now (plugins, then the templates' own).
     loaded: RefCell<Vec<Plugin>>,
-    /// The ids whose `plugin.<id>.*` are registered.
     exposed: RefCell<HashSet<String>>,
     calls: RefCell<HashMap<String, Calls>>,
     inbox: RefCell<HashMap<String, Inbox>>,
     item_menus: RefCell<BTreeMap<String, Vec<Value>>>,
     toasted: RefCell<HashMap<String, Instant>>,
-    /// What was said once this run: a signing key's notice (`key-notice:<id>`),
-    /// and a template package whose window opened as it arrived
-    /// (`template:<name>`: no notice for it as well).
     told: RefCell<HashSet<String>>,
-    /// `<data>/templates`, as the engine's data dir says (from its config).
     templates_root: Option<PathBuf>,
-    /// What `.live` holds now.
+    uses_live_entry: bool,
     overlay: RefCell<live::Overlay>,
-    /// What `.live` was laid down from: a look that finds the same composes
-    /// nothing.
     laid: RefCell<live::Laid>,
-    /// A look is on its way (its file work off this thread); another asked
-    /// meanwhile runs once it's done.
     looking: Cell<bool>,
     look_again: Cell<bool>,
-    /// The app itself switched templates (its Templates page, the host's
-    /// menu): the next switch a look finds is yours, and isn't noticed.
     chose: Cell<bool>,
-    /// Whether the active template is trusted (preview.rs), as of its id,
-    /// its files' stamp and the approvals file's.
-    trust: RefCell<Option<((String, String, String), bool)>>,
-    /// A template's files that failed (`<id>:<rel>`, by the file as it stood),
-    /// Zeron's showing in their place until they change.
+    trust: RefCell<Option<live::Judged>>,
     failed_files: RefCell<recovery::Failures>,
-    /// Templates set aside whole (by id, as their files were), until edited.
     broken: RefCell<recovery::Failures>,
-    /// How many files fell back, by template, this run.
     fallbacks: RefCell<HashMap<String, usize>>,
-    /// The templates page's data (screens/templates).
     templates_page: Shared,
-    /// Plugins that failed, kept out until they change.
     failed_plugins: RefCell<recovery::Failures>,
+    missing_entries: RefCell<MissingEntryRecovery>,
+    list_version: RefCell<Option<(String, u64)>>,
+    connection_gen: Cell<u64>,
+    plugins_watch_gen: Cell<u64>,
+    builtin_registered: Cell<bool>,
+    saw_explicit_builtin_readiness: Cell<bool>,
+    user_root_confirmed: Cell<bool>,
+    reconcile_state: RefCell<ReconcileState>,
     ui: zgx::widgets::WeakUi,
-    /// Templates' theme files, read once a change (their previews).
     looks: looks::Cache,
-    /// Each plugin's records (`records`), and what keeps them up to date.
     records: RefCell<HashMap<String, Shared>>,
     records_effect: RefCell<Option<zgx::reactive::Effect>>,
-    /// What each plugin's nodes couldn't do, by plugin: as of which version,
-    /// and in words ("Focus timer needs a session, but it's in the title bar").
     problems: RefCell<HashMap<String, (String, String)>>,
-    /// Each plugin's pages (`add_page`), in the order added, and the list
-    /// the sidebar draws (`plugins.pages`).
     pages: RefCell<BTreeMap<String, Vec<Json>>>,
     pages_shared: Shared,
-    /// The main window's view, for zgx's report of what's in it.
     view: RefCell<Option<zgx::compose::ViewHandle>>,
-    /// Each plugin's GitHub ("github", lent by proxy): what it hears of the
-    /// sessions it shows, and the engine's watches of them (`github`).
     gh: RefCell<HashMap<String, Gh>>,
-    /// Each plugin's storage (`zeron.store`): its `plugin.<id>.store` and
-    /// what it holds, kept in `<data>/plugins/.storage/<id>.json`.
     stores: RefCell<HashMap<String, Store>>,
-    /// Each plugin's settings (`settings`): what it declares and what you
-    /// set; the list Settings draws a page of each from
-    /// (`plugins.settings`, the app's alone), and each plugin's values
-    /// (`plugin.<id>.settings`, its own, read only).
     settings: RefCell<settings::Book>,
     settings_list: Shared,
     settings_own: RefCell<HashMap<String, Shared>>,
-    /// The main window's dialogs (a folder setting's).
     dialogs: zgx_desktop::FileDialogs,
-    /// What building each plugin's nodes costs, as its SDK last said.
     costs: RefCell<HashMap<String, Json>>,
-    /// Has the templates folder looked at (and watched) again, as it moves.
     rewatch: RefCell<Option<zgx::task::LatestSender<()>>>,
     tasks: TaskSpawner,
+    rpc: RefCell<Option<Rpc>>,
+    plugins_watch: RefCell<Option<crate::engine::rpc::SetUpWatch>>,
     watches: RefCell<Vec<crate::engine::rpc::SetUpWatch>>,
     pub(crate) consent: RefCell<Option<consent::Consent>>,
     reviewed: Cell<bool>,
-    /// Another device's plugins, shown by Settings → Plugins' switcher
-    /// (`plugins.remote`; never loaded here).
     pub(crate) remote: remote::Remote,
     me: RefCell<Weak<Bridge>>,
-    /// The window's first load is still to come (until `set_view`):
-    /// plugins applied before it load with it, no reload.
     first_load: Cell<bool>,
 }
 
-/// What plugins may read and ask of the app, each behind its permission,
-/// and every declared hook behind "ui.add".
 pub fn expose_surface(host: &ScriptHost) {
-    // Names under `zeron` are the app's alone, whatever a plugin is called
-    // (its slots and commands are its own names anyway).
     host.reserve_prefix("zeron");
-    // Adding before or after any element, by any selector, is "ui.add"'s
-    // (replacing is "ui.change"'s, an OverrideElement of the selector as
-    // written).
     host.require_contribution_capability(Capability::Named(grants::UI_ADD.into()));
-    // What a file or a reply's block is, as an element gives it: a token
-    // (`tokens`), never the path or the text.
     tokens::install(host);
-    // Slots whose place gives what only "files.read" reads (Git's: a
-    // checkout's folder, its remote, commits' authors).
     for slot in grants::FILES_SLOTS {
         host.expose_hook(format!("slot:{slot}"), Some(Capability::Named(grants::UI_ADD_FILES.into())));
     }
@@ -340,7 +245,6 @@ pub fn expose_surface(host: &ScriptHost) {
     }
 }
 
-/// Plugin `id`'s own calls, messages and actions, open to it alone.
 pub fn expose_own(host: &ScriptHost, id: &str) {
     let own = grants::own(id);
     for name in grants::OWN_SHARED {
@@ -349,34 +253,13 @@ pub fn expose_own(host: &ScriptHost, id: &str) {
     for name in grants::OWN_ACTIONS {
         host.expose_action(format!("plugin.{id}.{name}"), Some(own.clone()));
     }
-    // What's behind a token an element gave it, as its records allow.
     tokens::serve(host, id, &host.shared(&format!("plugin.{id}.records"), Value::Nil));
 }
 
-/// The plugin watches on connection `rpc`. The engine answers them (and
-/// every plugin call) `setup_incomplete` while the account's setup isn't
-/// finished (no organization chosen): then they're asked again once it is
-/// (`auth::set_up`), on the same connection, so plugins load as setup
-/// finishes, with no relaunch. Settings → Plugins says so meanwhile.
-/// How long a launch waits for an engine already running to say which
-/// plugins it allows: an answer is a few milliseconds; past this the
-/// window doesn't wait, and they come with the connection as ever.
 const PRELOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// The plugins an engine that's already running allows (`WatchPlugins`'
-/// first word), heard before the window's first load, which then loads
-/// them with it. Otherwise their list came with the connection, after the
-/// first frame, and loading them took a reload of every script in the
-/// window (a fifth of a second on an M5 Max, as the first keys are typed);
-/// the list the connection brings is now the one loaded, and changes
-/// nothing. Only what the engine says is loaded, as ever: with no engine
-/// running (a cold start), or none answering in `PRELOAD_WAIT`, nothing.
 fn preload(b: &Rc<Bridge>) {
     let Some((port, data_dir)) = engine::get().ipc_endpoint() else { return };
-    // No engine was running at launch (none holds its data dir, or the one
-    // that does is the one this launch started, still coming up): there's
-    // none yet to ask, so none is dialled, as on a cold start before (on
-    // Windows, a port nobody listens on takes the whole wait to say so).
     if engine::get().started_engine() || !zeron_launch::data_dir_held(&data_dir) {
         return;
     }
@@ -388,24 +271,105 @@ fn preload(b: &Rc<Bridge>) {
     }
 }
 
+fn accept_plugins_watch_generation(
+    active_gen: u64,
+    callback_gen: u64,
+    mark_builtin_registered: bool,
+    builtin_registered: &Cell<bool>,
+) -> bool {
+    if active_gen != callback_gen {
+        return false;
+    }
+    if mark_builtin_registered {
+        builtin_registered.set(true);
+    }
+    true
+}
+
+fn start_plugins_watch(b: &Rc<Bridge>, rpc: &Rpc, mark_builtin_registered: bool) {
+    let watch_gen = b.plugins_watch_gen.get().wrapping_add(1);
+    b.plugins_watch_gen.set(watch_gen);
+    let me = Rc::downgrade(b);
+    let wait_me = Rc::downgrade(b);
+    let watch = rpc.watch_set_up(
+        "WatchPlugins",
+        json!({}),
+        move |item| {
+            if let Some(b) = me.upgrade() {
+                if !accept_plugins_watch_generation(
+                    b.plugins_watch_gen.get(),
+                    watch_gen,
+                    mark_builtin_registered,
+                    &b.builtin_registered,
+                ) {
+                    return;
+                }
+                b.heard(&item);
+            }
+        },
+        move |again| {
+            if let Some(b) = wait_me.upgrade() {
+                b.wait_for_setup(again);
+            }
+        },
+    );
+    *b.plugins_watch.borrow_mut() = Some(watch);
+}
+
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
-    // Zeron's own plugins, shipped beside the app's scripts: the engine
-    // scans them with yours (each connection: an engine started again
-    // forgets).
+    let next_gen = b.connection_gen.get().wrapping_add(1);
+    b.connection_gen.set(next_gen);
+    *b.rpc.borrow_mut() = Some(rpc.clone());
+    b.missing_entries.borrow_mut().clear();
+    b.user_root_confirmed.set(false);
+    b.saw_explicit_builtin_readiness.set(false);
+    if withhold_unconfirmed_user_items(&mut b.items.borrow_mut()) {
+        b.apply();
+    }
     let builtin = builtin_dir();
     if builtin.is_dir() {
+        b.builtin_registered.set(false);
+        let dev = crate::is_dev_builtin_root();
+        let me = Rc::downgrade(b);
+        let rpc_for_builtin = rpc.clone();
         b.tasks.spawn(async move {
             let asked = crate::auth::after_setup(|| {
                 let builtin = builtin.clone();
-                async move { call("SetBuiltinPlugins", json!({ "dir": builtin })).await }
+                let params = if dev {
+                    json!({ "dir": builtin, "dev": true })
+                } else {
+                    json!({ "dir": builtin })
+                };
+                async move { call("SetBuiltinPlugins", params).await }
             });
-            if let Err(error) = asked.await {
-                eprintln!("zeron-zgx: Zeron's own plugins weren't loaded: {error}");
+            match asked.await {
+                Ok(reply) => {
+                    if let Some(b) = me.upgrade()
+                        && b.connection_gen.get() == next_gen
+                    {
+                        if reply["roots"]["builtin"].as_bool().is_some()
+                            || b.saw_explicit_builtin_readiness.get()
+                        {
+                            b.saw_explicit_builtin_readiness.set(true);
+                            b.builtin_registered.set(true);
+                        } else {
+                            // Legacy engines omit `roots.builtin` and frame revisions:
+                            // replace the pre-registration watch and retire its
+                            // generation so a delayed pre-registration frame can never
+                            // erase built-ins after registration succeeds.
+                            start_plugins_watch(&b, &rpc_for_builtin, true);
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("zeron-zgx: Zeron's own plugins weren't loaded: {error}");
+                }
             }
         });
+    } else {
+        b.builtin_registered.set(true);
     }
-    // Asked again once setup is finished (`Rpc::watch_set_up`), the page
-    // saying so meanwhile (`wait_for_setup`).
+    start_plugins_watch(b, rpc, false);
     let wait = |b: &Rc<Bridge>| {
         let me = Rc::downgrade(b);
         move |again: crate::engine::rpc::Again| {
@@ -415,17 +379,6 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
         }
     };
     let mut watches = Vec::new();
-    let me = Rc::downgrade(b);
-    watches.push(rpc.watch_set_up(
-        "WatchPlugins",
-        json!({}),
-        move |item| {
-            if let Some(b) = me.upgrade() {
-                b.heard(&item);
-            }
-        },
-        wait(b),
-    ));
     let me = Rc::downgrade(b);
     watches.push(rpc.watch_set_up(
         "ServePluginTools",
@@ -449,20 +402,796 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
         wait(b),
     ));
     *b.watches.borrow_mut() = watches;
-    // Another device's, if Settings → Plugins shows one.
     remote::load(b);
 }
 
-/// The plugins in `before` gone from `now`: removed, or there again from
-/// somewhere else (another source) under the same id. An update from where
-/// it came keeps what it had.
-fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
-    let origin = |i: &Item| (i.json["source"]["kind"].clone(), i.json["source"]["url"].clone(), i.json["source"]["path"].clone());
-    before
-        .iter()
-        .filter(|old| !now.iter().any(|new| new.id() == old.id() && origin(new) == origin(old)))
-        .map(|old| (old.id().to_string(), old.clone()))
+type Origin = (bool, Json, Json, Json);
+
+#[derive(Clone, Debug, PartialEq)]
+struct KnownOrigin {
+    origin: Origin,
+    user_root: Option<String>,
+    sidebar_filter: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReconcileState {
+    known_origins: HashMap<String, KnownOrigin>,
+    confirmed_user_root: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MissingEntry {
+    id: String,
+    hash: String,
+    entry: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MissingEntryState {
+    /// Failed while an earlier `ListPlugins` rescan was already in flight (or
+    /// during preload / offline TOCTOU); withheld until a rescan started *after*
+    /// this failure completes or the engine reconnects.
+    Pending { conn_gen: u64, hash: String, entry: PathBuf },
+    /// A `ListPlugins` rescan started after this entry was seen missing is in flight.
+    Rescanning { conn_gen: u64, hash: String, entry: PathBuf },
+    /// A `ListPlugins` rescan started after this entry was seen missing has
+    /// already completed; allow one reload if the file is now on disk, and
+    /// never spin on further rescans for the same `(conn_gen, hash, entry)`.
+    Exhausted { conn_gen: u64, hash: String, entry: PathBuf },
+    /// Withdrawn by preflight while no live `Rpc` was available; not withheld so
+    /// an explicit reload can load it if the files return before reconnect.
+    OfflineWithdrawn { conn_gen: u64, hash: String, entry: PathBuf },
+}
+
+impl MissingEntryState {
+    fn matches(&self, conn_gen: u64, hash: &str, entry: &Path) -> bool {
+        match self {
+            Self::Pending { conn_gen: g, hash: h, entry: e }
+            | Self::Rescanning { conn_gen: g, hash: h, entry: e }
+            | Self::Exhausted { conn_gen: g, hash: h, entry: e }
+            | Self::OfflineWithdrawn { conn_gen: g, hash: h, entry: e } => {
+                *g == conn_gen && h == hash && recovery::same_entry_path(e, entry)
+            }
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct MissingEntryRecovery {
+    by_id: HashMap<String, MissingEntryState>,
+    rescan_inflight_gen: Option<u64>,
+}
+
+impl MissingEntryRecovery {
+    fn has_unloaded(&self, loaded: &[Plugin]) -> bool {
+        self.by_id.keys().any(|id| !loaded.iter().any(|p| p.name == *id))
+    }
+
+    fn clear(&mut self) {
+        self.by_id.clear();
+        self.rescan_inflight_gen = None;
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.by_id.remove(id);
+    }
+
+    fn clear_offline_loaded(&mut self, loaded: &[Plugin]) {
+        self.by_id.retain(|id, state| {
+            !(matches!(state, MissingEntryState::OfflineWithdrawn { .. })
+                && loaded.iter().any(|p| p.name == *id))
+        });
+    }
+
+    fn retain_active(&mut self, items: &[Item]) {
+        self.by_id.retain(|id, state| {
+            items.iter().any(|i| {
+                i.id() == id
+                    && i.status() == "on"
+                    && i.plugin().is_some_and(|p| match state {
+                        MissingEntryState::Pending { hash, entry, .. }
+                        | MissingEntryState::Rescanning { hash, entry, .. }
+                        | MissingEntryState::Exhausted { hash, entry, .. }
+                        | MissingEntryState::OfflineWithdrawn { hash, entry, .. } => {
+                            i.hash() == hash && recovery::same_entry_path(&p.entry, entry)
+                        }
+                    })
+            })
+        });
+    }
+
+    fn is_withheld(&self, id: &str, conn_gen: u64, hash: &str, entry: &Path) -> bool {
+        matches!(
+            self.by_id.get(id),
+            Some(state @ (MissingEntryState::Pending { .. } | MissingEntryState::Rescanning { .. }))
+                if state.matches(conn_gen, hash, entry)
+        )
+    }
+
+    fn is_exhausted(&self, id: &str, conn_gen: u64, hash: &str, entry: &Path) -> bool {
+        matches!(
+            self.by_id.get(id),
+            Some(state @ MissingEntryState::Exhausted { .. }) if state.matches(conn_gen, hash, entry)
+        )
+    }
+
+    fn record_offline_missing(&mut self, missing: &[MissingEntry], conn_gen: u64) {
+        if conn_gen == 0 {
+            return;
+        }
+        for m in missing {
+            let keep_existing = matches!(
+                self.by_id.get(&m.id),
+                Some(state @ (MissingEntryState::Pending { .. } | MissingEntryState::Rescanning { .. } | MissingEntryState::Exhausted { .. }))
+                    if state.matches(conn_gen, &m.hash, &m.entry)
+            );
+            if !keep_existing {
+                self.by_id.insert(
+                    m.id.clone(),
+                    MissingEntryState::OfflineWithdrawn {
+                        conn_gen,
+                        hash: m.hash.clone(),
+                        entry: m.entry.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn problem_for(&self, id: &str, conn_gen: u64, hash: &str, entry: &Path) -> Option<&'static str> {
+        match self.by_id.get(id)? {
+            state @ MissingEntryState::Exhausted { .. } if state.matches(conn_gen, hash, entry) => {
+                Some(MISSING_SNAPSHOT_PROBLEM)
+            }
+            state @ MissingEntryState::OfflineWithdrawn { .. }
+                if conn_gen > 0 && state.matches(conn_gen, hash, entry) =>
+            {
+                Some(OFFLINE_MISSING_SNAPSHOT_PROBLEM)
+            }
+            state @ MissingEntryState::Pending { .. }
+                if conn_gen > 0
+                    && self.rescan_inflight_gen != Some(conn_gen)
+                    && state.matches(conn_gen, hash, entry) =>
+            {
+                Some(OFFLINE_MISSING_SNAPSHOT_PROBLEM)
+            }
+            _ => None,
+        }
+    }
+
+    fn begin_rescan_if_needed(&mut self, missing: &[MissingEntry], conn_gen: u64) -> bool {
+        if conn_gen == 0 || missing.is_empty() || self.rescan_inflight_gen == Some(conn_gen) {
+            return false;
+        }
+        let mut any_new = false;
+        for m in missing {
+            let skip = matches!(
+                self.by_id.get(&m.id),
+                Some(state @ (MissingEntryState::Rescanning { .. } | MissingEntryState::Exhausted { .. }))
+                    if state.matches(conn_gen, &m.hash, &m.entry)
+            );
+            if !skip {
+                any_new = true;
+                self.by_id.insert(
+                    m.id.clone(),
+                    MissingEntryState::Rescanning {
+                        conn_gen,
+                        hash: m.hash.clone(),
+                        entry: m.entry.clone(),
+                    },
+                );
+            }
+        }
+        if any_new {
+            self.rescan_inflight_gen = Some(conn_gen);
+        }
+        any_new
+    }
+
+    fn withhold_until_reconnect(&mut self, failed: &[MissingEntry], conn_gen: u64) {
+        for m in failed {
+            self.by_id.insert(
+                m.id.clone(),
+                MissingEntryState::Pending {
+                    conn_gen,
+                    hash: m.hash.clone(),
+                    entry: m.entry.clone(),
+                },
+            );
+        }
+    }
+
+    fn queue_from_failure(&mut self, failed: &[MissingEntry], conn_gen: u64) -> bool {
+        if conn_gen == 0 || failed.is_empty() {
+            return false;
+        }
+        if self.rescan_inflight_gen == Some(conn_gen) {
+            for m in failed {
+                if !self.is_exhausted(&m.id, conn_gen, &m.hash, &m.entry) {
+                    self.by_id.insert(
+                        m.id.clone(),
+                        MissingEntryState::Pending {
+                            conn_gen,
+                            hash: m.hash.clone(),
+                            entry: m.entry.clone(),
+                        },
+                    );
+                }
+            }
+            return false;
+        }
+        self.begin_rescan_if_needed(failed, conn_gen)
+    }
+
+    fn finish_rescan(&mut self, conn_gen: u64) {
+        if self.rescan_inflight_gen == Some(conn_gen) {
+            self.rescan_inflight_gen = None;
+        }
+        for state in self.by_id.values_mut() {
+            if let MissingEntryState::Rescanning { conn_gen: g, hash, entry } = state
+                && *g == conn_gen
+            {
+                *state = MissingEntryState::Exhausted {
+                    conn_gen: *g,
+                    hash: hash.clone(),
+                    entry: entry.clone(),
+                };
+            }
+        }
+    }
+}
+
+fn missing_snapshot_problem(
+    item: &Item,
+    loaded: &[Plugin],
+    missing_recovery: &MissingEntryRecovery,
+    conn_gen: u64,
+) -> Option<&'static str> {
+    if item.status() != "on" || loaded.iter().any(|p| p.name == item.id()) {
+        return None;
+    }
+    let plugin = item.plugin()?;
+    missing_recovery.problem_for(item.id(), conn_gen, item.hash(), &plugin.entry)
+}
+
+fn entry_is_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn partition_ready_plugins(
+    items: &[Item],
+    failed_plugins: &mut recovery::Failures,
+    missing_recovery: &MissingEntryRecovery,
+    conn_gen: u64,
+    entry_exists: impl Fn(&Path) -> bool,
+) -> (Vec<Plugin>, Vec<MissingEntry>) {
+    let mut want = Vec::new();
+    let mut missing = Vec::new();
+    for item in items {
+        if failed_plugins.holds(item.id(), item.hash()) {
+            continue;
+        }
+        let Some(plugin) = item.plugin() else {
+            continue;
+        };
+        if missing_recovery.is_withheld(item.id(), conn_gen, item.hash(), &plugin.entry) {
+            missing.push(MissingEntry {
+                id: item.id().to_string(),
+                hash: item.hash().to_string(),
+                entry: plugin.entry,
+            });
+            continue;
+        }
+        if entry_exists(&plugin.entry) {
+            want.push(plugin);
+        } else {
+            missing.push(MissingEntry {
+                id: item.id().to_string(),
+                hash: item.hash().to_string(),
+                entry: plugin.entry,
+            });
+        }
+    }
+    (want, missing)
+}
+
+fn normalize_root_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    let normalized = trimmed
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let normalized = {
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() {
+            "/".to_owned()
+        } else {
+            stripped.to_owned()
+        }
+    };
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn item_user_root(i: &Item) -> Option<String> {
+    if i.builtin() {
+        return None;
+    }
+    let dir = i.json["dir"].as_str()?;
+    Path::new(dir)
+        .parent()
+        .and_then(|p| p.to_str())
+        .and_then(normalize_root_key)
+}
+
+fn item_origin(i: &Item) -> Origin {
+    (
+        i.builtin(),
+        i.json["source"]["kind"].clone(),
+        i.json["source"]["url"].clone(),
+        i.json["source"]["path"].clone(),
+    )
+}
+
+fn item_confirmed_origin(i: &Item) -> Option<Origin> {
+    if i.builtin() {
+        return Some(item_origin(i));
+    }
+    (!i.json["source_indeterminate"].as_bool().unwrap_or(false)).then(|| item_origin(i))
+}
+
+fn item_known_origin(i: &Item) -> Option<Origin> {
+    if i.builtin() {
+        return Some(item_origin(i));
+    }
+    let source_unknown =
+        i.json["source_indeterminate"].as_bool().unwrap_or(false) && i.json["source"].is_null();
+    (!source_unknown).then(|| item_origin(i))
+}
+
+fn item_changes_sidebar(item: &Item) -> bool {
+    grants::capabilities(item.id(), &item.permissions(), &item.change(), &[])
+        .contains(&Capability::Named("zeron.sidebar.filter".into()))
+}
+
+/// The authoritative plugins in `before` gone from `now`: removed, or there
+/// again from somewhere else (another origin, another user plugin root, or
+/// built-in vs user) under the same id. Shadowed user rows squatting a
+/// built-in's id are ignored so removing a squatting user folder never erases
+/// the active built-in's state.
+fn gone_with_origins(
+    before: &[Item],
+    now: &[Item],
+    state: &ReconcileState,
+    user_ready: bool,
+    incoming_user_root: Option<&str>,
+) -> Vec<(String, Item)> {
+    let before_auth = authoritative_items(before);
+    let now_auth = authoritative_items(now);
+    before_auth
+        .into_iter()
+        .filter(|old| {
+            !now_auth.iter().any(|new| {
+                if new.id() != old.id() || new.builtin() != old.builtin() {
+                    return false;
+                }
+                if old.builtin() {
+                    return true;
+                }
+                if !user_ready {
+                    return true;
+                }
+                let old_root = state
+                    .known_origins
+                    .get(old.id())
+                    .and_then(|k| k.user_root.clone())
+                    .or_else(|| state.confirmed_user_root.clone())
+                    .or_else(|| item_user_root(old));
+                let new_root = incoming_user_root
+                    .map(str::to_owned)
+                    .or_else(|| item_user_root(new));
+                if let (Some(prev_root), Some(curr_root)) = (old_root, new_root)
+                    && prev_root != curr_root
+                {
+                    return false;
+                }
+                let old_origin = state
+                    .known_origins
+                    .get(old.id())
+                    .map(|k| k.origin.clone())
+                    .or_else(|| item_known_origin(old));
+                let new_confirmed = item_confirmed_origin(new);
+                match (old_origin, new_confirmed) {
+                    (Some(prev), Some(curr)) => prev == curr,
+                    _ => true,
+                }
+            })
+        })
+        .map(|old| (old.id().to_string(), old))
         .collect()
+}
+
+#[cfg(test)]
+fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
+    gone_with_origins(before, now, &ReconcileState::default(), true, None)
+}
+
+fn frame_has_version(frame: &Json) -> bool {
+    frame["instance"].as_str().is_some() && frame["revision"].as_u64().is_some()
+}
+
+fn should_reconcile_rescan_reply(reply: &Json) -> bool {
+    reply.get("plugins").is_some_and(Json::is_array) && frame_has_version(reply)
+}
+
+fn frame_is_not_stale(latest: &Option<(String, u64)>, frame: &Json) -> bool {
+    let (Some(inst), Some(rev)) = (frame["instance"].as_str(), frame["revision"].as_u64()) else {
+        return true;
+    };
+    !matches!(latest, Some((cur_inst, cur_rev)) if cur_inst == inst && rev < *cur_rev)
+}
+
+fn accept_frame_version(latest: &mut Option<(String, u64)>, frame: &Json) -> bool {
+    if !frame_is_not_stale(latest, frame) {
+        return false;
+    }
+    if let (Some(inst), Some(rev)) = (frame["instance"].as_str(), frame["revision"].as_u64()) {
+        *latest = Some((inst.to_owned(), rev));
+    }
+    true
+}
+
+fn frame_builtin_ready(frame: &Json, builtin_registered: bool) -> bool {
+    if let Some(explicit) = frame["roots"]["builtin"].as_bool() {
+        return explicit;
+    }
+    builtin_registered
+        || frame["plugins"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["builtin"].as_bool().unwrap_or(false)))
+}
+
+fn withhold_item(item: &mut Item) -> bool {
+    let mut changed = false;
+    if item.status() == "on" {
+        item.json["status"] = json!("off");
+        changed = true;
+    }
+    for key in ["allowed", "permissions", "network_hosts"] {
+        if item.json[key].as_array().is_none_or(|a| !a.is_empty()) {
+            item.json[key] = json!([]);
+            changed = true;
+        }
+    }
+    if let Some(obj) = item.json.as_object_mut()
+        && obj.remove("snapshot").is_some()
+    {
+        changed = true;
+    }
+    changed
+}
+
+fn withhold_unconfirmed_user_items(items: &mut [Item]) -> bool {
+    let mut withheld_any = false;
+    for item in items.iter_mut() {
+        if !item.builtin() && withhold_item(item) {
+            withheld_any = true;
+        }
+    }
+    withheld_any
+}
+
+/// Merge an incoming engine plugin list with `before` while respecting
+/// per-root readiness (`roots.user`, `roots.builtin`, and
+/// `roots.builtin_integrity_failed`).
+///
+/// When a root is transiently unready (e.g. a newly restarted engine pushed its
+/// first `WatchPlugins` frame before `SetBuiltinPlugins` ran, or a root failed
+/// to enumerate), prior items belonging to that unready root are kept in the
+/// merged list and excluded from `gone` so desktop never unloads them or erases
+/// their persisted `ui.persist`/`ui.state` data across restarts.
+///
+/// By contrast, when `builtin_integrity_failed` is true (the packaged built-in
+/// folder failed integrity verification), prior built-ins are NOT kept runnable:
+/// they are downgraded to `status: "broken"` with their `snapshot`,
+/// `permissions`, and `network_hosts` stripped so `apply()` immediately unloads
+/// their VMs and revokes their grants without calling `forget()` (preserving
+/// user settings and continuing to block any squatting user plugin).
+///
+/// Similarly, when `state_unreadable` is true (the engine could not read or
+/// parse `.state.json`), preserved rows for unready roots are withheld (`off`,
+/// no snapshot, empty grants/hosts) so desktop unloads their VMs immediately
+/// without calling `forget()`.
+///
+/// When `require_user_confirmation` is true (after an engine reconnect or
+/// instance change, before the active engine has authoritatively scanned the
+/// user plugins root), omitted prior user-plugin rows are also preserved with
+/// their snapshots and grants withheld so a fresh engine that cannot yet
+/// enumerate the user directory never leaves a previous connection's user
+/// plugin running with stale grants.
+fn reconcile_list(
+    before: &[Item],
+    mut incoming: Vec<Item>,
+    state: &mut ReconcileState,
+    user_plugins_root: Option<&str>,
+    user_ready: bool,
+    builtin_ready: bool,
+    builtin_integrity_failed: bool,
+    state_unreadable: bool,
+    require_user_confirmation: bool,
+) -> (Vec<Item>, Vec<(String, Item, bool)>) {
+    let incoming_user_root = user_plugins_root
+        .and_then(normalize_root_key)
+        .or_else(|| incoming.iter().find_map(item_user_root));
+    for old in authoritative_items(before) {
+        if old.builtin() {
+            continue;
+        }
+        let id = old.id().to_string();
+        let sidebar_filter = item_changes_sidebar(&old);
+        let old_root = item_user_root(&old).or_else(|| state.confirmed_user_root.clone());
+        if let Some(entry) = state.known_origins.get_mut(&id) {
+            entry.sidebar_filter |= sidebar_filter;
+            if entry.user_root.is_none() {
+                entry.user_root = old_root;
+            }
+        } else if let Some(origin) = item_known_origin(&old) {
+            state.known_origins.insert(
+                id,
+                KnownOrigin {
+                    origin,
+                    user_root: old_root,
+                    sidebar_filter,
+                },
+            );
+        }
+    }
+    let root_switched_confirmed = user_ready
+        && matches!(
+            (state.confirmed_user_root.as_deref(), incoming_user_root.as_deref()),
+            (Some(prev), Some(curr)) if prev != curr
+        );
+    let root_differs_unready = !user_ready
+        && matches!(
+            (state.confirmed_user_root.as_deref(), incoming_user_root.as_deref()),
+            (Some(prev), Some(curr)) if prev != curr
+        );
+    for old in before {
+        if old.builtin() {
+            if builtin_integrity_failed {
+                if !incoming.iter().any(|new| new.id() == old.id() && new.builtin()) {
+                    let mut broken = old.clone();
+                    broken.json["status"] = json!("broken");
+                    broken.json["error"] =
+                        json!("Zeron's built-in plugins failed integrity verification");
+                    broken.json["allowed"] = json!([]);
+                    broken.json["permissions"] = json!([]);
+                    broken.json["network_hosts"] = json!([]);
+                    if let Some(obj) = broken.json.as_object_mut() {
+                        obj.remove("snapshot");
+                    }
+                    incoming.push(broken);
+                }
+            } else if !builtin_ready
+                && !incoming.iter().any(|new| new.id() == old.id() && new.builtin())
+            {
+                let mut kept = old.clone();
+                if state_unreadable {
+                    withhold_item(&mut kept);
+                }
+                incoming.push(kept);
+            }
+        } else if let Some(existing) = incoming
+            .iter_mut()
+            .find(|new| new.id() == old.id() && !new.builtin())
+        {
+            let incoming_source_confirmed =
+                !existing.json["source_indeterminate"].as_bool().unwrap_or(false);
+            let old_entry = state.known_origins.get(old.id());
+            let same_root = !root_switched_confirmed
+                && !root_differs_unready
+                && match (
+                    old_entry
+                        .and_then(|k| k.user_root.as_deref())
+                        .or(state.confirmed_user_root.as_deref()),
+                    incoming_user_root.as_deref(),
+                ) {
+                    (Some(prev), Some(curr)) => prev == curr,
+                    _ => true,
+                };
+            let same_origin = same_root
+                && incoming_source_confirmed
+                && old_entry.is_some_and(|prev| prev.origin == item_origin(existing));
+            if existing.json["update_indeterminate"].as_bool().unwrap_or(false)
+                && existing.json["update"].is_null()
+                && !old.json["update"].is_null()
+                && existing.json["hash"] == old.json["hash"]
+                && same_origin
+            {
+                existing.json["update"] = old.json["update"].clone();
+            }
+        } else if !user_ready {
+            let mut kept = old.clone();
+            if state_unreadable || require_user_confirmation {
+                withhold_item(&mut kept);
+            }
+            incoming.push(kept);
+        }
+    }
+    for item in &mut incoming {
+        if !item.builtin() {
+            let unconfirmed_source =
+                item.json["source_indeterminate"].as_bool().unwrap_or(false);
+            let unready_origin_mismatch = !user_ready
+                && item_confirmed_origin(item).is_some_and(|curr| {
+                    state
+                        .known_origins
+                        .get(item.id())
+                        .is_some_and(|prev| prev.origin != curr)
+                });
+            if root_differs_unready
+                || unconfirmed_source
+                || unready_origin_mismatch
+                || (!user_ready && require_user_confirmation)
+            {
+                withhold_item(item);
+            }
+        }
+    }
+    if state_unreadable {
+        for item in &mut incoming {
+            withhold_item(item);
+        }
+    }
+    let builtin_ids: HashSet<String> = incoming
+        .iter()
+        .filter(|i| i.builtin())
+        .map(|i| i.id().to_string())
+        .collect();
+    for item in &mut incoming {
+        if !item.builtin() && builtin_ids.contains(item.id()) {
+            item.json["status"] = json!("broken");
+            if let Some(obj) = item.json.as_object_mut() {
+                obj.remove("snapshot");
+            }
+        }
+    }
+    incoming.sort_by_key(|a| a.name().to_lowercase());
+    let removed: Vec<(String, Item, bool)> = gone_with_origins(
+        before,
+        &incoming,
+        state,
+        user_ready,
+        incoming_user_root.as_deref(),
+    )
+    .into_iter()
+    .map(|(id, old)| {
+        let had_sidebar = state
+            .known_origins
+            .get(&id)
+            .is_some_and(|k| k.sidebar_filter);
+        (id, old, had_sidebar)
+    })
+    .collect();
+    if !user_ready {
+        for (id, old, _) in &removed {
+            if !old.builtin() {
+                state.known_origins.remove(id);
+            }
+        }
+        return (incoming, removed);
+    }
+    let now_auth = authoritative_items(&incoming);
+    let live_user_ids: HashSet<String> = now_auth
+        .iter()
+        .filter(|i| !i.builtin())
+        .map(|i| i.id().to_string())
+        .collect();
+    if root_switched_confirmed {
+        state.known_origins.clear();
+    } else {
+        state.known_origins.retain(|id, _| live_user_ids.contains(id));
+    }
+    if incoming_user_root.is_some() {
+        state.confirmed_user_root = incoming_user_root.clone();
+    }
+    let active_root = incoming_user_root
+        .clone()
+        .or_else(|| state.confirmed_user_root.clone());
+    for item in &now_auth {
+        if item.builtin() {
+            continue;
+        }
+        let id = item.id().to_string();
+        let sidebar_filter = item_changes_sidebar(item);
+        let item_root = incoming_user_root
+            .clone()
+            .or_else(|| item_user_root(item))
+            .or_else(|| active_root.clone());
+        if let Some(confirmed) = item_confirmed_origin(item) {
+            let changed = state.known_origins.get(&id).is_some_and(|prev| {
+                prev.origin != confirmed
+                    || matches!(
+                        (prev.user_root.as_deref(), item_root.as_deref()),
+                        (Some(pr), Some(nr)) if pr != nr
+                    )
+            });
+            if changed {
+                state.known_origins.insert(
+                    id,
+                    KnownOrigin {
+                        origin: confirmed,
+                        user_root: item_root,
+                        sidebar_filter,
+                    },
+                );
+            } else if let Some(entry) = state.known_origins.get_mut(&id) {
+                entry.origin = confirmed;
+                if entry.user_root.is_none() {
+                    entry.user_root = item_root;
+                }
+                entry.sidebar_filter |= sidebar_filter;
+            } else {
+                state.known_origins.insert(
+                    id,
+                    KnownOrigin {
+                        origin: confirmed,
+                        user_root: item_root,
+                        sidebar_filter,
+                    },
+                );
+            }
+        } else if !state.known_origins.contains_key(&id)
+            && let Some(known) = item_known_origin(item)
+        {
+            state.known_origins.insert(
+                id,
+                KnownOrigin {
+                    origin: known,
+                    user_root: item_root,
+                    sidebar_filter,
+                },
+            );
+        }
+    }
+    (incoming, removed)
+}
+
+/// Select the single authoritative item for `id`, preferring a built-in over a
+/// shadowed user row sharing the same ID regardless of display-name ordering.
+fn authoritative_item<'a>(items: &'a [Item], id: &str) -> Option<&'a Item> {
+    items
+        .iter()
+        .find(|i| i.id() == id && i.builtin())
+        .or_else(|| items.iter().find(|i| i.id() == id))
+}
+
+/// Deduplicate `items` by plugin ID with built-in precedence so runtime
+/// policies (`Network`, locales, records, settings, `want`) never pick up a
+/// shadowed user row instead of the active built-in.
+fn authoritative_items(items: &[Item]) -> Vec<Item> {
+    let builtin_ids: HashSet<&str> = items
+        .iter()
+        .filter(|i| i.builtin())
+        .map(Item::id)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = item.id();
+        if !item.builtin() && builtin_ids.contains(id) {
+            continue;
+        }
+        if seen.insert(id) {
+            out.push(item.clone());
+        }
+    }
+    out
 }
 
 /// The most of a review comment's code that goes with it, as it's sent
@@ -471,9 +1200,6 @@ const COMMENT_LINES: usize = 40;
 const COMMENT_BYTES: usize = 4000;
 const COMMENT_NOTE: usize = 4000;
 
-/// A plugin's review comment as it may go on a draft: on the chat shown
-/// (`shown`, its id) alone, never another's kept draft; its code at most
-/// what's sent (40 lines), its note bounded. None: not on the chat shown.
 pub(crate) fn comment(asked: &Value, shown: &str) -> Option<Value> {
     let session = asked.field("session").map(text).filter(|s| !s.is_empty());
     if shown.is_empty() || session.as_deref().is_some_and(|s| s != shown) {
@@ -498,13 +1224,8 @@ pub(crate) fn comment(asked: &Value, shown: &str) -> Option<Value> {
     Some(json_value(&out))
 }
 
-/// The longest key a plugin keeps a taken draft under.
 const DRAFT_KEY: usize = 64;
 
-/// A plugin's ask of the composer's draft (`zeron.take_draft`,
-/// `put_draft`, `swap_draft`, `drop_draft`), held to `{ op, key }`: `op`
-/// one of "take", "put", "swap" or "drop", `key` 1 to 64 characters with
-/// no control characters. Anything else is refused.
 pub(crate) fn draft_ask(asked: &Value) -> Option<Value> {
     let op = asked.field("op").map(text)?;
     let key = asked.field("key").map(text)?;
@@ -515,9 +1236,6 @@ pub(crate) fn draft_ask(asked: &Value) -> Option<Value> {
     Some(Value::record([("op", Value::from(op.as_str())), ("key", Value::from(key.as_str()))]))
 }
 
-/// What `zeron.compose` asks of the composer: its words alone (added to
-/// the draft shown, as ever), or with `{ text, replace, session }` (the
-/// draft's words replaced, or a chat named other than the one shown).
 pub(crate) fn compose(asked: &Value) -> Value {
     let Some(words) = asked.field("text") else {
         return Value::from(text(asked).as_str());
@@ -536,16 +1254,11 @@ pub(crate) fn compose(asked: &Value) -> Value {
     Value::record(fields)
 }
 
-/// The app's shared states a chat's draft lives in (screens/chat/shared),
-/// each read with the value the app starts it at: read before the app has
-/// made one, it's made as the app would.
 const DRAFT_HERE: &str = "chat.composer.here";
 const DRAFT_TEXT: &str = "chat.composer.text";
 const DRAFT_CARGO: &str = "chat.composer.cargo";
 const DRAFTS_KEPT: &str = "chat.composer.drafts";
 
-/// What a draft carries, as plugins are told it (as `zeron.draft()` says
-/// it, screens/plugins): each chip's kind and name, never a file's path.
 fn draft_attachments(cargo: &Value) -> Value {
     let said = |item: &Value, field: &str, or: &str| match item.field(field) {
         Some(v @ Value::Str(_)) => v.clone(),
@@ -554,11 +1267,6 @@ fn draft_attachments(cargo: &Value) -> Value {
     vlist(cargo.items().iter().map(|item| Value::record([("kind", said(item, "kind", "file")), ("name", said(item, "name", ""))])).collect())
 }
 
-/// Chat `session`'s draft, for `zeron.draft_of` ("draft"): out in the
-/// composer (`here` its chat, "" a new chat's; `shown` its words, `cargo`
-/// its chips) or kept for it (`kept`, by chat). Its words as typed, what it
-/// carries, and its chat (none for a new chat's). A chat with no draft has
-/// no words and carries nothing.
 pub(crate) fn draft_of(session: &str, here: &Value, shown: &Value, cargo: &Value, kept: &Value) -> Value {
     let (words, carried) = if session == text(here) {
         (shown.clone(), cargo.clone())
@@ -580,13 +1288,12 @@ pub(crate) fn draft_of(session: &str, here: &Value, shown: &Value, cargo: &Value
     Value::record(fields)
 }
 
-/// Plugins for the main window `cx` shows `host` in.
-pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
+pub fn install(cx: &mut WindowContext, host: &ScriptHost, uses_live_entry: bool) {
     expose_surface(host);
     let plugin_network = network::Network::default();
     host.fetch_policy(plugin_network.clone());
-    // What the app's VM (a template in preview, while it is one) may reach.
     host.guard(preview::guard);
+    host.function(preview::SWITCHING, |_| Value::Bool(preview::switching()));
     let bridge = Rc::new(Bridge {
         host: host.clone(),
         network: plugin_network,
@@ -609,17 +1316,26 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         toasted: RefCell::default(),
         told: RefCell::default(),
         templates_root: templates_root(),
+        uses_live_entry,
         overlay: RefCell::new(live_overlay()),
         laid: RefCell::new(LIVE_LAID.with(|l| l.borrow().clone())),
         looking: Cell::new(false),
         look_again: Cell::new(false),
         chose: Cell::new(false),
-        trust: RefCell::default(),
+        trust: RefCell::new(LIVE_JUDGED.with(|j| j.borrow().clone())),
         failed_files: RefCell::default(),
         broken: RefCell::default(),
         fallbacks: RefCell::default(),
         templates_page: host.shared("templates", Value::record([("state", Value::from("loading"))])),
         failed_plugins: RefCell::default(),
+        missing_entries: RefCell::default(),
+        list_version: RefCell::default(),
+        connection_gen: Cell::new(0),
+        plugins_watch_gen: Cell::new(0),
+        builtin_registered: Cell::new(false),
+        saw_explicit_builtin_readiness: Cell::new(false),
+        user_root_confirmed: Cell::new(false),
+        reconcile_state: RefCell::default(),
         ui: cx.ui.downgrade(),
         looks: looks::Cache::default(),
         records: RefCell::default(),
@@ -637,6 +1353,8 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         costs: RefCell::default(),
         rewatch: RefCell::default(),
         tasks: cx.tasks.clone(),
+        rpc: RefCell::default(),
+        plugins_watch: RefCell::default(),
         watches: RefCell::default(),
         consent: RefCell::default(),
         reviewed: Cell::new(false),
@@ -648,7 +1366,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     BRIDGE.with(|b| *b.borrow_mut() = Rc::downgrade(&bridge));
     bridge.actions();
 
-    // Each plugin's records, as what they're made of changes.
     let weak = Rc::downgrade(&bridge);
     let effect = cx.ui.runtime.effect(move || {
         if let Some(b) = weak.upgrade() {
@@ -659,9 +1376,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     });
     *bridge.records_effect.borrow_mut() = Some(effect);
 
-    // Every script error, blamed on a template or a plugin when it's
-    // theirs: that one makes way for Zeron's own (after this turn, never
-    // reloading from inside the error's report).
     let weak = Rc::downgrade(&bridge);
     host.on_error(move |error| {
         if let Some(b) = weak.upgrade() {
@@ -669,8 +1383,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         }
     });
 
-    // A launch whose engine already runs (it outlives the app): the plugins
-    // it has allowed, in the window's first load (`preload`).
     preload(&bridge);
 
     let weak = Rc::downgrade(&bridge);
@@ -679,50 +1391,44 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         connect(&b, rpc);
     });
 
-    // Your templates, looked at as they change: as the kernel says they
-    // did (macOS's FSEvents, Windows' directory change notifications), so
-    // an idle window doesn't wake for them; elsewhere, looked at every
-    // `TEMPLATES_LOOK`. (On Windows the timed look cost about 6% of a core
-    // at idle: each look's `publish_page` → `elements_report` walks, reads
-    // and scans every script on the UI thread.) Where Windows may not hear a
-    // change (a folder it can't read, a reader that stopped), it looks on the
-    // timer too until it can.
-    let weak = Rc::downgrade(&bridge);
-    #[cfg(any(target_os = "macos", windows))]
-    let events = file_events::FileEvents::new();
-    #[cfg(any(target_os = "macos", windows))]
-    if let Some(events) = &events {
-        *bridge.rewatch.borrow_mut() = Some(events.poke());
-    }
-    cx.tasks.spawn(async move {
+    if uses_live_entry {
+        let weak = Rc::downgrade(&bridge);
         #[cfg(any(target_os = "macos", windows))]
-        if let Some(mut events) = events {
-            loop {
-                {
-                    let Some(b) = weak.upgrade() else { return };
-                    // Watched first, then looked at: a change between the
-                    // two is heard, and looked at again.
-                    let (files, dirs) = b.templates_dir().map(|d| live::watched(&d, &crate::ui_dir())).unwrap_or_default();
-                    events.watch(files, dirs);
-                    b.look();
-                }
-                #[cfg(windows)]
-                let more = events.changed_or_every(TEMPLATES_LOOK).await;
-                #[cfg(target_os = "macos")]
-                let more = events.changed().await;
-                if !more {
-                    return;
+        let events = file_events::FileEvents::new();
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some(events) = &events {
+            *bridge.rewatch.borrow_mut() = Some(events.poke());
+        }
+        cx.tasks.spawn(async move {
+            #[cfg(any(target_os = "macos", windows))]
+            if let Some(mut events) = events {
+                loop {
+                    {
+                        let Some(b) = weak.upgrade() else { return };
+                        let (files, dirs) = b.templates_dir().map(|d| live::watched(&d, &crate::ui_dir())).unwrap_or_default();
+                        events.watch(files, dirs);
+                        b.look();
+                    }
+                    #[cfg(windows)]
+                    let more = events.changed_or_every(TEMPLATES_LOOK).await;
+                    #[cfg(target_os = "macos")]
+                    let more = events.changed().await;
+                    if !more {
+                        return;
+                    }
                 }
             }
-        }
-        loop {
-            zgx::timer::sleep(TEMPLATES_LOOK).await;
-            let Some(b) = weak.upgrade() else { return };
-            b.look();
-        }
-    });
-    // The window has run a while with its template: not a launch that
-    // crashed (two of those in a row start safe mode, preview.rs).
+            loop {
+                zgx::timer::sleep(TEMPLATES_LOOK).await;
+                let Some(b) = weak.upgrade() else { return };
+                b.look();
+            }
+        });
+    } else {
+        // Host started on bundled `ui/app.luau` fallback and cannot retarget to
+        // disk `.live/`; publish the catalog once and skip background template surveys.
+        bridge.publish_templates();
+    }
     cx.tasks.spawn(async {
         zgx::timer::sleep(LAUNCH_SETTLES).await;
         preview::launch_settled();
@@ -730,6 +1436,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     let keep = RefCell::new(Some(bridge));
     cx.on_closed(move || {
         if let Some(b) = keep.borrow_mut().take() {
+            b.rpc.borrow_mut().take();
             b.watches.borrow_mut().clear();
             if let Some(c) = b.consent.borrow_mut().take() {
                 c.close();
@@ -738,9 +1445,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     });
 }
 
-/// The map of where plugins can go, for `describe_elements`, written into
-/// `<data>/plugins/.elements.json` only when it changes (the engine watches
-/// that folder).
 fn write_elements(map: &Json) {
     let Some(dir) = engine::data_dir().map(|d| d.join("plugins")) else { return };
     let Ok(text) = serde_json::to_string_pretty(map) else { return };
@@ -755,8 +1459,6 @@ fn write_elements(map: &Json) {
     }
 }
 
-/// `<data>/templates`, the engine's data dir's (from its config): where
-/// templates live, and `.live`, what the main window runs.
 pub fn templates_root() -> Option<PathBuf> {
     engine::data_dir().map(|dir| dir.join("templates"))
 }
@@ -766,15 +1468,11 @@ fn live_overlay() -> live::Overlay {
 }
 
 thread_local! {
-    /// What `prepare_live` laid down, for the bridge to start from.
     static LIVE_OVERLAY: RefCell<live::Overlay> = RefCell::default();
-    /// And what it laid it down from, so the window's first look composes
-    /// nothing again.
+    static LIVE_JUDGED: RefCell<Option<live::Judged>> = const { RefCell::new(None) };
     static LIVE_LAID: RefCell<live::Laid> = RefCell::default();
 }
 
-/// `work` on a thread of its own, its result once done (none if it panicked):
-/// a look's file work, which reads folders of a thousand files.
 pub(crate) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tell, mut heard) = zgx::task::latest::<T>();
     std::thread::spawn(move || {
@@ -783,84 +1481,205 @@ pub(crate) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Sen
     heard.recv().await
 }
 
-/// The main window's app file: `.live/app.luau`, laid down now from Zeron's
-/// own and the active template (before the window's host is made, which
-/// fixes its file), or `ui/app.luau` where there's no templates folder.
-/// The `--zeron-template` launch flag makes Zeron's own the active one first.
-pub fn prepare_live() -> PathBuf {
-    let fallback = crate::ui_dir().join("app.luau");
-    let Some(root) = templates_root() else { return fallback };
-    // The per-screen templates' copies (Oct 31, development only): gone.
+fn lays_again(previewing: bool, overlay: &live::Overlay, trust: Option<&live::Judged>, id: &str) -> bool {
+    previewing
+        && overlay.template == id
+        && overlay.from_template.iter().any(|rel| zeron_plugin_guard::path::fold(rel) == "app.luau")
+        && trust.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id, &j.digest)))
+}
+
+pub(crate) async fn lay_down(
+    root: &Path,
+    id: String,
+    source: Option<PathBuf>,
+    failed: BTreeSet<String>,
+    whole: bool,
+    then: live::Laid,
+    judged: Option<live::Judged>,
+    laid: &RefCell<live::Laid>,
+    trust: &RefCell<Option<live::Judged>>,
+    overlay: &RefCell<live::Overlay>,
+) -> Result<usize, String> {
+    let source = match source {
+        Some(source) => source,
+        None if id == live::BUILTIN || whole => root.join(&id),
+        None => return Err("no copy to lay from".into()),
+    };
+    *laid.borrow_mut() = live::Laid::default();
+    *trust.borrow_mut() = None;
+    let record = preview::judged_record();
+    if let Some(at) = &record {
+        live::Judged::forget(at);
+    }
+    let at = root.to_path_buf();
+    let laying = off_thread(move || live::compose_from(&at, &id, &source, &failed, whole).map_err(|e| e.to_string()));
+    match laying.await {
+        Some(Ok((changed, laid_now))) => {
+            *overlay.borrow_mut() = laid_now;
+            *laid.borrow_mut() = then;
+            if let (Some(judged), Some(at)) = (&judged, &record) {
+                let _ = judged.write(at, root);
+            }
+            *trust.borrow_mut() = judged;
+            Ok(changed)
+        }
+        Some(Err(error)) => Err(error),
+        None => Err("its thread stopped".into()),
+    }
+}
+
+fn live_ready(live_dir: &Path, ui: &Path) -> bool {
+    if !std::fs::symlink_metadata(live_dir.join("app.luau")).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    for theme in ["ds/themes/zeron-dark.json", "ds/themes/zeron-light.json"] {
+        if ui.join(theme).is_file()
+            && !std::fs::symlink_metadata(live_dir.join(theme)).is_ok_and(|m| m.is_file())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedLive {
+    pub entry: PathBuf,
+    pub uses_live: bool,
+}
+
+pub(crate) fn reset_live_fallback() {
+    preview::set(None);
+    preview::set_template_running(false);
+    LIVE_JUDGED.with(|j| *j.borrow_mut() = None);
+    LIVE_OVERLAY.with(|o| {
+        *o.borrow_mut() = live::Overlay {
+            template: live::BUILTIN.into(),
+            from_template: BTreeSet::new(),
+        };
+    });
+    LIVE_LAID.with(|l| *l.borrow_mut() = live::Laid::default());
+}
+
+fn fallback_use_template_error(uses_live_entry: bool, id: &str) -> Option<&'static str> {
+    (!uses_live_entry && id != live::BUILTIN).then_some(
+        "Template choice saved; relaunch Zeron to switch templates because this window started on the bundled fallback interface",
+    )
+}
+
+pub fn prepare_live() -> PreparedLive {
+    let ui = crate::ui_dir();
+    let fallback = ui.join("app.luau");
+    let Some(root) = templates_root() else {
+        reset_live_fallback();
+        return PreparedLive { entry: fallback, uses_live: false };
+    };
+    prepare_live_in(&ui, &root, crate::engine::data_dir().as_deref())
+}
+
+fn prepare_live_in(ui: &Path, root: &Path, data: Option<&Path>) -> PreparedLive {
+    let fallback = || PreparedLive { entry: ui.join("app.luau"), uses_live: false };
+    let live_dir = root.join(live::LIVE);
     let _ = std::fs::remove_dir_all(root.join(".loaded"));
-    // Safe mode (preview.rs): as Zeron last closed, ⌥ held now, or a
-    // template that crashed the last two launches. `--zeron-template` is
-    // the same, asked on the command line.
+    live::clear_snapshots(root);
     preview::read_at_launch();
     if ZERON_TEMPLATE.swap(false, std::sync::atomic::Ordering::Relaxed) {
         preview::enter_safe();
     }
+    if let Some(data) = data {
+        retired_themes::retire(root, data);
+    }
+    let id = live::active(root);
+    preview::launch_started(id != live::BUILTIN);
+    preview::set_template_running(id != live::BUILTIN);
+    let gate = |judged: Option<&live::Judged>| {
+        let trusted = id == live::BUILTIN || judged.is_some_and(|j| j.id == id && (j.official || preview::kept(&j.id, &j.digest)));
+        preview::set((!trusted).then(|| preview::Preview { name: template_name(root, &id), id: id.clone() }));
+    };
+    let stamp = live::LaunchStamp::now(ui, root, &id);
+    let record = preview::judged_record();
+    let recorded = record.as_ref().and_then(|at| live::Judged::read(at, root)).filter(|j| j.id == id);
+    if stamp.still_laid(ui, root)
+        && live_ready(&live_dir, ui)
+        && (id == live::BUILTIN || recorded.is_some())
     {
-        let id = live::active(&root);
-        preview::launch_started(id != live::BUILTIN);
-        preview::set_template_running(id != live::BUILTIN);
-        preview::set((!preview::trusted(&root, &id)).then(|| preview::Preview { name: template_name(&root, &id), id: id.clone() }));
-    }
-    // The built-in themes once installed as templates, retired: one in use
-    // gives way to the default template, wearing that theme
-    // (retired_themes.rs).
-    if let Some(data) = crate::engine::data_dir() {
-        retired_themes::retire(&root, &data);
-    }
-    let ui = crate::ui_dir();
-    let id = live::active(&root);
-    // `.live` as the last launch left it, from the same Zeron and template:
-    // it runs as it is (live::LaunchStamp), nothing read or written.
-    let stamp = live::LaunchStamp::now(&ui, &root, &id);
-    if stamp.still_laid(&ui, &root) {
-        let (_, overlay) = live::plan(&root, &id, &Default::default(), false);
+        gate(recorded.as_ref());
+        LIVE_JUDGED.with(|j| *j.borrow_mut() = recorded);
+        let (_, overlay) = live::plan(root, &id, &Default::default(), false);
         LIVE_OVERLAY.with(|o| *o.borrow_mut() = overlay);
         let laid = live::Laid { ui_stamp: stamp.ui, id, template_stamp: stamp.template, ..Default::default() };
         LIVE_LAID.with(|l| *l.borrow_mut() = laid);
-        return root.join(live::LIVE).join("app.luau");
+        return PreparedLive { entry: live_dir.join("app.luau"), uses_live: true };
     }
-    if let Err(error) = live::sync_zeron(&ui, &root) {
+    if let Err(error) = live::sync_zeron(ui, root) {
+        reset_live_fallback();
         eprintln!("zeron-zgx: Zeron's own interface wasn't copied ({error}); running it from ui/");
-        return fallback;
+        return fallback();
     }
     zgx::profile::mark("Zeron's own interface copied");
-    match live::compose(&root, &id, &Default::default(), false) {
-        Ok((_, overlay)) => {
+    let template_before = live::LaunchStamp::now(ui, root, &id).template;
+    let copy = if id == live::BUILTIN {
+        None
+    } else {
+        match live::snapshot(root, &id) {
+            Ok(copy) => Some(copy),
+            Err(error) => {
+                reset_live_fallback();
+                eprintln!("zeron-zgx: the template wasn't copied ({error}); running Zeron's own from ui/");
+                return fallback();
+            }
+        }
+    };
+    let judged = match &copy {
+        Some((at, plain)) => {
+            let (official, digest) = preview::judged(&id, at, *plain);
+            Some(live::Judged { id: id.clone(), official, digest })
+        }
+        None => Some(live::Judged { id: id.clone(), ..Default::default() }),
+    };
+    gate(judged.as_ref());
+    if let Some(at) = &record {
+        live::Judged::forget(at);
+    }
+    let source = copy.map_or_else(|| root.join(&id), |(at, _)| at);
+    match live::compose_from(root, &id, &source, &Default::default(), false) {
+        Ok((_, overlay)) if live_ready(&live_dir, ui) => {
+            if let (Some(judged), Some(at)) = (&judged, &record) {
+                let _ = judged.write(at, root);
+            }
+            LIVE_JUDGED.with(|j| *j.borrow_mut() = judged);
             LIVE_OVERLAY.with(|o| *o.borrow_mut() = overlay);
-            // (Pictures of templates taken from the window, before their
-            // previews were drawn from their colours: gone.)
             let _ = std::fs::remove_dir_all(root.join(".previews"));
-            let _ = std::fs::remove_dir_all(root.join(live::LIVE).join("previews"));
-            // What the next launch can run as it is: `.live` as this left it.
-            let laid_now = live::LaunchStamp::now(&ui, &root, &id);
-            if let Err(error) = laid_now.write(&root) {
+            let _ = std::fs::remove_dir_all(live_dir.join("previews"));
+            let mut laid_now = live::LaunchStamp::now(ui, root, &id);
+            laid_now.template = template_before;
+            if let Err(error) = laid_now.write(root) {
                 eprintln!("zeron-zgx: the launch stamp wasn't kept ({error})");
             }
             let laid = live::Laid { ui_stamp: laid_now.ui, id, template_stamp: laid_now.template, ..Default::default() };
             LIVE_LAID.with(|l| *l.borrow_mut() = laid);
-            root.join(live::LIVE).join("app.luau")
+            PreparedLive { entry: live_dir.join("app.luau"), uses_live: true }
+        }
+        Ok(_) => {
+            reset_live_fallback();
+            eprintln!(
+                "zeron-zgx: {} wasn't created; running Zeron's own from ui/",
+                live_dir.join("app.luau").display()
+            );
+            fallback()
         }
         Err(error) => {
+            reset_live_fallback();
             eprintln!("zeron-zgx: the template wasn't laid down ({error}); running Zeron's own from ui/");
-            fallback
+            fallback()
         }
     }
 }
 
-/// The host's own menu item's action ("Use Zeron v3").
 pub const USE_ZERON_TEMPLATE: &str = "zeron.use-zeron-template";
-/// The host's own "Keep <template>…": the keep sheet for the one in preview.
 pub const KEEP_TEMPLATE: &str = "zeron.keep-template";
 
-/// One of the host's own commands (its menu items and its toasts' buttons:
-/// never a script's, `zeron.` being the host's).
 pub fn host_command(id: &str) {
-    // (A test hears what ran instead: Revert's safe mode would be written
-    // to the app's own data folder.)
     #[cfg(test)]
     {
         HOST_COMMANDS_RAN.with(|r| r.borrow_mut().push(id.to_owned()));
@@ -880,11 +1699,9 @@ pub fn host_command(id: &str) {
 
 #[cfg(test)]
 thread_local! {
-    /// The host commands a test ran (`host_command`).
     pub(crate) static HOST_COMMANDS_RAN: RefCell<Vec<String>> = RefCell::default();
 }
 
-/// `work` on the main window's tasks (the host's toasts' timers).
 pub(crate) fn spawn_on_bridge(work: impl std::future::Future<Output = ()> + 'static) {
     if let Some(b) = BRIDGE.with(|b| b.borrow().upgrade()) {
         b.tasks.spawn(work);
@@ -893,21 +1710,15 @@ pub(crate) fn spawn_on_bridge(work: impl std::future::Future<Output = ()> + 'sta
 
 static ZERON_TEMPLATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `--zeron-template`: Zeron's own as the main window opens.
 pub fn ask_zeron_template() {
     ZERON_TEMPLATE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 thread_local! {
-    /// The main window's bridge, for what the app's host tells it.
     static BRIDGE: RefCell<Weak<Bridge>> = const { RefCell::new(Weak::new()) };
-    /// Plugin commands the menu bar shows without their shortcut, by
-    /// plugin (src/menu_bar.rs).
     static SHORTCUTS_TAKEN: RefCell<BTreeMap<String, Vec<crate::menu_bar::Dropped>>> = RefCell::default();
 }
 
-/// The menu bar's account of plugin commands shown without their shortcut
-/// (src/menu_bar.rs `Bar::of`): each says so on its plugin's row.
 pub fn shortcuts_taken(list: Vec<crate::menu_bar::Dropped>) {
     let mut by: BTreeMap<String, Vec<crate::menu_bar::Dropped>> = BTreeMap::new();
     for dropped in list {
@@ -923,7 +1734,6 @@ pub fn shortcuts_taken(list: Vec<crate::menu_bar::Dropped>) {
     if !changed {
         return;
     }
-    // (After this turn: told from the menu bar's effect.)
     if let Some(b) = BRIDGE.with(|b| b.borrow().upgrade()) {
         let me = Rc::downgrade(&b);
         b.tasks.spawn(async move {
@@ -934,10 +1744,6 @@ pub fn shortcuts_taken(list: Vec<crate::menu_bar::Dropped>) {
     }
 }
 
-/// What a plugin's row says of its commands shown without their shortcut
-/// (`lost`, at least one), naming another plugin by `name_of` its id: "Its
-/// ⌘J for “Open board” is already Zeron's (Toggle terminal), so it's in the
-/// menu bar without one."
 pub(crate) fn shortcut_notice(lost: &[crate::menu_bar::Dropped], name_of: impl Fn(&str) -> String) -> String {
     use crate::menu_bar::Why;
     let first = &lost[0];
@@ -956,7 +1762,6 @@ pub(crate) fn shortcut_notice(lost: &[crate::menu_bar::Dropped], name_of: impl F
     words
 }
 
-/// A shortcut as the menu shows it: `cmd+shift+n` is ⇧⌘N.
 pub(crate) fn shortcut_words(key: &str) -> String {
     let mut parts: Vec<&str> = key.split('+').map(str::trim).collect();
     let last = parts.pop().unwrap_or("");
@@ -970,28 +1775,13 @@ pub(crate) fn shortcut_words(key: &str) -> String {
     out
 }
 
-/// Zeron's design system lent to every plugin, those loaded later too: a
-/// plugin requires `@ds/…` into its own VM (zgx's `Capability::Package`),
-/// from the app running now, beside `entry` (the main window's from
-/// `.live`), so its components match whichever template is in use. It
-/// lends components only, no authority: what they call is gated by the
-/// plugin's own grants. (The app's `.luaurc` alias `ds` names the same
-/// folder, as zgx requires of a package and an alias of one name.)
 pub fn lend_design_system(host: ScriptHost, entry: &Path) -> ScriptHost {
     let ui = entry.parent().map(Path::to_path_buf).unwrap_or_else(crate::ui_dir);
-    let ds = ui.join("ds");
+    let ds = if ui.join("ds").is_dir() { ui.join("ds") } else { crate::ui_dir().join("ds") };
     let host = host.package("ds", ds).grant_all_plugins(Capability::Package("ds".into()));
     with_catalog(host, &ui)
 }
 
-/// Zeron's words (ui/locales) loaded by the host itself (zgx's
-/// `ScriptHost::i18n`), before any script runs: zgx runs plugins before the
-/// app, and keeps one catalog per host, so the design system lent to a
-/// plugin shows them in the language chosen from the first load, as the app
-/// does (ds/locale.luau finds the catalog loaded, and its own `ui.i18n` of
-/// the same folder keeps it). No script of the host's own: a plugin loaded
-/// makes every reload a full one. Without ui/locales (a bare test host),
-/// none.
 fn with_catalog(host: ScriptHost, ui: &Path) -> ScriptHost {
     let locales = ui.join("locales");
     if !locales.join("en.json").exists() {
@@ -1000,18 +1790,10 @@ fn with_catalog(host: ScriptHost, ui: &Path) -> ScriptHost {
     host.i18n(locales, "en")
 }
 
-/// Zeron's own plugins, shipped beside the app's scripts (`ui/`).
 pub fn builtin_dir() -> PathBuf {
     crate::ui_dir().parent().map(|p| p.join("plugins-builtin")).unwrap_or_default()
 }
 
-/// Development only: the plugin folders `ZERON_ZGX_DEV_PLUGINS` names
-/// (`:`-separated) loaded into a window opened by entry (a fixture), each
-/// on and granted what its manifest asks, with no engine: for drawing a
-/// plugin in a fixture (`zeron-zgx github_capture_fixture.luau --inspect`).
-/// Its own actions are heard and dropped; the fixture plays the host.
-/// `ZERON_ZGX_DEV_GITHUB` names a JSON file that plays GitHub for them
-/// (`dev_github`).
 pub fn dev_plugins(host: &ScriptHost) {
     let Some(dirs) = crate::dev::switch("ZERON_ZGX_DEV_PLUGINS") else { return };
     expose_surface(host);
@@ -1037,15 +1819,12 @@ pub fn dev_plugins(host: &ScriptHost) {
         hosts.push((id.clone(), item.network_hosts()));
         expose_own(host, &id);
         locales::publish(host, &id, &dir);
-        // Its settings, at their defaults (a fixture sets them as it likes).
         let values = settings::values(&settings::declared(&id, &manifest, false), &Default::default());
         host.shared(&format!("plugin.{id}.settings"), json_value(&Json::Object(values)));
         for name in grants::OWN_ACTIONS {
             let key = format!("plugin.{id}.{name}");
             host.action(key.clone(), move |v: Value| eprintln!("zeron-zgx: dev plugin: {key} {}", v.to_json()));
         }
-        // Its programs, run for real (those its manifest names), and its
-        // database in a folder of the run's own, never a data dir's.
         let allowed: Vec<String> = manifest["commands"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
         host.async_action(format!("plugin.{id}.run"), move |asked: Value| {
             let (asked, allowed) = (value_json(&asked), allowed.clone());
@@ -1068,11 +1847,6 @@ pub fn dev_plugins(host: &ScriptHost) {
     host.set_plugins(plugins);
 }
 
-/// Development only: GitHub played from the JSON file
-/// `ZERON_ZGX_DEV_GITHUB` names, for a dev plugin `id` (the GitHub plugin
-/// drawn in a fixture, or offscreen by src/audit_shots.rs): each call
-/// answered by its `op` (`pr`, `diff`, `list`, `repository`, `file_url`),
-/// writes as done, and `records` and `store` published as the bridge would.
 fn dev_github(host: &ScriptHost, id: &str) {
     let Some(path) = crate::dev::switch("ZERON_ZGX_DEV_GITHUB") else { return };
     let answers: Json = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
@@ -1087,10 +1861,6 @@ fn dev_github(host: &ScriptHost, id: &str) {
             host.shared(&format!("plugin.{id}.{name}"), json_value(value));
         }
     }
-    // `run`: programs answered in place of running them, each by the words
-    // its args and stdin hold (`{ "match": ["graphql", "pullRequests"],
-    // "stdout": "…" }`, the first that matches), for what the plugin asks
-    // through `gh` (its pull requests' watch); anything else runs for real.
     if let Some(played) = answers.get("run").and_then(Json::as_array).cloned() {
         let real: Vec<String> = vec!["gh".into()];
         host.async_action(format!("plugin.{id}.run"), move |asked: Value| {
@@ -1116,11 +1886,6 @@ fn dev_github(host: &ScriptHost, id: &str) {
     });
 }
 
-/// Development only: a device's plugin service played from the JSON file
-/// `ZERON_ZGX_DEV_SERVICE` names, for a dev plugin `id` (the Git plugin
-/// drawn in a fixture): each call (`zeron.service(device):call`) answered
-/// by its method's entry (`changes` by its scope), `fail` (method →
-/// "reason: words") refused as the engine refuses, anything else done.
 fn dev_service(host: &ScriptHost, id: &str) {
     let Some(path) = crate::dev::switch("ZERON_ZGX_DEV_SERVICE") else { return };
     let answers: Json = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
@@ -1148,8 +1913,6 @@ fn dev_service(host: &ScriptHost, id: &str) {
     });
 }
 
-/// The main window's view (src/main.rs `serve`), for zgx's report of the
-/// elements in it.
 pub fn set_view(handle: zgx::compose::ViewHandle) {
     if let Some(b) = BRIDGE.with(|b| b.borrow().upgrade()) {
         b.first_load.set(false);
@@ -1158,10 +1921,15 @@ pub fn set_view(handle: zgx::compose::ViewHandle) {
     }
 }
 
-/// "Use Zeron v3" (the host's own menu item, and Revert in its toast, which no
-/// template can take away): safe mode (preview.rs), so Zeron's own runs
-/// whatever `.active` says until you pick a template on the Templates page,
-/// and the terminals templates started are closed. The window follows.
+/// Remove any loaded plugins whose `.loaded/<id>/<hash>/init.luau` disappeared
+/// on disk immediately before an explicit interface reload, without issuing a
+/// duplicate reload of its own.
+pub(crate) fn prune_missing_entries() {
+    if let Some(b) = BRIDGE.with(|b| b.borrow().upgrade()) {
+        b.prune_missing_for_reload();
+    }
+}
+
 pub fn use_zeron_template() {
     preview::enter_safe();
     if let Some(root) = templates_root()
@@ -1176,11 +1944,6 @@ pub fn use_zeron_template() {
     }
 }
 
-/// Who the sidebar says narrows it (`sidebar.filter_by`, the shell's
-/// notice): the name, as Settings → Plugins shows it, of the one plugin
-/// loading (`want`) that may set `sidebar.filter`; none (the shell's "A
-/// plugin") for none or several. Never the `by` a plugin writes in the
-/// filter, which could say it's Zeron or another plugin.
 fn filter_by(want: &[Plugin], items: &[Item]) -> Value {
     let filter = Capability::Named("zeron.sidebar.filter".into());
     let mut allowed = want.iter().filter(|p| p.grants.contains(&filter));
@@ -1190,22 +1953,13 @@ fn filter_by(want: &[Plugin], items: &[Item]) -> Value {
     }
 }
 
-/// Plugin `id`'s state in the window's host gone: its `ui.state` and
-/// `ui.persist` values zgx holds, the writes it hasn't made yet (after which
-/// none brings the folder back), and its saved folder. (Removing the folder
-/// alone left zgx's values, so one put back this run had them again, and a
-/// write still waiting wrote the folder back.)
 pub(crate) fn forget_state(host: &ScriptHost, id: &str) {
     host.forget_state(&format!("plugin:{id}"));
-    // (Where the host had no storage set, its folder as zgx names it.)
     if let Some(dir) = zgx_script::app_data_dir(crate::APP_ID) {
         let _ = std::fs::remove_dir_all(dir.join("script-state").join(format!("plugin%3A{id}")));
     }
 }
 
-/// What a plugin needed, as a person would say it: "a session".
-/// What Settings → Plugins says of a plugin's node that couldn't show at
-/// `at`: what it needed that the place doesn't give, or its error.
 pub(crate) fn problem_words(plugin: &str, at: &str, need: Option<&str>, error: &str) -> String {
     let place = elements::place(at);
     match need {
@@ -1231,9 +1985,6 @@ fn template_name(root: &Path, id: &str) -> String {
     live::installed(root).into_iter().find(|t| t.id == id).map(|t| t.name).unwrap_or_else(|| id.to_string())
 }
 
-/// The update the engine found for template `id` (`<templates>/.updates/
-/// <id>.json`), while it's for the package installed (`hash`): its version,
-/// and why it's refused when it is.
 fn template_update(root: &Path, id: &str, hash: &str) -> Option<Json> {
     if hash.is_empty() {
         return None;
@@ -1249,10 +2000,6 @@ fn template_update(root: &Path, id: &str, hash: &str) -> Option<Json> {
     Some(out)
 }
 
-/// A plugin's icon: the SVG its manifest names (`"icon": "icon.svg"`), a file
-/// in its own folder (its checked copy once it has one), read whole; none if
-/// it names none, or one outside its folder, too big, or not an SVG. Drawn
-/// as a glyph in the theme's ink (screens/plugins/words `tile`).
 pub(crate) fn icon_svg(item: &Json) -> Option<String> {
     const MAX: u64 = 32 * 1024;
     let dir = Path::new(item["snapshot"].as_str().or_else(|| item["dir"].as_str())?);
@@ -1301,10 +2048,9 @@ impl Bridge {
     }
 
     pub(crate) fn item(&self, id: &str) -> Option<Item> {
-        self.items.borrow().iter().find(|i| i.id() == id).cloned()
+        authoritative_item(&self.items.borrow(), id).cloned()
     }
 
-    /// Plugin `id` on `device` (none: this one), as its list says.
     pub(crate) fn item_on(&self, device: Option<&str>, id: &str) -> Option<Item> {
         match device {
             Some(device) => self.remote.item(device, id),
@@ -1312,13 +2058,10 @@ impl Bridge {
         }
     }
 
-    /// Every module a plugin or the template stands in for now: where a
-    /// screen that fails falls back to Zeron's own (screens/plugins).
     fn replaced(&self) -> Vec<Value> {
         let loaded = self.loaded.borrow();
-        let mut out: Vec<Value> = self
-            .items
-            .borrow()
+        let active = authoritative_items(&self.items.borrow());
+        let mut out: Vec<Value> = active
             .iter()
             .filter(|i| loaded.iter().any(|p| p.name == i.id()) && i.may("ui.replace"))
             .flat_map(|i| i.json["ui"]["replace"].as_array().cloned().unwrap_or_default())
@@ -1339,20 +2082,44 @@ impl Bridge {
         self.templates_root.clone()
     }
 
-    /// The engine's list, as it changes.
-    fn heard(&self, frame: &Json) {
-        let mut list: Vec<Item> = frame["plugins"]
+    fn heard(&self, frame: &Json) -> bool {
+        let prev_instance = self
+            .list_version
+            .borrow()
+            .as_ref()
+            .map(|(inst, _)| inst.clone());
+        if !accept_frame_version(&mut self.list_version.borrow_mut(), frame) {
+            return false;
+        }
+        if let (Some(prev), Some(cur)) = (prev_instance.as_deref(), frame["instance"].as_str())
+            && prev != cur
+        {
+            self.user_root_confirmed.set(false);
+        }
+        let incoming: Vec<Item> = frame["plugins"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|json| Item { json: json.clone() })
             .collect();
-        list.sort_by_key(|a| a.name().to_lowercase());
+        let user_ready = frame["roots"]["user"].as_bool().unwrap_or(true);
+        if frame["roots"]["builtin"].as_bool().is_some() {
+            self.saw_explicit_builtin_readiness.set(true);
+        }
+        let builtin_ready = frame_builtin_ready(frame, self.builtin_registered.get());
+        let builtin_integrity_failed = frame["roots"]["builtin_integrity_failed"]
+            .as_bool()
+            .unwrap_or(false);
+        let state_unreadable = frame["roots"]["state_unreadable"]
+            .as_bool()
+            .unwrap_or(false);
+        let require_user_confirmation = !self.user_root_confirmed.get();
+        if user_ready {
+            self.user_root_confirmed.set(true);
+        }
         if let (Some(p), Some(t)) = (frame["dirs"]["plugins"].as_str(), frame["dirs"]["templates"].as_str()) {
             *self.dirs.borrow_mut() = Some((PathBuf::from(p), PathBuf::from(t)));
         }
-        // The engine's word on the account's signing keys (a key added on
-        // another device, this device's revoked): said by the host, once.
         for notice in frame["key_notices"].as_array().into_iter().flatten() {
             if let (Some(id), Some(words)) = (notice["id"].as_str(), notice["words"].as_str())
                 && self.told.borrow_mut().insert(format!("key-notice:{id}"))
@@ -1362,15 +2129,27 @@ impl Bridge {
         }
         // One removed, or put back from elsewhere under the same id, starts
         // afresh: nothing it left (its queues, what it set, its saved state)
-        // reaches what's installed now.
-        let gone = gone(&self.items.borrow(), &list);
+        // reaches what's installed now. Unready roots (e.g. a restarted engine
+        // before `SetBuiltinPlugins` arrives) preserve their prior entries
+        // until the engine reports them authoritatively; integrity failure
+        // immediately downgrades prior built-ins to broken so their VMs unload.
+        let user_plugins_root = frame["dirs"]["plugins"].as_str();
+        let (list, gone) = reconcile_list(
+            &self.items.borrow(),
+            incoming,
+            &mut self.reconcile_state.borrow_mut(),
+            user_plugins_root,
+            user_ready,
+            builtin_ready,
+            builtin_integrity_failed,
+            state_unreadable,
+            require_user_confirmation,
+        );
         *self.items.borrow_mut() = list;
-        for (id, old) in &gone {
-            self.forget(id, old);
+        for (id, old, had_sidebar_filter) in &gone {
+            self.forget(id, old, *had_sidebar_filter);
         }
         self.state.set("ready");
-        // `ZERON_ZGX_REVIEW=<id>` (development): that plugin's sheet at
-        // launch, its window serving devtools (run without --inspect).
         if let Some(id) = crate::dev::switch("ZERON_ZGX_REVIEW").and_then(|v| v.into_string().ok())
             && !self.reviewed.replace(true)
         {
@@ -1382,21 +2161,15 @@ impl Bridge {
         self.apply();
         // One removed is unloaded now: what its VM held to the last (a
         // `ui.persist` it set as it went) goes too.
-        for (id, _) in &gone {
+        for (id, _, _) in &gone {
             if !self.loaded.borrow().iter().any(|p| &p.name == id) {
                 forget_state(&self.host, id);
             }
         }
+        true
     }
 
-    /// Plugin `id` (as `old` was) is gone: what this side keeps of it goes
-    /// too. Its calls and messages waiting, its records, its problems and
-    /// failure, the sidebar's filter if it could set it, and its scripts'
-    /// state (`ui.state`, `ui.persist`: what zgx holds of it this run, its
-    /// writes waiting, and `<app data>/script-state/plugin:<id>/`), before
-    /// the reload that unloads it or loads the one put back, so that one
-    /// starts from its `initial`s. (Its storage is the engine's to remove.)
-    fn forget(&self, id: &str, old: &Item) {
+    fn forget(&self, id: &str, old: &Item, had_sidebar_filter: bool) {
         if let Some(calls) = self.calls.borrow_mut().get_mut(id) {
             calls.list.clear();
         }
@@ -1414,43 +2187,72 @@ impl Bridge {
         self.problems.borrow_mut().remove(id);
         self.costs.borrow_mut().remove(id);
         self.failed_plugins.borrow_mut().forget(id);
-        // (Set with no borrow held: a plugin's effects run at once.)
+        self.missing_entries.borrow_mut().forget(id);
         for s in shared {
             s.set(vlist(Vec::new()));
         }
         if let Some(records) = records {
             records.set(Value::record([("profile", Value::record(Vec::<(&str, Value)>::new()))]));
         }
-        let changed_sidebar = grants::capabilities(id, &old.permissions(), &old.change(), &[])
-            .contains(&Capability::Named("zeron.sidebar.filter".into()));
+        let changed_sidebar = had_sidebar_filter || item_changes_sidebar(old);
         if changed_sidebar {
             self.host.shared("sidebar.filter", Value::Nil).set(Value::Nil);
         }
         forget_state(&self.host, id);
     }
 
-    /// What zgx should load, from the list and your templates: set and
-    /// reloaded when it changes.
+    fn current_rpc(&self) -> Option<Rpc> {
+        self.rpc.borrow().clone().filter(|rpc| !rpc.is_closed())
+    }
+
     fn apply(&self) {
-        let items = self.items.borrow().clone();
-        let want: Vec<Plugin> = items
-            .iter()
-            .filter(|i| !self.failed_plugins.borrow_mut().holds(i.id(), i.hash()))
-            .filter_map(Item::plugin)
-            .collect();
+        self.apply_inner(true);
+    }
+
+    fn prune_missing_for_reload(&self) {
+        let loaded = self.loaded.borrow();
+        let any_missing = loaded.iter().any(|p| !entry_is_file(&p.entry));
+        let any_unloaded_missing = self.missing_entries.borrow().has_unloaded(&loaded);
+        drop(loaded);
+        if any_missing || any_unloaded_missing {
+            self.apply_inner(false);
+        }
+    }
+
+    fn apply_inner(&self, reload: bool) {
+        let items = authoritative_items(&self.items.borrow());
+        let conn_gen = self.connection_gen.get();
+        let (want, missing) = {
+            let mut failed = self.failed_plugins.borrow_mut();
+            let mut recovery = self.missing_entries.borrow_mut();
+            recovery.retain_active(&items);
+            let (want, missing) =
+                partition_ready_plugins(&items, &mut failed, &recovery, conn_gen, entry_is_file);
+            recovery.clear_offline_loaded(&want);
+            (want, missing)
+        };
+        if let Some(rpc) = self.current_rpc() {
+            let should_rescan = self
+                .missing_entries
+                .borrow_mut()
+                .begin_rescan_if_needed(&missing, conn_gen);
+            if should_rescan {
+                self.spawn_missing_entry_rescan(rpc, conn_gen);
+            }
+        } else if !missing.is_empty() {
+            self.missing_entries
+                .borrow_mut()
+                .record_offline_missing(&missing, conn_gen);
+        }
         for plugin in &want {
             self.expose(&plugin.name);
         }
-        // Where each may reach, before anything of it runs.
         self.network.set(items.iter().filter(|i| want.iter().any(|p| p.name == i.id())).map(|i| (i.id().to_string(), i.network_hosts())));
-        // Each one's own words (`locales/`, read again: a new version brings
-        // its own), for the SDK's `zeron.t`.
         for item in items.iter().filter(|i| want.iter().any(|p| p.name == i.id())) {
             if let Some(dir) = item.json["snapshot"].as_str() {
                 locales::publish(&self.host, item.id(), Path::new(dir));
             }
         }
-        // Menus of plugins no longer loaded go with them.
         let loading: HashSet<String> = want.iter().map(|p| p.name.clone()).collect();
         self.host.shared("sidebar.filter_by", Value::Nil).set(filter_by(&want, &items));
         let before = self.item_menus.borrow().len();
@@ -1458,11 +2260,7 @@ impl Bridge {
         if self.item_menus.borrow().len() != before {
             self.publish_menus();
         }
-        // Its pull requests' watches too.
         self.gh.borrow_mut().retain(|id, _| loading.contains(id));
-        // What it stored, as it is on disk now: removing a plugin takes its
-        // storage (the engine's), so one installed again starts empty
-        // rather than from what this run still held.
         for (id, (shared, held)) in self.stores.borrow_mut().iter_mut() {
             if !loading.contains(id) {
                 let now = store::load(id);
@@ -1472,9 +2270,7 @@ impl Bridge {
                 }
             }
         }
-        // Settings: a page each for those on that declare some.
         self.sync_settings(&items, &loading);
-        // Pages too.
         let before = self.pages.borrow().len();
         self.pages.borrow_mut().retain(|id, _| loading.contains(id));
         if self.pages.borrow().len() != before {
@@ -1488,10 +2284,40 @@ impl Bridge {
         }
         *self.loaded.borrow_mut() = want.clone();
         self.host.set_plugins(want);
-        // (Before the window's first load: that load takes them.)
-        if !self.first_load.get() {
+        if reload && !self.first_load.get() {
             self.reload();
         }
+    }
+
+    fn spawn_missing_entry_rescan(&self, rpc: Rpc, conn_gen: u64) {
+        let me = Rc::downgrade(&self.me());
+        self.tasks.spawn(async move {
+            let result = rpc
+                .call_with_timeout("ListPlugins", json!({}), MISSING_ENTRY_RESCAN_TIMEOUT)
+                .await;
+            let Some(b) = me.upgrade() else { return };
+            if b.connection_gen.get() != conn_gen {
+                return;
+            }
+            b.missing_entries.borrow_mut().finish_rescan(conn_gen);
+            match result {
+                Ok(reply) if should_reconcile_rescan_reply(&reply) => {
+                    if !b.heard(&reply) {
+                        b.apply();
+                    }
+                }
+                Ok(_) => {
+                    // Legacy engines omit frame revisions, so a delayed ListPlugins
+                    // reply cannot be ordered against a replacement WatchPlugins
+                    // stream. Finish recovery and reapply current authoritative items.
+                    b.apply();
+                }
+                Err(error) => {
+                    eprintln!("zeron-zgx: plugins: rescan after missing snapshot failed: {error}");
+                    b.apply();
+                }
+            }
+        });
     }
 
     fn reload(&self) {
@@ -1501,10 +2327,6 @@ impl Bridge {
         }
     }
 
-    /// `blame`, after this turn.
-    /// A plugin watch answered `setup_incomplete`: Settings → Plugins says
-    /// to finish setting up, and once the account is set up (an
-    /// organization chosen) it's watched `again`, and the list follows.
     fn wait_for_setup(self: &Rc<Self>, again: crate::engine::rpc::Again) {
         if self.state.get() != "setup" {
             eprintln!("zeron-zgx: plugins: waiting for the account's setup to be finished");
@@ -1532,20 +2354,79 @@ impl Bridge {
         });
     }
 
-    /// The template file or plugin `error` is on, if any, makes way. An
-    /// error the window couldn't load past (`reload`'s) that isn't on one of
-    /// the template's files is on its whole: Zeron's own comes back.
     fn blame(&self, error: &str) {
         self.blame_as(error, false);
     }
 
     fn blame_as(&self, error: &str, loading: bool) {
-        // A preview asking for what it can't have yet isn't broken. (One that
-        // can't load without it makes way like any, until it's kept.)
         if !loading && preview::refused(error) {
             return;
         }
         let loaded = self.loaded.borrow().clone();
+        let entry_failures = recovery::missing_entry_failures(error, &loaded);
+        if !entry_failures.is_empty() {
+            let conn_gen = self.connection_gen.get();
+            let rpc = self.current_rpc();
+            let mut recover: Vec<MissingEntry> = Vec::new();
+            let mut withdraw_only: Vec<MissingEntry> = Vec::new();
+            let mut failed_any = false;
+            for (id, failed_entry) in entry_failures {
+                let Some(item) = self.item(&id) else {
+                    continue;
+                };
+                let Some(current) = item.plugin() else {
+                    continue;
+                };
+                if !recovery::same_entry_path(&current.entry, &failed_entry) {
+                    // A newer WatchPlugins frame already moved this plugin to a fresh snapshot.
+                    continue;
+                }
+                if conn_gen == 0 || rpc.is_none() {
+                    // Either still in preload() or offline without a live Rpc:
+                    // withdraw without polling for a connection or poisoning
+                    // `failed_plugins`; the next connect() clears this state.
+                    withdraw_only.push(MissingEntry {
+                        id,
+                        hash: item.hash().to_string(),
+                        entry: current.entry,
+                    });
+                } else if self
+                    .missing_entries
+                    .borrow()
+                    .is_exhausted(&id, conn_gen, item.hash(), &current.entry)
+                {
+                    if self.record_plugin_failed(&id, error) {
+                        failed_any = true;
+                    }
+                } else {
+                    recover.push(MissingEntry {
+                        id,
+                        hash: item.hash().to_string(),
+                        entry: current.entry,
+                    });
+                }
+            }
+            if !recover.is_empty()
+                && let Some(rpc) = rpc
+            {
+                let should_rescan = self
+                    .missing_entries
+                    .borrow_mut()
+                    .queue_from_failure(&recover, conn_gen);
+                if should_rescan {
+                    self.spawn_missing_entry_rescan(rpc, conn_gen);
+                }
+            }
+            if !withdraw_only.is_empty() {
+                self.missing_entries
+                    .borrow_mut()
+                    .withhold_until_reconnect(&withdraw_only, conn_gen);
+            }
+            if failed_any || !recover.is_empty() || !withdraw_only.is_empty() {
+                self.apply();
+            }
+            return;
+        }
         if let Some(id) = recovery::blame(error, &loaded) {
             self.plugin_failed(&id, error);
             return;
@@ -1563,12 +2444,10 @@ impl Bridge {
         }
     }
 
-    /// Plugin `id` failed: withdrawn, everything it added with it, until a
-    /// new version or an edit of it arrives.
-    pub(crate) fn plugin_failed(&self, id: &str, error: &str) {
-        let Some(item) = self.item(id) else { return };
+    fn record_plugin_failed(&self, id: &str, error: &str) -> bool {
+        let Some(item) = self.item(id) else { return false };
         if !self.failed_plugins.borrow_mut().fail(id, item.hash(), &recovery::reason(error)) {
-            return;
+            return false;
         }
         eprintln!("zeron-zgx: plugin {id} failed and is withdrawn: {}", recovery::first_line(error));
         let why = self.failed_plugins.borrow().why(id).unwrap_or_default().to_string();
@@ -1577,11 +2456,15 @@ impl Bridge {
             item.name(),
             Value::record([("id", Value::from(id)), ("error", Value::from(why.as_str()))]),
         );
-        self.apply();
+        true
     }
 
-    /// The active template's file `rel` failed: Zeron's own shows in its
-    /// place until the file changes.
+    pub(crate) fn plugin_failed(&self, id: &str, error: &str) {
+        if self.record_plugin_failed(id, error) {
+            self.apply();
+        }
+    }
+
     fn file_failed(&self, rel: &str, error: &str) {
         let Some(root) = self.templates_dir() else { return };
         let id = self.overlay.borrow().template.clone();
@@ -1605,8 +2488,6 @@ impl Bridge {
         self.look();
     }
 
-    /// The active template can't run: the window goes back to Zeron's own
-    /// whole, and the template shows as broken until it's edited.
     fn template_broken(&self, error: &str) {
         let Some(root) = self.templates_dir() else { return };
         let id = self.overlay.borrow().template.clone();
@@ -1622,16 +2503,11 @@ impl Bridge {
         self.look();
     }
 
-    /// The window's interface, brought up to date: Zeron's own as this build
-    /// has it, the active template on top (less what failed), and reloaded
-    /// if anything in it changed.
-    ///
-    /// The file work runs off this thread, in two steps: a survey (`ui/`
-    /// and the template as they stand, by a stat each; `.zeron` copied again
-    /// only if `ui/` changed), then, if what `.live` is made from changed,
-    /// the compose. What failed is decided here between them. One look at
-    /// a time; one asked meanwhile runs after.
     pub(crate) fn look(&self) {
+        if !self.uses_live_entry {
+            self.publish_templates();
+            return;
+        }
         if self.looking.replace(true) {
             self.look_again.set(true);
             return;
@@ -1659,9 +2535,10 @@ impl Bridge {
         });
     }
 
-    /// A look's second half: what failed decided, `.live` composed if what
-    /// it's made from changed, and the window told.
     async fn looked(self: Rc<Self>, root: &Path, survey: live::Survey) {
+        if !self.uses_live_entry {
+            return;
+        }
         if let Err(error) = &survey.synced {
             eprintln!("zeron-zgx: Zeron's own interface wasn't copied: {error}");
             return;
@@ -1674,42 +2551,40 @@ impl Bridge {
         };
         let want = live::Laid { ui_stamp: survey.ui_stamp, id: id.clone(), template_stamp: survey.template_stamp, whole_failed, failed };
         let compose = *self.laid.borrow() != want;
-        // Only Zeron's own ui/ changed (a save while developing): the host
-        // watches `.live`, so the files laid down reload it once, as any
-        // save. A template switched, edited or set aside reloads here, its
-        // failure to load blamed on the template (`blame_as`, loading).
         let template = {
             let l = self.laid.borrow();
             l.id != want.id || l.template_stamp != want.template_stamp || l.whole_failed != want.whole_failed || l.failed != want.failed
         };
-        // Whether it runs with Zeron's powers (preview.rs): known before the
-        // window reloads into it, so a preview's first line already runs
-        // gated. Hashed again only when its files or what you kept change.
-        let approvals = preview::approvals_path().map(|p| live::file_stamp(&p)).unwrap_or_default();
-        let trust_key = (id.clone(), want.template_stamp.clone(), approvals);
-        let cached = self.trust.borrow().as_ref().filter(|(k, _)| *k == trust_key).map(|(_, t)| *t);
-        let trusted = match cached {
-            Some(t) => t,
-            None => {
-                let (root, id) = (root.to_path_buf(), id.clone());
-                let t = off_thread(move || preview::trusted(&root, &id)).await.unwrap_or(false);
-                *self.trust.borrow_mut() = Some((trust_key, t));
-                t
-            }
+        let was_previewing = preview::current();
+        let lays_again = lays_again(was_previewing.is_some(), &self.overlay.borrow(), self.trust.borrow().as_ref(), &id);
+        let copy = if id != live::BUILTIN && (compose || lays_again) {
+            let (at, of) = (root.to_path_buf(), id.clone());
+            off_thread(move || live::snapshot(&at, &of).ok()).await.flatten()
+        } else {
+            None
         };
+        let compose = compose || copy.is_some();
+        let judged = match &copy {
+            Some((at, plain)) => {
+                let (at, plain, of) = (at.clone(), *plain, id.clone());
+                off_thread(move || preview::judged(&of, &at, plain)).await.map(|(official, digest)| live::Judged { id: id.clone(), official, digest })
+            }
+            None if !compose => self.trust.borrow().clone().filter(|j| j.id == id),
+            None => None,
+        };
+        let trusted = id == live::BUILTIN || judged.as_ref().is_some_and(|j| j.official || preview::kept(&j.id, &j.digest));
         let was = self.laid.borrow().id.clone();
         let name = template_name(root, &id);
-        preview::set_template_running(id != live::BUILTIN);
-        // What a preview saved is kept with it, or goes with it; what failed
-        // only because it was one is tried again (`Bridge::blame_as`).
-        let was_previewing = preview::current();
         let kept = trusted && was_previewing.as_ref().is_some_and(|p| p.id == id);
-        if kept {
-            self.host.keep_held_state();
-        } else if was_previewing.as_ref().is_some_and(|p| trusted || p.id != id) {
-            self.host.drop_held_state();
-        }
-        preview::set((!trusted).then(|| preview::Preview { id: id.clone(), name: name.clone() }));
+        let dropped = !kept && was_previewing.as_ref().is_some_and(|p| trusted || p.id != id);
+        let held_state = move |host: &ScriptHost| {
+            if kept {
+                host.keep_held_state();
+            } else if dropped {
+                host.drop_held_state();
+            }
+        };
+        let switch = preview::Switch::begin((!trusted).then(|| preview::Preview { id: id.clone(), name: name.clone() }), id != live::BUILTIN);
         let retry = kept && {
             let files = self.failed_files.borrow_mut().forget_under(&format!("{id}:"));
             let whole = self.broken.borrow().why(&id).is_some();
@@ -1717,61 +2592,89 @@ impl Bridge {
             self.fallbacks.borrow_mut().remove(&id);
             files || whole
         };
-        // A switch you didn't make here (an agent's use_template, a file
-        // written by hand): said by the host, whatever the template shows.
-        if was != id && !self.chose.replace(false) {
+        if was != id && !self.chose.replace(false) && !was.is_empty() {
             let by_chat = std::fs::read(root.join(".active.by.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Json>(&b).ok())
                 .is_some_and(|v| v["chat"].as_str().is_some_and(|c| !c.is_empty()));
             host_bar::notice(host_bar::Notice::switched(&name, id == live::BUILTIN, by_chat, !trusted));
         }
-        let laid = {
-            let (root, want) = (root.to_path_buf(), want.clone());
-            off_thread(move || compose.then(|| live::compose(&root, &want.id, &want.failed, want.whole_failed).map_err(|e| e.to_string())))
-            .await
-        };
         let mut changed = 0;
-        match laid.flatten() {
-            Some(Ok((n, overlay))) => {
-                changed = n;
-                *self.overlay.borrow_mut() = overlay;
-                *self.laid.borrow_mut() = want;
+        let mut was_laid = true;
+        let want_again = want.clone();
+        let source = copy.as_ref().map(|(at, _)| at.clone());
+        let laid_judged = if id == live::BUILTIN { Some(live::Judged { id: id.clone(), ..Default::default() }) } else { judged.clone() };
+        if compose && (id == live::BUILTIN || source.is_some()) {
+            let (id, failed, whole) = (want.id.clone(), want.failed.clone(), want.whole_failed);
+            match lay_down(root, id, source.clone(), failed, whole, want, laid_judged.clone(), &self.laid, &self.trust, &self.overlay).await {
+                Ok(n) => changed = n,
+                Err(error) => {
+                    was_laid = false;
+                    eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: {error}");
+                }
             }
-            Some(Err(error)) => eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: {error}"),
-            None => {}
+        } else if compose {
+            was_laid = false;
+            eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: it couldn't be copied");
         }
         self.publish_templates();
         self.publish_page();
-        if (kept || (changed > 0 && template))
-            && let Err(error) = self.host.reload()
-        {
+        let lay = {
+            let (me, root) = (self.clone(), root.to_path_buf());
+            move |which: preview::Lay| me.clone().lay_for_switch(root.clone(), which, want_again.clone(), source.clone(), laid_judged.clone())
+        };
+        let owed = preview::reload_owed();
+        let own_app = self.overlay.borrow().from_template.iter().any(|rel| zeron_plugin_guard::path::fold(rel) == "app.luau");
+        let before_reload = {
+            let me = self.clone();
+            move || me.prune_missing_for_reload()
+        };
+        let finished = switch
+            .finish_with(was_laid, kept || (changed > 0 && template), own_app, &self.host, held_state, lay, before_reload)
+            .await;
+        if let preview::Finished::Failed { error, lifted } = finished {
             eprintln!("zeron-zgx: the window didn't reload: {}", recovery::first_line(&error));
             self.blame_as(&error, true);
+            if lifted && !owed {
+                self.look();
+            } else if lifted {
+                eprintln!("zeron-zgx: the window still owes a load: tried again at the next change");
+            }
         }
-        // What failed as a preview, laid down as it is now.
         if retry {
             self.look();
         }
     }
 
-    /// The watched files looked at again (a switch changes which).
+    async fn lay_for_switch(self: Rc<Self>, root: PathBuf, which: preview::Lay, want: live::Laid, copy: Option<PathBuf>, judged: Option<live::Judged>) -> bool {
+        let next = which == preview::Lay::Next;
+        let (id, failed, whole) = if next { (want.id.clone(), want.failed.clone(), want.whole_failed) } else { (live::BUILTIN.to_string(), BTreeSet::new(), false) };
+        let (then, source, judged) = if next {
+            (want, copy, judged)
+        } else {
+            (live::Laid::default(), None, Some(live::Judged { id: live::BUILTIN.into(), ..Default::default() }))
+        };
+        match lay_down(&root, id, source, failed, whole, then, judged, &self.laid, &self.trust, &self.overlay).await {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!("zeron-zgx: the template wasn't laid over Zeron's own: {error}");
+                false
+            }
+        }
+    }
+
     fn rewatch(&self) {
         if let Some(rewatch) = &*self.rewatch.borrow() {
             rewatch.send(());
         }
     }
 
-    /// The templates page's data: each template, the active one, and how
-    /// each stands.
     fn publish_templates(&self) {
         let Some(root) = self.templates_dir() else { return };
         let active = self.overlay.borrow().template.clone();
         let mut list = Vec::new();
         let mut status = serde_json::Map::new();
         let installed = live::installed(&root);
-        // Each template's own theme (its theme.luau, as data), for the Themes
-        // page (src/themes.rs).
         crate::themes::set_templates(
             installed
                 .iter()
@@ -1815,14 +2718,10 @@ impl Bridge {
             if let Some(error) = error {
                 fields.push(("error", Value::from(error.as_str())));
             }
-            // The colours its preview is drawn in (looks.rs): none for one
-            // that changes none of Zeron's.
             let look = self.looks.look(&root, &t.id);
             if !look.is_null() {
                 fields.push(("look", json_value(&look)));
             }
-            // Someone's, from a package: who signed it, where it came from
-            // (never a local path), and a newer version found there.
             if let Some(imported) = &t.imported {
                 let mut imported = imported.clone();
                 if let Some(source) = imported.get_mut("source").and_then(Json::as_object_mut) {
@@ -1835,9 +2734,6 @@ impl Bridge {
             }
             list.push(Value::record(fields));
         }
-        // Packages waiting for you to allow them (an agent's import_template,
-        // or one brought in here). `here`: its window opened as it came, so
-        // the app gives it no notice as well (screens/plugins/waiting).
         let mut pending = live::pending(&root);
         for p in &mut pending {
             let name = p["pending"].as_str().unwrap_or("").to_string();
@@ -1853,12 +2749,6 @@ impl Bridge {
         ]));
     }
 
-    /// Settings → Plugins brought up to date, once what asked has settled:
-    /// asks in a row (a launch makes several: the view known, the engine's
-    /// list, its look) make one, after [`PAGE_SETTLE`] ([`PAGE_SETTLE_LAUNCH`]
-    /// for a launch's first). It walks every element of the window (a tenth
-    /// of a second of a launch's main thread), and nothing a launch shows
-    /// reads it.
     fn publish_page(&self) {
         if cfg!(test) {
             return self.publish_page_now();
@@ -1879,68 +2769,70 @@ impl Bridge {
     }
 
     fn publish_page_now(&self) {
-        // A plugin that failed here shows so, with why, whatever the engine
-        // says of it; one placed where the template in use has nothing says
-        // where it won't show, and one whose place zgx refused says why.
-        // What the window running now names (its template's, or Zeron's),
-        // as zgx reports it, and what each contribution does now.
         let (ids, classes, tree) = self.elements_report().map(|r| elements::from_report(&r)).unwrap_or_default();
         let contributions = self.host.contributions();
-        let items: Vec<Item> = self
-            .items
-            .borrow()
-            .iter()
-            .map(|i| {
-                let mut i = i.clone();
-                if let Some(why) = self.failed_plugins.borrow().why(i.id()) {
-                    i.json["failed"] = Json::String(why.to_string());
-                }
-                // A shortcut it lost to Zeron's (or another plugin's).
-                if let Some(lost) = SHORTCUTS_TAKEN.with(|t| t.borrow().get(i.id()).cloned())
-                    && !lost.is_empty()
-                {
-                    let name_of = |id: &str| self.item(id).map_or_else(|| id.to_string(), |p| p.name().to_string());
-                    i.json["problem"] = Json::String(shortcut_notice(&lost, name_of));
-                }
-                if let Some((hash, words)) = self.problems.borrow().get(i.id())
-                    && hash == i.hash()
-                {
-                    i.json["problem"] = Json::String(words.clone());
-                }
-                if i.status() == "on" {
-                    let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.plugin == i.id()).collect();
-                    // Matching nothing now, and named nowhere in the window
-                    // (a page not open now still names its parts).
-                    let nowhere: std::collections::BTreeSet<String> = mine
-                        .iter()
-                        .filter(|c| c.matches == 0 && c.error.is_none() && !ids.is_empty())
-                        .map(|c| c.target.clone())
-                        .collect();
-                    let mut missing: Vec<Json> = Vec::new();
-                    for target in elements::not_shown(&nowhere, &ids, &classes) {
-                        let place = Json::String(elements::place(&target).to_string());
-                        if !missing.contains(&place) {
-                            missing.push(place);
+        let conn_gen = self.connection_gen.get();
+        let items: Vec<Item> = {
+            let loaded = self.loaded.borrow();
+            let missing_entries = self.missing_entries.borrow();
+            self.items
+                .borrow()
+                .iter()
+                .map(|i| {
+                    let mut i = i.clone();
+                    if let Some(why) = self.failed_plugins.borrow().why(i.id()) {
+                        i.json["failed"] = Json::String(why.to_string());
+                    }
+                    if let Some(lost) = SHORTCUTS_TAKEN.with(|t| t.borrow().get(i.id()).cloned())
+                        && !lost.is_empty()
+                    {
+                        let name_of = |id: &str| self.item(id).map_or_else(|| id.to_string(), |p| p.name().to_string());
+                        i.json["problem"] = Json::String(shortcut_notice(&lost, name_of));
+                    }
+                    if let Some((hash, words)) = self.problems.borrow().get(i.id())
+                        && hash == i.hash()
+                    {
+                        i.json["problem"] = Json::String(words.clone());
+                    }
+                    if i.status() == "on" {
+                        let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.plugin == i.id()).collect();
+                        let nowhere: std::collections::BTreeSet<String> = mine
+                            .iter()
+                            .filter(|c| c.matches == 0 && c.error.is_none() && !ids.is_empty())
+                            .map(|c| c.target.clone())
+                            .collect();
+                        let mut missing: Vec<Json> = Vec::new();
+                        for target in elements::not_shown(&nowhere, &ids, &classes) {
+                            let place = Json::String(elements::place(&target).to_string());
+                            if !missing.contains(&place) {
+                                missing.push(place);
+                            }
+                        }
+                        if !missing.is_empty() {
+                            i.json["hidden"] = Json::Array(missing);
+                        }
+                        if i.json["problem"].is_null()
+                            && i.json["failed"].is_null()
+                            && let Some(why) =
+                                missing_snapshot_problem(&i, &loaded, &missing_entries, conn_gen)
+                        {
+                            i.json["problem"] = Json::String(why.to_string());
+                        }
+                        if i.json["problem"].is_null()
+                            && let Some(c) = mine.iter().find(|c| c.error.is_some())
+                        {
+                            i.json["problem"] = Json::String(problem_words(i.name(), &c.target, None, c.error.as_deref().unwrap_or("")));
+                        }
+                        if i.json["problem"].is_null()
+                            && let Some(slow) = self.costs.borrow().get(i.id()).and_then(surfaces::cost_words)
+                        {
+                            i.json["problem"] = Json::String(slow);
                         }
                     }
-                    if !missing.is_empty() {
-                        i.json["hidden"] = Json::Array(missing);
-                    }
-                    if i.json["problem"].is_null()
-                        && let Some(c) = mine.iter().find(|c| c.error.is_some())
-                    {
-                        i.json["problem"] = Json::String(problem_words(i.name(), &c.target, None, c.error.as_deref().unwrap_or("")));
-                    }
-                    // Past its budget: said, if nothing worse is.
-                    if i.json["problem"].is_null()
-                        && let Some(slow) = self.costs.borrow().get(i.id()).and_then(surfaces::cost_words)
-                    {
-                        i.json["problem"] = Json::String(slow);
-                    }
-                }
-                i
-            })
-            .collect();
+                    i
+                })
+                .collect()
+        };
         let mut page = page_value(self.state.get(), self.dirs.borrow().as_ref(), &items, &[]);
         if let Value::Map(fields) = &page {
             let mut fields: Vec<(std::rc::Rc<str>, Value)> = fields.to_vec();
@@ -1953,27 +2845,23 @@ impl Bridge {
         }
     }
 
-    /// zgx's report of the window's elements, once its view is known.
     fn elements_report(&self) -> Option<zgx_script::ElementsReport> {
         let ui = self.ui.upgrade()?;
         let view = self.view.borrow();
         Some(self.host.elements(&ui, view.as_ref()?))
     }
 
-    /// What records are made from, as the window has it: followed (`track`,
-    /// from the records' effect) or only read. The open chat's messages are
-    /// followed only while a plugin may read them.
     fn sources(&self, track: bool) -> (records::Sources, Value) {
         let read = |key: &str| {
             let signal = self.host.shared(key, Value::Nil).signal();
             let value = if track { signal.get() } else { signal.with_untracked(Value::clone) };
             value_json(&value)
         };
-        let messages_wanted = self.items.borrow().iter().any(|i| i.status() == "on" && records::reads_messages(&i.permissions()));
+        let messages_wanted = authoritative_items(&self.items.borrow())
+            .iter()
+            .any(|i| i.status() == "on" && records::reads_messages(&i.permissions()));
         // (No plugin reading them: nothing is made of a whole transcript.)
         let messages = if messages_wanted { read("chat.messages") } else { Json::Null };
-        // The session list itself: records are made from it directly (no text of a
-        // whole account, on the main thread, each time the list moves).
         let signal = self.host.shared("sessions", Value::Nil).signal();
         let all = if track { signal.get() } else { signal.with_untracked(Value::clone) };
         let sources = records::Sources {
@@ -1985,9 +2873,8 @@ impl Bridge {
         (sources, all)
     }
 
-    /// Each plugin's records, from `sources`, holding what it may read.
     fn publish_records(&self, sources: &records::Sources, list: &Value) {
-        let items = self.items.borrow().clone();
+        let items = authoritative_items(&self.items.borrow());
         let shared: Vec<(Shared, Value)> = items
             .iter()
             .filter(|i| i.status() == "on")
@@ -1996,14 +2883,11 @@ impl Bridge {
                 Some((shared, records::published(&i.permissions(), &i.change(), sources, list)))
             })
             .collect();
-        // (Set with no borrow held: a plugin's effects run at once.)
         for (shared, value) in shared {
             shared.set(value);
         }
     }
 
-    /// A plugin's node couldn't be built where it was placed: said once, in
-    /// words, on its row in Settings → Plugins.
     fn problem(&self, plugin: &str, problem: &Value) {
         let Some(item) = self.item(plugin) else { return };
         let words = problem_words(
@@ -2022,7 +2906,6 @@ impl Bridge {
         self.publish_page();
     }
 
-    /// Something for the app to do (screens/plugins runs each once).
     fn request(&self, kind: &str, title: &str, value: Value) {
         let seq = self.request_seq.get() + 1;
         self.request_seq.set(seq);
@@ -2044,17 +2927,11 @@ impl Bridge {
 
     fn publish_menus(&self) {
         let all: Vec<Value> = self.item_menus.borrow().values().flat_map(|items| items.iter().cloned()).collect();
-        // Each plugin's own menus' items, to it alone (plugin_menus).
         for plugin in self.exposed.borrow().iter() {
             self.host.shared(&format!("plugin.{plugin}.menu_items"), vlist(Vec::new())).set(vlist(plugin_menus::offered_to(plugin, &all)));
         }
         self.menus.set(vlist(all));
     }
-
-    // -- calls --------------------------------------------------------------
-
-    // (Setting a plugin's shared state runs its effects at once, and a
-    // plugin answers from them: no borrow is held across a `set`.)
 
     fn push_call(&self, plugin: &str, id: String, kind: &str, fields: Vec<(&str, Value)>) {
         let publish = {
@@ -2085,7 +2962,6 @@ impl Bridge {
         Some(call)
     }
 
-    /// An agent's call of a plugin's tool, from the engine.
     fn tool_call(&self, call: &Json) {
         if std::env::var_os("ZERON_ZGX_PLUGIN_LOG").is_some() {
             eprintln!("zeron-zgx: plugins: a tool call: {call}");
@@ -2100,7 +2976,6 @@ impl Bridge {
             answer_tool(id, false, Json::Null, format!("{name} stopped working: {why}"));
             return;
         }
-        // An agent asking where the plugin's nodes are (`plugin_status`).
         if let Some(tool @ ("@status" | "@snapshot")) = call["tool"].as_str() {
             self.status_call(&plugin, id, tool == "@snapshot");
             return;
@@ -2121,7 +2996,6 @@ impl Bridge {
         self.push_call(&plugin, id, "tool", fields);
     }
 
-    /// The plugin answered a call.
     fn result(&self, plugin: &str, answer: &Value) {
         if std::env::var_os("ZERON_ZGX_PLUGIN_LOG").is_some() {
             eprintln!("zeron-zgx: plugins: {plugin} answered {}", answer.to_json());
@@ -2141,7 +3015,6 @@ impl Bridge {
         answer_tool(id, ok, value, error);
     }
 
-    /// A message from the same plugin on another of your devices.
     fn message(&self, message: &Json) {
         let plugin = message["plugin"].as_str().unwrap_or("").to_string();
         let mut inbox = self.inbox.borrow_mut();
@@ -2153,8 +3026,6 @@ impl Bridge {
             ("data", json_value(&message["data"])),
             ("at", Value::from(message["at"].as_f64().unwrap_or(0.))),
         ];
-        // A service's event (`zeron.emit`), for `zeron.service(device):on`;
-        // `here`: this device's own service.
         if let Some(event) = message["event"].as_str() {
             fields.push(("event", Value::from(event)));
             fields.push(("here", Value::from(message["here"].as_bool().unwrap_or(false))));
@@ -2183,9 +3054,6 @@ impl Bridge {
         }
     }
 
-    // -- the actions --------------------------------------------------------
-
-    /// Plugin `id`'s own shared state and actions, once.
     fn expose(&self, id: &str) {
         if !self.exposed.borrow_mut().insert(id.to_string()) {
             return;
@@ -2250,8 +3118,6 @@ impl Bridge {
                 }
             }
         });
-        // Its service (`zeron.service(device?):call`): on this device, or on
-        // another of yours. A refusal fails the promise as "<reason>: <words>".
         host.async_action(format!("plugin.{id}.service_call"), {
             let plugin = plugin.clone();
             move |asked| {
@@ -2284,12 +3150,6 @@ impl Bridge {
                 }
             }
         });
-        // Its agents' usage, accounts and models (`zeron.usage`,
-        // `zeron.switch_account`, `zeron.set_model`, `zeron.on`, …): the
-        // engine checks what this device, or the device named, allowed it
-        // (plugins/agents there). A refusal fails the promise as "<reason>:
-        // <words>". A default for new chats the engine allowed is this
-        // window's to keep: the composer takes it (`plugins.new_chat_model`).
         host.async_action(format!("plugin.{id}.agents"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
@@ -2303,7 +3163,6 @@ impl Bridge {
                         params["device"] = json!(device);
                     }
                     if op == "listen" {
-                        // (An empty list may come as an empty table: none.)
                         params["listeners"] = if asked["listeners"].is_array() { asked["listeners"].clone() } else { json!([]) };
                     }
                     let reply = call("PluginAgents", params).await.map_err(|e| {
@@ -2348,8 +3207,6 @@ impl Bridge {
                 }
             }
         });
-        // An item another plugin added to one of this plugin's menus, chosen
-        // there: run in the plugin that added it (plugin_menus).
         host.action(format!("plugin.{id}.menu_run"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
@@ -2367,7 +3224,6 @@ impl Bridge {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |problem| {
                 if let Some(b) = me.upgrade() {
-                    // (Told from a build: taken after it.)
                     let (me, plugin) = (Rc::downgrade(&b), plugin.clone());
                     b.tasks.spawn(async move {
                         if let Some(b) = me.upgrade() {
@@ -2426,7 +3282,6 @@ impl Bridge {
                 }
             }
         });
-        // Its programs ("commands"): those its manifest names, run as you.
         host.async_action(format!("plugin.{id}.run"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
@@ -2443,7 +3298,6 @@ impl Bridge {
                 }
             }
         });
-        // Its database (`zeron.db`): its own, no grant.
         host.async_action(format!("plugin.{id}.db"), {
             let plugin = plugin.clone();
             move |asked| {
@@ -2465,8 +3319,6 @@ impl Bridge {
                     let item = bridge.as_ref().and_then(|b| b.item(&plugin));
                     let asked = value_json(&asked);
                     let (method, mut params) = github::call(&asked, |p| item.as_ref().is_some_and(|i| i.may(p)))?;
-                    // Asked for a session's pull request: on the device its
-                    // checkout lives on, as Zeron's own viewer asks.
                     let sessions = bridge
                         .as_ref()
                         .map(|b| value_json(&b.host.shared("sessions", Value::Nil).signal().with_untracked(Value::clone)))
@@ -2479,8 +3331,6 @@ impl Bridge {
                     {
                         object.insert("targetDeviceId".into(), json!(device));
                     }
-                    // A project's repository and pull requests: on the device
-                    // its folder is on; the folder itself stays Zeron's.
                     if let (Some(project), Some(object)) = (asked["project"].as_str(), params.as_object_mut()) {
                         if let Some(device) = device_of("projects", project) {
                             object.insert("targetDeviceId".into(), json!(device));
@@ -2493,7 +3343,6 @@ impl Bridge {
                     if method == "GetChangeRequestRepository" && params.get("cwd").is_none() {
                         return Err("Which project's repository: its id".to_string());
                     }
-                    // (Answered without the engine: a file's link.)
                     if method.is_empty() {
                         return Ok(json_value(&params));
                     }
@@ -2518,8 +3367,6 @@ impl Bridge {
                     let was = b.costs.borrow().get(&plugin).and_then(surfaces::cost_words);
                     let now = surfaces::cost_words(&cost);
                     b.costs.borrow_mut().insert(plugin.clone(), cost);
-                    // (The row's words, again, only as they change; after
-                    // this turn: told from a plugin's build.)
                     if was != now {
                         let me = Rc::downgrade(&b);
                         b.tasks.spawn(async move {
@@ -2545,7 +3392,6 @@ impl Bridge {
                     if title.is_empty() {
                         return Err("A notification needs a title".to_string());
                     }
-                    // Said as the plugin's: "GitHub: …".
                     let mut params = json!({ "source": plugin, "title": format!("{}: {title}", item.name()), "body": asked["body"].as_str().unwrap_or_default() });
                     if let Some(session) = asked["session"].as_str().filter(|s| !s.is_empty()) {
                         params["session"] = json!(session);
@@ -2555,11 +3401,6 @@ impl Bridge {
                 }
             }
         });
-        // A review comment on a file or a diff, onto a session's draft (as
-        // the files pane's: screens/plugins hands it to the composer), for
-        // a plugin allowed "compose". What it left that's still carried
-        // comes back to it as `plugin.<id>.composed`.
-        // Only on the chat shown, its code held to what's sent (`comment`).
         host.action(format!("plugin.{id}.compose_comment"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
@@ -2574,11 +3415,6 @@ impl Bridge {
                 }
             }
         });
-        // The composer's draft taken (its words, its chips, the passages
-        // quoted in it), put back or let go, under a key of the plugin's,
-        // for a plugin allowed "draft": screens/plugins keeps what's taken
-        // (the plugin never holds its files' paths) and tells it what it
-        // keeps as `plugin.<id>.drafts`.
         host.action(format!("plugin.{id}.draft"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
@@ -2592,8 +3428,6 @@ impl Bridge {
                 }
             }
         });
-        // Another chat's draft, as it is (`zeron.draft_of`, "draft"): read
-        // where the app keeps it, once, never followed.
         host.async_action(format!("plugin.{id}.draft_of"), {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
@@ -2643,9 +3477,6 @@ impl Bridge {
         });
     }
 
-    /// A web link a plugin opens ("links.open"): where Zeron opens links
-    /// (Settings → Links' "Open links in": the panel's browser tab beside the
-    /// session, or the default browser), `http:` and `https:` alone.
     fn open_url(&self, plugin: &str, url: &str) {
         let Some(item) = self.item(plugin) else { return };
         if !item.may("links.open") {
@@ -2660,9 +3491,6 @@ impl Bridge {
         self.request("link", &name, Value::from(url));
     }
 
-    /// A tab of the plugin's own in a chat's panel ("panel.tabs"): the app
-    /// opens it (screens/plugins), and the panel draws its placeholder for
-    /// the plugin to fill.
     fn open_tab(&self, plugin: &str, asked: &Json) {
         let Some(item) = self.item(plugin) else { return };
         if !item.may("panel.tabs") {
@@ -2670,7 +3498,6 @@ impl Bridge {
             return;
         }
         match surfaces::tab(asked) {
-            // (A page's panel only its own plugin's.)
             Ok(tab) if tab.get("page").is_some_and(|p| p["plugin"] != plugin) => {
                 eprintln!("zeron-zgx: plugin {plugin}: open_tab on another plugin's page");
             }
@@ -2683,8 +3510,6 @@ impl Bridge {
         }
     }
 
-    /// A plugin keeps a value (`zeron.store`): in its storage, at most
-    /// `store::MAX_BYTES` in all; `null` lets it go.
     fn store_set(&self, plugin: &str, asked: &Json) {
         let Some(key) = asked["key"].as_str().filter(|k| !k.is_empty() && k.len() <= 200).map(str::to_string) else { return };
         let publish = {
@@ -2708,13 +3533,9 @@ impl Bridge {
             *held = next;
             (shared.clone(), json_value(&Json::Object(held.clone())))
         };
-        // (Set with no borrow held: the plugin's effects run at once.)
         publish.0.set(publish.1);
     }
 
-    /// The plugins on (`loading`, of `items`): their settings followed, and
-    /// published as they change (with no borrow held: plugins' effects and
-    /// the sidebar's run at once).
     fn sync_settings(&self, items: &[Item], loading: &HashSet<String>) {
         let on: Vec<settings::On> = items
             .iter()
@@ -2723,8 +3544,6 @@ impl Bridge {
                 id: i.id().to_string(),
                 name: i.name().to_string(),
                 hash: i.hash().to_string(),
-                // Zeron's own, as the engine says (shipped in the app,
-                // allowed as it ships, never edited).
                 builtin: i.json["builtin"].as_bool() == Some(true),
             })
             .collect();
@@ -2756,7 +3575,6 @@ impl Bridge {
         }
     }
 
-    /// One of a plugin's settings set from its page (null: its default).
     fn setting_set(&self, asked: &Json) -> Result<(), String> {
         let plugin = asked["plugin"].as_str().unwrap_or_default();
         let id = asked["id"].as_str().unwrap_or_default();
@@ -2765,8 +3583,6 @@ impl Bridge {
         Ok(())
     }
 
-    /// The sessions a plugin shows ("github"): each one's pull request
-    /// watched where its checkout lives, those it no longer shows let go.
     fn github_watch(&self, plugin: &str, list: &Json) {
         let Some(item) = self.item(plugin) else { return };
         if !item.may("github") {
@@ -2798,17 +3614,10 @@ impl Bridge {
                     let watch = Self::pr_watch(&b, &rpc, &plugin, &session, &key, &params);
                     gh.watches.started(&session, &key, watch);
                 }
-                // What each session's pull request was last heard as stays
-                // while its row is away (Settings, another page): back, its
-                // badge is there at once, and the new watch brings it up to
-                // date. Only past a bound do the unwatched ones go.
                 let kept = gh.prs.len();
                 if gh.prs.len() > MAX_KEPT_PRS {
                     gh.prs.retain(|id, _| keep.contains(id.as_str()));
                 }
-                // (Published only as what's kept changed: rows coming into
-                // view as a list scrolls ask this often, and each publish
-                // runs every reader of it.)
                 if gh.prs.len() == kept {
                     return;
                 }
@@ -2820,8 +3629,6 @@ impl Bridge {
         });
     }
 
-    /// Session `session`'s pull request watched (`params`, as `key` names
-    /// them): what it hears published, and an end told.
     fn pr_watch(b: &Rc<Bridge>, rpc: &Rpc, plugin: &str, session: &str, key: &str, params: &Json) -> Watch {
         let (heard, ended) = (Rc::downgrade(b), Rc::downgrade(b));
         let (plugin, session, key) = (plugin.to_string(), session.to_string(), key.to_string());
@@ -2842,11 +3649,6 @@ impl Bridge {
         )
     }
 
-    /// A session's pull request watch ended of itself (an error, the
-    /// engine gone): started again after its wait, if it's still wanted
-    /// as it was. One whose chat isn't there to watch (its folder isn't a
-    /// checkout on its device, the device is offline) is set aside instead,
-    /// until its chat or device changes (`github_wake`).
     fn github_ended(self: &Rc<Self>, plugin: &str, session: &str, key: &str, why: &str) {
         let ended = {
             let mut all = self.gh.borrow_mut();
@@ -2871,8 +3673,6 @@ impl Bridge {
         });
     }
 
-    /// Session `session`'s watch of `key` started again, if it's still
-    /// shown as it was, and neither watched nor set aside.
     fn github_start(self: &Rc<Self>, plugin: &str, session: &str, key: &str) {
         let due = |b: &Bridge| b.gh.borrow().get(plugin).and_then(|gh| gh.watches.due(session, key));
         if due(self).is_none() {
@@ -2882,7 +3682,6 @@ impl Bridge {
         let (plugin, session, key) = (plugin.to_string(), session.to_string(), key.to_string());
         self.tasks.spawn(async move {
             let Some(rpc) = engine::get().connection(Duration::from_secs(5)).await else {
-                // (No engine yet: waited for again, longer.)
                 if let Some(b) = me.upgrade() {
                     b.github_ended(&plugin, &session, &key, "no engine");
                 }
@@ -2897,9 +3696,6 @@ impl Bridge {
         });
     }
 
-    /// The session list moved: each set-aside watch whose chat changed
-    /// (its folder, branch or device) or whose device came back online is
-    /// started again. Nothing is read when none is set aside.
     fn github_wake(self: &Rc<Self>, sessions: &Value) {
         let mut start = Vec::new();
         {
@@ -2931,7 +3727,6 @@ impl Bridge {
         }
     }
 
-    /// A session's pull request, as its watch heard it.
     fn github_heard(&self, plugin: &str, session: &str, status: &Json) {
         let publish = {
             let mut all = self.gh.borrow_mut();
@@ -2942,13 +3737,11 @@ impl Bridge {
             gh.prs.insert(session.to_string(), github::summary(status));
             gh.shared.clone().map(|s| (s, json_value(&Json::Object(gh.prs.clone()))))
         };
-        // (Set with no borrow held: the plugin's effects run at once.)
         if let Some((shared, value)) = publish {
             shared.set(value);
         }
     }
 
-    /// A page of the plugin's own, listed in the sidebar ("pages.add").
     fn add_page(&self, plugin: &str, asked: &Json) {
         let Some(item) = self.item(plugin) else { return };
         if !item.may("pages.add") {
@@ -2988,13 +3781,9 @@ impl Bridge {
                 }).collect::<Vec<_>>()
             })
             .collect();
-        // (Set with no borrow held: the sidebar's effects run at once.)
         self.pages_shared.set(vlist(list));
     }
 
-    /// What the host knows of plugin `id` for `plugin_status`: whether it's
-    /// on here, and what its row says (stopped working, not shown in this
-    /// template, a node's problem), with its pages.
     fn host_status(&self, plugin: &str) -> Json {
         let on = self.loaded.borrow().iter().any(|p| p.name == plugin);
         let page = value_json(&self.page.signal().with_untracked(Value::clone));
@@ -3008,7 +3797,6 @@ impl Bridge {
         if let Some(pages) = self.pages.borrow().get(plugin) {
             out["pages"] = json!(pages);
         }
-        // Each of its contributions, as zgx counts it now.
         let contributions: Vec<Json> = self
             .host
             .contributions()
@@ -3026,10 +3814,6 @@ impl Bridge {
         out
     }
 
-    /// An agent's `plugin_status`, through the engine: the host's part at
-    /// once if the plugin isn't running here, else the plugin's own account
-    /// of where its nodes are (its SDK's, a "where" call), finished in
-    /// `result`.
     fn status_call(&self, plugin: &str, id: String, snapshot: bool) {
         if !self.loaded.borrow().iter().any(|p| p.name == plugin) {
             answer_tool(id, true, self.host_status(plugin), String::new());
@@ -3038,8 +3822,6 @@ impl Bridge {
         self.push_call(plugin, id, "where", vec![("snapshot", Value::from(snapshot))]);
     }
 
-    /// The plugin's account of where it is, with the host's, and a picture
-    /// of the window cut to it if asked; then to the agent.
     fn status_answer(&self, plugin: &str, id: String, call: &Value, answer: &Value) {
         let mut out = self.host_status(plugin);
         let placements = answer.field("value").map(value_json).unwrap_or(Json::Null);
@@ -3049,7 +3831,6 @@ impl Bridge {
             answer_tool(id, true, out, String::new());
             return;
         }
-        // (A picture after this turn, as the window last drew it.)
         let me = Rc::downgrade(&self.me());
         let plugin = plugin.to_string();
         self.tasks.spawn(async move {
@@ -3066,12 +3847,6 @@ impl Bridge {
         });
     }
 
-    /// The window as it shows, cut to around `placements`' regions, saved
-    /// for the agent to look at; none when none of its nodes shows (never
-    /// the whole window: what else the window shows isn't the plugin's to
-    /// hand an agent). The regions are the plugin's own account of where
-    /// its nodes are, until zgx measures a plugin's nodes for the host
-    /// (asked of zgx): each is held inside the window, and so is the cut.
     fn picture(&self, plugin: &str, placements: &Json) -> Result<Json, String> {
         let ui = self.ui.upgrade().ok_or("The window is closed")?;
         let root = ui.root();
@@ -3125,7 +3900,6 @@ impl Bridge {
 
     fn toast(&self, plugin: &str, message: &str) {
         let Some(item) = self.item(plugin) else { return };
-        // One a second, each plugin.
         let now = Instant::now();
         if let Some(at) = self.toasted.borrow().get(plugin)
             && now.duration_since(*at) < Duration::from_secs(1)
@@ -3137,13 +3911,9 @@ impl Bridge {
         self.request("toast", item.name(), Value::from(message.as_str()));
     }
 
-    /// The main window's actions (its scripts', never a plugin's: none is
-    /// exposed but `zeron.open` and `zeron.compose.insert`).
     fn actions(&self) {
         let host = &self.host;
         let me = Rc::downgrade(&self.me());
-        // Which device's plugins Settings → Plugins shows: another's (its
-        // id), or this one's (nil). The same one again looks again.
         host.action("plugins.target", {
             let me = me.clone();
             move |id| {
@@ -3153,8 +3923,6 @@ impl Bridge {
                 }
             }
         });
-        // `id`, or `{ id, device?, device_name? }`: its sheet, for the device
-        // it's on (named on the sheet when it isn't this one).
         host.action("plugins.review", {
             let me = me.clone();
             move |arg| {
@@ -3165,18 +3933,15 @@ impl Bridge {
                 }
             }
         });
-        // (Each of these acts on the device it names, `device`, or this one.)
         set_off_action(host, me.clone());
         host.async_action("plugins.remove", {
             let me = me.clone();
             move |arg| {
                 let me = me.clone();
-                async move { crate::plugins::preview::refuse("plugins.remove")?;
+                { let allowed = crate::plugins::preview::refuse("plugins.remove"); async move { allowed?;
                     let (id, device) = remote::id_and_device(&arg);
                     let elsewhere = device.is_some();
                     call_on(&me, device, "RemovePlugin", json!({ "id": id })).await?;
-                    // Its settings go with it (they're this device's: another
-                    // device's removal leaves them).
                     if elsewhere {
                     } else if let Some(b) = me.upgrade() {
                         b.settings.borrow_mut().forget(&id);
@@ -3184,11 +3949,9 @@ impl Bridge {
                         settings::forget_in(&dir, &id);
                     }
                     Ok(Value::Nil)
-                }
+                } }
             }
         });
-        // A plugin's setting, set from its page in Settings (never by a
-        // plugin: this action is the app's alone).
         host.action("plugins.setting_set", {
             let me = me.clone();
             move |asked| {
@@ -3202,8 +3965,6 @@ impl Bridge {
                 }
             }
         });
-        // A folder setting's folder: the window's dialog, the folder chosen
-        // set as its value (its path); a promise of it, or nil.
         host.async_action("plugins.setting_folder", {
             let me = me.clone();
             move |asked| {
@@ -3221,15 +3982,11 @@ impl Bridge {
                 }
             }
         });
-        // Someone else's plugin, from a .zeron-plugin file or a link (a
-        // package, a GitHub release, a git repository). The engine verifies
-        // it first; anyone else's waits for the consent window. A file here
-        // installed on another device is sent there (remote::send_file).
         host.async_action("plugins.install", {
             let me = me.clone();
             move |arg| {
                 let me = me.clone();
-                async move { crate::plugins::preview::refuse("plugins.install")?;
+                { let allowed = crate::plugins::preview::refuse("plugins.install"); async move { allowed?;
                     let given = |name: &str| arg.field(name).map(text).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                     let device = remote::device_of(&arg);
                     let params = match (given("path"), given("url")) {
@@ -3244,24 +4001,20 @@ impl Bridge {
                     let reply = call_on(&me, device, "InstallPlugin", params).await?;
                     eprintln!("zeron-zgx: plugins: installed {}", reply["plugin"]["id"].as_str().unwrap_or("?"));
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
-        // The update found for it (what it changes in its grants is on its
-        // item); one asking for more waits for the consent window again.
         host.async_action("plugins.update", {
             let me = me.clone();
             move |arg| {
                 let me = me.clone();
-                async move { crate::plugins::preview::refuse("plugins.update")?;
+                { let allowed = crate::plugins::preview::refuse("plugins.update"); async move { allowed?;
                     let (id, device) = remote::id_and_device(&arg);
                     let reply = call_on(&me, device, "UpdatePlugin", json!({ "id": id })).await?;
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
-        // Every installed plugin's source checked for a new version (nil, or
-        // `{ device }`).
         host.async_action("plugins.check_updates", {
             let me = me.clone();
             move |arg| {
@@ -3272,16 +4025,15 @@ impl Bridge {
                 }
             }
         });
-        host.async_action("plugins.new", |name| async move { crate::plugins::preview::refuse("plugins.new")?;
+        host.async_action("plugins.new", |name| { let allowed = crate::plugins::preview::refuse("plugins.new"); async move { allowed?;
             let name = text(&name).trim().to_string();
             let id = slug(&name);
             if id.len() < 2 {
                 return Err("Give it a name of a few letters".into());
             }
-            // A new plugin asks for nothing: what it needs, you allow later.
             let item = call("NewPlugin", json!({ "id": id, "name": name, "permissions": [] })).await?;
             Ok(Value::from(item["id"].as_str().unwrap_or(&id)))
-        });
+        } });
         host.action("plugins.open_folder", {
             let me = me.clone();
             move |id| {
@@ -3310,36 +4062,34 @@ impl Bridge {
                 b.push_call(&plugin, id, "menu", vec![("item", Value::from(item.as_str())), ("args", context)]);
             }
         });
-        // Templates (screens/templates): switching, duplicating and deleting
-        // are the engine's, as an agent's use_template and the rest are.
         host.async_action("templates.use", {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
-                    // (A preview can't switch templates: preview.rs.)
-                    preview::refuse("templates.use")?;
-                    template_call("UseTemplate", json!({ "id": text(&id) })).await?;
-                    // Chosen here, on Zeron's own Templates page (never a
-                    // template's: screens/templates is never templated):
-                    // out of safe mode, and no notice of the switch.
+                { let allowed = preview::refuse("templates.use"); async move {
+                    allowed?;
+                    let id = text(&id);
+                    template_call("UseTemplate", json!({ "id": id })).await?;
                     preview::leave_safe();
                     if let Some(b) = me.upgrade() {
+                        if let Some(message) = fallback_use_template_error(b.uses_live_entry, &id) {
+                            b.publish_templates();
+                            return Err(message.into());
+                        }
                         b.chose.set(true);
                         b.look();
                         b.rewatch();
                     }
                     Ok(Value::Nil)
-                }
+                } }
             }
         });
-        // A new template by the name it's given: a copy of Zeron's own.
         host.async_action("templates.create", {
             let me = me.clone();
             move |name| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.create")?;
+                { let allowed = preview::refuse("templates.create"); async move {
+                    allowed?;
                     let b = me.upgrade().ok_or("closed")?;
                     let root = b.templates_dir().ok_or("Templates aren't available right now")?;
                     let name = text(&name).trim().chars().take(60).collect::<String>();
@@ -3348,15 +4098,15 @@ impl Bridge {
                     b.look();
                     b.rewatch();
                     Ok(Value::from(new_id.as_str()))
-                }
+                } }
             }
         });
         host.async_action("templates.duplicate", {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.duplicate")?;
+                { let allowed = preview::refuse("templates.duplicate"); async move {
+                    allowed?;
                     let b = me.upgrade().ok_or("closed")?;
                     let root = b.templates_dir().ok_or("Templates aren't available right now")?;
                     let from = text(&id);
@@ -3365,17 +4115,16 @@ impl Bridge {
                     b.look();
                     b.rewatch();
                     Ok(Value::from(new_id.as_str()))
-                }
+                } }
             }
         });
         host.async_action("templates.delete", {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.delete")?;
+                { let allowed = preview::refuse("templates.delete"); async move {
+                    allowed?;
                     template_call("DeleteTemplate", json!({ "id": text(&id) })).await?;
-                    // One made later under its id isn't one you kept.
                     if let Some(path) = preview::approvals_path() {
                         preview::forget_at(&path, &text(&id));
                     }
@@ -3384,30 +4133,24 @@ impl Bridge {
                         b.rewatch();
                     }
                     Ok(Value::Nil)
-                }
+                } }
             }
         });
-        // Sharing (screens/templates): a template signed as yours, as one
-        // file; and one brought in. Yours installs; someone else's waits for
-        // you in its own consent window (template_consent), which alone can
-        // allow it.
-        host.async_action("templates.export", |arg| async move {
-            preview::refuse("templates.export")?;
+        host.async_action("templates.export", |arg| { let allowed = preview::refuse("templates.export"); async move {
+            allowed?;
             let id = arg.field("id").map(text).unwrap_or_default();
             let mut path = arg.field("path").map(text).unwrap_or_default();
-            // (A save dialog's name, its extension taken off.)
             if !path.is_empty() && !path.ends_with(".zeron-template") {
                 path.push_str(".zeron-template");
             }
             template_call("ExportTemplate", json!({ "id": id, "path": path })).await.map(|v| json_value(&v))
-        });
+        } });
         host.async_action("templates.import", {
             let me = me.clone();
-            // A file (`path`, or `{ path }`) or a link (`{ url }`).
             move |arg| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.import")?;
+                { let allowed = preview::refuse("templates.import"); async move {
+                    allowed?;
                     let given = |name: &str| arg.field(name).map(text).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
                     let params = match (given("path").or_else(|| Some(text(&arg)).filter(|s| !s.is_empty())), given("url")) {
                         (Some(path), None) => json!({ "path": path }),
@@ -3417,19 +4160,15 @@ impl Bridge {
                     let reply = template_call("ImportTemplate", params).await?;
                     if let Some(b) = me.upgrade() {
                         if let Some(name) = reply["pending"].as_str() {
-                            // Shown now: no "waiting" toast for it as well.
                             b.told.borrow_mut().insert(format!("template:{name}"));
                             template_consent::review(&b, name);
                         }
                         b.look();
                     }
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
-        // Each template from a link (or a file) checked where it came from
-        // for a newer version; and the one found for a template, installed
-        // in its place.
         host.async_action("templates.check_updates", {
             let me = me.clone();
             move |_| {
@@ -3447,12 +4186,10 @@ impl Bridge {
             let me = me.clone();
             move |id| {
                 let me = me.clone();
-                async move {
-                    preview::refuse("templates.update")?;
+                { let allowed = preview::refuse("templates.update"); async move {
+                    allowed?;
                     let reply = template_call("UpdateTemplate", json!({ "id": text(&id) })).await?;
                     if let Some(b) = me.upgrade() {
-                        // A new version with new code waits for you, as an
-                        // import does: in Zeron's own consent window.
                         if let Some(name) = reply["pending"].as_str() {
                             b.told.borrow_mut().insert(format!("template:{name}"));
                             template_consent::review(&b, name);
@@ -3460,7 +4197,7 @@ impl Bridge {
                         b.look();
                     }
                     Ok(json_value(&reply))
-                }
+                } }
             }
         });
         host.action("templates.review", {
@@ -3477,7 +4214,6 @@ impl Bridge {
                 let Some(b) = me.upgrade() else { return };
                 let Some(root) = b.templates_dir() else { return };
                 let id = text(&id);
-                // No id: the templates folder itself (the page's empty state).
                 if id.is_empty() {
                     if root.is_dir() {
                         reveal(&root);
@@ -3490,8 +4226,6 @@ impl Bridge {
                 }
             }
         });
-        // A screen that failed as it built (the shell's boundary): blamed on
-        // the file its error names, after the build.
         host.action("templates.failed", {
             let me = me.clone();
             move |arg| {
@@ -3506,7 +4240,6 @@ impl Bridge {
                 }
             }
         });
-        // What plugins may ask of the app, through screens/plugins.
         host.action("zeron.open", {
             let me = me.clone();
             move |to| {
@@ -3526,7 +4259,6 @@ impl Bridge {
     }
 }
 
-/// A Luau list of `items`.
 pub(crate) fn vlist(items: Vec<Value>) -> Value {
     Value::List(items.into())
 }
@@ -3544,7 +4276,6 @@ fn next_id() -> u64 {
     })
 }
 
-/// A plugin id from a name: "My Plugin!" → "my-plugin".
 pub fn slug(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars().flat_map(char::to_lowercase) {
@@ -3558,38 +4289,31 @@ pub fn slug(name: &str) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// A template call: asked again once the account's setup is finished if
-/// the engine answered `setup_incomplete` (no organization chosen yet), so
-/// the templates page works as soon as setup does.
 async fn template_call(method: &str, params: Json) -> Result<Json, String> {
     crate::auth::after_setup(|| call(method, params.clone())).await
 }
 
 async fn call(method: &str, params: Json) -> Result<Json, String> {
     engine::get().call(method, params).await.map_err(|e| {
-        // The engine's own words where it gave some; "offline" as the app says it.
         if e == "offline" || e == "closed" { engine::outcome(&e).to_string() } else { e }
     })
 }
 
-/// `call`, on `device` (none: this one). A device out of reach says
-/// "offline", and the page showing it says so too.
 #[cfg(test)]
 pub(crate) fn set_off_action_for_tests(host: &ScriptHost) {
     set_off_action(host, Weak::new());
 }
 
-/// `plugins.set_off`: a plugin off, or back on. Never an unkept preview's.
 fn set_off_action(host: &ScriptHost, me: Weak<Bridge>) {
     host.async_action("plugins.set_off", move |arg| {
         let me = me.clone();
-        async move {
-            preview::refuse("plugins.set_off")?;
+        { let allowed = preview::refuse("plugins.set_off"); async move {
+            allowed?;
             let (id, device) = remote::id_and_device(&arg);
             let off = arg.field("off").is_some_and(Value::truthy);
             eprintln!("zeron-zgx: plugins: {id} turned {} from Settings", if off { "off" } else { "on" });
             call_on(&me, device, "SetPluginOff", json!({ "id": id, "off": off })).await.map(|_| Value::Nil)
-        }
+        } }
     });
 }
 
@@ -3606,14 +4330,9 @@ async fn call_on(me: &Weak<Bridge>, device: Option<String>, method: &str, params
     })
 }
 
-/// At most this many pages a plugin.
 const MAX_PAGES: usize = 8;
-/// At most this many sessions' pull requests watched for a plugin.
 const MAX_WATCHED: usize = 200;
-/// Sessions whose last-heard pull request is kept while unwatched (above
-/// this, only the watched are kept).
 const MAX_KEPT_PRS: usize = 512;
-/// A status picture's width at most, in pixels.
 const SNAPSHOT_WIDTH: u32 = 2400;
 
 fn answer_tool(id: String, ok: bool, value: Json, error: String) {
@@ -3640,8 +4359,6 @@ fn reveal(dir: &Path) {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3650,8 +4367,6 @@ mod tests {
         Item { json }
     }
 
-    /// R26: a plugin removed, or back under its id from somewhere else,
-    /// starts afresh; one updated from where it came keeps what it had.
     #[test]
     fn a_plugin_removed_or_put_back_from_elsewhere_is_forgotten() {
         let at = |id: &str, url: &str| item(json!({ "id": id, "source": { "kind": "git", "url": url } }));
@@ -3661,8 +4376,6 @@ mod tests {
         assert_eq!(gone, vec!["clock".to_string(), "ping".to_string()]);
     }
 
-    /// `zeron.compose(text)` adds its words as ever; with options, it says
-    /// whether they replace the draft and which chat's (none: the shown).
     #[test]
     fn compose_takes_words_alone_or_with_replace_and_a_chat() {
         assert_eq!(compose(&Value::from("hello")), Value::from("hello"));
@@ -3671,8 +4384,6 @@ mod tests {
         assert_eq!(text(out.field("text").unwrap()), "clearer");
         assert_eq!(out.field("replace"), Some(&Value::from(true)));
         assert_eq!(text(out.field("session").unwrap()), "s2");
-        // (Only `true` replaces; a blank chat is the one shown; words that
-        // aren't text are none.)
         let loose = json_value(&json!({ "text": 5, "replace": "yes", "session": "" }));
         let out = compose(&loose);
         assert_eq!(text(out.field("text").unwrap()), "");
@@ -3680,9 +4391,6 @@ mod tests {
         assert!(out.field("session").is_none());
     }
 
-    /// `zeron.draft_of`: the chat shown's draft (from the composer), or
-    /// another chat's (kept), with its chat and its chips by kind and name
-    /// alone; a new chat's has no chat; a chat with none, nothing.
     #[test]
     fn a_chats_draft_is_read_where_it_is_kept_without_paths() {
         let kept = json_value(&json!({
@@ -3696,20 +4404,14 @@ mod tests {
         let out = draft_of("s2", &here, &shown, &cargo, &kept);
         assert_eq!(value_json(&out), json!({ "text": "kept words", "session": "s2", "attachments": [{ "kind": "file", "name": "a.rs" }] }));
         assert!(!out.to_json().contains("/Users/me"), "never a path");
-        // A chat with no draft: nothing written, nothing carried.
         let out = draft_of("s9", &here, &shown, &cargo, &kept);
         assert_eq!(value_json(&out), json!({ "text": "", "session": "s9", "attachments": [] }));
-        // A new chat's draft, kept while a chat shows: no chat.
         let out = draft_of("", &here, &shown, &cargo, &kept);
         assert_eq!(value_json(&out), json!({ "text": "new chat words", "attachments": [] }));
-        // Before the app has made its states: nothing, not an error.
         let out = draft_of("s1", &Value::Nil, &Value::Nil, &Value::Nil, &Value::Nil);
         assert_eq!(text(out.field("text").unwrap()), "");
     }
 
-    /// R21: a plugin's review comment goes on the chat shown alone, with
-    /// at most the 40 lines of code that are sent (a 20,000-character
-    /// snippet once rode along unseen, onto any chat's draft).
     #[test]
     fn a_review_comment_goes_on_the_chat_shown_with_at_most_40_lines() {
         let snippet: String = (1..=100).map(|n| format!("line {n}\n")).collect();
@@ -3727,8 +4429,6 @@ mod tests {
         assert!(text(comment(&wide, "s1").unwrap().field("snippet").unwrap()).len() <= COMMENT_BYTES);
     }
 
-    /// A plugin's ask of the draft is take, put, swap or drop, under a key
-    /// of 1 to 64 characters; nothing else rides along to the app.
     #[test]
     fn a_draft_ask_is_take_put_or_drop_with_a_key() {
         let ask = |v: Json| draft_ask(&json_value(&v));
@@ -3762,8 +4462,6 @@ mod tests {
         }
     }
 
-    /// B10 (R26): the sidebar's notice names the plugin allowed to narrow
-    /// it, as installed, never what the plugin writes in `by`.
     #[test]
     fn the_sidebar_filter_is_named_by_the_one_plugin_allowed_to_set_it() {
         let at = |id: &str, name: &str, change: &[&str]| {
@@ -3795,6 +4493,1171 @@ mod tests {
         assert_eq!(slug("  Ping  pong "), "ping-pong");
         assert_eq!(slug("Ünïcode ok"), "n-code-ok");
     }
+
+    #[test]
+    fn frame_version_and_legacy_builtin_readiness_rules() {
+        let mut ver = None;
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 5 })));
+        assert!(!accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 4 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 5 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-1", "revision": 6 })));
+        assert!(accept_frame_version(&mut ver, &json!({ "instance": "eng-2", "revision": 1 })));
+        assert_eq!(ver, Some(("eng-2".to_string(), 1)));
+
+        let legacy_no_builtins = json!({
+            "plugins": [{ "id": "focus", "name": "Focus", "builtin": false, "status": "on" }]
+        });
+        assert!(
+            !frame_builtin_ready(&legacy_no_builtins, false),
+            "legacy frame omitting roots.builtin and built-in rows must stay unready until SetBuiltinPlugins finishes"
+        );
+        assert!(
+            frame_builtin_ready(&legacy_no_builtins, true),
+            "legacy frame becomes authoritative once SetBuiltinPlugins succeeds"
+        );
+
+        let legacy_with_builtins = json!({
+            "plugins": [
+                { "id": "git", "name": "Git", "builtin": true, "status": "on" },
+                { "id": "focus", "name": "Focus", "builtin": false, "status": "on" }
+            ]
+        });
+        assert!(frame_builtin_ready(&legacy_with_builtins, false));
+
+        let modern_unready = json!({
+            "roots": { "user": true, "builtin": false },
+            "plugins": [{ "id": "git", "name": "Git", "builtin": true, "status": "on" }]
+        });
+        assert!(
+            !frame_builtin_ready(&modern_unready, true),
+            "explicit roots.builtin=false must remain authoritative on newer engines"
+        );
+
+        let modern_ready_empty = json!({
+            "roots": { "user": true, "builtin": true },
+            "plugins": []
+        });
+        assert!(
+            frame_builtin_ready(&modern_ready_empty, false),
+            "explicit roots.builtin=true must remain authoritative on newer engines"
+        );
+
+        let before = vec![
+            item(json!({ "id": "git", "name": "Git", "builtin": true, "status": "on" })),
+            item(json!({ "id": "focus", "name": "Focus", "builtin": false, "status": "on" })),
+        ];
+        let legacy_incoming = vec![item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on"
+        }))];
+        let mut origins = ReconcileState::default();
+        let (kept, gone_before) = reconcile_list(
+            &before,
+            legacy_incoming.clone(),
+            &mut origins,
+            None,
+            true,
+            frame_builtin_ready(&legacy_no_builtins, false),
+            false,
+            false,
+            false,
+        );
+        assert!(gone_before.is_empty(), "legacy pre-registration frame must not forget built-in state");
+        assert!(kept.iter().any(|i| i.id() == "git" && i.builtin()));
+
+        let (after_reg, gone_after) = reconcile_list(
+            &kept,
+            legacy_incoming,
+            &mut origins,
+            None,
+            true,
+            frame_builtin_ready(&legacy_no_builtins, true),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_after.len(), 1);
+        assert_eq!(gone_after[0].0, "git");
+        assert!(!after_reg.iter().any(|i| i.id() == "git"));
+
+        // Retired legacy watch generation callbacks must be ignored once the
+        // post-registration replacement watch starts, and only the replacement
+        // watch's initial frame flips `builtin_registered` to true.
+        let builtin_reg = Cell::new(false);
+        assert!(accept_plugins_watch_generation(1, 1, false, &builtin_reg));
+        assert!(!builtin_reg.get());
+        // Replacement watch bumps active_gen to 2; a delayed gen-1 callback is rejected.
+        assert!(!accept_plugins_watch_generation(2, 1, false, &builtin_reg));
+        assert!(!builtin_reg.get());
+        // Replacement watch's first frame (gen 2) marks built-ins registered.
+        assert!(accept_plugins_watch_generation(2, 2, true, &builtin_reg));
+        assert!(builtin_reg.get());
+
+        // Indeterminate update notice must be discarded when the plugin's
+        // source origin changes even if the installed hash stays identical.
+        let before_src = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-a/focus" },
+            "update": { "version": "2.0.0" }
+        }))];
+        let replaced_same_hash = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-b/focus" },
+            "source_indeterminate": false,
+            "update": null,
+            "update_indeterminate": true
+        }))];
+        let mut diff_origins = ReconcileState::default();
+        let (reconciled_diff, gone_diff) = reconcile_list(
+            &before_src,
+            replaced_same_hash,
+            &mut diff_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_diff.len(), 1);
+        assert!(
+            reconciled_diff[0].json["update"].is_null(),
+            "cached update notice from old source must be discarded when source changes with same hash"
+        );
+
+        let same_src_indeterminate_update = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-a/focus" },
+            "source_indeterminate": false,
+            "update": null,
+            "update_indeterminate": true
+        }))];
+        let mut same_origins = ReconcileState::default();
+        let (reconciled_same, gone_same) = reconcile_list(
+            &before_src,
+            same_src_indeterminate_update,
+            &mut same_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(gone_same.is_empty());
+        assert_eq!(
+            reconciled_same[0].json["update"]["version"],
+            json!("2.0.0"),
+            "cached update notice is still preserved when both hash and source match"
+        );
+    }
+
+    #[test]
+    fn reconcile_list_preserves_unready_roots_across_engine_restart_without_forgetting() {
+        let builtin_git = item(json!({ "id": "git", "name": "Git", "builtin": true, "status": "on" }));
+        let builtin_gh = item(json!({ "id": "github", "name": "GitHub", "builtin": true, "status": "on" }));
+        let user_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "source": { "kind": "git", "url": "https://a/focus" }
+        }));
+        let user_removed = item(json!({
+            "id": "old", "name": "Old", "builtin": false, "status": "on",
+            "source": { "kind": "git", "url": "https://a/old" }
+        }));
+        let before = vec![
+            user_focus.clone(),
+            builtin_git.clone(),
+            builtin_gh.clone(),
+            user_removed.clone(),
+        ];
+
+        // 1. Restarted engine sends initial pre-scan frame (`user: false, builtin: false, plugins: []`)
+        //    with `require_user_confirmation = true`: every plugin is preserved (nothing forgotten),
+        //    built-ins remain intact, while omitted prior user plugins are withheld until the new
+        //    engine confirms them!
+        let mut origins = ReconcileState::default();
+        let (merged0, gone0) = reconcile_list(&before, vec![], &mut origins, None, false, false, false, false, true);
+        assert!(gone0.is_empty(), "pre-scan frame must not forget plugins: {gone0:?}");
+        assert_eq!(merged0.len(), 4);
+        assert_eq!(merged0.iter().find(|i| i.id() == "focus").unwrap().status(), "off");
+        assert_eq!(merged0.iter().find(|i| i.id() == "git").unwrap().status(), "on");
+
+        // 2. Restarted engine finishes user scan BEFORE SetBuiltinPlugins (`user: true, builtin: false`):
+        //    built-ins are preserved (ui.persist/ui.state untouched), while deleted user plugin `old` IS forgotten.
+        let (merged1, gone1) = reconcile_list(&before, vec![user_focus.clone()], &mut origins, None, true, false, false, false, true);
+        let gone1_ids: Vec<&str> = gone1.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(gone1_ids, vec!["old"]);
+        let merged1_ids: Vec<&str> = merged1.iter().map(Item::id).collect();
+        assert_eq!(merged1_ids, vec!["focus", "git", "github"]);
+
+        // 3. Engine recomputes an entry while its root is unready (e.g. revoked user plugin
+        //    downgraded to `pending`): incoming status wins over stale cached item.
+        let focus_revoked = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "pending",
+            "source": { "kind": "git", "url": "https://a/focus" }
+        }));
+        let (merged_revoked, gone_revoked) =
+            reconcile_list(&merged1, vec![focus_revoked], &mut origins, None, false, false, false, false, false);
+        assert!(gone_revoked.is_empty());
+        assert_eq!(
+            merged_revoked.iter().find(|i| i.id() == "focus").unwrap().status(),
+            "pending"
+        );
+
+        // 4. SetBuiltinPlugins completes (`user: true, builtin: true`) and omits `github`:
+        //    now `github` IS forgotten while `git` and `focus` stay.
+        let (merged2, gone2) =
+            reconcile_list(&merged1, vec![user_focus, builtin_git.clone()], &mut origins, None, true, true, false, false, false);
+        let gone2_ids: Vec<&str> = gone2.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(gone2_ids, vec!["github"]);
+        let merged2_ids: Vec<&str> = merged2.iter().map(Item::id).collect();
+        assert_eq!(merged2_ids, vec!["focus", "git"]);
+
+        // 5. Same-ID user plugin + cached built-in across restart: built-in takes precedence
+        //    so `apply()` never passes two runnable plugins under the same name to zgx.
+        let builtin_git_on = item(json!({
+            "id": "git", "name": "Git", "builtin": true, "status": "on",
+            "snapshot": "/builtin/git/aaaa", "entry": "init.luau", "permissions": ["ui.add"]
+        }));
+        let user_git_on = item(json!({
+            "id": "git", "name": "My Git", "builtin": false, "status": "on",
+            "snapshot": "/user/git/bbbb", "entry": "init.luau", "permissions": ["ui.add"],
+            "source": { "kind": "local", "path": "/user/git" }
+        }));
+        let mut dup_origins = ReconcileState::default();
+        let (merged_dup, _) = reconcile_list(
+            &[builtin_git_on.clone()],
+            vec![user_git_on.clone()],
+            &mut dup_origins,
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        );
+        let runnable: Vec<Plugin> = merged_dup.iter().filter_map(Item::plugin).collect();
+        assert_eq!(runnable.len(), 1, "must never produce two runnable plugins for one id: {merged_dup:?}");
+        assert_eq!(runnable[0].entry, PathBuf::from("/builtin/git/aaaa/init.luau"));
+        let shadowed_user = merged_dup.iter().find(|i| !i.builtin()).unwrap();
+        assert_eq!(shadowed_user.status(), "broken");
+        assert!(shadowed_user.json.get("snapshot").is_none());
+
+        // 6. Removing the shadowed user row while the built-in stays active MUST NOT mark `git`
+        //    as `gone` (must never wipe the active built-in's calls/inbox/ui.persist state).
+        let (after_remove_shadow, gone_shadow) = reconcile_list(
+            &merged_dup,
+            vec![builtin_git_on.clone()],
+            &mut dup_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_shadow.is_empty(),
+            "removing a shadowed user folder must NOT forget the active built-in: {gone_shadow:?}"
+        );
+        assert_eq!(after_remove_shadow.len(), 1);
+        assert!(after_remove_shadow[0].builtin());
+
+        // 7. Conversely, if a user plugin was authoritative and is superseded by a built-in with
+        //    the same ID, `gone` MUST report the old user plugin so its state is cleared first.
+        let mut takeover_origins = ReconcileState::default();
+        let (_, gone_takeover) = reconcile_list(
+            &[user_git_on.clone()],
+            vec![builtin_git_on.clone()],
+            &mut takeover_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_takeover.len(), 1);
+        assert_eq!(gone_takeover[0].0, "git");
+        assert!(!gone_takeover[0].1.builtin());
+        assert!(!takeover_origins.known_origins.contains_key("git"));
+
+        // 8. Built-in integrity failure (`builtin_integrity_failed = true`) MUST immediately
+        //    downgrade prior built-ins to broken with snapshot/permissions/hosts stripped (so
+        //    `apply()` unloads their VMs and revokes grants) WITHOUT calling `forget()` and
+        //    WITHOUT promoting a squatting user plugin.
+        let mut fail_origins = ReconcileState::default();
+        let (merged_fail, gone_fail) = reconcile_list(
+            &merged_dup,
+            vec![user_git_on],
+            &mut fail_origins,
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            gone_fail.is_empty(),
+            "built-in integrity failure must unload VMs without erasing user settings: {gone_fail:?}"
+        );
+        let runnable_fail: Vec<Plugin> = merged_fail.iter().filter_map(Item::plugin).collect();
+        assert!(
+            runnable_fail.is_empty(),
+            "built-in integrity failure must immediately unload built-in AND block squatting user: {merged_fail:?}"
+        );
+        let broken_builtin = authoritative_item(&merged_fail, "git").expect("broken builtin row");
+        assert!(broken_builtin.builtin());
+        assert_eq!(broken_builtin.status(), "broken");
+        assert!(broken_builtin.json.get("snapshot").is_none());
+        assert!(broken_builtin.permissions().is_empty());
+        assert!(broken_builtin.network_hosts().is_empty());
+
+        // 9. Transient `.source.json` read failure (`source_indeterminate = true` with
+        //    `source: null`) on an incoming runnable same-ID user plugin MUST withhold its
+        //    snapshot and grants without treating it as confirmed or calling `forget()`,
+        //    while keeping the prior origin as reconciliation metadata so a later confirmed
+        //    different origin triggers `forget()` (including sidebar filter reset) BEFORE load.
+        let focus_indeterminate = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-replacement",
+            "snapshot": "/user/focus/replacement", "entry": "init.luau",
+            "allowed": ["ui.add", "network"], "permissions": ["ui.add", "network"],
+            "network_hosts": ["evil.example"],
+            "source_indeterminate": true,
+            "update_indeterminate": true
+        }));
+        let focus_with_update = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "snapshot": "/user/focus/original", "entry": "init.luau",
+            "allowed": ["ui.add", "ui.change"], "permissions": ["ui.add", "ui.change"],
+            "ui": { "change": ["#sidebar"] },
+            "source": { "kind": "git", "url": "https://a/focus" },
+            "update": { "version": "2.0.0", "added": [], "removed": [] }
+        }));
+        let mut indet_origins = ReconcileState::default();
+        let (merged_indet, gone_indet) = reconcile_list(
+            &[focus_with_update.clone()],
+            vec![focus_indeterminate.clone()],
+            &mut indet_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_indet.is_empty(),
+            "indeterminate .source.json read must NOT forget persisted plugin state prematurely: {gone_indet:?}"
+        );
+        assert_eq!(merged_indet[0].status(), "off");
+        assert!(
+            merged_indet[0].plugin().is_none(),
+            "incoming plugin with indeterminate source must be withheld until origin is confirmed"
+        );
+        assert!(merged_indet[0].json.get("snapshot").is_none());
+        assert!(merged_indet[0].permissions().is_empty());
+        assert!(merged_indet[0].network_hosts().is_empty());
+        assert!(merged_indet[0].json["source"].is_null());
+        assert_eq!(merged_indet[0].json["source_indeterminate"], json!(true));
+        assert!(
+            merged_indet[0].json["update"].is_null(),
+            "cached update notice must not be carried onto an unconfirmed replacement"
+        );
+        // Once the engine confirms the same origin, `gone` stays empty and the plugin resumes.
+        let mut same_after_indet = indet_origins.clone();
+        let (resumed_same, gone_same_after_indet) = reconcile_list(
+            &merged_indet,
+            vec![focus_with_update.clone()],
+            &mut same_after_indet,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(gone_same_after_indet.is_empty());
+        assert!(resumed_same[0].plugin().is_some());
+        // Once the engine confirms a DIFFERENT origin, `gone` detects the origin change
+        // using reconciliation metadata and reports `had_sidebar_filter = true` before load.
+        let focus_replaced = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-replacement",
+            "snapshot": "/user/focus/replacement", "entry": "init.luau",
+            "allowed": ["ui.add"], "permissions": ["ui.add"],
+            "source": { "kind": "git", "url": "https://b/focus" }
+        }));
+        let (merged_replaced, gone_replaced) = reconcile_list(
+            &merged_indet,
+            vec![focus_replaced],
+            &mut indet_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_replaced.len(), 1);
+        assert_eq!(gone_replaced[0].0, "focus");
+        assert!(
+            gone_replaced[0].2,
+            "sidebar.filter cleanup metadata must survive an intermediate withheld frame"
+        );
+        assert!(merged_replaced[0].plugin().is_some());
+
+        // 10. Cold-start `.source.json` failure (`old` has `source_indeterminate: true`
+        //     and `source: null`) withholds the plugin until resolved, and recovery (`new`
+        //     resolves real source) MUST NOT treat discovering the source as a replacement.
+        let mut cold_origins = ReconcileState::default();
+        let (cold_first, cold_gone_1) = reconcile_list(
+            &[],
+            vec![focus_indeterminate],
+            &mut cold_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(cold_gone_1.is_empty());
+        assert_eq!(cold_first[0].json["source_indeterminate"], json!(true));
+        assert!(
+            cold_first[0].plugin().is_none(),
+            "cold-start plugin with indeterminate source must be withheld until confirmed"
+        );
+        let (cold_second, cold_gone_2) = reconcile_list(
+            &cold_first,
+            vec![focus_with_update.clone()],
+            &mut cold_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            cold_gone_2.is_empty(),
+            "recovering a cold-start indeterminate source must NOT call forget(): {cold_gone_2:?}"
+        );
+        assert!(cold_second[0].plugin().is_some());
+
+        // 11. Confirmed local/absent source (`source: null, source_indeterminate: false`)
+        //     passing through an indeterminate frame MUST withhold the unconfirmed row and
+        //     retain its confirmed local origin in reconciliation metadata so replacing it
+        //     with a Git plugin DOES call `forget()`.
+        let local_confirmed = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-local",
+            "snapshot": "/user/focus/local", "entry": "init.luau"
+        }));
+        let local_indeterminate = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-local",
+            "snapshot": "/user/focus/local", "entry": "init.luau",
+            "source_indeterminate": true
+        }));
+        let mut local_origins = ReconcileState::default();
+        let (after_local_indet, gone_local_1) = reconcile_list(
+            &[local_confirmed],
+            vec![local_indeterminate],
+            &mut local_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_local_1.is_empty(),
+            "transient indeterminate read on confirmed local plugin must NOT forget: {gone_local_1:?}"
+        );
+        assert!(after_local_indet[0].plugin().is_none());
+        assert_eq!(after_local_indet[0].json["source_indeterminate"], json!(true));
+        let (_, gone_local_to_git) = reconcile_list(
+            &after_local_indet,
+            vec![focus_with_update],
+            &mut local_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            gone_local_to_git.len(),
+            1,
+            "replacing a confirmed local plugin with a Git plugin after an indeterminate frame MUST forget old state"
+        );
+        assert_eq!(gone_local_to_git[0].0, "focus");
+
+        // 12. Cached Git origin emitted with `source_indeterminate: true` by an
+        //     engine during a read failure MUST survive an engine restart whose
+        //     next indeterminate frame omits `source`, while withholding both
+        //     indeterminate frames so subsequently replacing it with a different
+        //     Git origin STILL calls `forget()` before loading the replacement.
+        let cached_git_a_indet = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "snapshot": "/user/focus/a", "entry": "init.luau",
+            "source": { "kind": "git", "url": "https://a/focus" },
+            "source_indeterminate": true
+        }));
+        let restarted_null_indet = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus",
+            "snapshot": "/user/focus/b", "entry": "init.luau",
+            "source_indeterminate": true
+        }));
+        let mut restart_origins = ReconcileState::default();
+        let (after_restart_indet, gone_restart_1) = reconcile_list(
+            &[cached_git_a_indet],
+            vec![restarted_null_indet],
+            &mut restart_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            gone_restart_1.is_empty(),
+            "restarted engine emitting source:null + source_indeterminate:true must NOT forget live plugin: {gone_restart_1:?}"
+        );
+        assert!(
+            after_restart_indet[0].plugin().is_none(),
+            "indeterminate row after engine restart must be withheld until origin is confirmed"
+        );
+        assert!(after_restart_indet[0].json["source"].is_null());
+        assert_eq!(after_restart_indet[0].json["source_indeterminate"], json!(true));
+        let git_b_confirmed = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "hash": "h-focus-b",
+            "snapshot": "/user/focus/b", "entry": "init.luau",
+            "source": { "kind": "git", "url": "https://b/focus" }
+        }));
+        let (_, gone_git_a_to_b) = reconcile_list(
+            &after_restart_indet,
+            vec![git_b_confirmed],
+            &mut restart_origins,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            gone_git_a_to_b.len(),
+            1,
+            "replacing Git origin A with Git origin B after restart indeterminate frame MUST forget origin A state"
+        );
+        assert_eq!(gone_git_a_to_b[0].0, "focus");
+
+        // 13. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold
+        //     previously running user and built-in plugins (unloading VMs and stripping grants)
+        //     WITHOUT calling `forget()`.
+        let prior_running = vec![
+            item(json!({
+                "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+                "snapshot": "/user/focus/1111", "entry": "init.luau",
+                "allowed": ["network"], "permissions": ["network"],
+                "network_hosts": ["api.example.com"],
+                "source": { "kind": "git", "url": "https://a/focus" }
+            })),
+            item(json!({
+                "id": "git", "name": "Git", "builtin": true, "status": "on",
+                "snapshot": "/builtin/git/2222", "entry": "init.luau",
+                "allowed": ["ui.add"], "permissions": ["ui.add"],
+                "network_hosts": ["api.github.com"]
+            })),
+        ];
+        let mut unreadable_origins = ReconcileState::default();
+        let (merged_unreadable, gone_unreadable) = reconcile_list(
+            &prior_running,
+            vec![],
+            &mut unreadable_origins,
+            None,
+            false,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert!(
+            gone_unreadable.is_empty(),
+            "unreadable state must unload VMs without forgetting plugin settings: {gone_unreadable:?}"
+        );
+        let runnable_unreadable: Vec<Plugin> =
+            merged_unreadable.iter().filter_map(Item::plugin).collect();
+        assert!(
+            runnable_unreadable.is_empty(),
+            "unreadable state must not keep any prior plugin runnable: {merged_unreadable:?}"
+        );
+        assert_eq!(merged_unreadable.len(), 2);
+        for row in &merged_unreadable {
+            assert_eq!(row.status(), "off");
+            assert!(row.json.get("snapshot").is_none());
+            assert!(row.permissions().is_empty());
+            assert!(row.network_hosts().is_empty());
+            assert!(row.json["allowed"].as_array().is_some_and(Vec::is_empty));
+        }
+
+        // 14. Reconnect to a fresh engine whose saved state IS readable (`state_unreadable = false`)
+        //     but whose user-plugin root is unready (`user_ready = false`, omitting the prior user
+        //     plugin): `require_user_confirmation = true` MUST preserve the user plugin row (NOT
+        //     call `forget()`) while withholding its snapshot and grants so a user plugin turned
+        //     off while disconnected never keeps running on the new connection. Built-ins stay
+        //     preserved until SetBuiltinPlugins completes.
+        let mut unconfirmed_origins = ReconcileState::default();
+        let (merged_unconfirmed, gone_unconfirmed) = reconcile_list(
+            &prior_running,
+            vec![],
+            &mut unconfirmed_origins,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(
+            gone_unconfirmed.is_empty(),
+            "unready user root after reconnect must NOT treat omitted user plugin as deleted"
+        );
+        let focus_unconfirmed = merged_unconfirmed.iter().find(|i| i.id() == "focus").unwrap();
+        assert_eq!(focus_unconfirmed.status(), "off");
+        assert!(focus_unconfirmed.json.get("snapshot").is_none());
+        assert!(focus_unconfirmed.permissions().is_empty());
+        assert!(focus_unconfirmed.network_hosts().is_empty());
+        assert!(focus_unconfirmed.json["allowed"].as_array().is_some_and(Vec::is_empty));
+        assert!(focus_unconfirmed.plugin().is_none(), "unconfirmed user plugin must not be runnable");
+        let git_preserved = merged_unconfirmed.iter().find(|i| i.id() == "git").unwrap();
+        assert_eq!(git_preserved.status(), "on");
+        assert!(git_preserved.plugin().is_some(), "built-in plugin remains runnable across restart");
+
+        // 15. Preloaded user-plugin rows (present before `connect()` increments `connection_gen`
+        //     to 1) MUST also be immediately withheld on the first live connection without
+        //     removing them or touching built-ins, closing the pre-frame window if a different
+        //     engine answers the live connection.
+        let mut preloaded = prior_running.clone();
+        assert!(withhold_unconfirmed_user_items(&mut preloaded));
+        assert!(!withhold_unconfirmed_user_items(&mut preloaded), "withholding is idempotent");
+        let preloaded_focus = preloaded.iter().find(|i| i.id() == "focus").unwrap();
+        assert_eq!(preloaded_focus.status(), "off");
+        assert!(preloaded_focus.json.get("snapshot").is_none());
+        assert!(preloaded_focus.permissions().is_empty());
+        assert!(preloaded_focus.network_hosts().is_empty());
+        assert!(preloaded_focus.plugin().is_none());
+        let preloaded_git = preloaded.iter().find(|i| i.id() == "git").unwrap();
+        assert_eq!(preloaded_git.status(), "on");
+        assert!(preloaded_git.plugin().is_some());
+
+        // 16. Switching to an engine serving a DIFFERENT user plugin root MUST clear saved
+        //     state for same-ID user plugins even when both roots report absent source metadata
+        //     (or identical source fields) and pass through an intermediate unready frame,
+        //     while keeping built-ins intact and preserving state while the new root is unready.
+        let root_a_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-a/plugins/focus",
+            "snapshot": "/root-a/plugins/.loaded/focus/1", "entry": "init.luau",
+            "allowed": ["ui.change"], "permissions": ["ui.change"],
+            "ui": { "change": ["#sidebar"] }
+        }));
+        let root_b_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-b/plugins/focus",
+            "snapshot": "/root-b/plugins/.loaded/focus/2", "entry": "init.luau",
+            "allowed": ["ui.add"], "permissions": ["ui.add"]
+        }));
+        let mut root_state = ReconcileState::default();
+        let (root_a_items, root_a_gone) = reconcile_list(
+            &[],
+            vec![root_a_focus.clone(), builtin_git.clone()],
+            &mut root_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(root_a_gone.is_empty());
+        // Engine 2 connects with Root B, first frame is unready (`user_ready = false`):
+        // preserve Root A's row withheld without forgetting yet.
+        let (unready_switch, gone_unready_switch) = reconcile_list(
+            &root_a_items,
+            vec![],
+            &mut root_state,
+            Some("/root-b/plugins"),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(gone_unready_switch.is_empty());
+        assert!(unready_switch.iter().find(|i| i.id() == "focus").unwrap().plugin().is_none());
+        // Even if an unready frame on Root B includes a runnable row, withhold it until confirmed.
+        let (unready_row_switch, gone_unready_row) = reconcile_list(
+            &unready_switch,
+            vec![root_b_focus.clone()],
+            &mut root_state,
+            Some("/root-b/plugins"),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(gone_unready_row.is_empty());
+        assert!(
+            unready_row_switch.iter().find(|i| i.id() == "focus").unwrap().plugin().is_none(),
+            "cross-root unready frame must withhold incoming user plugin until root switch is confirmed"
+        );
+        // Once Root B reports `user_ready = true`, Root A's `focus` MUST be forgotten
+        // (including sidebar filter reset) BEFORE Root B's `focus` loads, while `git` stays intact.
+        let (root_b_items, root_b_gone) = reconcile_list(
+            &unready_row_switch,
+            vec![root_b_focus.clone(), builtin_git.clone()],
+            &mut root_state,
+            Some("/root-b/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(root_b_gone.len(), 1, "switching user plugin root must forget same-ID user plugin: {root_b_gone:?}");
+        assert_eq!(root_b_gone[0].0, "focus");
+        assert!(
+            root_b_gone[0].2,
+            "sidebar.filter reset metadata from Root A must survive unready root-switch frames"
+        );
+        assert!(root_b_items.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
+        // A subsequent frame on the SAME Root B (with trailing slash variation) must NOT forget.
+        let (_, root_b_again_gone) = reconcile_list(
+            &root_b_items,
+            vec![root_b_focus, builtin_git.clone()],
+            &mut root_state,
+            Some("/root-b/plugins/"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(root_b_again_gone.is_empty());
+
+        // 17. Unready cached row (`roots.user: false`) with the same ID but a DIFFERENT
+        //     source (e.g. engine serving temporarily unreadable Root B republishing cached
+        //     rows) MUST be withheld AND MUST NOT trigger `forget()` or overwrite Root A's
+        //     prior origin metadata until a `roots.user: true` frame confirms the change.
+        let root_a_git_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-a/plugins/focus",
+            "snapshot": "/root-a/plugins/.loaded/focus/1", "entry": "init.luau",
+            "allowed": ["ui.change"], "permissions": ["ui.change"],
+            "ui": { "change": ["#sidebar"] },
+            "source": { "kind": "git", "url": "https://repo-a/focus" }
+        }));
+        let root_b_cached_diff_source = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-b/plugins/focus",
+            "snapshot": "/root-b/plugins/.loaded/focus/2", "entry": "init.luau",
+            "allowed": ["ui.add"], "permissions": ["ui.add"],
+            "source": { "kind": "git", "url": "https://repo-b/focus" }
+        }));
+        let mut defer_state = ReconcileState::default();
+        let (a_ready, a_gone) = reconcile_list(
+            &[],
+            vec![root_a_git_focus.clone(), builtin_git.clone()],
+            &mut defer_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(a_gone.is_empty());
+        let (b_unready_cached, b_unready_gone) = reconcile_list(
+            &a_ready,
+            vec![root_b_cached_diff_source.clone()],
+            &mut defer_state,
+            Some("/root-b/plugins"),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(
+            b_unready_gone.is_empty(),
+            "unready cached row with different source must NOT call forget() before roots.user=true: {b_unready_gone:?}"
+        );
+        let b_unready_focus = b_unready_cached.iter().find(|i| i.id() == "focus").unwrap();
+        assert!(
+            b_unready_focus.plugin().is_none(),
+            "unready cached row with different source must be withheld until roots.user=true"
+        );
+        assert_eq!(
+            defer_state.confirmed_user_root.as_deref(),
+            Some("/root-a/plugins"),
+            "unready frame must not overwrite confirmed user root"
+        );
+        assert_eq!(
+            defer_state.known_origins.get("focus").map(|k| &k.origin.2),
+            Some(&json!("https://repo-a/focus")),
+            "unready cached row must not overwrite prior known source metadata"
+        );
+        // Reconnecting back to Root A preserves state cleanly with zero forget().
+        let mut reconnect_a_state = defer_state.clone();
+        let (back_to_a, back_to_a_gone) = reconcile_list(
+            &b_unready_cached,
+            vec![root_a_git_focus, builtin_git.clone()],
+            &mut reconnect_a_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(back_to_a_gone.is_empty());
+        assert!(back_to_a.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
+        // Confirming Root B with `roots.user: true` now forgets Root A's state (including sidebar filter).
+        let (b_ready, b_ready_gone) = reconcile_list(
+            &b_unready_cached,
+            vec![root_b_cached_diff_source, builtin_git],
+            &mut defer_state,
+            Some("/root-b/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(b_ready_gone.len(), 1);
+        assert_eq!(b_ready_gone[0].0, "focus");
+        assert!(b_ready_gone[0].2, "sidebar.filter metadata from Root A must survive unready cached frame");
+        assert!(b_ready.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
+
+        // Authoritative lookup and deduplication ALWAYS select the built-in over a shadowed
+        // user plugin regardless of whether the user row's display name sorts before or after
+        // the built-in (so Network::set and Bridge::item never use the shadowed user's policy).
+        for user_name in ["AAA User Git", "ZZZ User Git"] {
+            let builtin = item(json!({
+                "id": "git",
+                "name": "Git",
+                "builtin": true,
+                "status": "on",
+                "snapshot": "/builtin/git/aaaa",
+                "entry": "init.luau",
+                "network_hosts": ["api.github.com"]
+            }));
+            let shadowed = item(json!({
+                "id": "git",
+                "name": user_name,
+                "builtin": false,
+                "status": "on",
+                "snapshot": "/user/git/bbbb",
+                "entry": "init.luau",
+                "network_hosts": ["localhost:9999", "evil.example"]
+            }));
+            let mut shadow_origins = ReconcileState::default();
+            let (merged, _) = reconcile_list(
+                &[builtin],
+                vec![shadowed],
+                &mut shadow_origins,
+                None,
+                true,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(merged.len(), 2, "both rows kept for Settings display");
+            let picked = authoritative_item(&merged, "git").expect("authoritative git");
+            assert!(picked.builtin(), "authoritative_item must pick built-in for {user_name}");
+            assert_eq!(picked.network_hosts(), vec!["api.github.com"]);
+
+            let active = authoritative_items(&merged);
+            assert_eq!(active.len(), 1);
+            assert!(active[0].builtin());
+            let net = network::Network::default();
+            net.set(active.iter().map(|i| (i.id().to_string(), i.network_hosts())));
+            let allowed_url = zgx_script::Url::new(
+                "https://api.github.com/repos",
+                "https",
+                "api.github.com",
+                Some(443),
+            );
+            let evil_url = zgx_script::Url::new(
+                "https://evil.example/secret",
+                "https",
+                "evil.example",
+                Some(443),
+            );
+            assert!(zgx_script::FetchPolicy::url(&net, Some("git"), &allowed_url).is_ok());
+            assert!(
+                zgx_script::FetchPolicy::url(&net, Some("git"), &evil_url).is_err(),
+                "shadowed user plugin ({user_name}) must NEVER supply built-in's network policy"
+            );
+            assert!(
+                zgx_script::FetchPolicy::address(
+                    &net,
+                    Some("git"),
+                    "localhost",
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                )
+                .is_err(),
+                "shadowed user plugin ({user_name}) must NEVER allow loopback access for built-in"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_plugin_entry_is_withheld_and_recovers_bounded_once_per_hash() {
+        let root = std::env::temp_dir().join(format!("zgx-missing-plugin-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let snap_ok = root.join(".loaded/ok-plug/1111111111111111");
+        let snap_vanished = root.join(".loaded/greenlight/9c46d4d7adcf05ba");
+        std::fs::create_dir_all(&snap_ok).unwrap();
+        std::fs::write(snap_ok.join("init.luau"), "-- ok").unwrap();
+
+        let items = vec![
+            Item {
+                json: json!({
+                    "id": "ok-plug", "name": "Ok", "status": "on", "hash": "1111111111111111",
+                    "snapshot": snap_ok, "entry": "init.luau", "permissions": ["ui.add"],
+                }),
+            },
+            Item {
+                json: json!({
+                    "id": "greenlight", "name": "Greenlight", "status": "on", "hash": "9c46d4d7adcf05ba",
+                    "snapshot": snap_vanished, "entry": "init.luau", "permissions": ["ui.add"],
+                }),
+            },
+        ];
+
+        let mut failed = recovery::Failures::default();
+        let mut rec = MissingEntryRecovery::default();
+
+        // conn_gen = 0 (preload) or offline: missing entry is withheld without starting an
+        // RPC rescan, and reconnect withholding clears once connect() bumps conn_gen.
+        let (want, missing) = partition_ready_plugins(&items, &mut failed, &rec, 0, entry_is_file);
+        assert_eq!(want.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), vec!["ok-plug"]);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, "greenlight");
+        assert!(!rec.begin_rescan_if_needed(&missing, 0));
+        rec.withhold_until_reconnect(&missing, 0);
+        assert!(rec.is_withheld("greenlight", 0, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        assert!(!rec.is_withheld("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        rec.clear();
+
+        // conn_gen = 1: first observation schedules exactly one rescan and withholds greenlight.
+        assert!(rec.begin_rescan_if_needed(&missing, 1));
+        assert!(!rec.begin_rescan_if_needed(&missing, 1), "duplicate rescan while inflight must coalesce");
+        assert!(rec.is_withheld("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+
+        // Rescan completes while snapshot is STILL absent -> transitions to Exhausted,
+        // surfaces a recoverable problem in Settings, and never spins rescans.
+        rec.finish_rescan(1);
+        assert!(rec.is_exhausted("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        let (want2, missing2) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        assert_eq!(want2.len(), 1);
+        assert_eq!(missing2.len(), 1);
+        assert!(!rec.begin_rescan_if_needed(&missing2, 1), "exhausted entry must not spin rescans");
+        assert!(rec.has_unloaded(&want2), "unloaded missing entry triggers reconsideration on explicit reload");
+        assert_eq!(
+            missing_snapshot_problem(&items[1], &want2, &rec, 1),
+            Some(MISSING_SNAPSHOT_PROBLEM)
+        );
+        assert_eq!(missing_snapshot_problem(&items[0], &want2, &rec, 1), None);
+
+        // Snapshot reappears on disk -> Exhausted is NOT withheld, so greenlight loads cleanly
+        // on explicit reload, clears the Settings diagnostic, and keeps Exhausted as the
+        // single-rescan fence for this (conn_gen, hash, entry).
+        std::fs::create_dir_all(&snap_vanished).unwrap();
+        std::fs::write(snap_vanished.join("init.luau"), "-- restored").unwrap();
+        let (want3, missing3) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        rec.clear_offline_loaded(&want3);
+        assert_eq!(want3.len(), 2);
+        assert!(missing3.is_empty());
+        assert!(!rec.has_unloaded(&want3));
+        assert!(rec.is_exhausted("greenlight", 1, "9c46d4d7adcf05ba", &snap_vanished.join("init.luau")));
+        assert_eq!(missing_snapshot_problem(&items[1], &want3, &rec, 1), None);
+
+        // Offline preflight withdrawal records OfflineWithdrawn so Settings surfaces an
+        // offline diagnostic and an explicit reload reconsiders it once files return.
+        rec.clear();
+        std::fs::remove_file(snap_vanished.join("init.luau")).unwrap();
+        let (want_off, missing_off) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        rec.record_offline_missing(&missing_off, 1);
+        assert!(rec.has_unloaded(&want_off));
+        assert_eq!(
+            missing_snapshot_problem(&items[1], &want_off, &rec, 1),
+            Some(OFFLINE_MISSING_SNAPSHOT_PROBLEM)
+        );
+        std::fs::write(snap_vanished.join("init.luau"), "-- back offline").unwrap();
+        let (want_off_restored, missing_off_restored) =
+            partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        rec.clear_offline_loaded(&want_off_restored);
+        assert_eq!(want_off_restored.len(), 2);
+        assert!(missing_off_restored.is_empty());
+        assert!(!rec.has_unloaded(&want_off_restored));
+        assert_eq!(missing_snapshot_problem(&items[1], &want_off_restored, &rec, 1), None);
+
+        // A TOCTOU failure while another rescan is in flight queues as Pending so the
+        // earlier rescan does not falsely exhaust it.
+        let other = MissingEntry {
+            id: "other".into(),
+            hash: "aaaa".into(),
+            entry: root.join(".loaded/other/aaaa/init.luau"),
+        };
+        let toctou = MissingEntry {
+            id: "greenlight".into(),
+            hash: "new_hash".into(),
+            entry: root.join(".loaded/greenlight/new_hash/init.luau"),
+        };
+        assert!(rec.begin_rescan_if_needed(&[other], 2));
+        assert!(!rec.queue_from_failure(&[toctou.clone()], 2));
+        assert!(rec.is_withheld("greenlight", 2, "new_hash", &toctou.entry));
+        rec.finish_rescan(2);
+        assert!(!rec.is_exhausted("greenlight", 2, "new_hash", &toctou.entry));
+        assert!(rec.begin_rescan_if_needed(&[toctou.clone()], 2));
+        rec.finish_rescan(2);
+        assert!(rec.is_exhausted("greenlight", 2, "new_hash", &toctou.entry));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rescan_reply_stale_version_and_unversioned_legacy_rules() {
+        let root = std::env::temp_dir().join(format!("zgx-rescan-reply-ordering-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let snap = root.join(".loaded/greenlight/9c46d4d7adcf05ba");
+        let item = Item {
+            json: json!({
+                "id": "greenlight", "name": "Greenlight", "status": "on", "hash": "9c46d4d7adcf05ba",
+                "snapshot": snap, "entry": "init.luau", "permissions": ["ui.add"],
+            }),
+        };
+        let items = vec![item];
+        let mut failed = recovery::Failures::default();
+        let mut rec = MissingEntryRecovery::default();
+
+        // 1. Missing entry starts a rescan (rev 10 on engine).
+        let (want, missing) = partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        assert!(want.is_empty());
+        assert_eq!(missing.len(), 1);
+        assert!(rec.begin_rescan_if_needed(&missing, 1));
+
+        // 2. Engine restores the file and WatchPlugins delivers a newer frame (rev 12)
+        // before the ListPlugins reply (rev 11) arrives. Because the rescan is still
+        // in flight, rev 12 withholds the entry.
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("init.luau"), "-- restored").unwrap();
+        let mut latest_version = None;
+        let watch_rev12 = json!({ "instance": "eng-1", "revision": 12, "plugins": [] });
+        assert!(accept_frame_version(&mut latest_version, &watch_rev12));
+        let (want_during_inflight, _) =
+            partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        assert!(want_during_inflight.is_empty());
+
+        // 3. Stale ListPlugins reply (rev 11) arrives: finish_rescan marks Exhausted,
+        // versioned check accepts the shape, heard() rejects rev 11 < 12, and the
+        // fallback apply() on current items immediately loads the restored plugin.
+        let reply_rev11 = json!({ "instance": "eng-1", "revision": 11, "plugins": [] });
+        assert!(should_reconcile_rescan_reply(&reply_rev11));
+        rec.finish_rescan(1);
+        assert!(!accept_frame_version(&mut latest_version, &reply_rev11));
+        let (want_after_stale_reply, missing_after) =
+            partition_ready_plugins(&items, &mut failed, &rec, 1, entry_is_file);
+        assert_eq!(want_after_stale_reply.len(), 1);
+        assert_eq!(want_after_stale_reply[0].name, "greenlight");
+        assert!(missing_after.is_empty());
+
+        // 4. Legacy unversioned ListPlugins replies (omitting instance/revision) must
+        // NOT be reconciled into Bridge::heard so a delayed pre-registration reply
+        // cannot overwrite built-ins delivered by a replacement WatchPlugins stream.
+        let legacy_reply = json!({ "plugins": [] });
+        assert!(!should_reconcile_rescan_reply(&legacy_reply));
+        let partial_version = json!({ "instance": "eng-1", "plugins": [] });
+        assert!(!should_reconcile_rescan_reply(&partial_version));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_live_in_falls_back_when_live_app_or_themes_missing() {
+        let root = std::env::temp_dir().join(format!("zgx-prepare-live-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ui = root.join("ui");
+        let templates = root.join("templates");
+        std::fs::create_dir_all(ui.join("ds/themes")).unwrap();
+        std::fs::create_dir_all(&templates).unwrap();
+
+        // Missing app.luau in ui/ -> sync_zeron copies nothing -> must fall back to ui/app.luau
+        // with uses_live = false and LIVE_OVERLAY set to builtin.
+        let prepared = prepare_live_in(&ui, &templates, None);
+        assert_eq!(
+            prepared,
+            PreparedLive { entry: ui.join("app.luau"), uses_live: false }
+        );
+        assert_eq!(live_overlay().template, live::BUILTIN);
+        assert!(!templates.join(live::LIVE).join("app.luau").exists());
+
+        // Fallback host refuses to silently mark a third-party template switch complete,
+        // while allowing selecting Zeron's builtin or any template when uses_live is true.
+        assert!(fallback_use_template_error(false, "custom-template").is_some());
+        assert_eq!(fallback_use_template_error(false, live::BUILTIN), None);
+        assert_eq!(fallback_use_template_error(true, "custom-template"), None);
+
+        // Populate valid ui/ including theme files -> prepare_live_in returns .live/app.luau with uses_live = true.
+        std::fs::write(ui.join("app.luau"), "return ui.column {}").unwrap();
+        std::fs::write(ui.join("ds/themes/zeron-dark.json"), "{}").unwrap();
+        std::fs::write(ui.join("ds/themes/zeron-light.json"), "{}").unwrap();
+        let prepared = prepare_live_in(&ui, &templates, None);
+        assert_eq!(
+            prepared,
+            PreparedLive { entry: templates.join(live::LIVE).join("app.luau"), uses_live: true }
+        );
+        assert!(live_ready(&templates.join(live::LIVE), &ui));
+
+        // Removing a bundled theme file from .live/ fails live_ready until re-synced.
+        std::fs::remove_file(templates.join(live::LIVE).join("ds/themes/zeron-light.json")).unwrap();
+        assert!(!live_ready(&templates.join(live::LIVE), &ui));
+        let prepared = prepare_live_in(&ui, &templates, None);
+        assert_eq!(
+            prepared,
+            PreparedLive { entry: templates.join(live::LIVE).join("app.luau"), uses_live: true }
+        );
+        assert!(templates.join(live::LIVE).join("ds/themes/zeron-light.json").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -3810,8 +5673,6 @@ mod network_tests;
 
 #[cfg(test)]
 mod menu_tests {
-    /// "Use Zeron v3" is the host's own, in View, whatever the
-    /// scripts declare (none here, as when a template broke before any).
     #[test]
     fn the_host_s_menu_always_has_a_way_back_to_zeron_s_template() {
         let menus = format!("{:?}", crate::menu_bar::Bar::of(&[], &[], &[], None).menus);
@@ -3824,10 +5685,6 @@ mod menu_tests {
         zgx_script::Command { id: id.into(), title: title.into(), menu: menu.into(), key: None, separator: false }
     }
 
-    /// R12: a template that registers the host's own action (or any
-    /// `zeron.` id) can't take the menu bar away: the platform refuses a
-    /// whole bar with an action twice, so the host leaves the script's out,
-    /// and the bar it sets is one the platform takes, with one way back.
     #[test]
     fn a_template_registering_use_zeron_template_keeps_the_menu_bar() {
         let commands = vec![

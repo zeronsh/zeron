@@ -1,5 +1,3 @@
-//! Real-model conversational steering check (no tools or additive jobs).
-//! cargo run -p zeron-harness --example cursor_steering_probe -- gemini-3-flash
 use futures::StreamExt;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -22,9 +20,12 @@ async fn main() -> anyhow::Result<()> {
         sandbox: SandboxLevel::DangerFullAccess, auto_approve: true,
         access: Default::default(), plan: false,
  code_mode: false,
+ zeron_mcp_only: false,
         attachments: vec![], worktree: None, resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut stream = CursorHarness::new()
         .run(

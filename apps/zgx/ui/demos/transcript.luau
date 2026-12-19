@@ -1,12 +1,3 @@
--- The gallery's Transcript page: a conversation of three hundred turns,
--- virtualized, and a reply to watch streaming in. "Send" adds a prompt and
--- writes its reply: it thinks, its tools arrive one by one, then its text
--- grows a few words at a time as incremental markdown, at the speed picked.
--- "Stop" ends it where it is, as interrupting an agent does.
---
--- The composer under it is the real one. Select text anywhere in the
--- conversation: Mention quotes it in the draft, Attach adds it to the strip.
-
 local ds = require("@ds")
 local T = require("@ds/transcript")
 local Quote = require("@ds/quote")
@@ -15,16 +6,9 @@ local samples = require("@demos/transcript_samples")
 type Message = T.Message
 
 local TURNS = 300
--- Characters a second, each speed: slow enough to watch the markdown form,
--- a model's usual pace, and a fast one's.
 local SPEEDS: { [string]: number } = { slow = 45, steady = 220, fast = 900 }
--- How often the reply's text is committed: often enough that it reads as a
--- flow, not lumps (Zeron's 120 ms read as lumps), rarely enough that each
--- commit carries a few words.
 local TICK = 33
 
--- The conversation ends on a reply that shows pictures (`![alt](path)`):
--- two that load, a moment late, and one that can't be read.
 local function with_pictures(list: { Message }): { Message }
 	table.insert(list, { id = "pics-u", role = "user", text = "Show me the screens you captured, and the failed one." })
 	table.insert(list, {
@@ -35,10 +19,6 @@ local function with_pictures(list: { Message }): { Message }
 	})
 	return list
 end
--- Then a reply whose work opens to what each tool did (ds/tool_detail):
--- an edit (its diff, and the whole of it when asked), a command's long
--- output (the whole of it when asked, a moment late), a command that
--- failed, and a read.
 local LOG: { string } = {}
 for i = 1, 40 do
 	table.insert(LOG, `test transcript::row_{i} ... ok`)
@@ -80,10 +60,33 @@ local function with_tools(list: { Message }): { Message }
 	})
 	return list
 end
-local messages = ui.state("transcript_messages_v5", with_tools(with_pictures(samples.conversation(TURNS))) :: { Message })
+local function with_delegation(list: { Message }): { Message }
+	table.insert(list, {
+		id = "handed",
+		role = "assistant",
+		text = "",
+		blocks = {
+			{ id = "handed-t", kind = "text", text = "The parser and the notes don't depend on each other, so I'll have both done at once." },
+			{
+				id = "handed-d",
+				kind = "delegated",
+				what = "subagents",
+				tasks = {
+					{ title = "Audit the parser", agent = "openai", chat = "demo-audit" },
+					{ title = "Draft the release notes", agent = "cursor", chat = "demo-notes" },
+					{ title = "Time the benchmark", agent = "claude", failed = true },
+				},
+			},
+		},
+	} :: any)
+	return list
+end
+local CHILDREN: { [string]: any } = {
+	["demo-audit"] = { title = "Audit the parser", mark = "openai", detail = "Codex · Build box" },
+	["demo-notes"] = { title = "Draft the release notes", mark = "cursor", status = "working", detail = "Cursor" },
+}
+local messages = ui.state("transcript_messages_v6", with_delegation(with_tools(with_pictures(samples.conversation(TURNS)))) :: { Message })
 
--- The whole of a tool's output or diff, as the engine's sidecar gives it,
--- a moment late.
 local ToolDetail = require("@ds/tool_detail")
 ToolDetail.fetch = function(blob_ref: string): any
 	return {
@@ -118,8 +121,6 @@ ToolDetail.fetch = function(blob_ref: string): any
 	}
 end
 
--- The reply's pictures: as the app reads them, from a chat folder here (the
--- gallery's own files, a moment late), the missing one refused.
 local ReplyImages = require("@app/screens/chat/reply_images")
 local pictures = ReplyImages.for_session(function(): any
 	return { id = "gallery", cwd = "/gallery" }
@@ -143,9 +144,6 @@ local writing = ui.state("transcript_writing", false)
 local sent = ui.state("transcript_sent", 0)
 local draft = ui.state("transcript_draft", { id = "", text = "" })
 
--- The composer: what's being written, what the message carries, each quote
--- mentioned (its passage, by its line in the draft), and a bump that gives it
--- the keys.
 local typed = ui.state("transcript_typed", "")
 local cargo = ui.state("transcript_cargo", {} :: { any })
 local quotes = ui.state("transcript_quotes", {} :: { [string]: string })
@@ -167,8 +165,6 @@ local MODELS: { ds.Model } = {
 	{ value = "fable", label = "Fable 5.1", harness = "claude", efforts = EFFORT, effort = "high" },
 }
 
--- The reply being written: its place in the list, its whole text, how much
--- shows, and the timers driving it.
 local live = { index = 0, text = "", shown = 0, stops = {} :: { () -> () } }
 
 local function halt()
@@ -178,8 +174,6 @@ local function halt()
 	live.stops = {}
 end
 
--- Ends what is being written: the live reply, and any a reload left
--- writing with no timers behind it (they look back from the end).
 local function finish()
 	halt()
 	local all = messages:peek()
@@ -188,7 +182,6 @@ local function finish()
 		for i = #all, math.max(1, #all - 8), -1 do
 			local m = all[i]
 			if m.streaming then
-				-- The text it got to, from the draft, into the list once.
 				if draft:peek().id == m.id then
 					messages:set_key({ i, "text" }, draft:peek().text)
 				end
@@ -199,18 +192,14 @@ local function finish()
 		writing:set(false)
 	end)
 end
--- A reload drops the timers: nothing is being written after one.
 finish()
 
--- The text, a few words a tick: as many characters as the speed allows
--- since the last, then on to the end of the word it lands in.
 local function stream()
 	local budget = 0
 	local last = ui.now()
 	table.insert(
 		live.stops,
 		ui.every(TICK, function()
-			-- By the clock, not the tick count: a late tick carries more.
 			local now = ui.now()
 			budget += SPEEDS[speed:peek()] * (now - last) / 1000
 			last = now
@@ -231,8 +220,6 @@ local function stream()
 	)
 end
 
--- What was typed and carried, sent: `text` (the sample's own, from the Send
--- button) and `carried`, what rode with it.
 local function send(text: string?, carried: { any }?)
 	if writing:peek() then
 		return
@@ -241,8 +228,6 @@ local function send(text: string?, carried: { any }?)
 	sent:add(1)
 	local prompt, reply, which = samples.live(sent:peek())
 	local tag = `live{sent:peek()}`
-	-- Sending lifts the prompt to the top of the view (from far up, it goes
-	-- to the end), the reply to be written under it.
 	draft:set { id = `{tag}a`, text = "" }
 	T.send(function()
 		local t = os.date("*t")
@@ -263,7 +248,6 @@ local function send(text: string?, carried: { any }?)
 	live.index = messages:len()
 	live.text = reply
 	live.shown = 0
-	-- It thinks, then its tools arrive one by one, then it writes.
 	local tools = samples.tools(which, tag)
 	local n = 0
 	table.insert(
@@ -328,7 +312,6 @@ return {
 			},
 			ui.column {
 				w_full = true,
-				-- The demo's frame: the window's height, less what's above it.
 				grow = 1,
 				min_h = 0,
 				rounded = "$radius.xl",
@@ -340,6 +323,9 @@ return {
 					offset = offset,
 					draft = draft,
 					pictures = pictures,
+					chat_of = function(id: string): any
+						return CHILDREN[id]
+					end,
 					on_mention = function(q)
 						local line = Quote.line(q)
 						local kept = table.clone(quotes:peek())

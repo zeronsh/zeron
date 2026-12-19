@@ -30,12 +30,8 @@ type DeviceInternals = {
   reconcile(now?: number, full?: boolean): Promise<boolean>;
 };
 
-/** A start time earlier today (tests run at any time of day, including
- * right after midnight). */
 const earlierToday = (ms: number) => Math.max(dayStart(dayKey(Date.now())), Date.now() - ms);
 
-/** A user whose Cloud history holds one Boat sandbox created at `createdAt`
- * (the fake Boat API knows it too), registered with the billing index. */
 const meteredUser = async (createdAt: number, credits = 0) => {
   const u = newUser("meter");
   const sandboxId = boatId();
@@ -57,7 +53,7 @@ describe("usage reconciliation", () => {
   it("splits a sandbox into UTC days, closes ended days, and never rewrites a closed row", async () => {
     const now = Date.now();
     const today = dayKey(now);
-    const createdAt = dayStart(today) - 2 * DAY - 6 * 60 * 60_000; // 18:00, three days back
+    const createdAt = dayStart(today) - 2 * DAY - 6 * 60 * 60_000;
     const { u, sandboxId } = await meteredUser(createdAt);
     const stub = deviceStub(u);
 
@@ -70,14 +66,11 @@ describe("usage reconciliation", () => {
     const middle = dayKey(dayEnd(first));
     const yesterday = dayKey(dayStart(today) - 1);
     expect([...byDay.keys()]).toEqual([first, middle, yesterday, today]);
-    // Windows are [day start, min(now, day end)), clamped by the provider to
-    // the sandbox's life; the fake bills 1 s per wall second.
     expect(byDay.get(first)).toMatchObject({ provider: "boat", sandboxId, seconds: 6 * 3600, closed: true });
     expect(byDay.get(middle)).toMatchObject({ seconds: 86_400, closed: true });
     expect(byDay.get(yesterday)!.closed).toBe(now >= dayStart(today) + 60 * 60_000);
     expect(byDay.get(today)!.closed).toBe(false);
 
-    // The provider's numbers change (a re-rating); closed days must not.
     await boatControl("__set", { sandboxId, rate: 2 });
     const later = await runInDurableObject(stub, async (instance, state) => {
       await (instance as unknown as DeviceInternals).reconcile(Date.now(), true);
@@ -101,7 +94,7 @@ describe("usage reconciliation", () => {
       return listUsage(state.storage.sql);
     });
     expect(rows).toHaveLength(1);
-    expect(rows[0]!.seconds).toBe(first[0]!.seconds); // last good figure kept
+    expect(rows[0]!.seconds).toBe(first[0]!.seconds);
     expect(rows[0]!.reconcileError).toContain("http_503");
   });
 });
@@ -111,7 +104,7 @@ describe("credits", () => {
 
   it("serves the caller's balance and credits per day over a range", async () => {
     const now = Date.now();
-    const createdAt = dayStart(dayKey(now)) - DAY; // all of yesterday, plus today so far
+    const createdAt = dayStart(dayKey(now)) - DAY;
     const { u } = await meteredUser(createdAt, 5000);
     await runInDurableObject(deviceStub(u), (instance) => (instance as unknown as DeviceInternals).reconcile(now, true));
 
@@ -119,7 +112,7 @@ describe("credits", () => {
     expect(mine.days).toHaveLength(30);
     expect(mine.to).toBe(dayKey(now));
     const yesterday = mine.days.at(-2)!;
-    expect(yesterday).toEqual({ day: dayKey(createdAt), credits: 1440 }); // a minute = a credit
+    expect(yesterday).toEqual({ day: dayKey(createdAt), credits: 1440 });
     expect(mine.days.slice(0, -2).every((d) => d.credits === 0)).toBe(true);
     expect(mine.credits).toBeGreaterThanOrEqual(1440);
     expect(mine.balance).toBeCloseTo(5000 - mine.credits, 0);
@@ -162,7 +155,6 @@ describe("the credit rate cutover", () => {
     });
   const usage = async (u: TestUser, from: string, to: string) =>
     (await (await call("GET", `/cloud/org1/usage?from=${from}&to=${to}`, userBearer(u))).json()) as Usage;
-  /** Yesterday in full plus today so far, read from the provider's meter. */
   const ranSinceYesterday = async (credits: number) => {
     const now = Date.now();
     const { u } = await meteredUser(dayStart(dayKey(now)) - DAY, credits);
@@ -186,7 +178,6 @@ describe("the credit rate cutover", () => {
 
   it("doesn't move a balance or the operator's figures when deployed ahead of the cutover", async () => {
     const { u, today, yesterday } = await ranSinceYesterday(0);
-    // 100 left: re-pricing what was used at 30 seconds a credit would sink it.
     const { credits } = await usage(u, yesterday, today);
     await runInDurableObject(deviceStub(u), (_instance, state) =>
       addCredits(state.storage.sql, { at: Date.now(), credits: credits + 100, reason: "test" })
@@ -212,7 +203,7 @@ describe("the credit rate cutover", () => {
     await setRate(u, "30", today);
     const reply = await usage(u, yesterday, today);
     expect(reply.days).toEqual([
-      { day: yesterday, credits: 1440 }, // a whole day at 60 seconds a credit
+      { day: yesterday, credits: 1440 },
       { day: today, credits: creditsOf(todaySeconds, 30) }
     ]);
     expect(reply.balance).toBeCloseTo(10_000 - 1440 - creditsOf(todaySeconds, 30), 1);
@@ -260,8 +251,8 @@ describe("operator export", () => {
     expect(await exportMonth(e, "2020-01", Date.now())).toBe(true);
     const stored = await env.BLOBS.get("usage/2020-01.json");
     expect(JSON.parse(await stored!.text())).toMatchObject({ month: "2020-01", closed: true });
-    expect(await exportMonth(e, "2020-01", Date.now())).toBe(false); // once
-    expect(await exportMonth(e, monthKey(Date.now()), Date.now())).toBe(false); // not over yet
+    expect(await exportMonth(e, "2020-01", Date.now())).toBe(false);
+    expect(await exportMonth(e, monthKey(Date.now()), Date.now())).toBe(false);
   });
 });
 

@@ -1,6 +1,3 @@
-//! M5a integration: repos/worktrees, folder listing, checkout-diff capture + sync,
-//! terminals, and the RPC dispatch for each new method over the memory transport.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,10 +18,6 @@ use zeron_proto::{
     ProjectActionRun, TerminalEvent,
 };
 use zeron_rpc::methods;
-
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 async fn git(cwd: &Path, args: &[&str]) {
     let output = tokio::process::Command::new("git")
@@ -61,7 +54,6 @@ async fn git_stdout(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Init a repo at `dir` with one committed file `a.txt`.
 async fn init_repo(dir: &Path) {
     std::fs::create_dir_all(dir).expect("repo dir");
     git(dir, &["init", "-b", "main"]).await;
@@ -95,8 +87,6 @@ fn decoded(events: &[TerminalEvent]) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Drain a terminal subscription until `predicate` matches the decoded transcript
-/// (or the deadline hits).
 async fn drain_until(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<TerminalEvent>,
     events: &mut Vec<TerminalEvent>,
@@ -112,10 +102,6 @@ async fn drain_until(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Repos
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn repos_round_trip_add_branches_worktrees() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -123,7 +109,6 @@ async fn repos_round_trip_add_branches_worktrees() {
     init_repo(&repo_dir).await;
     let repos = test_repos(&tmp.path().join("data"));
 
-    // Add + list.
     let repo = repos
         .add(&repo_dir.to_string_lossy())
         .await
@@ -134,7 +119,6 @@ async fn repos_round_trip_add_branches_worktrees() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, repo_dir.to_string_lossy());
 
-    // Re-add dedupes; junk paths fail.
     repos
         .add(&repo_dir.to_string_lossy())
         .await
@@ -148,13 +132,11 @@ async fn repos_round_trip_add_branches_worktrees() {
         "non-repo dir rejected"
     );
 
-    // Branch listing: default branch first.
     git(&repo_dir, &["branch", "feature/x"]).await;
     let branches = repos.branches(&repo_dir).await.expect("branches");
     assert_eq!(branches[0], "main", "default branch first: {branches:?}");
     assert!(branches.contains(&"feature/x".to_string()));
 
-    // Worktree add: zeron/<name> branch, isolated dir under the test root.
     let worktree = repos
         .create_worktree(&repo_dir, "main")
         .await
@@ -177,18 +159,12 @@ async fn repos_round_trip_add_branches_worktrees() {
         .expect("branches after worktree");
     assert!(branches.contains(&worktree.branch));
 
-    // Refs carry checkout state: `main` is current (main folder), the
-    // worktree's zeron/<name> branch maps to its linked-checkout path, and
-    // a plain branch has neither.
     let refs = repos.refs(&repo_dir).await.expect("refs");
     let by_name = |name: &str| refs.iter().find(|r| r.name == name).expect("ref row");
     assert!(
         by_name("main").current,
         "main is the main checkout: {refs:?}"
     );
-    // macOS exposes /var through the /private/var symlink, while Git reports
-    // the canonical worktree path. Compare canonical paths so the assertion
-    // is stable across platforms and temporary-directory roots.
     let listed_worktree_path = by_name(&worktree.branch)
         .worktree_path
         .as_deref()
@@ -202,7 +178,6 @@ async fn repos_round_trip_add_branches_worktrees() {
     let plain_ref = by_name("feature/x");
     assert!(!plain_ref.current && plain_ref.worktree_path.is_none());
 
-    // Worktree checkout identity differs from the main checkout's.
     let main_identity = repos
         .checkout_identity(&repo_dir)
         .await
@@ -213,7 +188,6 @@ async fn repos_round_trip_add_branches_worktrees() {
         .expect("wt identity");
     assert_ne!(main_identity.id, wt_identity.id);
 
-    // Delete: dir removed, zeron branch removed, refs pruned.
     repos
         .delete_worktree(&repo_dir, Path::new(&worktree.path))
         .await
@@ -228,7 +202,6 @@ async fn repos_round_trip_add_branches_worktrees() {
         "zeron branch deleted: {branches:?}"
     );
 
-    // CreateRepo: sanitized name, initialized on main.
     let created = repos.create("demo repo!").await.expect("create repo");
     assert_eq!(created.name, "demo-repo-");
     assert!(PathBuf::from(&created.path).join(".git").exists());
@@ -258,9 +231,6 @@ async fn repository_identity_spans_worktrees_and_clones() {
     )
     .await;
 
-    // The trunk's root commit: shared by worktrees, and by clones whatever
-    // their remotes say — an old name kept alive by a rename redirect, an
-    // SSH host alias, another transport.
     let root = git_stdout(&repo, &["rev-list", "--max-parents=0", "HEAD"]).await;
     let identity = repos.repository_identity(&repo).await.expect("identity");
     assert_eq!(identity, format!("commit:{root}"));
@@ -284,8 +254,6 @@ async fn repository_identity_spans_worktrees_and_clones() {
     assert_eq!(repos.repository_identity(&repo).await.unwrap(), identity);
     assert_eq!(repos.repository_identity(&clone).await.unwrap(), identity);
 
-    // Folders below the top level stay their own projects: monorepo
-    // siblings differ, the same subfolder matches across clones.
     for dir in [&repo, &clone] {
         std::fs::create_dir_all(dir.join("apps/web")).unwrap();
         std::fs::create_dir_all(dir.join("apps/api")).unwrap();
@@ -310,7 +278,6 @@ async fn repository_identity_spans_worktrees_and_clones() {
         web
     );
 
-    // An unrelated repository has its own root.
     let other = temp.path().join("other");
     std::fs::create_dir_all(&other).unwrap();
     git(&other, &["init", "-q", "-b", "main"]).await;
@@ -319,8 +286,6 @@ async fn repository_identity_spans_worktrees_and_clones() {
     git(&other, &["commit", "-q", "-m", "other initial"]).await;
     assert_ne!(repos.repository_identity(&other).await.unwrap(), identity);
 
-    // Merging an unrelated history in adds a root on a second parent; the
-    // trunk's root still names the repository.
     git(&repo, &["fetch", "-q", other.to_str().unwrap(), "main"]).await;
     git(
         &repo,
@@ -336,7 +301,6 @@ async fn repository_identity_spans_worktrees_and_clones() {
     .await;
     assert_eq!(repos.repository_identity(&repo).await.unwrap(), identity);
 
-    // A shallow clone can't vouch for its root: the remote names it.
     let shallow = temp.path().join("shallow");
     git(
         temp.path(),
@@ -360,8 +324,6 @@ async fn repository_identity_spans_worktrees_and_clones() {
         "github.com/zeronsh/zeron"
     );
 
-    // No commits yet: the remote (origin, else the first), then a
-    // device-scoped local identity.
     let empty = temp.path().join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     git(&empty, &["init", "-q", "-b", "main"]).await;
@@ -572,10 +534,6 @@ async fn fetch_all_updates_only_remote_tracking_refs() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Folder lister
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn folder_lister_flags_and_ordering() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -584,7 +542,6 @@ async fn folder_lister_flags_and_ordering() {
     std::fs::create_dir_all(tmp.path().join(".hidden")).expect("hidden dir");
     std::fs::write(tmp.path().join("aaa.txt"), "x").expect("file");
 
-    // Data dir OUTSIDE the listed directory so the fixture stays exact.
     let data = tempfile::tempdir().expect("data dir");
     let repos = test_repos(data.path());
     let listing = repos
@@ -593,7 +550,6 @@ async fn folder_lister_flags_and_ordering() {
         .expect("listing");
     assert!(!listing.truncated);
     let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
-    // Dirs first (name-sorted), files after; dotfiles hidden.
     assert_eq!(names, vec!["alpha", "beta", "aaa.txt"]);
     let beta = listing
         .entries
@@ -639,7 +595,7 @@ async fn folder_lister_timeout_path() {
         .list_folders_with(
             Some(tmp.path().to_string_lossy().to_string()),
             Duration::from_millis(50),
-            true, // worker never responds
+            true,
         )
         .await
         .expect_err("times out");
@@ -649,10 +605,6 @@ async fn folder_lister_timeout_path() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Diff capture
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn diff_capture_tracked_untracked_and_checksum() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -660,7 +612,6 @@ async fn diff_capture_tracked_untracked_and_checksum() {
     init_repo(&repo_dir).await;
     let repos = test_repos(&tmp.path().join("data"));
 
-    // Clean tree: empty patch, no files, stable checksum.
     let clean = capture_diff(&repos, &repo_dir)
         .await
         .expect("clean capture");
@@ -670,7 +621,6 @@ async fn diff_capture_tracked_untracked_and_checksum() {
     assert_eq!(clean.branch, "main");
     assert!(clean.head_sha.is_some());
 
-    // Modify tracked + add untracked.
     std::fs::write(repo_dir.join("a.txt"), "one\nTWO\nthree\n").expect("modify a.txt");
     std::fs::write(repo_dir.join("b.txt"), "brand new\nline two\n").expect("untracked b.txt");
     let snapshot = capture_diff(&repos, &repo_dir).await.expect("capture");
@@ -701,7 +651,6 @@ async fn diff_capture_tracked_untracked_and_checksum() {
     assert_eq!(b.additions, 2);
     assert!(snapshot.additions >= 4);
 
-    // Checksum: stable across identical captures, changed by any edit.
     let again = capture_diff(&repos, &repo_dir).await.expect("recapture");
     assert_eq!(
         snapshot.checksum, again.checksum,
@@ -910,7 +859,6 @@ async fn discard_working_tree_refuses_a_dirty_submodule_before_mutating() {
         .await
         .expect_err("dirty submodule is refused");
     assert!(error.to_string().contains("submodule"), "{error}");
-    // All-or-nothing: nothing else was discarded either.
     assert_eq!(
         std::fs::read_to_string(repo_dir.join("sub/a.txt")).unwrap(),
         "submodule edit\n"
@@ -931,8 +879,6 @@ async fn discard_working_tree_refuses_a_tracked_file_replaced_by_a_directory() {
     std::fs::write(repo_dir.join("tracked"), "file\n").expect("tracked");
     git(&repo_dir, &["add", ".gitignore", "tracked"]).await;
     git(&repo_dir, &["commit", "-m", "fixtures"]).await;
-    // Only an ignored file lives in the replacing directory, so status reports
-    // just ` D tracked`; restoring it would delete the ignored file.
     std::fs::remove_file(repo_dir.join("tracked")).expect("remove tracked");
     std::fs::create_dir(repo_dir.join("tracked")).expect("replacing dir");
     std::fs::write(repo_dir.join("tracked/keep.log"), "keep me\n").expect("ignored");
@@ -954,7 +900,6 @@ async fn discard_working_tree_handles_more_paths_than_one_command_line() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo_dir = tmp.path().join("repo");
     init_repo(&repo_dir).await;
-    // ~40 KiB of path arguments: several git invocations per step.
     std::fs::create_dir(repo_dir.join("generated")).expect("generated dir");
     for index in 0..800 {
         std::fs::write(
@@ -1097,8 +1042,6 @@ async fn git_status_enumerates_untracked_symlinks_without_reading_their_targets(
     );
 }
 
-/// A project's file tree follows a space, with no chat open: its checkout is
-/// still looked at while the tree is, and only that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn git_status_for_a_project_keeps_its_checkout_scanned() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1149,9 +1092,6 @@ async fn git_status_for_a_project_keeps_its_checkout_scanned() {
     );
 }
 
-/// The Changes pane of a chat on another device: the transcript stream that
-/// keeps a local chat scanned never reaches its host, so the diff watch names
-/// the chat. A watch naming none doesn't start a scan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn checkout_diff_watch_naming_a_chat_keeps_it_scanned() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1255,7 +1195,6 @@ async fn git_status_stream_is_scoped_deduplicated_and_resets_after_commit() {
         "new subscribers receive the cached snapshot"
     );
 
-    // Content changed, but neither Git status column changed: no metadata frame.
     let mut diffs = core.diff_sync.watch_diffs();
     let old = diffs
         .borrow_and_update()
@@ -1356,19 +1295,16 @@ async fn diff_capture_against_merge_base_shows_branch_changes() {
     init_repo(&repo_dir).await;
     let repos = test_repos(&tmp.path().join("data"));
 
-    // Branch off, commit a change, then edit the working tree on top.
     git(&repo_dir, &["checkout", "-b", "feature"]).await;
     std::fs::write(repo_dir.join("c.txt"), "committed on feature\n").expect("write c.txt");
     git(&repo_dir, &["add", "."]).await;
     git(&repo_dir, &["commit", "-m", "feature work"]).await;
     std::fs::write(repo_dir.join("a.txt"), "one\ntwo\nuncommitted\n").expect("edit a.txt");
 
-    // Working-tree capture sees only the uncommitted edit.
     let working = capture_diff(&repos, &repo_dir).await.expect("working");
     assert!(working.patch.contains("+uncommitted"));
     assert!(!working.patch.contains("committed on feature"));
 
-    // Branch capture (vs merge-base with main) sees the commit AND the edit.
     let base = merge_base(&repo_dir, "main").await.expect("merge base");
     let branch = capture_diff_against(&repos, &repo_dir, Some(&base))
         .await
@@ -1377,7 +1313,6 @@ async fn diff_capture_against_merge_base_shows_branch_changes() {
     assert!(branch.patch.contains("+uncommitted"));
     assert!(branch.files.iter().any(|f| f.path == "c.txt"));
 
-    // Unknown ref errors instead of silently falling back.
     assert!(merge_base(&repo_dir, "no-such-ref").await.is_err());
 }
 
@@ -1428,7 +1363,6 @@ async fn commit_diff_captures_one_commit_and_roots_diff_the_empty_tree() {
     init_repo(&repo_dir).await;
     let repos = test_repos(&tmp.path().join("data"));
 
-    // A second commit plus an uncommitted edit on top.
     std::fs::write(repo_dir.join("c.txt"), "second commit\n").expect("write c.txt");
     git(&repo_dir, &["add", "."]).await;
     git(&repo_dir, &["commit", "-m", "second"]).await;
@@ -1438,14 +1372,12 @@ async fn commit_diff_captures_one_commit_and_roots_diff_the_empty_tree() {
     let snapshot = capture_commit_diff(&repos, &repo_dir, &head)
         .await
         .expect("commit capture");
-    // Only the commit's own change — never the working tree on top.
     assert!(snapshot.patch.contains("+second commit"));
     assert!(!snapshot.patch.contains("uncommitted"));
     assert_eq!(snapshot.files.len(), 1);
     assert_eq!(snapshot.files[0].path, "c.txt");
     assert_eq!(snapshot.head_sha.as_deref(), Some(head.as_str()));
 
-    // The root commit diffs against the empty tree instead of erroring.
     let root = git_stdout(&repo_dir, &["rev-list", "--max-parents=0", "HEAD"]).await;
     let root_snapshot = capture_commit_diff(&repos, &repo_dir, &root)
         .await
@@ -1460,20 +1392,16 @@ async fn turn_diff_captures_only_changes_since_snapshot() {
     init_repo(&repo_dir).await;
     let repos = test_repos(&tmp.path().join("data"));
 
-    // Pre-turn state: a tracked edit and an untracked file already exist.
     std::fs::write(repo_dir.join("a.txt"), "one\ntwo\npre-turn\n").expect("edit a.txt");
     std::fs::write(repo_dir.join("pre.txt"), "before the turn\n").expect("pre.txt");
     let turn_tree = snapshot_tree(&repos, &repo_dir).await.expect("snapshot");
 
-    // Nothing changed yet: the turn diff is empty (pre-existing untracked
-    // files must NOT reappear as new).
     let clean = capture_turn_diff(&repos, &repo_dir, &turn_tree)
         .await
         .expect("clean turn diff");
     assert!(clean.patch.is_empty(), "unexpected: {}", clean.patch);
     assert!(clean.files.is_empty());
 
-    // The "turn" edits one file and adds another.
     std::fs::write(
         repo_dir.join("pre.txt"),
         "before the turn\nedited in turn\n",
@@ -1506,8 +1434,6 @@ async fn diff_capture_truncates_at_patch_cap() {
     init_repo(&repo_dir).await;
     let repos = test_repos(&tmp.path().join("data"));
 
-    // Rewrite the tracked file with >3MiB of fresh lines: the tracked patch blows
-    // through MAX_PATCH_BYTES and must come back truncated with the marker.
     let mut big = String::with_capacity(4 * 1024 * 1024 + 16);
     for i in 0..200_000 {
         big.push_str(&format!("line number {i} padded\n"));
@@ -1523,10 +1449,6 @@ async fn diff_capture_truncates_at_patch_cap() {
     assert_eq!(statuses[0].path, "a.txt");
 }
 
-// ---------------------------------------------------------------------------
-// Spaces sync (git presence stamping + orphan sweep) via EngineCore
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spaces_sync_stamps_git_presence_and_reacts_to_git_init() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1534,7 +1456,6 @@ async fn spaces_sync_stamps_git_presence_and_reacts_to_git_init() {
     std::fs::create_dir_all(&folder).expect("folder");
 
     let core = assemble(&tmp.path().join("data"));
-    // Seeded as git (a lying picker) — the owner's sync must correct it.
     core.workspace
         .create_space(
             "space-1",
@@ -1567,7 +1488,6 @@ async fn spaces_sync_stamps_git_presence_and_reacts_to_git_init() {
     assert!(space.checkout_id.is_none());
     assert!(space.repository_id.is_none());
 
-    // `git init` later flips the stamp (watcher and/or explicit recheck).
     git(&folder, &["init", "-b", "main"]).await;
     core.spaces_sync.reconcile_now().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -1631,10 +1551,6 @@ async fn delete_space_cascades_chats_and_sessions() {
     core.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Diff sync (watchers + workspace branch upkeep) via EngineCore
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diff_sync_publishes_without_rewriting_chat_branch() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1658,7 +1574,6 @@ async fn diff_sync_publishes_without_rewriting_chat_branch() {
     let _interest = core.diff_sync.retain_chat("chat-diff");
     core.diff_sync.reconcile_now().await;
 
-    // Initial snapshot lands after the debounce; poll the watch.
     let mut diffs_rx = core.diff_sync.watch_diffs();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let diff = loop {
@@ -1678,9 +1593,6 @@ async fn diff_sync_publishes_without_rewriting_chat_branch() {
     assert!(!diff.checkout_id.is_empty());
     assert!(!diff.checksum.is_empty());
 
-    // Branch identity is conversation-owned: the checkout watcher must NOT
-    // relabel chat rows with the live branch — only a dispatch stamps it.
-    // Reconcile still stamps checkoutId (row ↔ checkout identity).
     let chat = core
         .workspace
         .chat("chat-diff")
@@ -1690,10 +1602,6 @@ async fn diff_sync_publishes_without_rewriting_chat_branch() {
     assert_eq!(chat.source_context, None);
     assert_eq!(chat.checkout_id.as_deref(), Some(diff.checkout_id.as_str()));
 
-    // File watcher path: another edit re-publishes without a manual kick.
-    // Normally the watcher carries this in a debounce; FSEvents is allowed to
-    // drop events, and a dropped one converges only on the repair tick, so the
-    // deadline clears REPAIR_INTERVAL rather than reading loss as failure.
     let before = diff.checksum.clone();
     std::fs::write(repo_dir.join("watched.txt"), "fresh untracked\n").expect("new file");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(150);
@@ -1765,7 +1673,6 @@ async fn checkout_file_diff_text_rpc_reads_pinned_commit_sources() {
     git(&repo_dir, &["commit", "-m", "second"]).await;
     let sha = git_stdout(&repo_dir, &["rev-parse", "HEAD"]).await;
 
-    // A live edit must not affect the immutable History diff source pair.
     std::fs::write(repo_dir.join("a.txt"), "one\ntwo\nworking tree edit\n")
         .expect("working tree content");
 
@@ -1806,10 +1713,6 @@ async fn checkout_file_diff_text_rpc_reads_pinned_commit_sources() {
     core.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// Terminals
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn terminal_e2e_replay_live_resize_exit() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1820,7 +1723,6 @@ async fn terminal_e2e_replay_live_resize_exit() {
     assert_eq!(session.shell, "sh");
     assert_eq!(session.cwd, tmp.path().to_string_lossy());
 
-    // Live subscribe, then run a command whose OUTPUT differs from the echoed input.
     let mut rx = terminals.subscribe(&session.id, None).expect("subscribe");
     let mut events = Vec::new();
     terminals
@@ -1831,13 +1733,11 @@ async fn terminal_e2e_replay_live_resize_exit() {
     })
     .await;
 
-    // Resize is accepted (values clamped internally).
     terminals.resize(&session.id, 132, 40).expect("resize");
     terminals
         .resize(&session.id, 1, 1000)
         .expect("clamped resize");
 
-    // Detach (drop the stream) — the shell survives and keeps producing output.
     drop(rx);
     terminals
         .write(&session.id, &BASE64.encode("echo aft3r-$((10+1))\n"))
@@ -1851,13 +1751,11 @@ async fn terminal_e2e_replay_live_resize_exit() {
         text.contains("m4rk3r-42") && text.contains("aft3r-11")
     })
     .await;
-    // The replay was re-delivered from seq 0 — first event seq is 1.
     let first_seq = match events2.first().expect("replayed events") {
         TerminalEvent::Data { seq, .. } | TerminalEvent::Exit { seq, .. } => *seq,
     };
     assert_eq!(first_seq, 1);
 
-    // afterSeq resume skips already-seen events.
     let last_seen = match events2.last().expect("events") {
         TerminalEvent::Data { seq, .. } | TerminalEvent::Exit { seq, .. } => *seq,
     };
@@ -1865,7 +1763,6 @@ async fn terminal_e2e_replay_live_resize_exit() {
         .subscribe(&session.id, Some(last_seen))
         .expect("resume");
 
-    // Exit: shell terminates, Exit event lands on every live stream, streams end.
     terminals
         .write(&session.id, &BASE64.encode("exit 3\n"))
         .expect("write exit");
@@ -1882,7 +1779,6 @@ async fn terminal_e2e_replay_live_resize_exit() {
     }
     assert!(rx3.recv().await.is_none(), "stream ends after exit");
 
-    // Exited-session replay: subscribe again → full replay then immediate end.
     let mut rx4 = terminals
         .subscribe(&session.id, None)
         .expect("post-exit subscribe");
@@ -1896,7 +1792,6 @@ async fn terminal_e2e_replay_live_resize_exit() {
         Some(TerminalEvent::Exit { exit_code: 3, .. })
     ));
 
-    // Writes to an exited terminal fail; close removes it entirely.
     assert!(
         terminals
             .write(&session.id, &BASE64.encode("nope\n"))
@@ -1947,7 +1842,6 @@ async fn project_actions_crud_preserves_saved_actions_with_invalid_imports() {
         .unwrap();
     let client = zeron_rpc::memory_client(core.rpc_service());
     let path = project.join("zeron.json");
-    // Directories must be reported as an import issue without preventing CRUD.
     std::fs::create_dir(&path).unwrap();
     let listed = client
         .call(
@@ -2224,20 +2118,13 @@ async fn project_actions_run_in_fresh_host_resolved_terminals() {
     core.shutdown().await;
 }
 
-// ---------------------------------------------------------------------------
-// RPC dispatch over the in-memory transport
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rpc_dispatch_for_m5_methods() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // EngineCore's Repos resolves the worktree root from the env; keep test
-    // worktrees out of $HOME. (Process-global — this is the only test that sets it.)
     unsafe { std::env::set_var("ZERON_WORKTREES_DIR", tmp.path().join("worktrees")) };
     let core = assemble(&tmp.path().join("data"));
     let client = zeron_rpc::memory_client(core.rpc_service());
 
-    // CreateRepo → ListRepos.
     let created = client
         .call(methods::CREATE_REPO, serde_json::json!({ "name": "demo" }))
         .await
@@ -2250,21 +2137,17 @@ async fn rpc_dispatch_for_m5_methods() {
         .expect("ListRepos");
     assert_eq!(listed.as_array().map(Vec::len), Some(1));
 
-    // AddRepo (idempotent re-add of the same path).
     let added = client
         .call(methods::ADD_REPO, serde_json::json!({ "path": repo_path }))
         .await
         .expect("AddRepo");
     assert_eq!(added["name"], "demo");
 
-    // Seed a commit so branches/worktrees exist.
     let repo_dir = PathBuf::from(&repo_path);
     std::fs::write(repo_dir.join("file.txt"), "hello\n").expect("seed file");
     git(&repo_dir, &["add", "."]).await;
     git(&repo_dir, &["commit", "-m", "seed"]).await;
 
-    // SearchFiles resolves both space and chat roots, while rejecting a chat
-    // whose cwd was retargeted outside the owning repository.
     core.workspace
         .create_space("space-term", &core.device_id, &repo_path, None, true)
         .expect("search space");
@@ -2323,7 +2206,6 @@ async fn rpc_dispatch_for_m5_methods() {
         "chat cwd must stay inside its workspace checkout"
     );
 
-    // ListBranches: default (checked-out) branch first.
     let branches = client
         .call(
             methods::LIST_BRANCHES,
@@ -2333,7 +2215,6 @@ async fn rpc_dispatch_for_m5_methods() {
         .expect("ListBranches");
     assert_eq!(branches[0], "main");
 
-    // ListFolders with an explicit path.
     let folders = client
         .call(
             methods::LIST_FOLDERS,
@@ -2347,8 +2228,6 @@ async fn rpc_dispatch_for_m5_methods() {
         Some(&*tmp.path().to_string_lossy())
     );
 
-    // A legacy CreateWorktree caller does not trigger setup, even when one is
-    // configured for the project.
     core.project_actions
         .upsert(
             "space-term",
@@ -2369,7 +2248,6 @@ async fn rpc_dispatch_for_m5_methods() {
         )
         .expect("save setup Action");
 
-    // CreateWorktree / DeleteWorktree.
     let worktree = client
         .call(
             methods::CREATE_WORKTREE,
@@ -2429,8 +2307,6 @@ async fn rpc_dispatch_for_m5_methods() {
             .contains("does not match")
     );
 
-    // A space-aware caller gets the already-open setup terminal without
-    // waiting for the command to finish.
     let started = tokio::time::Instant::now();
     let outcome = client
         .call_as::<CreateWorktreeOutcome>(
@@ -2480,7 +2356,6 @@ async fn rpc_dispatch_for_m5_methods() {
         .await
         .expect("delete setup worktree");
 
-    // WatchCheckoutDiffs: streams the current (empty) diff set immediately.
     let mut diffs_stream = client
         .subscribe(methods::WATCH_CHECKOUT_DIFFS, serde_json::Value::Null)
         .await
@@ -2491,8 +2366,6 @@ async fn rpc_dispatch_for_m5_methods() {
         .expect("stream alive");
     assert!(first.is_array());
 
-    // DiscardWorkingTree resolves the path from the chat, rejects stale UI
-    // state, then clears tracked and untracked changes without changing HEAD.
     std::fs::write(repo_dir.join("file.txt"), "edited\n").expect("tracked edit");
     std::fs::write(repo_dir.join("untracked.txt"), "new\n").expect("untracked");
     core.diff_sync.reconcile_now().await;
@@ -2538,7 +2411,6 @@ async fn rpc_dispatch_for_m5_methods() {
             .is_empty()
     );
 
-    // Terminals: the chat's cwd (via its space) becomes the PTY cwd.
     client
         .call(
             methods::MUTATE,
@@ -2577,10 +2449,6 @@ async fn rpc_dispatch_for_m5_methods() {
         Some("chat-term")
     );
 
-    // A chat another device runs (seen here, as a Cloud machine sees every
-    // chat): its folder is a path there, and its session row is its host's,
-    // so the terminal neither starts in it nor joins it. (No project: a
-    // project's chats run on the project's device.)
     client
         .call(
             methods::MUTATE,
@@ -2615,8 +2483,6 @@ async fn rpc_dispatch_for_m5_methods() {
         .await
         .expect("CloseTerminal elsewhere");
 
-    // New-chat canvas: no chat row. The space id in chatId is enough even
-    // when the UI still sends `~` (spaces watch not landed) or omits cwd.
     let canvas = client
         .call(
             methods::OPEN_TERMINAL,

@@ -1,5 +1,3 @@
-//! One assessment for board rows, inspection, and agent handoffs. Missing
-//! metadata never implies that a pull request is ready or its checks passed.
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -172,7 +170,6 @@ pub struct Assessment {
     pub ci: ChangeRequestCi,
 }
 
-/// Shared facts, whether supplied by a batch summary or opened PR detail.
 pub struct Facts<'a> {
     pub head: &'a str,
     pub ci: ChangeRequestCi,
@@ -182,7 +179,6 @@ pub struct Facts<'a> {
     pub review: ChangeRequestReviewDecision,
     pub authored: Option<bool>,
     pub requested: Option<bool>,
-    /// Rows intentionally have summaries only; detail may report a partial check list.
     pub check_details_missing: bool,
 }
 
@@ -391,7 +387,6 @@ mod tests {
         );
         draft.draft = true;
         assert!(draft.assess().attention.is_empty());
-        // A detail and row with the same known facts produce the same rules.
         let detail = ChangeRequestDetail {
             head_ref_oid: head,
             mergeable: "MERGEABLE".into(),

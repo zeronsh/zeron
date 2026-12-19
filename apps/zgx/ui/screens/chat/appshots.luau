@@ -1,20 +1,4 @@
--- Appshots, as the shipping app has them (crates/ui appshots.rs): the
--- window in front of another app, captured on a global shortcut by the host
--- (src/appshots: off the window's thread), lands on a composer as a chip.
--- It is never sent on its own; sent, its picture goes as an attachment and
--- the app's name, window title and (with Accessibility) its text go after
--- the words as untrusted observed content (the host writes that block).
---
--- Where a capture lands (Settings → Appshots → Destination):
--- - Automatic: the open session's composer, or a new chat's when none is
---   open;
--- - Last session: the open session, or back to the last one an Appshot
---   went to;
--- - New session: a new chat's composer, the drafts there are kept.
--- What's staged is held to 96 MB of Appshots, as the shipping app's.
---
--- The settings are this Mac's (kept on disk) and handed to the host at
--- launch: whether Appshots are on, the sound, the shortcut.
+-- Appshots, as the shipping app has them (crates/ui appshots.rs): the window in front of another app, captured on a global shortcut by the host (src/appshots: off
 
 local route = require("@app/screens/shell/route")
 local shared = require("@app/screens/chat/shared")
@@ -30,19 +14,15 @@ M.enabled = ui.persist("appshots_enabled", false)
 M.sound = ui.persist("appshots_sound", true)
 M.shortcut = ui.persist("appshots_shortcut", "ctrl+alt+space")
 M.destination = ui.persist("appshots_destination", "automatic")
--- The last session an Appshot went to (Last session's).
 local last_session = ui.persist("appshots_last_session", "")
--- The capture last taken in (kept: a reload takes none twice).
 local taken = ui.state("appshots_taken", 0)
 
--- The staged Appshots' limit (the shipping app's MAX_STAGED_APPSHOT_BYTES).
 M.MAX_STAGED = 96 * 1024 * 1024
 
 local function invoke(name: string, arg: any?)
 	pcall(ui.invoke, name, arg)
 end
 
--- The settings, to the host (as they change, and at launch).
 ui.effect(function()
 	invoke("appshots.configure", { enabled = M.enabled:get(), sound = M.sound:get(), shortcut = M.shortcut:get() })
 end)
@@ -53,13 +33,10 @@ end
 function M.refresh()
 	invoke("appshots.refresh")
 end
--- Asks for a permission ("capture" or "text"); asked once already, opens
--- System Settings at it.
 function M.request(which: string)
 	invoke("appshots.request", { which = which })
 end
 
--- A capture as the composer carries it.
 function M.chip(shot: any, id: string): any
 	return {
 		id = id,
@@ -80,8 +57,6 @@ function M.chip(shot: any, id: string): any
 	}
 end
 
--- What a send carries of its Appshots: one each, its picture's path here
--- and what the host writes of it.
 function M.of_cargo(items: { any }): { any }
 	local out = {}
 	for _, item in items do
@@ -93,7 +68,6 @@ function M.of_cargo(items: { any }): { any }
 	return out
 end
 
--- How many bytes of Appshots are staged.
 local function staged(): number
 	local n = 0
 	for _, item in shared.cargo:peek() do
@@ -105,8 +79,6 @@ local function staged(): number
 end
 
 local chips = 0
--- A capture landing: to its destination's composer, unless that would pass
--- the limit.
 function M.land(shot: any)
 	if staged() + (shot.bytes or 0) > M.MAX_STAGED then
 		toast.show { title = ui.t("chat.appshots.limit"):get(), tone = "warning" }
@@ -126,13 +98,10 @@ function M.land(shot: any)
 		last_session:set(at.session)
 	end
 	chips += 1
-	-- (Through the draft's own way in: it's numbered there, as a picture
-	-- an `@` can mention.)
 	shared.push_cargo(nil, M.chip(shot, `appshot{chips}-{shot.id}`))
 	shared.focus:add(1)
 end
 
--- Each capture the host takes, once.
 ui.effect(function()
 	local c = captured:get()
 	if type(c) ~= "table" or not c.n or c.n <= taken:peek() then
@@ -141,7 +110,6 @@ ui.effect(function()
 	taken:set(c.n)
 	M.land(c.shot)
 end)
--- Each that couldn't be taken, said once.
 local said = ui.state("appshots_said", 0)
 ui.effect(function()
 	local f = failed:get()

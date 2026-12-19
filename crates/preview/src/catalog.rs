@@ -1,4 +1,3 @@
-//! Persisted names are independent of ephemeral process/listener observations.
 use crate::discovery::{Listener, command_identity, framework};
 use zeron_preview_label::process_label;
 use anyhow::Context;
@@ -161,8 +160,6 @@ impl Catalog {
         self.0.state.lock().unwrap().routes.get(id).cloned()
     }
     pub fn by_hostname(&self, hostname: &str) -> Option<PreviewService> {
-        // Ambiguous remote aliases never pick an arbitrary machine. Local
-        // aliases retain their established meaning when a peer has the same name.
         let state = self.0.state.lock().unwrap();
         if let Some(route) = state
             .routes
@@ -299,7 +296,6 @@ impl Catalog {
             }
         });
     }
-    /// Input has already passed origin attribution and an HTTP handshake probe.
     pub fn replace_local(&self, mut observations: Vec<(PathBuf, Listener)>) -> anyhow::Result<()> {
         observations.sort_by_key(|(root, l)| {
             (
@@ -495,7 +491,8 @@ mod tests {
                 .unwrap();
         let mut listener = server(3000, 1, "server.js");
         listener.args.extend([
-            "--token=abc".into(),
+            // (Not hex: a record's random UUID could otherwise hold it.)
+            "--token=s3cret-tok".into(),
             "--password".into(),
             "hunter2".into(),
             "https://user:pass@host/x?key=1".into(),
@@ -505,7 +502,7 @@ mod tests {
             .unwrap();
         let advertised = serde_json::to_string(&catalog.snapshot().services).unwrap();
         assert!(advertised.contains(r#""process":"node server.js""#), "{advertised}");
-        for secret in ["abc", "hunter2", "user:pass", "key=1", "--token", "--password"] {
+        for secret in ["s3cret-tok", "hunter2", "user:pass", "key=1", "--token", "--password"] {
             assert!(!advertised.contains(secret), "{secret} in {advertised}");
         }
     }
@@ -534,7 +531,6 @@ mod tests {
                 .iter()
                 .any(|s| s.hostname == "macbook.my-app-api.localhost" && s.port == 3000)
         );
-        // (Each names what listens, its program and script only.)
         assert!(
             before
                 .services

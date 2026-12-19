@@ -1,12 +1,3 @@
--- Settings: providers. The coding agents on a device and the accounts
--- they sign in with. Someone comes here to see which agent is ready, to
--- sign in, and to switch accounts when one hits its limit, so that is the
--- whole page: each installed agent a card, its accounts under it with how
--- much of each plan is used, the way to add one at the card's foot; and
--- under those the agents still to install, Zeron's own a click each and
--- every other agent a page away. Each agent's settings open from its card.
--- The pieces are in providers_parts.luau.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 local parts = require("@demos/providers_parts")
@@ -35,7 +26,6 @@ return {
 			return ds.Settings.Page {
 				title = "Providers",
 				description = "The coding agents on a device, and the accounts they sign in with.",
-				-- Agents are per device: which one's.
 				trail = ds.Select {
 					value = parts.device,
 					name = "Device",
@@ -43,15 +33,11 @@ return {
 					w = 200,
 					options = parts.DEVICES :: any,
 				},
-				-- Loading, failed or ready: the cards follow their sign-ins and
-				-- resets in place.
 				ui.presence(function(): string
 					return shown:get()
 				end, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
 			}
 		end
-		-- Opening the page, it shows the agents (the add pages keep their own
-		-- example).
 		parts.view:set("agents")
 		return kit.stage {
 			states = {

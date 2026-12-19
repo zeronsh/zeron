@@ -1,31 +1,4 @@
 --!strict
--- Settings → Plugins: the plugins on one of your computers, this one first.
--- The gallery's Plugins example (demos/example_plugins.luau) with real
--- data: the same page, search, tabs and rows. Its tabs are what's installed
--- and what's yours (there's no catalog yet). Each row is its plugin's as the
--- list changes, and what's at its end swaps only when what it can do
--- does: a switch once you've allowed it; Review while it waits for you;
--- the folder when it can't load.
---
--- Plugins are per device (what each runs, what each allowed), so the page
--- has Providers' device choice at its title's end (screens/settings/
--- devices `picker`): another device's plugins are listed, allowed, turned
--- on or off, installed (from a link, or a file here sent there), updated
--- and removed there, the engine carrying each call (`targetDeviceId`,
--- src/plugins/remote.rs). What's this device's alone isn't offered there:
--- a plugin's settings (its windows here read them) and its folder. A
--- device that's away says so in place of its list.
---
--- Allowing happens in a window of its own (screens/plugins/consent),
--- never here: this page runs beside plugins and your template, which
--- must not be able to allow anything themselves.
---
--- Someone else's plugins come in by Install… (a link: a package, a GitHub
--- release, a git repository; or a .zeron-plugin file on this computer):
--- the engine checks the signature, then it waits for the consent window
--- like any other. Each one's source is checked for a newer version as the
--- page opens on a device (the engine checks every few hours too); a row
--- with one says what it changes in what the plugin asks and has Update.
 
 local ds = require("@ds")
 local sessions = require("@account/sessions")
@@ -39,8 +12,6 @@ local M = {}
 
 local tab = ui.state("plugins_tab", "installed")
 local query = ui.state("plugins_query", "")
--- The plugin Remove was asked of, and its device (nil: this one), kept as
--- the dialog opened.
 local removing = ui.state("plugins_removing", nil :: string?)
 local removing_on = ui.state("plugins_removing_on", nil :: string?)
 local removing_open = ui.state("plugins_removing_open", false)
@@ -48,16 +19,10 @@ local naming = ui.state("plugins_naming", false)
 local new_name = ui.state("plugins_new_name", "")
 local installing = ui.state("plugins_installing", false)
 local install_link = ui.state("plugins_install_link", "")
--- An install on its way: the dialog stays open, its Install spinning,
--- until it's done (closed) or fails (kept, to try again).
 local install_busy = ui.state("plugins_install_busy", false)
 local updating = ui.state("plugins_updating", nil :: string?)
--- When each device last had its sources checked (by its id; "" this one):
--- at most every ten minutes, so reloads, quick visits and switching back
--- and forth don't.
 local checked_at = ui.state("plugins_checked_at", {} :: { [string]: number })
 
--- The device shown: another's id, or nil (this one).
 local function device(): string?
 	return state.device()
 end
@@ -72,7 +37,6 @@ local function shown_device(): sessions.Device?
 	return nil
 end
 
--- Its name, for a sentence (in the locale shown: read where it's drawn).
 local function device_name(): string
 	local d = shown_device()
 	if d == nil or d.here then
@@ -81,8 +45,6 @@ local function device_name(): string
 	return d.name
 end
 
--- Another device shown that's away (its presence says so, or it couldn't
--- be reached).
 local function away(): boolean
 	if not device() then
 		return false
@@ -91,7 +53,6 @@ local function away(): boolean
 	return state.remote:get().state == "offline" or (d ~= nil and d.online == false)
 end
 
--- (As a row is built: read once, not followed. Rows are keyed by device.)
 local function device_now(): string?
 	local d = state.remote:peek().device
 	return if type(d) == "string" and d ~= "" then d else nil
@@ -107,13 +68,10 @@ local function choose(id: string)
 	state.target(if here then nil else id)
 end
 
--- (Its name read as the dialog opens, in the locale then.)
 local function package_filter(): { any }
 	return { { ui.t("plugins.page.package_filter"):get(), { "zeron-plugin" } } }
 end
 
--- What went wrong asking the host, said once: a device that couldn't be
--- reached says so by its name.
 local function failed(title: string | Message): (err: any) -> ()
 	local where = device_name()
 	return function(err: any)
@@ -126,9 +84,6 @@ local function failed(title: string | Message): (err: any) -> ()
 	end
 end
 
--- An install or update's outcome: someone else's waiting says so with its
--- own notice (screens/plugins/waiting); otherwise a word.
--- (`plain` its key without a version, `versioned` with one.)
 local function settled(plain: string, versioned: string): (done: any) -> ()
 	return function(done: any)
 		if type(done) ~= "table" or type(done.plugin) ~= "table" then
@@ -164,8 +119,6 @@ local function install(from: { path: string?, url: string?, device: string? })
 	end)
 end
 
--- Install's file: a .zeron-plugin on this computer, installed with the
--- dialog open as a link is, here or on the device shown (sent there).
 local function choose_file()
 	if install_busy:peek() then
 		return
@@ -195,7 +148,6 @@ local function update(id: string, name: string)
 	end)
 end
 
--- Each device's sources checked as it's shown, at most every ten minutes.
 local function check_updates()
 	local at = checked_at:peek()
 	local on = device_now()
@@ -220,7 +172,6 @@ local function matches(p: state.Item, q: string): boolean
 	return string.find(hay, q, 1, true) ~= nil
 end
 
--- The plugins the tab holds that the search finds, on the device shown.
 local found = ui.computed(function(): { state.Item }
 	local q = string.lower(query:get())
 	local mine = tab:get() == "yours"
@@ -233,8 +184,6 @@ local found = ui.computed(function(): { state.Item }
 	return out
 end)
 
--- (Another device's while its list isn't known, away or still coming: a
--- dash, never a 0 that says it has none.)
 local function count(which: string): () -> number
 	return function(): number
 		if device() and (away() or state.remote:get().state ~= "ready") then
@@ -250,12 +199,10 @@ local function count(which: string): () -> number
 	end
 end
 
--- What a row ends with, by what the plugin can do now.
 local function kind(p: state.Item): string
 	if p.failed then
 		return "broken"
 	elseif p.status == "off" and #(p.ask or {}) > 0 then
-		-- Declined ("Not now"): reviewed again from here.
 		return "review"
 	elseif p.status == "on" or p.status == "off" then
 		return "switch"
@@ -265,12 +212,8 @@ local function kind(p: state.Item): string
 	return "broken"
 end
 
--- How long a switch's knob takes to land (ds/switch: a 180 ms fill, its
--- spring a little longer).
 local SETTLE_MS = 260
 
--- (A row is built for one device: the rows are keyed by it, so a switch of
--- device builds them again. `on` is that device, nil for this one.)
 local Control = ui.component(function(props: { now: State<any>, on: string? }): Node
 	local now, on_device = props.now, props.on
 	local on = ui.use_state(now:peek().status == "on")
@@ -288,9 +231,6 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 	return ui.row {
 		gap = "$space.2",
 		items = "center",
-		-- Its settings, when it's on here and has some: their page. (Its room
-		-- kept on every row, empty where there are none, so the versions line
-		-- up. Another device's plugins' settings are that device's.)
 		ui.div {
 			w = function(): number
 				return (ui.theme.get("zeron.icon_button.sm") :: number?) or 22
@@ -319,9 +259,6 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 				label = function(): string
 					return now:get().name
 				end,
-				-- (Asked once the knob has landed: turning a plugin on or off
-				-- reloads the window's scripts to load or drop it, which
-				-- rebuilds this switch already in place, cutting its slide.)
 				on_change = function(value: boolean)
 					local id, name = now:peek().id, now:peek().name
 					ui.after(SETTLE_MS, function()
@@ -330,7 +267,6 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 						end
 						local p: any = state.set_off(id, not value, on_device)
 						if p ~= nil then
-							-- (Not done, as on a device out of reach: back as it is.)
 							p:after(function(_: any) end, function(err: any)
 								on:set(now:peek().status == "on")
 								failed(ui.t("plugins.page.couldnt_switch", { name = name }))(err)
@@ -347,8 +283,6 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 				end,
 				ui.t("plugins.page.review"),
 			},
-			-- (Its folder is on its device: here, shown; elsewhere, its words
-			-- say what's wrong.)
 			broken = if on_device == nil
 				then ds.Button {
 					tone = "secondary",
@@ -360,8 +294,6 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 				}
 				else ui.div {},
 		}),
-		-- (Zeron's own are turned off, never removed: their button is there,
-		-- off, so every row's controls line up.)
 		ds.IconButton {
 			icon = "trash-bin-minimalistic",
 			label = function(): string
@@ -385,9 +317,6 @@ local Control = ui.component(function(props: { now: State<any>, on: string? }): 
 	}
 end)
 
--- Update, at the end of the line saying what it changes: link-like (the
--- markdown link's underline, the accent under the pointer), so the row's
--- control and its version stay where every other row has them.
 local UpdateLink = ui.component(function(props: { now: State<any> }): Node
 	local now = props.now
 	local function busy(): boolean
@@ -432,30 +361,22 @@ local function row(p: state.Item, _i: number, now: State<any>): Node
 		end,
 		description = function(): string
 			local it = now:get()
-			-- (The host's words: where it was placed and couldn't show, or
-			-- what this template doesn't have.)
 			local problem = (it :: any).problem
 			if type(problem) == "string" and problem ~= "" and it.status == "on" then
 				return problem
 			end
 			return words.about(it)
 		end,
-		-- Who made it, on its own line.
 		byline = function(): string
 			return words.author(now:get())
 		end,
-		-- (Its icon from its device: the listing carries it.)
 		lead = words.tile(p, 32),
-		-- (Zeron's own: what it's allowed, wrapped on a line of its own.)
-		-- (Someone else's: a newer version found where it came from.)
 		detail = function(): string?
 			local it = now:get()
 			return words.grants(it) or words.update(it)
 		end,
 		detail_action = UpdateLink { now = now },
 		truncate = true,
-		-- Its version, centred on the row beside its controls; before it,
-		-- Unverified for one whose maker Zeron can't vouch for.
 		control = ui.row {
 			gap = "$space.3",
 			items = "center",
@@ -474,8 +395,6 @@ local function row(p: state.Item, _i: number, now: State<any>): Node
 	}
 end
 
--- What a tab says with no plugins at all: here, the folder they go in;
--- on another device, a link to install one from.
 local function none(which: string): Node
 	local title = if which == "yours" then ui.t("plugins.page.none_yours") else ui.t("plugins.page.none")
 	return ui.switch(function(): string
@@ -508,7 +427,6 @@ local function none(which: string): Node
 	})
 end
 
--- Another device that's away: its name, and a way to look again.
 local function away_notice(): Node
 	return ds.Callout {
 		tone = "neutral",
@@ -577,7 +495,6 @@ local function dialogs(): { Node }
 				w_full = true,
 			},
 		},
-		-- Install…: a link, or a file on this computer, on any device.
 		ds.Dialog {
 			open = installing,
 			title = function(): string
@@ -623,19 +540,13 @@ local function dialogs(): { Node }
 	}
 end
 
--- The page: ds.Settings.Catalog's search, tabs, card and states (the
--- Templates page is the same), with this page's device choice, rows, empty
--- state, offline states and dialogs.
 function M.View(): Node
-	-- Once a visit: another device shown is looked at again (its list as
-	-- it is now; it may have been away).
 	visits.once("plugins", function()
 		local d = device()
 		if d then
 			state.target(d)
 		end
 	end)
-	-- As a device is shown: its plugins' sources, for a newer version.
 	local shown_id = ui.computed(function(): string
 		return device() or ""
 	end)
@@ -643,7 +554,6 @@ function M.View(): Node
 		shown_id:get()
 		check_updates()
 	end)
-	-- A device shown that was away coming back: looked at again.
 	local was_online: boolean? = nil
 	ui.effect(function()
 		local d = shown_device()
@@ -658,7 +568,6 @@ function M.View(): Node
 		title = ui.t("plugins.page.title"),
 		description = ui.t("plugins.page.description"),
 		trail = devices_page.picker(device, choose),
-		-- (At the top right, on the title's line, as Providers' is.)
 		trail_top = true,
 		search = { value = query, placeholder = ui.t("plugins.page.search") },
 		tabs = {
@@ -669,8 +578,6 @@ function M.View(): Node
 				{ value = "yours", label = ui.t("plugins.page.yours"), count = count("yours") },
 			},
 		},
-		-- (No New for now: your own plugins arrive by an agent or the
-		-- folder. Install… brings in someone else's, on the device shown.)
 		import = {
 			label = ui.t("plugins.page.install_more"),
 			on_click = function()
@@ -694,8 +601,6 @@ function M.View(): Node
 					body = ui.t("plugins.page.offline_body"),
 				}
 			end,
-			-- (The account's setup isn't finished: plugins load once it is,
-			-- src/plugins `wait_for_setup`.)
 			setup = function(): Node
 				return ds.Callout {
 					tone = "info",
@@ -707,7 +612,6 @@ function M.View(): Node
 		},
 		found = found,
 		row = row,
-		-- (By device and id: another device's rows are its own.)
 		key = function(p: state.Item): string
 			return `{device() or ""}/{p.id}`
 		end,

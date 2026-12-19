@@ -1,5 +1,3 @@
-//! Prompts waiting for the engine must outlive navigation between chats.
-
 use super::*;
 use std::{
     future::Future,
@@ -58,8 +56,6 @@ fn pending_chat() -> (TestApp, Rc<View>, Sending) {
             ]))
             .await
     });
-    // No engine connection in this test: stop at the first asynchronous
-    // handoff, with the real sender's prompt waiting to be persisted.
     assert!(
         sending
             .as_mut()
@@ -120,7 +116,6 @@ fn first_prompt_survives_switching_chats_before_the_engine_saves_it() {
         "the engine's copy replaces the local prompt"
     );
     assert!(!view.pending.borrow().contains_key("new-chat"));
-    // Once acknowledged, a later empty transcript must not resurrect it.
     view.heard_frame(json!({ "reset": [] }));
     assert_eq!(messages(&view), json!([]));
 }
@@ -183,14 +178,12 @@ fn a_send_in_the_engines_outbox_shows_even_after_a_restart() {
     view.open_chat(Some("other-chat".into()));
     view.heard_frame(json!({ "reset": [] }));
 
-    // Nothing here sent it: this window only hears of it from the engine.
     view.follow_held(&[held_send("m1", None)]);
     let shown = messages(&view);
     assert_eq!(shown[0]["id"], "m1");
     assert_eq!(shown[0]["text"], "look at this");
     assert_eq!(shown[0]["waiting"], "sending");
 
-    // Hearing the same again adds nothing.
     view.follow_held(&[held_send("m1", None)]);
     assert_eq!(messages(&view).as_array().unwrap().len(), 1);
 }
@@ -316,7 +309,6 @@ fn switching_provider_on_send_shows_seam_immediately_and_survives_user_message_l
             .is_pending()
     );
 
-    // 1. Immediately on send: optimistic switch seam sits right before m2.
     let shown = messages(&view);
     let rows = shown.as_array().unwrap();
     assert_eq!(rows.len(), 4);
@@ -326,8 +318,6 @@ fn switching_provider_on_send_shows_seam_immediately_and_survives_user_message_l
     assert_eq!(rows[2]["to"], "Codex");
     assert_eq!(rows[3]["id"], "m2");
 
-    // 2. Engine writes user message m2 to the doc BEFORE write_provider_switch:
-    //    pending[m2] is dropped, but the optimistic switch seam stays with zero blink-out.
     let mut with_m2 = existing.clone();
     with_m2.push(json!({
         "id": "m2", "role": "user", "createdAt": now_seconds() * 1000,
@@ -341,7 +331,6 @@ fn switching_provider_on_send_shows_seam_immediately_and_survives_user_message_l
     assert_eq!(rows[2]["id"], "switch:m2");
     assert_eq!(rows[3]["id"], "m2");
 
-    // 3. Engine's real switch:<ts> lands directly before m2: optimistic seam prunes with zero duplicate.
     let mut with_real_switch = existing;
     with_real_switch.push(json!({
         "id": "switch:1234", "role": "system", "createdAt": now_seconds() * 1000,

@@ -1,4 +1,3 @@
-//! Real PTY → engine projection → registry → sidebar derivation and MCP.
 #![cfg(unix)]
 
 use std::sync::Arc;
@@ -43,8 +42,6 @@ async fn state(
 }
 
 fn emit(core: &EngineCore, id: &str, body: &str) {
-    // Shell input contains printable escapes, so command echo cannot itself
-    // impersonate an OSC report before printf actually runs.
     core.terminals
         .write_bytes(id, format!("printf '\\033]7501;{body}\\007'\r").as_bytes())
         .unwrap();
@@ -148,8 +145,6 @@ async fn pty_states_match_sidebar_mcp_and_synced_registry_without_a_viewport() {
         "idle"
     );
 
-    // A terminal working/done cycle must not complete a native send that has
-    // been accepted but has not started. It needs native completion evidence.
     let chat = core.workspace.chat("chat").unwrap().unwrap();
     let (waited, ()) = tokio::join!(
         zeron.wait_for_turn(&chat, Some(&done), true, Duration::from_millis(200)),
@@ -170,7 +165,6 @@ async fn pty_states_match_sidebar_mcp_and_synced_registry_without_a_viewport() {
     );
     state(&mut rows, ChatIndicator::AwaitingInput, &core).await;
     emit(&core, &terminal.id, "state=done:app=demo");
-    // A finished root does not hide its still-blocked worker.
     assert_eq!(
         tools
             .call("get_chat", serde_json::json!({"chat":"chat"}))
@@ -200,10 +194,7 @@ async fn pty_states_match_sidebar_mcp_and_synced_registry_without_a_viewport() {
             .unwrap()["status"],
         "idle"
     );
-    // A lost terminal owner must not turn a blocked report into success.
     let mut stale = blocked;
-    // Our own registry rows are intentionally replaced by local live state.
-    // A remote owner's row exercises the offline/stale registry path instead.
     stale.device_id = "offline-owner".into();
     stale.updated_at =
         chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis() - 46_000).unwrap();
@@ -250,8 +241,6 @@ async fn feature_detection_is_answered_by_the_pty_owner_without_a_terminal_emula
     core.terminals.write_bytes(&terminal.id, format!(
         "stty -echo -icanon min 1 time 0; printf '\\033]7501;?\\007'; reply=$(dd bs=1 count={} 2>/dev/null); case \"$reply\" in *states=idle,working,done,blocked,error*) printf '\\nFEATURE_OK\\n';; esac; exit\r", reply.len()
     ).as_bytes()).unwrap();
-    // This subscribes only to raw output; no terminal emulator is present to
-    // implement detection on the engine's behalf.
     let mut output = core.terminals.subscribe(&terminal.id, None).unwrap();
     let captured = tokio::time::timeout(Duration::from_secs(10), async {
         let mut bytes = Vec::new();

@@ -18,7 +18,6 @@ local FILE = 'role:button "src/scroll.rs"'
 test("diff horizontal scrolling reaches offscreen lines and pins headers and comments", function()
 	local app = mount_diff()
 	local before, file, comment = box(app, FIRST), box(app, FILE), box(app, "#pinned-comment")
-	-- The only very long line is below the mounted slice.
 	expect(app:tree():find("END", 1, true)).to_be(nil)
 	app:wheel("#scroll-diff", { dx = 600, dy = 0 })
 	app:frames(10)
@@ -28,7 +27,6 @@ test("diff horizontal scrolling reaches offscreen lines and pins headers and com
 	expect(box(app, "#pinned-comment").w).to_be(comment.w)
 	app:scroll("#scroll-diff", 150)
 	app:frames(10)
-	-- Still a bounded virtual list, and the sticky file header stays put.
 	expect(box(app, FILE .. "[2]").x).to_be(file.x)
 	expect(app:tree():find("END", 1, true)).to_be(nil)
 end)
@@ -88,7 +86,6 @@ test("diff horizontal rail moves code and native scrolling returns to the start"
 	app:click("#scroll-diff-horizontal-rail")
 	app:frames(10)
 	expect(box(app, FIRST).x < before - 100).to_be(true)
-	-- Returning to the start through the native horizontal scroll view.
 	app:wheel("#scroll-diff", { dx = -20000, dy = 0 })
 	app:frames(10)
 	expect(box(app, FIRST).x).to_be(before)

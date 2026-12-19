@@ -1,12 +1,8 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Twelve states × four sizes — original ports plus library-native concepts.
-
 use crate::{
     engine::{ModeOpts, base_profile, scale_counts, scale_radii},
     types::{ModeKey, OrbSize, OrbState},
 };
 
-/// Fully resolved draw options for a (state, size) pair.
 #[derive(Clone, Debug)]
 pub struct Resolved {
     pub mode: ModeKey,
@@ -18,7 +14,6 @@ struct Preset {
     speed: f32,
     count: f32,
     size: f32,
-    // extra knobs merged after scaling
     scan_mul: Option<f32>,
     dim_base: Option<f32>,
     spin: Option<f32>,
@@ -30,10 +25,6 @@ struct Preset {
 fn preset_for(mode: ModeKey, size: OrbSize) -> Preset {
     use ModeKey::*;
 
-    // The large designs preserve each avatar preset's character while adding
-    // detail gradually. `scale_counts` understands each painter's topology
-    // (2-D lattices, flat lists, lane/segment pairs), so this is deliberately
-    // not a naive coordinate scale.
     if matches!(size, OrbSize::Large | OrbSize::Hero) {
         let mut preset = preset_for(mode, OrbSize::Avatar);
         let (count, radius, speed) = match size {
@@ -316,7 +307,6 @@ fn preset_for(mode: ModeKey, size: OrbSize) -> Preset {
     }
 }
 
-/// Resolve a (state, size) pair to its mode + fully-scaled draw options.
 pub fn resolve_preset(state: OrbState, size: OrbSize) -> Resolved {
     let mode = ModeKey::from_state(state);
     let preset = preset_for(mode, size);

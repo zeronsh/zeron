@@ -1,4 +1,3 @@
-//! Native command preparation, separate from handle ownership and launch.
 use super::Stdio;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -7,8 +6,6 @@ use std::path::{Path, PathBuf};
 use windows_sys::Win32::Globalization::CompareStringOrdinal;
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 
-/// The agent command subset: argv, environment, cwd and standard streams.
-/// No raw shell strings or process breakaway flags are exposed.
 #[derive(Debug)]
 pub struct Command {
     metadata: std::process::Command,
@@ -64,8 +61,6 @@ impl Command {
         self.stdio[2] = stdio;
         self
     }
-    /// Windows managed children always terminate on owner drop, as in the
-    /// previous managed spawn helper. Unix callers retain Tokio's flag behavior.
     pub fn kill_on_drop(&mut self, _enabled: bool) -> &mut Self {
         self
     }
@@ -77,10 +72,6 @@ impl Command {
     }
 
     pub(super) fn prepare(&self) -> io::Result<Prepared> {
-        // CreateProcessW's error for a missing working directory reads like a
-        // missing executable to callers that treat NotFound as "not installed".
-        // A name no directory can have (an embedded NUL) is invalid input,
-        // reported below with the other unencodable values.
         if let Some(dir) = self.metadata.get_current_dir()
             && !dir.as_os_str().encode_wide().any(|unit| unit == 0)
             && !dir.is_dir()
@@ -135,8 +126,6 @@ impl Command {
         let mut launched = executable.clone();
         let (application, line) = if is_batch_script(&executable) {
             if let Some((target, leading)) = shim_launch(&executable, child_path) {
-                // An npm shim runs its node script or native binary directly:
-                // no cmd.exe limits on the working directory or arguments.
                 let line = native_line(
                     &target,
                     leading
@@ -147,9 +136,6 @@ impl Command {
                 launched = target;
                 (wide(launched.as_os_str())?, line)
             } else {
-                // Other batch files run through `cmd.exe` with Rust-style
-                // batch argument escaping: unsafe line breaks are rejected,
-                // and the Job Object owns the tree through cmd.exe's membership.
                 let (application, line) = batch_command(&executable, self.metadata.get_args())?;
                 if line.len() > CMD_LINE_LIMIT {
                     return Err(io::Error::new(
@@ -206,13 +192,8 @@ fn is_batch_script(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
-/// cmd.exe rejects a command longer than this, after its own parsing.
 const CMD_LINE_LIMIT: usize = 8191;
 
-/// The program and leading arguments an npm `.cmd` shim would run, when
-/// the shim is one cmd-shim generated and its target exists. A node script
-/// prefers the `node.exe` beside the shim, like the shim itself, then the
-/// child's PATH (native images only: the shim drops `.JS` from PATHEXT).
 fn shim_launch(shim: &Path, child_path: Option<&OsStr>) -> Option<(PathBuf, Vec<OsString>)> {
     use super::super::cmd_shim::{self, ShimTarget};
     use std::io::Read;
@@ -253,7 +234,6 @@ fn shim_launch(shim: &Path, child_path: Option<&OsStr>) -> Option<(PathBuf, Vec<
     }
 }
 
-/// A CRT-quoted command line for a native image.
 fn native_line<'a>(
     program: &Path,
     args: impl IntoIterator<Item = &'a OsStr>,
@@ -267,10 +247,6 @@ fn native_line<'a>(
     Ok(line)
 }
 
-/// Extensions tried when a bare program name is searched on PATH, in PATHEXT
-/// order (the default matches `cmd.exe`). Only what `CreateProcessW` can run
-/// directly (`.exe`/`.com`) or what the batch wrapper above can launch
-/// (`.bat`/`.cmd`) is considered.
 fn launchable_extensions(child_pathext: Option<&OsStr>) -> Vec<&'static str> {
     const DEFAULT: [&str; 4] = ["exe", "cmd", "bat", "com"];
     let Some(pathext) = child_pathext else {
@@ -295,7 +271,6 @@ fn launchable_extensions(child_pathext: Option<&OsStr>) -> Vec<&'static str> {
     }
 }
 
-/// Build a batch command with command extensions on and delayed expansion off.
 fn batch_command<'a>(
     batch: &Path,
     args: impl IntoIterator<Item = &'a OsStr>,
@@ -309,8 +284,6 @@ fn batch_command<'a>(
     }
     line.push(b' ' as u16);
     line.push(b'"' as u16);
-    // A script path is interpreted before batch arguments. Reject expansion
-    // syntax rather than silently launching a different path.
     let script = wide(batch.as_os_str())?;
     if script
         .iter()
@@ -339,12 +312,6 @@ fn system_directory() -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_wide(&buffer)))
 }
 
-/// Escape batch arguments using the approach in Rust 1.94's standard library
-/// (MIT OR Apache-2.0), `sys/args/windows.rs::append_bat_arg`:
-/// https://github.com/rust-lang/rust/blob/1.94.0/library/std/src/sys/args/windows.rs
-/// CRT backslash-quote escaping alone is unsafe for cmd.exe. Double embedded
-/// quotes, neutralize percent expansion, and reject command separators CR/LF.
-/// `/e:ON /v:OFF` above is essential for percent escaping and literal `!`.
 fn quote_batch_argument(arg: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
     let encoded = wide(arg)?;
     let units = &encoded[..encoded.len() - 1];
@@ -361,8 +328,6 @@ fn quote_batch_argument(arg: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
                 line.extend(std::iter::repeat_n(b'\\' as u16, slashes));
                 line.push(b'"' as u16);
             } else if unit == b'%' as u16 {
-                // A zero-length substring consumes cmd's expansion parser
-                // without expanding a user-provided %VARIABLE% reference.
                 line.extend("%%cd:~,".encode_utf16());
             }
             slashes = 0;
@@ -375,7 +340,6 @@ fn quote_batch_argument(arg: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
 }
 
 pub(super) struct Prepared {
-    /// The image CreateProcessW runs (cmd.exe aside): for a shim, its target.
     pub launched: PathBuf,
     pub executable: Vec<u16>,
     pub line: Vec<u16>,
@@ -393,7 +357,6 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
     result.push(0);
     Ok(result)
 }
-// Windows environment keys use OS ordinal case folding, not Unicode lowercase.
 fn compare(a: &OsStr, b: &OsStr) -> std::cmp::Ordering {
     let a: Vec<_> = a.encode_wide().collect();
     let b: Vec<_> = b.encode_wide().collect();
@@ -415,8 +378,6 @@ fn resolve(
     let pathext = launchable_extensions(child_pathext.or(parent_pathext.as_deref()));
     let path = Path::new(program);
     if path.components().count() > 1 || path.is_absolute() {
-        // Judge the file name, not the path: `C:\Users\first.last\…\claude`
-        // still needs its PATHEXT variants.
         if path.extension().is_none() {
             for extension in &pathext {
                 let mut suffixed = program.to_os_string();
@@ -427,12 +388,8 @@ fn resolve(
                 }
             }
         }
-        // An explicit `.cmd`/`.bat` (and any real file) resolves as given.
         return std::path::absolute(path);
     }
-    // Rust's Windows search order: explicit child PATH, application directory,
-    // system directories, parent PATH. No implicit cwd search; PATHEXT names
-    // the extension variants per directory (`.cmd`/`.bat` become batch spawns).
     let mut dirs = Vec::new();
     if let Some(path) = child_path {
         dirs.extend(std::env::split_paths(path));
@@ -471,8 +428,6 @@ fn resolve(
         .and_then(|candidate| std::path::absolute(candidate).ok())
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
-// MS CRT argv rules: double backslashes before quotes and the closing quote.
-// Always quoting preserves empty arguments; shell metacharacters stay literal.
 fn quote(arg: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
     let encoded = wide(arg)?;
     line.push(b'"' as u16);

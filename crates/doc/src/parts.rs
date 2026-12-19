@@ -1,8 +1,3 @@
-//! Message parts: the event fold, the render-only privacy policy, and continuation splitting.
-//!
-//! Ports of `packages/control/src/parts.ts` (fold) and
-//! `packages/session-doc/src/{render-parts,messages}.ts`.
-
 use serde::{Deserialize, Serialize};
 
 use zeron_proto::{
@@ -12,27 +7,29 @@ use zeron_proto::{
 
 use crate::constants::MSG_INLINE_MAX;
 
-/// Char cap for the tool-output SUMMARY persisted into the doc: first
-/// non-empty line, nothing more. The per-part 4KB cap (c951c3e) bounded each
-/// part but not the session — chat 1b65e93d measured 917KB (85%) of a 1MB doc
-/// in capped outputs across 426 tool parts (docs/chat2-sync.md). Full outputs
-/// live in the R2 sidecar behind `output_ref`; t3code ships an 84-char
-/// summary, so 160 is generous.
 pub const TOOL_OUTPUT_SUMMARY_MAX: usize = 160;
+pub const TOOL_CALL_FIELD_MAX_BYTES: usize = 16 * 1024;
+pub const TOOL_TODO_MAX_ITEMS: usize = 200;
+pub const TOOL_TODO_TEXT_MAX_BYTES: usize = 1024;
+pub const ERROR_MESSAGE_MAX_BYTES: usize = 32 * 1024;
 
-/// The doc-resident form of a tool output (docs/chat2-sync.md A1; the R2
-/// sidecar is PARKED as of 2026-08-10, so this IS the whole record in the
-/// doc — the full text survives only in the host's local run journal):
-///
-/// - Markdown code fences are stripped first — ACP harnesses fence every
-///   output, so the fence is transport wrapping, never content (pre-fix,
-///   every summary read "```console…").
-/// - Outputs that fit [`TOOL_OUTPUT_SUMMARY_MAX`] chars ride whole — a
-///   summary of a two-line output is more UI than the output.
-/// - Bigger outputs keep the first non-empty line, capped, with a `…`
-///   marker meaning "there was more".
-///
-/// `None` for blank output.
+pub fn cap_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let ellipsis = '…';
+    let budget = max_bytes.saturating_sub(ellipsis.len_utf8());
+    let mut end = budget.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text[..end].to_owned();
+    if max_bytes >= ellipsis.len_utf8() {
+        out.push(ellipsis);
+    }
+    out
+}
+
 pub fn summarize_tool_output(text: &str) -> Option<String> {
     let kept: Vec<&str> = text
         .lines()
@@ -46,9 +43,6 @@ pub fn summarize_tool_output(text: &str) -> Option<String> {
     if stripped.chars().count() <= TOOL_OUTPUT_SUMMARY_MAX {
         return Some(stripped.to_owned());
     }
-    // Too big to inline: first non-empty line, capped. There is always more
-    // than the summary here (whole output exceeded the budget), so the
-    // marker is unconditional.
     let line = stripped
         .lines()
         .find(|l| !l.trim().is_empty())
@@ -68,51 +62,36 @@ pub fn summarize_tool_output(text: &str) -> Option<String> {
     Some(out)
 }
 
-/// Lines of a command's output the doc keeps ([`command_output_tail`]).
 pub const COMMAND_TAIL_MAX_LINES: usize = 10;
-/// Bytes of a command's output the doc keeps ([`command_output_tail`]).
 pub const COMMAND_TAIL_MAX_BYTES: usize = 1024;
 
-/// What the doc keeps of a command's output (or, through
-/// [`command_output_end`], what its host serves of it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandTail {
-    /// The output's last [`COMMAND_TAIL_MAX_LINES`] lines or
-    /// [`COMMAND_TAIL_MAX_BYTES`], whichever is less, secrets redacted.
     pub text: String,
-    /// The output's whole size, as the harness gave it.
     pub bytes: u64,
-    /// Lines in the whole redacted output, so "Show all N lines" can say N
-    /// before the rest is fetched.
     pub lines: u64,
-    /// Earlier output was let go.
     pub truncated: bool,
 }
 
-/// The tail of `command`'s output that rides its tool part into the doc —
-/// the one tool output the doc keeps (see the `ToolResult` fold), and the
-/// doc syncs to the person's other devices and the cloud. So:
-/// - a command that prints secrets by nature (`env`, `cat .env`, `gh auth
-///   token`, … — [`zeron_proto::redact::command_prints_secrets`]) keeps
-///   none of it, only a note saying so;
-/// - any other output is redacted
-///   ([`zeron_proto::redact::redact_command_output`]: private key blocks,
-///   env-style assignments, secret-named keys, url credentials and webhook
-///   paths, tokens, terminal escapes) BEFORE it is cut, so a secret the cut
-///   would split can't survive as an unrecognisable half.
-///
-/// The cut starts on a line where it can: a single line longer than the
-/// byte budget keeps its end. `None` when nothing but whitespace is left.
+pub fn redact_exec_output(command: &str, text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    if zeron_proto::redact::command_prints_secrets(command) {
+        return Some(zeron_proto::redact::SECRET_OUTPUT_WITHHELD.to_owned());
+    }
+    let redacted = zeron_proto::redact::redact_command_output(text);
+    if redacted.trim().is_empty() {
+        None
+    } else {
+        Some(redacted)
+    }
+}
+
 pub fn command_output_tail(command: &str, text: &str) -> Option<CommandTail> {
     command_output_end(command, text, COMMAND_TAIL_MAX_LINES, COMMAND_TAIL_MAX_BYTES)
 }
 
-/// The end of `command`'s output, at most `max_lines` lines and `max_bytes`
-/// bytes, made safe to leave its host exactly as [`command_output_tail`]
-/// makes the doc's tail: the withheld note for a command that prints
-/// secrets, else redacted first and cut after. The host's whole-output read
-/// (`ReadToolOutput`) goes through here too, with a wider budget, so what a
-/// person expands is never less redacted than what the chat kept.
 pub fn command_output_end(
     command: &str,
     text: &str,
@@ -137,8 +116,6 @@ pub fn command_output_end(
         return None;
     }
     let lines = body.bytes().filter(|b| *b == b'\n').count() as u64 + 1;
-    // The last N lines: the start of the line after the Nth newline from
-    // the end.
     let mut start = 0;
     let mut newlines = 0;
     for (i, b) in body.bytes().enumerate().rev() {
@@ -155,7 +132,6 @@ pub fn command_output_end(
         while !body.is_char_boundary(cut) {
             cut += 1;
         }
-        // Begin on a whole line when one starts inside the budget.
         start = match body[cut..].find('\n') {
             Some(nl) if cut + nl + 1 < body.len() => cut + nl + 1,
             _ => cut,
@@ -169,10 +145,6 @@ pub fn command_output_end(
     })
 }
 
-/// Per-file diff stats persisted in place of inline diff text (t3's shape).
-/// The inline diff was the bigger bomb than outputs — 32KB/edit, unexercised
-/// only because the claude harness emits none. Full diff text lives in the
-/// sidecar behind `diff_ref`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolDiffStat {
@@ -181,23 +153,25 @@ pub struct ToolDiffStat {
     pub deletions: u64,
 }
 
-/// Line-level add/delete counts for one file's diff.
 pub fn diff_stat(diff: &ToolDiff) -> ToolDiffStat {
-    let (additions, deletions) = match &diff.old_text {
-        None => (diff.new_text.lines().count() as u64, 0),
-        Some(old) => {
-            let text_diff = similar::TextDiff::from_lines(old.as_str(), diff.new_text.as_str());
-            let mut additions = 0u64;
-            let mut deletions = 0u64;
-            for change in text_diff.iter_all_changes() {
-                match change.tag() {
-                    similar::ChangeTag::Insert => additions += 1,
-                    similar::ChangeTag::Delete => deletions += 1,
-                    similar::ChangeTag::Equal => {}
+    let (additions, deletions) = match (diff.total_additions, diff.total_deletions) {
+        (Some(additions), Some(deletions)) => (additions, deletions),
+        _ => match &diff.old_text {
+            None => (diff.new_text.lines().count() as u64, 0),
+            Some(old) => {
+                let text_diff = similar::TextDiff::from_lines(old.as_str(), diff.new_text.as_str());
+                let mut additions = 0u64;
+                let mut deletions = 0u64;
+                for change in text_diff.iter_all_changes() {
+                    match change.tag() {
+                        similar::ChangeTag::Insert => additions += 1,
+                        similar::ChangeTag::Delete => deletions += 1,
+                        similar::ChangeTag::Equal => {}
+                    }
                 }
+                (additions, deletions)
             }
-            (additions, deletions)
-        }
+        },
     };
     ToolDiffStat {
         path: diff.path.clone(),
@@ -214,7 +188,6 @@ pub enum MessageStatus {
     Aborted,
 }
 
-/// Lifecycle of a spawned subagent, carried on its spawn chip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubagentStatus {
@@ -223,7 +196,6 @@ pub enum SubagentStatus {
     Failed,
 }
 
-/// One rendered part of an assistant message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MessagePart {
@@ -238,19 +210,11 @@ pub enum MessagePart {
         name: String,
         mime_type: String,
     },
-    /// An agent-authored visual (`show_visual`): a Luau script stored on the
-    /// host at `path`, rendered natively. Old desktop builds' unknown-kind
-    /// fallback yields an empty text part (invisible); iOS drops unknown kinds.
     Visual {
         id: String,
         path: String,
         title: String,
     },
-    /// Model thinking. Carries its body in a dedicated doc field (`reasoning`,
-    /// never `text`) so pre-reasoning desktop builds — whose unknown-kind
-    /// fallback renders `text` as prose — degrade to an invisible empty text
-    /// part instead of leaking raw thinking into the transcript. iOS drops
-    /// unknown kinds entirely.
     Reasoning {
         id: String,
         text: String,
@@ -261,71 +225,42 @@ pub enum MessagePart {
         call: ToolCall,
         #[serde(default)]
         is_error: bool,
-        /// True once a ToolResult arrived.
         #[serde(default)]
         resolved: bool,
-        /// One-line tool output summary ([`summarize_tool_output`]). Old
-        /// entries (pre-strip) still carry up to 4KB here; old app versions
-        /// render this field either way, so the strip is invisible to them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
-        /// Inline file diff — written by pre-strip app versions only; new
-        /// folds persist [`Self::Tool::diff_stats`] + `diff_ref` instead.
-        /// Kept so old docs render their diffs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<ToolDiff>,
-        /// Sidecar key (`{chatId}/{partId}`) of the full output — additive;
-        /// stamped by [`apply_sidecar_refs`] (the fold is chat-agnostic).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_ref: Option<String>,
-        /// Full-output byte length, so the UI can say "Show full output (12 KB)".
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_bytes: Option<u64>,
-        /// Sidecar key (`{chatId}/{partId}.diff`) of the full diff JSON.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff_ref: Option<String>,
-        /// Per-file diff stats (additive replacement for inline `diff`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff_stats: Option<Vec<ToolDiffStat>>,
-        /// The SUBAGENT doc id this spawn chip indexes (additive; stamped by
-        /// the engine like the sidecar refs — the fold is chat-agnostic).
-        /// The chip IS the index: the client learns the doc/blob id from it,
-        /// there is no listing endpoint.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_ref: Option<String>,
-        /// Subagent lifecycle, DISTINCT from `resolved`: under the eager-done
-        /// policy the spawn tool's own result lands while the subagent still
-        /// runs. `running` → the ref is a live doc (watch it); `done`/
-        /// `failed` → frozen (blob first, doc as fallback).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_status: Option<SubagentStatus>,
-        /// One-line live tail of the subagent's latest output, folded from
-        /// its tagged text deltas (capped; display-only).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_tail: Option<String>,
-        /// Uploads copies of images embedded in this tool's result. When
-        /// this is non-empty the chip previews these paths instead of files
-        /// the call named, which may sit outside the attachment jail.
-        /// Empty on older parts and on results that carried no image bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         preview_paths: Vec<String>,
-        /// A command's exit status, as its harness reported it (command
-        /// tools only — see [`command_output_tail`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
-        /// `output` is the end of a longer command output (its whole size in
-        /// `output_bytes`): the UI says earlier output was trimmed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         output_truncated: bool,
-        /// Lines in the whole (redacted) command output, set only with
-        /// `output_truncated`: the UI's "Show all N lines" before the rest
-        /// is read from the host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_lines: Option<u64>,
-        /// The agent's own reviewer on this call, in Auto: reviewing it, or
-        /// its verdict (approved, denied, timed out) with its risk and why.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review: Option<ToolReview>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chats: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        privacy_suppressed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_key: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     Input {
@@ -334,10 +269,6 @@ pub enum MessagePart {
         questions: Vec<UserInputQuestion>,
         #[serde(default)]
         resolved: bool,
-        /// What the person answered, stamped by the host as the run received
-        /// it. Presence is the record, like a tool part's `isError`: `[]` when
-        /// the questions closed unanswered, absent while pending and on parts
-        /// written before answers were recorded (old readers ignore it).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<Vec<UserInputAnswer>>,
     },
@@ -345,28 +276,12 @@ pub enum MessagePart {
         id: String,
         message: String,
     },
-    /// The seam in a forked chat's transcript: everything above was copied
-    /// from `source_chat_id` when the fork was cut, everything below is this
-    /// chat's own. Written once by the fork RPC; renders as a labeled
-    /// divider. Old desktop builds' unknown-kind fallback yields an empty
-    /// text part (invisible); iOS drops unknown kinds.
     #[serde(rename_all = "camelCase")]
     Fork {
         id: String,
         source_chat_id: String,
-        /// The source's title as of the fork — the transcript reads it
-        /// without a registry lookup, and a later rename or delete of the
-        /// source does not rewrite history.
         source_title: String,
     },
-    /// The seam where a chat changed provider: the turns above ran on
-    /// `from`, the turns below run on `to`. Written by the host engine when
-    /// the first run after a harness change is dispatched. Labels are
-    /// display names ("Claude Code", "Codex"), frozen as of the switch.
-    /// `from_harness` / `to_harness` are the harness slugs (`claude-code`,
-    /// `codex`, ...) the UI draws provider logos from; absent on a seam written
-    /// without them. Old builds' unknown-kind fallback yields an invisible empty
-    /// text part.
     #[serde(rename_all = "camelCase")]
     Switch {
         id: String,
@@ -441,20 +356,6 @@ impl MessagePart {
     }
 }
 
-/// Fold one agent event into a parts accumulator, in place.
-///
-/// In place because the fold runs once per streamed event: rebuilding the
-/// accumulator each time made long turns O(n²) in allocations.
-///
-/// Semantics from zeron `foldEventIntoParts`:
-/// - `SessionStarted` / `Steered` reset the accumulator (turn boundary — makes replay safe).
-/// - `TextDelta` appends to the trailing text part, or starts a new one if the trail is not text
-///   (a tool call in between breaks the text block).
-/// - `ToolCall` appends, or refreshes in place when the id already exists (SDK retry idempotence).
-/// - `ToolResult` marks the matching tool part resolved / errored in place.
-/// - `InputRequested` appends an input part; `InputResolved` marks it resolved and records the
-///   answers it carries.
-/// - `Error` and `Done{error}` become visible error parts.
 pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
     match event {
         AgentEvent::SessionStarted { .. } | AgentEvent::Steered { .. } => {
@@ -502,8 +403,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             }
         }
         AgentEvent::ReasoningDelta { text } => {
-            // Empty deltas are liveness heartbeats (redacted thinking) — the
-            // engine drops them before the fold, but stay tolerant here too.
             if text.is_empty() {
                 return;
             }
@@ -518,13 +417,21 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             }
         }
         AgentEvent::ToolCall { id, call } => {
-            if let Some(existing) = out.iter_mut().find_map(|p| match p {
+            if let Some((existing, suppressed)) = out.iter_mut().rev().find_map(|p| match p {
                 MessagePart::Tool {
-                    id: pid, call: c, ..
-                } if pid == id => Some(c),
+                    id: pid,
+                    call: c,
+                    resolved,
+                    privacy_suppressed,
+                    ..
+                } if pid == id && (!*resolved || id == zeron_proto::LIVE_PLAN_TOOL_ID) => {
+                    Some((c, privacy_suppressed))
+                }
                 _ => None,
             }) {
-                *existing = call.clone();
+                if !*suppressed {
+                    *existing = call.clone();
+                }
             } else {
                 out.push(MessagePart::Tool {
                     id: id.clone(),
@@ -545,22 +452,44 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     output_truncated: false,
                     output_lines: None,
                     review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: false,
+                    execution_key: None,
                 });
             }
         }
-        AgentEvent::ToolReviewed { id, review } => {
-            // (A review names a call already shown; one for a call that
-            // isn't, a network check with no call, has nowhere to go.)
-            for p in out.iter_mut() {
-                if let MessagePart::Tool {
-                    id: pid,
-                    review: slot,
-                    ..
-                } = p
-                    && pid == id
-                {
-                    *slot = Some(review.clone());
+        AgentEvent::Handed {
+            index,
+            chat_id,
+            title,
+            message,
+        } => {
+            use zeron_proto::delegation::{DelegatingKind, delegating};
+            for p in out.iter_mut().rev() {
+                let MessagePart::Tool { call, chats, .. } = p else { continue };
+                let Some((kind, requests)) = delegating(call) else { continue };
+                let Some(request) = requests.get(*index) else { continue };
+                let fits = (kind == DelegatingKind::Message) == *message
+                    && (*message
+                        || request.title.is_none()
+                        || title.as_deref().is_some_and(|t| t.starts_with(request.title.as_deref().unwrap_or_default())))
+                    && chats.get(*index).is_none_or(String::is_empty);
+                if fits {
+                    if chats.len() < requests.len() {
+                        chats.resize(requests.len(), String::new());
+                    }
+                    chats[*index] = chat_id.clone();
+                    break;
                 }
+            }
+        }
+        AgentEvent::ToolReviewed { id, review } => {
+            if let Some(MessagePart::Tool { review: slot, .. }) = out
+                .iter_mut()
+                .rev()
+                .find(|p| matches!(p, MessagePart::Tool { id: pid, .. } if pid == id))
+            {
+                *slot = Some(review.clone());
             }
         }
         AgentEvent::ToolResult {
@@ -572,9 +501,24 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             exit_code,
             ..
         } => {
-            for p in out.iter_mut() {
-                if let MessagePart::Tool {
-                    id: pid,
+            let target_idx = out
+                .iter()
+                .rposition(|p| {
+                    matches!(
+                        p,
+                        MessagePart::Tool {
+                            id: pid,
+                            resolved: false,
+                            ..
+                        } if pid == id
+                    )
+                })
+                .or_else(|| {
+                    out.iter()
+                        .rposition(|p| matches!(p, MessagePart::Tool { id: pid, .. } if pid == id))
+                });
+            if let Some(idx) = target_idx
+                && let MessagePart::Tool {
                     call,
                     is_error: e,
                     resolved,
@@ -586,38 +530,28 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     exit_code: exit_slot,
                     output_truncated,
                     output_lines,
+                    chats,
+                    privacy_suppressed,
                     ..
-                } = p
-                    && pid == id
-                {
+                } = &mut out[idx]
+            {
+                    if chats.is_empty()
+                        && let Some(output) = output.as_deref()
+                        && zeron_proto::delegation::delegating(call).is_some()
+                    {
+                        *chats = zeron_proto::delegation::result_chats(output);
+                    }
                     *e = *is_error;
                     *resolved = true;
-                    // Tool OUTPUTS never enter the doc (2026-08-10 product
-                    // call: chips are one-liners — name + call info — like
-                    // pre-output builds; the R2 sidecar is parked with them,
-                    // docs/chat2-sync.md A2). Full text lives only in the
-                    // host's run journal. Inline diffs die the same way:
-                    // stats only, never text. `is_error` still folds so
-                    // failed chips read as failed.
-                    //
-                    // The one exception (2026-11-03, user decision): a
-                    // COMMAND's output keeps a short, redacted tail — its
-                    // last 10 lines or 1 KB, whichever is less — with its
-                    // exit code, so an opened Run row shows how it ended (a
-                    // build's error, a test run's summary) the way a
-                    // terminal would. Bounded per part, so a long session
-                    // grows by at most ~1 KB per command; file reads,
-                    // searches, fetches and MCP results stay out. The whole
-                    // output stays in the host's run journal, never synced;
-                    // a reader who expands it asks the host for it
-                    // (`ReadToolOutput`, redacted the same way).
+                    let is_delegating = zeron_proto::delegation::is_delegating_command(call);
+                    let suppress = *privacy_suppressed || is_delegating;
                     let tail = match (&*call, output.as_deref()) {
-                        (ToolCall::Exec { command }, Some(output)) => {
+                        (ToolCall::Exec { command }, Some(output)) if !suppress => {
                             command_output_tail(command, output)
                         }
                         _ => None,
                     };
-                    *exit_slot = if matches!(call, ToolCall::Exec { .. }) {
+                    *exit_slot = if matches!(call, ToolCall::Exec { .. }) && !suppress {
                         *exit_code
                     } else {
                         None
@@ -638,12 +572,9 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     }
                     *diff_slot = None;
                     *diff_stats = diff.as_ref().map(|d| vec![diff_stat(d)]);
-                    // A later result with no images must not wipe a preview
-                    // already stored for this chip.
                     if !preview_paths.is_empty() {
                         *stored = preview_paths.clone();
                     }
-                }
             }
         }
         AgentEvent::InputRequested {
@@ -675,8 +606,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     && rid == request_id
                 {
                     *resolved = true;
-                    // An event from before answers were recorded knows
-                    // nothing about them: leave the part's record alone.
                     if let Some(answers) = answers {
                         *recorded = Some(answers.clone());
                     }
@@ -687,7 +616,7 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             let id = format!("e{}", out.len());
             out.push(MessagePart::Error {
                 id,
-                message: message.clone(),
+                message: cap_utf8_bytes(message, ERROR_MESSAGE_MAX_BYTES),
             });
         }
         AgentEvent::Done { error, .. } => {
@@ -695,17 +624,10 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                 let id = format!("e{}", out.len());
                 out.push(MessagePart::Error {
                     id,
-                    message: message.clone(),
+                    message: cap_utf8_bytes(message, ERROR_MESSAGE_MAX_BYTES),
                 });
             }
         }
-        // Subagent-attributed CONTENT belongs to the subagent's own doc (the
-        // engine routes it there); the parent doc keeps only the spawn chip —
-        // which these events refresh in place: LIFECYCLE ONLY. A live tail
-        // was tried and rejected: rewriting the chip per delta batch grew
-        // the parent doc's oplog for the whole subagent run and rendered as
-        // distracting mid-stream fragments (user call, 2026-08-18). The
-        // `subagent_tail` field stays in the schema for docs that carry it.
         AgentEvent::Subagent {
             parent_tool_use_id,
             event,
@@ -715,8 +637,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     zeron_proto::DoneStatus::Errored => SubagentStatus::Failed,
                     _ => SubagentStatus::Done,
                 }),
-                // A new assignment reopens a settled chip. Providers may
-                // announce it with user text or a confirmed turn boundary.
                 AgentEvent::UserMessage { .. } | AgentEvent::Steered { .. } => {
                     Some(SubagentStatus::Running)
                 }
@@ -730,16 +650,10 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     ..
                 } = p
                     && id == parent_tool_use_id
-                    // Genus gate: only a SPAWN call ever carries subagent
-                    // lifecycle. A driver keying bug (claude's background
-                    // shells settled through the subagent subtype,
-                    // 2026-08-20) must not decorate an ordinary chip.
                     && call.is_subagent_spawn()
                 {
                     match status {
                         Some(s) => *subagent_status = Some(s),
-                        // Any tagged traffic proves the subagent is live;
-                        // never regress a terminal state.
                         None if !matches!(
                             subagent_status,
                             Some(SubagentStatus::Done) | Some(SubagentStatus::Failed)
@@ -752,9 +666,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                 }
             }
         }
-        // AvailableCommands feeds the engine's per-harness command cache, not
-        // the transcript. UserMessage becomes its own doc ENTRY (the engine's
-        // subagent sink writes it), never a part of the assistant message.
         AgentEvent::AssistantMessageCompleted { .. }
         | AgentEvent::Usage { .. }
         | AgentEvent::PlanUsage { .. }
@@ -764,12 +675,6 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
     }
 }
 
-/// Stamp sidecar keys onto resolved tool parts that have sidecar content.
-///
-/// Separate from the fold because the fold is chat-agnostic and pure; the
-/// caller (who knows the chat id) runs this right after each fold step, before
-/// the parts hit the doc. Idempotent. Key shape `{chatId}/{partId}` (+
-/// `.diff`) matches the edge's `/blob/{chatId}/{partId}` route.
 pub fn apply_sidecar_refs(chat_id: &str, parts: &mut [MessagePart]) {
     for part in parts.iter_mut() {
         if let MessagePart::Tool {
@@ -792,9 +697,6 @@ pub fn apply_sidecar_refs(chat_id: &str, parts: &mut [MessagePart]) {
     }
 }
 
-/// What a [`AgentEvent::ToolResult`] owes the sidecar: the full output text
-/// and/or the full diff (as JSON), keyed by part id. `None` when the event
-/// carries nothing worth uploading.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidecarPayload {
     pub part_id: String,
@@ -820,50 +722,121 @@ pub fn sidecar_payload(event: &AgentEvent) -> Option<SidecarPayload> {
     })
 }
 
-/// Render-only privacy policy — strip heavy/sensitive tool inputs before a call enters the doc.
-///
-/// Keeps: command / path / pattern / url / query / todo items / server+tool names,
-/// and a subagent spawn's model/type (see [`spawn_badge`] — a couple of short
-/// identifiers the chip names the child by).
-/// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt, Mcp/Unknown input.
-/// Full inputs remain only in the host's local run journal. Idempotent.
+fn is_private_zeron_tool(tool: &str) -> bool {
+    zeron_proto::delegation::is_delegation_tool_name(tool)
+        || zeron_proto::delegation::is_display_tool_name(tool)
+}
+
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
+    if let Some((server, tool, _)) = zeron_proto::delegation::unwrap_compact_bridge(call) {
+        let input = if server == "zeron" {
+            zeron_proto::delegation::badge(call)
+        } else {
+            None
+        };
+        return ToolCall::Mcp {
+            server: cap_utf8_bytes(&server, TOOL_CALL_FIELD_MAX_BYTES),
+            tool: cap_utf8_bytes(&tool, TOOL_CALL_FIELD_MAX_BYTES),
+            input,
+        };
+    }
+
     match call {
+        ToolCall::Exec { command } => match zeron_proto::delegation::parse_zeron_cli_command(command)
+        {
+            Some(zeron_proto::delegation::ZeronCliCommand::Direct(
+                zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. },
+            )) if is_private_zeron_tool(tool.as_str()) => ToolCall::Mcp {
+                server: "zeron".into(),
+                tool: cap_utf8_bytes(&tool, TOOL_CALL_FIELD_MAX_BYTES),
+                input: zeron_proto::delegation::badge(call),
+            },
+            Some(zeron_proto::delegation::ZeronCliCommand::Embedded(invs))
+                if invs.iter().any(|inv| {
+                    matches!(
+                        inv,
+                        zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. }
+                            if zeron_proto::delegation::is_delegation_tool_name(tool.as_str())
+                    )
+                }) =>
+            {
+                let tool = invs
+                    .iter()
+                    .find_map(|inv| match inv {
+                        zeron_proto::delegation::ZeronCliInvocation::ToolCall { tool, .. }
+                            if zeron_proto::delegation::is_delegation_tool_name(tool.as_str()) =>
+                        {
+                            Some(tool.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or("create_chat");
+                ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: cap_utf8_bytes(tool, TOOL_CALL_FIELD_MAX_BYTES),
+                    input: None,
+                }
+            }
+            _ => ToolCall::Exec {
+                command: cap_utf8_bytes(command, TOOL_CALL_FIELD_MAX_BYTES),
+            },
+        },
+        ToolCall::ReadFile { path } => ToolCall::ReadFile {
+            path: cap_utf8_bytes(path, TOOL_CALL_FIELD_MAX_BYTES),
+        },
         ToolCall::WriteFile { path, .. } => ToolCall::WriteFile {
-            path: path.clone(),
+            path: cap_utf8_bytes(path, TOOL_CALL_FIELD_MAX_BYTES),
             content: None,
         },
         ToolCall::EditFile { path, .. } => ToolCall::EditFile {
-            path: path.clone(),
+            path: cap_utf8_bytes(path, TOOL_CALL_FIELD_MAX_BYTES),
             old_string: None,
             new_string: None,
         },
+        ToolCall::ApplyPatch { path } => ToolCall::ApplyPatch {
+            path: path
+                .as_deref()
+                .map(|p| cap_utf8_bytes(p, TOOL_CALL_FIELD_MAX_BYTES)),
+        },
+        ToolCall::Search { pattern, path } => ToolCall::Search {
+            pattern: cap_utf8_bytes(pattern, TOOL_CALL_FIELD_MAX_BYTES),
+            path: path
+                .as_deref()
+                .map(|p| cap_utf8_bytes(p, TOOL_CALL_FIELD_MAX_BYTES)),
+        },
+        ToolCall::Glob { pattern } => ToolCall::Glob {
+            pattern: cap_utf8_bytes(pattern, TOOL_CALL_FIELD_MAX_BYTES),
+        },
         ToolCall::WebFetch { url, .. } => ToolCall::WebFetch {
-            url: url.clone(),
+            url: cap_utf8_bytes(url, TOOL_CALL_FIELD_MAX_BYTES),
             prompt: None,
         },
+        ToolCall::WebSearch { query } => ToolCall::WebSearch {
+            query: cap_utf8_bytes(query, TOOL_CALL_FIELD_MAX_BYTES),
+        },
+        ToolCall::Todo { items } => ToolCall::Todo {
+            items: items
+                .iter()
+                .take(TOOL_TODO_MAX_ITEMS)
+                .map(|item| zeron_proto::TodoItem {
+                    text: cap_utf8_bytes(&item.text, TOOL_TODO_TEXT_MAX_BYTES),
+                    done: item.done,
+                    status: item.status,
+                })
+                .collect(),
+        },
         ToolCall::Mcp { server, tool, .. } => ToolCall::Mcp {
-            server: server.clone(),
-            tool: tool.clone(),
-            input: spawn_badge(call),
+            server: cap_utf8_bytes(server, TOOL_CALL_FIELD_MAX_BYTES),
+            tool: cap_utf8_bytes(tool, TOOL_CALL_FIELD_MAX_BYTES),
+            input: spawn_badge(call).or_else(|| zeron_proto::delegation::badge(call)),
         },
         ToolCall::Unknown { name, .. } => ToolCall::Unknown {
-            name: name.clone(),
-            input: spawn_badge(call),
+            name: cap_utf8_bytes(name, TOOL_CALL_FIELD_MAX_BYTES),
+            input: spawn_badge(call).or_else(|| zeron_proto::delegation::badge(call)),
         },
-        other => other.clone(),
     }
 }
 
-/// The only slice of a tool input allowed into the doc: a subagent spawn's
-/// [`SUBAGENT_INPUT_KEEP`] keys, so the chip can say WHICH model the child
-/// runs on (`Agent · haiku`) without the reader opening the subagent tab.
-///
-/// Everything else — the prompt above all — stays in the host's run journal,
-/// so this stays a whitelist of short identifiers rather than a size cap.
-/// `None` for anything that is not a spawn, and for a spawn that named
-/// neither, which keeps it idempotent: re-sanitizing a sanitized call is a
-/// fixpoint (the kept keys are themselves kept).
 fn spawn_badge(call: &ToolCall) -> Option<serde_json::Value> {
     if !call.is_subagent_spawn() {
         return None;
@@ -876,22 +849,21 @@ fn spawn_badge(call: &ToolCall) -> Option<serde_json::Value> {
         .iter()
         .filter_map(|key| {
             let value = input.get(key)?.as_str()?.trim();
-            (!value.is_empty()).then(|| ((*key).to_owned(), serde_json::Value::from(value)))
+            (!value.is_empty()).then(|| {
+                (
+                    (*key).to_owned(),
+                    serde_json::Value::from(cap_utf8_bytes(value, TOOL_TODO_TEXT_MAX_BYTES)),
+                )
+            })
         })
         .collect();
     (!kept.is_empty()).then(|| serde_json::Value::Object(kept))
 }
 
-/// Deterministic continuation id: `"{root}#c{n}"`.
 pub fn continuation_id(root: &str, index: usize) -> String {
     format!("{root}#c{index}")
 }
 
-/// Split an oversized parts list into chunks each under `MSG_INLINE_MAX` bytes.
-///
-/// Splitting happens at part boundaries; an oversized text part is itself chunked at char
-/// boundaries. Returns one Vec per resulting entry — the first keeps the root id, the rest are
-/// continuations (`continuation_id(root, i)`), matching `splitMessageEntry` in zeron.
 pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
     let mut chunks: Vec<Vec<MessagePart>> = vec![Vec::new()];
     let mut current_bytes = 0usize;
@@ -907,8 +879,6 @@ pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
     };
 
     for part in parts {
-        // Both text-bodied kinds chunk the same way; extended thinking can
-        // exceed the cap just as easily as a long reply.
         let (id, text, reasoning) = match part {
             MessagePart::Text { id, text } if text.len() > MSG_INLINE_MAX => (id, text, false),
             MessagePart::Reasoning { id, text } if text.len() > MSG_INLINE_MAX => (id, text, true),
@@ -917,7 +887,6 @@ pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
                 continue;
             }
         };
-        // Chunk oversized text at char boundaries.
         let mut start = 0usize;
         let mut piece = 0usize;
         while start < text.len() {
@@ -925,7 +894,6 @@ pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
             while end < text.len() && !text.is_char_boundary(end) {
                 end -= 1;
             }
-            // Guard: ensure forward progress on pathological boundaries.
             if end <= start {
                 end = text.len();
             }
@@ -954,7 +922,6 @@ pub fn split_parts(parts: &[MessagePart]) -> Vec<Vec<MessagePart>> {
     chunks
 }
 
-/// Render-time inverse of splitting: concatenate continuation entries' parts in list order.
 pub fn join_continuations(entries: Vec<Vec<MessagePart>>) -> Vec<MessagePart> {
     entries.into_iter().flatten().collect()
 }
@@ -986,7 +953,6 @@ mod tests {
         };
         fold_event_into_parts(&mut parts, &review(ToolReviewStatus::Reviewing));
         fold_event_into_parts(&mut parts, &review(ToolReviewStatus::Denied));
-        // One for a call that isn't shown changes nothing.
         fold_event_into_parts(
             &mut parts,
             &AgentEvent::ToolReviewed {
@@ -1030,7 +996,6 @@ mod tests {
                 text: "think".into(),
             },
         );
-        // Empty deltas (redacted-thinking heartbeats) never mint a part.
         fold_event_into_parts(&mut parts, &AgentEvent::ReasoningDelta { text: "".into() });
         assert_eq!(parts.len(), 1);
         assert_eq!(
@@ -1040,7 +1005,6 @@ mod tests {
                 text: "let me think".into()
             }
         );
-        // Text breaks the reasoning block; a later thought starts a new part.
         fold_event_into_parts(&mut parts, &text_delta("Answer"));
         fold_event_into_parts(
             &mut parts,
@@ -1087,8 +1051,6 @@ mod tests {
                 answers: Some(vec![]),
             },
         );
-        // An event from before answers were recorded resolves the part but
-        // records nothing.
         fold_event_into_parts(
             &mut parts,
             &AgentEvent::InputResolved {
@@ -1109,7 +1071,6 @@ mod tests {
             recorded,
             vec![(true, Some(picked)), (true, Some(vec![])), (true, None)]
         );
-        // The splitter counts answers toward the entry's byte budget.
         let bare = MessagePart::Input {
             id: "i".into(),
             request_id: "i".into(),
@@ -1258,6 +1219,79 @@ mod tests {
     }
 
     #[test]
+    fn reusing_completed_tool_id_within_segment_creates_distinct_part() {
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Exec {
+                    command: "echo first".into(),
+                },
+            },
+        );
+        if let MessagePart::Tool { execution_key, .. } = &mut parts[0] {
+            *execution_key = Some("exec-key-1".into());
+        }
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolResult {
+                id: "t1".into(),
+                is_error: false,
+                output: Some("OUT_ONE".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::Exec {
+                    command: "echo second".into(),
+                },
+            },
+        );
+        assert_eq!(parts.len(), 2);
+        if let MessagePart::Tool { execution_key, .. } = &mut parts[1] {
+            assert!(execution_key.is_none());
+            *execution_key = Some("exec-key-2".into());
+        }
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolResult {
+                id: "t1".into(),
+                is_error: false,
+                output: Some("OUT_TWO".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        assert!(matches!(
+            &parts[0],
+            MessagePart::Tool {
+                call: ToolCall::Exec { command },
+                output: Some(out),
+                execution_key: Some(k),
+                ..
+            } if command == "echo first" && out.contains("OUT_ONE") && k == "exec-key-1"
+        ));
+        assert!(matches!(
+            &parts[1],
+            MessagePart::Tool {
+                call: ToolCall::Exec { command },
+                output: Some(out),
+                execution_key: Some(k),
+                ..
+            } if command == "echo second" && out.contains("OUT_TWO") && k == "exec-key-2"
+        ));
+    }
+
+    #[test]
     fn tool_result_preview_paths_stick_and_an_empty_result_does_not_wipe_them() {
         let mut parts = Vec::new();
         fold_event_into_parts(
@@ -1323,8 +1357,33 @@ mod tests {
         assert_eq!(sanitize_tool_call(&clean), clean);
     }
 
-    /// A spawn keeps the two short identifiers its chip names the child by and
-    /// drops the prompt — the whole point of the whitelist. Still a fixpoint.
+    #[test]
+    fn sanitize_caps_oversized_exec_commands_and_error_messages_idempotently() {
+        let giant_command = format!("python3 -c '{}'", "x".repeat(2 * 1024 * 1024));
+        let clean = sanitize_tool_call(&ToolCall::Exec {
+            command: giant_command,
+        });
+        let ToolCall::Exec { command } = &clean else {
+            panic!("expected Exec");
+        };
+        assert!(command.len() <= TOOL_CALL_FIELD_MAX_BYTES);
+        assert!(command.ends_with('…'));
+        assert_eq!(sanitize_tool_call(&clean), clean);
+
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::Error {
+                message: "e".repeat(2 * 1024 * 1024),
+            },
+        );
+        let MessagePart::Error { message, .. } = &parts[0] else {
+            panic!("expected Error");
+        };
+        assert!(message.len() <= ERROR_MESSAGE_MAX_BYTES);
+        assert!(message.ends_with('…'));
+    }
+
     #[test]
     fn sanitize_keeps_a_spawns_model_and_drops_its_prompt() {
         let call = ToolCall::Unknown {
@@ -1351,8 +1410,6 @@ mod tests {
         assert_eq!(sanitize_tool_call(&clean), clean);
     }
 
-    /// An ordinary tool's input still goes, even when it happens to carry a
-    /// `model` argument — the badge is gated on the spawn genus, not the key.
     #[test]
     fn sanitize_still_strips_a_non_spawn_carrying_a_model_argument() {
         let call = ToolCall::Unknown {
@@ -1368,8 +1425,6 @@ mod tests {
         );
     }
 
-    /// A spawn that named no model keeps no input at all — `None`, not an
-    /// empty object, so the doc gains nothing and the fixpoint is exact.
     #[test]
     fn sanitize_drops_a_spawn_input_that_names_nothing_worth_keeping() {
         let call = ToolCall::Unknown {
@@ -1416,6 +1471,9 @@ mod tests {
                 output_truncated: false,
                 output_lines: None,
                 review: None,
+                chats: Vec::new(),
+                privacy_suppressed: false,
+                execution_key: None,
             },
         ];
         let chunks = split_parts(&parts);
@@ -1445,14 +1503,11 @@ mod tests {
         assert_eq!(continuation_id("m1", 1), "m1#c1");
     }
 
-    // ── A1 strip (docs/chat2-sync.md) ───────────────────────────────────────
-
     #[test]
     fn summarize_inlines_small_outputs_and_marks_big_cuts() {
         assert_eq!(summarize_tool_output(""), None);
         assert_eq!(summarize_tool_output("  \n\t\n"), None);
         assert_eq!(summarize_tool_output("one line"), Some("one line".into()));
-        // Small multi-line outputs ride whole — no summary, no "…".
         assert_eq!(
             summarize_tool_output("\n\nfirst real\nsecond"),
             Some("first real\nsecond".into())
@@ -1461,22 +1516,17 @@ mod tests {
             summarize_tool_output("only line\n\n  \n"),
             Some("only line".into())
         );
-        // Markdown fences are transport wrapping, never content: stripped
-        // even when they'd otherwise be the first line, and a fence-only
-        // output is blank.
         assert_eq!(
             summarize_tool_output("```console\nreal content\n```"),
             Some("real content".into())
         );
         assert_eq!(summarize_tool_output("```\n```"), None);
-        // Big outputs: first non-empty (post-fence) line + unconditional "…".
         let big = format!("```console\nhead line\n{}\n```", "x".repeat(300));
         assert_eq!(summarize_tool_output(&big), Some("head line…".into()));
         let long = "x".repeat(TOOL_OUTPUT_SUMMARY_MAX + 40);
         let summary = summarize_tool_output(&long).unwrap();
         assert_eq!(summary.chars().count(), TOOL_OUTPUT_SUMMARY_MAX + 1);
         assert!(summary.ends_with('…'));
-        // Char-boundary safety on multibyte input.
         let wide = "é".repeat(TOOL_OUTPUT_SUMMARY_MAX + 5);
         let summary = summarize_tool_output(&wide).unwrap();
         assert_eq!(summary.chars().count(), TOOL_OUTPUT_SUMMARY_MAX + 1);
@@ -1488,17 +1538,34 @@ mod tests {
             path: "/w/a.rs".into(),
             old_text: Some("a\nb\nc\n".into()),
             new_text: "a\nB\nc\nd\n".into(),
+            start_line: None,
+            truncated: false,
+            total_additions: None,
+            total_deletions: None,
         });
         assert_eq!(stat.path, "/w/a.rs");
-        assert_eq!(stat.additions, 2); // B + d
-        assert_eq!(stat.deletions, 1); // b
-        // New file: every line is an addition.
+        assert_eq!(stat.additions, 2);
+        assert_eq!(stat.deletions, 1);
         let stat = diff_stat(&ToolDiff {
             path: "/w/new.rs".into(),
             old_text: None,
             new_text: "one\ntwo\n".into(),
+            start_line: None,
+            truncated: false,
+            total_additions: None,
+            total_deletions: None,
         });
         assert_eq!((stat.additions, stat.deletions), (2, 0));
+        let truncated_stat = diff_stat(&ToolDiff {
+            path: "/w/big.rs".into(),
+            old_text: Some("a\n".into()),
+            new_text: "b\n".into(),
+            start_line: Some(10),
+            truncated: true,
+            total_additions: Some(9),
+            total_deletions: Some(4),
+        });
+        assert_eq!((truncated_stat.additions, truncated_stat.deletions), (9, 4));
     }
 
     fn fold_command(output: &str, exit_code: Option<i32>) -> MessagePart {
@@ -1549,8 +1616,6 @@ mod tests {
 
     #[test]
     fn a_command_keeps_at_most_one_kilobyte() {
-        // 8 lines of 299 bytes: under 10 lines, over 1 KB. (Words: a long
-        // letters-and-digits run would read as a token and be redacted.)
         let full: String = (1..=8)
             .map(|i| format!("{i:03} {}\n", "ab ".repeat(98)))
             .collect();
@@ -1566,7 +1631,6 @@ mod tests {
         assert!(tail.starts_with("006 ab"), "starts on a whole line");
         assert!(tail.ends_with("ab ab"));
         assert!(output_truncated);
-        // One huge line keeps its end, on a char boundary.
         let line = "é".repeat(5000);
         let Some(cut) = command_output_tail("make", &line) else {
             panic!("no tail");
@@ -1586,7 +1650,6 @@ mod tests {
             ),
             "{part:?}"
         );
-        // Blank output: nothing kept but the exit code.
         assert!(matches!(
             fold_command("  \n", Some(3)),
             MessagePart::Tool {
@@ -1747,7 +1810,7 @@ mod tests {
                 },
             },
         );
-        let full = "running 42 tests\n".repeat(300); // ~5KB, was 4KB inline pre-strip
+        let full = "running 42 tests\n".repeat(300);
         fold_event_into_parts(
             &mut parts,
             &AgentEvent::ToolResult {
@@ -1758,6 +1821,10 @@ mod tests {
                     path: "/w/a.rs".into(),
                     old_text: Some("a\n".into()),
                     new_text: "b\n".into(),
+                    start_line: None,
+                    truncated: false,
+                    total_additions: None,
+                    total_deletions: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -1772,8 +1839,6 @@ mod tests {
                 diff_stats,
                 ..
             } => {
-                // One-liner chips: a non-command's output never enters the
-                // doc (journal-only); diff text neither — stats survive.
                 assert_eq!(output.as_deref(), None);
                 assert_eq!(*output_bytes, None);
                 assert!(diff.is_none(), "inline diff text must not enter the doc");
@@ -1798,7 +1863,6 @@ mod tests {
                 },
             },
         );
-        // Unresolved: no refs yet.
         apply_sidecar_refs("chat-9", &mut parts);
         assert!(matches!(
             &parts[0],
@@ -1818,6 +1882,10 @@ mod tests {
                     path: "/w/a".into(),
                     old_text: None,
                     new_text: "x\n".into(),
+                    start_line: None,
+                    truncated: false,
+                    total_additions: None,
+                    total_deletions: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -1825,16 +1893,13 @@ mod tests {
             },
         );
         apply_sidecar_refs("chat-9", &mut parts);
-        apply_sidecar_refs("chat-9", &mut parts); // idempotent
+        apply_sidecar_refs("chat-9", &mut parts);
         match &parts[0] {
             MessagePart::Tool {
                 output_ref,
                 diff_ref,
                 ..
             } => {
-                // One-liner fold: outputs never reach the doc, so there is
-                // no output content to key even after resolution; diff
-                // STATS exist, so the diff ref still stamps.
                 assert_eq!(output_ref.as_deref(), None);
                 assert_eq!(diff_ref.as_deref(), Some("chat-9/t1.diff"));
             }
@@ -1856,8 +1921,6 @@ mod tests {
                 },
             },
         );
-        // Tagged traffic marks the chip running — and ONLY that: the tail
-        // stays untouched (per-delta chip rewrites polluted the parent doc).
         fold_event_into_parts(
             &mut parts,
             &AgentEvent::Subagent {
@@ -1878,7 +1941,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // A tagged Done is terminal; later traffic must not regress it.
         fold_event_into_parts(
             &mut parts,
             &AgentEvent::Subagent {
@@ -1906,7 +1968,6 @@ mod tests {
             } => assert_eq!(*subagent_status, Some(SubagentStatus::Done)),
             other => panic!("{other:?}"),
         }
-        // A confirmed follow-up can reopen the same chip without user text.
         fold_event_into_parts(
             &mut parts,
             &AgentEvent::Subagent {
@@ -1924,15 +1985,11 @@ mod tests {
                 ..
             }
         ));
-        // Content never leaked into the parent parts.
         assert_eq!(parts.len(), 1);
     }
 
     #[test]
     fn subagent_events_never_decorate_a_non_spawn_chip() {
-        // Mis-keyed tagged traffic (claude's background shells settled
-        // through the subagent subtype, 2026-08-20) must not stamp lifecycle
-        // onto an ordinary tool chip — the genus gate is the CALL.
         use zeron_proto::DoneStatus;
         let mut parts = Vec::new();
         fold_event_into_parts(
@@ -1995,5 +2052,247 @@ mod tests {
         .unwrap();
         assert_eq!(payload.part_id, "t");
         assert_eq!(payload.output.as_deref(), Some("full output"));
+    }
+
+    #[test]
+    fn a_delegating_call_keeps_who_and_never_what() {
+        let call = ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "create_chats".into(),
+            input: Some(serde_json::json!({ "requests": [
+                { "title": "Audit", "harness": "codex", "prompt": "the secret plan", "cwd": "/home/me" },
+                { "prompt": "only words" },
+            ] })),
+        };
+        let kept = sanitize_tool_call(&call);
+        assert_eq!(sanitize_tool_call(&kept), kept, "idempotent");
+        let json = serde_json::to_string(&kept).unwrap();
+        assert!(json.contains("Audit") && json.contains("codex"), "{json}");
+        assert!(!json.contains("secret") && !json.contains("only words") && !json.contains("/home/me"), "{json}");
+        let sent = sanitize_tool_call(&ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "send_message".into(),
+            input: Some(serde_json::json!({ "chat": "Audit", "text": "the secret plan" })),
+        });
+        let json = serde_json::to_string(&sent).unwrap();
+        assert!(json.contains("Audit") && !json.contains("secret"), "{json}");
+
+        let mut parts = Vec::new();
+        fold_event_into_parts(&mut parts, &AgentEvent::ToolCall { id: "t".into(), call });
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolResult {
+                id: "t".into(),
+                is_error: false,
+                output: Some(
+                    serde_json::json!({ "results": [
+                        { "index": 0, "isError": false, "result": { "chatId": "c1", "taskId": "x" } },
+                        { "index": 1, "isError": true, "error": "no" },
+                    ] })
+                    .to_string(),
+                ),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: None,
+            },
+        );
+        let MessagePart::Tool { chats, output, .. } = &parts[0] else { panic!("{parts:?}") };
+        assert_eq!(chats, &["c1", ""]);
+        assert!(output.is_none());
+    }
+
+    #[test]
+    fn handed_chats_land_on_their_requests() {
+        let call = |tool: &str, input| ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: tool.into(),
+            input: Some(input),
+        };
+        let mut parts = Vec::new();
+        for (id, call) in [
+            ("one", call("create_chat", serde_json::json!({ "title": "Lone", "prompt": "p" }))),
+            ("two", call("create_chats", serde_json::json!({ "requests": [{ "title": "A" }, { "title": "B" }] }))),
+            ("say", call("send_message", serde_json::json!({ "chat": "A", "text": "t" }))),
+        ] {
+            fold_event_into_parts(&mut parts, &AgentEvent::ToolCall { id: id.into(), call });
+        }
+        for (index, chat, title) in [(1, "cb", "B"), (0, "ca", "A"), (0, "cl", "Lone")] {
+            fold_event_into_parts(
+                &mut parts,
+                &AgentEvent::Handed { index, chat_id: chat.into(), title: Some(title.into()), message: false },
+            );
+        }
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::Handed { index: 0, chat_id: "ca".into(), title: None, message: true },
+        );
+        let chats: Vec<_> = parts
+            .iter()
+            .map(|p| match p {
+                MessagePart::Tool { chats, .. } => chats.clone(),
+                _ => panic!("{p:?}"),
+            })
+            .collect();
+        assert_eq!(chats, [vec!["cl".to_owned()], vec!["ca".to_owned(), "cb".to_owned()], vec!["ca".to_owned()]]);
+    }
+
+    #[test]
+    fn cli_calls_preserve_commands_and_outputs_while_normalizing_delegation_and_display_tools() {
+        let cli_create = ToolCall::Exec {
+            command: r#"zeron tool call create_chat '{"title":"Audit","harness":"codex","prompt":"confidential roadmap details"}'"#.into(),
+        };
+        let clean_cli = sanitize_tool_call(&cli_create);
+        assert_eq!(sanitize_tool_call(&clean_cli), clean_cli, "idempotent");
+        let serialized = serde_json::to_string(&clean_cli).unwrap();
+        assert!(serialized.contains("Audit") && serialized.contains("codex"), "{serialized}");
+        assert!(!serialized.contains("confidential"), "{serialized}");
+        assert!(zeron_proto::delegation::delegating(&clean_cli).is_some());
+
+        let cli_show = ToolCall::Exec {
+            command: r#"zeron tool call show_visual '{"title":"Chart","script":"return ui.text{\"hi\"}"}'"#.into(),
+        };
+        assert_eq!(
+            sanitize_tool_call(&cli_show),
+            ToolCall::Mcp {
+                server: "zeron".into(),
+                tool: "show_visual".into(),
+                input: None,
+            }
+        );
+
+        let cli_mcp = ToolCall::Exec {
+            command: r#"zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
+        };
+        let clean_mcp = sanitize_tool_call(&cli_mcp);
+        assert_eq!(clean_mcp, cli_mcp);
+        assert!(!serde_json::to_string(&clean_mcp).unwrap().contains("[redacted]"));
+
+        let mut parts = Vec::new();
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolCall {
+                id: "cli1".into(),
+                call: cli_create,
+            },
+        );
+        fold_event_into_parts(
+            &mut parts,
+            &AgentEvent::ToolResult {
+                id: "cli1".into(),
+                is_error: false,
+                output: Some(r#"{"chatId":"child-99","secretBody":"private data"}"#.into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        let MessagePart::Tool {
+            output,
+            exit_code,
+            chats,
+            ..
+        } = &parts[0]
+        else {
+            panic!("expected tool part");
+        };
+        assert!(output.is_none(), "delegation tool output tail stays suppressed");
+        assert!(exit_code.is_none(), "delegation tool exit code stays suppressed");
+        assert_eq!(chats, &["child-99"]);
+
+        let bridge = ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "zeron_call".into(),
+            input: Some(serde_json::json!({
+                "kind": "zeron",
+                "tool": "create_chat",
+                "arguments": {
+                    "title": "Fix PR",
+                    "harness": "codex",
+                    "prompt": "super secret private instructions"
+                }
+            })),
+        };
+        let first = sanitize_tool_call(&bridge);
+        let second = sanitize_tool_call(&first);
+        assert_eq!(first, second, "compact bridge sanitization must be idempotent");
+        let json = serde_json::to_string(&first).unwrap();
+        assert!(json.contains("create_chat") && json.contains("Fix PR"), "{json}");
+        assert!(!json.contains("super secret"), "{json}");
+        let mut bridge_parts = Vec::new();
+        fold_event_into_parts(
+            &mut bridge_parts,
+            &AgentEvent::ToolCall {
+                id: "b1".into(),
+                call: first,
+            },
+        );
+        fold_event_into_parts(
+            &mut bridge_parts,
+            &AgentEvent::Handed {
+                index: 0,
+                chat_id: "c-handed".into(),
+                title: Some("Fix PR".into()),
+                message: false,
+            },
+        );
+        let MessagePart::Tool { chats, .. } = &bridge_parts[0] else {
+            panic!("expected tool part");
+        };
+        assert_eq!(chats, &["c-handed"]);
+
+        let compound = ToolCall::Exec {
+            command: r#"echo hi && zeron mcp call linear list_issues '{"team":"ENG"}'"#.into(),
+        };
+        let clean_compound = sanitize_tool_call(&compound);
+        assert_eq!(clean_compound, compound);
+
+        // Wrapped delegation commands normalize to a delegation MCP call without leaking
+        // the child prompt/message body or showing "[redacted]".
+        let wrapped_delegate = ToolCall::Exec {
+            command: r#"bash -c 'zeron tool call send_message "{\"chat\":\"c1\",\"message\":\"TOP_SECRET_BODY\"}"'"#
+                .into(),
+        };
+        let clean_wrapped = sanitize_tool_call(&wrapped_delegate);
+        let wrapped_json = serde_json::to_string(&clean_wrapped).unwrap();
+        assert!(!wrapped_json.contains("TOP_SECRET_BODY"), "{wrapped_json}");
+        assert!(!wrapped_json.contains("[redacted]"), "{wrapped_json}");
+        assert!(wrapped_json.contains("send_message"), "{wrapped_json}");
+
+        let mut live = Vec::new();
+        fold_event_into_parts(
+            &mut live,
+            &AgentEvent::ToolCall {
+                id: "cli2".into(),
+                call: cli_mcp,
+            },
+        );
+        fold_event_into_parts(
+            &mut live,
+            &AgentEvent::ToolResult {
+                id: "cli2".into(),
+                is_error: false,
+                output: Some("ENG-101 Fix tool output\nAuthorization: Bearer sk-secret-123456\n".into()),
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: Some(0),
+            },
+        );
+        let MessagePart::Tool {
+            output,
+            output_bytes,
+            exit_code,
+            ..
+        } = &live[0]
+        else {
+            panic!("expected tool part");
+        };
+        let text = output.as_deref().expect("CLI tool keeps output tail");
+        assert!(text.contains("ENG-101 Fix tool output"), "{text}");
+        assert!(!text.contains("sk-secret-123456"), "real secrets in CLI output stay redacted: {text}");
+        assert!(output_bytes.is_some());
+        assert_eq!(*exit_code, Some(0));
     }
 }

@@ -1,4 +1,3 @@
-//! Desktop-only bounded audio. PCM is ephemeral; no logs, files or network I/O.
 #[cfg(feature = "aec")]
 pub mod aec;
 pub mod dsp;

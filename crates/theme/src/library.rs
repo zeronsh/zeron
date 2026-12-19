@@ -34,7 +34,6 @@ pub enum CustomThemeSource {
     LinkedPackage {
         path: PathBuf,
     },
-    /// A native resolved-family file created by Zeron for direct editing.
     EditableFile {
         path: PathBuf,
     },
@@ -227,9 +226,6 @@ impl CustomThemeLibrary {
         Ok(entry_id)
     }
 
-    /// A family made here (a theme an agent or the person wrote as palettes,
-    /// `catalog::create`) added as an entry of its own: its id, made unique
-    /// as an import's is, checked as one is.
     pub fn install_made(&mut self, mut family: ThemeFamily) -> Result<String> {
         if family.variants.is_empty() {
             bail!("a theme needs at least one variant");
@@ -257,9 +253,6 @@ impl CustomThemeLibrary {
         Ok(entry_id)
     }
 
-    /// Reload a linked source. The existing compiled family is only replaced
-    /// after a complete successful compile, preserving the last known good
-    /// version on any source error.
     pub fn reload(&mut self, id: &str) -> Result<()> {
         let entry = self
             .entries
@@ -408,9 +401,6 @@ impl CustomThemeLibrary {
         Ok(new_id)
     }
 
-    /// Duplicate a compiled family into a native, user-editable file. Reveal
-    /// opens that file in the system file manager; Reload validates it and
-    /// preserves the last known good family if an edit is invalid.
     pub fn duplicate_as_editable(&mut self, id: &str, data_dir: &Path) -> Result<String> {
         let original = self
             .entries
@@ -509,10 +499,6 @@ fn read_library_file(path: &Path) -> io::Result<String> {
     fs::read_to_string(path)
 }
 
-/// Replace `path` without relying on rename-over-existing semantics (which
-/// Windows does not provide). The backup also lets startup recover if the
-/// process stops between the two renames. Symlinks are not followed here: the
-/// managed data-dir path itself is replaced.
 fn replace_file_recoverably(path: &Path, contents: &[u8]) -> Result<()> {
     let temporary = path.with_extension("json.tmp");
     let backup = backup_path(path);
@@ -545,9 +531,6 @@ fn replace_file_recoverably(path: &Path, contents: &[u8]) -> Result<()> {
             )),
         };
     }
-    // The committed primary is authoritative. A stale backup is harmless and
-    // will be cleared before the next save; cleanup failure must not make the
-    // caller believe an already-committed replacement failed.
     let _ = fs::remove_file(&backup);
     Ok(())
 }

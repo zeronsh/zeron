@@ -1,18 +1,3 @@
-//! Two-device e2e smoke driver (`scripts/e2e-smoke.sh` runs it).
-//!
-//! Connects to two running headless engines over their localhost IPC ports and proves
-//! the cross-device command plane end to end against a real edge:
-//!
-//! 1. `LocalDevice` on both — distinct device ids;
-//! 2. `Mutate createChat` on A (A hosts the chat, mock harness config);
-//! 3. waits until the chat row syncs A → edge → B (`WatchChats` on B);
-//! 4. `QueueCommand` a Run on **B** — the doc path: B commits the command into its
-//!    replica, nudges A's device room, A's host executor drains and runs it;
-//! 5. waits on **B** until the assistant entry lands `complete` with the mock
-//!    transcript (A → edge → B), and the session-status row round-trips.
-//!
-//! Prints `PASS`/`FAIL` lines; exits nonzero on failure.
-
 use std::time::{Duration, Instant};
 
 use zeron_rpc::{RpcClient, connect_ipc, methods};
@@ -43,12 +28,6 @@ async fn device_id(client: &RpcClient, label: &str) -> String {
     }
 }
 
-/// Subscribe to a watch-stream and poll items until `predicate` returns `Some`.
-///
-/// Stream end is NOT a failure: the engine ends watch streams deliberately at
-/// lifecycle boundaries (the chat2 cutover drops the s2 handle so watchers
-/// converge onto the new room), and the client contract — the UI does exactly
-/// this — is to resubscribe. The step deadline still bounds the whole wait.
 async fn wait_stream<T>(
     client: &RpcClient,
     method: &str,
@@ -83,7 +62,6 @@ async fn wait_stream<T>(
                     }
                 }
                 Ok(None) => {
-                    // Lifecycle boundary (e.g. chat2 cutover): resubscribe.
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     continue 'resubscribe;
                 }
@@ -105,7 +83,6 @@ fn apply_transcript_item(
     zeron_doc::apply_transcript_frame(current, frame).map_err(|err| err.to_string())
 }
 
-/// The chat's row on `client` reaching `generation`.
 async fn wait_for_generation(client: &RpcClient, chat_id: &str, generation: u64, label: &str) {
     wait_stream(client, methods::WATCH_CHATS, serde_json::json!({}), label, |item| {
         item.as_array()?.iter().find(|chat| {
@@ -142,7 +119,6 @@ async fn queue_run(client: &RpcClient, chat_id: &str, prompt: &str) {
         .unwrap_or_else(|err| fail(&format!("QueueCommand: {err}")));
 }
 
-/// `client`'s transcript reaching `count` finished assistant entries.
 async fn wait_for_replies(client: &RpcClient, chat_id: &str, count: usize, label: &str) {
     let mut transcript = Vec::new();
     wait_stream(
@@ -177,10 +153,6 @@ fn room_stats(chat_id: &str) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|err| fail(&format!("stats: {err}")))
 }
 
-/// Relay layer on in both engines (docs/design/relay-layer.md): the chat moves to
-/// generation 3, a turn stores nothing, and, with `ZERON_E2E_RESTART_B` set, device B
-/// coming back on a build without the layer gets everything it missed: the chat stays
-/// on 3 and the host stores for B only while it's here.
 async fn relay_layer(
     a: &RpcClient,
     b: &RpcClient,
@@ -190,7 +162,6 @@ async fn relay_layer(
 ) {
     wait_for_generation(b, chat_id, 3, "chat on generation 3").await;
     pass("host moved the chat to generation 3; B sees it");
-    // Long enough for both engines' next refresh to act on it.
     tokio::time::sleep(Duration::from_secs(12)).await;
 
     let before = room_stats(chat_id);
@@ -252,7 +223,6 @@ async fn relay_layer(
     }
     pass("the host stored for the old client while it was here");
 
-    // It leaves: once its hold is over, turns store nothing again.
     drop(old_b);
     let stop = std::process::Command::new("bash").arg(&restart).arg("stop").status();
     if !stop.is_ok_and(|status| status.success()) {
@@ -274,7 +244,6 @@ async fn relay_layer(
     pass("the old client left, and turns store nothing again");
 }
 
-/// Text a snapshot can't compress much: its size is what it says.
 fn incompressible(len: usize) -> String {
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     (0..len)
@@ -285,7 +254,6 @@ fn incompressible(len: usize) -> String {
         .collect()
 }
 
-/// The chat's row on `client`, by id.
 async fn chat_generation(client: &RpcClient, chat_id: &str) -> Option<u64> {
     wait_stream(client, methods::WATCH_CHATS, serde_json::json!({}), "chat list", |item| {
         let chat = item
@@ -314,9 +282,6 @@ async fn create_chat(client: &RpcClient, space_id: &str) -> String {
     chat_id
 }
 
-/// A chat too big to relay never moves to generation 3: not after its first save,
-/// and not when its host restarts and reopens it, before any save. The engines run
-/// with a 64 KiB relay limit, so a 100 KB message makes a whale.
 async fn whale_chat(a: &RpcClient, b: &RpcClient, space_id: &str, a_port: u16, a_dir: Option<&std::path::Path>) {
     let chat_id = create_chat(a, space_id).await;
     queue_run(a, &chat_id, &incompressible(100_000)).await;
@@ -341,7 +306,6 @@ async fn whale_chat(a: &RpcClient, b: &RpcClient, space_id: &str, a_port: u16, a
             Err(err) => fail(&format!("reconnecting to A: {err}")),
         }
     };
-    // Reopened, with nothing new to save: its size is known only from the load.
     wait_for_replies(&a, &chat_id, 1, "whale on A after its restart").await;
     tokio::time::sleep(Duration::from_secs(14)).await;
     if chat_generation(&a, &chat_id).await != Some(2) {
@@ -350,9 +314,6 @@ async fn whale_chat(a: &RpcClient, b: &RpcClient, space_id: &str, a_port: u16, a
     pass("reopened, it still stays on stored rows");
 }
 
-/// A message too big for a stored row is rejected, and reaches the other device
-/// through the host's checkpoint. The turns after it depend on it: the other
-/// device must take them in, not wait on history it can't get.
 async fn rejected_push(a: &RpcClient, b: &RpcClient, space_id: &str) {
     let chat_id = create_chat(a, space_id).await;
     queue_run(a, &chat_id, "before").await;
@@ -394,7 +355,6 @@ async fn main() {
         .parse()
         .expect("B port");
 
-    // Each engine publishes its IPC bearer at `{data_dir}/ipc-token`.
     let a_dir = args.next().map(std::path::PathBuf::from);
     let b_dir = args.next().map(std::path::PathBuf::from);
 
@@ -405,7 +365,6 @@ async fn main() {
         .await
         .unwrap_or_else(|err| fail(&format!("connect device B ipc :{b_port}: {err}")));
 
-    // 1. Distinct identities.
     let a_dev = device_id(&a, "A").await;
     let b_dev = device_id(&b, "B").await;
     if a_dev == b_dev {
@@ -413,8 +372,6 @@ async fn main() {
     }
     pass(&format!("devices distinct (A={a_dev} B={b_dev})"));
 
-    // 2. Create a space + chat on A, hosted by A, with the mock harness (the
-    //    space fixes device + cwd — the chat row derives both from it).
     let space_id = uuid::Uuid::new_v4().to_string();
     a.call(
         methods::MUTATE,
@@ -446,7 +403,6 @@ async fn main() {
     .unwrap_or_else(|err| fail(&format!("createChat on A: {err}")));
     pass(&format!("space + chat created on A ({chat_id})"));
 
-    // 2b. Space row syncs A → edge → B (WatchSpaces).
     let space_device = wait_stream(
         &b,
         methods::WATCH_SPACES,
@@ -467,7 +423,6 @@ async fn main() {
     }
     pass("space row synced A -> edge -> B (owner = A)");
 
-    // 3. Workspace sync A → edge → B: the chat row appears in B's WatchChats.
     let hosted_by = wait_stream(
         &b,
         methods::WATCH_CHATS,
@@ -488,8 +443,6 @@ async fn main() {
     }
     pass("chat row synced A -> edge -> B (host = A)");
 
-    // 4. Queue the run from B THROUGH THE DOC (no targetDeviceId): B commits the
-    //    command into its replica; the nudge + room sync hand it to A's executor.
     let message_id = uuid::Uuid::new_v4().to_string();
     b.call(
         methods::QUEUE_COMMAND,
@@ -514,10 +467,6 @@ async fn main() {
     .unwrap_or_else(|err| fail(&format!("QueueCommand on B: {err}")));
     pass("run command queued on B via the doc command queue");
 
-    // 5a. Assistant entry executed by A arrives back on B, complete, with the
-    // mock text. WatchDocMessages speaks the framed protocol: a full `reset`
-    // list on attach, then `upsert`/`append` deltas. Materialize every frame
-    // through the shared parser so candidates persist across incremental frames.
     let mut transcript = Vec::new();
     let (by_device, text) = wait_stream(
         &b,
@@ -550,7 +499,6 @@ async fn main() {
     }
     pass("assistant entry (host-executed, status=complete) synced back to B");
 
-    // 5b. Session-status row round-trips: B sees A's session for this chat go idle.
     wait_stream(
         &b,
         methods::WATCH_SESSIONS,

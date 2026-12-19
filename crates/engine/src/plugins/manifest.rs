@@ -1,16 +1,9 @@
-//! `zeron-plugin.json`: parsing and validation (contract "Manifest").
-//!
-//! The raw JSON [`serde_json::Value`] is kept beside the typed view: the
-//! signature and the content hash cover the manifest exactly as written
-//! (unknown fields included), and a re-sign rewrites it with its key order.
-
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
 pub const MANIFEST_FILE: &str = "zeron-plugin.json";
 
-/// Every permission a manifest may ask for.
 pub const KNOWN_PERMISSIONS: &[&str] = &[
     "ui.add",
     "ui.change",
@@ -28,44 +21,31 @@ pub const KNOWN_PERMISSIONS: &[&str] = &[
     "notifications",
     "navigate",
     "compose",
-    // Reading the composer's draft, and taking it and putting it back
-    // (`zeron.draft`, `take_draft`, `put_draft`).
     "draft",
     "network",
     "clipboard",
     "files",
     "web",
     "windows",
-    // Drawing 3D scenes (`ui.scene3d`), the zgx grant `scene3d`.
     "scene3d",
     "tools",
     "devices",
     "native",
-    // Running the programs its manifest names (`commands`), as you.
     "commands",
-    // A headless half (`"service": "service.luau"`) the engine runs on
-    // each device that allowed it, called by its windows and agents from
-    // this device or another (plugins/service).
     "service",
-    // The agents' accounts, usage and models (plugins/agents): reading
-    // them, and the two controls (switching an account, setting a model).
     "usage.read",
     "accounts.read",
     "accounts.switch",
     "accounts.pin",
     "models.read",
     "models.set",
-    // Sending messages in your chats, starting chats and answering their
-    // questions, as you would from the composer (plugins/agents).
     "messages.send",
 ];
 
-/// Ids the app keeps for itself.
 pub const RESERVED_IDS: &[&str] = &["templates", "zeron", "app"];
 
 pub const RESERVED_ID_ERROR: &str = "Zeron already uses that name";
 
-/// `^[a-z0-9][a-z0-9-]{1,39}$`, and not one of [`RESERVED_IDS`].
 pub fn check_id(id: &str) -> Result<(), String> {
     let bytes = id.as_bytes();
     let valid = (2..=40).contains(&bytes.len())
@@ -84,14 +64,10 @@ pub fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A program a manifest may name to run (`commands`): its name alone, as
-/// it's found on the PATH, never a path (`gh`, `git`, `node`, `python3`).
 pub fn valid_command(name: &str) -> bool {
     zeron_plugin_guard::commands::valid_name(name)
 }
 
-/// A service's file: a relative `.luau` path inside the plugin, without
-/// `..` or dot folders (`service.luau`, `service/main.luau`).
 pub fn valid_service_path(path: &str) -> bool {
     path.ends_with(".luau")
         && !path.starts_with('/')
@@ -101,13 +77,6 @@ pub fn valid_service_path(path: &str) -> bool {
             .all(|part| !part.is_empty() && !part.starts_with('.'))
 }
 
-/// What's wrong with a `ui.change` entry, if anything. An entry names an
-/// element of Zeron's by selector, as zgx matches plugin targets: `#id`,
-/// `.class`, `hook:name`, `role:name`, `"name"` or a bare id, with `>>`
-/// between ancestors. It never names a module (`@app/…`: zgx would let
-/// the plugin run as the app), everything (`*`), a node's number, row or
-/// nth match, or Zeron's plugin placeholders (`.plugin-…`, each plugin's
-/// own through "panel.tabs" and "pages.add" alone).
 pub fn change_target_problem(target: &str) -> Option<String> {
     let refuse = |why: &str| Some(format!("It can't change \"{target}\": {why}"));
     if target.len() > 200 || target.chars().any(char::is_control) {
@@ -129,8 +98,6 @@ pub fn change_target_problem(target: &str) -> Option<String> {
                 rest = after[end + 1..].trim_start();
                 continue;
             }
-            // As zgx reads a part: a class ends at the next `.`, the rest
-            // at whitespace (or a `[`, refused below).
             let (class, prefix) = match rest {
                 r if r.starts_with('.') => (true, 1),
                 r if r.starts_with('#') => (false, 1),
@@ -153,7 +120,6 @@ pub fn change_target_problem(target: &str) -> Option<String> {
     None
 }
 
-/// `^[a-z][a-z0-9_]{0,40}$`, without `__`.
 pub fn valid_tool_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=41).contains(&bytes.len())
@@ -161,9 +127,6 @@ pub fn valid_tool_name(name: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
-        // (`__` is the plugin's and the tool's divide in `<plugin>__<tool>`:
-        // with none in a tool's name, and a tool's starting with a letter,
-        // each agent-facing name has one plugin and one tool. R29.)
         && !name.contains("__")
 }
 
@@ -187,7 +150,6 @@ pub struct McpSpec {
     pub env: BTreeMap<String, String>,
 }
 
-/// The manifest's `signature` block, as written (not yet checked).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignatureSpec {
     pub key: String,
@@ -195,11 +157,8 @@ pub struct SignatureSpec {
     pub sig: String,
 }
 
-/// A parsed manifest. Fields that fail validation are reported by
-/// [`Manifest::problem`]; parsing itself only fails on unreadable JSON.
 #[derive(Debug, Clone)]
 pub struct Manifest {
-    /// The whole file, as read.
     pub raw: serde_json::Value,
     pub id: String,
     pub name: String,
@@ -211,17 +170,10 @@ pub struct Manifest {
     pub ui: UiSpec,
     pub tools: Vec<ToolSpec>,
     pub mcp: Option<McpSpec>,
-    /// The programs it runs (`"commands": ["gh"]`, with the permission).
     pub commands: Vec<String>,
-    /// Its service's file (`"service": "service.luau"`, with the permission).
     pub service: Option<String>,
-    /// The hosts its requests may reach (`"network": { "hosts": […] }`,
-    /// with the permission): none named, any public host; named, those
-    /// alone, a private one (`localhost:8080`) only so (plugin-guard's `net`).
     pub network_hosts: Vec<String>,
-    /// `None` when absent; `Some(Err)` when present but malformed.
     pub signature: Option<Result<SignatureSpec, ()>>,
-    /// The first thing wrong with it, in plain words.
     problem: Option<String>,
 }
 
@@ -263,7 +215,6 @@ fn parse_signature(value: &serde_json::Value) -> Result<SignatureSpec, ()> {
 }
 
 impl Manifest {
-    /// Parse `zeron-plugin.json`'s bytes. `Err` = not a JSON object.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let raw: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|_| "Its zeron-plugin.json isn't valid JSON".to_string())?;
@@ -435,7 +386,6 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// The contract's "a manifest is broken when" list.
     fn rules(&self) -> Option<String> {
         if let Some(unknown) = self
             .permissions
@@ -516,12 +466,10 @@ impl Manifest {
         None
     }
 
-    /// The first thing wrong with it, in plain words.
     pub fn problem(&self) -> Option<&str> {
         self.problem.as_deref()
     }
 
-    /// The manifest without its `signature`: what the content hash covers.
     pub fn unsigned_value(&self) -> serde_json::Value {
         let mut value = self.raw.clone();
         if let Some(object) = value.as_object_mut() {
@@ -575,8 +523,6 @@ mod tests {
         manifest
     }
 
-    /// R1: a "ui.change" entry naming a module (`@app/…`) would be a zgx
-    /// module override, the plugin running as the app.
     #[test]
     fn plugins_manifest_change_names_elements_never_modules() {
         let change = |target: &str| {
@@ -675,8 +621,6 @@ mod tests {
         assert!(valid_tool_name("count_words"));
         assert!(!valid_tool_name("_x"));
         assert!(!valid_tool_name(&format!("a{}", "b".repeat(41))));
-        // R29: `<plugin>__<tool>` names one plugin's one tool. Before, plugin
-        // `a--b`'s tool `c` and plugin `a`'s tool `b__c` were both `a__b__c`.
         assert!(!valid_tool_name("b__c"));
         assert_ne!(crate::plugins::mcp_name("a--b", "c"), crate::plugins::mcp_name("a", "b_c"));
     }

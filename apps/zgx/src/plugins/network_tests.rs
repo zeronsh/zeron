@@ -1,9 +1,3 @@
-//! R15: what a plugin's requests from the window reach, through zgx's own
-//! transport against a server on this machine. Each URL here is asked as a
-//! plugin's `ui.fetch` would, so the transport's reading of the URL and the
-//! rule's are the ones that ship. (`ui.socket`: this app has no connector, so
-//! a plugin's has nothing to connect through; zgx's own tests hold the hook.)
-
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener};
 use std::sync::Arc;
@@ -14,9 +8,6 @@ use zgx_script::{Capability, FetchPolicy, Plugin, ScriptHost, Url};
 
 use super::network::Network;
 
-/// A server on this machine: `/hop` redirects to `location`, the rest is 200
-/// with the Host header it was sent. How many requests reached it, and the
-/// path each asked for.
 struct Server {
     port: u16,
     hits: Arc<AtomicUsize>,
@@ -54,7 +45,6 @@ fn serve(location: &str) -> Server {
     Server { port, hits, asked: asked_paths }
 }
 
-/// `ui.fetch(url, opts)`, its answer in the text `out`.
 fn fetching(url: &str, opts: &str) -> String {
     format!(
         r#"
@@ -68,7 +58,6 @@ local shown = ui.text {{ id = "out", function() return out:get() end }}
     )
 }
 
-/// `code` as the plugin `plug`'s, naming `hosts` in its manifest.
 fn as_plugin(code: &str, hosts: &[&str]) -> TestApp {
     let dir = std::env::temp_dir().join(format!("zgx-plugin-network-{}-{:?}", std::process::id(), std::thread::current().id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -91,7 +80,6 @@ fn answered(app: &mut TestApp) -> String {
     app.text("out")
 }
 
-/// What a plugin naming `hosts` hears asking `url`.
 fn asked(url: &str, hosts: &[&str]) -> String {
     answered(&mut as_plugin(&fetching(url, "{}"), hosts))
 }
@@ -100,9 +88,6 @@ fn hits(server: &Server) -> usize {
     server.hits.load(Ordering::SeqCst)
 }
 
-/// An open plugin (its manifest names no host) reaches this device by no
-/// address and no spelling of one, nor instance metadata, nor no address at
-/// all, and the refusal says which host to add where one can be.
 #[test]
 fn an_open_plugin_reaches_neither_this_device_nor_metadata() {
     let server = serve("");
@@ -129,8 +114,6 @@ fn an_open_plugin_reaches_neither_this_device_nor_metadata() {
     assert!(out.contains("no plugin may reach"), "{out}");
 }
 
-/// Named `localhost:<port>`: that host and port, nothing else, and the
-/// refusal names what to add. Named without a port: any port on that host.
 #[test]
 fn a_named_host_is_reached_at_the_port_it_names() {
     let server = serve("");
@@ -144,24 +127,17 @@ fn a_named_host_is_reached_at_the_port_it_names() {
     assert!(out.contains(&format!("\"localhost:{}\"", other.port)), "the refusal doesn't say what to add: {out}");
     assert_eq!(hits(&other), 0);
 
-    // The same device by another name is another host.
     let out = asked(&format!("http://127.0.0.1:{}/", server.port), &[&named]);
     assert!(out.starts_with("failed"), "{out}");
     assert_eq!(hits(&server), 1);
 
-    // No port named: a dev server may move.
     assert_eq!(asked(&format!("http://localhost:{}/", other.port), &["localhost"]), "ok 200");
     assert_eq!(hits(&other), 1);
 
-    // Metadata stays out, named or not.
     let out = asked("http://169.254.169.254/", &["169.254.169.254"]);
     assert!(out.contains("no plugin may reach"), "{out}");
 }
 
-/// A redirect is asked of as the first URL is: from a host it may reach to a
-/// host it may not, the second is never connected to. (The first here is a
-/// server named in the manifest: a test has no public server to start from.
-/// Below, the rule's own answers for a public first hop.)
 #[test]
 fn a_redirect_to_this_device_is_never_followed() {
     let target = serve("");
@@ -172,8 +148,6 @@ fn a_redirect_to_this_device_is_never_followed() {
     assert_eq!(hits(&first), 1);
     assert_eq!(hits(&target), 0, "the redirect was followed");
 
-    // An open plugin: the public first hop is allowed, and the local second
-    // is refused as it's about to connect, whichever way it's written.
     let open = Network::default();
     open.set([("plug".to_string(), Vec::new())]);
     let url = |host: &str, port| Url::new(format!("http://{host}/"), "http", host, port);
@@ -185,8 +159,6 @@ fn a_redirect_to_this_device_is_never_followed() {
     }
 }
 
-/// A name that resolves here is refused where it resolves: the URL's host
-/// reads as public, the address doesn't. (`::ffff:` is the same address.)
 #[test]
 fn a_name_resolving_here_is_refused_by_its_address() {
     let open = Network::default();
@@ -195,15 +167,12 @@ fn a_name_resolving_here_is_refused_by_its_address() {
         let address: IpAddr = address.parse().unwrap();
         assert!(open.address(Some("plug"), "app.example.com", address).is_err(), "{address}");
     }
-    // Through the transport: `localhost` is a name, and resolves here.
     let server = serve("");
     let out = asked(&format!("http://localhost:{}/", server.port), &[]);
     assert!(out.contains("this device or your network"), "{out}");
     assert_eq!(hits(&server), 0);
 }
 
-/// A plugin never sets Host, whatever it names; credentials go only to a host
-/// it names.
 #[test]
 fn a_plugin_s_headers_are_held_to_the_rule() {
     let server = serve("");
@@ -224,7 +193,6 @@ fn a_plugin_s_headers_are_held_to_the_rule() {
     assert!(open.header(Some("plug"), "example.com", "Accept").is_ok());
 }
 
-/// The app's own requests aren't held to any of this.
 #[test]
 fn the_app_s_own_requests_are_unchanged() {
     let server = serve("");
@@ -243,7 +211,6 @@ fn the_app_s_own_requests_are_unchanged() {
     assert!(policy.header(None, "127.0.0.1", "Authorization").is_ok());
 }
 
-/// A plugin's remote picture is its request too.
 #[test]
 fn a_plugin_s_picture_is_held_to_the_rule() {
     let server = serve("");
@@ -253,19 +220,13 @@ fn a_plugin_s_picture_is_held_to_the_rule() {
         app.frames(2);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    // (Its picture's path, not any connection: with the suite's other
-    // servers coming and going on this machine's ports, one may yet reach
-    // this port that isn't the plugin's.)
     let pictures = |server: &Server| server.asked.lock().unwrap().iter().filter(|p| p.as_str() == "/a.png").count();
     assert_eq!(pictures(&server), 0, "a plugin's picture reached this device");
-    // (Named, it goes: the wait above is long enough to have seen it.)
     let named = format!("127.0.0.1:{}", server.port);
     let mut app = as_plugin(&code, &[&named]);
     assert!(app.wait_until(|_| pictures(&server) > 0), "a picture it names never went");
 }
 
-/// A plugin not on the list (withdrawn while its request ran) reaches
-/// nothing, and a list the engine would refuse reaches nothing.
 #[test]
 fn what_isn_t_listed_reaches_nothing() {
     let network = Network::default();

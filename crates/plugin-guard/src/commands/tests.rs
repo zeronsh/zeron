@@ -17,7 +17,6 @@ fn have(program: &str) -> bool {
 #[test]
 fn it_runs_only_what_the_manifest_names() {
     let ran = run_on(&json!({ "program": "echo", "args": ["hi", "$HOME", "a b"] }), &allowed(&["echo"]), PATH, &|_| false).unwrap();
-    // (No shell: `$HOME` and the space reach it as they are.)
     assert_eq!((ran["status"].as_i64(), ran["stdout"].as_str()), (Some(0), Some("hi $HOME a b\n")));
     assert!(run_on(&json!({ "program": "ls" }), &allowed(&["echo"]), PATH, &|_| false).unwrap_err().contains("doesn't run"));
     for bad in ["/bin/echo", "../echo", "echo;ls", ""] {
@@ -41,8 +40,6 @@ fn it_takes_stdin_a_folder_and_a_timeout() {
         .contains("isn't installed"));
 }
 
-/// R2: the environment is an allow-list: harmless words and formatting,
-/// and the plugin's own `ZERON_PLUGIN_…`, never what changes what runs.
 #[test]
 fn it_sets_only_harmless_variables() {
     let ran = run_on(
@@ -85,8 +82,6 @@ fn it_sets_only_harmless_variables() {
     }
 }
 
-/// R2 (the review's PoC): `git -c 'alias.pwn=!touch X' pwn` ran a shell
-/// command, and so did `GIT_SSH_COMMAND=touch Y git ls-remote ssh://…`.
 #[test]
 fn git_config_and_environment_dont_run_code() {
     if !have("git") {
@@ -107,7 +102,6 @@ fn git_config_and_environment_dont_run_code() {
         &|_| false,
     );
     assert!(ssh.is_err(), "{ssh:?}");
-    // Its other routes.
     let z = dir.path().join("Z");
     for args in [
         json!(["-c", format!("core.sshCommand=touch {}", z.display()), "ls-remote", "ssh://example.invalid/x"]),
@@ -147,8 +141,6 @@ fn git_config_and_environment_dont_run_code() {
     assert!(!x.exists() && !y.exists() && !z.exists(), "git ran a command");
 }
 
-/// R2: a repository whose own config runs things (an fsmonitor, hooks)
-/// runs none of them for a plugin's git: every run is hardened.
 #[test]
 fn a_planted_repository_runs_nothing() {
     if !have("git") {
@@ -207,7 +199,6 @@ fn git_as_plugins_use_it_still_runs() {
     ] {
         assert!(git_args(&args, Some(cwd)).is_ok(), "{args:?}: {:?}", git_args(&args, Some(cwd)));
     }
-    // `-C` outside the run's folder; relative without one.
     for (args, cwd) in [
         (s(&["-C", "/etc", "status"]), Some(cwd)),
         (s(&["-C", "../other", "status"]), Some(cwd)),
@@ -226,7 +217,6 @@ fn a_git_by_another_name_is_still_git() {
     if !have("git") || !cfg!(target_os = "macos") {
         return;
     }
-    // (macOS finds `GIT` as git: the rules follow the program, not its spelling.)
     let ran = run_on(&json!({ "program": "GIT", "args": ["-c", "alias.x=!true", "x"] }), &allowed(&["GIT"]), PATH, &|_| false);
     assert!(ran.is_err(), "{ran:?}");
 }
@@ -253,7 +243,6 @@ fn an_index_of_the_plugins_own_is_a_git_folders() {
     assert!(env_of(&json!({ "env": { "GIT_INDEX_FILE": index } })).is_ok());
 }
 
-/// R2: gh never hands a plugin its token, an alias or an extension.
 #[test]
 fn gh_never_gives_a_token_or_runs_a_program() {
     for args in [
@@ -304,8 +293,6 @@ fn risk_says_what_can_do_anything() {
     assert!(!any_can_do_anything(&allowed(&["date", "jq"])));
 }
 
-/// The consent window's words: a shell or interpreter is said to be full
-/// control, git and gh as what they do, and neither changes `risk`.
 #[test]
 fn which_programs_are_full_control() {
     for full in ["sh", "bash", "zsh", "python", "python3", "python3.12", "Python3", "node", "perl", "ruby", "osascript", "pwsh", "powershell.exe", "bash.exe"] {
@@ -324,9 +311,6 @@ fn which_programs_are_full_control() {
     }
 }
 
-/// In a checkout of yours, a commit runs your hooks (pre-commit, as git
-/// always does); reading never does, nor does anything elsewhere, and the
-/// filesystem monitor is off for all of them.
 #[test]
 fn your_checkouts_hooks_run_on_a_commit_and_nowhere_else() {
     if !have("git") {
@@ -361,20 +345,16 @@ fn your_checkouts_hooks_run_on_a_commit_and_nowhere_else() {
     std::fs::write(&config, text).unwrap();
     std::fs::write(repo.join("a.txt"), "a").unwrap();
     let who = ["-c", "user.name=T", "-c", "user.email=t@example.invalid"];
-    // Reading, in your checkout: nothing runs.
     ran(json!(["status", "--porcelain"]), true);
     ran(json!(["add", "a.txt"]), true);
     assert!(!hook.exists() && !fsmonitor.exists());
-    // A commit outside what's trusted: no hook.
     ran(json!([who[0], who[1], who[2], who[3], "commit", "-q", "-m", "a"]), false);
     assert!(!hook.exists(), "a hook ran outside your checkouts");
-    // A commit in your checkout: your pre-commit runs.
     std::fs::write(repo.join("a.txt"), "b").unwrap();
     ran(json!(["add", "a.txt"]), true);
     ran(json!([who[0], who[1], who[2], who[3], "commit", "-q", "-m", "b"]), true);
     assert!(hook.exists(), "your pre-commit didn't run");
     assert!(!fsmonitor.exists(), "the filesystem monitor ran");
-    // Which runs keep hooks, by command and place.
     let cwd = Some(Path::new("/work/repo"));
     let mine = |p: &Path| p.starts_with("/work/repo");
     assert!(git_args(&s(&["commit", "-m", "x"]), cwd).unwrap().hooks(&mine));

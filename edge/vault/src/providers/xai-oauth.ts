@@ -1,20 +1,7 @@
-/**
- * Hermes' xAI sign-ins (`xai-oauth`): the record `hermes auth add xai-oauth`
- * writes under `providers["xai-oauth"]` — an xAI OAuth token set with the
- * API scopes Hermes asks for — refreshed here from upload on, so the vault
- * is the only refresher of its rotating refresh token.
- *
- * Refresh: `POST {token_endpoint}` (form: `grant_type=refresh_token`,
- * `client_id`, `refresh_token`), the endpoint pinned to an `https` `x.ai`
- * host (default `https://auth.x.ai/oauth2/token`). Hermes itself starts
- * refreshing an hour before a long-lived token's expiry, so grants are kept
- * at least two hours (or half the token's life) from it.
- */
 import { decodeJwtPayload } from "../jwt";
 import { expiryOf, httpsUrlOn, postTokenForm, refreshDueAhead } from "./oauth";
 import { HOUR_MS, isObject, nonEmptyString, type ParseResult, type ProviderAdapter, type RefreshContext, type RefreshOutcome } from "./types";
 
-/** Hermes' public xAI client (hermes_cli/auth_xai.py). */
 export const HERMES_XAI_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
 export const XAI_TOKEN_URL = "https://auth.x.ai/oauth2/token";
 const XAI_DOMAINS = ["x.ai"] as const;
@@ -27,9 +14,7 @@ export interface XaiOauthSecret {
   readonly tokenType?: string;
   readonly tokenEndpoint: string;
   readonly clientId: string;
-  /** Unix ms; 0 = unknown (refreshed at the first grant). */
   readonly expiresAt: number;
-  /** Unix ms of the last refresh; 0 = unknown (an upload). */
   readonly issuedAt: number;
 }
 

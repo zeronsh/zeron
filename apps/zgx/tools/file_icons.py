@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""File icons for the design system: Zeron's Symbols set (assets/
-file-icons, miguelsolorio/vscode-symbols, MIT) copied under ui/assets/
-icons/files/, each twice (as drawn for light, and with its darker accents
-lifted for dark, as Zeron's `dark_icon_svg` does), and the theme's lookup
-tables written as ui/ds/file_icons_map.luau. Run it again when Zeron's set
-changes:
-
-    python3 apps/zgx/tools/file_icons.py
-"""
 
 import json
 import os
@@ -22,7 +13,6 @@ MANIFEST = os.path.join(ROOT, "crates", "ui", "src", "file-icons.json")
 OUT_ASSETS = os.path.join(ZGX, "ui", "assets", "icons", "files")
 OUT_MAP = os.path.join(ZGX, "ui", "ds", "file_icons_map.luau")
 
-# Zeron's lift for dark (file_icons.rs `dark_icon_svg`).
 LIFT = [
     ("#64748B", "#CBD5E1"),
     ("#71717A", "#D4D4D8"),

@@ -1,26 +1,9 @@
-//! The fonts installed on this computer, for Settings → Appearance's font
-//! pickers (the shipping app's `crates/ui/src/typography.rs`,
-//! `register_fonts`): every family with a Latin `m` (script, symbol and
-//! emoji families can't set an interface's words), and whether every face
-//! of it is fixed width, which the code font's picker lists alone. Read on a
-//! thread of its own the first time it's asked for, then kept.
-//!
-//! ```text
-//! call  fonts.list   (none)   { { family, mono } }, by name; Geist and
-//!                             Geist Mono (the app's own) left out
-//! ```
-//!
-//! A family chosen is a theme token's name (`font.sans`, `font.mono`):
-//! zgx's text system loads the same system fonts and finds it by name.
-
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use zgx_script::{ScriptHost, Value};
 
-/// The families found, by name, each with whether it is fixed width.
 static FAMILIES: OnceLock<Vec<(String, bool)>> = OnceLock::new();
 
-/// The app's own families (`main.rs` `fonts()`), the pickers' defaults.
 const BUNDLED: [&str; 2] = ["Geist", "Geist Mono"];
 
 pub fn install(host: &ScriptHost) {
@@ -46,8 +29,6 @@ pub fn install(host: &ScriptHost) {
     });
 }
 
-/// `work` on a thread of its own, its answer awaited here (None only if it
-/// panicked), as settings.rs's.
 async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, mut rx) = zgx::task::latest();
     std::thread::spawn(move || {
@@ -56,9 +37,6 @@ async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
     rx.recv().await
 }
 
-/// The system's families (fontdb reads the directories zgx's text system
-/// does), sorted by name, but the app's own and hidden ones (a leading `.`,
-/// macOS's system UI faces).
 fn installed() -> Vec<(String, bool)> {
     let mut database = fontdb::Database::new();
     database.load_system_fonts();
@@ -73,8 +51,6 @@ fn installed() -> Vec<(String, bool)> {
             continue;
         };
         for (name, _) in &face.families {
-            // Choosing a family chooses all its faces: one proportional
-            // italic is enough to break a grid of cells.
             families
                 .entry(name.clone())
                 .and_modify(|all| *all &= fixed)
@@ -84,7 +60,6 @@ fn installed() -> Vec<(String, bool)> {
     listed(families)
 }
 
-/// The families a picker offers: none hidden, none of the app's own.
 fn listed(families: BTreeMap<String, bool>) -> Vec<(String, bool)> {
     families
         .into_iter()
@@ -92,14 +67,8 @@ fn listed(families: BTreeMap<String, bool>) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// How far apart the sampled advances may be and still count as one width:
-/// hinting leaves sub-unit differences in real monospaced faces, where a
-/// proportional face's differ by far more.
 const FIXED_WIDTH_TOLERANCE: f32 = 0.01;
 
-/// Whether every Latin cell of `font` is the same width, measured (a font's
-/// own "monospaced" flag is metadata it can get wrong), as the shipping
-/// app's `face_is_fixed_width`.
 fn is_fixed_width(font: &ttf_parser::Face) -> bool {
     let Some(advances) = ['i', 'm', 'W', '0']
         .iter()

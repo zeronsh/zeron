@@ -1,7 +1,3 @@
--- A repository's clones and worktrees, on any device, are one project in the sidebar,
--- named by the oldest; a new chat in it starts in the clone on this device; removing it
--- asks which devices to remove it from. On the shell in ui/shell_fixture.luau.
-
 local SIDE = "#shell-sidebar"
 local ORGANIZE = "screens/shell/sidebar.luau::shell_sidebar_organize"
 local CHOSEN = "screens/shell/sidebar.luau::shell_project_remove_chosen"

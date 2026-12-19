@@ -1,8 +1,3 @@
--- Slots a plugin replaces (plugins/swap), built five ways: bare; as a
--- `ui.presence` branch's root; as a child inside one; and the same two
--- inside a presence nested in another. Seen on zgx f6506b6e6, a slot that
--- is a presence branch's root is never replaced (nested or not); one a
--- child inside the branch is.
 local key = ui.state("key", "a")
 local inner = ui.state("inner", "x")
 

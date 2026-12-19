@@ -1,10 +1,3 @@
--- Long dropdowns, for tests/dropdown_long.test.luau and for measuring what
--- opening one and typing in its search cost: the composer's branch chip
--- over `test_long_n` branch-like refs (a repository's thousands), and a
--- plain Dropdown over as many items, some with a description, a hint or a
--- tag. Here, beside app.luau, as a mounted script loads modules from its
--- own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 local Dropdown = require("@ds/dropdown")
@@ -12,8 +5,6 @@ ds.setup()
 
 local n = ui.state("test_long_n", 2000)
 
--- A repository's refs: local branches, then remote ones, names as people
--- give them.
 local WHO = { "wing", "gael", "alex", "dependabot", "release", "fix", "feat", "zeron" }
 local WHAT = { "dropdown", "composer", "engine", "relay", "cloud", "sidebar", "transcript", "perf", "scroll", "billing" }
 local function refs(count: number): { Dropdown.Item }
@@ -36,7 +27,6 @@ local branches = ui.computed(function(): { Dropdown.Item }
 	return refs(n:get())
 end)
 
--- Every few a description (a taller row), a hint or a tag.
 local items = ui.computed(function(): { Dropdown.Item }
 	local out: { Dropdown.Item } = {}
 	for i = 1, n:get() do
@@ -65,7 +55,6 @@ return ui.column {
 		width = 280,
 		actions = { { label = "New item", icon = "plus", on_click = function() end } },
 	},
-	-- A few, no search (as the composer's access); and a Select's five.
 	ui.row {
 		gap = "$space.4",
 		ds.Dropdown {

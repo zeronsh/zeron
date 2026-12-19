@@ -1,5 +1,3 @@
-//! [`Client`] — the account-scoped root object.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -26,26 +24,15 @@ use crate::session::{HostCapabilities, OutgoingAttachment, RoomState, SessionCor
 use crate::workspace::{SearchHit, WorkspaceSnapshot, WorkspaceStore};
 use crate::{lock, now_ms, read, write};
 
-/// Attachment read cache budget.
 const ATTACHMENT_CACHE_BYTES: usize = 48 * 1024 * 1024;
-/// Time-driven re-derivation cadence (staleness, presence, send grace).
 const TICK: Duration = Duration::from_secs(1);
-/// Detached sessions kept warm (doc + room) before the least recently used
-/// is evicted. On-screen sessions, streaming ones and ones with unadopted
-/// sends are never evicted.
 pub const WARM_SESSION_CAP: usize = 6;
-/// Away from the foreground this long, a chat on screen redials on return.
 const SUSPENSION_CUTS_SOCKETS: std::time::Duration = std::time::Duration::from_secs(8);
-/// Sessions `preload_sessions` warms (front page order).
 pub const PRELOAD_CAP: usize = 4;
 
-/// Where a new session runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTarget {
-    /// In a project: host = the project's owning device, cwd = its folder
-    /// (or `cwd` override, e.g. a picked worktree).
     Project { space_id: String },
-    /// No project: runs in the chosen host's home folder (`~`).
     Projectless { device_id: String },
 }
 
@@ -53,9 +40,7 @@ pub enum SessionTarget {
 pub struct NewSession {
     pub target: SessionTarget,
     pub config: Option<ChatConfig>,
-    /// Branch to stamp from the first frame (picked ref).
     pub branch: Option<String>,
-    /// Checkout override (an existing worktree's path).
     pub cwd: Option<String>,
     pub title: Option<String>,
 }
@@ -78,32 +63,20 @@ pub(crate) struct ClientInner {
     connectivity_tracker: Mutex<ConnectivityTracker>,
     connectivity: RwLock<Connectivity>,
     path_online: AtomicBool,
-    /// The platform's path reports, None until its first: connects wait on it.
     path_report: tokio::sync::watch::Sender<Option<bool>>,
-    /// When this client was built, for how long a connect waits on that first report.
     started_at: tokio::time::Instant,
     foreground: AtomicBool,
     synced: AtomicBool,
     pub(crate) harness_catalogs: Mutex<HashMap<String, Vec<HarnessInfo>>>,
-    /// GitHub repositories Cloud reaches, as last read (lowercased
-    /// `owner/name`): starting a Cloud session needs one, and reading it
-    /// again would hold the new chat up.
     pub(crate) cloud_repos: Mutex<HashMap<String, crate::cloud::CloudRepoRef>>,
-    /// What Cloud machines say they are doing (updating), read while a send
-    /// waits on one ([`crate::cloud_stage`]).
     pub(crate) cloud_stages: Mutex<crate::cloud_stage::CloudStages>,
-    /// Terminals on other devices: direct link or relay, switching
-    /// mid-session (the desktop engine runs the same hub).
     pub(crate) remote_terminals: zeron_term_link::remote::RemoteTerminals,
-    /// Wakes terminal streams waiting to reconnect (foreground, network back).
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
-    /// When the app last went to the background.
     backgrounded_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
-        // Released without `shutdown()`: stop every background task.
         self.cancel.cancel();
     }
 }
@@ -147,8 +120,6 @@ impl ClientInner {
         self.foreground.load(Ordering::Acquire)
     }
 
-    /// Re-derive the workspace snapshot; on change, notify and refresh every
-    /// open composer (host presence / live status feed them).
     pub(crate) fn recompute_workspace(self: &Arc<Self>) {
         let send_states: HashMap<String, SendState> = self
             .cores()
@@ -161,17 +132,12 @@ impl ClientInner {
                 .recompute(&self.config.device_id, &send_states, synced)
         {
             self.events.workspace(revision);
-            // Host presence / live status feed every open session's snapshot
-            // (working flag) and composer; `refresh` is O(1) when no doc
-            // event is pending.
             for core in self.cores() {
                 core.refresh();
             }
         }
     }
 
-    /// After any local registry write: push (live), re-derive. Demo's
-    /// local-only replica already holds the write.
     pub(crate) fn after_registry_write(self: &Arc<Self>) {
         if let Backend::Live(live) = self.backend() {
             live.registry_written();
@@ -179,14 +145,11 @@ impl ClientInner {
         self.recompute_workspace();
     }
 
-    /// Live: registry rows/acks applied (or (re)joined).
     pub(crate) fn registry_changed(self: &Arc<Self>) {
         let Some(live) = self.live() else { return };
         let posture = live.registry_posture();
         if posture.synced {
             self.synced.store(true, Ordering::Release);
-            // Initialize prefs / prune pins of deleted chats (authoritative
-            // only once a server state applied — never on a cold replica).
             match self
                 .workspace
                 .mutate(|doc| doc.reconcile_sidebar_pins(true))
@@ -203,19 +166,16 @@ impl ClientInner {
         self.recompute_connectivity();
         self.recompute_workspace();
         self.reconcile_change_request_watches();
-        // New rows may flip a chat's roomGen / host: attach rooms.
         for core in self.cores() {
             core.ensure_room(self);
             core.refresh_relay(self);
         }
     }
 
-    /// What a connect waits on before it dials: see [`crate::live::path_gate`].
     pub(crate) fn path_gate(&self) -> crate::live::path_gate::PathGate {
         crate::live::path_gate::PathGate::new(self.path_report.subscribe(), self.started_at)
     }
 
-    /// Whether `device` has beaten recently enough to be worth a dial.
     pub(crate) fn presence_fresh(&self, device: &str) -> bool {
         self.workspace
             .presence()
@@ -223,7 +183,6 @@ impl ClientInner {
             .is_some_and(|at| now_ms() - at < crate::connectivity::PRESENCE_FRESH_MS)
     }
 
-    /// Live: a presence beat arrived (or the local beat ticked).
     pub(crate) fn presence_changed(self: &Arc<Self>) {
         let Some(live) = self.live() else { return };
         if let Some(presence) = live.presence() {
@@ -232,13 +191,8 @@ impl ClientInner {
         self.recompute_workspace();
     }
 
-    /// Store new presence, and wake whatever waits on a device that's back. Every
-    /// path that copies presence in goes through here: a registry join or a tick
-    /// can be the first to show a host up (a cold launch, a return from the
-    /// background), and a watch parked on that host would otherwise wait for good.
     fn adopt_presence(&self, live: &LiveBackend, presence: HashMap<String, i64>) {
         let back = newly_fresh(&self.workspace.presence(), &presence, now_ms());
-        // Stored first: whatever `peer_alive` wakes reads the new presence.
         self.workspace.replace_presence(presence);
         for device in &back {
             live.relay.peer_alive(device);
@@ -249,8 +203,6 @@ impl ClientInner {
         self.recompute_connectivity();
     }
 
-    /// PR-status streams for every active chat with a branch (per
-    /// `(device, repo root, branch)`), only while foregrounded.
     pub(crate) fn reconcile_change_request_watches(self: &Arc<Self>) {
         let Some(live) = self.live() else { return };
         if !self.foreground.load(Ordering::Acquire) {
@@ -277,7 +229,6 @@ impl ClientInner {
         live.relay.reconcile_watches(self, targets);
     }
 
-    /// Durable wake: retry until the edge accepts it, including after relaunch.
     pub(crate) fn nudge_host(self: &Arc<Self>, chat_id: &str) {
         let Some(live) = self.live() else { return };
         if let Err(err) = live
@@ -363,9 +314,6 @@ impl ClientInner {
         read(&self.connectivity).clone()
     }
 
-    /// Whether a send to this chat would queue rather than deliver promptly
-    /// (legacy `chatDeliveryDegraded`): OS offline, the chat's room degraded,
-    /// the registry down with no room, or the host presence-dark.
     pub(crate) fn chat_delivery_degraded(&self, chat_id: &str) -> bool {
         let connectivity = self.connectivity();
         if connectivity.state == ConnectivityState::Offline {
@@ -436,9 +384,6 @@ impl ClientInner {
         }
     }
 
-    /// Mint `pending://` refs for picked images and keep their bytes local
-    /// (the echo renders them immediately; the escort pushes them, or with
-    /// `via_store` the held-send worker stores them at the edge).
     pub(crate) fn stage_attachments(
         &self,
         chat_id: &str,
@@ -482,8 +427,6 @@ impl ClientInner {
             .collect()
     }
 
-    /// A command/queue row was written: wake the host (and escort any
-    /// staged attachment bytes).
     pub(crate) fn after_command(self: &Arc<Self>, core: &Arc<SessionCore>, has_attachments: bool) {
         match self.backend() {
             Backend::Demo(demo) => demo.on_command(&core.chat_id),
@@ -491,7 +434,6 @@ impl ClientInner {
                 if has_attachments {
                     live.escorts.respawn_chat(self, &core.chat_id);
                 }
-                // SessionCore::write already persisted the wake receipt.
                 live.delivery_wake.notify_one();
             }
         }
@@ -509,8 +451,6 @@ impl ClientInner {
         }
     }
 
-    /// A host stream (terminal output, a subagent's transcript): the relay's
-    /// subscription live, the demo host's channel offline.
     pub(crate) async fn host_subscribe(
         self: &Arc<Self>,
         device_id: &str,
@@ -527,7 +467,6 @@ impl ClientInner {
         }
     }
 
-    /// Fresh socket for the chat's room (retry delivery).
     pub(crate) fn kick_room(&self, chat_id: &str) {
         if let Some(room) = self.session_core(chat_id).and_then(|c| c.room()) {
             room.redial();
@@ -537,7 +476,6 @@ impl ClientInner {
         }
     }
 
-    /// Drop the least recently used detached, quiet sessions past the cap.
     pub(crate) fn evict_sessions(&self) {
         let mut sessions = lock(&self.sessions);
         let mut idle: Vec<(i64, String)> = sessions
@@ -578,7 +516,6 @@ impl ClientInner {
                 core.refresh();
             }
             core.refresh_relay(self);
-            // An empty transcript's patience runs out with no event to say so.
             if core.view_attached() {
                 core.recompute_composer(self);
             }
@@ -586,19 +523,14 @@ impl ClientInner {
         self.follow_cloud_stages();
     }
 
-    /// The machine `device_id` (a Cloud session device) said it is installing
-    /// a release before it answers.
     pub(crate) fn cloud_machine_updating(&self, device_id: &str) -> bool {
         lock(&self.cloud_stages).updating(device_id)
     }
 
-    /// The edge says this machine's wake is taking far longer than normal.
     pub(crate) fn cloud_machine_slow(&self, device_id: &str) -> bool {
         lock(&self.cloud_stages).slow(device_id)
     }
 
-    /// When the machine `device_id` rebuilt its chat store from the server
-    /// copy, while its chats still show a note about it.
     pub(crate) fn cloud_store_restored(&self, device_id: &str, now: i64) -> Option<i64> {
         lock(&self.cloud_stages).restored(device_id, now)
     }
@@ -607,7 +539,6 @@ impl ClientInner {
         self.config.data_dir.join("cloud-restored-dismissed.json")
     }
 
-    /// Rebuild notes dismissed in an earlier run.
     fn load_restored_dismissed(&self) {
         let Ok(bytes) = std::fs::read(self.restored_dismissed_path()) else {
             return;
@@ -617,7 +548,6 @@ impl ClientInner {
         }
     }
 
-    /// The chats on `device_id` stop saying it rebuilt its store.
     pub(crate) fn dismiss_cloud_store_restored(&self, device_id: &str) {
         let Some(kept) = lock(&self.cloud_stages).dismiss_restored(device_id) else {
             return;
@@ -638,8 +568,6 @@ impl ClientInner {
         }
     }
 
-    /// A Cloud chat opened: read the session list now and then for what it
-    /// says about the machine (a rebuilt store).
     pub(crate) fn glance_cloud_sessions(self: &Arc<Self>) {
         if self.live().is_none() || !lock(&self.cloud_stages).wants_glance(crate::now_ms()) {
             return;
@@ -656,8 +584,6 @@ impl ClientInner {
         });
     }
 
-    /// While a send waits on a Cloud machine, re-read the session list now
-    /// and then: the machine says it is updating only there.
     fn follow_cloud_stages(self: &Arc<Self>) {
         if self.live().is_none() {
             return;
@@ -687,7 +613,6 @@ impl ClientInner {
             inner: self.clone(),
         };
         crate::runtime::shared().spawn(async move {
-            // `cloud_sessions` records what it reads; this only ends the read.
             let read = client.cloud_sessions().await;
             lock(&client.inner.cloud_stages).read_done(None);
             if let Err(err) = read {
@@ -696,8 +621,6 @@ impl ClientInner {
         });
     }
 
-    /// The session list was read: when a machine started or stopped saying
-    /// it updates, the chats on it show it.
     pub(crate) fn note_cloud_sessions(&self, sessions: &zeron_proto::CloudSessions) {
         if !lock(&self.cloud_stages).record(Some(sessions)) {
             return;
@@ -714,7 +637,6 @@ impl ClientInner {
     }
 }
 
-/// One signed-in account (or Demo mode). Cheap to clone.
 #[derive(Clone)]
 pub struct Client {
     pub(crate) inner: Arc<ClientInner>,
@@ -730,7 +652,6 @@ impl std::fmt::Debug for Client {
 }
 
 impl Client {
-    /// Dedicated ephemeral call handle; never uses durable commands or RPC retries.
     pub async fn voice_transport(
         &self,
         device_id: &str,
@@ -740,13 +661,10 @@ impl Client {
         })?;
         live.relay.voice_transport(device_id).await
     }
-    /// Sign-out/shutdown closes every call created by this client.
     pub fn voice_cancellation(&self) -> CancellationToken {
         self.inner.cancel.child_token()
     }
 
-    /// Build and start. Never blocks on the network: live mode hydrates from
-    /// `data_dir` and connects in the background; Demo seeds its dataset.
     pub fn new(
         config: ClientConfig,
         credentials: Credentials,
@@ -757,12 +675,7 @@ impl Client {
         }
         let events = EventPump::new(listener);
         let tokens = TokenProvider::new(&credentials, config.edge_base(), events.clone());
-        // Live: restore the registry replica + open the docs store first, so
-        // the very first snapshot renders the cached workspace (instant).
         let (registry, store) = if credentials.is_demo() {
-            // Demo has no edge: nothing would ever ack a queued write, so the
-            // replica folds writes straight into its rows (as the engine does
-            // for edge-less profiles).
             let mut registry = RegistryDoc::new(config.device_id.clone());
             registry.set_local_only(true);
             (registry, None)
@@ -809,6 +722,21 @@ impl Client {
                 Backend::Demo(demo)
             }
             _ => Backend::Live(Box::new({
+                crate::crash::install_panic_hook(&inner.config.data_dir, &inner.config.device_id);
+                let initial_bearer = match &credentials {
+                    Credentials::WorkOs { tokens, .. } => Some(tokens.access_token.clone()),
+                    Credentials::Dev { user_id, org_id } => Some(if org_id.is_empty() {
+                        user_id.clone()
+                    } else {
+                        format!("{user_id}@{org_id}")
+                    }),
+                    Credentials::Demo(_) => None,
+                };
+                crate::crash::maybe_spawn_startup_upload(
+                    inner.config.data_dir.clone(),
+                    inner.config.edge_base().to_owned(),
+                    initial_bearer,
+                );
                 catalog::DiskCatalog::new(&inner.config.data_dir).warm_labels();
                 inner.load_restored_dismissed();
                 LiveBackend::new(
@@ -827,7 +755,6 @@ impl Client {
                 inner.recompute_connectivity();
             }
         }
-        // A previous account may have left the process at rest.
         if !inner.is_demo() {
             zeron_sync::wake::set_resting(false);
         }
@@ -872,7 +799,6 @@ impl Client {
         self.inner.credentials.org_id()
     }
 
-    /// Stop every background task (sign-out). Snapshots stay readable.
     pub fn shutdown(&self) {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.stop(),
@@ -882,19 +808,14 @@ impl Client {
             }
         }
         self.inner.cancel.cancel();
-        // Dropping the cores stops their rooms (each flushes its snapshot).
         lock(&self.inner.sessions).clear();
         self.inner.attachment_cache.clear();
     }
 
-    /// The platform restored/re-signed a newer WorkOS pair.
     pub fn update_tokens(&self, tokens: AuthTokens) {
         self.inner.tokens.update_tokens(tokens);
     }
 
-    // ── workspace reads ────────────────────────────────────────────────────
-
-    /// O(1): the current derived workspace.
     pub fn workspace(&self) -> Arc<WorkspaceSnapshot> {
         self.inner.workspace.snapshot()
     }
@@ -903,7 +824,6 @@ impl Client {
         self.inner.connectivity()
     }
 
-    /// The chat's run configuration (harness/model/effort/options/sandbox).
     pub fn session_config(&self, chat_id: &str) -> Option<ChatConfig> {
         self.inner.workspace.chat(chat_id).and_then(|c| c.config)
     }
@@ -912,10 +832,6 @@ impl Client {
         self.workspace().search(query, limit)
     }
 
-    // ── workspace writes ───────────────────────────────────────────────────
-
-    /// Mint a chat row (born on chat2: `roomGen: 2`). The row is written
-    /// before any session doc opens, so the host never reads it as legacy.
     pub fn create_session(&self, new: NewSession) -> Result<String> {
         let (state, _) = self.inner.workspace.state();
         let id = crate::new_id();
@@ -944,8 +860,6 @@ impl Client {
                         "that device can't host sessions".into(),
                     ));
                 }
-                // Its own folder on the host, created when the first run
-                // spawns; a host that predates scratch folders runs it in `~`.
                 let cwd = if host
                     .capabilities
                     .iter()
@@ -986,16 +900,12 @@ impl Client {
         Ok(id)
     }
 
-    /// A fresh side chat under `parent_id`: same host, folder, checkout and
-    /// agent settings as its parent, an empty conversation (the desktop's
-    /// "New side chat"; agent-spawned side chats have the same shape).
     pub fn create_side_chat(&self, parent_id: &str) -> Result<String> {
         let parent = self
             .inner
             .workspace
             .chat(parent_id)
             .ok_or_else(|| ClientError::NotFound(parent_id.to_owned()))?;
-        // One level deep: a side chat's own side chat hangs off the root.
         let root = parent.parent_chat_id.clone().unwrap_or_else(|| parent.id.clone());
         let mut chat = parent;
         chat.id = crate::new_id();
@@ -1015,9 +925,6 @@ impl Client {
         Ok(id)
     }
 
-    /// Fork `source_id` through its latest completed reply into a side chat
-    /// (`ForkSideChat`, answered by the source's host, which copies the
-    /// conversation). A side chat forks as a sibling, under the same parent.
     pub async fn fork_side_chat(&self, source_id: &str) -> Result<String> {
         let source = self
             .inner
@@ -1038,9 +945,6 @@ impl Client {
                 }),
             )
             .await?;
-        // The host writes the fork's row; it reaches this device through
-        // registry sync on its own time. Hold the reply's copy now so the
-        // fork opens at once (the same row converges when sync lands).
         match serde_json::from_value::<Chat>(reply) {
             Ok(chat) => {
                 if self.inner.workspace.chat(&chat.id).is_none() {
@@ -1072,10 +976,6 @@ impl Client {
         self.chat_write(chat_id, |doc| doc.set_chat_archived(chat_id, false))
     }
 
-    /// Put a chat to sleep until `until_ms` (Unix ms; the Activity view's
-    /// Asleep), or wake it now (`None`). Synced per field, on every device;
-    /// the chat's host wakes it early the moment it asks for the person or
-    /// fails.
     pub fn sleep_session(&self, chat_id: &str, until_ms: Option<i64>) -> Result<()> {
         let until = match until_ms {
             Some(at) => Some(
@@ -1088,9 +988,6 @@ impl Client {
         self.chat_write(chat_id, |doc| doc.set_chat_sleep(chat_id, until, Utc::now()))
     }
 
-    /// Stop waiting on the background processes a chat's agent said it
-    /// waits on (its host's `StopWaiting`): its turn then reads as finished.
-    /// `false` when it was no longer waiting.
     pub async fn stop_waiting(&self, chat_id: &str) -> Result<bool> {
         let chat = self
             .inner
@@ -1117,8 +1014,6 @@ impl Client {
     }
 
     pub fn set_session_config(&self, chat_id: &str, config: &ChatConfig) -> Result<()> {
-        // A provider change needs a host that switches: an older one would
-        // resume the chat's stored session under the new provider.
         if let Some(chat) = self.inner.workspace.chat(chat_id)
             && chat
                 .config
@@ -1136,16 +1031,12 @@ impl Client {
         self.chat_write(chat_id, |doc| doc.set_chat_config(chat_id, config))
     }
 
-    /// Remove the chat row (the doc itself stays on the edge).
     pub fn delete_session(&self, chat_id: &str) -> Result<()> {
         let on_cloud = self
             .inner
             .workspace
             .chat(chat_id)
             .is_some_and(|chat| zeron_proto::is_cloud_device(&chat.device_id, ""));
-        // A Cloud chat's children on Cloud go with it: its delegates (each on
-        // a machine of its own, which would otherwise outlive the parent) and
-        // its side chats (on its machine, now gone).
         let children: Vec<String> = if on_cloud {
             let (state, _) = self.inner.workspace.state();
             state
@@ -1174,11 +1065,8 @@ impl Client {
         Ok(())
     }
 
-    /// Drop a deleted chat's open session and local snapshot.
     fn forget_local_session(&self, chat_id: &str) {
         let core = lock(&self.inner.sessions).remove(chat_id);
-        // A view may still hold the session: close its room now (it flushes
-        // once), so nothing re-saves the snapshot deleted below.
         if let Some(core) = &core {
             core.close_room();
         }
@@ -1190,8 +1078,6 @@ impl Client {
         }
     }
 
-    /// Mid-session ref switch: retarget onto the ref's existing worktree (row
-    /// writes only), else `git checkout` in the session's own folder.
     pub async fn switch_session_ref(&self, chat_id: &str, reference: RepoRef) -> Result<()> {
         let chat = self
             .inner
@@ -1241,7 +1127,6 @@ impl Client {
         })
     }
 
-    /// Pin between neighbours (either may be `None` at the ends).
     pub fn pin_session_at(
         &self,
         chat_id: &str,
@@ -1261,7 +1146,6 @@ impl Client {
         })
     }
 
-    /// Reorder a pin between neighbours (either may be `None` at the ends).
     pub fn move_pin(
         &self,
         chat_id: &str,
@@ -1295,7 +1179,6 @@ impl Client {
         })
     }
 
-    /// Delete a section (its sessions return to the recent list).
     pub fn delete_section(&self, section_id: &str) -> Result<()> {
         self.section_change(SidebarSectionChange::Delete {
             id: section_id.to_owned(),
@@ -1309,13 +1192,10 @@ impl Client {
         })
     }
 
-    /// Move a session into a section (`None` = back to the recent list).
     pub fn assign_section(&self, chat_id: &str, section_id: Option<String>) -> Result<()> {
         self.place_session(chat_id, section_id, None, None)
     }
 
-    /// Move a session into a section between its members (either neighbour
-    /// may be `None` at the ends; both `None` appends).
     pub fn place_session(
         &self,
         chat_id: &str,
@@ -1331,9 +1211,6 @@ impl Client {
         })
     }
 
-    /// Create a project on `device_id` (deduped on device + path). Live
-    /// mode asks the owning host (`Mutate {createSpace}`) and falls back to
-    /// a local row write when it is unreachable.
     pub async fn create_project(
         &self,
         device_id: &str,
@@ -1362,9 +1239,6 @@ impl Client {
             created_at: Utc::now(),
         };
         let id = space.id.clone();
-        // The owning host writes the row itself (it knows git state and runs
-        // the project's setup); an unreachable host gets a local row write
-        // it will adopt later.
         if let Some(live) = self.inner.live() {
             let asked = live
                 .relay
@@ -1382,8 +1256,6 @@ impl Client {
                 .await;
             match asked {
                 Ok(_) => {
-                    // Wait (briefly) for the host's row so the caller can
-                    // start a session in it right away.
                     for _ in 0..50 {
                         if self
                             .inner
@@ -1421,7 +1293,6 @@ impl Client {
         }
     }
 
-    /// Delete a project and cascade its chats' rows.
     pub fn delete_project(&self, space_id: &str) -> Result<()> {
         let mut cloud_chats = Vec::new();
         let deleted = self.inner.registry_write(|doc| {
@@ -1444,10 +1315,6 @@ impl Client {
         Ok(())
     }
 
-    // ── sessions ───────────────────────────────────────────────────────────
-
-    /// Open (or return the already-open) session. Instant: the local
-    /// snapshot renders first; sync follows in the background.
     pub fn open_session(&self, chat_id: &str) -> Result<SessionHandle> {
         if let Some(core) = self.inner.session_core(chat_id) {
             return Ok(SessionHandle { core });
@@ -1488,8 +1355,6 @@ impl Client {
         if on_cloud {
             self.inner.glance_cloud_sessions();
         }
-        // Upgrade recovery: older clients could persist an ACKed command
-        // without its wake. Opening that chat must re-arm host discovery.
         if let Some(live) = self.inner.live()
             && core.send_state().is_some()
             && live
@@ -1507,15 +1372,12 @@ impl Client {
         Ok(SessionHandle { core })
     }
 
-    /// An already-open session, if any.
     pub fn session(&self, chat_id: &str) -> Option<SessionHandle> {
         self.inner
             .session_core(chat_id)
             .map(|core| SessionHandle { core })
     }
 
-    /// The view closed. The session stays warm (streaming continues) until
-    /// the eviction policy reclaims it.
     pub fn close_session(&self, chat_id: &str) {
         if let Some(handle) = self.session(chat_id) {
             handle.set_view_attached(false);
@@ -1523,14 +1385,7 @@ impl Client {
         self.inner.evict_sessions();
     }
 
-    // ── host RPC ───────────────────────────────────────────────────────────
-
-    /// Harness catalog of an execution device: live (cached to disk), else
-    /// the last cached list, else the static fallback. Cached in memory for
-    /// capability gating (mid-turn steering).
     pub async fn list_harnesses(&self, device_id: &str) -> Vec<HarnessInfo> {
-        // A Cloud machine runs Claude Code and Codex, every one of them: said
-        // here, so a chat on one that's asleep never waits on dialling it.
         if let Some(list) = catalog::harnesses_without_asking(device_id) {
             return list;
         }
@@ -1576,8 +1431,6 @@ impl Client {
         list
     }
 
-    /// Model catalog for `harness` on `device_id` (normalized live reply,
-    /// else the cached one, else the curated static list).
     pub async fn list_models(&self, device_id: &str, harness: &str) -> Vec<ModelInfo> {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.list_models(harness).await,
@@ -1602,7 +1455,6 @@ impl Client {
                     Ok(list) if !list.is_empty() => {
                         let list = catalog::normalize_models(harness, list);
                         cache.put_models(device_id, harness, &list);
-                        // Rows and chips pick up newly learned model labels.
                         self.inner.recompute_workspace();
                         list
                     }
@@ -1618,11 +1470,6 @@ impl Client {
         }
     }
 
-    // ── push notifications ────────────────────────────────────────────────
-
-    /// Ask for session notifications on this device: its APNs `token` (hex),
-    /// the APNs `environment` it came from ("production" | "sandbox"), and
-    /// which kinds to send. Re-register whenever any of them changes.
     pub async fn register_push_target(
         &self,
         token: &str,
@@ -1659,7 +1506,6 @@ impl Client {
         Ok(())
     }
 
-    /// Stop notifications to this device (sign-out, turned off).
     pub async fn unregister_push_target(&self) -> Result<()> {
         let Some(live) = self.inner.live() else {
             return Ok(());
@@ -1702,8 +1548,6 @@ impl Client {
         }
     }
 
-    /// Workspace file search for composer `@` mentions (host `SearchFiles`,
-    /// gitignore-aware; an empty query returns the chat's featured files).
     pub async fn search_files(
         &self,
         device_id: &str,
@@ -1749,7 +1593,6 @@ impl Client {
         }
     }
 
-    /// Browse folders on a device (`None` = its home folder).
     pub async fn list_folders(
         &self,
         device_id: &str,
@@ -1771,7 +1614,6 @@ impl Client {
         }
     }
 
-    /// `git checkout <ref>` in `repo_path` on the device.
     pub async fn switch_ref(&self, device_id: &str, repo_path: &str, ref_name: &str) -> Result<()> {
         match self.inner.backend() {
             Backend::Demo(demo) => demo.switch_ref(repo_path, ref_name).await,
@@ -1787,7 +1629,6 @@ impl Client {
         }
     }
 
-    /// Create a worktree for `branch` (an existing ref); returns its path.
     pub async fn create_worktree(
         &self,
         device_id: &str,
@@ -1815,7 +1656,6 @@ impl Client {
         }
     }
 
-    /// Chunked upload of one file to the host; returns its durable path there.
     pub async fn upload_attachment(
         &self,
         device_id: &str,
@@ -1848,8 +1688,6 @@ impl Client {
         }
     }
 
-    /// Attachment bytes (LRU-cached). Accepts host paths and this device's
-    /// own `pending://` refs.
     pub async fn read_attachment(&self, device_id: &str, path: &str) -> Result<Arc<Vec<u8>>> {
         if let Some(hit) = self.inner.attachment_cache.get(device_id, path) {
             return Ok(hit);
@@ -1864,20 +1702,14 @@ impl Client {
         Ok(bytes)
     }
 
-    // ── lifecycle ──────────────────────────────────────────────────────────
-
-    /// OS network path (NWPathMonitor): `false` only for a definitive
-    /// "unsatisfied" — ambiguity stays online.
     pub fn set_network_online(&self, online: bool) {
         let was = self.inner.path_online.swap(online, Ordering::AcqRel);
-        // The first report releases the connects waiting on it, whatever it says.
         self.inner.path_report.send_if_modified(|path| {
             let changed = *path != Some(online);
             *path = Some(online);
             changed
         });
         if !self.inner.is_demo() {
-            // Parks/un-parks every sync backoff in the process (zeron-sync).
             zeron_sync::wake::set_path_online(online);
         }
         if was != online {
@@ -1892,11 +1724,6 @@ impl Client {
         }
     }
 
-    /// The OS network path changed (another interface, a new address): the
-    /// direct connections' paths are gone, so they re-pair now and the
-    /// terminals on them carry on over the relay meanwhile. A socket on the old
-    /// path can die without saying so, so the rooms find out now rather than at
-    /// their next quiet probe.
     pub fn network_path_changed(&self) {
         if let Some(live) = self.inner.live() {
             if let Some(direct) = live.direct() {
@@ -1908,8 +1735,6 @@ impl Client {
         self.inner.terminals_wake.notify_waiters();
     }
 
-    /// Start pairing with the device hosting `chat_id`, so a terminal opened
-    /// on it next starts on the direct link (a terminal screen opening).
     pub fn warm_direct(&self, chat_id: &str) {
         if let (Some(direct), Ok(device)) = (
             self.inner.live().and_then(|live| live.direct()),
@@ -1919,9 +1744,6 @@ impl Client {
         }
     }
 
-    /// App returned to the foreground: resume ticking, probe the registry
-    /// and every open room (liveness is judged by protocol frames only),
-    /// restart PR watches.
     pub fn on_foreground(&self) {
         self.inner.foreground.store(true, Ordering::Release);
         if !self.inner.is_demo() {
@@ -1942,8 +1764,6 @@ impl Client {
             live.kick();
             live.probe_health();
             self.kick_rooms();
-            // Suspended this long, the OS has likely cut its sockets without saying.
-            // Whoever's looking at a chat shouldn't wait out a probe to find that out.
             if away >= SUSPENSION_CUTS_SOCKETS {
                 for core in self.inner.cores() {
                     if core.view_attached()
@@ -1959,8 +1779,6 @@ impl Client {
         self.inner.tick();
     }
 
-    /// App is backgrounding: persist registry + docs now; pause time-driven
-    /// work and PR streams.
     pub fn on_background(&self) {
         self.inner.foreground.store(false, Ordering::Release);
         *lock(&self.inner.backgrounded_at) = Some(std::time::Instant::now());
@@ -1969,18 +1787,11 @@ impl Client {
             live.flush_registry(&self.inner);
             for core in self.inner.cores() {
                 core.flush();
-                // No ticks from here on, and a link's keepalive would keep the
-                // radio up until the OS suspends us: stop now.
                 core.refresh_relay(&self.inner);
             }
         }
     }
 
-    /// Still in the background once any delivery has had its time, on a platform that
-    /// doesn't suspend the process. iOS does, and has no reason to call this. Everything
-    /// lets go of its socket as a suspension would cut it, and stays down until
-    /// [`Self::on_foreground`], so nothing keeps the radio up. What a room would have sent
-    /// meanwhile comes from the version exchange on return.
     pub fn on_background_idle(&self) {
         if self.inner.is_demo() || self.inner.foreground.load(Ordering::Acquire) {
             return;
@@ -2002,9 +1813,6 @@ impl Client {
         }
     }
 
-    /// Warm the most relevant sessions (front page order: pinned, sections,
-    /// recent), up to [`PRELOAD_CAP`]. Opening is instant (local snapshot);
-    /// live rooms dial behind the client's dial cap.
     pub fn preload_sessions(&self) {
         let workspace = self.workspace();
         let front = &workspace.front;
@@ -2021,7 +1829,6 @@ impl Client {
         }
     }
 
-    /// Ids of the sessions currently open (warm), most recently used first.
     pub fn open_session_ids(&self) -> Vec<String> {
         let mut cores = self.inner.cores();
         cores.sort_by_key(|c| std::cmp::Reverse(c.touched_ms()));
@@ -2029,25 +1836,19 @@ impl Client {
     }
 }
 
-/// Seed helpers shared with the demo host.
 pub(crate) fn ms(at: i64) -> chrono::DateTime<Utc> {
     Utc.timestamp_millis_opt(at)
         .single()
         .unwrap_or_else(Utc::now)
 }
 
-/// Which session notifications a device wants (the desktop's three).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PushPrefs {
-    /// A run finished.
     pub done: bool,
-    /// A session is waiting on you (question / permission).
     pub input: bool,
-    /// A run failed.
     pub failed: bool,
 }
 
-/// Devices fresh in `after` that weren't in `before`.
 fn newly_fresh(before: &HashMap<String, i64>, after: &HashMap<String, i64>, now: i64) -> Vec<String> {
     let fresh = |at: i64| now - at < crate::connectivity::PRESENCE_FRESH_MS;
     after

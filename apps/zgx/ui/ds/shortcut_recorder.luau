@@ -1,29 +1,12 @@
 --!strict
--- A key combination's recorder, as a settings row's control: a button
--- showing the keys ("⌃⌥Space"); pressed, it listens for a new combination
--- (a letter, a digit, Space, Tab, Enter, an arrow, Home/End/Page or F1–F20,
--- with Control, Option or Command held, as the shipping app takes them).
--- Escape, or leaving it, puts it back as it was; Delete takes it off where
--- the setting may have none (`clearable`). Combinations are written as
--- Zeron writes them: `ctrl+alt+space`, "" for none.
---
---   ShortcutRecorder { value = function() return combo end, label = "Global shortcut",
---     on_change = function(combo) … end }
---
--- `on_listening` hears it start and stop listening (a global shortcut let
--- go meanwhile, so pressing it records rather than fires). While it
--- listens it takes every key, the menus' and commands' included
--- (`capture_keys`), so ⌘J records as ⌘J.
 
 local Button = require("@self/button")
 local control = require("@self/control")
 local locale = require("@self/locale")
 
 export type Props = {
-	-- The combination now ("" for none), followed.
 	value: () -> string,
 	on_change: (combo: string) -> (),
-	-- What the combination is for, in its accessible name (a message too).
 	label: (string | Message)?,
 	clearable: boolean?,
 	on_listening: ((listening: boolean) -> ())?,
@@ -45,7 +28,6 @@ local NAMED: { [string]: string } = {
 
 local M = {}
 
--- A combination from a key pressed, or nil.
 function M.combo_of(e: KeyEvent): string?
 	if not (e.ctrl or e.alt or e.meta) then
 		return nil
@@ -56,7 +38,6 @@ function M.combo_of(e: KeyEvent): string?
 		key = if n >= 1 and n <= 20 then string.lower(e.key) else nil
 	end
 	if not key and e.code then
-		-- (The physical key, so ⌥ doesn't turn a letter into a symbol.)
 		local letter = string.match(e.code, "^Key(%a)$") or string.match(e.code, "^Digit(%d)$")
 		key = if letter then string.lower(letter) else nil
 	end
@@ -66,11 +47,6 @@ function M.combo_of(e: KeyEvent): string?
 	if not key then
 		return nil
 	end
-	-- `cmd` is the platform's command key, as commands spell it: Command on
-	-- macOS, Ctrl elsewhere (`e.cmd` follows `e.ctrl` there), so Ctrl+B
-	-- off a Mac is `cmd+b`, the key Toggle sidebar holds. The other key
-	-- goes by its own name: Control on a Mac (`ctrl`), Super elsewhere
-	-- (`meta`). (Both held, which is which can't be told: a Mac's.)
 	local off_mac = e.cmd ~= e.meta
 	local parts = {}
 	if e.ctrl and not off_mac then
@@ -92,8 +68,6 @@ function M.combo_of(e: KeyEvent): string?
 	return table.concat(parts, "+")
 end
 
--- A combination as its keys show it, or "None" (in the locale shown: read
--- in a function, it follows).
 function M.shown(combo: string): string
 	return if combo == "" then locale.s("ds.shortcut_recorder.none") else ui.shortcut_text(combo)
 end
@@ -101,8 +75,6 @@ end
 M.Recorder = ui.component(function(props: Props): Node
 	local listening = ui.use_state(false)
 	local button = ui.ref()
-	-- Stopped: focus back on the button when it was the keys that stopped it
-	-- (a combination, Escape), not when focus went elsewhere.
 	local function stop(refocus: boolean)
 		listening:set(false)
 		if props.on_listening then
@@ -157,11 +129,6 @@ M.Recorder = ui.component(function(props: Props): Node
 				end,
 			},
 		},
-		-- While it listens, what has the keys: every key, a menu's or a
-		-- command's (⌘J) included, comes here rather than running
-		-- (`capture_keys`), and only while it listens, so a recorder merely
-		-- focused leaves the window's shortcuts working. Over the button,
-		-- unseen; leaving it (a click elsewhere) stops listening.
 		ui.show(listening, ui.div {
 			capture_keys = true,
 			focusable = true,

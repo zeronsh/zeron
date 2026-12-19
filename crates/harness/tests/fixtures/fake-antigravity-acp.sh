@@ -1,14 +1,4 @@
 #!/bin/sh
-# fake antigravity acp server for zeron-harness tests.
-#
-# mirrors the wire shapes of agy_acp_server 1.1.1: effort baked into model
-# ids, a default/auto_edit/yolo mode select, auth_required (-32000) on
-# session/new for a cwd containing "needs-login", and an `authenticate` that
-# prints its sign-in url to stderr like the real browser flow. the prompt
-# reply echoes every config option zeron set. a cwd containing "yolo-current"
-# opens the session in yolo, one containing "reject-mode" refuses mode sets,
-# and a "permissions" prompt asks to read, edit and run before replying with
-# the option zeron picked for each.
 
 emit() { printf '%s\n' "$1"; }
 rid() { printf '%s' "$1" | sed 's/.*"id":\([0-9]*\).*/\1/'; }
@@ -23,9 +13,6 @@ PROMPT_AUTH=0
 EMPTY=0
 REJECT_MODE=0
 CURRENT=$OPTIONS
-# ask $1 = kind, $2 = toolCall extras: one permission request, then the
-# picked option id (or "cancelled") from zeron's answer. runs in a command
-# substitution, so the request goes out on fd 3 (the real stdout).
 exec 3>&1
 ask() {
   emit >&3 "{\"id\":\"perm-$1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"agy-1\",\"toolCall\":{\"toolCallId\":\"t-$1\",\"kind\":\"$1\"$2},\"options\":[{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"no\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}"
@@ -93,7 +80,6 @@ while read -r line; do
       emit "{\"id\":$id,\"result\":{\"configOptions\":$OPTIONS}}"
     fi
   elif has "$line" '"method":"session/prompt"' && has "$line" 'echo-wakeup'; then
-    # the model parroting a background-task wakeup, split mid-tag across chunks
     for text in 'Waiting for the build.\n\n<SYSTEM_' 'MESSAGE>\n[Message] timestamp=2026-09-18T10:07:35Z sender=c1/task-156 priority=MESSAGE_PRIORITY_HIGH content=Task id \"c1/task-156\" finished with result:\n\nThe command exited with code 0.\n</SYSTEM_MES' 'SAGE>\n\nThe build finished.'; do
       emit "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"agy-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$text\"}}}}"
     done

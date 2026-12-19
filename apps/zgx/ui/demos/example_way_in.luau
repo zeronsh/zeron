@@ -1,14 +1,6 @@
--- The intro's way in (ds.Onboarding.WayIn), on stills of the scene it
--- stands on: the night it opens on and the sunrise the way in shows over,
--- with its words. Setup's forward pill in glass, a size for the window and
--- a step up for a whole display. Hover and press it; Tab for its focus
--- ring.
-
 local ds = require("@ds")
 local Onboarding = ds.Onboarding
 
--- The scene's plates (intro.luau's), shown whole: past the reveal, the
--- picture under its characters.
 local PLATES = {
 	{ src = "assets/art/plate-1-night.jpg", label = "Night" },
 	{ src = "assets/art/plate-3-sunrise.jpg", label = "Sunrise" },
@@ -20,7 +12,6 @@ local OPTIONS: { Option } = {
 	{ label = "Display size", size = "lg" },
 }
 
--- A still of the scene, `w` by `h`, with what stands on it.
 local function still(src: string, w: number, h: number, ...: Node): Node
 	return ui.overlay {
 		w = w,
@@ -65,7 +56,6 @@ return {
 		return ui.column {
 			gap = "$space.6",
 			ui.column { gap = "$space.4", table.unpack(rows) },
-			-- In place: under the words, at the display's size.
 			ui.column {
 				gap = "$space.2",
 				still(
@@ -74,7 +64,6 @@ return {
 					360,
 					ui.text {
 						"Your agents, anywhere.",
-						-- (The intro's own words, art outside the ds, scaled to the still.)
 						font = ui.raw("Instrument Serif", "the intro's own type, art outside the ds"),
 						text_size = ui.raw(56, "the intro's words, at this still's scale"),
 						color = "$zeron.scene.words",

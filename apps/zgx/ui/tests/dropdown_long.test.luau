@@ -1,14 +1,7 @@
--- A dropdown over thousands of items (a repository's branches) builds the
--- rows in view, not every one: opening it and typing in its search cost
--- what a screenful does. The keys still reach every row: round past the
--- first to the last, or down the whole list, each highlighted row scrolled
--- into view and picked by Enter. On ui/dropdown_long_fixture.luau.
-
 local function settle(app: any)
 	app:frames(30)
 end
 
--- A node's box from its tree line (the first holding `text`, and `also`).
 local function box(app: any, text: string, also: string?): { x: number, y: number, w: number, h: number }?
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(text, 1, true) and (also == nil or line:find(also, 1, true)) then
@@ -21,8 +14,6 @@ local function box(app: any, text: string, also: string?): { x: number, y: numbe
 	return nil
 end
 
--- Whether the option named `name` (its tile's letter before it, or not)
--- shows whole inside the open list.
 local function in_view(app: any, name: string): boolean
 	local row = box(app, ' option "', `{name}"`) or box(app, ' option "', `{name} `)
 	local list = box(app, " scroll ")
@@ -32,8 +23,6 @@ local function in_view(app: any, name: string): boolean
 	return row.y >= list.y and row.y + row.h <= list.y + list.h
 end
 
--- (The fixture's refs: the 2,000th is "origin/wing/dropdown-2000", the
--- 300th "origin/release/dropdown-300".)
 test("long dropdown: a long list builds only the rows in view", function()
 	local app = mount("dropdown_long_fixture.luau")
 	app:resize(960, 900)
@@ -45,13 +34,11 @@ test("long dropdown: a long list builds only the rows in view", function()
 	expect(built > 0).to_be(true)
 	expect(built < 40).to_be(true)
 	expect(in_view(app, "gael/perf-1")).to_be(true)
-	-- Typing narrows it, as few built.
 	app:type('role:textbox "Search branches…"', "origin/")
 	settle(app)
 	built = app:count("role:option")
 	expect(built > 0 and built < 40).to_be(true)
 	expect(app:has('role:option "gael/perf-1 current"')).to_be(false)
-	-- And cleared, the same window again.
 	app:key("cmd+a")
 	app:key("Backspace")
 	settle(app)
@@ -67,7 +54,6 @@ test("long dropdown: the keys round to the last of thousands, in view, and pick 
 	settle(app)
 	app:click('role:button "Branch"')
 	settle(app)
-	-- On the chosen (the first), ↑ rounds to the last.
 	app:key("ArrowUp")
 	settle(app)
 	expect(in_view(app, "origin/wing/dropdown-2000")).to_be(true)
@@ -76,8 +62,6 @@ test("long dropdown: the keys round to the last of thousands, in view, and pick 
 	settle(app)
 	expect(app:state("test_long_branch")).to_be("origin/wing/dropdown-2000")
 
-	-- Rows with a description (taller) and an action after the items: from
-	-- the third, ↑ three times is the action, a fourth the last item.
 	app:set_state("test_long_open", 1)
 	settle(app)
 	for _ = 1, 4 do

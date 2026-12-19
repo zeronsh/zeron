@@ -1,10 +1,3 @@
-/**
- * A wake far slower than normal: the user hears so (`stage: "slow"`), a resume
- * stuck in provisioning is stopped and resumed again, and the timeline says
- * why. The fake Boat's `stallResumes` sticks the next resumes in provisioning
- * until a stop, as real Boat did for 7 to 11 minutes. The slow mark is 3 s here
- * (`CLOUD_WAKE_SLOW_SECONDS`), 45 s in production.
- */
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { listLedger } from "../../src/cloud/metering";
@@ -33,14 +26,12 @@ describe("a wake far slower than normal", () => {
     const resumesBefore = (await callsFor(s.sandboxId, "resume")).length;
     expect((await call("POST", `/cloud/org1/sessions/${s.chatId}/wake`, userBearer(s.user), {})).status).toBe(200);
 
-    // Stuck: the session says it's slow, while still starting.
     await expect.poll(async () => (await session(s.user, s.chatId))?.stage, { timeout: 15_000, interval: 200 }).toBe("slow");
-    // Kicked: stopped, then resumed again, and this time it comes up.
     await expect.poll(async () => (await callsFor(s.sandboxId, "resume")).length, { timeout: 20_000, interval: 200 }).toBe(resumesBefore + 2);
-    expect((await callsFor(s.sandboxId, "stop")).length).toBeGreaterThanOrEqual(2); // the sleep's, and the kick's
+    expect((await callsFor(s.sandboxId, "stop")).length).toBeGreaterThanOrEqual(2);
     await runnerToken(s.user, s.deviceId, s.key);
     const ready = await waitForSession(s.user, s.chatId, "ready", 20_000);
-    expect(ready?.stage).toBeUndefined(); // heard from: no longer slow
+    expect(ready?.stage).toBeUndefined();
 
     const entries = await ledger(s.user);
     expect(entries.find((e) => e.event === "wake_slow")?.detail).toBe("resume still provisioning after 3 s");
@@ -67,7 +58,6 @@ describe("a wake far slower than normal", () => {
     expect((await ledger(s.user)).find((e) => e.event === "wake_slow")?.detail).toBe(
       "machine up, engine not heard from after 3 s"
     );
-    // Not kicked: the machine itself came up.
     expect((await callsFor(s.sandboxId, "stop")).length).toBe(1);
     await runnerToken(s.user, s.deviceId, s.key);
     const ready = await waitForSession(s.user, s.chatId, "ready", 20_000);

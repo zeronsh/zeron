@@ -13,7 +13,6 @@ const card = {
   sky: 3389156178
 };
 
-/** The `#card` data block of a page, parsed. */
 const dataBlock = (html: string): Record<string, unknown> => {
   const m = /<script type="application\/json" id="card">(.*?)<\/script>/s.exec(html);
   if (!m) throw new Error("no data block");
@@ -124,7 +123,6 @@ describe("the card's badges", async () => {
   };
   type Box = { x: number; y: number; w: number; h: number; border?: number; fill?: unknown };
   type Run = { text: string; x: number; baseline: number };
-  /** The badge pills (20 high) and their labels, left to right. */
   const pills = (member: object) => {
     const { boxes, runs } = layoutCard(member) as { boxes: Box[]; runs: Run[] };
     const row = boxes.filter((b) => b.h === 20).sort((a, b) => a.x - b.x);
@@ -141,7 +139,6 @@ describe("the card's badges", async () => {
     expect(both.row).toHaveLength(2);
     for (const pill of both.row) expect(pill).toMatchObject({ border: 1 });
     for (const pill of both.row) expect(pill.fill).toBeUndefined();
-    // One row, 4 apart; V3 BETA's pill fits its seven characters.
     expect(both.row[1]!.y).toBe(both.row[0]!.y);
     expect(both.row[1]!.x).toBe(both.row[0]!.x + both.row[0]!.w + 4);
     expect(both.row[1]!.w).toBe(8 + 7 * (0.6 * 10 + 1) + 8 + 2);
@@ -167,7 +164,6 @@ describe("the card's badges", async () => {
       badges: [{ id: "maintainer", name: "Maintainer", icon: null }, ...graham.badges]
     });
     expect(labels).toEqual(["MAINTAINER", "CLOUD TESTER", "V3 BETA"]);
-    // The ink pill's fill, no border; the others stay outline pills.
     expect(row[0]).toMatchObject({ fill: [0x16, 0x16, 0x16, 0x80] });
     expect(row[0]!.border).toBeUndefined();
     for (const pill of row.slice(1)) expect(pill).toMatchObject({ border: 1 });

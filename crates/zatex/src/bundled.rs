@@ -1,38 +1,19 @@
-//! Math fonts compiled into the binary (feature `bundled`): six faces, each
-//! falling back to STIX Two Math for what it lacks. A face loads on first use
-//! and is shared, so every host and thread uses the same parsed font and
-//! caches; faces nobody picks are never parsed (their bytes stay untouched
-//! pages of the binary).
-//!
-//! [`layout`] numbers glyph fonts against one fixed table ([`FONTS`],
-//! [`font_at`]) rather than the chosen face's fallback chain, so a host can
-//! resolve a glyph's font without knowing which face laid it out.
-
 use std::sync::{Arc, OnceLock};
 
 use crate::{Error, Formula, Item, MathFont, Options};
 
-/// The bundled faces apps can pick between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Face {
-    /// Fira Math: a sans face that sits beside UI sans-serifs.
     #[default]
     Fira,
-    /// STIX Two Math: Times-like; covers everything, so it backs every face.
     StixTwo,
-    /// New Computer Modern Math, Book weight: the LaTeX look, a little
-    /// heavier than Latin Modern so it holds up at UI sizes.
     ComputerModern,
-    /// Libertinus Math: Linux Libertine's warm book serif.
     Libertinus,
-    /// TeX Gyre Pagella Math: Palatino.
     Pagella,
-    /// Euler Math: Zapf's upright, handwritten math (AMS Euler).
     Euler,
 }
 
 impl Face {
-    /// Every face, in table order.
     pub const ALL: [Face; 6] = [
         Face::Fira,
         Face::StixTwo,
@@ -42,8 +23,6 @@ impl Face {
         Face::Euler,
     ];
 
-    /// The face's own font in the [`font_at`] table. Append-only, so an
-    /// index a host stored or sent across FFI never changes meaning.
     pub fn index(self) -> u8 {
         self as u8
     }
@@ -60,7 +39,6 @@ impl Face {
     }
 }
 
-/// How many fonts [`layout`] can name: one per [`Face`], by [`Face::index`].
 pub const FONTS: u8 = Face::ALL.len() as u8;
 
 fn stix_arc() -> &'static Arc<MathFont> {
@@ -70,7 +48,6 @@ fn stix_arc() -> &'static Arc<MathFont> {
     })
 }
 
-/// The font for `face` (with its fallback chain), loaded on first use.
 pub fn font(face: Face) -> &'static MathFont {
     static FONTS: [OnceLock<MathFont>; Face::ALL.len()] = [const { OnceLock::new() }; 6];
     if face == Face::StixTwo {
@@ -83,9 +60,6 @@ pub fn font(face: Face) -> &'static MathFont {
     })
 }
 
-/// The font a [`layout`]ed glyph's `font` index names (see [`FONTS`]): that
-/// face's own font, whose [`MathFont::data`] and [`MathFont::outline`] are
-/// its own. Out-of-range indices name STIX Two.
 pub fn font_at(index: u8) -> &'static MathFont {
     match Face::ALL.get(index as usize) {
         Some(&face) => font(face),
@@ -93,11 +67,8 @@ pub fn font_at(index: u8) -> &'static MathFont {
     }
 }
 
-/// [`crate::layout`] in a bundled face, with glyph font indices into the
-/// fixed table [`font_at`] resolves — the same for every face.
 pub fn layout(source: &str, face: Face, options: &Options) -> Result<Formula, Error> {
     let mut formula = crate::layout(source, font(face), options)?;
-    // A chain is the face then STIX Two (STIX Two's is just itself).
     let table = |chain: u8| match (chain, face) {
         (0, face) => face.index(),
         _ => Face::StixTwo.index(),
@@ -158,10 +129,8 @@ mod tests {
                 }
             }
         }
-        // Fira has no script letters: they come from STIX Two.
         let f = layout(r"\mathcal{L}", Face::Fira, &opts).unwrap();
         assert!(matches!(f.items[0], Item::Glyph { font: 1, .. }));
-        // Its own letters stay its own.
         let f = layout("x", Face::Euler, &opts).unwrap();
         assert!(matches!(f.items[0], Item::Glyph { font, .. } if font == Face::Euler.index()));
     }

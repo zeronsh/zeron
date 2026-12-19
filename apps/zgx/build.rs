@@ -1,14 +1,3 @@
-//! Zeron's version, as `ZERON_VERSION`: the root workspace's
-//! (`[workspace.package] version` in ../../Cargo.toml). zgx is a workspace of
-//! its own at 0.0.0, so its crate version says nothing of which Zeron this
-//! is. Templates are stamped with it (src/plugins/live.rs), and one made for
-//! another Zeron reads as out of date.
-//!
-//! And the app's own version, as `ZERON_APP_VERSION`: a beta build's
-//! (`ZERON_BETA_VERSION=0.2.136-beta.1` at build time, the release
-//! workflow's), else Zeron's. `zeron --version` prints it and the updater
-//! compares releases with it.
-
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         use std::{path::PathBuf, process::Command};
@@ -38,9 +27,6 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=AVFoundation");
     }
 
-    // (Read as it runs, not with `env!`: a target dir shared between
-    // checkouts can run a build script compiled in another, which then
-    // read that checkout's manifest, or none once it was removed.)
     let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
     let manifest = std::path::Path::new(&dir).join("../../Cargo.toml");
     println!("cargo:rerun-if-changed={}", manifest.display());
@@ -55,8 +41,6 @@ fn main() {
     println!("cargo:rustc-env=ZERON_VERSION={version}");
     println!("cargo:rustc-env=ZERON_APP_VERSION={app}");
 
-    // On Windows, Zeron's icon in the exe: without one the taskbar shows
-    // the system's blank one, and zgx has none to give the window.
     println!("cargo:rerun-if-changed=../../dist/windows/zeron.rc");
     println!("cargo:rerun-if-changed=../../dist/windows/zeron.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
@@ -70,7 +54,6 @@ fn main() {
     }
 }
 
-/// `version = "…"` under `[workspace.package]`.
 fn workspace_version(toml: &str) -> Option<String> {
     let mut inside = false;
     for line in toml.lines() {

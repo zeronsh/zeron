@@ -129,11 +129,9 @@ describe("grok", () => {
     const secret = grokSecret();
     expect(grokRefreshDue(secret, NOW)).toBe(false);
     expect(grokRefreshDue(secret, NOW + 31 * 60_000)).toBe(true);
-    // A refreshed token's life is known: half of a short one.
     const short = grokSecret({ issuedAt: NOW, expiresAt: NOW + 10 * 60_000 });
     expect(grokRefreshDue(short, NOW + 4 * 60_000)).toBe(false);
     expect(grokRefreshDue(short, NOW + 6 * 60_000)).toBe(true);
-    // An upload's isn't (it may be nearly spent): the fixed margin.
     expect(grokSecret().issuedAt).toBe(0);
     expect(grokRefreshDue(grokSecret({ expiresAt: NOW + 20 * 60_000 }), NOW)).toBe(true);
     const created = parseGrokUpload(
@@ -141,7 +139,6 @@ describe("grok", () => {
       NOW
     );
     expect(created.ok && created.secret.issuedAt).toBe(NOW - 50 * 60_000);
-    // An upload that named no expiry is refreshed at its first grant.
     expect(grokRefreshDue(grokSecret({ expiresAt: 0 }), NOW)).toBe(true);
   });
 

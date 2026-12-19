@@ -1,9 +1,5 @@
-//! A reload gives focus back to a plain focusable node, but not to a
-//! `ui.list` row (zgx-asks/list-row-focus-reload). `cargo test -- --nocapture`
-//! from this folder: the plain node passes, the row fails.
 use zgx_script::{ScriptHost, testing::TestApp};
 
-/// Clicks `target`, reloads, and says whether it was focused before and after.
 fn focus_across_reload(target: &str) -> (bool, bool) {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/app.luau");
     let mut app = TestApp::new(move |rt| ScriptHost::new(rt, path.clone()));
@@ -28,7 +24,5 @@ fn a_plain_node_keeps_focus_across_a_reload() {
 
 #[test]
 fn a_list_row_keeps_focus_across_a_reload() {
-    // Today: (true, false). The row is rebuilt under the same key and
-    // nothing is focused after the reload.
     assert_eq!(focus_across_reload("role:treeitem \"r3\""), (true, true));
 }

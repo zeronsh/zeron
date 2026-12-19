@@ -1,9 +1,3 @@
--- A file viewer on a file made up here, for
--- tests/file_viewer_in_place.test.luau, in each of its header shapes
--- (#line, #stack, #path): the file open is `test_viewer_doc`, set to
--- another to open it. Here, beside app.luau, as a mounted script
--- loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -16,7 +10,6 @@ local doc = ui.state("test_viewer_doc", {
 	status = "modified",
 } :: any)
 
--- Each header shape, one over another.
 local function viewer(head: string): Node
 	return ui.column {
 		id = head,

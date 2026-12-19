@@ -1,22 +1,6 @@
--- A table of data laid straight on the page: no frame or fills, a quiet
--- header over a hairline, hairlines between rows, a row washed under the
--- pointer. Its first column's text lines up with the words around it; the
--- wash hangs past the text either side by a cell's padding. Columns share
--- the width evenly unless given one (`w`); what's too long for its column
--- wraps, the header's too, and a row's cells line up along their first line.
--- For a reply's markdown table, see ds/markdown; this is for data a screen
--- or a visual lays out itself, whose cells may be any node.
---
---   DataTable {
---     columns = { { label = "Name" }, { label = "ms", align = "end" } },
---     rows = 12,
---     cell = function(r, c) return ui.text { … } end,
---   }
-
 export type Column = { label: string?, align: ("start" | "center" | "end")?, w: number? }
 export type Props = {
 	columns: { Column },
-	-- How many rows (and columns, if more than `columns` names).
 	rows: number,
 	count: number?,
 	cell: (row: number, column: number) -> Node,
@@ -103,8 +87,6 @@ return function(props: Props): Node
 		class = "data-table",
 		role = "group",
 		label = props.label,
-		-- (Out past the words' edge by a cell's padding, so the text lines up
-		-- with them and the wash hangs past it.)
 		mx = ui.raw(-pad, "a cell's padding: the first column's text on the words' edge"),
 		self = "stretch",
 		out,

@@ -1,10 +1,3 @@
-//! Settings → Archived with thousands of sessions (ui/screens/settings/archived,
-//! `ds.Settings.EachList`): rows built only as the page shows them, which the
-//! Lua test kit checks (ui/tests/settings_archived). What it can't: a hot
-//! reload puts the page back where it stood, the same rows in the same
-//! places; and a row's wash under the pointer, read off the scene, runs edge
-//! to edge inside the card's own edge.
-
 use std::path::PathBuf;
 
 use zgx::scene::{NodeId, NodeKind, Rect};
@@ -16,7 +9,6 @@ fn ui_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
 }
 
-/// The shell on Settings → Archived, two thousand sessions shown.
 fn archived() -> TestApp {
     let mut app = TestApp::new(|runtime| {
         let host = ScriptHost::new(runtime, ui_dir().join("shell_fixture.luau"));
@@ -38,7 +30,6 @@ fn archived() -> TestApp {
     app
 }
 
-/// Each row of `Chat <n>` built: its words and where it stands.
 fn rows(app: &mut TestApp) -> Vec<(String, f32)> {
     let mut out = Vec::new();
     for line in app.tree().lines() {
@@ -46,7 +37,6 @@ fn rows(app: &mut TestApp) -> Vec<(String, f32)> {
         let Some(at) = line.find("\"Chat ") else {
             continue;
         };
-        // `@12 "Chat 3" 409,223 638x60`: a row, not its words inside it.
         if !line[..at]
             .trim_end()
             .ends_with(|c: char| c.is_ascii_digit())
@@ -90,8 +80,6 @@ fn a_reload_puts_the_page_back_with_the_same_rows_in_the_same_places() {
     assert_eq!(rows(&mut app), before, "the same rows, where they stood");
 }
 
-/// The box a row's wash is painted on, under the pointer or not: the nearest
-/// box around `row` with a fill, and that fill's alpha.
 fn wash(app: &TestApp, row: NodeId) -> Option<(Rect, u8)> {
     let scene = app.ui.scene.borrow();
     let mut at = scene.parent(row);

@@ -1,28 +1,14 @@
--- A multi-line text field: the field's frame round a textarea that grows
--- with what is written, from `rows` lines to `max_rows`, and scrolls past
--- that. The height eases as it grows, measured from the wrapped text (as
--- the composer measures its draft).
---
--- `TextArea { value = state, label = "Description", rows = 3, max_rows = 8 }`.
--- `subject = { soft = 50, max = 72, body = 72 }` holds a commit message to
--- git's rules: the first line, the subject, wants 50 characters and has to
--- stop by 72; every line after it wraps by 72. What runs past a line's limit
--- takes the warning's ink (past a subject's hard limit, the danger's), on
--- whichever line it is, and the count says which line is over.
-
 local locale = require("@self/locale")
 local control = require("@self/control")
 local field = require("@self/field")
 
 export type Props = {
 	value: State<string>,
-	-- (Each takes a message, `ui.t`.)
 	label: Label?,
 	placeholder: (string | Message)?,
 	hint: Label?,
 	error: Props_error,
 	count: field.Count?,
-	-- A commit message's subject line: its length counted against these.
 	subject: { soft: number, max: number?, body: number? }?,
 	rows: number?,
 	max_rows: number?,
@@ -30,10 +16,8 @@ export type Props = {
 	disabled: boolean?,
 	name: (string | Message)?,
 	autofocus: boolean?,
-	-- ⌘Enter (a form's submit from a multi-line field).
 	on_submit: ((text: string) -> ())?,
 	on_key: ((e: any) -> boolean?)?,
-	-- Markdown as it is typed, or a code editor's: a textarea `highlight`.
 	highlight: any?,
 	mono: boolean?,
 	w: number?,
@@ -41,8 +25,6 @@ export type Props = {
 	grow: number?,
 }
 
--- Padding above and below the text inside the frame (zeron.space.tight,
--- in points for the height's sum).
 local PAD_Y = 6
 
 local function first_line(s: string): string
@@ -68,7 +50,6 @@ return ui.component(function(props: Props): Node
 	local count: field.Count? = props.count
 	local subject = props.subject
 	local body_limit = if subject then subject.body or 72 else 0
-	-- The first body line past its limit: its number, and its length.
 	local function long_line(): (number?, number)
 		local n = 0
 		for line in string.gmatch(value:get() .. "\n", "([^\n]*)\n") do
@@ -87,8 +68,6 @@ return ui.component(function(props: Props): Node
 			end,
 			soft = subject.soft,
 			max = subject.max,
-			-- A subject over its limit speaks first; a good one gives way to
-			-- a long line further down, named, or nothing would explain its ink.
 			say = function(n: number): (string?, boolean?)
 				local at, len = long_line()
 				if at and n <= subject.soft then
@@ -99,14 +78,9 @@ return ui.component(function(props: Props): Node
 		}
 		count = subject_count
 	end
-	-- Past a line's limit: the characters beyond it in amber (past a
-	-- subject's hard one, red). Mid steps of the palette, the same in both
-	-- themes: a textarea keeps a line's colours until the line changes, so
-	-- a theme's own ink would stay the theme it was typed in.
 	local highlight = props.highlight
 	if subject and not highlight then
 		highlight = function(text: string, state: number)
-			-- The first line is the subject; every other is held to the body's.
 			local is_subject = state == 0
 			local soft = if is_subject then subject.soft else body_limit
 			local spans = {}
@@ -169,8 +143,6 @@ return ui.component(function(props: Props): Node
 			end
 		end,
 		area,
-		-- The measure: the text wrapped as the field wraps it (a mark after
-		-- it, so a last empty line counts), unseen.
 		ui.text {
 			ref = measure,
 			absolute = true,

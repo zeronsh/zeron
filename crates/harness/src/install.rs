@@ -1,4 +1,3 @@
-//! Explicit, user-requested CLI installation. Catalog probes never call this module's executor.
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -43,23 +42,12 @@ enum Method {
     Brew,
 }
 
-// Commands verified against these vendor pages with curl -fsSL on 2026-09-21.
-// https://code.claude.com/docs/en/setup
-// https://github.com/openai/codex/blob/main/README.md
-// https://cursor.com/docs/cli/installation
-// https://opencode.ai/docs/
-// https://pi.dev/docs/latest
-// https://docs.x.ai/developers/release-notes and https://docs.x.ai/build/enterprise
-// https://hermes-agent.nousresearch.com/docs/getting-started/installation
-// https://cli.devin.ai/
 fn methods(id: HarnessId, platform: Platform) -> Vec<Method> {
     use HarnessId::*;
     use Method::*;
     let windows = platform == Platform::Windows;
     match id {
-        // A registry agent installs from its registry entry
-        // (`crate::acp_registry`), never through a vendor script.
-        Mock | Registry(_) => vec![],
+        Mock | Registry(_) | Unrecognized(_) => vec![],
         Fx if windows => vec![],
         Fx => vec![Shell("curl -fsSL https://fx.sh/setup.sh | bash", "bash")],
         Antigravity => vec![Archive],
@@ -92,6 +80,8 @@ fn methods(id: HarnessId, platform: Platform) -> Vec<Method> {
             Shell("curl -fsSL https://pi.dev/install.sh | sh", "sh"),
             Npm("@earendil-works/pi-coding-agent", true),
         ],
+        Omp if windows => vec![PowerShell("irm https://omp.sh/install.ps1 | iex")],
+        Omp => vec![Shell("curl -fsSL https://omp.sh/install | sh", "sh")],
         Grok if windows => vec![Npm("@xai-official/grok", false)],
         Grok => vec![
             Shell("curl -fsSL https://x.ai/cli/install.sh | bash", "bash"),
@@ -157,7 +147,6 @@ pub fn can_install(id: HarnessId) -> bool {
     selected(id).is_some()
 }
 
-/// Portable documented fallback for viewers of a device without installer prerequisites.
 pub fn manual_command(id: HarnessId) -> Option<&'static str> {
     use HarnessId::*;
     Some(match id {
@@ -166,12 +155,13 @@ pub fn manual_command(id: HarnessId) -> Option<&'static str> {
         Cursor => "curl https://cursor.com/install -fsS | bash",
         Opencode => "npm install -g @opencode/cli",
         Pi => "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
+        Omp => "curl -fsSL https://omp.sh/install | sh",
         Grok => "npm install -g @xai-official/grok",
         Hermes => "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
         Devin => "curl -fsSL https://cli.devin.ai/install.sh | bash",
         Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
         Fx => "curl -fsSL https://fx.sh/setup.sh | bash",
-        Antigravity | Mock | Registry(_) => return None,
+        Antigravity | Mock | Registry(_) | Unrecognized(_) => return None,
     })
 }
 
@@ -183,12 +173,14 @@ fn cli_and_dir(id: HarnessId) -> (&'static str, &'static str) {
         Cursor => ("cursor-agent", "~/.local/bin or ~/.cursor/bin"),
         Opencode => ("opencode", "~/.opencode/bin or the npm global bin"),
         Pi => ("pi", "the npm global bin"),
+        Omp => ("omp", "~/.local/bin or ~/.bun/bin"),
         Grok => ("grok", "~/.grok/bin or the npm global bin"),
         Hermes => ("hermes", "~/.local/bin or ~/.hermes/bin"),
         Devin => ("devin", "~/.local/bin"),
-        Antigravity => ("agy_acp_server", "~/.zeron/adapters"),
+        Antigravity => ("antigravity", "~/.zeron/adapters"),
         Muse => ("muse", "~/.local/bin"),
         Mock => ("mock", "PATH"),
+        Unrecognized(unknown) => (unknown.slug(), "PATH"),
         Fx => ("fx", "~/.local/bin"),
         Registry(agent) => (agent.registry_id(), "~/.zeron/agents"),
     }
@@ -202,12 +194,13 @@ pub fn installed(id: HarnessId) -> bool {
         Cursor => crate::CursorHarness::new().installed(),
         Opencode => crate::OpencodeHarness::new().installed(),
         Pi => crate::PiHarness::new().installed(),
+        Omp => crate::OmpHarness::new().installed(),
         Grok => crate::AcpHarness::grok().installed(),
         Hermes => crate::AcpHarness::hermes().installed(),
         Devin => crate::AcpHarness::devin().installed(),
         Antigravity => crate::AcpHarness::antigravity().installed(),
         Muse => crate::MuseHarness::new().installed(),
-        Mock => false,
+        Mock | Unrecognized(_) => false,
         Fx => crate::AcpHarness::fx().installed(),
         Registry(agent) => crate::acp_registry::installed(agent),
     }
@@ -215,10 +208,12 @@ pub fn installed(id: HarnessId) -> bool {
 
 fn invalidate_versions(id: HarnessId) {
     let (cli, _) = cli_and_dir(id);
-    if id == HarnessId::Cursor {
-        crate::executable::invalidate_versions(&[cli, "agent"]);
-    } else {
-        crate::executable::invalidate_versions(&[cli]);
+    match id {
+        HarnessId::Cursor => crate::executable::invalidate_versions(&[cli, "agent"]),
+        HarnessId::Antigravity => {
+            crate::executable::invalidate_versions(&[cli, "agy_acp_server"]);
+        }
+        _ => crate::executable::invalidate_versions(&[cli]),
     }
 }
 
@@ -232,12 +227,6 @@ fn post_install(id: HarnessId) -> Result<(), HarnessError> {
     )))
 }
 
-/// Take out of the installer's PATH every directory where `cli` is a sandbox
-/// image's lazy-installer stand-in ([`crate::executable::is_lazy_installer`]):
-/// an agent's installer that finds it takes the agent for installed (OpenCode's
-/// "already installed", the stand-in answering `--version`) or reinstalls it
-/// where the image put it (Pi's npm under a root-owned `/usr/local`), and the
-/// real CLI never lands where Zeron looks for it.
 fn hide_stand_ins(command: &mut Command, cli: &str) {
     let std = command.as_std_mut();
     let path = std
@@ -266,9 +255,6 @@ fn configure(command: &mut Command) {
             command.env_remove(key);
         }
     }
-    // Preserve explicit PATH additions and include the user's login-shell
-    // toolchains; a preferred Node (a Cloud machine's newest) first, so an
-    // installer's npm installs with the Node the agent will run on.
     let mut paths: Vec<_> = crate::preferred_node_dir()
         .map(std::path::Path::to_path_buf)
         .into_iter()
@@ -281,7 +267,6 @@ fn configure(command: &mut Command) {
     if let Some(path) = crate::shell_env::user_path() {
         paths.extend(std::env::split_paths(&path));
     }
-    // npm can be found in a managed toolchain even when shell startup was disabled.
     if let Some(npm) =
         crate::adapter_install::find_npm().and_then(|p| p.parent().map(PathBuf::from))
     {
@@ -347,8 +332,6 @@ fn shell_command(script: &str) -> Result<Command, HarnessError> {
     Ok(cmd)
 }
 
-/// One install of an agent at a time, whoever asks (Settings' Install, a
-/// sign-in installing its agent first): a second waits for the first.
 fn install_lock(id: HarnessId) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     LOCKS
@@ -360,10 +343,6 @@ fn install_lock(id: HarnessId) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Only the explicit Install RPC (and a sign-in installing its agent first)
-/// may call this; dropping the future also kills its process group. An
-/// install of the same agent under way is waited for, and one that leaves it
-/// installed is all this one does.
 pub async fn install_harness(id: HarnessId, cancel: CancellationToken) -> Result<(), HarnessError> {
     let lock = install_lock(id);
     let waited = lock.try_lock().is_err();
@@ -396,7 +375,6 @@ pub async fn install_harness(id: HarnessId, cancel: CancellationToken) -> Result
     post_install(id)
 }
 
-/// Injection seam for integration tests; unavailable in production builds.
 #[cfg(feature = "installer-fixture")]
 pub async fn install_with_command(
     id: HarnessId,
@@ -412,9 +390,6 @@ pub async fn install_with_command(
 }
 
 async fn capture(mut pipe: impl AsyncRead + Unpin, tail: StderrTail) {
-    // Fixed-size chunks also bound memory for installers emitting an enormous line.
-    // Retain a partial line until newline, and discard overflow until that newline so
-    // a credential split across reads can never leak as an unmarked continuation.
     let mut chunk = [0; 1024];
     let mut line = Vec::new();
     loop {
@@ -473,12 +448,13 @@ async fn run(
 mod tests {
     use super::*;
 
-    const IDS: [HarnessId; 11] = [
+    const IDS: [HarnessId; 12] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
         HarnessId::Opencode,
         HarnessId::Pi,
+        HarnessId::Omp,
         HarnessId::Grok,
         HarnessId::Hermes,
         HarnessId::Fx,
@@ -510,7 +486,6 @@ mod tests {
             .and_then(|(_, v)| v.map(|v| v.to_os_string()))
             .unwrap();
         assert_eq!(std::env::split_paths(&kept).collect::<Vec<_>>(), vec![tools.clone()]);
-        // Another agent's installer keeps that directory.
         let mut other = Command::new("sh");
         other.env("PATH", &path);
         hide_stand_ins(&mut other, "opencode");
@@ -518,12 +493,6 @@ mod tests {
         assert_eq!(kept, path);
     }
 
-    /// A vendor script runs under the shell it's written for, the one its
-    /// method requires: `sh` is dash on Linux (a Cloud machine's), and a
-    /// bash script piped to it fails on its first bashism (Muse Code's
-    /// `set -o pipefail`), though macOS's `sh` is bash and runs it. Muse's,
-    /// Claude Code's, Cursor's, OpenCode's, Grok's, Hermes', Devin's and fx's
-    /// are bash scripts; only Codex's and Pi's are POSIX `sh`.
     #[test]
     fn each_script_is_piped_to_the_shell_it_requires() {
         for id in IDS {
@@ -531,7 +500,7 @@ mod tests {
                 for method in methods(id, platform) {
                     if let Method::Shell(script, shell) = method {
                         assert!(script.ends_with(&format!("| {shell}")), "{id:?}: `{script}` isn't run by {shell}");
-                        let posix = matches!(id, HarnessId::Codex | HarnessId::Pi);
+                        let posix = matches!(id, HarnessId::Codex | HarnessId::Pi | HarnessId::Omp);
                         assert_eq!(shell, if posix { "sh" } else { "bash" }, "{id:?}");
                     }
                 }
@@ -545,12 +514,8 @@ mod tests {
         }
     }
 
-    /// A second install of the same agent waits for the first, and does no
-    /// more once it left the agent installed; a cancel while waiting stops
-    /// it at once.
     #[tokio::test]
     async fn one_install_of_an_agent_at_a_time() {
-        // (An agent no other test installs.)
         let id = HarnessId::Fx;
         let held = install_lock(id).lock_owned().await;
         let cancel = CancellationToken::new();

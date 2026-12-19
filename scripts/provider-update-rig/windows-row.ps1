@@ -1,8 +1,3 @@
-# One rig row on one throwaway engine (scripts/provider-update-rig/README.md,
-# "Starting a throwaway engine"), with the isolation the task asks for: its own
-# port, data dir, PATH, USERPROFILE/HOME, APPDATA, LOCALAPPDATA, and every
-# provider path pinned (the target to its sandboxed install, the rest to a
-# path that doesn't exist).
 param(
   [Parameter(Mandatory)] [ValidateSet("before","after")] [string] $Label,
   [Parameter(Mandatory)] [string] $Row,
@@ -12,8 +7,8 @@ param(
   [int] $Seconds = 240,
   [string[]] $ExtraPath = @(),
   [switch] $CheckOnly,
-  [string] $AfterApply = "",  # run while applywatch runs (W3, W6)
-  [string] $BeforeExe = ""     # default: ..\zeron-before\target-before\debug\zeron-engine.exe
+  [string] $AfterApply = "",
+  [string] $BeforeExe = ""
 )
 $ErrorActionPreference = "Stop"
 $rig = "$env:TEMP\zeron-rig"
@@ -51,7 +46,6 @@ foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$
 $engine.Id | Out-File "$run\engine.pid"
 
 $ErrorActionPreference = "Continue"
-# Windows PowerShell 5.1 drops the `"` inside native arguments: escape them.
 function Rc { param([Parameter(ValueFromRemainingArguments)] $rest) $a = $rest | ForEach-Object { "$_".Replace('"', '\"') }; & $c @a 2>&1 | ForEach-Object { "$_" } }
 try {
 foreach ($h in "claude-code","codex","cursor","devin","grok","hermes","pi","opencode","antigravity","muse","fx") {

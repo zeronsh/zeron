@@ -1,28 +1,4 @@
 #!/usr/bin/env python3
-"""Fake ACP agent whose turn calls one MCP tool.
-
-Speaks just enough ACP over stdio (initialize, session/new|load, the
-model/config sets, session/prompt, session/cancel). On each prompt it starts
-the stdio MCP servers it received in `session/new` `mcpServers`, does the MCP
-handshake, and calls one tool; the reply text is the `tools/call` result as
-compact JSON (`{"content": [...], "structuredContent": ..., "isError": ...}`),
-or a one-line `fake-acp-tool: ...` message when nothing could be called.
-
-Which tool:
-  FAKE_ACP_CALL_TOOL=<name>   the tool to call (required, unless the prompt
-                              names one, below)
-  FAKE_ACP_CALL_ARGS=<json>   its arguments (default {})
-  A prompt `call-tool <name> [<json args>]` overrides both for that turn.
-
-Which server:
-  FAKE_ACP_MCP_SERVER=<name>  call it on this `mcpServers` entry only;
-                              otherwise each entry is asked (`tools/list`) in
-                              order and the first that lists the tool is used.
-  FAKE_ACP_TOOL_TIMEOUT=<s>   per MCP request (default 60)
-
-Run it as any ACP slot, e.g. GROK_EXECUTABLE=/abs/path/fake-acp-tool.py.
-Diagnostics go to stderr; stdout carries only ACP frames.
-"""
 import json
 import os
 import queue
@@ -50,7 +26,6 @@ def reply_text(text):
 
 
 class McpServer:
-    """One stdio MCP server child, newline-delimited JSON-RPC."""
 
     def __init__(self, spec, cwd):
         env = dict(os.environ)
@@ -94,8 +69,6 @@ class McpServer:
                 message = json.loads(line)
             except ValueError:
                 continue
-            # Server notifications (e.g. notifications/tools/list_changed)
-            # and anything else without our id are skipped.
             if message.get("id") != ident or "method" in message:
                 continue
             if "error" in message:
@@ -137,7 +110,7 @@ def call_tool(servers, cwd, tool, args):
                     continue
             result = server.request("tools/call", {"name": tool, "arguments": args})
             return json.dumps(result, separators=(",", ":"))
-        except Exception as error:  # report it as the reply, keep serving
+        except Exception as error:
             log(str(error))
             if pinned:
                 return f"fake-acp-tool: {error}"
@@ -176,12 +149,11 @@ def main():
         method, ident = frame.get("method"), frame.get("id")
         params = frame.get("params") or {}
         if method is None:
-            continue  # a response to something we never asked
+            continue
         if method == "initialize":
             emit({"id": ident, "result": {"protocolVersion": 1,
                                           "agentCapabilities": {"loadSession": True}}})
         elif method in ("session/new", "session/load"):
-            # Discovery opens sessions with no servers; keep the last real set.
             if params.get("mcpServers"):
                 servers = params["mcpServers"]
             cwd = params.get("cwd") or cwd
@@ -202,7 +174,6 @@ def main():
                 reply_text("fake-acp-tool: set FAKE_ACP_CALL_TOOL or prompt `call-tool <name> [json]`")
             emit({"id": ident, "result": {"stopReason": "end_turn"}})
         elif ident is not None:
-            # session/set_model, session/set_config_option, session/set_mode, …
             emit({"id": ident, "result": {}})
 
 

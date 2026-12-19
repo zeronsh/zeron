@@ -1,19 +1,3 @@
-//! The Zeron engine this app works through: its account (src/auth.rs), the
-//! agents on this Mac (src/agents.rs) and GitHub for Cloud (src/github.rs)
-//! are all the engine's, reached over its local IPC ([`rpc`]). One
-//! connection for every window, kept open: dialled again when it drops,
-//! the engine started when nothing answers ([`manager`], which also says
-//! which engine and refuses production's).
-//!
-//! Callers `call` a method (waiting for a connection first) or ask to hear
-//! each new connection (`on_connect`) to start their watches on it.
-//!
-//! A launch has no connection until its engine answers, and that can take as
-//! long as the engine before it takes to leave. Until then nothing is wrong:
-//! calls wait and screens stay loading (`keeps_waiting`, `says_unreachable`).
-//! An engine that answered and went is reconnected to in the same way, and
-//! only said as unreachable after [`CONNECT_WAIT`].
-
 pub mod lists;
 pub mod manager;
 pub mod rpc;
@@ -30,18 +14,10 @@ use zgx_desktop::{TaskSpawner, WindowContext};
 use manager::{Config, Spawner};
 use rpc::{DialError, Rpc};
 
-/// How long a connection lost, or an engine this app can't start, takes to
-/// be said as `offline`.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
 
 type Listener = Rc<dyn Fn(&Rpc)>;
 
-/// This device's id, as the engine on `rpc` says it: asked again, waiting
-/// a little longer each time (to 5 s), until it answers or `rpc` closes.
-/// Asked once, a failed ask (the engine busy, its socket dropping mid-call)
-/// left the app not knowing which device is here for the whole connection:
-/// this device's own chats were then routed and labelled as another
-/// device's ("being edited on another device", a chat that kept loading).
 pub async fn local_device(rpc: &Rpc) -> Option<String> {
     ask_until_answered(
         || rpc.call("LocalDevice", json!({})),
@@ -77,28 +53,16 @@ where
 
 pub struct Engine {
     config: Result<Config, manager::Refusal>,
-    /// The connection, while there is one.
     rpc: RefCell<Option<Rpc>>,
-    /// Its engine's workspace (`local`, `synced`, `development`), once asked.
     scope: RefCell<Option<String>>,
-    /// Whether its session is signed in, as the account last heard.
     signed_in: Cell<bool>,
-    /// A restart asked of this connection's engine (once each).
     restarting: Cell<bool>,
     listeners: RefCell<Vec<Listener>>,
-    /// An engine has answered in this run.
     answered: Cell<bool>,
-    /// Since when there has been no connection (the launch, or its loss).
     down_since: Cell<Instant>,
-    /// What hears that no connection is now said as unreachable.
     unreachable_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
-    /// The latest window's tasks: the connection lives on them, and moves to
-    /// the next window's when that window closes.
     tasks: RefCell<Option<TaskSpawner>>,
     supervising: Cell<bool>,
-    /// What starts this app's engine: ahead of the first window
-    /// ([`start_ahead`]), then whenever the supervisor finds none. One, so
-    /// the two never start an engine each.
     spawner: RefCell<Spawner>,
 }
 
@@ -106,7 +70,6 @@ thread_local! {
     static ENGINE: Rc<Engine> = Rc::new(Engine::new());
 }
 
-/// The engine's data dir, from the config (see `Engine::data_dir`).
 pub fn data_dir() -> Option<std::path::PathBuf> {
     get().data_dir()
 }
@@ -115,8 +78,6 @@ pub fn get() -> Rc<Engine> {
     ENGINE.with(Rc::clone)
 }
 
-/// The engine for `cx`'s window: the connection starts with the first
-/// window to ask, and moves on if its window closes.
 pub fn install(cx: &mut WindowContext) {
     let engine = get();
     *engine.tasks.borrow_mut() = Some(cx.tasks.clone());
@@ -126,9 +87,6 @@ pub fn install(cx: &mut WindowContext) {
     }
 }
 
-/// Starts the engine now if none is running (none holds its data dir), as
-/// the launch begins, rather than once the first window is up and its
-/// supervisor finds none: the engine starts up beside the window's.
 pub fn start_ahead() {
     let engine = get();
     if let Ok(config) = &engine.config
@@ -138,8 +96,6 @@ pub fn start_ahead() {
     }
 }
 
-/// Clears `supervising` however the supervisor ends (its window closing
-/// drops it), so the next window starts it again.
 struct Supervising(Rc<Engine>);
 
 impl Drop for Supervising {
@@ -174,25 +130,18 @@ impl Engine {
         }
     }
 
-    /// Whether this app started an engine that is likely still coming up.
     pub fn started_engine(&self) -> bool {
         self.spawner.borrow().starting()
     }
 
-    /// Where the engine's IPC is (its port and data folder, which holds its
-    /// token): for a helper process of this app's own that talks to it
-    /// directly (src/terminal.rs's bridge).
     pub fn ipc_endpoint(&self) -> Option<(u16, std::path::PathBuf)> {
         self.config.as_ref().ok().map(|c| (c.port, c.data_dir.clone()))
     }
 
-    /// How this app reaches and starts its engine (none: refused).
     pub fn config(&self) -> Option<&Config> {
         self.config.as_ref().ok()
     }
 
-    /// Asks the engine to stop: the connection ends and the supervisor
-    /// starts the engine on disk in its place (if this app may start one).
     pub async fn stop(&self) -> Result<(), String> {
         let Some(rpc) = self.rpc.borrow().clone() else {
             return Err("offline".into());
@@ -204,26 +153,20 @@ impl Engine {
         }
     }
 
-    /// The connection, while there is one (to start a watch on it now).
     pub fn current(&self) -> Option<Rpc> {
         self.rpc.borrow().clone()
     }
 
-    /// The engine's data dir, as this app's config has it (nothing when the
-    /// config refused one).
     pub fn data_dir(&self) -> Option<std::path::PathBuf> {
         self.config.as_ref().ok().map(|c| c.data_dir.clone())
     }
 
-    /// `work` on the connection's tasks.
     pub fn spawn(&self, work: impl std::future::Future<Output = ()> + 'static) {
         if let Some(tasks) = &*self.tasks.borrow() {
             tasks.spawn(work);
         }
     }
 
-    /// `listener` hears every connection from now on (the current one at
-    /// once): where it starts its watches.
     pub fn on_connect(&self, listener: impl Fn(&Rpc) + 'static) {
         let listener: Listener = Rc::new(listener);
         self.listeners.borrow_mut().push(listener.clone());
@@ -233,24 +176,18 @@ impl Engine {
         }
     }
 
-    /// `listener` hears when no connection comes to be said as unreachable,
-    /// for a screen that shows it to read [`Engine::unreachable`] again.
     pub fn on_unreachable(&self, listener: impl Fn() + 'static) {
         self.unreachable_listeners.borrow_mut().push(Rc::new(listener));
     }
 
-    /// Whether no connection is to be said as "can't reach the engine". (With
-    /// a connection, it's not asked.)
     pub fn unreachable(&self) -> bool {
         says_unreachable(self.config.is_err(), self.answered.get(), self.can_start(), self.down_since.get().elapsed())
     }
 
-    /// Whether this app can start an engine, should none answer.
     pub fn can_start(&self) -> bool {
         self.config.as_ref().is_ok_and(|config| config.startable().is_some())
     }
 
-    /// The connection, waiting up to `wait` for one.
     pub async fn connection(&self, wait: Duration) -> Option<Rpc> {
         let until = Instant::now() + wait;
         loop {
@@ -264,8 +201,6 @@ impl Engine {
         }
     }
 
-    /// The connection for a call: waiting for it for as long as a launch's
-    /// engine is on its way, else up to [`CONNECT_WAIT`].
     async fn connection_for_call(&self) -> Option<Rpc> {
         let until = Instant::now() + CONNECT_WAIT;
         loop {
@@ -280,8 +215,6 @@ impl Engine {
         }
     }
 
-    /// A unary call: its answer, or the engine's error, or `offline` when
-    /// there's no engine to ask.
     pub async fn call(&self, method: &str, params: Json) -> Result<Json, String> {
         let Some(rpc) = self.connection_for_call().await else {
             return Err("offline".into());
@@ -289,8 +222,6 @@ impl Engine {
         rpc.call(method, params).await
     }
 
-    /// [`Engine::call`] that says `offline` after [`CONNECT_WAIT`] whatever
-    /// the engine is doing: for what someone is waiting on an answer to.
     pub async fn call_soon(&self, method: &str, params: Json) -> Result<Json, String> {
         let Some(rpc) = self.connection(CONNECT_WAIT).await else {
             return Err("offline".into());
@@ -298,21 +229,15 @@ impl Engine {
         rpc.call(method, params).await
     }
 
-    /// What the account heard of the session: the engine starts again if
-    /// its workspace no longer follows it (see [`manager::needs_restart`]).
     pub fn session(&self, signed_in: bool) {
         self.signed_in.set(signed_in);
         self.follow_session();
     }
 
-    /// Whether this device keeps its chats local while signed in.
     pub fn keeps_chats_local(&self) -> bool {
         self.data_dir().is_some_and(|dir| zeron_proto::keeps_chats_local(&dir))
     }
 
-    /// Keep this device's chats local while signed in, or sync them again:
-    /// saved for the engine's next start, and the engine started again now
-    /// if its workspace no longer follows (see [`manager::needs_restart`]).
     pub fn keep_chats_local(&self, on: bool) -> Result<(), String> {
         let dir = self.data_dir().ok_or("offline")?;
         zeron_proto::set_keep_chats_local(&dir, on).map_err(|error| error.to_string())?;
@@ -336,8 +261,6 @@ impl Engine {
             eprintln!("zeron-zgx: engine: signed in on a local workspace; starting it again to sync");
         }
         self.spawn(async move {
-            // It answers, then stops; the connection ends and a new engine
-            // is started in its place.
             if let Err(error) = rpc.call("StopEngine", json!({})).await
                 && error != "closed"
             {
@@ -354,18 +277,11 @@ impl Engine {
         let mut delay = Duration::from_millis(250);
         let mut said = None::<String>;
         let mut said_unreachable = false;
-        // The token the engine last refused, if it refused the last dial.
         let mut refused = None::<Option<String>>;
         loop {
             let token = rpc::read_token(&config.data_dir);
-            // Refused again with the same token: nothing will change by
-            // dialling as often (a data dir with a copy of an engine's token,
-            // which that engine replaced as it started again).
             let stale = refused.as_ref() == Some(&token);
             let mut refused_now = false;
-            // No engine holds the data dir (a launch after a restart of the
-            // computer, or after the engine stopped): none is running, so
-            // one is started before dialling, not once a dial is refused.
             if !zeron_launch::data_dir_held(&config.data_dir) {
                 self.spawner.borrow_mut().start_if_due(config);
             }
@@ -380,8 +296,6 @@ impl Engine {
                     *self.rpc.borrow_mut() = Some(rpc.clone());
                     self.scope.borrow_mut().take();
                     self.restarting.set(false);
-                    // Which workspace it opened: whether a session change
-                    // needs it started again.
                     let (me, info) = (self.clone(), rpc.clone());
                     self.spawn(async move {
                         if let Ok(answer) = info.call("EngineInfo", json!({})).await {
@@ -400,16 +314,11 @@ impl Engine {
                 }
                 Err(DialError::Refused) => {
                     refused = None;
-                    // (Started one, one this app started is still coming up,
-                    // or an engine is about to let go of the data dir: it's a
-                    // moment away, not worth backing off.)
                     let mut spawner = self.spawner.borrow_mut();
                     if spawner.start_if_due(config) || spawner.held() || spawner.starting() {
                         delay = Duration::from_millis(100);
                     }
                 }
-                // A new engine is writing its token: try again shortly. The
-                // same token refused twice: said once, and tried less often.
                 Err(DialError::Unauthorized) => {
                     if stale && said.as_deref() != Some(STALE_TOKEN) {
                         eprintln!(
@@ -436,9 +345,6 @@ impl Engine {
                     listener();
                 }
             }
-            // While its token stays one the engine refused, only the file is
-            // looked at (every few seconds, no dial): a new token is tried as
-            // it comes, the old one again only at the long wait's end.
             let waited = Instant::now();
             loop {
                 zgx::timer::sleep(delay.min(TOKEN_LOOK)).await;
@@ -452,31 +358,22 @@ impl Engine {
     }
 }
 
-/// What a refused dial says when the token was the one refused before.
 const STALE_TOKEN: &str = "the engine refuses this window's token";
-/// How often a refused token's file is looked at for a new one.
 const TOKEN_LOOK: Duration = Duration::from_secs(3);
-/// The longest wait between dials with a token already refused.
 const STALE_TOKEN_WAIT: Duration = Duration::from_secs(60);
 
-/// The wait before the dial after this one: doubling, to 3 s, as it always
-/// has; to a minute while the engine keeps refusing the same token.
 fn next_delay(delay: Duration, stale_token: bool) -> Duration {
     (delay * 2).min(if stale_token { STALE_TOKEN_WAIT } else { Duration::from_secs(3) })
 }
 
-/// Whether a call keeps waiting for a connection past its time.
 fn keeps_waiting(answered: bool, startable: bool) -> bool {
     !answered && startable
 }
 
-/// Whether no connection is to be said as "can't reach the engine".
 fn says_unreachable(refused: bool, answered: bool, startable: bool, down_for: Duration) -> bool {
     refused || (!keeps_waiting(answered, startable) && down_for >= CONNECT_WAIT)
 }
 
-/// An engine error as a script's outcome word: `offline` (no engine, or the
-/// connection dropped mid-call), `signed_out`, or `failed`.
 pub fn outcome(error: &str) -> &'static str {
     let lower = error.to_ascii_lowercase();
     if error == "offline" || error == "closed" || lower.contains("unreachable") {
@@ -504,10 +401,6 @@ mod tests {
         }
     }
 
-    /// 2026-11-11, work-laptop: the one ask for this device's id failed and
-    /// was never made again, so the Mac's own chats were treated as another
-    /// device's. Failed asks are made again, waiting longer each time, until
-    /// the engine answers; a closed connection stops it.
     #[test]
     fn this_device_is_asked_for_until_the_engine_answers() {
         let asks = Cell::new(0);
@@ -544,11 +437,6 @@ mod tests {
         assert_eq!(closed, None);
     }
 
-    /// A window whose data dir holds a copy of an engine's token (a test
-    /// window on the user's engine) once dialled every 3 s for as long as it
-    /// ran after that engine started again, each a refused handshake in the
-    /// engine's log: the same token refused again backs off to a minute.
-    /// Anything else retries as it always has, to 3 s.
     #[test]
     fn a_token_refused_again_is_dialled_less_often() {
         let dials_in_ten_minutes = |stale: bool| {
@@ -566,15 +454,12 @@ mod tests {
         assert_eq!(next_delay(Duration::from_secs(40), true), STALE_TOKEN_WAIT);
     }
 
-    /// Starting up, an engine this app can start is on its way, however long
-    /// the one before it takes to leave: nothing gives up on it.
     #[test]
     fn a_launch_keeps_waiting_for_an_engine_it_can_start() {
         assert!(keeps_waiting(false, true));
         assert!(!says_unreachable(false, false, true, LONG));
     }
 
-    /// With no engine to start, or a config refused, nothing is coming.
     #[test]
     fn nothing_waits_for_an_engine_that_can_t_come() {
         assert!(!keeps_waiting(false, false));
@@ -583,8 +468,6 @@ mod tests {
         assert!(says_unreachable(true, false, true, Duration::ZERO));
     }
 
-    /// Once it has answered, losing it is a moment's reconnect, and past that
-    /// it's said as before.
     #[test]
     fn losing_an_engine_that_answered_is_said_after_a_while() {
         assert!(!keeps_waiting(true, true));

@@ -1,11 +1,3 @@
--- Settings → Plugins on more than one computer: Providers' device choice
--- at the title's end shows another device's plugins, and everything done
--- there names that device (switching, reviewing, removing, installing,
--- updating, checking sources); a device that's away says so in plain
--- words; and a file on this computer installs on any of them (sent
--- there, src/plugins/remote.rs `send_file`). On the page in
--- ui/plugins_devices_fixture.luau.
-
 local function open(): any
 	local app = mount("plugins_devices_fixture.luau")
 	app:resize(1000, 900)
@@ -17,7 +9,6 @@ local function calls(app: any): string
 	return (app:state("calls") :: any) or ""
 end
 
--- Whether the host was asked exactly `entry`.
 local function asked(app: any, entry: string): boolean
 	for part in string.gmatch(calls(app), "[^,]+") do
 		if part == entry then
@@ -34,7 +25,6 @@ local function pick(app: any, name: string)
 	app:frames(20)
 end
 
--- (Time passes in a wait, not frames: a switch asks once its knob lands.)
 local function landed(app: any)
 	app:wait("#the-knob-lands", { timeout_ms = 400 })
 	app:frames(10)
@@ -50,10 +40,7 @@ test("choosing another computer shows its plugins, and this computer's again", f
 	expect(tree).to_contain("Checkout status")
 	expect(tree).to_contain("Ping")
 	expect(tree).never.to_contain("Compact sidebar")
-	-- Its sources are checked as it's shown.
 	expect(calls(app)).to_contain("check:devbox")
-	-- Its icon came with its listing: drawn, not its initial's tile (as
-	-- Ping, which has none, shows).
 	expect(app:tree()).never.to_contain(' text "C" ')
 	expect(app:tree()).to_contain(' text "P" ')
 	pick(app, "MacBook Pro")
@@ -90,7 +77,6 @@ test("a dialog opened on one computer acts there, even after a switch", function
 	pick(app, "devbox")
 	app:click('role:button "Remove Ping"')
 	app:frames(20)
-	-- (This computer's list shown underneath before it's confirmed.)
 	app:command("switch_here")
 	app:frames(5)
 	app:click('role:button "Remove"')
@@ -104,10 +90,8 @@ test("this computer's actions name no device; another computer's folders aren't 
 	landed(app)
 	expect(asked(app, "set_off:focus:true@")).to_be(true)
 	pick(app, "devbox")
-	-- One that can't load there says why, with no folder to show here.
 	expect(app:tree()).to_contain("permission Zeron doesn")
 	expect(app:has('role:button "Show folder"')).to_be(false)
-	-- None there: a link to install one, not this computer's folder.
 	app:command("devbox_empty")
 	app:frames(30)
 	expect(app:has('role:button "Show plugins folder"')).to_be(false)
@@ -122,13 +106,11 @@ test("a computer that's away says so, and is looked at again when it's back", fu
 	pick(app, "Old laptop")
 	local tree = app:tree()
 	expect(tree).to_contain("Old laptop is offline")
-	-- (Its counts aren't known: never a 0 that says it has none.)
 	expect(tree).to_contain('"–"')
 	expect(tree).never.to_contain(' text "0" ')
 	expect(tree).to_contain("once it's online again")
 	expect(tree).never.to_contain("Focus")
 
-	-- The devbox, listed, stops answering: the same words, and Try again.
 	pick(app, "devbox")
 	expect(app:tree()).to_contain("Checkout status")
 	app:command("unreachable")
@@ -139,7 +121,6 @@ test("a computer that's away says so, and is looked at again when it's back", fu
 	app:frames(20)
 	expect(app:tree()).to_contain("Checkout status")
 
-	-- Its presence going and coming back looks again by itself.
 	app:command("unreachable")
 	app:frames(5)
 	app:command("devbox_away")
@@ -171,7 +152,6 @@ test("a file on this computer or a link installs on any computer", function()
 	expect(calls(app)).to_contain("install:ada/clock@devbox")
 end)
 
--- A node's box from its tree line: x, y, w, h.
 local function box(app: any, target: string): (number, number, number, number)
 	local line = string.match(app:tree(target), "[^\n]+") or ""
 	local x, y, w, h = line:match(" (%-?[%d.]+),(%-?[%d.]+) ([%d.]+)x([%d.]+)")
@@ -184,10 +164,8 @@ test("the device choice sits at the top right, centred on the title's line; shor
 	local px, py, pw, ph = box(app, 'role:button "Device"')
 	expect(th > 0 and ph > 0).to_be(true)
 	expect(math.abs((py + ph / 2) - (ty + th / 2)) <= 1).to_be(true)
-	-- At the far end of the title's row: past the description's measure.
 	local dx, _, dw = box(app, '"What plugins add to Zeron on each of your computers, and the tools they give your agents."')
 	expect(px + pw > dx + dw or dw == 0).to_be(true)
-	-- Narrow: under the title, as every page's trail goes.
 	app:resize(420, 900)
 	app:frames(20)
 	local _, ty2, _, th2 = box(app, 'role:heading "Plugins"')

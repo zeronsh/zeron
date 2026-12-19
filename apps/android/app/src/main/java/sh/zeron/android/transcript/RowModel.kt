@@ -15,11 +15,6 @@ import uniffi.zeron_core.FadeEdge
 import uniffi.zeron_core.RowDisplay
 import uniffi.zeron_core.StyleDesc
 
-/**
- * Style id → Paint for one transcript (ids are per layout view). Paints are
- * sized in pixels for the current density; main thread only (color mutates
- * per run while painting).
- */
 class StyleFonts {
     private val paints = HashMap<Int, Paint>()
     private var density = 0f
@@ -41,15 +36,10 @@ class StyleFonts {
     operator fun get(id: UShort): Paint? = paints[id.toInt()]
 }
 
-/**
- * A display list plus everything derived from it once: runs, boxes and fades
- * grouped by layer (0 = the row canvas, n = scroller n-1).
- */
 class RowModel(val display: RowDisplay) {
     val layers = display.scrollers.size + 1
     val runsByLayer: Array<IntArray>
     val boxesByLayer: Array<IntArray>
-    /** Overflow fades per layer, each with the runs painted through it. */
     val fadesByLayer: Array<List<Pair<Int, IntArray>>>
     private val faded: BooleanArray
 
@@ -76,12 +66,9 @@ class RowModel(val display: RowDisplay) {
         faded = masked
     }
 
-    /** Which runs to paint: `veilFrom` splits a streaming row into settled and fresh text. */
     sealed interface Pass {
         data object All : Pass
-        /** Only text in `[from, to)` (UTF-16), clipped at glyph edges; no boxes or fades. */
         data class Range(val from: Int, val to: Int) : Pass
-        /** Boxes and overflow fades only (the text is drawn by ranges). */
         data object Chrome : Pass
     }
 
@@ -90,7 +77,6 @@ class RowModel(val display: RowDisplay) {
     private val eraser = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT) }
     private val rect = RectF()
 
-    /** Paint one layer in its own coordinates (dp × `d` = px). */
     fun draw(canvas: Canvas, layer: Int, d: Float, fonts: StyleFonts, palette: TranscriptPalette, pass: Pass = Pass.All) {
         val hairline = 1f
         if (pass !is Pass.Range) {
@@ -155,7 +141,6 @@ class RowModel(val display: RowDisplay) {
         }
     }
 
-    /** Canvas-layer runs whose baseline sits inside the band, in one color (shimmer). */
     fun drawRunsIn(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, color: Int, d: Float, fonts: StyleFonts, palette: TranscriptPalette) {
         for (i in runsByLayer[0]) {
             val r = display.runs[i]
@@ -164,7 +149,6 @@ class RowModel(val display: RowDisplay) {
         }
     }
 
-    /** Runs under a fade are painted into a layer, then erased along a ramp. */
     private fun drawFades(canvas: Canvas, layer: Int, d: Float, fonts: StyleFonts, palette: TranscriptPalette) {
         for ((fi, runs) in fadesByLayer[layer]) {
             if (runs.isEmpty()) continue

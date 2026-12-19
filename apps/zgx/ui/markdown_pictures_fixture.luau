@@ -1,9 +1,3 @@
--- How Markdown's pictures parse (tests/markdown_pictures): each text in
--- CASES as ui.markdown gives it ("raw:<text>") and as ds/markdown_find gives
--- it, which is how ds/markdown draws it ("find:<text>"), each shaped
--- "p:words img:src pics:a,b" (a picture run in words as `[src]`); and how
--- many times find counts a query in the first block ("count:<text>|<q>").
-
 local Find = require("@ds/markdown_find")
 
 local CASES = {

@@ -1,15 +1,3 @@
--- Inline atomic chips for the composer's textarea (`ui.textarea` `atoms`):
--- mentions (`@` files, chats, attachments; `/` commands; `$` skills) and
--- dragged cargo attachments live as atomic ranges in the draft. Deleting a
--- chip removes it in one Backspace without detaching its file from cargo;
--- deleting an attachment from cargo deletes every inline chip referencing
--- it; dragging a chip moves it in place; dragging a cargo chip drops an
--- inline chip at the pointer without duplicating the attachment.
---
--- Performance contract: every helper here is O(#atoms) or runs only on
--- explicit user actions (pick, drop, cargo remove, send). Nothing here
--- reads or copies the draft on ordinary keystrokes.
-
 local FileIcon = require("@self/file_icons")
 local Icon = require("@self/icon")
 
@@ -48,12 +36,10 @@ local function fresh_id(): string
 	return `chip-{seq}`
 end
 
--- UTF-8 character count of `s`.
 function M.char_len(s: string): number
 	return (utf8.len(s) :: number?) or #s
 end
 
--- 0-based character offset in `s` for 0-based byte offset `byte`.
 function M.char_of_byte(s: string, byte: number): number
 	local n = #s
 	local b = math.clamp(byte, 0, n)
@@ -73,7 +59,6 @@ function M.char_of_byte(s: string, byte: number): number
 	return (utf8.len(s, 1, b) :: number?) or b
 end
 
--- 0-based byte offset in `s` for 0-based character offset `chars`.
 function M.byte_of_char(s: string, chars: number): number
 	if chars <= 0 then
 		return 0
@@ -104,9 +89,6 @@ local function ui_glyph_of(data: ChipData): string
 	return "paperclip"
 end
 
--- Atom style table for `ui.textarea`: matches transcript chips in
--- `ds/markdown.luau` (corner 5, `padding = { 2, 7, 2.4 }`, 17×17 `$zeron.chip.well`
--- with corner 3 and 2pt pad around the 13px icon, regular body weight).
 local CHIP_PADDING = { 2, 7, 2.4 }
 local CHIP_RADIUS = 5
 
@@ -144,8 +126,6 @@ function M.style_of(data: ChipData): { [string]: any }
 	}
 end
 
--- Snap byte offset `byte` out of any atom interior to the atom's nearest edge
--- so the drop caret never sits inside an atomic chip while dragging.
 function M.snap_byte(text: string, atoms: { AtomEntry }, byte: number): number
 	local n = #text
 	local at = math.clamp(byte, 0, n)
@@ -162,8 +142,6 @@ function M.snap_byte(text: string, atoms: { AtomEntry }, byte: number): number
 	return at
 end
 
--- Compact pill preview rendered under the pointer while dragging a chip:
--- mirrors the real inline chip anatomy (22px tall, 17×17 icon well, corner 5).
 function M.chip_preview(data: ChipData?): Node
 	local d: ChipData = data or { kind = "attachment", label = "Item" }
 	local is_action = d.kind == "command" or d.kind == "skill"
@@ -211,9 +189,6 @@ function M.chip_preview(data: ChipData?): Node
 	}
 end
 
--- Builds a chip spec from a completion item picked from `@`, `/`, or `$`.
--- Returns nil for built-in Zeron commands (`item.zeron` / `item.consume`)
--- which execute directly rather than becoming chips.
 function M.from_mention(item: any, trigger: string, token: string): ChipSpec?
 	if type(item) ~= "table" or item.zeron or item.consume then
 		return nil
@@ -249,7 +224,6 @@ function M.from_mention(item: any, trigger: string, token: string): ChipSpec?
 				value = item.value,
 			}
 		else
-			-- File or folder in the project: display its shortest unique name.
 			local label = if string.sub(token, 1, 1) == "@" then string.sub(token, 2) else item.label
 			data = {
 				kind = "file",
@@ -282,9 +256,6 @@ function M.from_mention(item: any, trigger: string, token: string): ChipSpec?
 	}
 end
 
--- Builds a chip spec from a cargo item (when dragged from the cargo strip
--- into the composer). `link`, `label`, `kind`, and `icon` are supplied by
--- the caller (typically via `Carried.mention` / `Carried.label` / `Carried.kind`).
 function M.from_cargo(item: any, label: string, link: string, what: string, icon: string?): ChipSpec?
 	if type(item) ~= "table" or label == "" or link == "" then
 		return nil
@@ -310,8 +281,6 @@ function M.from_cargo(item: any, label: string, link: string, what: string, icon
 	}
 end
 
--- Returns true if the byte range `[byte_from, byte_to)` overlaps or touches
--- the end of an existing atom in `atoms`.
 function M.touches_atom(text: string, atoms: { AtomEntry }?, byte_from: number, byte_to: number): boolean
 	if not atoms or #atoms == 0 then
 		return false
@@ -345,8 +314,6 @@ local function sort_atoms(list: { AtomEntry })
 	end)
 end
 
--- Pure splice: replaces `[byte_from, byte_to)` in `text` with `spec` (with
--- clean spacing) and returns `(next_text, next_atoms, caret_byte, inserted)`.
 function M.splice_insert(
 	text: string,
 	atoms: { AtomEntry }?,
@@ -359,8 +326,6 @@ function M.splice_insert(
 	local b0 = math.clamp(byte_from, 0, n)
 	local b1 = math.clamp(byte_to, b0, n)
 
-	-- Snap a point insertion out of any existing atom so dropping on a chip
-	-- never splits it.
 	local cur: { AtomEntry } = atoms or {}
 	if b0 == b1 and #cur > 0 then
 		for _, a in cur do
@@ -418,8 +383,6 @@ function M.splice_insert(
 	return next_text, next_atoms, b0 + #inserted, inserted
 end
 
--- Inserts `spec` into the draft (and mounted editor `el`, if any) replacing
--- `[byte_from, byte_to)`. Returns the new caret byte offset.
 function M.insert_at(
 	el: any,
 	value_state: State<string>,
@@ -435,7 +398,6 @@ function M.insert_at(
 	if el then
 		local b0 = math.clamp(byte_from, 0, #text)
 		local b1 = math.clamp(byte_to, b0, #text)
-		-- Snap point insertion consistently with splice_insert.
 		if b0 == b1 and #cur > 0 then
 			for _, a in cur do
 				local ab0 = M.byte_of_char(text, a.from)
@@ -456,9 +418,6 @@ function M.insert_at(
 	return caret_byte
 end
 
--- Pure move: moves atom `atom_id` to `target_byte`, cleaning up redundant
--- whitespace at its old home and keeping clean spacing at its destination.
--- Returns `(next_text, next_atoms, caret_byte, moved)`.
 function M.splice_move(
 	text: string,
 	atoms: { AtomEntry }?,
@@ -484,12 +443,10 @@ function M.splice_move(
 	end
 
 	local dst = math.clamp(target_byte, 0, #text)
-	-- Dropped onto itself: no-op.
 	if dst >= src_b0 and dst <= src_b1 then
 		return text, cur, src_b1, false
 	end
 
-	-- Snap destination out of any other atom so we never split a chip.
 	for _, a in cur do
 		if a.id ~= atom_id then
 			local ab0 = M.byte_of_char(text, a.from)
@@ -503,8 +460,6 @@ function M.splice_move(
 
 	local label = string.sub(text, src_b0 + 1, src_b1)
 
-	-- Step 1: remove the chip from its old position, collapsing any double
-	-- space or orphan edge space it leaves behind.
 	local rm_b0, rm_b1 = src_b0, src_b1
 	local before = if rm_b0 > 0 then string.sub(text, rm_b0, rm_b0) else ""
 	local after = if rm_b1 < #text then string.sub(text, rm_b1 + 1, rm_b1 + 1) else ""
@@ -540,7 +495,6 @@ function M.splice_move(
 		end
 	end
 
-	-- Step 2: insert the chip at `dst` in `mid_text` with clean separation.
 	local lead = ""
 	if dst > 0 then
 		local prev = string.sub(mid_text, dst, dst)
@@ -580,10 +534,6 @@ function M.splice_move(
 	return next_text, next_atoms, dst + #inserted, true
 end
 
--- Mounted `ui.textarea` refs keyed weakly by their `atoms` state so
--- programmatic draft + atoms updates (e.g. removing an attachment from the
--- cargo strip, drag-moving a chip, or switching chats) update the editor
--- directly before writing `atoms_state` — avoiding `set_text` clearing atoms.
 local bound_editors: { [any]: any } = setmetatable({}, { __mode = "k" }) :: any
 
 function M.bind_editor(atoms_state: State<{ AtomEntry }>, el_ref: any)
@@ -598,9 +548,6 @@ local function bound_target(atoms_state: State<{ AtomEntry }>, el: any?): any
 	return if ref then ref:peek() else nil
 end
 
--- Returns the authoritative current atoms for `atoms_state`: reads directly
--- from the mounted editor when available (so native backspace/edit/undo shifts
--- are always exact) and falls back to `atoms_state:peek()` when unmounted.
 function M.live(atoms_state: State<{ AtomEntry }>, el: any?): { AtomEntry }
 	local target = bound_target(atoms_state, el)
 	if target then
@@ -612,10 +559,6 @@ function M.live(atoms_state: State<{ AtomEntry }>, el: any?): { AtomEntry }
 	return atoms_state:peek() or {}
 end
 
--- Atomically updates `value_state` and `atoms_state` to `(next_text, next_atoms)`.
--- When a mounted editor is bound to `atoms_state` (or passed as `el`), replaces
--- the editor's buffer in-place so `ui.textarea`'s `value` effect doesn't fire
--- `set_text` and wipe `next_atoms`.
 function M.apply(
 	value_state: State<string>,
 	atoms_state: State<{ AtomEntry }>,
@@ -653,8 +596,6 @@ function M.apply(
 	end
 	atoms_state:set(next_atoms)
 	if target and #next_atoms > 0 then
-		-- Fallback for read-only editors where `replace_selection` is ignored
-		-- and `value_state:set` triggers `set_text` on effect flush.
 		ui.after(0, function()
 			if value_state:peek() == next_text and #(M.live(atoms_state, target)) == 0 then
 				atoms_state:set(next_atoms)
@@ -663,7 +604,6 @@ function M.apply(
 	end
 end
 
--- Moves inline atom `atom_id` to `target_byte` in the composer.
 function M.move_atom(
 	el: any,
 	value_state: State<string>,
@@ -685,9 +625,6 @@ function M.move_atom(
 	return true
 end
 
--- Pure removal: deletes every atom whose `data.cargo_id == cargo_id` from
--- `text` and `atoms` (right-to-left, collapsing redundant spaces).
--- Returns `(next_text, next_atoms, changed)`.
 function M.remove_by_cargo(text: string, atoms: { AtomEntry }?, cargo_id: string): (string, { AtomEntry }, boolean)
 	if not atoms or #atoms == 0 then
 		return text, atoms or {}, false
@@ -704,7 +641,6 @@ function M.remove_by_cargo(text: string, atoms: { AtomEntry }?, cargo_id: string
 	if #victim == 0 then
 		return text, atoms, false
 	end
-	-- Process right-to-left so earlier byte/char offsets stay valid.
 	table.sort(victim, function(a: AtomEntry, b: AtomEntry): boolean
 		return a.from > b.from
 	end)
@@ -738,8 +674,6 @@ function M.remove_by_cargo(text: string, atoms: { AtomEntry }?, cargo_id: string
 	return out, kept, true
 end
 
--- Replaces each atom's `[from, to)` range with its canonical `data.link`
--- (right-to-left) for sending to the agent.
 function M.encode(text: string, atoms: { AtomEntry }?): string
 	if not atoms or #atoms == 0 or text == "" then
 		return text
@@ -767,7 +701,6 @@ function M.encode(text: string, atoms: { AtomEntry }?): string
 	return out
 end
 
--- Refreshes every atom's theme-dependent style (e.g. dark/light file icons).
 function M.restyle(atoms: { AtomEntry }?): { AtomEntry }
 	if not atoms or #atoms == 0 then
 		return atoms or {}
@@ -785,8 +718,6 @@ function M.restyle(atoms: { AtomEntry }?): { AtomEntry }
 	return out
 end
 
--- Shifts all atom ranges forward by `char_offset` (used when appending a
--- lifted draft onto existing text).
 function M.shift(atoms: { AtomEntry }?, char_offset: number): { AtomEntry }
 	if not atoms or #atoms == 0 then
 		return {}

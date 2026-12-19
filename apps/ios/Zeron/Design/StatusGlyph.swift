@@ -1,24 +1,14 @@
 import UIKit
 
-/// Status colors, as the desktop sidebar tints them (`status_dot_color`).
 enum StatusTone {
     static let working = Palette.dynamic(0x5B43E8, 0x8B7CF6, alpha: 0.55)
     static let input = Palette.dynamic(0x5B43E8, 0x8B7CF6, alpha: 0.6)
     static let failed = Palette.dynamic(0xDC2626, 0xF87171, alpha: 0.65)
     static let done = Palette.dynamic(0x15803D, 0x34D399, alpha: 0.9)
     static let idle = Palette.dynamic(0x000000, 0xFFFFFF, alpha: 0.14)
-    /// Time-ago text on idle rows (`text_muted` @ 0.5).
     static let time = Palette.dynamic(0x62626A, 0xA9A9AE, alpha: 0.5)
 }
 
-/// The desktop's status glyphs:
-/// - `.spinner`: the sidebar's mini glyph spinner — a 2×3 grid of violet
-///   circles whose brightness chases around the ring (750 ms).
-/// - `.trailer`: the transcript's 3×3 gradient spinner (pastel rows).
-/// - `.dot`: a static 6 pt circle (every non-working state).
-/// - `.check`: completed-and-unseen.
-/// Animations are Core Animation keyframes — render-server driven, no
-/// main-thread work per frame.
 final class StatusGlyph: UIView {
     enum Kind: Equatable {
         case none
@@ -26,7 +16,6 @@ final class StatusGlyph: UIView {
         case trailer
         case dot(UIColor)
         case check(UIColor)
-        /// An SF Symbol at the glyph's size (Activity's woke: `alarm`).
         case symbol(String, UIColor)
     }
 
@@ -54,8 +43,6 @@ final class StatusGlyph: UIView {
 
     override var intrinsicContentSize: CGSize { CGSize(width: 12, height: 12) }
 
-    // Desktop geometry scaled for touch: mini spinner 2 px cells / 1 px gap
-    // → 3.5 / 1.5; trailer 2.5 / 1.25 → 3.5 / 1.75; dot 6 → 7.
     private static let ring = [[0, 1], [5, 2], [4, 3]]
     private static let glyphTints = [
         Palette.dynamic(0x7965EC, 0xABA1F9),
@@ -64,7 +51,6 @@ final class StatusGlyph: UIView {
     ]
     private static let trailerTints = [UIColor(hex: 0xB6D3EF), UIColor(hex: 0xEDB185), UIColor(hex: 0xF888A0)]
 
-    /// `gspin_opacity`: hold bright, fall over 45 %, rest dim, snap back over the last 8 %.
     static func opacity(_ t: Double, dim: Double = 0.1) -> Double {
         let t = t - floor(t)
         if t < 0.45 { return 1 + (dim - 1) * t / 0.45 }
@@ -119,7 +105,6 @@ final class StatusGlyph: UIView {
             cells.first?.frame = CGRect(x: c.x - 3.5, y: c.y - 3.5, width: 7, height: 7)
             cells.first?.cornerRadius = 3.5
         case .check:
-            // check.svg: M3.5 8.5 l3 3 6-7 on a 16 grid, drawn at 12 pt.
             let s = min(bounds.width, bounds.height) / 16 * 1.05
             let o = CGPoint(x: c.x - 8 * s, y: c.y - 8 * s)
             let p = UIBezierPath()
@@ -180,8 +165,6 @@ final class StatusGlyph: UIView {
     }
 }
 
-/// The desktop's pull-request badge: the PR icon and the bare number in
-/// mono, tinted by state (tone @ 0.08 fill, tone @ 0.85 ink).
 final class PRBadgeView: UIView {
     private let icon = UIImageView()
     private let label = UILabel()
@@ -237,7 +220,6 @@ final class PRBadgeView: UIView {
     }
 }
 
-/// `pull-request.svg` from the desktop (24 grid, 1.5 stroke), as a template image.
 enum PRIcon {
     private static var cache: [CGFloat: UIImage] = [:]
 

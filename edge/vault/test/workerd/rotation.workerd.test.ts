@@ -12,7 +12,6 @@ afterEach(() => vi.restoreAllMocks());
 const KEY = "sk-ant-api03-rotation-test-key-7777";
 const PROVIDER: VaultProviderId = "anthropic-key";
 
-/** The configured keys, as the DOs see them. */
 const currentOnly = () => loadKeyring({ VAULT_KEK: env.VAULT_KEK });
 const previousOnly = () => loadKeyring({ VAULT_KEK: env.VAULT_KEK_PREVIOUS });
 const retiredKey = () => loadKeyring({ VAULT_KEK: toBase64(crypto.getRandomValues(new Uint8Array(32))) });
@@ -51,8 +50,6 @@ describe("KEK rotation", () => {
     const grant = value(await vault().grant(caller, await signedGrant(device, userId, PROVIDER)));
     expect(grant).toMatchObject({ accessToken: KEY, generation: 1 });
 
-    // Persisted under the current key, same generation; it now opens with
-    // VAULT_KEK alone, i.e. after VAULT_KEK_PREVIOUS is removed.
     const after = await record(userId);
     expect(after.generation).toBe(1);
     const current = await currentOnly();
@@ -74,7 +71,6 @@ describe("KEK rotation", () => {
     const result = await vault().grant(caller, await signedGrant(device, userId, PROVIDER));
     expect(result).toMatchObject({ ok: false, error: "unavailable", status: 503 });
     expect(!result.ok && result.message).toBe(`record sealed under key ${retired.current.kid}, which is no longer configured`);
-    // Status reads no ciphertext, so it still answers; a fresh upload replaces the stranded record.
     expect(value(await vault().status(caller)).connections.find((c) => c.provider === PROVIDER)).toBeDefined();
     value(await vault().putCredential(caller, PROVIDER, { material: { key: KEY }, authorizedDevices: [device.deviceId] }));
     expect(value(await vault().grant(caller, await signedGrant(device, userId, PROVIDER))).generation).toBe(2);
@@ -89,7 +85,6 @@ describe("KEK rotation", () => {
       error: "unavailable",
       status: 500
     });
-    // Alice's own record is untouched.
     value(await vault().grant(alice.caller, await signedGrant(alice.device, alice.userId, PROVIDER)));
   });
 });

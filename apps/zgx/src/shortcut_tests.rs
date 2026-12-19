@@ -1,13 +1,3 @@
-//! The main window's shortcuts reach their commands from wherever focus is,
-//! as a desktop window routes them. A command's shortcut is its menu item's
-//! (src/menu_bar.rs): the window binds the menus' keymap at
-//! its root, a key goes first to what has focus, and one nothing takes
-//! reaches the root as the menu item's action, which runs the command. This
-//! mounts the shell headless (ui/shell_fixture.luau), binds the commands'
-//! keymap and listens at the root as zgx-desktop does, and presses each
-//! shortcut with focus on nothing, in the composer, on a sidebar row and in
-//! a file opened in the panel.
-
 use std::{cell::RefCell, rc::Rc};
 
 use zgx::{
@@ -17,14 +7,9 @@ use zgx::{
 use zgx_desktop::MenuAction;
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-// (The menu bar itself, its plugins and its windows: src/menu_bar_tests.rs.)
-
 struct Window {
     app: TestApp,
-    /// Whether the scripts asked the window to close (`close`, stubbed).
     closed: Rc<std::cell::Cell<bool>>,
-    /// The commands the root heard, in order (each run as the desktop runs
-    /// a menu item's).
     heard: Rc<RefCell<Vec<String>>>,
     _keys: KeymapBinding,
 }
@@ -41,11 +26,7 @@ fn mount() -> Window {
     app.ui.scene.borrow_mut().resize(1200., 800.);
     app.frames(30);
     assert_eq!(app.error(), None, "the shell failed");
-    // The menus' keymap at the root, as zgx-desktop binds it from the menu
-    // bar src/main.rs makes of the commands (a letter in either case).
     let commands = app.host.commands().get();
-    // (One shortcut, one command: zgx-desktop refuses a menu bar with two
-    // alike, and then no shortcut works at all.)
     let mut seen: Vec<(String, String)> = Vec::new();
     for command in &commands {
         if let Some(key) = command.key.as_deref().map(str::to_ascii_lowercase) {
@@ -60,7 +41,6 @@ fn mount() -> Window {
         let Some(key) = command.key.as_deref() else {
             continue;
         };
-        // (Every shortcut a menu can show: one it can't would never fire.)
         let accelerator = crate::menu_bar::accelerator(key).unwrap_or_else(|| panic!("{}: `{key}` isn't a shortcut", command.id));
         let mut stroke = accelerator.0;
         if let zgx::input::Key::Character(s) = &mut stroke.key {
@@ -72,8 +52,6 @@ fn mount() -> Window {
     let keys = app.ui.input.bind_keys(root, map);
     let heard: Rc<RefCell<Vec<String>>> = Rc::default();
     let into = heard.clone();
-    // What reaches the root untaken is the menu item's (zgx-desktop's
-    // `MenuFallback`).
     let listener = app.ui.input.listen(root, move |event| {
         if event.phase == zgx::input::EventPhase::Capture || event.default_prevented() {
             return;
@@ -90,7 +68,6 @@ fn mount() -> Window {
 }
 
 impl Window {
-    /// Presses `keys` and runs the command it reached, if any; its id.
     fn press(&mut self, keys: &str) -> Option<String> {
         self.heard.borrow_mut().clear();
         self.app.keys(keys);
@@ -101,9 +78,7 @@ impl Window {
         self.app.frames(30);
         heard.into_iter().next()
     }
-    /// A named state's value (`ui.state`, `ui.persist`), as devtools show it.
     fn state(&self, name: &str) -> Value {
-        // (A module's own named state is `module.luau::name`.)
         self.app
             .host
             .states()
@@ -119,7 +94,6 @@ impl Window {
     }
 }
 
-/// Where focus is put before each shortcut.
 #[derive(Clone, Copy, Debug)]
 enum Focus {
     Nothing,
@@ -128,7 +102,6 @@ enum Focus {
     Editor,
 }
 
-/// A session open, its panel showing README.md, and focus put at `focus`.
 fn focus(w: &mut Window, focus: Focus) {
     let app = &mut w.app;
     app.key(zgx::input::Key::Escape);
@@ -143,7 +116,6 @@ fn focus(w: &mut Window, focus: Focus) {
             app.frames(10);
         }
         Focus::Sidebar => {
-            // (The session open's own row: the route stays.)
             app.click("#shell-sidebar >> role:button \"Fix the build\"");
             app.frames(10);
         }
@@ -162,19 +134,15 @@ fn focus(w: &mut Window, focus: Focus) {
 #[test]
 fn the_shortcuts_reach_their_commands_from_any_focus() {
     let mut w = mount();
-    // A session, its panel open (where a file opens, for the editor's case).
     w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
     w.app.frames(20);
     w.app.click("#titlebar >> role:button \"Panel\"");
     w.app.frames(40);
-    // A file viewer's tab (README.md in its tree).
     w.app.click("#panel-open-files");
     w.app.frames(40);
     let session = w.route();
     let mut wrong = Vec::new();
     for at in [Focus::Nothing, Focus::Composer, Focus::Sidebar, Focus::Editor] {
-        // (`again`: pressed where the last press left focus, the place it
-        // was put in now out of reach: a row of the sidebar just folded.)
         let mut press = |w: &mut Window, keys: &str, id: &str, again: bool, what: &dyn Fn(&mut Window) -> bool| {
             if !again {
                 focus(w, at);
@@ -188,28 +156,18 @@ fn the_shortcuts_reach_their_commands_from_any_focus() {
                 other => wrong.push(format!("{at:?}: {keys} reached {other:?}, not {id}")),
             }
         };
-        // ⌘K the palette (Esc closes it as the next focus is put).
         press(&mut w, "cmd+k", "shell.palette", false, &|w| w.state("shell_palette_open") == Value::Bool(true));
-        // ⌘B the sidebar, folded and back (pressed again where focus went:
-        // a row folded away has none).
         press(&mut w, "cmd+b", "shell.toggle_sidebar", false, &|w| w.state("shell_collapsed") == Value::Bool(true));
         press(&mut w, "cmd+b", "shell.toggle_sidebar", true, &|w| w.state("shell_collapsed") == Value::Bool(false));
-        // ⌘, settings (Esc goes back to the session).
         press(&mut w, "cmd+,", "shell.settings", false, &|w| w.route().starts_with("/settings"));
         w.app.key(zgx::input::Key::Escape);
         w.app.frames(20);
-        // ⌘R the panel, closed and open again.
         press(&mut w, "cmd+r", "shell.toggle_files", false, &|w| w.app.bounds("#shell-files").width == 0.);
         press(&mut w, "cmd+r", "shell.toggle_files", true, &|w| w.app.bounds("#shell-files").width > 0.);
-        // ⌃Tab the next session, ⌃⇧Tab back. (In the panel, Zeron's cycle
-        // its tabs instead: not the editor's.)
         if !matches!(at, Focus::Editor) {
             press(&mut w, "ctrl+tab", "shell.next_session", false, &|w| w.route() != session);
             press(&mut w, "ctrl+shift+tab", "shell.previous_session", true, &|w| w.route() == session);
         }
-        // ⌘N a new chat, then back, forward and back again from where
-        // focus went (putting it back would move the history): ⌘[ ⌘] on a
-        // Mac, Alt+←/→ elsewhere (zgx's router's keys there).
         let (back, forward) = if cfg!(target_os = "macos") { ("cmd+[", "cmd+]") } else { ("alt+arrowleft", "alt+arrowright") };
         press(&mut w, "cmd+n", "shell.new_chat", false, &|w| w.route() == "/");
         press(&mut w, back, "router.back", true, &|w| w.route() == session);
@@ -219,14 +177,6 @@ fn the_shortcuts_reach_their_commands_from_any_focus() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// ⌘N's new chat is ready in the frame it first shows (ademark's A3: ⌘N,
-/// then a key every 50 ms, timed to the first frame the keys read in the
-/// new chat's composer, with the old chat gone). From a session whose
-/// composer has the keys, what's typed right after ⌘N, with no frame
-/// between, is the new chat's draft, not the session's; that first frame
-/// shows the new chat, the session's page gone, its composer already where
-/// it rests (it snaps there: nothing glides into place). From focus
-/// anywhere else, the first frame gives the composer the keys.
 #[test]
 fn keys_typed_right_after_command_n_land_in_the_new_chat_in_its_first_frame() {
     let field = "#chat-composer >> role:textbox";
@@ -251,9 +201,6 @@ fn keys_typed_right_after_command_n_land_in_the_new_chat_in_its_first_frame() {
         }
         focus(&mut w, at);
         assert_eq!(draft(&mut w), "", "{at:?}: the session's draft starts empty");
-        // ⌘N as the menu runs it, then the first keys: no frame between
-        // for a composer that had the keys, the first frame for any other
-        // focus.
         w.heard.borrow_mut().clear();
         w.app.keys("cmd+n");
         let heard: Vec<String> = w.heard.borrow_mut().drain(..).collect();
@@ -276,7 +223,6 @@ fn keys_typed_right_after_command_n_land_in_the_new_chat_in_its_first_frame() {
             (first.y - rest.y).abs() < 0.5 && (first.height - rest.height).abs() < 0.5 && (first.x - rest.x).abs() < 0.5,
             "{at:?}: the composer rests where the first frame put it: {first:?}, then {rest:?}"
         );
-        // (The draft goes, so the next new chat starts empty.)
         w.app.click(field);
         w.app.keys("cmd+a");
         w.app.key(zgx::input::Key::Backspace);
@@ -287,10 +233,6 @@ fn keys_typed_right_after_command_n_land_in_the_new_chat_in_its_first_frame() {
     }
 }
 
-/// Alt+←/→ step the history on Windows and Linux (zgx's router binds them
-/// there, ⌘[ ⌘] on macOS, where ⌥← ⌥→ are the caret's word-jump and must
-/// not): from anywhere, text fields included, as a browser's are (the
-/// caret's word-jump on Windows and Linux is Ctrl+←/→).
 #[test]
 fn alt_arrows_step_the_history_on_windows_and_linux_only() {
     let mac = cfg!(target_os = "macos");
@@ -317,8 +259,6 @@ fn alt_arrows_step_the_history_on_windows_and_linux_only() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The mouse's side buttons (X1, X2) go back and forward, over the chat or
-/// a session's tab.
 #[test]
 fn the_mouse_side_buttons_step_the_history() {
     use zgx::input::{InputEvent, PointerButton};
@@ -339,14 +279,10 @@ fn the_mouse_side_buttons_step_the_history() {
     assert_eq!(w.route(), session, "X1 didn't go back");
     side(&mut w, 5, "#shell-chats");
     assert_eq!(w.route(), "/", "X2 didn't go forward");
-    // Over the sidebar too (not a node with a handler of its own).
     side(&mut w, 4, "#shell-sidebar");
     assert_eq!(w.route(), session, "X1 over the sidebar didn't go back");
 }
 
-/// ⌘W: the visible panel's active tab, wherever the keyboard is; else the chat's tab
-/// (a split's focused pane: split_tests), a new chat's page after the last; only
-/// with no chat, the window.
 #[test]
 fn command_w_closes_the_visible_panels_tab_then_the_chats_tab_then_the_window() {
     for at in [Focus::Nothing, Focus::Composer, Focus::Sidebar, Focus::Editor] {
@@ -360,7 +296,6 @@ fn command_w_closes_the_visible_panels_tab_then_the_chats_tab_then_the_window() 
         assert!(w.app.find("#panel-strip >> role:tab").is_some());
         let session = w.route();
 
-        // The visible panel's tab first, wherever the keyboard is.
         focus(&mut w, at);
         assert_eq!(w.press("cmd+w").as_deref(), Some("shell.close"));
         w.app.frames(30);
@@ -368,19 +303,16 @@ fn command_w_closes_the_visible_panels_tab_then_the_chats_tab_then_the_window() 
         assert!(!w.closed.get(), "{at:?}: window closed with the tab");
         assert_eq!(w.route(), session, "{at:?}: chat changed");
 
-        // No panel tab: the chat's tab, its last leaving a new chat.
         assert_eq!(w.press("cmd+w").as_deref(), Some("shell.close"));
         w.app.frames(30);
         assert!(!w.closed.get(), "{at:?}: window closed with a chat open");
         assert_eq!(w.route(), "/", "{at:?}: the chat's tab stayed");
 
-        // No chat: the window.
         assert_eq!(w.press("cmd+w").as_deref(), Some("shell.close"));
         assert!(w.closed.get(), "{at:?}: no chat, and the window stayed");
     }
 }
 
-/// A hidden panel's tabs are left be: ⌘W goes on to the chat's tab.
 #[test]
 fn command_w_leaves_a_hidden_panels_tabs_intact() {
     let mut w = mount();
@@ -399,7 +331,6 @@ fn command_w_leaves_a_hidden_panels_tabs_intact() {
     w.app.frames(30);
     assert!(!w.closed.get(), "⌘W with a hidden panel closed the window, with a chat open");
     assert_eq!(w.route(), "/", "⌘W with a hidden panel didn't close the chat's tab");
-    // The chat opened again, its panel shown: the hidden tab was left be.
     w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
     w.app.frames(40);
     if w.app.bounds("#shell-files").width == 0. {
@@ -420,9 +351,6 @@ fn command_w_active_tab_preserves_visibility_and_unsaved_file_gates() {
     assert_eq!(report.failed(), 0, "{report:?}");
 }
 
-/// ⌘1–9 open the sidebar's sessions as it shows them, top to bottom
-/// (Zeron's jumps); a folded list's sessions are out of reach, and a digit
-/// past the last does nothing.
 #[test]
 fn command_digits_jump_to_the_sidebars_sessions_in_order() {
     let mut w = mount();
@@ -433,7 +361,6 @@ fn command_digits_jump_to_the_sidebars_sessions_in_order() {
         ("Ship the release", "b1"),
         ("Answer the review", "b2"),
     ];
-    // The rows top to bottom, as the sidebar shows them.
     let tree = w.app.tree();
     let mut rows: Vec<(f32, &str)> = Vec::new();
     for line in tree.lines() {
@@ -450,13 +377,9 @@ fn command_digits_jump_to_the_sidebars_sessions_in_order() {
         assert_eq!(w.press(&format!("cmd+{}", i + 1)).as_deref(), Some(format!("shell.session_{}", i + 1).as_str()));
         assert_eq!(w.route(), format!("/session/{id}"), "⌘{} opens the row {}", i + 1, i + 1);
     }
-    // Past the last: where it was.
     let was = w.route();
     w.press(&format!("cmd+{}", rows.len() + 1));
     assert_eq!(w.route(), was, "a digit with no row does nothing");
-    // A group folded: its idle sessions are out of reach. One at work stays
-    // listed under it (the view's "Active when collapsed", on by default), so
-    // Fix the build is still ⌘1's and Borealis's first is ⌘2's.
     w.app.click("#sidebar >> role:button \"Atlas\"");
     w.app.frames(40);
     w.press("cmd+1");
@@ -467,13 +390,9 @@ fn command_digits_jump_to_the_sidebars_sessions_in_order() {
     assert_eq!(w.route(), "/session/b2", "Atlas's idle sessions are out of reach");
 }
 
-/// ⌃Tab and ⌃⇧Tab go round the sidebar's sessions in its order, from a new
-/// chat to its first or last; ⌘⇧A archives the session open (and the
-/// window goes to a new chat), but not one whose agent is working.
 #[test]
 fn the_next_previous_and_archive_shortcuts() {
     let mut w = mount();
-    // (The one list, by last update: a1, a2, a3, b1, b2.)
     let order = ["a1", "a2", "a3", "b1", "b2"];
     assert_eq!(w.press("ctrl+tab").as_deref(), Some("shell.next_session"));
     assert_eq!(w.route(), "/session/a1", "from a new chat, ⌃Tab opens the first");
@@ -488,10 +407,8 @@ fn the_next_previous_and_archive_shortcuts() {
     w.press("cmd+n");
     w.press("ctrl+shift+tab");
     assert_eq!(w.route(), "/session/b2", "from a new chat, ⌃⇧Tab opens the last");
-    // ⌘⇧A: archived, and on to a new chat.
     assert_eq!(w.press("cmd+shift+a").as_deref(), Some("shell.archive"));
     assert_eq!(w.route(), "/", "the session archived, a new chat");
-    // a1's agent is working: it stays.
     w.press("cmd+1");
     assert_eq!(w.route(), "/session/a1");
     w.press("cmd+shift+a");
@@ -499,10 +416,6 @@ fn the_next_previous_and_archive_shortcuts() {
     assert!(!w.closed.get());
 }
 
-/// ⌘E and ⌘J: the session's panel on its files, on its terminal. Pressed
-/// with the panel closed, it opens on that tab (a new one when the panel has
-/// none, the one it has when it does); pressed while that tab is in front,
-/// the panel closes.
 #[test]
 fn command_e_and_j_toggle_the_panels_files_and_terminal() {
     let mut w = mount();
@@ -510,7 +423,6 @@ fn command_e_and_j_toggle_the_panels_files_and_terminal() {
     w.app.frames(20);
     let open = |w: &mut Window| w.app.bounds("#shell-files").width > 0.;
     let tabs = |w: &mut Window, name: &str| w.app.tree().matches(&format!(" tab \"{name}\"")).count();
-    // What the panel shows: its files, or (a terminal's tab in front) not.
     let front = |w: &mut Window| -> Option<String> {
         let shows = |w: &mut Window, target: &str| {
             let t = zgx_script::driver::parse(target).unwrap();
@@ -553,9 +465,6 @@ fn command_e_and_j_toggle_the_panels_files_and_terminal() {
     assert!(!open(&mut w), "⌘J again: closed");
 }
 
-/// ⌘/ opens the composer's model picker from the composer and the sidebar.
-/// (An editable code editor takes ⌘/ first, as Toggle Comment:
-/// ds/code_editor's own keys; a read-only one lets it through.)
 #[test]
 fn command_slash_opens_the_model_picker() {
     let mut w = mount();
@@ -572,8 +481,6 @@ fn command_slash_opens_the_model_picker() {
     }
 }
 
-/// ⌘/ still finds a composer that replaced another: the new one mounts
-/// before the old one's cleanup runs (ui/tests/chat_actions.test.luau).
 #[test]
 fn command_slash_survives_a_swapped_composer() {
     let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
@@ -587,10 +494,6 @@ fn command_slash_survives_a_swapped_composer() {
     assert_eq!(report.failed(), 0, "{report:?}");
 }
 
-/// Holds ⌘ (and `shift`) as the window reports a modifier alone (zgx's
-/// `ui.modifiers`, which `app.keys` never sets: it presses and lets go at
-/// once). ⌘ is what `cmd` shortcuts are pressed with: Command on macOS,
-/// Control elsewhere.
 fn hold(w: &mut Window, command: bool, shift: bool) {
     let mut held = zgx::input::Modifiers { shift, ..Default::default() };
     if cfg!(target_os = "macos") {
@@ -602,17 +505,11 @@ fn hold(w: &mut Window, command: bool, shift: bool) {
     w.app.frames(2);
 }
 
-/// Whether the first row wears its jump (`find` names one node; nine show),
-/// as the platform writes it: ⌘1, or Ctrl+1.
 fn hints(w: &mut Window) -> bool {
     let keys = if cfg!(target_os = "macos") { "⌘1" } else { "Ctrl+1" };
     w.app.tree().lines().any(|line| line.contains(&format!("text \"{keys}\"")))
 }
 
-/// ⌘ held alone shows the sidebar's ⌘1–9 hints at once, kept through the
-/// jumps they offer; another modifier with it, a key pressed meanwhile
-/// (⌘C at the root, a command's own key such as ⌘E) or the palette open
-/// hides them, until what's held changes again.
 #[test]
 fn jump_hints_follow_command_held_alone() {
     let mut w = mount();
@@ -624,11 +521,9 @@ fn jump_hints_follow_command_held_alone() {
     hold(&mut w, true, false);
     assert!(hints(&mut w), "⇧ let go: ⌘ alone again");
 
-    // ⌘3: a jump they offer, kept for the next.
     assert_eq!(w.press("cmd+3").as_deref(), Some("shell.session_3"));
     assert!(hints(&mut w), "kept through ⌘3");
 
-    // ⌘C: no command's, heard at the shell's root.
     w.app.keys("cmd+c");
     w.app.frames(2);
     assert!(!hints(&mut w), "⌘C hides them");
@@ -636,13 +531,11 @@ fn jump_hints_follow_command_held_alone() {
     hold(&mut w, true, false);
     assert!(hints(&mut w), "⌘ down again: back");
 
-    // ⌘E: a command's key (its menu item's, never an `on_key`'s).
     assert_eq!(w.press("cmd+e").as_deref(), Some("shell.toggle_files_tab"));
     assert!(!hints(&mut w), "a command's key hides them");
     hold(&mut w, false, false);
     assert!(!hints(&mut w), "⌘ let go: gone");
 
-    // The palette open: none while it has the keys.
     w.app.host.set_state("shell_palette_open", Value::Bool(true)).expect("the palette's state");
     w.app.frames(5);
     hold(&mut w, true, false);
@@ -650,9 +543,6 @@ fn jump_hints_follow_command_held_alone() {
     hold(&mut w, false, false);
 }
 
-/// The other of Command and Control (Control on macOS; Super, `meta`,
-/// elsewhere) is no ⌘: held alone it shows no hints, and held with ⌘ it
-/// hides them, as ⇧ does.
 #[test]
 fn jump_hints_want_the_platforms_command_not_the_other() {
     let mut w = mount();
@@ -670,14 +560,10 @@ fn jump_hints_want_the_platforms_command_not_the_other() {
     hold(&mut w, false, false);
 }
 
-/// The command `id`'s shortcut as published now (the menu bar's).
 fn published(w: &Window, id: &str) -> Option<String> {
     w.app.host.commands().get().iter().find(|c| c.id == id).and_then(|c| c.key.clone())
 }
 
-/// Settings → Shortcuts rebinds a command at once: the commands (the menu
-/// bar's key equivalents) are published again with no reload. A key
-/// another command holds is refused, saying whose it is; Reset puts it back.
 #[test]
 fn a_rebound_shortcut_takes_effect_at_once() {
     let mut w = mount();
@@ -690,16 +576,12 @@ fn a_rebound_shortcut_takes_effect_at_once() {
     let recorder = "#settings-page >> role:button ~\"Change Toggle terminal\"";
     w.app.click(recorder);
     w.app.frames(5);
-    // (A key besides the command key: Control on a Mac, Super elsewhere,
-    // where Ctrl is the command key.)
     let other = if cfg!(target_os = "macos") { "ctrl+alt+t" } else { "meta+alt+t" };
     w.app.keys(other);
     w.app.frames(10);
     assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(other), "rebound at once");
     assert!(w.app.texts().iter().any(|t| t.contains("Reset")), "a rebound row offers Reset");
 
-    // ⌘B is Toggle sidebar's: recorded (the recorder takes every key while
-    // it listens, a menu's included), refused, and said so; ⌘B runs nothing.
     w.app.click(recorder);
     w.app.frames(5);
     assert_eq!(w.press("cmd+b"), None, "⌘B goes to the recorder, not its command");
@@ -710,23 +592,17 @@ fn a_rebound_shortcut_takes_effect_at_once() {
         said.iter().any(|t| t.contains("is already assigned to Toggle sidebar")),
         "the refusal names its owner: {said:?}"
     );
-    // A ⌘ key no command has: recorded.
     w.app.click(recorder);
     w.app.frames(5);
     assert_eq!(w.press("cmd+shift+y"), None);
     assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some("shift+cmd+y"), "a free ⌘ key records");
 
-    // Reset: its default again.
     w.app.click("#settings-page >> role:button ~\"Reset Toggle terminal\"");
     w.app.frames(10);
     assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some("cmd+j"));
     assert_eq!(w.app.error(), None);
 }
 
-/// Check for Updates… and Settings lead the application menu (macOS's
-/// first, over Services), a line between them, as Zeron's did; Settings
-/// keeps ⌘, and isn't in File any more. Check for Updates… opens About &
-/// updates.
 #[test]
 fn check_for_updates_and_settings_lead_the_application_menu() {
     let w = mount();

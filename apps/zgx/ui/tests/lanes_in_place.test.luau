@@ -1,12 +1,3 @@
--- A session's lanes (screens/chat/lanes, ds/session_lanes) and their panel
--- tabs (screens/chat/lane_tab): the side chats newest first, the subagents
--- from the transcript's spawn chips (running first, the finished folded),
--- each opening a tab of its own (a side chat with a composer, a subagent to
--- read), and the shipping app's New side chat and Fork chat. On the page in
--- ui/lanes_fixture.luau. (Its panel's home lists the same lanes under the
--- same names, tests/panel_home.test.luau: the card's are named by
--- `#session-lanes`.)
-
 local function open(): any
 	local app = mount("lanes_fixture.luau")
 	app:resize(1200, 900)
@@ -18,7 +9,6 @@ local function calls(app: any): string
 	return tostring(app:state("calls") or "")
 end
 
--- A node's top in the window, by its kind and label.
 local function top(app: any, what: string): number?
 	for line in app:tree("#session-lanes"):gmatch("[^\n]+") do
 		if line:find(what, 1, true) then
@@ -33,11 +23,9 @@ test("side chats list newest first, subagents running first with the finished fo
 	expect(app:has('#session-lanes >> "Side chats"')).to_be(true)
 	local newer, older = top(app, 'button "Open side chat Looking at the tests"'), top(app, 'button "Open side chat New side chat"')
 	expect(newer ~= nil and older ~= nil and newer < older).to_be(true)
-	-- With side chats, New and Fork are the heading's buttons.
 	expect(app:has('#session-lanes >> role:button "Fork chat"')).to_be(true)
 	expect(app:has('#session-lanes >> "Subagents"')).to_be(true)
 	expect(app:has('#session-lanes >> role:button \"Open subagent scan the repo"')).to_be(true)
-	-- The finished one, folded.
 	expect(app:has('#session-lanes >> role:button \"Open subagent read the docs"')).to_be(false)
 	expect(app:has('role:button "Expand 1 finished subagents"')).to_be(true)
 	app:click('role:button "Expand 1 finished subagents"')
@@ -65,7 +53,6 @@ test("a side chat opens as a tab with its transcript and a composer of its own",
 	app:key("Enter")
 	app:frames(10)
 	expect(calls(app)).to_contain("send:side-a:hello there")
-	-- Opened again: the same tab.
 	app:click('#session-lanes >> role:button "Open side chat Looking at the tests"')
 	app:frames(20)
 	local n = 0
@@ -90,7 +77,6 @@ test("New side chat opens at once and is made by its first message, not before",
 	app:click('#session-lanes >> role:button "New side chat"')
 	app:frames(30)
 	expect(app:has(".side-chat-tab")).to_be(true)
-	-- Nothing written, nothing watched yet.
 	expect(calls(app)).never.to_contain("create:")
 	expect(calls(app)).never.to_contain("watch:")
 	app:type('.side-chat-tab >> role:textbox', "first words")
@@ -156,7 +142,6 @@ test("a spawn chip in the transcript opens its subagent's tab", function()
 	app:frames(30)
 	expect(calls(app)).to_contain("watch:chat-1--sub--1")
 	expect(app:has(".subagent-tab")).to_be(true)
-	-- Any other tool row opens as before (no lane).
 	expect(app:has('#fixture-chips >> role:button "Open subagent a.rs"')).to_be(false)
 end)
 
@@ -164,7 +149,6 @@ test("a long list shows 8, then the rest a page at a time", function()
 	local app = open()
 	app:command("many")
 	app:frames(20)
-	-- 12 side chats: 8 shown.
 	expect(app:has('#session-lanes >> role:button "Open side chat Side 7"')).to_be(false)
 	expect(app:has('#session-lanes >> role:button "Show 4 more"')).to_be(true)
 	app:click('#session-lanes >> role:button "Show 4 more"')
@@ -173,7 +157,6 @@ test("a long list shows 8, then the rest a page at a time", function()
 	expect(app:has('#session-lanes >> role:button "Show 4 more"')).to_be(false)
 end)
 
--- Where a node's top is in the window.
 local function y_of(app: any, target: string): number?
 	for line in app:tree(target):gmatch("[^\n]+") do
 		local y = line:match(" %-?%d+,(%-?%d+) %d+x%d+")
@@ -203,18 +186,14 @@ test("a side chat's own model shows in its picker; a changed pick goes with its 
 	local app = open()
 	app:click('#session-lanes >> role:button "Open side chat Looking at the tests"')
 	app:frames(30)
-	-- (Its own: Codex's GPT-6.1, never its parent's.)
 	expect(app:has('.side-chat-tab >> role:button "Model" >> "GPT-6.1"')).to_be(true)
 	app:click('.side-chat-tab >> role:button "Model"')
 	app:frames(30)
-	-- (It lists the side chat's agent's models.)
 	expect(app:has('role:option "GPT-6.1 mini"')).to_be(true)
 	app:key("Escape")
 	app:frames(10)
-	-- Another picked (the picker's pick, kept by the chat).
 	app:set_state("chat_lane_model_side-a", "codex/gpt-6.1-mini")
 	app:frames(20)
-	-- (Its label rolls in a letter at a time: read whole.)
 	local label = {}
 	for t in app:tree('.side-chat-tab >> role:button "Model"'):gmatch('text "([^"]*)"') do
 		table.insert(label, t)
@@ -233,12 +212,9 @@ test("a message that didn't go says so above the side chat's composer, never ove
 	app:frames(30)
 	app:type('.side-chat-tab >> role:textbox', "lost words")
 	app:key("Enter")
-	-- An alert of the composer's deck: in its pill, opened to read.
 	local alerts = '.side-chat-tab >> role:button "Open Alerts"'
-	-- The presence node exists on its first, transparent enter frame.
-	-- Advance the test clock until it shows before trying to press it.
 	local shown = false
-	for _ = 1, 180 do -- At most the same three seconds, at 60 Hz.
+	for _ = 1, 180 do
 		app:frames(1)
 		if app:has(alerts) then
 			local first = app:tree(alerts):match("[^\n]+") or ""
@@ -252,7 +228,6 @@ test("a message that didn't go says so above the side chat's composer, never ove
 	app:click(alerts)
 	app:frames(30)
 	expect(app:has('.side-chat-tab >> "Your message didn\'t send"')).to_be(true)
-	-- Above the composer's box, not a toast over it.
 	expect(calls(app)).never.to_contain("toast:")
 	local said = y_of(app, '.side-chat-tab >> "Your message didn\'t send"') :: number
 	local box = y_of(app, '.side-chat-tab >> role:textbox') :: number
@@ -260,8 +235,6 @@ test("a message that didn't go says so above the side chat's composer, never ove
 	expect(app:text('.side-chat-tab >> role:textbox')).to_contain("lost words")
 end)
 
--- The side chat composer's footer, read whole (labels roll in a letter at
--- a time).
 local function footer_words(app: any): string
 	local out = {}
 	for t in app:tree(".side-chat-tab"):gmatch('text "([^"]*)"') do
@@ -274,20 +247,16 @@ test("a new side chat's footer is the chat page's: access, where it works, the m
 	local app = open()
 	app:click('#session-lanes >> role:button "New side chat"')
 	app:frames(40)
-	-- The parent's access, and where it works as a picker (it isn't made yet).
 	expect(app:has('.side-chat-tab >> role:button "Access"')).to_be(true)
 	expect(footer_words(app)).to_contain("Supervised")
 	expect(app:has('.side-chat-tab >> role:button "Branch"')).to_be(true)
 	expect(footer_words(app)).to_contain("atlas")
 	expect(footer_words(app)).to_contain("main")
-	-- In the chat page's order: access, place, then the model.
 	local function x(target: string): number
 		return tonumber((app:tree(target):match(" (%-?%d+),%-?%d+ %d+x%d+"))) or -1
 	end
 	local a, b, m = x('.side-chat-tab >> role:button "Access"'), x('.side-chat-tab >> role:button "Branch"'), x('.side-chat-tab >> role:button "Model"')
 	expect(a < b and b < m).to_be(true)
-	-- Sent as it stands: made where its parent is (no place of its own), with
-	-- the parent's access.
 	app:type('.side-chat-tab >> role:textbox', "hi")
 	app:key("Enter")
 	app:frames(30)
@@ -303,7 +272,6 @@ test("a new side chat keeps its parent's existing worktree without a place overr
 	app:click('#session-lanes >> role:button "New side chat"')
 	app:frames(40)
 	expect(footer_words(app)).to_contain("feature")
-	-- Rebuilding the tab must keep the inherited branch too.
 	app:command("panel_home")
 	app:frames(10)
 	app:command("panel_back")
@@ -314,7 +282,6 @@ test("a new side chat keeps its parent's existing worktree without a place overr
 	app:frames(30)
 	local made = calls(app):match("create:chat%-1:([%w%-]+)") :: string
 	expect(made).never.to_be_nil()
-	-- No explicit place: sessions.create inherits the parent's exact cwd.
 	expect(calls(app)).never.to_contain(`place:{made}`)
 	expect(calls(app)).to_contain(`send:{made}:stay in this worktree:fresh`)
 	expect(calls(app)).never.to_contain(`pick:{made}:claude-code/opus-5.5:claude-code:high:supervised:worktree`)
@@ -352,7 +319,6 @@ test("a side chat's access and place picks stick per chat and go with its first 
 		end
 	end
 	expect(chat).never.to_be("")
-	-- Picked: auto-accept edits, the other project, a new worktree off feature.
 	app:set_state(`chat_lane_access_{chat}`, "edits")
 	app:set_state(`chat_lane_project_{chat}`, "p2")
 	app:frames(20)
@@ -361,7 +327,6 @@ test("a side chat's access and place picks stick per chat and go with its first 
 	app:frames(20)
 	expect(footer_words(app)).to_contain("Auto-accept edits")
 	expect(footer_words(app)).to_contain("zephyr")
-	-- Kept by the chat: its tab closed to the panel's home and back, the same.
 	app:command("panel_home")
 	app:frames(10)
 	app:command("panel_back")
@@ -373,7 +338,6 @@ test("a side chat's access and place picks stick per chat and go with its first 
 	app:frames(30)
 	expect(calls(app)).to_contain(`place:{chat}:p2:d:feature:/zephyr:`)
 	expect(calls(app)).to_contain(`pick:{chat}:claude-code/opus-5.5:claude-code:high:edits:worktree`)
-	-- Made: where it works is said, no longer picked.
 	expect(app:has('.side-chat-tab >> role:button "Branch"')).to_be(false)
 	expect(app:has('.side-chat-tab >> "Branch feature"')).to_be(true)
 end)
@@ -393,12 +357,9 @@ end)
 
 test("a side chat's composer has the chat page's context ring, from its own numbers", function()
 	local app = open()
-	-- New, it has run nothing: no ring.
 	app:click('#session-lanes >> role:button "New side chat"')
 	app:frames(30)
 	expect(app:has('.side-chat-tab >> #composer-context')).to_be(false)
-	-- One that has run: its ring ("Context used"), at the footer's end
-	-- after the model, as the chat page's.
 	app:click('#session-lanes >> role:button "Open side chat Looking at the tests"')
 	app:frames(30)
 	expect(app:has('.side-chat-tab >> #composer-context')).to_be(true)

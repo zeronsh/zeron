@@ -1,23 +1,3 @@
--- What an agent did on its way to a reply, as Zeron's transcript draws its
--- tools (transcript.rs, `activity_rail`): a quiet summary ("Ran 3 commands ·
--- read 2 files"), the working loader before it while it works, and under it,
--- open (a click on the summary), a
--- row a tool: a hairline trunk down the gutter, a rounded elbow off it to
--- each tool's glyph, then what it did. The sidebar's groups draw the same
--- tree (`$zeron.tree`, 1 point, 6-point elbows).
---
--- While the agent works the tree is open and its rows arrive one by one,
--- each sliding in under the last as the trunk reaches down to it; the
--- summary rolls as it grows. Settled, it folds to its summary unless opened.
---
--- A thought is a row with no glyph, no branch and no line of its own: its
--- words themselves sit in the tree, rendered as the reply's markdown is,
--- folded past four lines under "Show all N lines" (`thought_row`). The
--- trunk runs past a thought only to a tool below it: the tree ends at the
--- last tool call.
---
--- `Activity { tools = function() return tools end, live = function() … end }`.
-
 local tree_line = require("@self/tree_line")
 local control = require("@self/control")
 local Icon = require("@self/icon")
@@ -29,38 +9,24 @@ local locale = require("@self/locale")
 local ReplyPicture = require("@self/reply_picture")
 local FoldButton = require("@self/fold_button")
 local Tooltip = require("@self/tooltip")
+local motion = require("@self/motion")
 
--- (`cloud`, `git`: a Cloud machine's own setup steps, the machine and its
--- checkout.)
 export type Kind = "exec" | "read" | "edit" | "write" | "search" | "glob" | "web" | "todo" | "agent" | "thought" | "cloud" | "git"
--- One tool: what kind, what it did ("Read", "transcript.rs"), and for an
--- edit the lines it added and removed; `failed` tints its glyph.
 export type Tool = {
 	id: string,
 	kind: Kind,
 	verb: string,
-	-- A subagent's spawn: the doc it runs in, how it stands, its title.
 	subagent: { ref: string, title: string?, status: string? }?,
 	target: string?,
-	-- The whole call, when the line says less (a command of many lines, a
-	-- tool's input): the row opens to it.
 	call: string?,
-	-- Its call is prose (a thought's words), not code.
+	call_raw: string?,
+	copy_command: string?,
 	prose: boolean?,
-	-- Being written now (a thought's words still coming): its fold shows
-	-- the latest lines, as Zeron's streaming thought keeps its tail.
 	live: boolean?,
 	added: number?,
 	removed: number?,
 	failed: boolean?,
-	-- Auto's reviewer on it (the agent's own: Codex's auto-review, Claude
-	-- Code's auto mode): "reviewing", "approved", "denied" or "timed-out",
-	-- its risk ("low" to "critical") and why, as the reviewer said.
 	review: { status: string, risk: string?, reason: string? }?,
-	-- What its row opens to beyond its call (ds/tool_detail): its output
-	-- (as the harness gave it, escapes and all, growing while it runs), a
-	-- command's exit code, its files' counts, an older doc's diff, and the
-	-- refs of its whole output and diff.
 	output: string?,
 	exit_code: number?,
 	output_ref: string?,
@@ -68,9 +34,6 @@ export type Tool = {
 	diff_ref: string?,
 	stats: { ToolDetail.Stat }?,
 	diff: ToolDetail.Diff?,
-	-- The pictures its result carried (a Read of a screenshot), as the
-	-- engine keeps them: copies on the chat's host, which the row opens to
-	-- (Zeron's chip previews, crates/ui tool_images.rs).
 	pictures: { { path: string, name: string? } }?,
 }
 
@@ -79,38 +42,16 @@ export type Writing = { words: (id: string) -> string?, seeded: () -> boolean }
 export type Props = {
 	tools: () -> { Tool },
 	live: (() -> boolean)?,
-	-- How long it worked, in seconds, once it is done ("Worked for 42s").
 	worked: (() -> number?)?,
-	-- Its line, as the caller words it (Zeron's grouping, the host's); by
-	-- default, counted from its tools here.
 	summary: (() -> string?)?,
-	-- A name to keep whether the reader opened or folded it under, across
-	-- it being made again (a reload, a list row scrolled back).
 	key: string?,
-	-- What it folds, made only while open or folding, in place of its
-	-- tools' rows: a compact transcript's work (its words and groups).
 	body: (() -> Node)?,
-	-- A subagent's spawn row (its tool's `subagent`): what opens it (its
-	-- lane). Without it, the row opens its call as any does.
 	open_subagent: ((sub: any) -> ())?,
-	-- Where a tool's pictures are read from (ds/transcript's
-	-- `shown_pictures`: files on the chat's host). Without it, none show.
 	pictures: ReplyPicture.Pictures?,
-	-- A thought being written: `words`, a thought's words as they arrive, by
-	-- its id (nil for one not being written: the reply's draft holds them,
-	-- so a tick of them doesn't build its rows again); `seeded`, whether what
-	-- a row finds as it's made stays as it is rather than fading in (a chat
-	-- opened mid-thought).
 	thought: Writing?,
-	-- Where it shows (a transcript's list and its scroll): its rows built
-	-- only near the view (`Window`).
 	window: Window?,
 }
 
--- A transcript's view, for a group windowed in it: `key` names the group
--- (its runs' heights are kept by it), `view` is the scroll it shows in,
--- `offset` its scroll; `at_end`, whether the view rests at its end; `row`,
--- the list's row holding the group (ds/markdown's `window`, the same).
 export type Window = { key: string, view: Ref, offset: State<number>, at_end: State<boolean>?, row: Ref? }
 
 local GLYPH: { [Kind]: Icon.Name } = {
@@ -128,26 +69,15 @@ local GLYPH: { [Kind]: Icon.Name } = {
 	git = "git-branch",
 }
 
--- The tree, in points: the trunk's x (under the working loader's middle, so
--- the trunk runs down from it), the elbow's radius (Zeron's), where the
--- branch ends, the glyph's place and size, and the gutter they take before
--- the words. Zeron hangs its tree off a chevron 12 points in; with no
--- chevron the tree starts at the reply's own left edge. Rows are a little
--- tighter than Zeron's 32: a long run of tools reads as one list, not a
--- column of chips.
-local LOADER = 16
-local TRUNK, BEND, BRANCH_END = LOADER / 2 + 0.5, 6, 20
-local GLYPH_LEFT, GLYPH_SIZE = 24, 16
-local GUTTER = 48
-local ROW, HEADER = 28, 26
--- How long the tree takes to open and fold.
+local TREE = tree_line.TREE
+local LOADER = TREE.loader
+local TRUNK, BEND, BRANCH_END = TREE.trunk, TREE.bend, TREE.tip
+local GLYPH_LEFT, GLYPH_SIZE = TREE.glyph_left, TREE.glyph
+local GUTTER = TREE.gutter
+local ROW, HEADER = TREE.row, TREE.header
 local FOLD = 200
--- How a row joining the tree arrives.
 local ENTER: any = { opacity = { 0, 1 }, y = { -6, 0 }, duration = 360, ease = "outExpo" }
 
--- Each row's height as last laid out, by its group and its tool: a group
--- made again (its row scrolled back) holds each row as it was. A plain
--- table, a key at a time; it starts again as it fills.
 local KEPT_MOST = 8192
 local MEASURED: { [string]: number } = {}
 local kept_count: { [any]: number } = {}
@@ -163,8 +93,6 @@ local function kept_set(t: { [string]: any }, k: string, value: any)
 	t[k] = value
 end
 
--- The summary: each kind counted, in the order an agent tends to work.
--- (Each kind's phrase a message, `{n, plural, …}`: its key.)
 local PHRASES: { { kind: Kind, key: string } } = {
 	{ kind = "thought", key = "ds.activity.phrase.thought" },
 	{ kind = "search", key = "ds.activity.phrase.search" },
@@ -201,51 +129,10 @@ local function summary(tools: { Tool }): string
 	return string.upper(string.sub(s, 1, 1)) .. string.sub(s, 2)
 end
 
--- What a row's line says of its tool, on one line whatever it was given
--- (a command's newlines, a pattern's tabs, as single spaces).
 local function line_of(t: Tool): string
 	return (string.gsub(t.target or "", "%s+", " "))
 end
 
--- A row opened: the whole call, in its own block under the line, wrapping,
--- as tall as it is.
-local function call_block(now: () -> Tool): Node
-	return ui.div {
-		ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-		mb = "$space.1",
-		px = "$space.3",
-		py = "$space.2",
-		rounded = "$radius.md",
-		bg = "$zeron.code.wash",
-		ui.text {
-			function(): string
-				return now().call or ""
-			end,
-			literal = true,
-			wrap = true,
-			font = if now().prose then nil else "$font.mono",
-			text_size = if now().prose then "$font.size.sm" else "$font.size.xs",
-			line_height = if now().prose then "$font.line.sm" else "$font.line.xs",
-			color = "$text.secondary",
-		},
-	}
-end
-
--- One tool's row: its branch off the trunk (the trunk going on below unless
--- it is the last), its glyph, what it did, on one line that clips whatever
--- is in it, so no tool's words draw over the next. It follows its tool
--- (`now`) as it goes on: finished, failed, its lines counted. A tool whose
--- line says less than its call opens to it (a press on the line), kept open
--- by its id.
--- (`running`: it is the one in flight, its glyph the working loader.)
--- What the reader opened, kept apart from the rows (a reload, a row
--- scrolled back): each tool's call by its id, each group by its key. One
--- map each, holding only what's open (or, for a group, chosen), not a
--- state per tool.
-
--- A tool's pictures under its opened row: small thumbnails in a row (the
--- theme's `zeron.prose.picture.thumb`), each opening in the lightbox among
--- the others, a lightbox group of their own.
 local function tool_pictures(now: () -> Tool, shown: ReplyPicture.Pictures): Node
 	local function entries(): { ReplyPicture.Entry }
 		local out = {}
@@ -254,67 +141,72 @@ local function tool_pictures(now: () -> Tool, shown: ReplyPicture.Pictures): Nod
 		end
 		return out
 	end
-	return ReplyPicture.Thumbs { pictures = shown, items = entries, group = `tool:{now().id}`, set = entries }
+	local t = now()
+	local group_id = (t :: any)._list_key or t.id or ""
+	return ReplyPicture.Thumbs { pictures = shown, items = entries, group = `tool:{group_id}`, set = entries }
 end
 
--- A row's call and what it did, as it opens (`row`): `now`, its tool;
--- `pictures`, where its result's pictures are read from (without it, they
--- don't show).
 local Opened = ui.component(function(props: { now: () -> Tool, pictures: ReplyPicture.Pictures? }): Node
 	local now = props.now
 	local pictures = props.pictures
 	return ui.column {
 		w_full = true,
-		ui.show(function(): boolean
-			return now().call ~= nil
-		end, call_block(now)),
+		min_w = 0,
 		if pictures
 			then ui.show(
 				function(): boolean
 					local list = now().pictures
 					return list ~= nil and #list > 0
 				end,
-				ui.div {
-					ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-					mt = "$space.1",
-					mb = "$space.1",
-					tool_pictures(now, pictures),
-				}
+				function(): Node
+					return ui.div {
+						px = "$space.3",
+						py = "$space.2",
+						tool_pictures(now, pictures),
+					}
+				end
 			)
 			else nil,
 		ui.show(
 			function(): boolean
 				return ToolDetail.has(now() :: any)
 			end,
-			ui.div {
-				ml = ui.raw(GUTTER, "under the line's words, past the tree's gutter"),
-				mb = "$space.1",
-				ToolDetail.ToolDetail { tool = now :: any },
-			}
+			function(): Node
+				return ToolDetail.ToolDetail { tool = now :: any, embedded = true }
+			end
 		),
 	}
 end)
 
--- A row's line, as FadeText makes it (ds/fade_text: a box that clips the
--- text at its own width, fading its end while it overflows), built here
--- directly: a long group makes thousands.
+local function single_line_command(t: Tool): string
+	local raw = if type(t.call_raw) == "string" and t.call_raw ~= ""
+		then t.call_raw
+		elseif type(t.call) == "string" and t.call ~= "" then t.call
+		else (t.target or "")
+	local nl = string.find(raw, "\n", 1, true)
+	local first = if nl then string.sub(raw, 1, nl - 1) else raw
+	return (string.gsub(first, "%s+$", ""))
+end
+
+local function copy_command_text(t: Tool): string
+	if type(t.copy_command) == "string" and t.copy_command ~= "" then
+		return t.copy_command
+	end
+	return ""
+end
+
 local function target_line(now: () -> Tool): Node
-	local clip, text = ui.ref(), ui.ref()
 	return ui.row {
-		ref = clip,
 		shrink = 1,
 		min_w = 0,
 		overflow = "hidden",
 		items = "center",
-		fade_x = function()
-			local over = (text.width or 0) > (clip.width or 0) + 0.5
-			return { 0, if over then 24 else 0 }
-		end,
+		fade_x = { 0, 24 },
+		fade_overflow = true,
 		ui.text {
 			function(): string
 				return line_of(now())
 			end,
-			ref = text,
 			shrink = 0,
 			literal = true,
 			font = "$font.mono",
@@ -324,8 +216,6 @@ local function target_line(now: () -> Tool): Node
 	}
 end
 
--- A row's branch (`tree_line.branch`), made once for each height and
--- whether the trunk goes on: rows of a height share it.
 local BRANCHES: { [string]: any } = {}
 local function branch_of(h: number, on: boolean): any
 	local k = `{h}:{on}`
@@ -339,44 +229,18 @@ end
 
 local CALLS_OPEN = ui.state("activity_calls_open", {} :: { [string]: boolean })
 local GROUPS_CHOSEN = ui.state("activity_groups_chosen", {} :: { [string]: boolean })
+local anon_gen = 0
 
--- A thought's row: no glyph, no branch, no header, its words themselves
--- where a tool's line sits, rendered as the reply's markdown is
--- (ds/markdown, a step smaller, in the secondary ink); the trunk passes it
--- only on its way to a tool below (`below`). Past four lines it folds: the
--- words fade out over the last line and a half, and under them, once they
--- have faded away, a small quiet "Show all N lines"; opened, the whole
--- thought, "Show fewer lines" under it to fold it back.
--- Open is kept by the thought's id, as a call's is. A thought that fits
--- shows no button. Whether it folds is measured, as a long message's is
--- (ds/user_message): the words are laid out whole behind the clip, so
--- nothing rewraps as it opens.
---
--- Being written or settled, the fold is the same: its first lines, fading
--- out at the foot, "Show all N lines" under them. (Zeron's streaming thought
--- keeps its tail, the fade at the top; the user wanted one fold, faded at
--- the foot, Nov 2 2026.)
 local THOUGHT_LINES = 4
 local THOUGHT_FADE = 1.5
--- The button, and the room it takes under the words (folded, under their
--- faded foot; open, under their last line).
 local THOUGHT_BUTTON = FoldButton.HEIGHT
 local THOUGHT_ROOM = THOUGHT_BUTTON + 6
--- The gap ds/markdown leaves between a small text's blocks (`$space.3`):
--- taken off the words' height to count their lines.
 local THOUGHT_GAP = 12
 
--- How many gaps between blocks (`\n`, blank space, `\n`) a thought's words
--- hold, counted as they grow: words that only gained an end are counted
--- from the last gap that could still change, not from their start, so a
--- long thought being written costs each tick its new words alone.
 local GAP = "\n%s*\n"
--- (How much of the words' start and end is looked at to know they only grew.)
 local EDGE = 64
 local function gap_counter(): (text: string) -> number
 	local seen, seen_len = "", 0
-	-- Gaps wholly before `from` (none of them reaching the end then), and
-	-- where to look on from.
 	local settled, from = 0, 1
 	local head, tail = "", ""
 	local counted = 0
@@ -389,7 +253,6 @@ local function gap_counter(): (text: string) -> number
 			and string.sub(text, 1, #head) == head
 			and string.sub(text, seen_len - #tail + 1, seen_len) == tail)
 		then
-			-- (Not grown from what was counted: counted afresh.)
 			settled, from = 0, 1
 		end
 		local n = settled
@@ -400,14 +263,11 @@ local function gap_counter(): (text: string) -> number
 				break
 			end
 			n += 1
-			-- (One that runs to the end may run on as words come.)
 			if e < #text then
 				settled, from = n, e + 1
 			end
 			at = e + 1
 		end
-		-- No gap starts before the blank space the words end in (one there
-		-- would end before it, and is counted): the next look starts there.
 		local q = #text
 		while q >= from do
 			local b = string.byte(text, q)
@@ -424,6 +284,55 @@ local function gap_counter(): (text: string) -> number
 	end
 end
 
+local function fallback_identity(t: any): string?
+	if type(t.execution_key) == "string" and t.execution_key ~= "" then
+		return `exec:{#t.execution_key}:{t.execution_key}`
+	end
+	if type(t.output_ref) == "string" and t.output_ref ~= "" then
+		return `out:{#t.output_ref}:{t.output_ref}`
+	end
+	if type(t.diff_ref) == "string" and t.diff_ref ~= "" then
+		return `diff:{#t.diff_ref}:{t.diff_ref}`
+	end
+	if type(t.subagent) == "table" and type(t.subagent.ref) == "string" and t.subagent.ref ~= "" then
+		return `sub:{#t.subagent.ref}:{t.subagent.ref}`
+	end
+	return nil
+end
+
+type DirtyEntry = {
+	ref: any,
+	id: any,
+	kind: any,
+	verb: any,
+	target: any,
+	call: any,
+	out: any,
+	diff: any,
+	stats: any,
+	pictures: any,
+	key: string,
+}
+
+local function same_row_snapshot(e: DirtyEntry, t: any): boolean
+	return e.id == t.id
+		and e.kind == t.kind
+		and e.verb == t.verb
+		and e.target == t.target
+		and e.call == t.call
+		and e.out == t.output
+		and e.diff == t.diff
+		and e.stats == t.stats
+		and e.pictures == t.pictures
+end
+
+local function key_of(t: any): string
+	if type(t) ~= "table" then
+		return ""
+	end
+	return (t._list_key or t.id or "") :: string
+end
+
 local function thought_row(
 	now: () -> Tool,
 	below: () -> boolean,
@@ -431,7 +340,7 @@ local function thought_row(
 	group: string?,
 	resized: ((size: { w: number, h: number }) -> ())?
 ): Node
-	local id = now().id
+	local id = key_of(now())
 	local line = ui.theme.get("zeron.prose.small.line") :: number
 	local folded_h = THOUGHT_LINES * line
 	local body = ui.ref()
@@ -439,46 +348,31 @@ local function thought_row(
 		return CALLS_OPEN:get()[id] == true
 	end
 	local function set_open(on: boolean)
-		local all = table.clone(CALLS_OPEN:peek())
-		all[id] = on
-		CALLS_OPEN:set(all)
+		CALLS_OPEN:set_key(id, if on then true else nil)
 	end
 	local function live(): boolean
 		return now().live == true
 	end
-	-- (A thought named only, without its words: its name.)
 	local function words(): string
 		local arriving = if writing then writing.words(id) else nil
 		return arriving or now().call or now().verb
 	end
-	-- Folds once the words run past four lines (half a point over for
-	-- rounding); a ref reads 0 before its first layout, so a thought stands
-	-- open until measured, which for one that fits changes nothing.
 	local long = ui.computed(function(): boolean
 		return (body.height or 0) > folded_h + 0.5
 	end)
 	local function folded(): boolean
 		return long:get() and not is_open()
 	end
-	-- About how many lines the words run to: their height in lines of the
-	-- prose, less the gaps between their blocks.
 	local gaps = gap_counter()
 	local function lines(): number
 		return math.max(1, math.floor(((body.height or 0) - gaps(words()) * THOUGHT_GAP) / line + 0.5))
 	end
-	-- The clip: four lines while folded; open, as tall as the words. Not
-	-- measured yet (just mounted: a tool group opening), four lines too, a
-	-- ceiling a short thought never meets: a long one starts folded rather
-	-- than standing whole for a frame and shrinking back, which made a group
-	-- opening overshoot and settle.
 	local function window(): number
 		if (body.height or 0) <= 0 and not is_open() then
 			return folded_h
 		end
 		return if folded() then folded_h else 1e6
 	end
-	-- Written and folded: the words shifted up so their latest line sits
-	-- at the window's foot.
 	local function rise(): number
 		return 0
 	end
@@ -497,8 +391,6 @@ local function thought_row(
 		relative = true,
 		class = "thought",
 		on_resize = resized,
-		-- No branch: the trunk alone, past the words to a tool below, when
-		-- one follows; nothing when the thought ends the group.
 		ui.canvas {
 			absolute = true,
 			left = 0,
@@ -541,9 +433,6 @@ local function thought_row(
 						y = rise,
 						Markdown {
 							text = words,
-							-- (Parsed incrementally while it can grow, its words
-							-- fading in as a reply's do. Named by its group too:
-							-- a part's id is only its own chat's.)
 							key = if now().live then `thought:{group or ""}:{id}` else nil,
 							veil = now().live == true,
 							veil_seed = if writing then writing.seeded() else nil,
@@ -552,8 +441,6 @@ local function thought_row(
 						},
 					},
 				},
-				-- The button's room under the clip, once there is a button:
-				-- the words have faded away before it shows.
 				ui.div {
 					w_full = true,
 					shrink = 0,
@@ -561,8 +448,6 @@ local function thought_row(
 						return if long:get() then THOUGHT_ROOM else 0
 					end,
 				},
-				-- The way to open and fold it: a small, quiet button on the
-				-- fill, at the words' left edge, in the room under them.
 				ui.show(
 					long,
 					FoldButton.FoldButton {
@@ -579,15 +464,9 @@ local function thought_row(
 	}
 end
 
--- (A tool that may come to have a result opens: whether it has one isn't
--- known as its row is made.)
 local OPENS: { [string]: boolean } = { exec = true, read = true, edit = true, write = true, search = true, glob = true, web = true }
--- Kinds whose row counts lines added and removed (an edit's).
 local COUNTS: { [string]: boolean } = { edit = true, write = true }
 
--- Auto's reviewer on a call: its glyph becomes a shield in the verdict's
--- hue (let through quiet, stopped in danger's, timed out in warning's), its
--- risk and why in the tooltip. A call no reviewer looked at keeps its own.
 local REVIEW_TONE: { [string]: string } = {
 	reviewing = "$text.tertiary",
 	approved = "$text.secondary",
@@ -628,13 +507,6 @@ local function review_glyph(now: () -> Tool, size: number): Node
 	}
 end
 
--- (`below`: a tool with a branch follows, so the trunk runs on under this
--- one; `running`: it is the one in flight, its glyph the working loader;
--- `resized`: told the row's size as it's laid out; `settled`: it is before
--- the group's last, so never the one in flight.)
--- A row is built often (each comes into view, a long group's thousands), so
--- what can't change once a tool has started is read once as it's made (its
--- kind, its verb, its glyph); only what a tool's result changes follows it.
 local function row(
 	now: () -> Tool,
 	below: () -> boolean,
@@ -653,41 +525,36 @@ local function row(
 	local function tint(): string
 		return if now().failed then "$danger" else "$text.secondary"
 	end
-	local id = t.id
+	local id = key_of(t)
 	local function has_call(): boolean
 		return now().call ~= nil
 	end
-	-- Opens to what it did, too: an edit's diff, a command's output, a
-	-- read's or a search's result (ds/tool_detail), once it has some.
 	local function has_detail(): boolean
 		return ToolDetail.has(now() :: any)
 	end
-	-- The pictures its result carried, where they can be read.
 	local function has_pictures(): boolean
 		local list = now().pictures
 		return pictures ~= nil and list ~= nil and #list > 0
 	end
-	-- Open as the reader left it (opened or closed), else closed.
+	local function has_expandable(): boolean
+		return has_call() or has_detail() or has_pictures()
+	end
 	local function showing(): boolean
-		if not (has_call() or has_detail() or has_pictures()) then
+		if not has_expandable() then
 			return false
 		end
 		return CALLS_OPEN:get()[id] == true
 	end
-	-- A subagent's spawn, with somewhere to open it: the row opens its lane.
 	local function lane(): any
 		return if open_subagent then (now() :: any).subagent else nil
 	end
 	local opens = t.call ~= nil or lane() ~= nil or OPENS[t.kind] == true or has_pictures()
-	-- (Only a subagent's spawn says more than its line: one that may open
-	-- its lane follows it.)
-	local label: string | () -> string = if t.target then `{t.verb} {line_of(t)}` else t.verb
-	-- A Cloud machine's step says how far it is as it goes ("Waking its Cloud
-	-- machine — cloning the repository…"): its words follow it.
-	local verb: string | () -> string = t.verb
+	local verb_text = t.verb or ""
+	local label: string | () -> string = if t.target then `{verb_text} {line_of(t)}` else verb_text
+	local verb: string | () -> string = verb_text
 	if t.kind == "cloud" or t.kind == "git" then
 		verb = function(): string
-			return now().verb
+			return now().verb or ""
 		end
 		label = verb
 	end
@@ -698,85 +565,78 @@ local function row(
 				return locale.s("ds.activity.open_subagent", { title = sub.title or locale.s("ds.activity.subagent") })
 			end
 			local n = now()
-			return if n.target then `{n.verb} {line_of(n)}` else n.verb
+			local v = n.verb or ""
+			return if n.target then `{v} {line_of(n)}` else v
 		end
 	end
-	return ui.column {
-		w_full = true,
-		relative = true,
-		on_resize = resized,
-		-- The branch, and the trunk on down past an opened call.
-		ui.canvas {
-			absolute = true,
-			left = 0,
-			top = 0,
-			bottom = 0,
-			w = BRANCH_END + 1,
-			pointer_events = "none",
-			draw = function(c, _, h)
-				local mid = ROW / 2
-				c:fill(branch_of(h, below()), "$zeron.tree")
-			end,
-		},
-		ui.button {
-			w_full = true,
-			h = ROW,
-			p = 0,
+	local function toggle()
+		local sub = lane()
+		if sub and open_subagent then
+			open_subagent(sub)
+			return
+		end
+		if has_expandable() then
+			CALLS_OPEN:set_key(id, if showing() then nil else true)
+		end
+	end
+	local function glyph_node(): Node
+		return ui.div {
+			w = GLYPH_SIZE,
+			h = GLYPH_SIZE,
+			shrink = 0,
 			items = "center",
-			relative = true,
+			justify = "center",
+			ui.show(
+				reviewed(now),
+				function(): Node
+					return review_glyph(now, GLYPH_SIZE)
+				end,
+				function(): Node
+					return ui.div {
+						color = tint,
+						if settled
+							then Icon { name = GLYPH[t.kind], size = GLYPH_SIZE }
+							else ui.show(
+								running,
+								function(): Node
+									return status.StatusIcon { kind = "working", size = GLYPH_SIZE }
+								end,
+								function(): Node
+									return Icon {
+										name = GLYPH[t.kind],
+										size = GLYPH_SIZE,
+									}
+								end
+							),
+					}
+				end
+			),
+		}
+	end
+	local function standard_header(): Node
+		return ui.button {
+			w_full = true,
+			min_w = 0,
+			h = ROW - 2,
+			pl = "$zeron.space.snug",
+			pr = "$space.2",
+			gap = "$space.2",
+			items = "center",
 			overflow = "hidden",
-			bg = "#00000000",
-			hover = { bg = "#00000000" },
-			active = { bg = "#00000000" },
-			-- Only a row that opens is a stop for the keys (a long run of
-			-- tools isn't a long run of stops), its ring showing there.
+			bg = function(): string
+				return if showing() then "$surface.base" else "#00000000"
+			end,
+			hover = if opens then { bg = "$hover" } else { bg = "#00000000" },
+			active = if opens then { bg = "$pressed" } else { bg = "#00000000" },
 			focusable = opens,
 			focus = if opens then control.ring else { border = 0 },
 			selectable = false,
 			label = label,
-			-- (A tool's call comes with it: whether it opens is known as its
-			-- row is made.)
 			expanded = if opens then showing else nil,
 			cursor = if opens then "pointer" else nil,
-			on_click = function()
-				local sub = lane()
-				if sub and open_subagent then
-					open_subagent(sub)
-					return
-				end
-				if has_call() or has_detail() or has_pictures() then
-					local all = table.clone(CALLS_OPEN:peek())
-					all[id] = not showing()
-					CALLS_OPEN:set(all)
-				end
-			end,
-			-- (A row before the group's last never runs: its glyph alone, placed
-			-- and coloured itself. The last may be the one in flight.)
-			-- Its glyph, in a box of its own off the line (what shows in it
-			-- never moves the line): Auto's reviewer looked at it, a shield in
-			-- the glyph's place.
-			ui.div {
-				absolute = true,
-				left = GLYPH_LEFT,
-				top = (ROW - GLYPH_SIZE) / 2,
-				w = GLYPH_SIZE,
-				h = GLYPH_SIZE,
-				ui.show(
-					reviewed(now),
-					review_glyph(now, GLYPH_SIZE),
-					ui.div {
-						color = tint,
-						if settled
-							then Icon { name = GLYPH[t.kind], size = GLYPH_SIZE }
-							else ui.show(running, status.StatusIcon { kind = "working", size = GLYPH_SIZE }, Icon {
-								name = GLYPH[t.kind],
-								size = GLYPH_SIZE,
-							}),
-					}
-				),
-			},
+			on_click = toggle,
+			glyph_node(),
 			ui.row {
-				pl = ui.raw(GUTTER, "past the tree's gutter"),
 				grow = 1,
 				min_w = 0,
 				gap = "$space.1",
@@ -788,41 +648,42 @@ local function row(
 					text_size = "$font.size.sm",
 					color = "$text.secondary",
 				},
-				-- (Its line as the tool goes on: a command's input may still
-				-- be arriving as it starts.)
 				if t.target
 					then target_line(now)
 					else ui.show(
 					function(): boolean
 						return now().target ~= nil
 					end,
-					FadeText {
-						function(): string
-							return line_of(now())
-						end,
-						literal = true,
-						shrink = 1,
-						font = "$font.mono",
-						text_size = "$font.size.sm",
-						color = "$text.primary",
-					}
+					function(): Node
+						return FadeText {
+							function(): string
+								return line_of(now())
+							end,
+							literal = true,
+							shrink = 1,
+							font = "$font.mono",
+							text_size = "$font.size.sm",
+							color = "$text.primary",
+						}
+					end
 				),
-				-- An edit's lines, added and removed, in their hues.
 				if COUNTS[t.kind] or t.added ~= nil
 					then ui.show(
 					function(): boolean
 						return now().added ~= nil
 					end,
-					ui.text {
-						function(): string
-							return `+{now().added or 0}`
-						end,
-						shrink = 0,
-						tabular = true,
-						font = "$font.mono",
-						text_size = "$font.size.xs",
-						color = "$success",
-					}
+					function(): Node
+						return ui.text {
+							function(): string
+								return `+{now().added or 0}`
+							end,
+							shrink = 0,
+							tabular = true,
+							font = "$font.mono",
+							text_size = "$font.size.xs",
+							color = "$success",
+						}
+					end
 				)
 					else nil,
 				if COUNTS[t.kind] or t.removed ~= nil
@@ -831,23 +692,201 @@ local function row(
 						local r = now().removed
 						return r ~= nil and r > 0
 					end,
-					ui.text {
-						function(): string
-							return `−{now().removed or 0}`
-						end,
-						shrink = 0,
-						tabular = true,
-						font = "$font.mono",
-						text_size = "$font.size.xs",
-						color = "$danger",
-					}
+					function(): Node
+						return ui.text {
+							function(): string
+								return `−{now().removed or 0}`
+							end,
+							shrink = 0,
+							tabular = true,
+							font = "$font.mono",
+							text_size = "$font.size.xs",
+							color = "$danger",
+						}
+					end
 				)
 					else nil,
 			},
+			ui.show(
+				function(): boolean
+					return lane() == nil and has_expandable()
+				end,
+				function(): Node
+					return ui.div {
+						w = 14,
+						h = 14,
+						shrink = 0,
+						items = "center",
+						justify = "center",
+						color = function(): string
+							return if showing() then "$text.secondary" else "$text.tertiary"
+						end,
+						Icon {
+							name = function()
+								return if showing() then "alt-arrow-down" else "alt-arrow-right"
+							end,
+							size = 12,
+						},
+					}
+				end
+			),
+			ui.show(
+				function(): boolean
+					return lane() ~= nil
+				end,
+				function(): Node
+					return ui.div {
+						w = 14,
+						h = 14,
+						shrink = 0,
+						items = "center",
+						justify = "center",
+						color = "$text.tertiary",
+						Icon { name = "arrow-up-right", size = 12 },
+					}
+				end
+			),
+		}
+	end
+	local function expanded_exec_header(): Node
+		return ui.row {
+			w_full = true,
+			min_w = 0,
+			h = ROW - 2,
+			pl = "$zeron.space.snug",
+			pr = "$space.1",
+			gap = "$space.2",
+			items = "center",
+			bg = "$surface.base",
+			ui.row {
+				grow = 1,
+				min_w = 0,
+				gap = "$space.1",
+				items = "center",
+				ui.button {
+					h = 24,
+					p = 0,
+					gap = "$space.2",
+					shrink = 0,
+					items = "center",
+					rounded = "$radius.sm",
+					bg = "#00000000",
+					color = "$text.secondary",
+					hover = { bg = "#00000000", color = "$text.primary" },
+					active = { bg = "#00000000", color = "$text.primary" },
+					focus = control.ring,
+					selectable = false,
+					label = label,
+					expanded = true,
+					cursor = "pointer",
+					on_click = toggle,
+					glyph_node(),
+					ui.text {
+						verb,
+						literal = true,
+						shrink = 0,
+						text_size = "$font.size.sm",
+					},
+				},
+				ui.scroll_x {
+					grow = 1,
+					min_w = 0,
+					fade_x = { 12, 24 },
+					fade_overflow = true,
+					class = "tool-command-scroll",
+					ui.presence(function(): string
+						return single_line_command(now())
+					end, function(cmd: string): Node
+						return ToolDetail.highlighted_node(cmd, "shell", {
+							shrink = 0,
+							pr = "$space.2",
+							color = "$text.primary",
+						})
+					end),
+				},
+			},
+			ui.row {
+				shrink = 0,
+				gap = ui.raw(2, "tight icon pair"),
+				items = "center",
+				selectable = false,
+				ui.show(
+					function(): boolean
+						local c = now().copy_command
+						return type(c) == "string" and c ~= ""
+					end,
+					function(): Node
+						return ToolDetail.CopyButton {
+							text = function(): string
+								return copy_command_text(now())
+							end,
+							compact = true,
+						}
+					end
+				),
+				ui.button {
+					label = locale.t("common.close"),
+					w = 22,
+					h = 22,
+					p = 0,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					rounded = "$radius.sm",
+					bg = "#00000000",
+					color = "$text.tertiary",
+					hover = { bg = "$hover", color = "$text.primary" },
+					active = { bg = "$pressed" },
+					focus = control.ring,
+					cursor = "pointer",
+					selectable = false,
+					on_click = toggle,
+					Icon { name = "alt-arrow-down", size = 12 },
+				},
+			},
+		}
+	end
+	return ui.column {
+		w_full = true,
+		relative = true,
+		on_resize = resized,
+		ui.canvas {
+			absolute = true,
+			left = 0,
+			top = 0,
+			bottom = 0,
+			w = BRANCH_END + 1,
+			pointer_events = "none",
+			draw = function(c, _, h)
+				c:fill(branch_of(h, below()), "$zeron.tree")
+			end,
 		},
-		-- What it opens to, made only once it's opened (a component's body
-		-- runs as it mounts: closed, nothing of it is made).
-		ui.show(showing, Opened { now = now, pictures = pictures }),
+		ui.column {
+			w_full = true,
+			pl = ui.raw(BRANCH_END, "past the tree's branch"),
+			pb = function(): string | number
+				return if showing() then "$zeron.space.tight" else 0
+			end,
+			ui.column {
+				w_full = true,
+				min_w = 0,
+				rounded = "$radius.lg",
+				overflow = "hidden",
+				border = 1,
+				border_color = function(): string
+					return if showing() then "$zeron.prose.code.edge" else "#00000000"
+				end,
+				bg = function(): string
+					return if showing() then "$zeron.prose.code.bg" else "#00000000"
+				end,
+				if t.kind == "exec"
+					then ui.show(showing, expanded_exec_header, standard_header)
+					else standard_header(),
+				ui.show(showing, function(): Node
+					return Opened { now = now, pictures = pictures }
+				end),
+			},
+		},
 	}
 end
 
@@ -857,10 +896,6 @@ return ui.component(function(props: Props): Node
 	local live = props.live or function()
 		return false
 	end
-	-- What the reader chose (nil until they do): open while it works, folded
-	-- once it's done, unless they said otherwise.
-	-- Kept under `key` when given, so one opened stays open as it is made
-	-- again (a reload, its row scrolled back).
 	local own = ui.use_state(nil :: boolean?)
 	local key = props.key
 	local function choice(): boolean?
@@ -868,9 +903,7 @@ return ui.component(function(props: Props): Node
 	end
 	local function choose(on: boolean)
 		if key then
-			local all = table.clone(GROUPS_CHOSEN:peek())
-			all[key] = on
-			GROUPS_CHOSEN:set(all)
+			GROUPS_CHOSEN:set_key(key, on)
 		else
 			own:set(on)
 		end
@@ -883,13 +916,159 @@ return ui.component(function(props: Props): Node
 		return live()
 	end
 	local opened = ui.computed(open)
-	local tools = ui.computed(props.tools)
+	local group_key = key or tostring(own)
+	local prev_dirty: { DirtyEntry }? = nil
+	local tools = ui.computed(function(): { Tool }
+		local raw = props.tools()
+		if type(raw) ~= "table" then
+			prev_dirty = nil
+			return {}
+		end
+		local n_raw = #raw
+		if n_raw == 0 then
+			prev_dirty = nil
+			return raw
+		end
+		if n_raw == 1 then
+			local first = raw[1]
+			if type(first) == "table" and type(first.id) == "string" and first.id ~= "" then
+				prev_dirty = nil
+				return raw
+			end
+		end
+		local id_counts: { [string]: number } = {}
+		local dirty = false
+		for i = 1, n_raw do
+			local t = raw[i]
+			if type(t) ~= "table" or type(t.id) ~= "string" or t.id == "" or id_counts[t.id] ~= nil then
+				dirty = true
+				break
+			end
+			id_counts[t.id] = 1
+		end
+		if not dirty then
+			prev_dirty = nil
+			return raw
+		end
+		table.clear(id_counts)
+		local fb_counts: { [string]: number } = {}
+		local rows: { any } = {}
+		for i = 1, n_raw do
+			local t = raw[i]
+			if type(t) == "table" then
+				table.insert(rows, t)
+				if type(t.id) == "string" and t.id ~= "" then
+					id_counts[t.id] = (id_counts[t.id] or 0) + 1
+				end
+				local fb = fallback_identity(t)
+				if fb then
+					fb_counts[fb] = (fb_counts[fb] or 0) + 1
+				end
+			end
+		end
+		local used_keys: { [string]: boolean } = {}
+		local assigned: { [number]: string } = {}
+		local pending: { number } = {}
+		for i = 1, #rows do
+			local t = rows[i]
+			if type(t.id) == "string" and t.id ~= "" and id_counts[t.id] == 1 then
+				used_keys[t.id] = true
+			end
+		end
+		for i = 1, #rows do
+			local t = rows[i]
+			if type(t.id) == "string" and t.id ~= "" and id_counts[t.id] == 1 then
+				continue
+			end
+			local fb = fallback_identity(t)
+			if fb and fb_counts[fb] == 1 then
+				local k = `{group_key}\0fb\0{fb}`
+				if not used_keys[k] then
+					used_keys[k] = true
+					assigned[i] = k
+					continue
+				end
+			end
+			table.insert(pending, i)
+		end
+		local next_dirty: { DirtyEntry } = {}
+		if #pending > 0 then
+			local prev = prev_dirty
+			local prev_used: { [number]: boolean } = {}
+			if prev and #prev > 0 then
+				local by_ref: { [any]: { number } } = {}
+				for pi = 1, #prev do
+					local r = prev[pi].ref
+					local list = by_ref[r]
+					if not list then
+						list = {}
+						by_ref[r] = list
+					end
+					table.insert(list, pi)
+				end
+				local cur_ref_count: { [any]: number } = {}
+				for _, idx in pending do
+					local r = rows[idx]
+					cur_ref_count[r] = (cur_ref_count[r] or 0) + 1
+				end
+				for _, idx in pending do
+					local r = rows[idx]
+					local list = by_ref[r]
+					if list and #list == 1 and cur_ref_count[r] == 1 then
+						local pi = list[1]
+						local cand = prev[pi].key
+						if not prev_used[pi] and not used_keys[cand] and same_row_snapshot(prev[pi], r) then
+							prev_used[pi] = true
+							used_keys[cand] = true
+							assigned[idx] = cand
+						end
+					end
+				end
+			end
+			for _, idx in pending do
+				local r = rows[idx]
+				local k = assigned[idx]
+				if not k then
+					repeat
+						anon_gen += 1
+						k = `{group_key}\0__anon:{anon_gen}`
+					until not used_keys[k]
+					used_keys[k] = true
+					assigned[idx] = k
+				end
+				table.insert(next_dirty, {
+					ref = r,
+					id = r.id,
+					kind = r.kind,
+					verb = r.verb,
+					target = r.target,
+					call = r.call,
+					out = r.output,
+					diff = r.diff,
+					stats = r.stats,
+					pictures = r.pictures,
+					key = k,
+				})
+			end
+		end
+		prev_dirty = if #next_dirty > 0 then next_dirty else nil
+		local out: { Tool } = {}
+		for i = 1, #rows do
+			local t = rows[i]
+			local k = assigned[i]
+			if k then
+				local copy: any = table.clone(t)
+				copy._list_key = k
+				table.insert(out, copy)
+			else
+				table.insert(out, t)
+			end
+		end
+		return out
+	end)
 	local count = ui.computed(function(): number
 		return #tools:get()
 	end)
-	-- Where the last tool with a branch (any but a thought) is: the trunk
-	-- runs on below every row before it. (Looked for from the end: it is
-	-- the last tool, or a thought or two before it.)
 	local last_branch = ui.computed(function(): number
 		local list = tools:get()
 		for i = #list, 1, -1 do
@@ -908,19 +1087,14 @@ return ui.component(function(props: Props): Node
 		end
 		return s
 	end)
-	-- The rows exist while the tree is open or folding: folded away, they'd
-	-- be built for nothing as a list scrolls, and a selection across the
-	-- reply would take text no one can see.
 	local mounted = ui.use_state(opened:peek())
-	-- (The tree itself, its list and what keeps its rows' heights, is made
-	-- the first time it opens: a finished reply's groups, folded, most of a
-	-- long thread's, never make one. `unfolded`: one made by opening eases
-	-- open from nothing, as one made earlier does.)
+	local chevron_open = ui.use_state(opened:peek())
 	local tree_made = ui.use_state(opened:peek())
 	local unfolded = ui.use_state(opened:peek())
 	local folding: (() -> ())? = nil
 	ui.effect(function()
 		local on = opened:get()
+		chevron_open:set(on)
 		if folding then
 			folding()
 			folding = nil
@@ -938,31 +1112,37 @@ return ui.component(function(props: Props): Node
 		end
 	end)
 	local Tree = ui.component(function(_: {}): Node
-		-- The rows: a list virtualized by the view around it (the transcript's),
-		-- each call a row of its own, built only as the view shows it, the rows
-		-- about to come into it built ahead in the time frames leave over
-		-- (zgx's `ahead`), so a scroll or the tree opening builds what shows
-		-- alone. A row follows its tool in place (its item as a state), and
-		-- holds its height in `heights`: a call's line is ROW, one opened or a
-		-- thought its own, as it was last laid out.
-		local own_key = key or tostring(own)
+		local own_key = group_key
 		local heights = ui.use_state({} :: { number })
 		local listed: { string } = {}
-		-- Calls arriving while the rows are made: each plays `ENTER` as it is
-		-- first built, as a row joining a `ui.each` does.
 		local arriving: { [string]: boolean } = {}
 		local was_mounted = false
-		-- A row's height as it is first laid out: a call's line, ROW, or as it
-		-- was last laid out if opened; a thought, as it was if it's short or
-		-- opened, else its four lines folded before it knows it's long (its
-		-- button's room comes a frame on, as the words are measured).
 		local line = ui.theme.get("zeron.prose.small.line") :: number
 		local first_folded = THOUGHT_LINES * line + (ROW - line)
 		local function height_of(t: Tool): number
-			local h = MEASURED[`{own_key}:{t.id}`]
-			local open = CALLS_OPEN:peek()[t.id] == true
+			local h = MEASURED[`{own_key}:{key_of(t)}`]
+			local open = CALLS_OPEN:peek()[key_of(t)] == true
 			if t.kind ~= "thought" then
-				return if open and h then h else ROW
+				if not open then
+					return ROW
+				end
+				if h then
+					return h
+				end
+				-- Reasonable initial height estimate for unmeasured expanded tool cards so
+				-- first-scroll virtualization doesn't resize every row from 26 px to 340 px.
+				if type(t.diff) == "table" and type((t.diff :: any).lines) == "table" then
+					local n = #((t.diff :: any).lines)
+					return ROW + math.min(340, math.max(60, n * 21 + 48))
+				end
+				if type(t.stats) == "table" and #(t.stats :: any) > 0 then
+					return ROW + math.min(260, #(t.stats :: any) * 24 + 32)
+				end
+				if type(t.output) == "string" and t.output ~= "" then
+					local _, nl = string.gsub(t.output, "\n", "")
+					return ROW + math.min(286, math.max(52, (nl + 1) * 19 + 46))
+				end
+				return ROW + 84
 			end
 			if h and (open or h <= first_folded) then
 				return h
@@ -973,10 +1153,8 @@ return ui.component(function(props: Props): Node
 			local list = tools:get()
 			local m = mounted:get()
 			local n = #list
-			-- (Rows that were there before: the same calls in the same places,
-			-- looked at at the ends; anything else is written whole.)
 			local same = #listed <= n
-				and (#listed == 0 or (list[1].id == listed[1] and list[#listed].id == listed[#listed]))
+				and (#listed == 0 or (key_of(list[1]) == listed[1] and key_of(list[#listed]) == listed[#listed]))
 			ui.batch(function()
 				if not same then
 					heights:set({})
@@ -984,43 +1162,50 @@ return ui.component(function(props: Props): Node
 				end
 				for i = #listed + 1, n do
 					local t = list[i]
-					listed[i] = t.id
+					local tk = key_of(t)
+					listed[i] = tk
 					if m and was_mounted then
-						arriving[t.id] = true
+						arriving[tk] = true
 					end
 					heights:push(height_of(t))
 				end
 			end)
 			was_mounted = m
 		end)
-		local function row_view(t: Tool, index: State<number>, item: State<Tool>): Node
-			local id = t.id
+		local function row_view(t: Tool?, index: State<number>, item: State<Tool>): Node
+			if type(t) ~= "table" then
+				return ui.div {}
+			end
+			local id = key_of(t)
 			local function place(): number
 				return index:get()
 			end
-			-- Its height, as laid out, for the rows after it.
 			local function resized(size: { w: number, h: number })
 				local k = `{own_key}:{id}`
-				if MEASURED[k] ~= size.h then
+				local prev = MEASURED[k]
+				if prev == nil or math.abs(prev - size.h) >= 0.5 then
 					kept_set(MEASURED, k, size.h)
 				end
 				local i = index:peek()
 				local held = heights:peek()[i]
-				if held ~= nil and held ~= size.h then
+				if held ~= nil and math.abs(held - size.h) >= 0.5 then
 					heights:set_key(i, size.h)
 				end
 			end
+			local last: Tool = t
 			local function made(): Node
 				return row(function(): Tool
-					return item:get()
+					local cur = item:get()
+					if type(cur) == "table" then
+						last = cur
+					end
+					return last
 				end, function(): boolean
 					return place() < last_branch:get()
 				end, function(): boolean
 					return live() and place() == count:get()
 				end, props.open_subagent, props.thought, props.key, resized, place() < count:peek(), props.pictures)
 			end
-			-- (A call arriving joins as a row joining a `ui.each` does; the rest
-			-- are made as they come into view, as they were.)
 			if arriving[id] then
 				arriving[id] = nil
 				return ui.presence(function(): string
@@ -1059,7 +1244,7 @@ return ui.component(function(props: Props): Node
 					w_full = true,
 					virtualize = "ancestor",
 					data = tools,
-					key = "id",
+					key = key_of,
 					heights = heights,
 					row = row_view,
 				}
@@ -1067,8 +1252,6 @@ return ui.component(function(props: Props): Node
 		}
 	end)
 
-	-- (Made while it works: its line rolls and its loader shows as it goes.
-	-- Made done, it stays done: a finished reply's group never works again.)
 	local working = live()
 	return ui.column {
 		w_full = true,
@@ -1079,7 +1262,6 @@ return ui.component(function(props: Props): Node
 			ui.button {
 				label = title,
 				expanded = opened,
-				-- (A control, not what was said: out of a selection across the reply.)
 				selectable = false,
 				h = HEADER,
 				p = 0,
@@ -1095,24 +1277,41 @@ return ui.component(function(props: Props): Node
 				on_click = function()
 					choose(not open())
 				end,
-				-- The press is the toggle's from press to release (zgx keeps
-				-- the pointer for a node with both), so the reply's
-				-- selection around it never starts, extends or picks a word
-				-- from it, however the fold moves the words under the
-				-- pointer.
 				on_press = function() end,
 				on_release = function() end,
-				-- While it works, the working loader before the summary, its
-				-- ring over the trunk below; done, the summary alone, on the
-				-- reply's left edge.
-				if working then ui.show(live, status.StatusIcon { kind = "working", size = LOADER }) else nil,
-				-- (Its box fills the header: its width easing would show nothing,
-				-- and lay the header out every frame of a roll. A group made once
-				-- it's done keeps its line: nothing to roll.)
+				ui.div {
+					w = LOADER,
+					h = LOADER,
+					shrink = 0,
+					items = "center",
+					justify = "center",
+					if working
+						then ui.show(
+							live,
+							status.StatusIcon { kind = "working", size = LOADER },
+							ui.div {
+								w = 12,
+								h = 12,
+								items = "center",
+								justify = "center",
+								color = "$text.tertiary",
+								rotate = motion.spring(chevron_open, { from = 0, to = 90, stiffness = 380, damping = 30 }),
+								Icon { name = "alt-arrow-right", size = 12 },
+							}
+						)
+						else ui.div {
+							w = 12,
+							h = 12,
+							items = "center",
+							justify = "center",
+							color = "$text.tertiary",
+							rotate = motion.spring(chevron_open, { from = 0, to = 90, stiffness = 380, damping = 30 }),
+							Icon { name = "alt-arrow-right", size = 12 },
+						},
+				},
 				FadeText { title, roll = working, glide = false, grow = 1, text_size = "$font.size.sm" },
 			}
 		),
-		-- The tree: its rows, each arriving under the last (made once it opens).
 		ui.show(tree_made, Tree {}),
 	}
 end)

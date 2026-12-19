@@ -1,27 +1,3 @@
-//! Workspace registry — the client side of the row-table sidebar sync that
-//! replaces the Loro workspace doc (docs/registry-sync.md).
-//!
-//! [`RegistryDoc`] is a local replica of the per-user registry room:
-//! - `authoritative` rows — the server's truth, replaced wholesale by `state`/
-//!   `rows` frames (the server merges; clients never re-merge server rows);
-//! - `pending` op batches — local writes not yet acked, replayed over the
-//!   authoritative rows for every read (optimistic overlay), re-pushed on
-//!   reconnect (idempotent by strict-`>` clock compare). Repeated writes to
-//!   one row in the unsent tail coalesce ([`coalesce_ops`]) wherever the
-//!   room's outcome — rows AND push notifications — stays identical, so an
-//!   offline queue grows with rows touched and status transitions, not with
-//!   writes made (see `RegistryDoc::coalesce_unsent`);
-//! - an HLC clock stamping every local write.
-//!
-//! A local-only replica ([`RegistryDoc::set_local_only`]) has no server to
-//! ack anything: its writes fold straight into `authoritative` and `pending`
-//! stays empty.
-//!
-//! The merge function [`apply_op`] mirrors `edge/src/registry-core.ts` 1:1 —
-//! the shared test vectors live in both files; change them together. The
-//! typed API mirrors the old `WorkspaceDoc` surface so `WorkspaceHost` is a
-//! drop-in swap.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -33,36 +9,29 @@ use zeron_proto::{Chat, ChatConfig, Device, MAX_SIDEBAR_PINS, Session, SidebarPr
 use crate::schema::DocError;
 use crate::workspace::{DeletedSpace, WorkspaceState};
 
-/// Row kinds — synced sidebar entities plus user preferences.
 pub const KIND_DEVICES: &str = "devices";
 pub const KIND_SPACES: &str = "spaces";
 pub const KIND_CHATS: &str = "chats";
 pub const KIND_SESSIONS: &str = "sessions";
 pub const KIND_PREFERENCES: &str = "preferences";
 
-/// Readiness only; membership and order live on individual pins.
 pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
 pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
-/// A repository's name and icon, shared by its copies; see `repository_looks`.
 pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+mod cloud_agents;
+pub use cloud_agents::{CloudAgentChoice, CloudAgentChoices, KIND_CLOUD_AGENTS};
+mod op_budget;
 mod repository_looks;
 mod row_cache;
 mod sidebar_pins;
 mod sidebar_sections;
 
-/// Snapshot row id in the local `DocsStore` for the persisted registry state.
 pub const REGISTRY_DOC_ID: &str = "registry1";
 
-// ── HLC ─────────────────────────────────────────────────────────────────────
-
-/// Encode an HLC string: `{ms:013}-{counter:06}-{device}`. Fixed-width zero
-/// padding makes lexicographic order = (ms, counter, device) order, and the
-/// device suffix makes the order total (two writers can never tie).
 pub fn encode_hlc(ms: i64, counter: u32, device: &str) -> String {
     format!("{ms:013}-{counter:06}-{device}")
 }
 
-/// `a` strictly newer than `b` (`None` = never written, loses to any).
 fn hlc_newer(a: &str, b: Option<&str>) -> bool {
     match b {
         None => true,
@@ -70,8 +39,6 @@ fn hlc_newer(a: &str, b: Option<&str>) -> bool {
     }
 }
 
-/// Monotonic HLC source: never emits the same or an earlier clock twice, even
-/// across a wall-clock regression or restart (state persists with the doc).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HlcClock {
     last_ms: i64,
@@ -94,24 +61,19 @@ impl HlcClock {
     }
 }
 
-// ── rows and ops (wire-compatible with edge/src/registry-core.ts) ───────────
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistryRow {
     pub kind: String,
     pub id: String,
-    /// Server seq of the batch that last touched this row (0 locally).
     #[serde(default)]
     pub seq: u64,
     #[serde(default)]
     pub deleted: bool,
-    /// Tombstone clock — an upsert newer than this revives the row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub del_hlc: Option<String>,
     #[serde(default)]
     pub fields: BTreeMap<String, Value>,
-    /// Per-field last-write clocks.
     #[serde(default)]
     pub clocks: BTreeMap<String, String>,
 }
@@ -129,7 +91,6 @@ impl RegistryRow {
         }
     }
 
-    /// The newest clock anywhere on the row (delete-vs-live comparison base).
     fn max_clock(&self) -> Option<&str> {
         let mut max = self.del_hlc.as_deref();
         for clock in self.clocks.values() {
@@ -144,11 +105,8 @@ impl RegistryRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OpKind {
-    /// Creates, and revives tombstones when newer.
     Upsert,
-    /// Never creates or revives ("never invent rows").
     Update,
-    /// Tombstones when causally newer than the row.
     Delete,
 }
 
@@ -158,14 +116,9 @@ pub struct RowOp {
     pub kind: String,
     pub id: String,
     pub op: OpKind,
-    /// Field writes; `Value::Null` deletes the field (still a clocked write).
-    /// Absent for deletes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set: Option<BTreeMap<String, Value>>,
-    /// Clock for every write in `set` without an entry in `clocks`.
     pub hlc: String,
-    /// Per-field clock overrides — re-seed pushes carry a row's ORIGINAL
-    /// clocks so recovery never coarsens causality.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clocks: Option<BTreeMap<String, String>>,
 }
@@ -179,13 +132,9 @@ impl RowOp {
     }
 }
 
-/// Apply one op to a row — the 1:1 mirror of `applyOp` in
-/// `edge/src/registry-core.ts`. Returns the new row (`None` only for an
-/// `update` on a missing row) and whether anything changed.
 pub fn apply_op(row: Option<&RegistryRow>, op: &RowOp) -> (Option<RegistryRow>, bool) {
     if op.op == OpKind::Delete {
         return match row {
-            // Tombstone-on-missing guards against a late create racing the delete.
             None => (
                 Some(RegistryRow::tombstone(&op.kind, &op.id, op.hlc.clone())),
                 true,
@@ -229,8 +178,6 @@ pub fn apply_op(row: Option<&RegistryRow>, op: &RowOp) -> (Option<RegistryRow>, 
             if op.op == OpKind::Update || !hlc_newer(&op.hlc, row.del_hlc.as_deref()) {
                 return (Some(row.clone()), false);
             }
-            // Revival: the tombstone loses wholesale; the upsert's fields are
-            // the row.
             RegistryRow {
                 kind: row.kind.clone(),
                 id: row.id.clone(),
@@ -268,8 +215,6 @@ pub fn apply_op(row: Option<&RegistryRow>, op: &RowOp) -> (Option<RegistryRow>, 
     }
 }
 
-/// A row as a re-seed op (server-behind-client recovery): one upsert carrying
-/// the row's ORIGINAL per-field clocks, or a delete for tombstones.
 pub fn row_to_seed_op(row: &RegistryRow) -> RowOp {
     if row.deleted {
         return RowOp {
@@ -302,22 +247,6 @@ pub fn row_to_seed_op(row: &RegistryRow) -> RowOp {
     }
 }
 
-/// One op with EXACTLY the effect of applying `a` then `b` (same row) to any
-/// row state — live, tombstoned, or missing — or `None` when no single op
-/// can express the pair. Per-field writes always merge (newest clock wins, a
-/// tie keeps `a`, as in [`apply_op`]); what can break exactness is
-/// existence: an update never creates/revives, and an upsert revives a
-/// tombstone on its own `hlc` with ALL its fields. So:
-/// - `b` update: `a` alone decides existence → `a`'s kind and revival clock;
-/// - `b` upsert: exact when `a` (an upsert) can never revive where `b` would
-///   not (`b.hlc <= a.hlc`), or when `b` overwrites every field `a` wrote
-///   with a newer clock — whatever `a` revived or created, `b` replaces;
-/// - deletes compare against the row's clocks at apply time and never fold.
-///
-/// The steady-state writers (full-row session/chat/device upserts, field
-/// updates) all hit the exact cases. A merge whose result the room would
-/// reject as oversized ([`MAX_OP_BYTES`]) is refused too: the inputs stay
-/// separate and each still fits.
 pub fn coalesce_ops(a: &RowOp, b: &RowOp) -> Option<RowOp> {
     if a.kind != b.kind || a.id != b.id {
         return None;
@@ -344,8 +273,6 @@ pub fn coalesce_ops(a: &RowOp, b: &RowOp) -> Option<RowOp> {
             writes.insert(key.clone(), (value.clone(), clock.to_string()));
         }
     }
-    // Every write keeps its ORIGINAL clock; only those differing from the
-    // op's `hlc` need an explicit override.
     let mut set = BTreeMap::new();
     let mut clocks = BTreeMap::new();
     for (key, (value, clock)) in writes {
@@ -365,30 +292,19 @@ pub fn coalesce_ops(a: &RowOp, b: &RowOp) -> Option<RowOp> {
     fits_op_budget(&merged).then_some(merged)
 }
 
-/// Per-op serialized budget — the 1:1 mirror of `MAX_OP_BYTES` in
-/// `edge/src/registry-core.ts`; `validateOp` rejects (and with it the whole
-/// batch) any op whose `JSON.stringify` is longer.
 pub const MAX_OP_BYTES: usize = 16 * 1024;
 
-/// Whether `op` passes the room's size check. serde_json's UTF-8 byte count
-/// is never below `JSON.stringify`'s UTF-16 length for the same value, so
-/// this errs toward "too large".
+const MAX_OPS_PER_BATCH: usize = 400;
+
 fn fits_op_budget(op: &RowOp) -> bool {
-    serde_json::to_vec(op).is_ok_and(|bytes| bytes.len() <= MAX_OP_BYTES)
+    op_budget::surely_fits(op)
 }
 
-/// The `sessions` fields the room's push notifications switch on
-/// (`notificationFor` in `edge/src/push-notify.ts`): the status indicator
-/// and the completed-turn marker. `updatedAt` only gates staleness, so the
-/// 10 s keepalive touch differs from its predecessor only there.
 fn session_signal(op: &RowOp) -> (Option<&Value>, Option<&Value>) {
     let field = |name: &str| op.set.as_ref().and_then(|s| s.get(name));
     (field("status"), field("lastCompletedTurn"))
 }
 
-/// A `chats` op that can change what a session notification sees
-/// (`chatForNotification`: existence/deletion, side-chat origin, archived,
-/// title). Freshness writes (`lastMessage*`, `lastSeenAt`, …) cannot.
 fn chat_gates_notifications(op: &RowOp) -> bool {
     op.op != OpKind::Update
         || op.set.as_ref().is_some_and(|s| {
@@ -398,7 +314,6 @@ fn chat_gates_notifications(op: &RowOp) -> bool {
         })
 }
 
-/// `b` writes every field `a` writes, each with a strictly newer clock.
 fn shadows(b: &RowOp, a: &RowOp) -> bool {
     let b_set = b.set.as_ref();
     a.set.iter().flatten().all(|(key, _)| {
@@ -407,64 +322,55 @@ fn shadows(b: &RowOp, a: &RowOp) -> bool {
     })
 }
 
-// ── pending batches ─────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingBatch {
     pub batch: String,
     pub ops: Vec<RowOp>,
-    /// True while the batch is in flight on the CURRENT connection (cleared
-    /// on disconnect so reconnects re-push). Not persisted meaningfully — a
-    /// restart implies a fresh connection.
     #[serde(default, skip_serializing)]
     pub in_flight: bool,
+    /// True while the HTTPS fallback holds it ([`RegistryDoc::take_pushable_over_https`]):
+    /// the socket's push stops at it instead of going on to the batches
+    /// queued after it, so no later write reaches the room before it (an
+    /// update overtaking the upsert that creates its row is a no-op there,
+    /// and acked).
+    #[serde(default, skip_serializing)]
+    pub over_https: bool,
+    /// The room refused it in a way a retry may yet pass (a field an older
+    /// room doesn't know; [`RegistryDoc::hold_batch`]). It is still retried,
+    /// but no later batch writing one of its rows is pushed, on either
+    /// transport, until it is acked: an update of a row it creates would be
+    /// a no-op in the room, and acked, so lost. Persisted, so a restart
+    /// doesn't send them together either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
-// ── the doc ─────────────────────────────────────────────────────────────────
-
-/// What [`RegistryDoc::apply_state`] decided about a `state` frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StateOutcome {
-    /// Delta applied over existing authoritative rows.
     Delta,
-    /// Full state replaced local authoritative rows.
     Replaced,
-    /// The server is BEHIND this client (wiped/reset storage): local rows were
-    /// kept and a re-seed batch was enqueued. The caller must push pending.
     Reseeded,
 }
 
-/// Bump to force every client ONE full resync on its next boot (persisted
-/// snapshots below this epoch zero their cursor on load). 1 = the
-/// cursor-jump healing (ack/gap fixes below).
 const CURRENT_RESYNC_EPOCH: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedState {
     v: u32,
-    /// Cursor-integrity epoch: bumping [`CURRENT_RESYNC_EPOCH`] forces every
-    /// client one full resync on its first load after upgrading (heals
-    /// snapshots whose cursor jumped past unapplied rows). Additive —
-    /// pre-epoch snapshots default to 0.
     #[serde(default)]
     resync_epoch: u32,
     device_id: String,
     server_seq: u64,
     gc_floor: u64,
     clock: HlcClock,
-    /// See [`RegistryDoc::local_writes`]. Additive — older snapshots default
-    /// to `false`.
     #[serde(default)]
     local_writes: bool,
     rows: Vec<RegistryRow>,
     pending: Vec<PendingBatch>,
 }
 
-/// What a save of the changes since the previous one holds (see
-/// [`RegistryDoc::delta_bytes`]): the header, the authoritative rows that
-/// changed, and the whole pending queue (small: unsent writes, coalesced).
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedDelta {
@@ -478,34 +384,18 @@ struct PersistedDelta {
     pending: Vec<PendingBatch>,
 }
 
-/// The local registry replica. Pure data — no I/O, no async; the transport
-/// (`zeron_sync::RegistryClient`) and the engine host drive it under a lock.
 pub struct RegistryDoc {
     device_id: String,
-    /// kind → id → row (server truth).
     authoritative: HashMap<String, HashMap<String, RegistryRow>>,
     server_seq: u64,
     gc_floor: u64,
     clock: HlcClock,
     pending: Vec<PendingBatch>,
-    /// No server will ever ack (local profile): writes fold straight into
-    /// `authoritative` — queueing them grew `pending` without bound (a field
-    /// snapshot held 178k never-acked batches for 289 rows). Runtime mode,
-    /// set by the host; not persisted.
     local_only: bool,
-    /// Writes were folded into `authoritative` that no server has seen. If
-    /// an edge ever attaches to this replica, every row re-seeds once (see
-    /// [`Self::set_local_only`]). Persisted.
     local_writes: bool,
-    /// Bumped on every mutation (local or applied) — the engine host converts
-    /// this into watch-channel publishes and snapshot debounces.
     generation: u64,
-    /// Parsed typed lists, kept up to date row by row (see `row_cache`).
     cache: std::sync::Mutex<row_cache::RowCache>,
-    /// Authoritative rows changed since the last save; `None` after a change
-    /// to every row (a full replace), which only a whole save records.
     unsaved: Option<HashSet<(String, String)>>,
-    /// Rows parsed by typed reads so far (diagnostics and tests).
     rows_parsed: std::sync::atomic::AtomicU64,
 }
 
@@ -527,13 +417,10 @@ impl RegistryDoc {
         }
     }
 
-    // ── change tracking ─────────────────────────────────────────────────────
-
     fn cache_mut(&mut self) -> &mut row_cache::RowCache {
         self.cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// An authoritative row changed: its overlay, and what a save owes.
     fn touch_row(&mut self, kind: &str, id: &str) {
         self.cache_mut().touch(kind, id);
         if let Some(unsaved) = &mut self.unsaved {
@@ -541,7 +428,6 @@ impl RegistryDoc {
         }
     }
 
-    /// Pending ops on a row changed: its overlay (pending is saved whole).
     fn touch_overlay(&mut self, kind: &str, id: &str) {
         self.cache_mut().touch(kind, id);
     }
@@ -554,14 +440,11 @@ impl RegistryDoc {
         }
     }
 
-    /// Every row may have changed.
     fn touch_everything(&mut self) {
         self.cache_mut().touch_all();
         self.unsaved = None;
     }
 
-    /// Changes whenever a row of `kind` may have changed: a publisher skips
-    /// rebuilding lists whose kind is unchanged.
     pub fn kind_version(&self, kind: &str) -> u64 {
         self.cache
             .lock()
@@ -569,8 +452,6 @@ impl RegistryDoc {
             .version(kind)
     }
 
-    /// Rows parsed by typed reads so far (each read re-parses only rows that
-    /// changed since the previous one).
     pub fn rows_parsed(&self) -> u64 {
         self.rows_parsed.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -579,12 +460,10 @@ impl RegistryDoc {
         &self.device_id
     }
 
-    /// Sync cursor: the last server seq this replica has fully applied.
     pub fn cursor(&self) -> u64 {
         self.server_seq
     }
 
-    /// Monotonic local change counter (any mutation bumps it).
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -593,18 +472,10 @@ impl RegistryDoc {
         self.pending.len()
     }
 
-    /// Total ops across pending batches (introspection/tests).
     pub fn pending_ops_len(&self) -> usize {
         self.pending.iter().map(|b| b.ops.len()).sum()
     }
 
-    /// Switch local-only mode (see the `local_only` field). Entering it folds
-    /// any queued batches into `authoritative` — nothing can be in flight
-    /// without a transport. Leaving it after local-only writes re-seeds every
-    /// row with its ORIGINAL clocks (the server may hold some of them with
-    /// older values; a full `state` replace would otherwise drop the newer
-    /// local ones), exactly like the server-behind recovery in
-    /// [`Self::apply_state`]. Call before a transport attaches.
     pub fn set_local_only(&mut self, local_only: bool) {
         self.local_only = local_only;
         if local_only {
@@ -638,18 +509,12 @@ impl RegistryDoc {
         }
     }
 
-    /// Apply one op straight to the authoritative row — the same step the
-    /// overlay replays, made permanent.
     fn fold_op(&mut self, op: &RowOp) {
         let row = self.authoritative.get(&op.kind).and_then(|m| m.get(&op.id));
         if let (Some(next), true) = apply_op(row, op) {
             self.put_authoritative(next);
         }
     }
-
-    // ── persistence ─────────────────────────────────────────────────────────
-
-    // (see PersistedState::resync_epoch)
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
         let rows = self
@@ -671,12 +536,6 @@ impl RegistryDoc {
         Ok(serde_json::to_vec(&state)?)
     }
 
-    // ── incremental saves ───────────────────────────────────────────────────
-
-    /// The changes since the last save ([`Self::mark_saved`]), to store after
-    /// the last whole snapshot; `None` when only a whole snapshot can record
-    /// them (a full replace changed every row). A local session-status write
-    /// becomes one row here instead of the whole registry.
     pub fn delta_bytes(&self) -> Result<Option<Vec<u8>>, DocError> {
         let Some(unsaved) = &self.unsaved else {
             return Ok(None);
@@ -698,19 +557,10 @@ impl RegistryDoc {
         Ok(Some(serde_json::to_vec(&delta)?))
     }
 
-    /// A save (whole or delta) recorded everything up to now.
     pub fn mark_saved(&mut self) {
         self.unsaved = Some(HashSet::new());
     }
 
-    /// The replica a whole snapshot plus its saved deltas hold. `chain` is
-    /// the contiguous run of deltas (applied in order; the first that doesn't
-    /// decode ends it), `tail` any rows after a break. Only the tail's
-    /// pending writes are kept (they are local writes nothing else holds;
-    /// replaying one is an idempotent LWW push); its rows and cursor are
-    /// not, so the room resends what the cursor doesn't cover. Returns the
-    /// replica and whether the whole chain applied (else the next save
-    /// should be whole, to start a clean chain).
     pub fn from_saved(
         base: &[u8],
         chain: &[Vec<u8>],
@@ -719,7 +569,6 @@ impl RegistryDoc {
     ) -> Result<(Self, bool), DocError> {
         let state: PersistedState = serde_json::from_slice(base)?;
         let mut doc = Self::from_state(state, device_id)?;
-        // Rows after a break: past an undecodable delta, plus the store's tail.
         let mut after_break: Vec<&Vec<u8>> = Vec::new();
         for (i, bytes) in chain.iter().enumerate() {
             match serde_json::from_slice::<PersistedDelta>(bytes) {
@@ -727,7 +576,7 @@ impl RegistryDoc {
                 _ => {
                     tracing::warn!(at = i, deltas = chain.len(), "registry delta did not decode; loading up to the one before it");
                     after_break.extend(&chain[i + 1..]);
-                    after_break.push(bytes); // counted as a break, not kept
+                    after_break.push(bytes);
                     break;
                 }
             }
@@ -782,12 +631,6 @@ impl RegistryDoc {
             )));
         }
         let mut doc = Self::new(device_id);
-        // One-shot healing resync: snapshots from before a cursor-integrity
-        // fix may have a cursor that JUMPED past rows this replica never
-        // applied (the ack/gap bugs above) — those rows are invisible and no
-        // amount of ordinary syncing refetches them. Zeroing the cursor once
-        // forces the next hello/pull to return full state; local rows are
-        // kept (and local-only ones re-seed through apply_state's full path).
         if state.resync_epoch < CURRENT_RESYNC_EPOCH {
             doc.server_seq = 0;
         } else {
@@ -806,10 +649,9 @@ impl RegistryDoc {
         Ok(doc)
     }
 
-    /// Nothing is in flight after a load, so the whole queue coalesces —
-    /// this shrinks snapshots bloated before coalescing existed (178k
-    /// batches → one op per touched row). The host persists the result.
     fn coalesce_loaded(&mut self) {
+        self.fit_never_accepted();
+        self.split_oversized_batches();
         let before = self.pending_ops_len();
         if self.coalesce_unsent() > 0 {
             tracing::info!(
@@ -821,9 +663,110 @@ impl RegistryDoc {
         }
     }
 
-    // ── server frames ───────────────────────────────────────────────────────
+    fn fit_never_accepted(&mut self) {
+        let mut fitted: Vec<RowOp> = Vec::new();
+        for batch in &mut self.pending {
+            if !batch.ops.iter().any(|op| op_budget::never_accepted(op).is_some()) {
+                continue;
+            }
+            let mut ops = Vec::with_capacity(batch.ops.len());
+            for op in std::mem::take(&mut batch.ops) {
+                let Some(bytes) = op_budget::never_accepted(&op) else {
+                    ops.push(op);
+                    continue;
+                };
+                tracing::warn!(
+                    kind = %op.kind,
+                    id = %op.id,
+                    bytes,
+                    limit = MAX_OP_BYTES,
+                    batch = %batch.batch,
+                    "registry: fitting a queued write the room refuses as too large"
+                );
+                fitted.push(op.clone());
+                ops.extend(
+                    op_budget::fit_op(op)
+                        .into_iter()
+                        .filter(|piece| op_budget::never_accepted(piece).is_none()),
+                );
+            }
+            batch.ops = ops;
+        }
+        if fitted.is_empty() {
+            return;
+        }
+        self.pending.retain(|b| !b.ops.is_empty());
+        self.touch_ops(&fitted);
+        self.generation += 1;
+    }
 
-    /// Apply a hello `state` frame. See [`StateOutcome`] for the three shapes.
+    fn split_oversized_batches(&mut self) {
+        if !self
+            .pending
+            .iter()
+            .any(|b| !b.in_flight && op_budget::batch_too_big(&b.ops, MAX_OPS_PER_BATCH))
+        {
+            return;
+        }
+        for b in std::mem::take(&mut self.pending) {
+            if b.in_flight || !op_budget::batch_too_big(&b.ops, MAX_OPS_PER_BATCH) {
+                self.pending.push(b);
+                continue;
+            }
+            let chunks = op_budget::chunk_groups(op_budget::split_pieces(b.ops), MAX_OPS_PER_BATCH);
+            tracing::warn!(
+                batch = %b.batch,
+                into = chunks.len(),
+                "registry: splitting a queued batch too big to send"
+            );
+            for ops in chunks {
+                let batch = format!("b-{}", self.next_hlc());
+                self.pending.push(PendingBatch {
+                    batch,
+                    ops,
+                    in_flight: false,
+                    over_https: false,
+                    held: b.held,
+                });
+            }
+        }
+        self.generation += 1;
+    }
+
+    pub fn reject_batch(&mut self, batch: &str, reason: &str) -> bool {
+        let Some(at) = self.pending.iter().position(|b| b.batch == batch) else {
+            return false;
+        };
+        let refused = self.pending.remove(at);
+        for op in &refused.ops {
+            tracing::warn!(
+                kind = %op.kind,
+                id = %op.id,
+                batch,
+                reason,
+                "registry: the room refused a queued write for good; dropped"
+            );
+        }
+        self.touch_ops(&refused.ops);
+        self.generation += 1;
+        true
+    }
+
+
+    pub fn apply_state_since(
+        &mut self,
+        since: u64,
+        seq: u64,
+        full: bool,
+        gc_floor: u64,
+        rows: Vec<RegistryRow>,
+    ) -> Option<StateOutcome> {
+        if seq >= since && seq < self.server_seq {
+            return None;
+        }
+        Some(self.apply_state(seq, full, gc_floor, rows))
+    }
+
     pub fn apply_state(
         &mut self,
         seq: u64,
@@ -841,8 +784,6 @@ impl RegistryDoc {
             return StateOutcome::Delta;
         }
         if seq < self.server_seq {
-            // The server lost state (reset/wipe). Local rows are the only
-            // copy: keep them and re-seed the server with ORIGINAL clocks.
             let seed: Vec<RowOp> = self
                 .authoritative
                 .values()
@@ -859,8 +800,6 @@ impl RegistryDoc {
             }
             return StateOutcome::Reseeded;
         }
-        // Full replace — but local-only rows the server never saw (e.g. it
-        // GC-jumped our cursor while we held unseeded rows) re-seed too.
         let mut incoming: HashMap<String, HashMap<String, RegistryRow>> = HashMap::new();
         for row in rows {
             incoming
@@ -888,13 +827,6 @@ impl RegistryDoc {
         }
     }
 
-    /// Apply a `rows` broadcast (merged truth for the touched rows).
-    /// Apply one broadcast batch. Returns `false` on a SEQ GAP — frames
-    /// between the cursor and this batch were missed (a hibernating DO, a
-    /// half-dead socket): the rows still apply (fresh data), but the cursor
-    /// holds so the caller can resync (reconnect → hello/pull from the true
-    /// cursor backfills the window). Advancing across a gap made the missed
-    /// rows permanently invisible.
     #[must_use]
     pub fn apply_rows(&mut self, seq: u64, rows: Vec<RegistryRow>) -> bool {
         self.generation += 1;
@@ -910,18 +842,6 @@ impl RegistryDoc {
         true
     }
 
-    /// Retire an acked batch; returns whether it existed.
-    ///
-    /// Deliberately does NOT advance the sync cursor: the ack's `seq` is OUR
-    /// batch's position, and other devices' batches may sit between the
-    /// cursor and it. Jumping the cursor skipped those forever — on the
-    /// HTTPS transport the very next pull used the jumped cursor, so a
-    /// device that pushed anything (a seen-marker was enough) while behind
-    /// permanently missed every row its peers wrote since its last sync
-    /// (field incident: new sessions never appeared in a laptop's sidebar
-    /// while updates to already-known rows kept flowing). The cursor only
-    /// advances with actual row payloads (state/pull/contiguous broadcasts);
-    /// re-pulling our own batch is an idempotent LWW no-op.
     pub fn ack_batch(&mut self, batch: &str, _seq: u64) -> bool {
         let before = self.pending.len();
         let acked: Vec<RowOp> = self
@@ -940,23 +860,83 @@ impl RegistryDoc {
         }
     }
 
-    /// Batches to push: everything not already in flight on this connection.
     pub fn take_pushable(&mut self) -> Vec<PendingBatch> {
+        self.take_for(false)
+    }
+
+    /// [`Self::take_pushable`] for the HTTPS fallback: marked as its own,
+    /// and up to the first batch the socket still has in flight.
+    pub fn take_pushable_over_https(&mut self) -> Vec<PendingBatch> {
+        self.take_for(true)
+    }
+
+    fn take_for(&mut self, https: bool) -> Vec<PendingBatch> {
         let mut out = Vec::new();
+        // The rows of held batches ([`PendingBatch::held`]) and of the
+        // batches waiting on them: a later batch writing one waits too.
+        let mut waiting: HashSet<(String, String)> = HashSet::new();
         for batch in &mut self.pending {
-            if !batch.in_flight {
-                batch.in_flight = true;
-                out.push(batch.clone());
+            let waits = !waiting.is_empty()
+                && batch
+                    .ops
+                    .iter()
+                    .any(|op| waiting.contains(&(op.kind.clone(), op.id.clone())));
+            if batch.held || waits {
+                waiting.extend(batch.ops.iter().map(|op| (op.kind.clone(), op.id.clone())));
             }
+            if batch.in_flight {
+                if batch.over_https != https {
+                    break;
+                }
+                continue;
+            }
+            if waits {
+                continue;
+            }
+            batch.in_flight = true;
+            batch.over_https = https;
+            out.push(batch.clone());
         }
         out
     }
 
-    /// Connection dropped: everything unacked becomes pushable again.
     pub fn mark_disconnected(&mut self) {
         for batch in &mut self.pending {
-            batch.in_flight = false;
+            if !batch.over_https {
+                batch.in_flight = false;
+            }
         }
+    }
+
+    /// The HTTPS fallback is done with what it took: whatever it didn't
+    /// retire becomes pushable again, on either transport.
+    pub fn release_https(&mut self) {
+        for batch in &mut self.pending {
+            if batch.over_https {
+                batch.in_flight = false;
+                batch.over_https = false;
+            }
+        }
+    }
+
+    /// The room refused `batch` without saying it is for good: keep it for a
+    /// retry, and hold back the later writes to its rows until it is acked
+    /// ([`PendingBatch::held`]). Returns whether it was pending.
+    pub fn hold_batch(&mut self, batch: &str) -> bool {
+        let Some(b) = self.pending.iter_mut().find(|b| b.batch == batch) else {
+            return false;
+        };
+        if !b.held {
+            b.held = true;
+            self.generation += 1;
+        }
+        true
+    }
+
+    /// Whether `batch` is pending and held ([`Self::hold_batch`]): its ack
+    /// frees the writes waiting on it.
+    pub fn is_held(&self, batch: &str) -> bool {
+        self.pending.iter().any(|b| b.batch == batch && b.held)
     }
 
     fn put_authoritative(&mut self, row: RegistryRow) {
@@ -967,8 +947,6 @@ impl RegistryDoc {
             .insert(row.id.clone(), row);
     }
 
-    // ── local writes ────────────────────────────────────────────────────────
-
     fn now_ms() -> i64 {
         Utc::now().timestamp_millis()
     }
@@ -978,7 +956,7 @@ impl RegistryDoc {
         self.clock.next(Self::now_ms(), &device)
     }
 
-    fn enqueue_ops(&mut self, mut ops: Vec<RowOp>) {
+    fn enqueue_ops(&mut self, ops: Vec<RowOp>) {
         if ops.is_empty() {
             return;
         }
@@ -991,66 +969,21 @@ impl RegistryDoc {
             }
             return;
         }
-        // The registry room rejects any batch over its op cap (500), and a
-        // rejected batch is a PERMANENT wedge: error frames carry no batch
-        // id, so the client can never retire it — it replays and fails on
-        // every reconnect, and every write queued behind it (session-status
-        // rows included) never propagates again. `delete_space` on a
-        // ≥250-chat space minted exactly such a batch. Chunk here so no
-        // writer can ever produce one; chunks apply in order, each
-        // atomically (only cross-chunk atomicity is given up).
-        const MAX_OPS_PER_BATCH: usize = 400;
+        let groups: Vec<Vec<RowOp>> = ops.into_iter().map(op_budget::fit_op).collect();
         self.generation += 1;
-        while !ops.is_empty() {
-            let tail = if ops.len() > MAX_OPS_PER_BATCH {
-                ops.split_off(MAX_OPS_PER_BATCH)
-            } else {
-                Vec::new()
-            };
-            // Batch ids only need device-lifetime uniqueness; the HLC of a
-            // fresh tick provides exactly that without a rng dependency.
+        for ops in op_budget::chunk_groups(groups, MAX_OPS_PER_BATCH) {
             let batch = format!("b-{}", self.next_hlc());
             self.pending.push(PendingBatch {
                 batch,
                 ops,
                 in_flight: false,
+                over_https: false,
+                held: false,
             });
-            ops = tail;
         }
         self.coalesce_unsent();
     }
 
-    /// Collapse repeated writes to one row across the UNSENT tail of
-    /// `pending` (everything after the last in-flight batch) into single ops
-    /// via [`coalesce_ops`]; returns how many ops were folded away.
-    ///
-    /// The room treats a batch as a unit (`applyPushBatch` in
-    /// `edge/src/registry-room.ts`): validated and committed atomically,
-    /// one seq and one rows broadcast, and push notifications derived from
-    /// each `sessions` row before vs after the WHOLE batch, labelled from the
-    /// chat row after it. So:
-    /// - only single-op batches (one local write each) take part. Multi-op
-    ///   batches — cascade deletes, re-seeds, migration seeds — are written
-    ///   as units and keep every op, in place;
-    /// - a merged op lands at the LATER op's position and the earlier one is
-    ///   removed. Moving an op later only reorders it against other rows,
-    ///   which merge independently — except a session notification reads
-    ///   its chat row, so a session op never moves past a chat op that
-    ///   gates notifications, nor such a chat op past a session op;
-    /// - session ops merge only when status and completed turn match, and
-    ///   the first op of each such run (a potential notification) never
-    ///   absorbs later ones: working→needs-input→working stays three ops,
-    ///   while a run of keepalive touches folds into the run head plus one.
-    ///   Then every batch the room applies yields the same notifications as
-    ///   the unmerged queue (the merged follower can only re-cross the
-    ///   staleness window once, exactly as the touches it replaces would).
-    ///
-    /// Ack safety: in-flight batches are never touched, so an ack always
-    /// retires exactly what was pushed. A tail batch may still have been
-    /// pushed on a dead connection (its late HTTPS ack can race a
-    /// disconnect), so a batch that gained content takes a fresh id: a stale
-    /// ack then retires nothing, and a removed batch's ack finds nothing.
-    /// Re-pushing merged ops is an idempotent LWW replay.
     fn coalesce_unsent(&mut self) -> usize {
         let start = self
             .pending
@@ -1064,16 +997,13 @@ impl RegistryDoc {
             .iter()
             .flat_map(|b| b.ops.iter().cloned())
             .collect();
-        let mut tail: Vec<(String, Vec<Option<RowOp>>, bool)> = self
+        let mut tail: Vec<(String, Vec<Option<RowOp>>, bool, bool)> = self
             .pending
             .split_off(start)
             .into_iter()
-            .map(|b| (b.batch, b.ops.into_iter().map(Some).collect(), false))
+            .map(|b| (b.batch, b.ops.into_iter().map(Some).collect(), false, b.held))
             .collect();
-        // (kind, id) → (position of that row's latest live op in the tail,
-        // whether that op heads a session-signal run).
         let mut last: HashMap<(String, String), ((usize, usize), bool)> = HashMap::new();
-        // chat id → position of its latest notification-gating chat op.
         let mut gating_chat: HashMap<String, (usize, usize)> = HashMap::new();
         let mut folded = 0;
         for bi in 0..tail.len() {
@@ -1092,7 +1022,12 @@ impl RegistryDoc {
                         p.op == OpKind::Delete || session_signal(p) != session_signal(op)
                     });
                 let merged = prev.and_then(|(at, prev_head, prev_op)| {
-                    let single = tail[bi].1.len() == 1 && tail[at.0].1.len() == 1;
+                    // A held batch keeps its op and id (it is what waits on
+                    // the room), so nothing merges into or out of it.
+                    let single = tail[bi].1.len() == 1
+                        && tail[at.0].1.len() == 1
+                        && !tail[bi].3
+                        && !tail[at.0].3;
                     let may_move = if session {
                         !head && !prev_head && !gating_chat.get(&op.id).is_some_and(|&c| c > at)
                     } else if op.kind == KIND_CHATS && chat_gates_notifications(prev_op) {
@@ -1122,14 +1057,16 @@ impl RegistryDoc {
         }
         if folded == 0 {
             self.pending
-                .extend(tail.into_iter().map(|(batch, ops, _)| PendingBatch {
+                .extend(tail.into_iter().map(|(batch, ops, _, held)| PendingBatch {
                     batch,
                     ops: ops.into_iter().flatten().collect(),
                     in_flight: false,
+                    over_https: false,
+                    held,
                 }));
             return 0;
         }
-        for (batch, ops, gained) in tail {
+        for (batch, ops, gained, held) in tail {
             let ops: Vec<RowOp> = ops.into_iter().flatten().collect();
             if ops.is_empty() {
                 continue;
@@ -1143,10 +1080,10 @@ impl RegistryDoc {
                 batch,
                 ops,
                 in_flight: false,
+                over_https: false,
+                held,
             });
         }
-        // Merged ops replay to the same rows, but say so for every row the
-        // tail held rather than rely on that.
         self.touch_ops(&tail_ops);
         self.generation += 1;
         folded
@@ -1164,12 +1101,6 @@ impl RegistryDoc {
         }]);
     }
 
-    /// An `update` carrying only the fields whose value differs from what
-    /// the row already shows (overlay included), and nothing when none do.
-    /// Every write the room applies costs it a stored row and a broadcast to
-    /// every device, and host stamps (harness session, branch, source
-    /// context) repeat on every turn while rarely changing. A missing field
-    /// equals `null`. `same` decides equality per field.
     fn update_changed(
         &mut self,
         kind: &str,
@@ -1209,13 +1140,10 @@ impl RegistryDoc {
         self.enqueue_ops(ops);
     }
 
-    // ── overlay reads ───────────────────────────────────────────────────────
-
     fn pending_ops(&self) -> impl Iterator<Item = &RowOp> {
         self.pending.iter().flat_map(|b| &b.ops)
     }
 
-    /// The row with pending ops applied, tombstones included.
     fn overlay_row_or_tombstone(&self, kind: &str, id: &str) -> Option<RegistryRow> {
         replay_row(
             self.authoritative.get(kind).and_then(|m| m.get(id)),
@@ -1224,7 +1152,6 @@ impl RegistryDoc {
         )
     }
 
-    /// The row as this device should display it: authoritative + pending ops.
     fn overlay_row(&self, kind: &str, id: &str) -> Option<RegistryRow> {
         overlay(
             self.authoritative.get(kind).and_then(|m| m.get(id)),
@@ -1233,9 +1160,6 @@ impl RegistryDoc {
         )
     }
 
-    /// All live rows of `kind`, overlay applied. Pending ops are grouped by
-    /// row in one pass — rescanning the queue per row made every read
-    /// O(rows × pending).
     fn overlay_rows(&self, kind: &str) -> Vec<RegistryRow> {
         let authoritative = self.authoritative.get(kind);
         let mut ids: Vec<&str> = authoritative
@@ -1259,8 +1183,6 @@ impl RegistryDoc {
             .collect()
     }
 
-    /// One row's typed value (`None` when it doesn't parse: skipped, as a
-    /// malformed row always was).
     fn parse_row<R: serde::de::DeserializeOwned, T>(
         &self,
         kind: &str,
@@ -1279,10 +1201,6 @@ impl RegistryDoc {
         }
     }
 
-    /// Every live row of `kind` as `T`, in no particular order. Only rows
-    /// whose overlay changed since the previous read of this list are parsed
-    /// again (`row_cache`); the first read, and one after a full replace,
-    /// parse them all.
     fn read_cached<R, T>(&self, kind: &str, convert: fn(R) -> T) -> Vec<T>
     where
         R: serde::de::DeserializeOwned + 'static,
@@ -1308,8 +1226,6 @@ impl RegistryDoc {
                         .and_then(|row| self.parse_row(kind, &row, convert))
                 },
             );
-        // Tests check the cache against a full read, so a mutation that
-        // forgot to say which rows it touched fails loudly.
         #[cfg(test)]
         {
             let mut fresh: Vec<String> = self
@@ -1337,9 +1253,6 @@ impl RegistryDoc {
         self.overlay_row(kind, id).is_some()
     }
 
-    // ── typed API (the WorkspaceDoc surface) ────────────────────────────────
-
-    /// Upsert a full device row (writer discipline: callers pass their OWN device).
     pub fn upsert_device(&mut self, device: &Device) -> Result<(), DocError> {
         let set = fields([
             ("id", json!(device.id)),
@@ -1359,7 +1272,6 @@ impl RegistryDoc {
         Ok(())
     }
 
-    /// LWW rename (settings UI; any device may write). `false` when no such row.
     pub fn rename_device(&mut self, device_id: &str, name: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_DEVICES, device_id) {
             return Ok(false);
@@ -1373,13 +1285,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// A device removed from the account (Settings → Devices, from any other
-    /// device): its row tombstoned, as the edge retires a deleted Cloud
-    /// session's machine. Nothing lists or dials it after (`device_deleted`);
-    /// its chats and spaces keep their rows. The device's own engine revives
-    /// the row at its next boot (`upsert_device` is a newer write), so a
-    /// computer still signed in comes back the next time Zeron opens on it.
-    /// `false` when no such row (already gone, or never heard of).
     pub fn delete_device(&mut self, device_id: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_DEVICES, device_id) {
             return Ok(false);
@@ -1388,8 +1293,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Stamp `lastSeenAt` on an existing device row (boot/shutdown only —
-    /// periodic liveness rides presence frames, never rows).
     pub fn set_device_last_seen(
         &mut self,
         device_id: &str,
@@ -1407,16 +1310,11 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Whether `id`'s device row was deleted — a tombstone, not merely an
-    /// unknown id (a Cloud session's machine leaves with its sandbox). A
-    /// device that comes back revives its row with a newer write.
     pub fn device_deleted(&self, id: &str) -> bool {
         self.overlay_row_or_tombstone(KIND_DEVICES, id)
             .is_some_and(|r| r.deleted)
     }
 
-    /// Whether `chat_id`'s row was deleted — a tombstone, not merely a chat
-    /// whose row hasn't arrived yet. Nothing brings a deleted chat back.
     pub fn chat_deleted(&self, chat_id: &str) -> bool {
         self.overlay_row_or_tombstone(KIND_CHATS, chat_id)
             .is_some_and(|r| r.deleted)
@@ -1428,8 +1326,6 @@ impl RegistryDoc {
         devices.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(devices)
     }
-
-    // ── spaces ──────────────────────────────────────────────────────────────
 
     pub fn upsert_space(&mut self, space: &Space) -> Result<(), DocError> {
         let set = fields([
@@ -1444,8 +1340,6 @@ impl RegistryDoc {
             ("githubRepo", opt_str(space.github_repo.as_deref())),
             ("createdAt", json!(space.created_at.timestamp_millis())),
         ]);
-        // (Its icon only when it has one: an upsert never clears a picture
-        // set meanwhile from another device.)
         let mut set = set;
         if let Some(icon) = &space.icon {
             set.insert("icon".into(), json!(icon));
@@ -1454,9 +1348,6 @@ impl RegistryDoc {
         Ok(())
     }
 
-    /// A Space as it reads: its repository's name and icon over its own
-    /// (`repository_looks`). Sets of those two go through `rename_space` and
-    /// `set_space_icon`; never write a value read here back with `upsert_space`.
     pub fn space(&self, space_id: &str) -> Result<Option<Space>, DocError> {
         Ok(self.space_with_look(space_id))
     }
@@ -1465,23 +1356,15 @@ impl RegistryDoc {
         Ok(self.spaces_with_looks())
     }
 
-    /// LWW display-name set from any device, for every copy of its repository;
-    /// `None` clears back to the derived name (basename of path). `false` when
-    /// no such row.
     pub fn rename_space(&mut self, space_id: &str, name: Option<&str>) -> Result<bool, DocError> {
         Ok(self.write_look_field(space_id, "name", opt_str(name)))
     }
 
-    /// LWW picture set from any device, for every copy of its repository, whole
-    /// (emoji, image and hue in one field); `None` clears back to the default
-    /// tile. `false` when no row.
     pub fn set_space_icon(&mut self, space_id: &str, icon: Option<&zeron_proto::SpaceIcon>) -> Result<bool, DocError> {
         let value = icon.map_or(Value::Null, |icon| json!(icon));
         Ok(self.write_look_field(space_id, "icon", value))
     }
 
-    /// Owner-stamped git presence for the space folder (ownership is asserted
-    /// by the engine layer, this is mechanism only).
     pub fn set_space_git(
         &mut self,
         space_id: &str,
@@ -1509,10 +1392,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Hard-delete a space and cascade to its chats: one batch tombstones the
-    /// space row and every chat/session row whose `spaceId` matches — the
-    /// server applies the batch atomically. Returns the removed chat ids so
-    /// the engine can drop local state.
     pub fn delete_space(&mut self, space_id: &str) -> Result<DeletedSpace, DocError> {
         let existed = self.row_exists(KIND_SPACES, space_id);
         let chat_ids: Vec<String> = self
@@ -1530,8 +1409,6 @@ impl RegistryDoc {
         self.delete_row_ops(&keys);
         Ok(DeletedSpace { existed, chat_ids })
     }
-
-    // ── chats ───────────────────────────────────────────────────────────────
 
     pub fn upsert_chat(&mut self, chat: &Chat) -> Result<(), DocError> {
         let config = match &chat.config {
@@ -1587,11 +1464,6 @@ impl RegistryDoc {
         Ok(())
     }
 
-    /// Claim-on-first-command row: ONLY the fields the claim actually knows
-    /// (identity, cwd, space). Absent fields carry no clocked write, so the
-    /// real `createChat` upsert — racing behind on the registry channel with
-    /// older clocks — still lands its `config`/`title` under per-field LWW
-    /// instead of losing them to `Null` deletes.
     pub fn claim_chat(
         &mut self,
         chat_id: &str,
@@ -1613,8 +1485,6 @@ impl RegistryDoc {
         self.write(KIND_CHATS, chat_id, OpKind::Upsert, set);
     }
 
-    /// Synced seen marker (LWW) with a monotonic guard: no write when the
-    /// stored stamp is already >= `at`.
     pub fn set_chat_seen(&mut self, chat_id: &str, at: DateTime<Utc>) -> Result<bool, DocError> {
         let Some(row) = self.overlay_row(KIND_CHATS, chat_id) else {
             return Ok(false);
@@ -1632,9 +1502,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// A chat put to sleep until `until` (`None`: woken, its sleep cleared).
-    /// Each field is its own last write, so a sleep set on one device and an
-    /// early wake on another both land. `false` when no such row.
     pub fn set_chat_sleep(
         &mut self,
         chat_id: &str,
@@ -1657,10 +1524,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// A sleeping chat woken early by its host (it asked for the person, or
-    /// failed): stamped once, so the first wake is the one shown. `false`
-    /// when it isn't asleep (no row, no sleep, its time passed, or woken
-    /// already).
     pub fn wake_chat(&mut self, chat_id: &str, at: DateTime<Utc>) -> Result<bool, DocError> {
         let Some(sleep) = self.chat(chat_id)?.and_then(|c| c.sleep) else {
             return Ok(false);
@@ -1684,9 +1547,6 @@ impl RegistryDoc {
             .map(Chat::from))
     }
 
-    /// Whether `chat_id`'s row has recorded its parent: `createChat` writes
-    /// `parentChatId` either way (a null for none), a claimed row
-    /// ([`Self::claim_chat`]) doesn't.
     pub fn chat_parent_recorded(&self, chat_id: &str) -> bool {
         self.overlay_row(KIND_CHATS, chat_id)
             .is_some_and(|row| row.clocks.contains_key("parentChatId"))
@@ -1725,7 +1585,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// The chat's activity times, and nothing else on its row.
     pub fn set_chat_activity(
         &mut self,
         chat_id: &str,
@@ -1748,7 +1607,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Re-home a chat, and nothing else on its row.
     pub fn set_chat_host(&mut self, chat_id: &str, device_id: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
@@ -1762,10 +1620,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Flip the chat's sync room generation (docs/chat2-sync.md M2). The
-    /// host calls this in the same breath as seeding the chat2 checkpoint;
-    /// LWW per-field like every registry write, so the flip is per-chat and
-    /// instantly revertible by writing 1 back.
     pub fn set_chat_room_gen(&mut self, chat_id: &str, room_gen: u32) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
@@ -1800,9 +1654,6 @@ impl RegistryDoc {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
         }
-        // Captured before every fresh dispatch: unchanged unless the
-        // checkout moved. `observedAt` alone moving is not a change (nothing
-        // reads it back).
         self.update_changed(
             KIND_CHATS,
             chat_id,
@@ -1828,9 +1679,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Retarget the chat onto another folder — the mid-session "switch to an
-    /// existing worktree" move. Harness resume is cwd-scoped, so the next run
-    /// in the new folder starts a fresh harness conversation by design.
     pub fn set_chat_cwd(&mut self, chat_id: &str, cwd: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
@@ -1874,8 +1722,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Host-side resume continuity. An empty `session_id` is the explicit
-    /// "do not resume" tombstone written after a harness rejects a resume.
     pub fn set_chat_harness_session(
         &mut self,
         chat_id: &str,
@@ -1886,8 +1732,6 @@ impl RegistryDoc {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
         }
-        // Stamped at every SessionStarted and Done, while one session
-        // usually spans many turns.
         self.update_changed(
             KIND_CHATS,
             chat_id,
@@ -1901,7 +1745,6 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Host-side sidebar freshness: preview + timestamp of the latest message.
     pub fn set_chat_last_message(
         &mut self,
         chat_id: &str,
@@ -1923,18 +1766,12 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Tombstone: delete the chat row (and its session-status row). The
-    /// per-chat session doc remains — this removes the index entry only.
     pub fn delete_chat(&mut self, chat_id: &str) -> Result<bool, DocError> {
         let existed = self.row_exists(KIND_CHATS, chat_id);
         self.delete_row_ops(&[(KIND_CHATS, chat_id), (KIND_SESSIONS, chat_id)]);
         Ok(existed)
     }
 
-    // ── sessions ────────────────────────────────────────────────────────────
-
-    /// Upsert a session-status row (writer discipline: each device writes only
-    /// its own runs' rows). Staleness is checked client-side via `updatedAt`.
     pub fn upsert_session(&mut self, session: &Session) -> Result<(), DocError> {
         let set = fields([
             ("chatId", json!(session.chat_id)),
@@ -1951,9 +1788,13 @@ impl RegistryDoc {
             ("runningSubagents", json!(session.running_subagents)),
             (
                 "backgroundTasks",
-                serde_json::to_value(&session.background_tasks)?,
+                serde_json::to_value(synced_background_tasks(&session.background_tasks))?,
             ),
-            ("waiting", serde_json::to_value(&session.waiting)?),
+            (
+                "waiting",
+                serde_json::to_value(session.waiting.as_ref().map(synced_waiting))?,
+            ),
+            ("blockedOnWait", json!(session.blocked_on_wait)),
         ]);
         self.write(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);
         Ok(())
@@ -1966,8 +1807,6 @@ impl RegistryDoc {
         Ok(sessions)
     }
 
-    // ── whole-doc read ──────────────────────────────────────────────────────
-
     pub fn sidebar_preferences(&self) -> Option<SidebarPreferences> {
         self.sidebar_pins_initialized().then(|| SidebarPreferences {
             sections: self.sidebar_sections(),
@@ -1979,7 +1818,6 @@ impl RegistryDoc {
         })
     }
 
-    /// Initialize readiness and clean deleted pins from one authoritative snapshot.
     pub fn reconcile_sidebar_pins(&mut self, authoritative: bool) -> Result<bool, DocError> {
         if !authoritative {
             return Ok(false);
@@ -1988,9 +1826,6 @@ impl RegistryDoc {
         self.reconcile_sidebar_pins_with(authoritative, chats.iter().map(|c| c.id.as_str()))
     }
 
-    /// [`Self::reconcile_sidebar_pins`] with the chats already read from
-    /// this doc (`read_chats`, under the same lock): a publish reads them
-    /// for its lists anyway, and each read decodes every chat row.
     pub fn reconcile_sidebar_pins_with<'a>(
         &mut self,
         authoritative: bool,
@@ -2024,14 +1859,6 @@ impl RegistryDoc {
         })
     }
 
-    // ── migration ───────────────────────────────────────────────────────────
-
-    /// Seed from the legacy Loro workspace doc's materialized state (first
-    /// boot after the update). Every row becomes a pending upsert whose HLC
-    /// derives from the row's own newest timestamp — historical, so any
-    /// genuinely newer live write beats the migrated value; identical across
-    /// devices, so N devices seeding the same converged doc is idempotent
-    /// (equal values, deterministic device tie-break).
     pub fn seed_from_workspace(&mut self, state: &WorkspaceState) -> Result<usize, DocError> {
         let mut ops: Vec<RowOp> = Vec::new();
         let mut seed = |kind: &str, id: &str, ms: i64, set: BTreeMap<String, Value>| {
@@ -2158,7 +1985,6 @@ impl RegistryDoc {
             );
         }
         let count = ops.len();
-        // Chunk so a huge legacy workspace never exceeds the server's batch cap.
         for chunk in ops.chunks(400) {
             self.enqueue_ops(chunk.to_vec());
         }
@@ -2166,8 +1992,6 @@ impl RegistryDoc {
     }
 }
 
-/// Replay `ops` (one row's, in queue order) over its authoritative state;
-/// `None` when the result is missing or a tombstone.
 fn overlay<'a>(
     base: Option<&RegistryRow>,
     ops: impl IntoIterator<Item = &'a RowOp>,
@@ -2175,7 +1999,6 @@ fn overlay<'a>(
     replay_row(base, ops).filter(|r| !r.deleted)
 }
 
-/// [`overlay`] keeping a tombstone (`None` only when the row is missing).
 fn replay_row<'a>(
     base: Option<&RegistryRow>,
     ops: impl IntoIterator<Item = &'a RowOp>,
@@ -2190,7 +2013,34 @@ fn replay_row<'a>(
     row
 }
 
-// ── field helpers ───────────────────────────────────────────────────────────
+
+pub const SYNCED_TASK_COMMAND_BYTES: usize = 512;
+pub const SYNCED_TASK_DESCRIPTION_BYTES: usize = 256;
+
+fn synced_background_tasks(tasks: &[zeron_proto::BackgroundTask]) -> Vec<zeron_proto::BackgroundTask> {
+    tasks
+        .iter()
+        .map(|task| {
+            let mut task = task.clone();
+            task.description = task
+                .description
+                .filter(|d| *d != task.command)
+                .map(|d| op_budget::cut_str(&d, SYNCED_TASK_DESCRIPTION_BYTES));
+            task.command = op_budget::cut_str(&task.command, SYNCED_TASK_COMMAND_BYTES);
+            task
+        })
+        .collect()
+}
+
+pub const SYNCED_WAITING_LABEL_BYTES: usize = SYNCED_TASK_COMMAND_BYTES;
+
+fn synced_waiting(waiting: &zeron_proto::SessionWaiting) -> zeron_proto::SessionWaiting {
+    let mut waiting = waiting.clone();
+    for on in &mut waiting.on {
+        on.label = op_budget::cut_str(&on.label, SYNCED_WAITING_LABEL_BYTES);
+    }
+    waiting
+}
 
 fn fields<const N: usize>(entries: [(&str, Value); N]) -> BTreeMap<String, Value> {
     entries
@@ -2199,7 +2049,6 @@ fn fields<const N: usize>(entries: [(&str, Value); N]) -> BTreeMap<String, Value
         .collect()
 }
 
-/// Plain JSON equality, for [`RegistryDoc::update_changed`].
 fn same_value(_key: &str, now: &Value, next: &Value) -> bool {
     now == next
 }
@@ -2237,10 +2086,6 @@ fn row_to<T: serde::de::DeserializeOwned>(row: &RegistryRow) -> Option<T> {
         }
     }
 }
-
-// SessionStatus needs to serialize to the same strings the loro doc used
-// ("idle"/"working"/…) — zeron_proto's serde derives already use camelCase;
-// the compile-time check lives in the tests below.
 
 #[cfg(test)]
 mod tests;

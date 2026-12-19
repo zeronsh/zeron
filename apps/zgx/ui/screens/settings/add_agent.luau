@@ -1,22 +1,4 @@
--- Settings → Providers → Add an agent: every agent that speaks the Agent
--- Client Protocol (the ACP registry, account/registry), a page of its own
--- inside Providers rather than a panel over it (the gallery's
--- demos/example_add_agent). The registry searched; one agent read before
--- it is added (who makes it, its version, license and source, what adding
--- it takes on the device, whether its download is checked, where its
--- models and sign-in come from, and what it may do once there); the add in
--- the same place, done or failed; and, once added, its version, an update
--- when the registry has a newer one, and removing it.
---
--- The rows are a keyed `ui.each` whose rows get their agent as state: a
--- row is built once and changes in place as it is added or updated, and a
--- search adds and takes rows away without building the rest again.
---
---   add_agent.registry_page(nav)   the registry
---   add_agent.agent_page(id, nav)  one agent
---
--- `nav`: { go = function(view) (views: "agents", "add", "agent:<id>"),
--- device = function(): string (the device's name, in the locale shown) }.
+-- Settings → Providers → Add an agent: every agent that speaks the Agent Client Protocol (the ACP registry, account/registry), a page of its own inside Providers
 
 local ds = require("@ds")
 local host = require("@app/screens/settings/host")
@@ -26,8 +8,6 @@ local M = {}
 
 export type Nav = { go: (view: string) -> (), device: () -> string }
 
--- The way back from a page under Providers: the page it came from, a quiet
--- link led by a chevron over the title.
 local function back(label: Message, to: string, nav: Nav): Node
 	return ui.row {
 		self = "start",
@@ -51,14 +31,10 @@ local function back(label: Message, to: string, nav: Nav): Node
 	}
 end
 
--- A page under Providers: where it stands, over its title, at the page's
--- own measure.
 local function sub_page(where: Node, page: Node): Node
 	return ui.column {
 		w_full = true,
-		-- (On its parent's middle, whatever wraps it: as every Settings page.)
 		self = "center",
-		-- (A theme number, read as it is built: max_w takes points.)
 		max_w = ui.theme.get("zeron.settings.measure") :: number?,
 		gap = "$space.4",
 		where,
@@ -66,8 +42,6 @@ local function sub_page(where: Node, page: Node): Node
 	}
 end
 
--- The marks of the agents Zeron drives itself, by their harness (the
--- registry lists them too: their rows wear Zeron's mark, as their cards do).
 local BUILT_IN_MARKS: { [string]: string } = {
 	["claude-code"] = "claude",
 	codex = "openai",
@@ -83,7 +57,6 @@ local function by_id(a: registry.Agent): string
 	return a.id
 end
 
--- An agent's search text: its name, maker and what it says of itself.
 local function matches(a: registry.Agent, q: string): boolean
 	if q == "" then
 		return true
@@ -92,8 +65,6 @@ local function matches(a: registry.Agent, q: string): boolean
 	return string.find(hay, q, 1, true) ~= nil
 end
 
--- The registry: every agent, searched, each a row that opens it; those
--- Zeron drives itself say so and stay put, and those added say so.
 function M.registry_page(nav: Nav): Node
 	local query = ui.state("settings_add_agent_query", "")
 	local function q(): string
@@ -118,7 +89,6 @@ function M.registry_page(nav: Nav): Node
 		end
 		return n
 	end
-	-- Last, one of your own: an agent that isn't in the registry.
 	local own_row = ds.Settings.Row {
 		label = ui.t("settings.providers.add.own_row"),
 		description = ui.t("settings.providers.add.own_row_description"),
@@ -152,8 +122,6 @@ function M.registry_page(nav: Nav): Node
 				size = 32,
 			},
 			badge = if first.by ~= "" and not first.built_in then ds.Badge { first.by } else nil,
-			-- Built in: said where a control goes (the row doesn't open).
-			-- Added, or with an update: said before the chevron.
 			control = if first.built_in
 				then ui.text { ui.t("settings.providers.add.built_in"), text_size = "$font.size.sm", color = "$text.tertiary" }
 				else nil,
@@ -193,7 +161,6 @@ function M.registry_page(nav: Nav): Node
 						ui.each(listed, function(_a: registry.Agent, i: number, r: State<registry.Agent>): Node
 							return ui.column {
 								w_full = true,
-								-- (Each brings the rule above it but the first.)
 								ui.show(function()
 									local l = listed:get()
 									return l[1] ~= nil and l[1].id ~= r:get().id
@@ -274,7 +241,6 @@ function M.registry_page(nav: Nav): Node
 	)
 end
 
--- What adding it takes on the device, as an outcome.
 local function runs(a: registry.Agent, device: string): string
 	local r, k = a.readiness, a.kind
 	if r == "no-build" or not k then
@@ -287,7 +253,6 @@ local function runs(a: registry.Agent, device: string): string
 	return ui.t(if r == "needs-uv" then "settings.providers.add.runs.uvx_missing" else "settings.providers.add.runs.uvx", { device = device }):get()
 end
 
--- How its download is checked.
 local function checked(a: registry.Agent): string
 	if a.checksum == true then
 		return ui.t("settings.providers.add.checked.sha"):get()
@@ -301,8 +266,6 @@ local function checked(a: registry.Agent): string
 	return ""
 end
 
--- The facts, read before adding: who, what, where from, and what adding
--- it takes and brings.
 local function facts(a: registry.Agent, device: string): Node
 	local items: { any } = {}
 	if a.by ~= "" then
@@ -342,9 +305,6 @@ local function facts(a: registry.Agent, device: string): Node
 	}
 end
 
--- Opening an agent's page starts afresh: an add's outcome is for the visit
--- it happened in. (On navigation, not as the page is built: a hot reload
--- builds it again mid-visit.)
 function M.visit(id: string)
 	local phase = ui.state(`settings_add_agent_phase_{id}`, "idle")
 	if phase:peek() ~= "adding" then
@@ -352,10 +312,6 @@ function M.visit(id: string)
 	end
 end
 
--- One agent of the registry, before it is added: what it is, where it is
--- from, what adding it takes, what it may do, and the one button; then
--- adding, added, or the failure, in the same place. Added already: its
--- version there, the update the registry has, and removing it.
 function M.agent_page(id: string, nav: Nav): Node
 	local first = registry.find(id)
 	if not first then
@@ -371,8 +327,6 @@ function M.agent_page(id: string, nav: Nav): Node
 	end
 	local a = first :: registry.Agent
 	local device = nav.device()
-	-- What's under way here: nothing, an add (or update), its outcome, or
-	-- a removal; `reason` a failure's words.
 	local phase = ui.state(`settings_add_agent_phase_{id}`, "idle")
 	local reason = ui.state(`settings_add_agent_reason_{id}`, "")
 	local removing = ui.state(`settings_add_agent_removing_{id}`, false)
@@ -389,13 +343,9 @@ function M.agent_page(id: string, nav: Nav): Node
 			phase:set("failed")
 		end)
 	end
-	-- Being added (from here, or as the engine says).
 	local function busy(): boolean
 		return phase:get() == "adding" or now().adding
 	end
-	-- Which outcome shows: the offer (and the add under way, in the same
-	-- place: the button keeps its place and focus), done, failed, or what
-	-- the device has.
 	local function shown(): string
 		local p = phase:get()
 		if p == "added" or p == "failed" then
@@ -470,7 +420,6 @@ function M.agent_page(id: string, nav: Nav): Node
 				},
 			}
 		end
-		-- Not added, or being added: what it may do, and the one button.
 		local ready = a.readiness == "ready"
 		return ui.column {
 			w_full = true,
@@ -538,14 +487,10 @@ function M.agent_page(id: string, nav: Nav): Node
 	}
 end
 
--- One of your own: a name, how to run it, and what it needs from the
--- environment; all of it stays on the device. It runs through the same
--- harness as the registry's agents.
 function M.own_page(nav: Nav): Node
 	local name = ui.state("settings_own_agent_name", "")
 	local command = ui.state("settings_own_agent_command", "")
 	local env = ui.state("settings_own_agent_env", "")
-	-- "idle", "adding", or "failed" (`why` its words).
 	local phase = ui.state("settings_own_agent_phase", "idle")
 	local why = ui.state("settings_own_agent_why", "")
 	local device = nav.device()

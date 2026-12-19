@@ -1,23 +1,3 @@
-/**
- * Uploaded pictures (`PUT /auth/me/photo`, `PUT /auth/me/images`), checked
- * strictly and rebuilt before they're stored and served from our origin:
- *
- * - PNG: signature, then chunks whose lengths and CRCs check out, IHDR first
- *   with sane dimensions, at least one IDAT, IEND last. Only the chunks a
- *   picture needs are kept (IHDR, PLTE, tRNS, IDAT, IEND, and gAMA, cHRM,
- *   sRGB for colour). Text, EXIF, ICC profiles and animation are dropped. An
- *   unknown critical chunk refuses the file.
- * - JPEG: SOI, marker segments with valid lengths, one frame header with sane
- *   dimensions, scans up to EOI. Kept: tables (DQT, DHT, DAC, DRI), the frame,
- *   scans, JFIF (APP0) and Adobe (APP14, needed to decode CMYK). EXIF, XMP,
- *   ICC and comments are dropped. The EXIF orientation alone is carried over
- *   in a minimal EXIF of its own, so a phone photo stays upright.
- *
- * Anything after the end marker is dropped. Undefined means the bytes aren't
- * the picture they claim to be.
- */
-
-/** Widest or tallest picture taken. */
 export const MAX_DIMENSION = 4096;
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -84,12 +64,10 @@ export const cleanPng = (u8: Uint8Array): Uint8Array | undefined => {
   }
 };
 
-/** SOFn markers: baseline, extended, progressive, lossless, arithmetic. */
 const isFrame = (m: number): boolean => m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc;
 const JPEG_KEEP = (m: number): boolean =>
   isFrame(m) || m === 0xdb || m === 0xc4 || m === 0xcc || m === 0xdd || m === 0xda;
 
-/** EXIF orientation (1–8) from an APP1 segment's body, if it has one. */
 const exifOrientation = (body: Uint8Array): number | undefined => {
   if (body.length < 14 || String.fromCharCode(...body.subarray(0, 6)) !== "Exif\0\0") return undefined;
   const tiff = body.subarray(6);
@@ -110,7 +88,6 @@ const exifOrientation = (body: Uint8Array): number | undefined => {
   return undefined;
 };
 
-/** APP1 holding an EXIF of one entry: the orientation. */
 const orientationSegment = (orientation: number): Uint8Array => {
   const tiff = [0x49, 0x49, 0x2a, 0x00, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0, 0, 0, 0, 0];
   const body = [...new TextEncoder().encode("Exif"), 0, 0, ...tiff];
@@ -127,7 +104,6 @@ export const cleanJpeg = (u8: Uint8Array): Uint8Array | undefined => {
   let at = 2;
   while (at < u8.length) {
     if (u8[at] !== 0xff) return undefined;
-    // Fill bytes before a marker.
     while (at < u8.length && u8[at] === 0xff) at++;
     if (at >= u8.length) return undefined;
     const marker = u8[at]!;
@@ -138,7 +114,6 @@ export const cleanJpeg = (u8: Uint8Array): Uint8Array | undefined => {
       parts.push(new Uint8Array([0xff, 0xd9]));
       return concat(parts);
     }
-    // No other standalone marker belongs between segments.
     if (marker === 0x00 || marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) return undefined;
     if (at + 2 > u8.length) return undefined;
     const len = (u8[at]! << 8) | u8[at + 1]!;
@@ -164,8 +139,6 @@ export const cleanJpeg = (u8: Uint8Array): Uint8Array | undefined => {
     at = end;
     if (marker === 0xda) {
       if (!frame) return undefined;
-      // Entropy-coded data runs to the next marker that isn't a stuffed 0x00
-      // or a restart.
       const start = at;
       while (at + 1 < u8.length) {
         if (u8[at] === 0xff) {
@@ -186,6 +159,5 @@ export const cleanJpeg = (u8: Uint8Array): Uint8Array | undefined => {
   return undefined;
 };
 
-/** The picture, checked and rebuilt, or undefined. */
 export const cleanImage = (type: "image/png" | "image/jpeg", bytes: Uint8Array): Uint8Array | undefined =>
   type === "image/png" ? cleanPng(bytes) : cleanJpeg(bytes);

@@ -1,5 +1,3 @@
-//! Local-first startup boundaries and captured synced-session behavior.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,9 +43,6 @@ async fn rejecting_edge() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<
             tokio::spawn(async move {
                 let mut request = [0u8; 4096];
                 let n = stream.read(&mut request).await.unwrap_or(0);
-                // A `HEAD /` is preview discovery probing this listener on
-                // localhost (seen from the Zeron engine already running on a
-                // developer's Mac), not a request to the edge.
                 if !request[..n].starts_with(b"HEAD / ") {
                     seen.fetch_add(1, Ordering::SeqCst);
                 }
@@ -381,9 +376,6 @@ async fn revoked_captured_session_stays_on_its_synced_cache() {
         .await
         .unwrap();
 
-    // Revocation is detected by the background session probe — assembly no
-    // longer blocks on the network round trip — so the SignedOut transition
-    // lands shortly after assembly, not during it.
     for _ in 0..200 {
         if auth.state() == AuthState::SignedOut {
             break;
@@ -409,7 +401,6 @@ async fn signed_in_with_chats_kept_local_opens_the_local_workspace_offline() {
     )
     .unwrap();
     zeron_proto::set_keep_chats_local(dir.path(), true).unwrap();
-    // An edge that refuses everything and notes each request's line.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let edge_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let requests = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -434,7 +425,6 @@ async fn signed_in_with_chats_kept_local_opens_the_local_workspace_offline() {
     let auth = Engine::build_auth(&config).await;
     let scope = Engine::initial_workspace_scope(&auth);
 
-    // Signed in, but the workspace is the local one.
     assert!(auth.loaded_workos_session());
     assert!(auth.keeps_chats_local());
     assert_eq!(scope, WorkspaceScope::Local);
@@ -448,8 +438,6 @@ async fn signed_in_with_chats_kept_local_opens_the_local_workspace_offline() {
     assert!(dir.path().join("profiles/local").is_dir());
     assert!(!dir.path().join("orgs").exists());
 
-    // No rooms: the only requests are the sign-in's own refresh and the
-    // public release checks a local workspace makes signed out too.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     for line in requests.lock().unwrap().iter() {
         assert!(
@@ -460,8 +448,6 @@ async fn signed_in_with_chats_kept_local_opens_the_local_workspace_offline() {
     runtime.shutdown().await;
     edge_task.abort();
 
-    // Turned off, a saved session opens the synced workspace again. (The
-    // refusing edge revoked the first one, so it's saved afresh.)
     std::fs::write(
         dir.path().join("session.json"),
         r#"{"refreshToken":"dead","user":{"id":"user_1","email":"u@example.com"},"orgId":"org_1"}"#,
@@ -542,7 +528,6 @@ async fn workspace_recovers_from_an_unreachable_edge_without_restarting() {
     )
     .await;
 
-    // The same engine must recover through its timers; no Retry or path event.
     edge.offline.store(false, Ordering::SeqCst);
     wait_until(
         || {
@@ -641,7 +626,6 @@ async fn headless_stop_rpc_drains_the_daemon_and_releases_ipc() {
     .await
     .expect("headless IPC did not start");
 
-    // The daemon published an owner-only bearer and refuses dials without it.
     let token_file = zeron_rpc::ipc_auth::token_path(dir.path());
     assert!(
         token_file.is_file(),
@@ -742,11 +726,6 @@ async fn headless_sign_out_closes_joined_edge_rooms_and_stops_daemon() {
         .expect("headless IPC port remained occupied after sign-out");
 }
 
-/// Replacing a synced/online runtime must be a real ownership boundary: after
-/// `shutdown()` returns, no worker may send another Edge request (updater,
-/// room joins), and dropping the runtime must actually free
-/// the engine graph — the sessions ⇄ doc-host cycle and the strong-`self`
-/// worker loops previously kept a replaced runtime alive and polling forever.
 #[tokio::test]
 async fn online_runtime_shutdown_stops_edge_workers_and_retires_the_graph() {
     let dir = tempfile::tempdir().unwrap();
@@ -763,8 +742,6 @@ async fn online_runtime_shutdown_stops_edge_workers_and_retires_the_graph() {
         .unwrap();
     let retired = runtime.core().doc_host.retirement_probe();
 
-    // Live traffic proof: the woken release checker (and the room joins) must
-    // be hitting the counting edge before the boundary is exercised.
     if let Some(updater) = runtime.core().updater() {
         updater.check_now();
     }
@@ -785,8 +762,6 @@ async fn online_runtime_shutdown_stops_edge_workers_and_retires_the_graph() {
         "engine graph still reachable after shutdown + drop",
     )
     .await;
-    // Long enough to cover a couple of worker retry periods: a surviving
-    // Edge worker loop would land another request in this window.
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     assert_eq!(
         requests.load(Ordering::SeqCst),

@@ -1,4 +1,3 @@
-//! Pure geometry rules run in Luau, where the production calculation lives.
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 #[test]

@@ -8,7 +8,6 @@ import { PLUGIN_KEYS_PER_DAY } from "../../src/user-directory";
 const newUserId = () => `user_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
 const directory = () => env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("users1"));
 
-/** A WorkOS user in the directory with `username`, as after sign-up and a claim. */
 const member = async (username: string): Promise<string> => {
   const userId = newUserId();
   const stamp = "2026-10-31T10:00:00.000Z";
@@ -47,16 +46,12 @@ const call = (bearer: string | undefined, method: string, path: string, body?: u
     body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body)
   });
 
-/** A fresh sign-in's step-up ticket (step-up.ts), as `/auth/exchange` mints. */
 const stepUp = async (userId: string): Promise<string> => {
   const token = newStepUpToken();
   await directory().issueStepUp(userId, (await stepUpHash(token))!, STEP_UP_TTL_MS, MAX_LIVE_STEP_UPS);
   return token;
 };
 
-/** Register `signer`'s key for `userId`, with a ticket just minted for them
- * (edge-security.workerd.test.ts covers registering without one). Runner
- * bearers get none: they never register. */
 const register = async (userId: string, signer: Signer, deviceId?: string) =>
   call(userId, "POST", "/plugin-keys", {
     key: signer.key,
@@ -86,7 +81,6 @@ describe("/plugin-keys", () => {
     expect(JSON.parse(text)).toMatchObject({ key: signer.key, username: "keyowner", mine: false, revoked: false, verified: true });
     expect(text).not.toContain(owner);
 
-    // The same registration again is a no-op that succeeds.
     expect((await register(owner, signer, "device-1")).status).toBe(201);
   });
 
@@ -104,7 +98,6 @@ describe("/plugin-keys", () => {
     const other = await newSigner();
     const proof = await signer.sign(PLUGIN_KEY_PROOF_PREFIX + signer.key);
     const cases: [unknown, string][] = [
-      // Signed by another key, or over another message.
       [{ key: signer.key, proof: await other.sign(PLUGIN_KEY_PROOF_PREFIX + signer.key) }, "invalid_proof"],
       [{ key: signer.key, proof: await signer.sign(signer.key) }, "invalid_proof"],
       [{ key: signer.key, proof: proof.slice(0, -4) }, "invalid_proof"],
@@ -145,7 +138,6 @@ describe("/plugin-keys", () => {
     expect((await register(userId, first, "laptop")).status).toBe(201);
     await new Promise((r) => setTimeout(r, 5));
     expect((await register(userId, second)).status).toBe(201);
-    // Another user's key isn't listed.
     expect((await register(newUserId(), await newSigner())).status).toBe(201);
 
     const { keys } = (await (await call(userId, "GET", "/plugin-keys")).json()) as {
@@ -163,7 +155,6 @@ describe("/plugin-keys", () => {
     const signer = await newSigner();
     expect((await register(owner, signer)).status).toBe(201);
 
-    // Not someone else's.
     const other = newUserId();
     const refused = await call(other, "DELETE", `/plugin-keys/${signer.key}`);
     expect(refused.status).toBe(404);
@@ -176,7 +167,6 @@ describe("/plugin-keys", () => {
     expect(await (await lookup(other, signer.key)).json()).toMatchObject({ key: signer.key, username: null, mine: false, revoked: true, verified: false });
     expect(((await (await lookup(owner, signer.key)).json()) as { revoked: boolean }).revoked).toBe(true);
 
-    // Revoking again keeps the first time; the list shows it.
     const listed = async () =>
       ((await (await call(owner, "GET", "/plugin-keys")).json()) as { keys: { revokedAt: number | null }[] }).keys[0]!.revokedAt;
     const revokedAt = await listed();
@@ -185,7 +175,6 @@ describe("/plugin-keys", () => {
     expect((await call(owner, "DELETE", `/plugin-keys/${signer.key}`)).status).toBe(200);
     expect(await listed()).toBe(revokedAt);
 
-    // A revoked key can't be registered again, by anyone.
     const again = await register(owner, signer);
     expect(again.status).toBe(409);
     expect(((await again.json()) as { error: string }).error).toBe("key_revoked");
@@ -207,7 +196,6 @@ describe("/plugin-keys", () => {
     const signers = await Promise.all(Array.from({ length: PLUGIN_KEYS_PER_DAY + 1 }, newSigner));
     for (const signer of signers.slice(0, PLUGIN_KEYS_PER_DAY)) expect((await register(userId, signer)).status).toBe(201);
     expect((await register(userId, signers.at(-1)!)).status).toBe(429);
-    // A key already theirs still answers.
     expect((await register(userId, signers[0]!)).status).toBe(201);
   });
 
@@ -232,8 +220,6 @@ describe("/plugin-keys", () => {
     expect((await call(runner, "GET", "/plugin-keys")).status).toBe(403);
     expect((await call(runner, "DELETE", `/plugin-keys/${signer.key}`)).status).toBe(403);
     expect((await lookup(userId, signer.key)).status).toBe(404);
-    // A Cloud machine tells its plugins' authors: one key, looked up as its
-    // account (mine), never registered from it.
     const owner = await member("runnerowner");
     const ownersKey = await newSigner();
     expect((await register(owner, ownersKey)).status).toBe(201);

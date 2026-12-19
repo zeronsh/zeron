@@ -1,19 +1,9 @@
--- A session's page: its conversation, virtualized (ds/transcript), a reply
--- streaming into it in place, and room at its foot for the composer, which
--- docks there (screens/chat/composer: one composer for the window, its
--- height reported in `chat_dock_h`).
---
--- The session shown follows `id` (a string, a function or a state) or,
--- without one, the route's. Moving to another session watches that one
--- instead: its transcript comes, loading meanwhile, then shows from its
--- end. The page itself stays: only what shows a session's words changes.
+-- A session's page: its conversation, virtualized (ds/transcript), a reply streaming into it in place, and room at its foot for the composer, which docks there (s
 
 local ds = require("@ds")
 local T = require("@ds/transcript")
 local store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
--- Its side chats and subagents, in a card at the top right (the title
--- bar's "Show session details").
 local lanes = require("@app/screens/chat/lanes")
 local TurnGlue = require("@app/screens/chat/turn_glue")
 local shared = require("@app/screens/chat/shared")
@@ -25,12 +15,10 @@ local LinkMenu = require("@app/screens/chat/link_menu")
 local Find = require("@app/screens/chat/find")
 local boundary = require("@app/screens/shell/boundary")
 
--- The pictures replies show, read from the open chat's folder on its device.
 local pictures = ReplyImages.for_session(function(): any
 	local s = store.session:get()
 	return if s and s.state ~= "missing" then s else nil
 end)
--- The pictures sent with its messages: on another device, read from there.
 local sessions = require("@account/sessions")
 local sent_pictures = ReplyImages.for_attachments(function(): any
 	local s = store.session:get()
@@ -42,8 +30,6 @@ end)
 
 export type Id = string | () -> string? | State<string?> | nil
 
--- The docked composer's geometry and the room the transcript keeps under
--- it (screens/chat/dock: a side chat's tab docks its composer the same).
 local Dock = require("@app/screens/chat/dock")
 
 local function resolve(id: Id): () -> string?
@@ -65,11 +51,7 @@ local function resolve(id: Id): () -> string?
 	end
 end
 
--- Placeholder rows while a transcript comes: a prompt, a reply's lines.
--- How long a chat being read shows nothing before its skeleton: a chat
--- kept here has come by then.
 local SKELETON_AFTER = 400
--- How many session pages have been made, naming each one's own state.
 local made = 0
 
 local function loading(): Node
@@ -97,9 +79,6 @@ end
 
 local function Session(id: Id?): Node
 	local which = resolve(id :: any)
-	-- A file a reply links or a prompt mentions: opened in the session's
-	-- panel (a link outside its folder stays as it is); a chat mentioned,
-	-- that chat.
 	local function open_link(target: string)
 		local chat = string.match(target, "^zeron%-chat:([%w%-_]+)$")
 		if chat then
@@ -111,16 +90,12 @@ local function Session(id: Id?): Node
 		local panel: any = boundary.load("@app/screens/panel")
 		local id = which()
 		if r and not r.outside and panel and panel.open_file and id then
-			-- (Its line too, for the files pane to go to.)
 			(panel.open_file :: any)(id, r.path, route.project:peek(), { line = r.line, column = r.column, end_line = r.end_line })
 		end
 	end
-	-- Watch the session the page is on, and let it go as the page goes.
 	ui.effect(function()
 		store.open(which())
 	end)
-	-- Let go only once the route has left sessions: a page made again (a
-	-- reload, a template saved) keeps watching, mid-reply included.
 	ui.on_cleanup(function()
 		ui.after(0, function()
 			if route.current:peek().name ~= "session" then
@@ -134,12 +109,6 @@ local function Session(id: Id?): Node
 	end, function(): number
 		return shared.dock_target:get()
 	end)
-	-- Another session opened: where it was left (its place kept as the
-	-- reader left it), else its latest; the one left keeps its place for
-	-- coming back. (Only when the id moves: what the route reads changes as
-	-- sessions do, and a page made again by a reload stays where it was.)
-	-- The transcript stays; its rows' list is made anew for it (its
-	-- `session`, `shown`, below), which puts the view there.
 	local entering: { id: string, at_end: boolean }? = nil
 	ui.effect(function()
 		local s = which()
@@ -159,12 +128,6 @@ local function Session(id: Id?): Node
 			end)
 		end
 	end)
-	-- A chat still being read, for long enough to say so (`SKELETON_AFTER`):
-	-- before then nothing shows at all. One kept on this device comes in a
-	-- frame or two from its copy here (the engine reads it first, whatever
-	-- its host's state), and shows no skeleton on its way.
-	-- (A state of its own each page, made at the top level too: a page
-	-- built outside a component.)
 	made += 1
 	local waited = ui.state(`chat_session_waited_{made}`, "")
 	ui.effect(function()
@@ -178,8 +141,6 @@ local function Session(id: Id?): Node
 			end)
 		end
 	end)
-	-- What shows: the transcript once its session is the one asked for and
-	-- has come; a word when it can't be had.
 	local kind = ui.computed(function(): string
 		local s = store.session:get()
 		local want = which()
@@ -191,13 +152,9 @@ local function Session(id: Id?): Node
 		end
 		return s.state
 	end)
-	-- The session it shows, for what lands inside the page (the transcript,
-	-- the composer; a plugin's node): its id, which the host resolves.
 	local session = ui.computed(function(): string?
 		return which()
 	end)
-	-- Files carried over the page (the transcript, under the composer)
-	-- attach to the composer, as a drop on it does.
 	local zone = shared.drop_zone("session")
 	return ui.column {
 		id = "chat-session",
@@ -212,8 +169,6 @@ local function Session(id: Id?): Node
 		w_full = true,
 		h_full = true,
 		min_h = 0,
-		-- A bare Escape that reached the page (nothing inside took it): the
-		-- setting's "Escape stops the agent".
 		on_key = function(e): boolean
 			if e.key == "Escape" and not e.shift and not e.cmd and not e.alt then
 				return store.escape()
@@ -258,23 +213,13 @@ local function Session(id: Id?): Node
 				w_full = true,
 				h_full = true,
 				min_h = 0,
-				-- Under the composer, to its footer's line.
 				pb = Dock.page_pad(),
 				ui.column {
 					w_full = true,
 					grow = 1,
 					min_h = 0,
-					-- (The find bar floats over its top end.)
 					relative = true,
-					-- One for every session shown: its rows are each session's
-					-- (`shown`, which the switch sets with its place), a chat
-					-- switched to opening where it was left, or at its latest;
-					-- the rest of it (its scrollbar, the way back to the latest,
-					-- a selection's bar) stays as it is.
 					T.Transcript {
-						-- Settings' "Conversation width", followed as it moves.
-						-- (A little wider than the composer each side, so it's
-						-- seen fading as it passes behind.)
 						measure = function(): number
 							return prefs.conversation_width:get() + 24
 						end,
@@ -282,28 +227,18 @@ local function Session(id: Id?): Node
 						fade_lead = 12,
 						messages = store.messages,
 						offset = offset,
-						-- Made again (a reload, a template saved), it comes
-						-- back where it was.
 						keep = shared.anchor,
-						-- The session shown: another one swaps its rows.
 						session = shared.shown,
-						-- (A chat switched back to: whether it was left at its end.)
 						was_at_end = function(id: string): boolean?
 							return if entering and entering.id == id then entering.at_end else nil
 						end,
-						-- Under the docked composer: the conversation runs
-						-- behind it, its end held clear of it.
 						foot = room.foot,
 						foot_target = room.foot_target,
-						-- (Its pair with the window's composer: shared's
-						-- `pill_width_of`.)
 						beside = function(): number?
 							return shared.pill_width_of("waiting", "window"):get()
 						end,
 						on_jump_width = shared.pill_teller("jump", "page"),
 						draft = store.draft,
-						-- Settings' compact transcript: each reply's work
-						-- folded into one group.
 						compact = function(): boolean
 							return prefs.compact_transcript:get()
 						end,
@@ -315,8 +250,6 @@ local function Session(id: Id?): Node
 								lanes.open(s, { kind = "side_chat", id = chat, title = title })
 							end
 						end,
-						-- An unfinished turn whose host is gone says so, not
-						-- its working word (screens/chat/turn_state).
 						turn_state = TurnGlue.of(function(): any
 							return store.session:get()
 						end, store.messages),
@@ -329,8 +262,6 @@ local function Session(id: Id?): Node
 						on_attach = shared.attach_quote,
 						pictures = pictures,
 						sent_pictures = sent_pictures,
-						-- A subagent's spawn opens its lane, a panel tab
-						-- (the shipping app's `OpenSubagent`).
 						on_open_subagent = function(sub: any)
 							local s = which()
 							if s then
@@ -338,14 +269,12 @@ local function Session(id: Id?): Node
 							end
 						end,
 						open_link = open_link,
-						-- Their context menus (screens/chat/link_menu).
 						link_chip = LinkChips(function(): any
 							return store.session:peek()
 						end),
 						link_menu = LinkMenu(open_link, function(): any
 							return store.session:peek()
 						end),
-						-- ⌘F's find (screens/chat/find): its matches marked.
 						find = Find.marks(),
 					},
 					Find.Bar(),

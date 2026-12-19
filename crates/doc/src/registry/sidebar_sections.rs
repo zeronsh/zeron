@@ -1,5 +1,3 @@
-//! Per-section metadata and one placement register per session. Concurrent moves
-//! can never place a session in two sections, or in both a section and Pinned.
 use super::*;
 use zeron_proto::{
     SidebarSection, SidebarSectionChange, pin_order_key_between, section_insert_index,
@@ -30,8 +28,6 @@ impl RegistryDoc {
 
     fn sidebar_location(&self, id: &str, pin: Option<&RegistryRow>) -> String {
         let location = self.overlay_row(LOCATIONS, id);
-        // Older apps write only pinned. Honor a later legacy toggle while
-        // keeping all new section/pin moves in one shared placement register.
         let location_clock = location.as_ref().and_then(|r| r.clocks.get("location"));
         let pin_clock = pin.and_then(|r| r.clocks.get("pinned"));
         if location_clock.is_some() && location_clock >= pin_clock {
@@ -70,10 +66,6 @@ impl RegistryDoc {
         );
     }
 
-    /// Live sections in their placed order, each with its order key. Sections
-    /// no reorder has keyed yet (every section before the first move, and any
-    /// an engine that predates ordering creates) follow the keyed ones by
-    /// creation, where an append would have put them.
     fn ordered_sidebar_sections(&self) -> Vec<(RegistryRow, Option<String>)> {
         let mut rows: Vec<_> = self
             .overlay_rows(SECTIONS)
@@ -124,9 +116,6 @@ impl RegistryDoc {
             .collect()
     }
 
-    /// A section's members in their placed order, each with its order key.
-    /// Members placed by an engine that predates ordering carry no key and
-    /// follow the ordered ones by id, where an append would have put them.
     fn sidebar_section_members(&self, section: &str) -> Vec<(String, Option<String>)> {
         let mut members: Vec<_> = self
             .overlay_rows(LOCATIONS)
@@ -136,8 +125,6 @@ impl RegistryDoc {
                     == section
             })
             .map(|r| {
-                // A key only orders the placement it was written with: a later
-                // keyless move into another section must not inherit it.
                 let key = r
                     .fields
                     .get("orderKey")
@@ -157,8 +144,6 @@ impl RegistryDoc {
         members
     }
 
-    /// Place `session` into `section` between its anchors: the order key and
-    /// the clock to write it with.
     fn place_in_sidebar_section(
         &mut self,
         section: &str,
@@ -170,10 +155,6 @@ impl RegistryDoc {
         self.place_among(LOCATIONS, members, session, after, before)
     }
 
-    /// Place `moving` among `kind` rows already in their placed order, between
-    /// its anchors: the order key and the clock to write it with. Keyless rows
-    /// are keyed first, in their current order, so every placement has real
-    /// neighbours to sit between.
     fn place_among(
         &mut self,
         kind: &str,
@@ -184,12 +165,7 @@ impl RegistryDoc {
     ) -> Result<(String, String), DocError> {
         members.retain(|(id, _)| id != moving);
         if members.iter().any(|(_, key)| key.is_none()) {
-            // Keyless rows already sort after the keyed ones, so key just them
-            // past the last key: rewriting keyed rows would clobber a move
-            // another device made meanwhile. Only when no key fits past the
-            // last one (a key at its length cap) does everything restart.
             let last = members.iter().rev().find_map(|(_, key)| key.clone());
-            // The nonce is fixed-width, so any one tells whether a key fits.
             let fits = pin_order_key_between(last.as_deref(), None, "probe").is_ok();
             let mut lower = if fits { last } else { None };
             for (id, key) in &mut members {
@@ -225,8 +201,6 @@ impl RegistryDoc {
         Ok((key, hlc))
     }
 
-    /// [`Self::write_sidebar_location`] into a section, at a placed position.
-    /// One op, one clock: the key orders exactly this placement.
     fn write_sidebar_placement(
         &mut self,
         session: &str,
@@ -316,7 +290,6 @@ impl RegistryDoc {
         self.initialize_sidebar_pins();
         match change {
             Create { id, name } => {
-                // Existing IDs, including deleted sections, are never resurrected.
                 if self.overlay_row(SECTIONS, id).is_none() {
                     let created = self.next_hlc();
                     self.write(
@@ -378,7 +351,6 @@ impl RegistryDoc {
                 if self.overlay_row(KIND_CHATS, session_id).is_none() {
                     return Err(DocError::Schema("Session no longer exists".into()));
                 }
-                // Keep legacy clients from displaying section members as pins.
                 self.observe_sidebar_row(KIND_SIDEBAR_PINS, session_id);
                 self.write(
                     KIND_SIDEBAR_PINS,
@@ -399,8 +371,6 @@ impl RegistryDoc {
             }
             Import { sections } => {
                 for section in sections {
-                    // Replay and migration from another device must not undo a
-                    // rename, deletion, collapse, or explicit session move.
                     if self.overlay_row(SECTIONS, &section.id).is_some() {
                         continue;
                     }
@@ -413,7 +383,6 @@ impl RegistryDoc {
                             && !self.ordered_sidebar_pins().iter().any(|(pin, _)| pin == id)
                             && self.overlay_row(KIND_CHATS, id).is_some()
                         {
-                            // Appending one by one keeps the imported order.
                             self.write_sidebar_placement(id, &section.id, &None, &None)?;
                         }
                     }
@@ -424,7 +393,6 @@ impl RegistryDoc {
                 }
             }
             Move { id, after, before } => {
-                // A section deleted meanwhile has nowhere left to go.
                 if self.live_sidebar_section(id) {
                     self.observe_sidebar_row(SECTIONS, id);
                     let sections = self

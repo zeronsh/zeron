@@ -1,12 +1,3 @@
--- Agents' marks, light and dark side by side, as each place draws them
--- (ds.AgentMark): Providers' cards (32), the registry's rows (32), the model
--- picker's tabs and rows (16 and 14, bare) and the sidebar's rows (14,
--- bare). Zeron's own agents in their bundled brand marks beside agents from
--- the ACP registry in the registry's own icons (assets/icons/registry), in
--- the theme's ink; one whose icon didn't come (the registry's glyph); and
--- one of your own (its initial). For captures and tests
--- (`fixture=agent_marks_fixture.luau`).
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -36,7 +27,6 @@ local REGISTRY: { Agent } = {
 	registry("auggie", "Auggie CLI", "Augment Code"),
 	registry("deepagents", "DeepAgents", "LangChain"),
 	registry("amp-acp", "Amp", "Sourcegraph"),
-	-- (Its icon didn't come: the registry's glyph.)
 	{ name = "Corust Agent", seed = "corust-agent", by = "Corust" },
 }
 local OWN: Agent = { name = "Halcyon agent", seed = "own.halcyon-agent", by = "Yours" }
@@ -58,7 +48,6 @@ local function all(): { Agent }
 	return out
 end
 
--- One theme's board.
 local function board(theme: string, title: string): Node
 	local cards: { Node } = {}
 	for _, a in all() do

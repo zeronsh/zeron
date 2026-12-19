@@ -1,8 +1,3 @@
--- The gallery's Command palette page: ⌘K (while this page shows) or the
--- button opens it over hundreds of sessions, Zeron's actions, places and
--- settings. What it did shows under the button. A page is
--- { id, title, about, demo }: `demo` builds what the page shows.
-
 local CommandPalette = require("@ds/command_palette")
 local Button = require("@ds/button")
 local Text = require("@ds/text")
@@ -14,12 +9,9 @@ type Item = CommandPalette.Item
 
 local open = ui.state("palette_open", false)
 local recent = ui.state("palette_recent", { "s-onboarding", "a-model", "s-rebase" } :: { string })
--- What the palette last did, said under the button.
 local did = ui.state("palette_did", "")
--- The page, while it shows: ⌘K is its own only then.
 local page = ui.ref()
 
--- The demo's own settings, flipped in place from the palette.
 local compact = ui.state("palette_compact", false)
 local branches = ui.state("palette_branches", true)
 local prs = ui.state("palette_prs", true)
@@ -34,8 +26,6 @@ local function say(what: string)
 	end
 end
 
--- Projects, and sessions in them: a few written out (the sidebar demo's),
--- then hundreds made up, so the list has a real length to search.
 local PROJECTS = {
 	{ name = "comet-native", hue = "violet" },
 	{ name = "zgx", hue = "sky" },
@@ -106,11 +96,9 @@ local SESSIONS: { Item } = {
 	session("s-bands", "Faded box outside a popup panics", 2, { time = now - 480, branch = "fix/band-strips" }),
 	session("s-pricing", "Pricing page copy", 5, { time = now - 18000, agent = "cursor", branch = "site/pricing" }),
 }
--- Made up, but always the same: a little generator of its own.
 do
 	local seed = 7
 	local function rand(n: number): number
-		-- (Park and Miller's: its products stay exact in a double.)
 		seed = (seed * 16807) % 2147483647
 		return (seed // 13) % n + 1
 	end
@@ -134,7 +122,6 @@ do
 	end
 end
 
--- The pages the root's rows open.
 local MODELS = {
 	{ id = "opus", label = "Opus 4.5", mark = "claude" },
 	{ id = "sonnet", label = "Sonnet 4.5", mark = "claude" },
@@ -215,7 +202,6 @@ local function projects_page(): CommandPalette.Page
 	return { id = "move", title = "Move to project", placeholder = "Search projects…", items = items }
 end
 
--- Branches come from the device the session runs on: a page that loads.
 local function branches_page(): CommandPalette.Page
 	return {
 		id = "branches",
@@ -244,7 +230,6 @@ local function branches_page(): CommandPalette.Page
 		end,
 	}
 end
--- Pull requests waiting on you: none, today.
 local function reviews_page(): CommandPalette.Page
 	return {
 		id = "reviews",
@@ -308,8 +293,6 @@ for _, item in SESSIONS do
 end
 local ROOT: CommandPalette.Page = { id = "root", title = "Zeron", items = ITEMS }
 
--- The app's command, for a host that lists commands in its menus. Its key
--- is the page's own (below), so ⌘K stays free on every other page.
 ui.command {
 	id = "command-palette",
 	title = "Command Palette…",
@@ -321,7 +304,6 @@ ui.command {
 	end,
 }
 
--- Things to try, so the search shows what it can do.
 local TRY = {
 	{ "nc", "letters of words' starts find New chat" },
 	{ "metal fix", "every word somewhere: the device, then the title" },
@@ -364,8 +346,6 @@ return {
 			gap = "$space.5",
 			focusable = true,
 			focus = { outline = 0 },
-			-- ⌘K is this page's: heard while focus is in it (it takes focus
-			-- as it shows, and back as the palette closes).
 			on_key = function(e): boolean
 				if (e.meta or e.cmd) and (e.key == "k" or e.key == "K") then
 					open:set(not open:peek())
@@ -377,8 +357,6 @@ return {
 				ui.after(0, function()
 					el:focus()
 				end)
-				-- Closed, focus comes back to the page, so ⌘K opens it again.
-				-- (An element doesn't say whether it holds focus.)
 				ui.effect(function()
 					if not open:get() then
 						ui.after(0, function()

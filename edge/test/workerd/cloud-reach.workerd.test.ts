@@ -1,10 +1,3 @@
-/**
- * A Cloud session's reach (registry-runner.ts): `devices` (the default) works
- * with the person's other devices as any of their computers does; `isolated`
- * keeps the machine to itself and its delegates. Only the person changes it,
- * and isolating closes the machine out of everything it reached
- * (runner-revocation.ts).
- */
 import { describe, expect, it } from "vitest";
 import { encodeHlc, type Op } from "../../src/registry-core";
 import {
@@ -58,8 +51,6 @@ const push = async (bearer: string, ops: Op[], device: string) => {
   };
 };
 
-/** A ready Cloud chat with its runner's bearer, and a laptop (online, with a
- * chat in a project) beside it. */
 const world = async () => {
   const u: TestUser = newUser("rc");
   const user = userBearer(u);
@@ -97,7 +88,6 @@ const world = async () => {
 const setReach = (u: TestUser, bearer: string, chatId: string, reach: string) =>
   call("POST", `/cloud/${u.orgId}/sessions/${chatId}/reach`, bearer, { reach });
 
-/** Open a socket and record how it closes. */
 const open = async (path: string, bearer: string) => {
   const reply = await call("GET", path, bearer, undefined, ws);
   expect(reply.status, path).toBe(101);
@@ -121,8 +111,6 @@ describe("reach defaults", () => {
     });
     expect(await first.json()).toMatchObject({ reach: "devices" });
 
-    // The account's default, then a pick in the composer over it (another
-    // account: the test deployment runs two machines at once).
     expect(
       (
         await call("PUT", `/cloud/${u.orgId}/reach`, user, {
@@ -186,7 +174,6 @@ describe("only the person sets a reach", () => {
     });
     expect(started.status, await started.clone().text()).toBe(200);
     expect(await started.json()).toMatchObject({ reach: "isolated" });
-    // Its delegate's machine stays its to reach.
     const { deviceId } = (await session(u, child))!;
     const link = await call("GET", `/device/${deviceId}/ws?role=client`, runner, undefined, ws);
     expect(link.status).not.toBe(403);
@@ -235,7 +222,6 @@ describe("isolated", () => {
         })
       ).status
     ).toBe(403);
-    // Its own chat stays its.
     expect((await call("GET", `/chat2/${main.chatId}/stats`, runner)).status).toBe(200);
     expect((await call("PUT", `/blob/${main.chatId}/p1`, runner, "out")).status).toBe(200);
   });
@@ -291,14 +277,11 @@ describe("switching", () => {
     await expect.poll(() => device.closed).toEqual([4403]);
     await expect.poll(() => registry.closed).toEqual([1012]);
     await new Promise((r) => setTimeout(r, 100));
-    expect(own.closed).toEqual([]); // its own chat holds in every reach
-    // And it can't come back.
+    expect(own.closed).toEqual([]);
     expect((await call("GET", `/chat2/${laptopChat}/ws?device=${main.deviceId}`, runner, undefined, ws)).status).toBe(403);
     expect((await call("GET", `/device/${laptop}/ws?role=client`, runner, undefined, ws)).status).toBe(403);
-    // Again: nothing left to close.
     expect((await setReach(u, user, main.chatId, "isolated")).status).toBe(200);
 
-    // Back to the person's devices: the next sync is whole again.
     expect((await setReach(u, user, main.chatId, "devices")).status).toBe(200);
     expect((await call("GET", `/chat2/${laptopChat}/stats`, runner)).status).toBe(200);
     const pulled = (await (await call("GET", `/registry/org1/rows?since=999999`, runner)).json()) as { full: boolean; rows: WireRow[] };
@@ -310,8 +293,6 @@ describe("switching", () => {
 
   it("a dial admitted before the switch, arriving after it, is refused", async () => {
     const { u, user, main, laptop, runner, host } = await world();
-    // Admitted (devices) and recorded, then isolated before it connects:
-    // the room took the drop first.
     const first = await open(`/device/${laptop}/ws?role=client`, runner);
     first.socket.close();
     expect((await setReach(u, user, main.chatId, "isolated")).status).toBe(200);

@@ -1,6 +1,3 @@
-//! Isolate `DocHost::upload_tool_sidecar`: point it at a one-shot local HTTP
-//! listener and report whether the PUT ever arrives. Diagnosing the
-//! zero-blobs-in-prod mystery (refs stamped, uploads absent, no warns).
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

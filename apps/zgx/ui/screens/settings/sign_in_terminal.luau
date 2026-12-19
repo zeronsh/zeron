@@ -1,12 +1,4 @@
--- An agent's sign-in that asks for typed input (a key pasted, a choice
--- made), in a terminal: the panel's terminal (screens/panel/terminal_api,
--- src/terminal.rs) on the agent's device, its home folder, its sign-in
--- command typed in for you. Settings → Providers opens it from the card's
--- failed sign-in ("Open a terminal"); Done closes the terminal and the card
--- looks again.
---
---   sign_in_terminal.show { id, name, command, device? }
---   sign_in_terminal.Dialog(on_done)   once, beside the page
+-- An agent's sign-in that asks for typed input (a key pasted, a choice made), in a terminal: the panel's terminal (screens/panel/terminal_api, src/terminal.rs) on
 
 local ds = require("@ds")
 local api = require("@app/screens/panel/terminal_api")
@@ -17,7 +9,6 @@ export type Who = { id: string, name: string, command: string, device: string?, 
 
 local open = ui.state("settings_sign_in_terminal_open", false)
 local who = ui.state("settings_sign_in_terminal_who", nil :: Who?)
--- Each opening its own terminal (zgx keeps a session by its key).
 local opened = ui.state("settings_sign_in_terminal_n", 0)
 
 function M.show(w: Who)
@@ -26,11 +17,8 @@ function M.show(w: Who)
 	open:set(true)
 end
 
--- The terminal, opened as the dialog opens: its bridge started, then, once
--- the engine's terminal is claimed, the sign-in typed into it.
 local Terminal = ui.component(function(props: { who: Who, key: string, on_terminal: (id: string?) -> () }): Node
 	local w = props.who
-	-- The bridge's command once there is one; why it couldn't open.
 	local bridge = ui.use_state("")
 	local failed = ui.use_state("")
 	ui.after(0, function()
@@ -77,7 +65,6 @@ local Terminal = ui.component(function(props: { who: Who, key: string, on_termin
 					term:focus()
 				end
 			end)
-			-- (Its rows placed from its own box: `relative`, padded outside it.)
 			return ui.column {
 				w_full = true,
 				grow = 1,
@@ -96,10 +83,7 @@ local Terminal = ui.component(function(props: { who: Who, key: string, on_termin
 	}
 end)
 
--- The dialog, beside the page: `on_done(id)` once it closes (the agent's
--- id), for the card to look again.
 function M.Dialog(on_done: (id: string) -> ()): Node
-	-- The terminal it opened, ended as it closes.
 	local terminal: string? = nil
 	local session: string? = nil
 	local was_open = open:peek()

@@ -1,4 +1,3 @@
-//! Exercise the installed signal consumed by the engine registry and composer.
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
@@ -66,12 +65,10 @@ fn codex_availability_honors_native_override() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("custom.exe");
     std::fs::write(&exe, b"MZ").unwrap();
-    // The npm shim is an equally valid override: it launches through cmd.exe.
     let shim = dir.path().join("codex.cmd");
     std::fs::write(&shim, b"@echo off\r\n").unwrap();
     probe(dir.path(), None, Some(&exe), true);
     probe(dir.path(), None, Some(&shim), true);
-    // Overrides that do not exist do not count as installed.
     probe(
         dir.path(),
         None,
@@ -80,18 +77,13 @@ fn codex_availability_honors_native_override() {
     );
 }
 
-/// npm installs expose `codex.cmd` on PATH (with the native payload buried in
-/// `node_modules`); that shim is exactly what a bare `npm i -g` leaves behind.
 #[test]
 fn codex_availability_finds_npm_cmd_shim() {
     let dir = tempfile::tempdir().unwrap();
     let prefix = dir.path().join("npm-global");
     std::fs::create_dir_all(&prefix).unwrap();
     std::fs::write(prefix.join("codex.cmd"), b"npm shim").unwrap();
-    // Found on PATH…
     probe(&prefix, None, None, true);
-    // …and through the GUI-launch PATH backfill of npm's default global bin
-    // (`%APPDATA%\npm`) when the process itself has a minimal PATH.
     std::fs::create_dir_all(prefix.join("npm")).unwrap();
     std::fs::write(prefix.join("npm").join("codex.cmd"), b"npm shim").unwrap();
     probe_with_extra(dir.path(), None, None, &[("APPDATA", prefix.clone())], true);

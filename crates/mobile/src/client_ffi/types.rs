@@ -1,15 +1,7 @@
-//! FFI records/enums mirroring `zeron-client`'s view models, plus the
-//! conversions both ways. Plain data: Swift/Kotlin get value types.
-//!
-//! Wire-string ids (harness `claude-code`, effort `xhigh`) stay strings so a
-//! newer host's values never fail to cross the boundary.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use zeron_client as zc;
-
-// ── errors ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum CoreError {
@@ -17,17 +9,14 @@ pub enum CoreError {
     NotFound { message: String },
     #[error("invalid argument: {message}")]
     InvalidArgument { message: String },
-    /// The host device could not be reached over the relay.
     #[error("host unavailable: {message}")]
     HostUnavailable { message: String },
     #[error("not supported by the host: {message}")]
     Unsupported { message: String },
-    /// The host answered with an error (bad request, git failure, …).
     #[error("host error: {message}")]
     HostError { message: String },
     #[error("network: {message}")]
     Network { message: String },
-    /// Credentials rejected. Irrecoverable cases also raise `AuthExpired`.
     #[error("auth: {message}")]
     Auth { message: String },
     #[error("storage: {message}")]
@@ -61,25 +50,14 @@ impl From<zc::ClientError> for CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
-// ── config / credentials ──────────────────────────────────────────────────
-
-/// Static per-install configuration.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CoreConfig {
-    /// Edge base URL (`auth_production_edge_url()` for prod).
     pub edge_url: String,
-    /// Writable directory for registry/doc snapshots and caches, scoped by
-    /// the platform to the signed-in identity (sign-out wipes it).
     pub data_dir: String,
-    /// Stable device id (`ios-xxxxxxxx`), stamped on every command/queue row.
     pub device_id: String,
-    /// Human name for presence/attribution ("Wing's iPhone").
     pub device_name: String,
-    /// `ios` / `android`.
     pub platform: String,
     pub app_version: String,
-    /// Run the relay layer (docs/design/relay-mobile.md). Off, this device sends what
-    /// a shipped phone does, and holds its account's chats on stored rows.
     #[uniffi(default = false)]
     pub relay_layer: bool,
 }
@@ -124,20 +102,15 @@ impl From<AuthTokens> for zc::AuthTokens {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum DemoFixture {
-    /// Devices, projects, pinned + sectioned sessions, PRs in every state.
     Standard,
-    /// No projects and no sessions (empty states).
     NoProjects,
-    /// Only this phone — no execution hosts.
     IosOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TranscriptScale {
     Normal,
-    /// 120 synthetic turns.
     Big,
-    /// 600 synthetic turns.
     Huge,
     Turns {
         count: u32,
@@ -146,19 +119,15 @@ pub enum TranscriptScale {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum StreamSpeed {
-    /// Word by word at 30–140ms.
     Realistic,
-    /// ~4ms per word (benchmarks).
     Fast,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DemoOptions {
     pub fixture: DemoFixture,
-    /// Size of the flagship chat's (`chat-veil`) transcript.
     pub transcript_scale: TranscriptScale,
     pub stream_speed: StreamSpeed,
-    /// Repeat the scripted reply 12× (long streaming stress).
     pub long_reply: bool,
 }
 
@@ -185,18 +154,14 @@ impl From<DemoOptions> for zc::DemoOptions {
     }
 }
 
-/// How the client authenticates against the edge.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum Credentials {
-    /// WorkOS session scoped to `org_id`.
     WorkOs {
         user_id: String,
         org_id: String,
         tokens: AuthTokens,
     },
-    /// `AUTH_MODE=dev` edge: the bearer is `userId@orgId`.
     Dev { user_id: String, org_id: String },
-    /// Fully offline dataset with a simulated host.
     Demo { options: DemoOptions },
 }
 
@@ -217,8 +182,6 @@ impl From<Credentials> for zc::Credentials {
         }
     }
 }
-
-// ── auth ──────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AuthUser {
@@ -259,7 +222,6 @@ impl From<zc::auth::AuthOrg> for AuthOrg {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AuthExchange {
     pub user: AuthUser,
-    /// Unscoped pair: refresh with an organization id before use.
     pub tokens: AuthTokens,
 }
 
@@ -286,15 +248,10 @@ impl From<zc::auth::AuthCallback> for AuthCallback {
     }
 }
 
-// ── events / connectivity ─────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ConnectivityState {
-    /// Demo / no edge transports — hide the pill.
     Disabled,
-    /// No network path (graced): sends are saved locally.
     Offline,
-    /// The registry room is down (graced).
     Reconnecting,
     Connected,
 }
@@ -302,11 +259,8 @@ pub enum ConnectivityState {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Connectivity {
     pub state: ConnectivityState,
-    /// Epoch ms of the next scheduled redial (countdown), if any.
     pub retry_at_ms: Option<i64>,
-    /// The failure that started the current outage.
     pub last_failure: Option<String>,
-    /// Open chats whose room is graced-degraded.
     pub degraded_chats: Vec<String>,
 }
 
@@ -326,21 +280,15 @@ impl From<zc::Connectivity> for Connectivity {
     }
 }
 
-/// Coalesced change notification. Pull the new state after receiving one;
-/// delivered on a client thread — hop to the main thread and return fast.
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum ClientEvent {
-    /// `workspace()` advanced.
     WorkspaceChanged {
         revision: u64,
     },
-    /// A session's transcript advanced (the layout engine consumes it in Rust;
-    /// this is informational for the platform).
     SessionChanged {
         chat_id: String,
         revision: u64,
     },
-    /// A session's `composer()` advanced.
     ComposerChanged {
         chat_id: String,
         revision: u64,
@@ -348,11 +296,9 @@ pub enum ClientEvent {
     ConnectivityChanged {
         connectivity: Connectivity,
     },
-    /// The WorkOS pair rotated — persist it now (the old refresh token is spent).
     AuthRefreshed {
         tokens: AuthTokens,
     },
-    /// The session can't be refreshed any more — sign out.
     AuthExpired {
         reason: String,
     },
@@ -381,17 +327,12 @@ impl From<zc::ClientEvent> for ClientEvent {
     }
 }
 
-// ── workspace ─────────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ChatIndicator {
     Working,
     AwaitingInput,
-    /// Its turn ended, and the agent waits on background work that will
-    /// wake it: under way, never "done". Drawn as Working.
     Waiting,
     Errored,
-    /// Finished but not seen yet on any device.
     Completed,
     Idle,
 }
@@ -412,9 +353,7 @@ impl From<zc::ChatIndicator> for ChatIndicator {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SendState {
     Sending,
-    /// Durable, waiting on a degraded path.
     Queued,
-    /// "Not delivered — retry".
     Failed,
 }
 
@@ -468,44 +407,32 @@ impl From<&zc::ChangeRequestSummary> for PullRequest {
 pub struct ProjectRef {
     pub id: String,
     pub name: String,
-    /// Stable palette slot (0..PROJECT_COLOR_COUNT).
     pub color_index: u32,
 }
 
-/// One session row, as every list renders it.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct SessionRow {
     pub id: String,
-    /// Content hash — equal ⇒ nothing to redraw.
     pub revision: u64,
-    /// Display title ("New session" when untitled).
     pub title: String,
     pub has_title: bool,
     pub preview: Option<String>,
-    /// `None` = projectless (host's home folder).
     pub project: Option<ProjectRef>,
     pub device_id: String,
     pub device_name: Option<String>,
     pub device_online: bool,
-    /// Cloud: its own Cloud machine (sessions) or Cloud alone (projects).
     pub is_cloud: bool,
-    /// Wire harness id (`claude-code`).
     pub harness: Option<String>,
     pub harness_label: Option<String>,
     pub model: Option<String>,
     pub model_label: Option<String>,
-    /// Wire effort (`xhigh`).
     pub reasoning: Option<String>,
     pub branch: Option<String>,
     pub cwd: Option<String>,
-    /// Staleness-gated (45s) live status; an in-flight send reads Working.
     pub indicator: ChatIndicator,
-    /// Host-reported status only (no local-send override).
     pub host_indicator: ChatIndicator,
-    /// Run start of the live turn while Working/AwaitingInput.
     pub working_since_ms: Option<i64>,
     pub last_activity_ms: i64,
-    /// `now` / `34m` / `4h` / `2d` at derive time.
     pub time_label: String,
     pub created_at_ms: i64,
     pub unseen: bool,
@@ -513,18 +440,15 @@ pub struct SessionRow {
     pub pinned: bool,
     pub section_id: Option<String>,
     pub pull_request: Option<PullRequest>,
-    /// Oldest unadopted send from this device (open sessions only).
     pub send_state: Option<SendState>,
     pub parent_chat_id: Option<String>,
-    /// 2 = chat2; 1 = legacy (not dialable).
+    pub delegated: bool,
+    pub waiting_on: Vec<String>,
+    pub waiting_since_ms: Option<i64>,
+    pub child_asks: bool,
     pub room_gen: u32,
-    /// Asleep until then (ms; the Activity view's Asleep). `None` when
-    /// awake or woken.
     pub sleep_until_ms: Option<i64>,
-    /// Woke from sleep then (ms) and not seen since.
     pub woke_at_ms: Option<i64>,
-    /// Waiting on a background process its agent said it waits on: the
-    /// person may stop waiting (`CoreClient::stop_waiting`).
     pub waits_on_process: bool,
 }
 
@@ -565,6 +489,10 @@ impl From<&zc::SessionRow> for SessionRow {
             pull_request: r.pull_request.as_ref().map(PullRequest::from),
             send_state: r.send_state.map(Into::into),
             parent_chat_id: r.parent_chat_id.clone(),
+            delegated: r.delegated,
+            waiting_on: r.waiting_on.clone(),
+            waiting_since_ms: r.waiting_since_ms,
+            child_asks: r.child_asks,
             room_gen: r.room_gen,
             sleep_until_ms: r.sleep_until_ms,
             woke_at_ms: r.woke_at_ms,
@@ -582,18 +510,13 @@ pub struct SectionView {
     pub id: String,
     pub name: String,
     pub collapsed: bool,
-    /// Recency order (pinned sessions excluded).
     pub sessions: Vec<SessionRow>,
 }
 
-/// The Threads page — the desktop sidebar order.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FrontPage {
-    /// Shared manual pin order.
     pub pinned: Vec<SessionRow>,
-    /// User sections ("folders"), each in recency order.
     pub sections: Vec<SectionView>,
-    /// Everything else, by recency.
     pub recent: Vec<SessionRow>,
 }
 
@@ -625,20 +548,14 @@ pub struct ProjectView {
     pub device_id: String,
     pub device_name: Option<String>,
     pub device_online: bool,
-    /// Cloud: its own Cloud machine (sessions) or Cloud alone (projects).
     pub is_cloud: bool,
-    /// `owner/name`, when the project has a GitHub repository.
     pub github_repo: Option<String>,
     pub git_detected: bool,
     pub created_at_ms: i64,
-    /// Shared by every checkout of one repository, on any device.
     pub group_key: String,
-    /// The repository group's name, shared like `color_index`.
     pub group_name: String,
-    /// Most urgent indicator among its active sessions.
     pub indicator: ChatIndicator,
     pub unseen_count: u32,
-    /// Active sessions, recency order.
     pub sessions: Vec<SessionRow>,
 }
 
@@ -691,7 +608,6 @@ pub struct DeviceView {
     pub last_seen_ms: Option<i64>,
     pub version: Option<String>,
     pub capabilities: Vec<String>,
-    /// Can run sessions (desktop/server engines — not phones).
     pub is_execution_host: bool,
     pub is_self: bool,
     pub session_count: u32,
@@ -714,19 +630,14 @@ impl From<&zc::DeviceView> for DeviceView {
     }
 }
 
-/// Everything the workspace screens render.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct WorkspaceSnapshot {
     pub revision: u64,
     pub computed_at_ms: i64,
-    /// Pin/section edits allowed (sidebar prefs known).
     pub pins_ready: bool,
-    /// The registry reached this device at least once (or demo).
     pub synced: bool,
     pub front: FrontPage,
-    /// Creation order.
     pub projects: Vec<ProjectView>,
-    /// Active sessions without a project.
     pub projectless: Vec<SessionRow>,
     pub pull_requests: PullRequestGroups,
     pub archived: Vec<SessionRow>,
@@ -762,7 +673,6 @@ pub enum SearchField {
 pub struct SearchHit {
     pub session: SessionRow,
     pub score: u32,
-    /// The strongest field that matched.
     pub field: SearchField,
 }
 
@@ -781,8 +691,6 @@ impl From<&zc::SearchHit> for SearchHit {
     }
 }
 
-// ── chat config / new sessions ────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SandboxLevel {
     ReadOnly,
@@ -790,15 +698,11 @@ pub enum SandboxLevel {
     DangerFullAccess,
 }
 
-/// A chat's run configuration. Ids are wire strings.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct ChatConfig {
-    /// `claude-code`, `codex`, …
     pub harness: String,
     pub model: Option<String>,
-    /// `low` … `ultrathink`.
     pub reasoning: Option<String>,
-    /// Model option id → choice id (`contextWindow` → `1m`).
     pub model_options: HashMap<String, String>,
     pub sandbox: SandboxLevel,
 }
@@ -823,7 +727,7 @@ impl From<&zc::ChatConfig> for ChatConfig {
         Self {
             harness: wire(&c.harness),
             model: c.model.clone(),
-            reasoning: c.reasoning.as_ref().map(wire),
+            reasoning: c.reasoning_wire(),
             model_options: c
                 .model_options
                 .iter()
@@ -845,14 +749,20 @@ impl TryFrom<ChatConfig> for zc::ChatConfig {
     type Error = CoreError;
 
     fn try_from(c: ChatConfig) -> CoreResult<Self> {
+        let raw = c.reasoning.filter(|r| !r.is_empty());
+        let reasoning = raw
+            .as_deref()
+            .and_then(|r| from_wire::<zeron_proto::ReasoningLevel>(r, "reasoning level").ok());
+        let harness = zeron_proto::HarnessId::from_peer_slug(&c.harness).ok_or_else(|| {
+            CoreError::InvalidArgument {
+                message: format!("unknown harness `{}`", c.harness),
+            }
+        })?;
         Ok(zc::ChatConfig {
-            harness: from_wire(&c.harness, "harness")?,
+            harness,
             model: c.model,
-            reasoning: c
-                .reasoning
-                .as_deref()
-                .map(|r| from_wire(r, "reasoning level"))
-                .transpose()?,
+            unrecognized_reasoning: raw.filter(|_| reasoning.is_none()),
+            reasoning,
             model_options: c
                 .model_options
                 .into_iter()
@@ -863,18 +773,26 @@ impl TryFrom<ChatConfig> for zc::ChatConfig {
                 SandboxLevel::WorkspaceWrite => zeron_proto::SandboxLevel::WorkspaceWrite,
                 SandboxLevel::DangerFullAccess => zeron_proto::SandboxLevel::DangerFullAccess,
             },
+            unrecognized_sandbox: None,
             access: Default::default(),
             plan: false,
         })
     }
 }
 
-/// Where a new session runs.
+/// The phone's config record has no access mode, plan flag or raw sandbox value, so a save keeps
+/// the chat's own.
+pub(crate) fn keep_what_the_phone_cannot_edit(next: &mut zc::ChatConfig, current: &zc::ChatConfig) {
+    next.access = current.access;
+    next.plan = current.plan;
+    if next.sandbox == current.sandbox && next.unrecognized_sandbox.is_none() {
+        next.unrecognized_sandbox = current.unrecognized_sandbox.clone();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SessionTarget {
-    /// In a project (host = its device, cwd = its folder or `cwd` override).
     Project { space_id: String },
-    /// No project: the chosen host's home folder.
     Projectless { device_id: String },
 }
 
@@ -882,9 +800,7 @@ pub enum SessionTarget {
 pub struct NewSession {
     pub target: SessionTarget,
     pub config: Option<ChatConfig>,
-    /// Branch stamped from the first frame (picked ref).
     pub branch: Option<String>,
-    /// Checkout override (an existing worktree's path).
     pub cwd: Option<String>,
     pub title: Option<String>,
 }
@@ -908,21 +824,16 @@ impl TryFrom<NewSession> for zc::NewSession {
     }
 }
 
-// ── catalogs / host RPC ───────────────────────────────────────────────────
-
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HarnessInfo {
     pub id: String,
     pub label: String,
     pub supports_steering: Option<bool>,
-    /// `step-boundary` / `turn-boundary`.
     pub steering_mode: Option<String>,
     pub reasoning_levels: Vec<String>,
     pub installed: bool,
     pub enabled: Option<bool>,
-    /// Installed and not disabled on the device.
     pub offered: bool,
-    /// Steers mid-turn (unknown until a live catalog).
     pub mid_turn_steering: Option<bool>,
 }
 
@@ -961,10 +872,8 @@ pub struct ModelInfo {
     pub id: String,
     pub label: String,
     pub description: Option<String>,
-    /// Wire effort values; empty = no effort ladder.
     pub reasoning_levels: Vec<String>,
     pub options: Vec<ModelOption>,
-    /// The picker's default effort for this model.
     pub default_reasoning: Option<String>,
 }
 
@@ -1000,9 +909,7 @@ impl From<zc::catalog::ModelInfo> for ModelInfo {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct RepoRef {
     pub name: String,
-    /// Checked out in the repo's main folder right now.
     pub current: bool,
-    /// Linked worktree this branch is checked out in, if any.
     pub worktree_path: Option<String>,
 }
 
@@ -1058,8 +965,6 @@ impl From<zc::rpc::FolderListing> for FolderListing {
     }
 }
 
-// ── attachments ───────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct AppshotLabel {
     pub app_name: String,
@@ -1068,7 +973,6 @@ pub struct AppshotLabel {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct UserImage {
-    /// Host path (or `pending://` ref) — read via `read_attachment`.
     pub path: String,
     pub name: String,
     pub appshot: Option<AppshotLabel>,
@@ -1076,7 +980,6 @@ pub struct UserImage {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ParsedUserMessage {
-    /// Visible prompt (trailer + Appshot context stripped).
     pub text: String,
     pub images: Vec<UserImage>,
 }
@@ -1101,23 +1004,137 @@ impl From<zc::attachments::ParsedUserMessage> for ParsedUserMessage {
     }
 }
 
-/// A workspace file or folder for `@` mentions.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FileMatch {
     pub path: String,
     pub is_dir: bool,
 }
 
-/// The canonical mention link the host understands (`[name](zeron-file:path)`).
 #[uniffi::export]
 pub fn file_mention_link(path: String, is_dir: bool) -> String {
     zeron_proto::file_mentions::local_file_link(&path, is_dir)
 }
 
-/// Which session notifications this device wants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct PushPrefs {
     pub done: bool,
     pub input: bool,
     pub failed: bool,
+}
+
+#[cfg(test)]
+mod chat_config_tests {
+    use super::*;
+
+    fn phone_config(reasoning: &str) -> ChatConfig {
+        ChatConfig {
+            harness: "codex".into(),
+            model: Some("gpt-6.3-astra".into()),
+            reasoning: Some(reasoning.into()),
+            model_options: HashMap::new(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        }
+    }
+
+    #[test]
+    fn persistent_reaches_the_phone_as_itself() {
+        let core: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "persistent",
+            "sandbox": "workspace-write"
+        }))
+        .unwrap();
+        let phone = ChatConfig::from(&core);
+        assert_eq!(phone.harness, "codex");
+        assert_eq!(phone.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(phone.reasoning.as_deref(), Some("persistent"));
+        let back = zc::ChatConfig::try_from(phone).unwrap();
+        assert_eq!(
+            back.reasoning,
+            Some(zeron_proto::ReasoningLevel::Persistent)
+        );
+    }
+
+    #[test]
+    fn a_level_this_build_does_not_know_shows_and_saves_as_itself() {
+        let core: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "hyperfocus",
+            "sandbox": "workspace-write"
+        }))
+        .unwrap();
+        let phone = ChatConfig::from(&core);
+        assert_eq!(phone.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(phone.reasoning.as_deref(), Some("hyperfocus"));
+
+        let saved = zc::ChatConfig::try_from(phone_config("hyperfocus")).unwrap();
+        assert_eq!(saved.reasoning, None);
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap()["reasoning"],
+            serde_json::json!("hyperfocus")
+        );
+        let known = zc::ChatConfig::try_from(phone_config("xhigh")).unwrap();
+        assert_eq!(known.reasoning, Some(zeron_proto::ReasoningLevel::XHigh));
+        assert_eq!(known.unrecognized_reasoning, None);
+        let empty = zc::ChatConfig::try_from(phone_config("")).unwrap();
+        assert_eq!(
+            (empty.reasoning, empty.unrecognized_reasoning),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_provider_this_build_does_not_know_shows_and_saves_as_itself() {
+        let core: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "nova-code",
+            "model": "nova-2",
+            "reasoning": "high",
+            "sandbox": "network-jail"
+        }))
+        .unwrap();
+        let phone = ChatConfig::from(&core);
+        assert_eq!(phone.harness, "nova-code");
+        assert_eq!(phone.model.as_deref(), Some("nova-2"));
+        assert_eq!(phone.reasoning.as_deref(), Some("high"));
+        let saved = zc::ChatConfig::try_from(phone).unwrap();
+        assert_eq!(saved.harness, core.harness);
+        let mut bad = phone_config("high");
+        bad.harness = "Not A Slug".into();
+        assert!(zc::ChatConfig::try_from(bad).is_err());
+    }
+
+    #[test]
+    fn a_save_from_the_phone_keeps_access_plan_and_a_newer_sandbox() {
+        let current: zc::ChatConfig = serde_json::from_value(serde_json::json!({
+            "harness": "codex",
+            "model": "gpt-6.3-astra",
+            "reasoning": "persistent",
+            "sandbox": "network-jail",
+            "access": "supervised",
+            "plan": true
+        }))
+        .unwrap();
+        let mut phone = ChatConfig::from(&current);
+        phone.model = Some("gpt-6.2-sol".into());
+        phone.reasoning = Some("xhigh".into());
+        let mut next = zc::ChatConfig::try_from(phone).unwrap();
+        keep_what_the_phone_cannot_edit(&mut next, &current);
+        assert_eq!(next.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(next.reasoning, Some(zeron_proto::ReasoningLevel::XHigh));
+        assert_eq!(next.access, zeron_proto::AccessMode::Supervised);
+        assert!(next.plan);
+        assert_eq!(next.sandbox_wire(), "network-jail");
+
+        let mut phone = ChatConfig::from(&current);
+        phone.sandbox = SandboxLevel::WorkspaceWrite;
+        let mut next = zc::ChatConfig::try_from(phone).unwrap();
+        keep_what_the_phone_cannot_edit(&mut next, &current);
+        assert_eq!(
+            next.sandbox_wire(),
+            "workspace-write",
+            "a sandbox the phone picked stands"
+        );
+    }
 }

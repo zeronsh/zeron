@@ -1,11 +1,7 @@
--- The C-like languages: each one a table of rules for the shared lexer
--- (lex.luau), its words written out here and nothing else.
-
 local lex = require("@self/lex")
 
 local set = lex.set
 
--- The usual string kinds.
 local DOUBLE = { open = '"' }
 local SINGLE = { open = "'" }
 local function multi(open: string, interp: string?): { [string]: any }

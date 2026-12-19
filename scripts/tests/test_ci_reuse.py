@@ -1,5 +1,3 @@
-"""scripts/ci/reuse.py and plan.py's reuse: a suite is skipped only when nothing it reads changed."""
-
 import json
 import os
 import pathlib
@@ -22,7 +20,6 @@ def write(root, path, text):
 
 
 class FakeRepo:
-    """A small workspace in a temporary git repository."""
 
     def __init__(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -94,13 +91,13 @@ class FingerprintTests(unittest.TestCase):
     def test_dependency_closure(self):
         ws = reuse.Workspace(self.repo.root)
         self.assertEqual(ws.closure(["za"]), {"crates/a", "crates/b"})
-        self.assertEqual(ws.closure(["app"]), {"apps/app", "crates/c"})  # renamed, target-specific
-        self.assertEqual(ws.closure(["zb"]), {"crates/b"})  # a registry dev-dependency is not a package
+        self.assertEqual(ws.closure(["app"]), {"apps/app", "crates/c"})
+        self.assertEqual(ws.closure(["zb"]), {"crates/b"})
 
     def test_files_named_from_outside_the_package_are_found(self):
         _, extra = self.repo.keys(self.suites)
         self.assertEqual(extra["a"], ["crates/c/assets/icons.json"])
-        self.assertEqual(extra["app"], ["scripts/fixture.txt"])  # not "../.." (names no file)
+        self.assertEqual(extra["app"], ["scripts/fixture.txt"])
 
     def test_a_dependency_change_reruns_its_dependents_only(self):
         self.assertEqual(self.changed_after("crates/b/src/lib.rs", "pub fn b() { }\n"), {"a", "b"})
@@ -125,7 +122,6 @@ class FingerprintTests(unittest.TestCase):
         write(self.repo.root, "Cargo.lock", lock.replace('name = "za"\nversion = "1.0.0"', 'name = "za"\nversion = "1.0.1"'))
         self.repo.commit()
         self.assertEqual(self.repo.keys(self.suites)[0], before)
-        # A dependency's version is a real change.
         write(self.repo.root, "Cargo.lock", lock.replace('version = "1.0.1"\nsource', 'version = "1.0.2"\nsource'))
         self.repo.commit()
         self.assertNotEqual(self.repo.keys(self.suites)[0], before)
@@ -175,7 +171,6 @@ class FingerprintTests(unittest.TestCase):
 
 
 class RealWorkspaceTests(unittest.TestCase):
-    """The zeron workspace itself (skipped where the sources are not checked out)."""
 
     def setUp(self):
         if not (ROOT / "crates" / "engine" / "src").is_dir():
@@ -188,7 +183,6 @@ class RealWorkspaceTests(unittest.TestCase):
         self.assertIn("apps/zeron", ws.closure(reuse.SUITE_PACKAGES["windows"]))
 
     def test_mobile_reads_the_shared_fonts(self):
-        # The fingerprints follow HEAD's tree: only once the fonts are committed at the root.
         if not reuse.exists("assets/fonts", reuse.tree_index(str(ROOT))):
             self.skipTest("assets/fonts not committed")
         _, extra, _ = reuse.suite_keys(["ios"], str(ROOT))
@@ -207,9 +201,9 @@ class LookupTests(unittest.TestCase):
         key = "ci-pass-v1-windows-abc"
         caches = {"actions_caches": [
             {"key": f"{key}-tests", "ref": "refs/heads/main"},
-            {"key": f"{key}-app", "ref": "refs/pull/9/merge"},  # another pull request
+            {"key": f"{key}-app", "ref": "refs/pull/9/merge"},
             {"key": f"{key}-tests", "ref": "refs/pull/7/merge"},
-            {"key": f"{key}0-app", "ref": "refs/heads/main"},  # a longer key with the same prefix
+            {"key": f"{key}0-app", "ref": "refs/heads/main"},
         ]}
         api = lambda path: caches  # noqa: E731
         self.assertEqual(reuse.passed_jobs(api, "o/r", key, {"refs/pull/7/merge", "refs/heads/main"}), {"tests"})
@@ -220,7 +214,7 @@ class ReusePlanTests(unittest.TestCase):
     def test_whole_suites(self):
         suites = {s: s in ("core", "ios") for s in plan.SUITE_JOBS}
         skip = plan.reused_jobs(suites, {"core": {"core-tests"}, "ios": {"ios-core"}})
-        self.assertEqual(skip, {"core": ["core-tests"]})  # iOS: the simulator tests never passed
+        self.assertEqual(skip, {"core": ["core-tests"]})
         running = plan.jobs_to_run(suites, skip)
         self.assertEqual(running["core"], [])
         self.assertEqual([j for j, _ in running["ios"]], ["ios-core", "ios-tests"])
@@ -241,7 +235,6 @@ class ReusePlanTests(unittest.TestCase):
 
 
 class PlanMainTests(unittest.TestCase):
-    """plan.py end to end on a fake repository and API."""
 
     def run_plan(self, event, payload, caches, labels=(), files=None, head_repo="o/r", extra_env=None):
         repo = FakeRepo()
@@ -308,11 +301,10 @@ class PlanMainTests(unittest.TestCase):
         self.assertTrue(json.loads(self.run_plan("pull_request", {"pull_request": {"number": 3}}, own,
                                                  head_repo="someone/r")["suites"])["core"])
         self.assertTrue(json.loads(self.run_plan("pull_request", {"pull_request": {"number": 3}}, own,
-                                                 head_repo=None)["suites"])["core"])  # deleted fork
+                                                 head_repo=None)["suites"])["core"])
         mains = [{"key": key, "ref": "refs/heads/main"}]
         self.assertFalse(json.loads(self.run_plan("pull_request", {"pull_request": {"number": 3}}, mains,
                                                   head_repo="someone/r")["suites"])["core"])
-        # CI_FORK_REUSE=own, once the merge queue is required.
         self.assertFalse(json.loads(self.run_plan("pull_request", {"pull_request": {"number": 3}}, own,
                                                   head_repo="someone/r",
                                                   extra_env={"CI_FORK_REUSE": "own"})["suites"])["core"])
@@ -326,7 +318,6 @@ class PlanMainTests(unittest.TestCase):
     def test_a_build_file_no_fingerprint_covers_disables_reuse(self):
         first = self.run_plan("pull_request", {"pull_request": {"number": 3}}, [])
         caches = [{"key": json.loads(first["keys"])["core"] + "-core-tests", "ref": "refs/pull/3/merge"}]
-        # crates/c is in no selected suite (core reads crates/b, zgx crates/a and b).
         again = self.run_plan("pull_request", {"pull_request": {"number": 3}}, caches,
                               files=[{"filename": "crates/b/src/lib.rs", "patch": "+x"},
                                      {"filename": "crates/c/src/lib.rs", "patch": "+x"}])

@@ -1,4 +1,3 @@
-//! Offline tests for the remote voice protocol against a fake native Codex package.
 use serde_json::json;
 use zeron_engine::{EngineCore, EngineProfile, HarnessRegistry};
 use zeron_proto::HarnessId;
@@ -72,7 +71,6 @@ async fn remote_failed_prepare_after_rotation_preserves_thread_for_retry() {
     };
     let envelope = |p: serde_json::Value| json!({"targetDeviceId":core.device_id,"payload":p});
 
-    // Seed a previous call at the rotation threshold with its native thread.
     let previous = format!("{ORCHESTRATOR_CHAT_PREFIX}previous");
     core.workspace
         .create_chat(
@@ -85,7 +83,6 @@ async fn remote_failed_prepare_after_rotation_preserves_thread_for_retry() {
         .unwrap();
     core.workspace
         .set_chat_harness_session(&previous, "remembered-thread", "", Some(HarnessId::Codex));
-    // The engine's `ROTATE_AFTER`.
     const ROTATE_AFTER: usize = 1000;
     let doc = core.doc_host.open(&previous).unwrap();
     for i in 0..ROTATE_AFTER {
@@ -93,8 +90,6 @@ async fn remote_failed_prepare_after_rotation_preserves_thread_for_retry() {
             .unwrap();
     }
 
-    // An unsupported voice fails after rotation and exercises the real
-    // preparation cleanup, rather than manually deleting the successor.
     let failure = client
         .call(methods::PREPARE_VOICE_V2, envelope(json!(request)))
         .await
@@ -126,7 +121,6 @@ async fn remote_failed_prepare_after_rotation_preserves_thread_for_retry() {
     );
     assert_eq!(doc.doc().read_entries().unwrap().len(), ROTATE_AFTER);
 
-    // A fresh attempt rotates again and resumes the original Codex thread.
     request.attempt_key = wire::AttemptKey::new();
     request.voice = None;
     let prepared: wire::Prepared = client
@@ -333,7 +327,6 @@ async fn remote_cancel_before_prepare_and_owner_drop_preserve_other_calls() {
         .call_as(methods::ENGINE_INFO, json!({}))
         .await
         .unwrap();
-    // The dropped voice stream did not close the connection or another generation.
     request.attempt_key = wire::AttemptKey::new();
     let next: wire::Prepared = client
         .call_as(methods::PREPARE_VOICE_V2, wrap(json!(request)))
@@ -479,7 +472,7 @@ async fn remote_voice_crosses_two_engines_and_owner_drop_releases_host() {
         )
         .await
         .unwrap();
-    assert_eq!(info.device_id, viewer.device_id); // EngineInfo is deliberately local.
+    assert_eq!(info.device_id, viewer.device_id);
     client
         .call(methods::VOICE_CAPABILITIES_V2, wrap(json!({})))
         .await

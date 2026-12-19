@@ -1,10 +1,3 @@
--- The git journey, second page: opening the pull request. Where it goes
--- (the branch into main), a title that starts as the commit's subject, a
--- description, who should look at it, and whether it opens as a draft.
--- Then the request under way, opened, and the one GitHub didn't take. At
--- a side pane's width the two branches stack and the buttons fill the
--- line, the way on first. The pieces are in git_parts.luau.
-
 local ds = require("@ds")
 local git = require("@demos/git_parts")
 
@@ -79,8 +72,6 @@ return {
 				open,
 			}
 		end
-		-- Where it goes: the branch, into its base; side by side, or
-		-- stacked.
 		local function branches(narrow: boolean): Node
 			if narrow then
 				return ui.column {
@@ -110,7 +101,6 @@ return {
 			body = function(narrow: boolean): Node
 				return ui.column {
 					w_full = true,
-					-- (A theme number, read as it is built: max_w takes points.)
 					max_w = if narrow then nil else ui.theme.get("zeron.settings.measure") :: number?,
 					gap = "$space.5",
 					ui.column {

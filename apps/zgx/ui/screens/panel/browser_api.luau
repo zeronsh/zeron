@@ -1,20 +1,4 @@
--- A browser tab's host side, behind one module so tests can stand in for it
--- (ui/panel_fixture.luau): zgx's web page and its view, opening a page in
--- the system's browser, and what an address typed becomes (the shipping
--- app's rules, crates/ui/src/browser/model.rs `normalize_address`).
---
---   api.web(id, options?)       zgx's page for `id` (ui.web): the host keeps it
---                               by id, history and all, across reloads
---   api.view(props)             zgx's web view (ui.webview)
---   api.open_externally(url)    the page in the default browser
---   api.normalize(text)         the address a typed text means, or nil and why
---                               (a message key: `ui.t(why)` says it)
---   api.resolve(text, engine)   the address typed text goes to: `normalize`'s, or a
---                               search on `engine` (`…?q=%s`) for words; nil and why
---                               for a refused address; third, whether it searched
---   api.search_url(words, engine)  the search's address
---   api.allowed(url)            an http(s) address with a host and no credentials
---   api.host_of(url)            its host, for a title with none
+-- A browser tab's host side, behind one module so tests can stand in for it (ui/panel_fixture.luau): zgx's web page and its view, opening a page in the system's b
 
 local M = {}
 
@@ -37,8 +21,6 @@ end
 
 local LOCAL_FILE = "panel.browser_api.local_file"
 
--- A filesystem path or `file:` URL typed as an address (the shipping app's
--- #962: left to a URL parser, `/Users/me/page.html` became a website).
 local function local_file(text: string): boolean
 	local drive = string.match(text, "^%a:[/\\]") ~= nil
 	return (string.sub(text, 1, 1) == "/" and string.sub(text, 1, 2) ~= "//")
@@ -60,8 +42,6 @@ local function loopback(host: string): boolean
 	return host == "::1" or host == "0:0:0:0:0:0:0:1"
 end
 
--- The authority of `rest` (what follows `scheme://`): up to its path, query
--- or fragment; and its host and port.
 local function authority(rest: string): (string, string?, string?)
 	local auth = string.match(rest, "^([^/?#]*)") or ""
 	local host = string.match(auth, "^%[([^%]]+)%]") or string.match(auth, "^([^:]*)")
@@ -80,8 +60,6 @@ function M.normalize(input: string): (string?, string?)
 	if local_file(text) then
 		return nil, LOCAL_FILE
 	end
-	-- A bare host:port looks like a URI scheme to a parser: only a numeric
-	-- port is read that way.
 	local head = string.match(text, "^([^/?#]*)") or text
 	local host_port = string.match(head, ":(%d+)$") ~= nil
 	local explicit = string.find(text, "://", 1, true) ~= nil
@@ -114,12 +92,6 @@ function M.normalize(input: string): (string?, string?)
 	return `{scheme}://{shown_host}{if port then `:{port}` else ""}{path}`, nil
 end
 
--- What typed text should go to: an address (as `normalize` makes it), or a
--- search when it doesn't read as one (words with spaces, a single word with
--- no dot, port or scheme: "react hooks", "zeron"), on `engine` (its address
--- with `%s` where the words go). An address `normalize` refuses for being
--- a file, credentials or another scheme stays refused, as there's no
--- search a path or a `javascript:` should become.
 local KEEP_REFUSED = {
 	[LOCAL_FILE] = true,
 	["panel.browser_api.credentials"] = true,
@@ -152,8 +124,6 @@ local function reads_as_address(text: string): boolean
 		return true
 	end
 	local head = string.match(text, "^([^/?#]*)") or text
-	-- A host with a port, a bracketed IP, a dot inside it, or a loopback
-	-- name.
 	if string.match(head, ":%d+$") or string.sub(head, 1, 1) == "[" or string.match(head, "^[^.]+%.[^.]") then
 		return true
 	end

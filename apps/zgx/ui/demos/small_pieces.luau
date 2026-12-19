@@ -1,6 +1,3 @@
--- The gallery's Section title and Hint page: the small text pieces every
--- surface shares.
-
 local ds = require("@ds")
 
 return {

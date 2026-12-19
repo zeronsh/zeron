@@ -1,8 +1,3 @@
--- Real composer for visual transition checks. All input is fixture-local;
--- the development host's engine/account updates cannot replace this draft.
--- It leaves the build's own settings as it found them: Reduce motion is
--- persisted (`motion_reduce`), so it is only changed by its button here and
--- put back as the preview goes, as is the theme it shows in.
 local ds = require("@ds")
 local motion = require("@ds/motion")
 ds.setup()
@@ -44,7 +39,6 @@ local Preview = ui.component(function(): Node
 			cargo:set(if #cargo:peek() == 0 then { { id = "f", kind = "file", name = "notes.md" } } else {})
 			focus:set(focus:peek() + 1)
 		end },
-		-- (scripts/composer_frames.py clicks these by place: keep the labels.)
 		ds.Button { "Reduce motion", on_click = function() motion.reduce:set(not motion.reduce:peek()) end },
 		ds.Button { "Wrap", on_click = function() set_draft(string.rep("W", 60)) end },
 	},

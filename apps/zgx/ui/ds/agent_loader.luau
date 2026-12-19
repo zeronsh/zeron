@@ -1,52 +1,11 @@
--- NOT WIRED YET (Wing, Nov 8: the old loaders for now). Nothing requires
--- this; the working ring (ds/status `StatusIcon { kind = "working" }`) is
--- still every loader. To wire it (all of it on branch zeron/agent-loaders,
--- with tests/agent_loader.test.luau):
---   - the reply's Working line (ds/working): `{ glyph = "agent", size = 16 }`,
---     the big glyph, filling its square;
---   - running tool rows and a tool group's summary while live (ds/activity):
---     `{ glyph = "subagent", size = 16 }`, the small one at cap height;
---   - subagent and side-chat rows (ds/session_lanes) and the Subagents tray's
---     agent rows (ds/composer_dock): `{ glyph = "subagent", size = 14 }`;
---     the tray's plan step in progress `{ glyph = "agent", size = 14 }`;
---   - export it from ds/init as `AgentLoader`.
--- Cost, measured headless (one loader on an 800x600 window, 120 frames at
--- 60 Hz): no layout or script a frame, one node (its square) repainted 30
--- times a second; the working ring repaints the same way but rests 0.9 s in
--- every 4.8 s (34 of 120 frames against 60).
-
--- Zeron's agent loaders: the tiles of a glyph turn over one after another,
--- from the top left to the bottom right, diagonal by diagonal. Each tile
--- turns up to its lit face almost at once (9% of the cycle), turns back
--- slowly (46%) and rests; the old activity glyph's rhythm, drawn with the
--- mark's tiles (Wing's loaders.luau, its drawing exactly).
---
---   AgentLoader { glyph = "agent", size = 16 }      the main agent at work
---   AgentLoader { glyph = "subagent", size = 14 }   a subagent's or side chat's
---
--- `agent` is the mark (5 × 3 tiles, a 1.05 s cycle), `subagent` its smaller
--- one (3 × 3, 0.75 s), a tool's or a subagent's. `size` is the square it
--- stands in, as the working ring it replaces; the agent's mark fills it, the
--- small one draws its tiles at a row's cap height (`drawn`, its larger side,
--- 9.5 points: a 13-point line's capitals), centred, so it sits in its row as
--- the icons beside it do. `ink` a token (secondary text by
--- default): the lit face shows it at 0.62, the resting one at 0.2, so it
--- reads in light and dark, frosted and opaque.
---
--- Cost: all of it on the GPU, from the time (a shader, as the working
--- ring's), at 30 frames a second; no script or layout a frame, only its own
--- square drawn again, and nothing at all while it can't be seen or motion is
--- reduced (then it rests, every tile on its resting face).
-
 local motion = require("@self/motion")
 
 export type Glyph = "agent" | "subagent"
 export type Props = { glyph: Glyph?, size: number?, drawn: number?, ink: string? }
 
--- The small glyph's larger side, in points: a 13-point line's cap height.
 local SMALL = 9.5
 
-local GAP = 1 / ((1 + math.sqrt(5)) / 2) ^ 4 -- the space between tiles, in tiles: 1/φ⁴
+local GAP = 1 / ((1 + math.sqrt(5)) / 2) ^ 4
 local GLYPHS = {
 	agent = { rows = { "###.#", "##.##", "#.###" }, cycle = 1.05 },
 	subagent = { rows = { "##.", "#.#", ".##" }, cycle = 0.75 },
@@ -54,8 +13,6 @@ local GLYPHS = {
 local LIT, REST = 0.62, 0.2
 local FPS = 30
 
--- A tile's place in its cycle: the diagonal it's on, a little apart from
--- its neighbours (the drawing's own jitter).
 local function hash(r: number, c: number): number
 	local x = math.sin(r * 127.1 + c * 311.7) * 43758.5453
 	return x - math.floor(x)
@@ -65,14 +22,11 @@ local function num(x: number): string
 	return string.format("%.6f", x)
 end
 
--- The glyph's shader: its tiles (centre on a grid of `k`-wide tiles, and
--- phase) written in, so a frame reads nothing but the time and the ink.
 local function shader(name: Glyph): any
 	local g = GLYPHS[name]
 	local rows = g.rows
 	local R, N = #rows, #(rows[1])
 	local D = N - 1 + R - 1
-	-- In tile units: the glyph's width and height, each tile's centre.
 	local w, h = N + (N - 1) * GAP, R + (R - 1) * GAP
 	local tiles: { string } = {}
 	for r = 1, R do
@@ -133,7 +87,6 @@ fn fill(input:FillInput)->vec4<f32> {
 ]], num(LIT), num(REST), num(math.max(w, h)), num(g.cycle), table.concat(tiles, "\n")))
 end
 
--- Made once each, as the app first shows one.
 local shaders: { [Glyph]: any } = {}
 local function shader_of(name: Glyph): any
 	local made = shaders[name]
@@ -144,8 +97,6 @@ local function shader_of(name: Glyph): any
 	return made
 end
 
--- Its loop put where one clock has it (ds/status `in_phase`): every loader
--- of a glyph stands at the same point of its cycle whenever it shows.
 local function in_phase(anim: any, period: number)
 	anim.currentTime = ui.now() % period
 end
@@ -156,20 +107,14 @@ return function(props: Props): Node
 	local drawn = props.drawn or (if name == "subagent" then SMALL else 0)
 	local cycle = GLYPHS[name].cycle
 	local period = cycle * 1000
-	-- It plays only while it can be seen (ds/status's ring, `looping`):
-	-- out of sight it stops, and starts again in step as it shows. (Whether
-	-- it plays, not the loop: a handle held here would keep its element.)
 	local playing = false
 	return ui.div {
 		w = size,
 		h = size,
 		shrink = 0,
 		aria_hidden = true,
-		-- (What a test finds it by: `.agent-loader-agent`, `.agent-loader-subagent`.)
 		class = `agent-loader-{name}`,
 		bg_shader = shader_of(name),
-		-- (A token: its colour follows the theme.)
-		-- (Still when motion is reduced: its tiles at rest, `params[1].x`.)
 		shader_params = { props.ink or "$text.secondary", { if motion.reduced_now() then 1 else 0, drawn, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
 		on_visible = function(visible: boolean, el: Element)
 			if visible then

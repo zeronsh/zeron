@@ -1,11 +1,3 @@
-//! antigravity refuses an account google hasn't cleared for it with a bare
-//! "request failed (code 403): Verify your account to continue." in the reply
-//! — no link, and no hint that the gemini web app on the same account works
-//! because it doesn't ask. google's code assist says why, and where to verify,
-//! in `loadCodeAssist`'s `ineligibleTiers` (`VALIDATION_REQUIRED`, with a
-//! `validationUrl`): so a turn whose reply says so is followed by an error that
-//! does, asked with the token antigravity runs on.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,20 +8,16 @@ use zeron_proto::AgentEvent;
 
 use crate::HarnessError;
 
-/// what antigravity's reply says when google wants the account verified.
 const REFUSAL: &str = "Verify your account to continue";
 
 const LOAD_CODE_ASSIST: &str = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 
-/// why google won't run antigravity on the account, and where it's fixed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ineligible {
     pub reason: String,
     pub url: String,
 }
 
-/// the first tier `loadCodeAssist` names the account ineligible for that a
-/// visit to google fixes (`validationUrl`).
 pub(crate) fn ineligible(reply: &Value) -> Option<Ineligible> {
     reply.get("ineligibleTiers")?.as_array()?.iter().find_map(|tier| {
         let url = tier.get("validationUrl")?.as_str()?.trim();
@@ -47,7 +35,6 @@ pub(crate) fn ineligible(reply: &Value) -> Option<Ineligible> {
     })
 }
 
-/// the error a refused turn gets: google's own reason and its link.
 pub(crate) fn message(ineligible: &Ineligible) -> String {
     format!(
         "Google hasn't cleared this account for Antigravity yet (Gemini on the web doesn't ask): {} \
@@ -57,13 +44,23 @@ pub(crate) fn message(ineligible: &Ineligible) -> String {
     )
 }
 
-/// the access token antigravity runs on, when it keeps it as a file in
-/// `home` (a cloud machine's, a sign-in zeron made): `antigravity-acp/
-/// acp_token.json`'s `token`.
 fn token_in(home: &Path) -> Option<String> {
-    let bytes = std::fs::read(home.join("antigravity-acp").join("acp_token.json")).ok()?;
+    let dir = home.join("antigravity-acp");
+    let valid_token = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty() && *t != "expired")
+            .map(str::to_owned)
+    };
+    if let Ok(bytes) = std::fs::read(dir.join("antigravity-oauth-token"))
+        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(token) = valid_token(doc.pointer("/token/access_token"))
+    {
+        return Some(token);
+    }
+    let bytes = std::fs::read(dir.join("acp_token.json")).ok()?;
     let token = serde_json::from_slice::<Value>(&bytes).ok()?;
-    token.get("token")?.as_str().filter(|t| !t.is_empty()).map(str::to_owned)
+    valid_token(token.get("token")).or_else(|| valid_token(token.get("access_token")))
 }
 
 async fn ask(token: &str) -> Option<Ineligible> {
@@ -81,8 +78,6 @@ async fn ask(token: &str) -> Option<Ineligible> {
     ineligible(&reply)
 }
 
-/// `events`, with an error after any turn whose reply says google wants the
-/// account verified, naming why and where (`home`: antigravity's home).
 pub(crate) fn explain_refusals(
     events: BoxStream<'static, Result<AgentEvent, HarnessError>>,
     home: Option<std::path::PathBuf>,
@@ -96,13 +91,26 @@ pub(crate) fn explain_refusals(
                 let mut out = vec![];
                 match &event {
                     Ok(AgentEvent::TextDelta { text }) => {
-                        // (only enough of the turn to find the refusal in.)
                         if turn_text.len() < 4096 {
                             turn_text.push_str(text);
                         }
                     }
-                    Ok(AgentEvent::Done { .. }) => {
-                        if turn_text.contains(REFUSAL) && !said {
+                    Ok(AgentEvent::Error { message: msg }) => {
+                        if msg.contains(REFUSAL) && !said {
+                            let token = home.as_deref().and_then(token_in);
+                            if let Some(found) = match token {
+                                Some(token) => ask(&token).await,
+                                None => None,
+                            } {
+                                said = true;
+                                out.push(Ok(AgentEvent::Error { message: message(&found) }));
+                            }
+                        }
+                    }
+                    Ok(AgentEvent::Done { error, .. }) => {
+                        let refused = turn_text.contains(REFUSAL)
+                            || error.as_deref().is_some_and(|e| e.contains(REFUSAL));
+                        if refused && !said {
                             let token = home.as_deref().and_then(token_in);
                             if let Some(found) = match token {
                                 Some(token) => ask(&token).await,
@@ -129,8 +137,6 @@ pub(crate) fn explain_refusals(
 mod tests {
     use super::*;
 
-    /// `loadCodeAssist` for an account google wants verified (live reply,
-    /// shortened): the free tier ineligible, with its reason and link.
     #[test]
     fn google_names_why_and_where() {
         let reply = serde_json::json!({
@@ -153,8 +159,6 @@ mod tests {
         assert_eq!(ineligible(&no_link), None, "nothing to send the person to");
     }
 
-    /// a turn without the refusal passes as it came; antigravity keeping its
-    /// token where zeron can't read it (the keychain) adds nothing either.
     #[tokio::test]
     async fn only_a_refused_turn_with_a_readable_token_is_explained() {
         let done = || Ok(AgentEvent::Done { status: zeron_proto::DoneStatus::Completed, result: None, error: None, session_id: None });
@@ -169,7 +173,33 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(token_in(empty.path()), None);
         std::fs::create_dir_all(empty.path().join("antigravity-acp")).unwrap();
-        std::fs::write(empty.path().join("antigravity-acp/acp_token.json"), r#"{"token":"ya29.x","refresh_token":""}"#).unwrap();
-        assert_eq!(token_in(empty.path()).as_deref(), Some("ya29.x"));
+        std::fs::write(
+            empty.path().join("antigravity-acp/acp_token.json"),
+            r#"{"token":"ya29.legacy","refresh_token":""}"#,
+        )
+        .unwrap();
+        assert_eq!(token_in(empty.path()).as_deref(), Some("ya29.legacy"));
+        std::fs::write(
+            empty.path().join("antigravity-acp/acp_token.json"),
+            r#"{"access_token":"ya29.legacy-access","refresh_token":""}"#,
+        )
+        .unwrap();
+        assert_eq!(token_in(empty.path()).as_deref(), Some("ya29.legacy-access"));
+        std::fs::write(
+            empty.path().join("antigravity-acp/antigravity-oauth-token"),
+            r#"{"token":{"access_token":"expired","token_type":"Bearer"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            token_in(empty.path()).as_deref(),
+            Some("ya29.legacy-access"),
+            "expired sentinel must fall back instead of being returned as a token"
+        );
+        std::fs::write(
+            empty.path().join("antigravity-acp/antigravity-oauth-token"),
+            r#"{"token":{"access_token":"ya29.unified","token_type":"Bearer"},"auth_method":"consumer"}"#,
+        )
+        .unwrap();
+        assert_eq!(token_in(empty.path()).as_deref(), Some("ya29.unified"));
     }
 }

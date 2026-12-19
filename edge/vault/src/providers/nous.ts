@@ -1,14 +1,3 @@
-/**
- * Hermes' Nous Portal sign-ins (`nous`): the record Hermes keeps under
- * `providers.nous`, refreshed here from upload on (Nous refresh tokens are
- * single-use: reusing one revokes the whole session, so the vault must be
- * the only refresher).
- *
- * Refresh: `POST {portal_base_url}/api/oauth/token` (form:
- * `grant_type=refresh_token`, `client_id`), the refresh token in the
- * `x-nous-refresh-token` header (hermes_cli/auth_nous.py). The portal is
- * pinned to an `https` `nousresearch.com` host.
- */
 import { decodeJwtPayload } from "../jwt";
 import { expiryOf, httpsUrlOn, postTokenForm, refreshDueAhead } from "./oauth";
 import { HOUR_MS, isObject, nonEmptyString, type ParseResult, type ProviderAdapter, type RefreshContext, type RefreshOutcome } from "./types";
@@ -17,7 +6,6 @@ export const NOUS_PORTAL = "https://portal.nousresearch.com";
 export const NOUS_CLIENT_ID = "hermes-cli";
 const NOUS_DOMAINS = ["nousresearch.com"] as const;
 const REFRESH_AHEAD_MS = 2 * HOUR_MS;
-/** The record's fields a machine writes back beside the tokens. */
 const KEPT = ["portal_base_url", "inference_base_url", "client_id", "scope", "token_type"] as const;
 
 export interface NousSecret {

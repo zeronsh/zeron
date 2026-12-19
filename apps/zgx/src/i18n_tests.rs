@@ -1,11 +1,3 @@
-//! Zeron's words (ui/locales) stay whole: every key a script names with a
-//! literal `ui.t("…")` (or the design system's `locale.t`/`locale.s`) is in English (the source) and in every translation,
-//! each translation names the same arguments as its English (`{n}`, a
-//! plural's `n`), and every message parses. `zgx lint` checks the same for
-//! one locale at a time as it lints; this holds them all at once, without
-//! the zgx CLI. tools/i18n.py `check` says the same, and which keys are
-//! still English.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -13,7 +5,6 @@ fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
-/// A locale file's messages by their dotted keys.
 fn catalog(name: &str) -> BTreeMap<String, String> {
     let path = ui().join("locales").join(name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -37,8 +28,6 @@ fn catalog(name: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// The locales beside English (a pseudo-locale made for a layout check,
-/// en-XA, is left out: it's made from English, not kept).
 fn translations() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(ui().join("locales"))
         .unwrap()
@@ -49,9 +38,6 @@ fn translations() -> Vec<String> {
     names
 }
 
-/// The arguments a message names (`{name}`, `{n, plural, …}`), through its
-/// plural and select branches; an error where it doesn't parse. ICU's
-/// quoting: `'{'` is a literal brace, `''` an apostrophe.
 fn arguments(message: &str) -> Result<BTreeSet<String>, String> {
     let chars: Vec<char> = message.chars().collect();
     let mut names = BTreeSet::new();
@@ -99,7 +85,7 @@ fn word(c: &[char], i: &mut usize) -> String {
 }
 
 fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(), String> {
-    *i += 1; // {
+    *i += 1;
     let name = word(c, i);
     if name.is_empty() {
         return Err(format!("an argument without a name at {i}"));
@@ -130,7 +116,7 @@ fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(
             }
             *i += 1;
             text(c, i, 1, names)?;
-            *i += 1; // }
+            *i += 1;
             branches += 1;
         }
         if branches == 0 || c.get(*i) != Some(&'}') {
@@ -139,7 +125,6 @@ fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(
         *i += 1;
         return Ok(());
     }
-    // number, date: their style, up to the brace.
     while *i < c.len() && c[*i] != '}' {
         *i += 1;
     }
@@ -150,7 +135,6 @@ fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(
     Ok(())
 }
 
-/// Each literal `ui.t("key"` in the scripts (not in comments), with where.
 fn keys_named() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     fn walk(dir: &Path, out: &mut BTreeMap<String, String>) {
@@ -161,8 +145,6 @@ fn keys_named() -> BTreeMap<String, String> {
                 if name != ".zgx" && name != "locales" {
                     walk(&path, out);
                 }
-            // (The Files demo's snapshot is data: other files' text, `ui.t`
-            // calls in it included, embedded as strings.)
             } else if name.ends_with(".luau") && name != "files_snapshot.luau" {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 for (n, line) in text.lines().enumerate() {
@@ -170,8 +152,6 @@ fn keys_named() -> BTreeMap<String, String> {
                         Some(at) => &line[..at],
                         None => line,
                     };
-                    // `ui.t(` in screens, `locale.t(` / `locale.s(` in the
-                    // design system (ds/locale.luau).
                     let mut rest = code;
                     while let Some((at, len)) = ["ui.t(", "locale.t(", "locale.s("]
                         .iter()
@@ -263,4 +243,154 @@ fn the_argument_reader_knows_icu() {
     assert_eq!(names("Don't use '{'braces'}'"), Vec::<String>::new());
     assert!(arguments("{n, plural, one {# file}").is_err());
     assert!(arguments("oops }").is_err());
+}
+
+#[test]
+fn no_this_mac_remains_in_locale_catalogs() {
+    let mut dirs = vec![ui().join("locales")];
+    let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins-builtin");
+    if let Ok(entries) = std::fs::read_dir(&builtin) {
+        for entry in entries.flatten() {
+            let locales = entry.path().join("locales");
+            if locales.is_dir() {
+                dirs.push(locales);
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    for dir in dirs {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".json") || name.starts_with("en-XA") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            fn walk(prefix: &str, v: &serde_json::Value, path: &Path, bad: &mut Vec<String>) {
+                match v {
+                    serde_json::Value::Object(map) => {
+                        for (k, v) in map {
+                            let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                            walk(&key, v, path, bad);
+                        }
+                    }
+                    serde_json::Value::String(s) => {
+                        let lower = s.to_ascii_lowercase();
+                        if lower.contains("this mac") || s.contains("这台 Mac") || s.contains("此 Mac") {
+                            bad.push(format!("{}: {prefix} = {s:?}", path.display()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk("", &json, &path, &mut bad);
+        }
+    }
+    assert!(bad.is_empty(), "Mac-only device wording left in locales:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn file_manager_labels_follow_the_host_platform() {
+    use zgx_script::{ScriptHost, testing::TestApp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("probe.luau");
+    std::fs::write(
+        &script,
+        r#"
+local locale = require("@ds/locale")
+local Links = require("@ds/links")
+
+local p = locale.platform()
+local file_entries = Links.file { reveal = function() end }
+local link_reveal = if #file_entries > 0 then file_entries[1].label else ""
+return ui.column {
+	ui.text { "tree=" .. locale.s("ds.file_tree.reveal", { platform = p }) },
+	ui.text { "viewer=" .. locale.s("ds.file_viewer.reveal", { platform = p }) },
+	ui.text { "links=" .. link_reveal },
+	ui.text { "lightbox=" .. locale.s("ds.lightbox.show_in_finder", { platform = p }) },
+	ui.text { "reply=" .. locale.s("ds.reply_picture.show_in_finder", { platform = p }) },
+	ui.text { "failed=" .. locale.s("ds.lightbox.reveal_failed", { platform = p }) },
+	ui.text { "projects=" .. locale.s("settings.projects.show", { platform = p }) },
+	ui.text { "download=" .. locale.s("panel.browser.download.show", { platform = p }) },
+	ui.text { "workspace=" .. locale.s("files.workspace.not_revealed", { name = "a.txt", platform = p }) },
+}
+"#,
+    )
+    .unwrap();
+
+    let entry = ui().join("app.luau");
+    for (platform, expected) in [("macos", "Finder"), ("linux", "File Manager"), ("windows", "Explorer")] {
+        let script_path = script.clone();
+        let entry_path = entry.clone();
+        let mut app = TestApp::new(move |runtime| {
+            let host = crate::plugins::lend_design_system(ScriptHost::new(runtime, script_path), &entry_path);
+            host.shared("platform", platform);
+            host
+        });
+        app.frames(5);
+        assert_eq!(app.error(), None, "probe script failed on {platform}");
+        let tree = app.tree();
+        for want in [
+            format!("tree=Reveal in {expected}"),
+            format!("viewer=Reveal in {expected}"),
+            format!("links=Reveal in {expected}"),
+            format!("lightbox=Show in {expected}"),
+            format!("reply=Show in {expected}"),
+            format!("failed=Couldn't show it in {expected}"),
+            format!("projects=Show in {expected}"),
+            format!("download=Show in {expected}"),
+            format!("workspace=a.txt couldn't be shown in {expected}"),
+        ] {
+            assert!(
+                tree.contains(&want),
+                "platform {platform}: expected {want:?} in rendered text:\n{tree}"
+            );
+        }
+    }
+}
+
+#[test]
+fn plugins_read_host_platform_for_file_manager_labels() {
+    use zgx_script::{Capability, Plugin, ScriptHost, testing::TestApp};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app_script = dir.path().join("app.luau");
+    std::fs::write(&app_script, "return ui.column { ui.text { id = \"slot\", \"host\" } }\n").unwrap();
+    let plugin_script = dir.path().join("plugin.luau");
+    std::fs::write(
+        &plugin_script,
+        r##"
+local Links = require("@ds/links")
+local entries = Links.file { reveal = function() end }
+local label = if #entries > 0 then entries[1].label else ""
+ui.contribute {
+	target = "#slot",
+	after = ui.text { "plugin=" .. label },
+}
+"##,
+    )
+    .unwrap();
+
+    let entry = ui().join("app.luau");
+    let mut app = TestApp::new(move |runtime| {
+        let host = crate::plugins::lend_design_system(ScriptHost::new(runtime, app_script), &entry);
+        crate::plugins::expose_surface(&host);
+        host.shared("platform", "linux");
+        let plugin = Plugin {
+            name: "probe-plugin".into(),
+            entry: plugin_script,
+            grants: vec![Capability::Named(crate::plugins::grants::UI_ADD.into())],
+        };
+        host.set_plugins(vec![plugin]);
+        host
+    });
+    app.frames(5);
+    assert_eq!(app.error(), None, "plugin host failed");
+    let tree = app.tree();
+    assert!(
+        tree.contains("plugin=Reveal in File Manager"),
+        "expected plugin to render Linux file manager label:\n{tree}"
+    );
 }

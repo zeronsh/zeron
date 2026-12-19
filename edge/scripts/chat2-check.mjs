@@ -1,7 +1,3 @@
-// chat2 wire-level E2E against a deployed worker (AUTH_MODE=dev).
-// Speaks the binary frame protocol from edge/src/chat-frames.ts and drives
-// every route + guard in edge/src/chat-room.ts per docs/chat2-sync.md B.
-// Usage: node chat2-e2e.mjs <baseUrl>
 import { randomUUID, randomBytes } from "node:crypto";
 
 const base = process.argv[2];
@@ -11,7 +7,6 @@ const userA = "e2e-user-a";
 const userB = "e2e-user-b";
 const chat = `e2e-${randomUUID().slice(0, 13)}`;
 
-// ── frame codec (mirror of chat-frames.ts) ──────────────────────────────────
 const FRAME = { hello: 0x01, state: 0x02, rowsReq: 0x03, row: 0x04, rowsDone: 0x05, push: 0x06, ack: 0x07, presence: 0x08, probe: 0x09, probeOk: 0x0a, error: 0x0b };
 const NAME = Object.fromEntries(Object.entries(FRAME).map(([k, v]) => [v, k]));
 const enc = (type, header, payload = new Uint8Array(0)) => {
@@ -29,7 +24,6 @@ const dec = (bytes) => {
   return { type: b[0], header: JSON.parse(new TextDecoder().decode(b.subarray(5, 5 + len))), payload: b.subarray(5 + len) };
 };
 
-// ── tiny WS client with a frame inbox ───────────────────────────────────────
 class Client {
   constructor(device, user) { this.device = device; this.user = user; this.inbox = []; this.waiters = []; this.closed = null; }
   async connect() {
@@ -85,7 +79,6 @@ class Client {
 const http = (path, { method = "GET", user = userA, headers = {}, body } = {}) =>
   fetch(`${base}${path}`, { method, headers: { authorization: `Bearer ${user}`, ...headers }, body });
 
-// ── assertions ──────────────────────────────────────────────────────────────
 let pass = 0, fail = 0;
 const results = [];
 const check = (name, cond, detail = "") => {
@@ -94,8 +87,6 @@ const check = (name, cond, detail = "") => {
 };
 const eqBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-// ════════════════════════════════════════════════════════════════════════════
-// 1. Worker gates
 {
   const h = await (await fetch(`${base}/health`)).json();
   check("health: dev auth mode", h.ok === true && h.auth === "dev");
@@ -109,7 +100,6 @@ const eqBytes = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
   check("wrong method → 404", badMethod.status === 404, `got ${badMethod.status}`);
 }
 
-// 2. Basic protocol on device A
 const devA = new Client("devA", userA);
 await devA.connect();
 {
@@ -136,7 +126,6 @@ for (let i = 0; i < rows.length; i++) {
   check("backfill: 3 rows, ordered, bytes intact", seen.length === 3 && seen.every((f, i) => f.header.seq === i + 1 && f.header.device === "devA" && eqBytes(f.payload, rows[i])), `got ${seen.length} rows`);
 }
 
-// 3. Pre-hello + malformed-frame handling on a fresh socket
 {
   const pre = new Client("devPre", userA);
   await pre.connect();
@@ -154,7 +143,6 @@ for (let i = 0; i < rows.length; i++) {
   check("text message → close 1003", closed.code === 1003, `got ${closed.code}`);
 }
 
-// 4. Second device: backfill, live relay, excludeOwn, presence
 const devB = new Client("devB", userA);
 await devB.connect();
 {
@@ -170,7 +158,7 @@ await devB.connect();
   const [, toA] = await Promise.all([devB.next(FRAME.ack), devA.next(FRAME.row)]);
   check("relay works both directions", toA.header.seq === 5 && toA.header.device === "devB");
 
-  const devA2 = new Client("devA", userA); // reconnect path
+  const devA2 = new Client("devA", userA);
   await devA2.connect();
   await devA2.hello(4);
   devA2.send(FRAME.rowsReq, { after: 0, excludeOwn: true });
@@ -185,7 +173,6 @@ await devB.connect();
   check("presence relayed with payload", seen.header.device === "devA" && eqBytes(seen.payload, beat));
 }
 
-// 5. Ownership
 {
   const asB = await http(`/chat2/${chat}/stats`, { user: userB });
   check("other user stats → 403", asB.status === 403, `got ${asB.status}`);
@@ -196,7 +183,6 @@ await devB.connect();
   check("other user checkpoint POST → 403", cpB.status === 403, `got ${cpB.status}`);
 }
 
-// 6. Checkpoint lifecycle
 const frontier = new Uint8Array(randomBytes(32));
 const ckpt = new Uint8Array(randomBytes(300 * 1024));
 {
@@ -233,7 +219,6 @@ const ckpt = new Uint8Array(randomBytes(300 * 1024));
   check("seq continues past checkpoint floor", ack.header.seq === 6, JSON.stringify(ack.header));
 }
 
-// 7. Sidecars
 {
   const tail = JSON.stringify({ entries: [{ id: 1, text: "hello tail" }] });
   const put = await http(`/chat2/${chat}/tail`, { method: "PUT", headers: { "content-type": "application/json" }, body: tail });
@@ -248,7 +233,6 @@ const ckpt = new Uint8Array(randomBytes(300 * 1024));
   check("oversized sidecar → 413", big.status === 413, `got ${big.status}`);
 }
 
-// 8. Caps + quota
 {
   devA.send(FRAME.push, { batchId: "batch-too-big" }, new Uint8Array(1024 * 1024 + 1));
   const err = await devA.next(FRAME.error);
@@ -283,7 +267,6 @@ const ckpt = new Uint8Array(randomBytes(300 * 1024));
   check("stats: presence + sockets present", typeof stats.connectedSockets === "number" && typeof stats.presence === "object");
 }
 
-// 9. Blob sidecar routes (workstream A)
 {
   const text = "full tool output — line one\nline two, much longer than the 160-char summary would allow…";
   const put = await http(`/blob/${chat}/part-01`, { method: "PUT", headers: { "content-type": "text/plain; charset=utf-8" }, body: text });
@@ -298,8 +281,6 @@ const ckpt = new Uint8Array(randomBytes(300 * 1024));
   check("blob > 1MB → 413", tooBig.status === 413, `got ${tooBig.status}`);
   const diffKey = await http(`/blob/${chat}/part-01.diff`, { method: "PUT", body: "diff body" });
   check("'.diff'-suffixed part key accepted", diffKey.status === 200);
-  // '#'-bearing part ids travel percent-encoded (the doc_host fix): two ids
-  // that used to silently collide on the truncated key must stay distinct.
   const hash1 = await http(`/blob/${chat}/${encodeURIComponent("m1#c1")}`, { method: "PUT", body: "payload of m1#c1" });
   const hash2 = await http(`/blob/${chat}/${encodeURIComponent("m1#c2")}`, { method: "PUT", body: "payload of m1#c2" });
   check("encoded '#' part ids accepted", hash1.status === 200 && hash2.status === 200, `${hash1.status}/${hash2.status}`);
@@ -312,7 +293,6 @@ const ckpt = new Uint8Array(randomBytes(300 * 1024));
   check("malformed %-escape → 400", badEscape.status === 400, `got ${badEscape.status}`);
 }
 
-// 10. Reset (operator wipe)
 {
   const res = await http(`/chat2/${chat}/reset`, { method: "POST" });
   check("reset → ok", res.status === 200);

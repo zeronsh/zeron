@@ -1,7 +1,3 @@
-//! Diagnostic & regression tests for streaming veil replay bugs:
-//! when a markdown block finishes (or a later block streams in), neither the
-//! finished block nor any previous block should replay its fade-in veil.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -40,7 +36,6 @@ fn pieces(app: &mut TestApp, words: &str) -> Vec<(String, Color)> {
     pieces_under(app, node)
 }
 
-/// Minimum alpha across non-empty runs whose text overlaps `needle` (or all non-empty runs if `needle` is empty).
 fn min_alpha(runs: &[(String, Color)], needle: &str) -> u8 {
     runs.iter()
         .filter(|(t, _)| !t.trim().is_empty() && (needle.is_empty() || t.contains(needle) || needle.contains(t.as_str())))
@@ -209,7 +204,6 @@ fn probe_09_html_and_link_def_mid_stream() {
     let p1_before = pieces(&mut app, "Alpha paragraph");
     let p2_before = pieces(&mut app, "Beta paragraph");
 
-    // Link definition triggers whole = true / cut = 0 in math_source.
     push_draft(&mut app, "Alpha paragraph settled.\n\nBeta paragraph settled.\n\nGamma paragraph.\n\n[ref]: https://example.com\n\nDelta.");
     let p1_after = pieces(&mut app, "Alpha paragraph");
     let p2_after = pieces(&mut app, "Beta paragraph");
@@ -271,7 +265,6 @@ fn probe_11_paragraph_interrupted_by_fence_or_list() {
     let p1_before = pieces(&mut app, "Paragraph one");
     let p2_before = pieces(&mut app, "Paragraph two");
 
-    // Fence interrupts p2 without blank line -> splits into p2 + code block.
     push_draft(&mut app, "Paragraph one settled.\n\nParagraph two has code right after:\n```rust\nlet a = 1;\n```");
     let p1_after = pieces(&mut app, "Paragraph one");
     let p2_after = pieces(&mut app, "Paragraph two");
@@ -312,7 +305,6 @@ fn probe_13_table_cell_with_file_link_when_row2_arrives() {
 #[test]
 fn probe_14_pending_link_in_list_and_paragraph() {
     let mut app = setup_streaming_reply();
-    // Pending link in item 1 (zgx:pending-link) while item 1 is still streaming, then closes and item 2 arrives.
     push_draft(&mut app, "- Open [the docs](https://example.com/guide");
     settle(&mut app);
     let i1_before = pieces(&mut app, "Open ");
@@ -321,7 +313,6 @@ fn probe_14_pending_link_in_list_and_paragraph() {
     let i1_after = pieces(&mut app, "Open ");
     check_no_replay("list item 1 pending link closing + item 2", &i1_before, &i1_after, "Open");
 
-    // Also test a bare bracket "[INFO" -> "[INFO] server started" in a paragraph followed by p2
     let mut app2 = setup_streaming_reply();
     push_draft(&mut app2, "Log prefix [INFO");
     settle(&mut app2);
@@ -353,7 +344,6 @@ fn probe_16_heading_with_file_link_then_paragraph() {
     settle(&mut app);
     let h_before = pieces(&mut app, "Changes in");
 
-    // Finish heading with punctuation and start the next paragraph in the same chunk.
     push_draft(&mut app, "## Changes in [chat.rs](apps/zgx/src/chat.rs)!\n\nHere is what changed.");
     let h_after = pieces(&mut app, "Changes in");
     check_no_replay("heading with file link when paragraph arrives", &h_before, &h_after, "Changes in");
@@ -374,9 +364,6 @@ fn probe_17_unclosed_marker_after_2_pow_3() {
 #[test]
 fn probe_18_boost_drop_backwards_alpha() {
     let mut app = setup_streaming_reply();
-    // Push 6 chunks rapidly (~25ms apart) so #going reaches 6 (boost = 1 + 0.3*(6-2) = 2.2).
-    // Chunk 1 has ema ~160ms => ms ~300-400ms, at boost=2.2 it completes in ~180ms wall time.
-    // Wait until chunks 1..4 are past ms/boost (~180ms), then push chunk 7 while #going drops.
     let mut text = String::from("Alpha ");
     push_draft(&mut app, &text);
     for word in ["bravo ", "charlie ", "delta ", "echo ", "foxtrot "] {
@@ -384,8 +371,6 @@ fn probe_18_boost_drop_backwards_alpha() {
         text.push_str(word);
         push_draft(&mut app, &text);
     }
-    // Wait ~190ms: chunk 1 (started at t=0, ms~400, boost=2.2 => p = 190*2.2/400 > 1.0) is now 255!
-    // Wait until chunk 1 reaches 255 while still within ms (400ms) of start.
     let mut chunk1_peak: u8 = 0;
     for _ in 0..20 {
         app.frames(1);
@@ -397,8 +382,6 @@ fn probe_18_boost_drop_backwards_alpha() {
         }
         std::thread::sleep(Duration::from_millis(12));
     }
-    // Now wait a bit more so earlier chunks expire if left <= 0, OR push one more chunk while
-    // fewer chunks remain going: check that Alpha NEVER drops below its peak!
     let mut min_after = chunk1_peak;
     for i in 0..15 {
         if i == 3 {
@@ -466,15 +449,11 @@ fn probe_20_table_inside_quote_with_sibling_paragraphs() {
 
 #[test]
 fn probe_21_paragraph_with_file_link_in_block1_then_block2_streams_and_catalog_changes() {
-    // When a reply has settled paragraph 1 (with file link) and streaming paragraph 2,
-    // a later rebuild of block 1's ui.presence (e.g. skill catalog load) must not replay block 1.
     let mut app = setup_streaming_reply();
     push_draft(&mut app, "First [chat.rs](apps/zgx/src/chat.rs) paragraph.\n\nSecond plain paragraph.");
     settle(&mut app);
     let p1_before = pieces(&mut app, "First ");
 
-    // Trigger a third paragraph so v.block moves to 3, and simultaneously modify paragraph 1's link chip resolution if possible,
-    // or rebuild run 1 with paragraph 1 + 2 + 3 (e.g. via link def reset).
     push_draft(&mut app, "First [chat.rs](apps/zgx/src/chat.rs) paragraph.\n\nSecond plain paragraph.\n\n[ref]: https://example.com\n\nThird paragraph.");
     let p1_after = pieces(&mut app, "First ");
     check_no_replay("p1 with file link when whole reparse happens at block 3", &p1_before, &p1_after, "First");

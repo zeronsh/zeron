@@ -1,15 +1,3 @@
-//! Devin's ACP session starts with a bundled catalog and refreshes it later.
-//! `models list` waits for the account catalog before writing JSON, so use it
-//! instead of racing `session/new` against `config_option_update` notifications.
-//!
-//! Since CLI 3000.11 the catalog's variant ids (`swe-2-medium`, …) are not
-//! what the ACP session selects: it advertises ONE id per group of variants
-//! and exposes effort as the `thought_level` option and fast mode as `speed`
-//! (verified against 3000.11.3). The picker therefore lists one model per
-//! group — a family plus any non-effort qualifier such as "1M" — with the
-//! group's effort levels and a Fast option; a run selects whichever member the
-//! session advertises and then sets effort and speed.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -24,9 +12,6 @@ use crate::HarnessError;
 use crate::jsonrpc::{Incoming, RpcClient};
 use crate::process::{Command, Stdio};
 
-/// A freshly discovered variant may also arrive after `session/new` in the
-/// process that runs the prompt. Wait for that exact id; the generic ACP
-/// family fallback could otherwise silently select a different GPT model.
 pub(super) async fn wait_for_model(
     client: &RpcClient,
     incoming: &mut tokio::sync::mpsc::Receiver<Incoming>,
@@ -77,28 +62,19 @@ pub(super) async fn wait_for_model(
         })?
 }
 
-/// The requested model resolved against the catalog.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Selection {
-    /// Every variant id of the requested model's group; the session
-    /// advertises exactly one of them.
     pub members: Vec<String>,
-    /// Effort and fast mode baked into the requested id itself (an id saved
-    /// before effort moved to its own option, e.g. `swe-2-medium`).
     pub effort: Option<ReasoningLevel>,
     pub fast: bool,
 }
 
-/// A picker model's variants, plus the (lead, sidekick) choice ids when the
-/// group is a Fusion pair.
 #[derive(Debug, Clone, PartialEq)]
 struct Group {
     members: Vec<Member>,
     pair: Option<(String, String)>,
 }
 
-/// The single picker entry standing for every Fusion pair; `lead` and
-/// `sidekick` model options pick the pair.
 pub(super) const FUSION: &str = "fusion";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,8 +86,6 @@ struct Member {
 
 #[derive(Default)]
 pub(super) struct Catalog {
-    // Only overlapping callers share a result. A later picker open always
-    // probes again, including after errors, login changes, or model rollouts.
     latest: Mutex<Option<(Instant, Vec<Model>, Vec<Group>)>>,
 }
 
@@ -149,8 +123,6 @@ impl Catalog {
             Ok::<_, std::io::Error>(status)
         })
         .await;
-        // In particular, timeout must reap the probe before its registry
-        // execution lease can be released to an installer.
         crate::shutdown_child(&mut child, Duration::from_millis(250)).await;
         let status = result
             .map_err(|_| HarnessError::Protocol("Devin model discovery timed out".into()))??;
@@ -166,10 +138,6 @@ impl Catalog {
         Ok(models)
     }
 
-    /// Resolve `model` to its group, refreshing the catalog when this
-    /// process has none yet. `None` when the catalog does not know the id —
-    /// or, for [`FUSION`], when it offers no pair for the chosen lead and
-    /// sidekick (`options`, falling back to the catalog's first pair).
     pub(super) async fn selection(
         &self,
         exe: &Path,
@@ -233,12 +201,6 @@ struct Variant {
     cost_summary: Option<String>,
 }
 
-/// Split a variant label into (qualifier, effort, fast) relative to its
-/// family label: "GPT-6 Sol No Thinking Fast" → ("", Minimal, true),
-/// "GLM-5.2 Max 1M" → ("1M", Max, false). A Fusion pair
-/// "(Claude Opus 5.5 High Fast + SWE-2 Medium)" → ("(Claude Opus 5.5 + SWE-2
-/// Medium)", High, true): the ACP session selects one id per primary model
-/// and sidekick, and the effort it exposes is the primary's.
 fn parse_variant(family: &str, label: &str) -> (String, Option<ReasoningLevel>, bool) {
     let rest = label
         .strip_prefix(family)
@@ -266,7 +228,6 @@ fn parse_variant(family: &str, label: &str) -> (String, Option<ReasoningLevel>, 
 
 fn effort_word(word: &str, next: Option<&&str>) -> Option<(ReasoningLevel, bool)> {
     Some(match word {
-        // "No Thinking" is Devin's `none`; Zeron's lowest level stands in.
         "No" if next == Some(&"Thinking") => (ReasoningLevel::Minimal, true),
         "None" | "Minimal" => (ReasoningLevel::Minimal, false),
         "Low" => (ReasoningLevel::Low, false),
@@ -278,8 +239,6 @@ fn effort_word(word: &str, next: Option<&&str>) -> Option<(ReasoningLevel, bool)
     })
 }
 
-/// "High Thinking Fast 1M" → ("1M", High, true): the words that are not
-/// effort or speed, joined.
 fn split_effort(text: &str) -> (String, Option<ReasoningLevel>, bool) {
     let mut effort = None;
     let mut fast = false;
@@ -300,8 +259,6 @@ fn split_effort(text: &str) -> (String, Option<ReasoningLevel>, bool) {
     (rest.join(" "), effort, fast)
 }
 
-/// A Fusion sidekick's effort is part of its identity ("SWE-2 Medium" and
-/// "SWE-2 High" are different ids); only its speed is dropped.
 fn split_effort_keep_level(text: &str) -> (String, Option<ReasoningLevel>, bool) {
     let words: Vec<&str> = text.split_whitespace().collect();
     let fast = words.last() == Some(&"Fast");
@@ -360,7 +317,6 @@ fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Model>, Vec<Group>), HarnessError>
         .map_err(|error| HarnessError::Protocol(format!("invalid Devin model catalog: {error}")))?;
     let mut models: Vec<Model> = Vec::new();
     let mut groups: Vec<Group> = Vec::new();
-    // Fusion: every pair folds into one picker model (see [`FUSION`]).
     let mut leads: Vec<(String, String)> = Vec::new();
     let mut sidekicks: Vec<(String, String)> = Vec::new();
     let mut fusion_levels: Vec<ReasoningLevel> = Vec::new();
@@ -368,7 +324,6 @@ fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Model>, Vec<Group>), HarnessError>
     let mut fusion_label = None;
     let mut fusion_description = None;
     for family in catalog.families {
-        // (qualifier, label, description, members) in catalog order.
         let mut family_groups: Vec<(String, String, Option<String>, Vec<Member>)> = Vec::new();
         for variant in family.variants {
             if variant.model_uid.trim().is_empty() || variant.label.trim().is_empty() {
@@ -391,11 +346,6 @@ fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Model>, Vec<Group>), HarnessError>
                 effort,
                 fast,
             };
-            // A variant with neither effort nor speed is a model of its own;
-            // so is one whose effort/speed pair its group already has.
-            // A Fusion pair is one model whatever its variants' speeds (the
-            // sidekick's is not in the key); elsewhere a repeated
-            // effort/speed pair means a genuinely different model.
             let pair = qualifier.contains(" + ");
             let group = family_groups.iter_mut().find(|g| {
                 g.0 == qualifier
@@ -431,7 +381,6 @@ fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Model>, Vec<Group>), HarnessError>
                 .and_then(|q| q.strip_suffix(')'))
                 .and_then(|q| q.split_once(" + "))
             {
-                // Devin shows the sidekick without "Thinking".
                 let sidekick = sidekick
                     .split_whitespace()
                     .filter(|w| *w != "Thinking")
@@ -488,8 +437,6 @@ fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Model>, Vec<Group>), HarnessError>
             choice_option("lead", "Lead", &leads),
             choice_option("sidekick", "Sidekick", &sidekicks),
         ];
-        // Offered where the lead has fast variants; the session exposes
-        // `speed` for those leads and the run ignores it for the rest.
         if fusion_fast {
             options.push(speed_option("Fast Mode"));
         }
@@ -502,7 +449,6 @@ fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Model>, Vec<Group>), HarnessError>
             reasoning_levels: fusion_levels,
             options,
         };
-        // Directly under Adaptive, as Devin lists it.
         let at = models
             .iter()
             .position(|m| m.id == "adaptive")
@@ -521,7 +467,6 @@ fn parse_catalog(bytes: &[u8]) -> Result<(Vec<Model>, Vec<Group>), HarnessError>
 mod tests {
     use super::*;
 
-    /// Shapes taken from `devin models list --format json` (CLI 3000.11.3).
     const LIVE_SHAPES: &str = r#"{"families":[
         {"family_uid":"swe-2","family_label":"SWE-2","aliases":["swe"],"variants":[
             {"model_uid":"swe-2-high","label":"SWE-2 High"},
@@ -585,7 +530,6 @@ mod tests {
                     0
                 ),
                 ("adaptive", "Adaptive", vec![], 0),
-                // Every Fusion pair folds into one entry right under Adaptive.
                 ("fusion", "Fusion", vec![Low, High, Max], 3),
             ]
         );

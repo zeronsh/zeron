@@ -1,12 +1,3 @@
-//! The GPU behind agent visuals.
-//!
-//! GPUI composites images, not foreign GPU passes, so visuals that need the
-//! GPU (fragment shaders, lit 3D scenes) render offscreen here through wgpu
-//! (Metal, Vulkan, or Direct3D) into a texture that is read back as
-//! straight-alpha BGRA and painted like any other image, clipped, faded, and
-//! layered with the transcript. One device serves every visual; pipelines are
-//! cached by source, so a shader compiles once however many frames it draws.
-
 use std::sync::OnceLock;
 
 mod scene;
@@ -16,7 +7,6 @@ mod textures;
 pub use scene::{SceneState, render_scene};
 pub use shader::{ShaderSpec, ShaderState, render_shader};
 
-/// One rendered frame: straight-alpha BGRA, top row first.
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
@@ -32,7 +22,6 @@ pub(crate) struct Gpu {
     pub(crate) textures: textures::Textures,
 }
 
-/// The shared device, made on first use; `None` without a usable adapter.
 pub(crate) fn gpu() -> Option<&'static Gpu> {
     device().as_ref().ok()
 }
@@ -45,8 +34,6 @@ fn device() -> &'static Result<Gpu, String> {
     })
 }
 
-/// Run `f`, catching every error wgpu reports while it runs (validation,
-/// internal, out of memory) as this call's error.
 pub(crate) fn guarded<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result<T, String> {
     let scopes = [
         wgpu::ErrorFilter::OutOfMemory,
@@ -67,23 +54,16 @@ pub(crate) fn guarded<T>(device: &wgpu::Device, f: impl FnOnce() -> T) -> Result
     }
 }
 
-/// Why visuals can't use the GPU here, if they can't.
 pub fn unavailable_reason() -> Option<String> {
     device().as_ref().err().cloned()
 }
 
-/// Whether visuals can render on the GPU here.
 pub fn available() -> bool {
     gpu().is_some()
 }
 
-/// The target every visual renders into before readback.
 pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// WGSL for the final passes: how much of a pixel survives near the frame's
-/// edges, so light running off a visual fades out instead of stopping at a
-/// hard line. The ramp is 15% of the shorter side, eased at both ends
-/// (smootherstep) so neither the start nor the end of the fade shows.
 pub(crate) const EDGE_FADE: &str = r#"
 fn edge_ease(d: f32, width: f32) -> f32 {
     let t = clamp(d / width, 0.0, 1.0);
@@ -117,16 +97,11 @@ impl Gpu {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("zeron visuals"),
-                // What this adapter has, not wgpu's defaults: some devices
-                // (the iOS simulator) fall short of a default limit the
-                // renderers never come near.
                 required_limits: adapter.limits(),
                 ..Default::default()
             })
             .await
             .map_err(|e| e.to_string())?;
-        // wgpu panics on an error nothing catches; a visual's mistake (or a
-        // lost device) must cost that visual, not the app.
         device.on_uncaptured_error(std::sync::Arc::new(|error| {
             tracing::warn!(%error, "visual GPU error");
         }));
@@ -139,8 +114,6 @@ impl Gpu {
         })
     }
 
-    /// Read a rendered texture back as straight-alpha BGRA, through a
-    /// staging buffer kept in `staging` between frames.
     pub(crate) fn read_back(
         &self,
         mut encoder: wgpu::CommandEncoder,
@@ -225,7 +198,6 @@ impl Gpu {
 pub(crate) fn dump_ppm(frame: &Frame, path: &str) {
     let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
     for p in frame.bgra.chunks_exact(4) {
-        // Over a mid grey, so transparency reads.
         let a = f32::from(p[3]) / 255.0;
         for ch in [p[2], p[1], p[0]] {
             out.push((f32::from(ch) * a + 60.0 * (1.0 - a)) as u8);

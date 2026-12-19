@@ -24,7 +24,7 @@ MAX_RPC = 1024 * 1024
 
 
 class ProbeError(Exception):
-    """A fixed diagnostic code, never a provider's error message."""
+    pass
 
 
 def validate_sdp(value):
@@ -37,7 +37,6 @@ def validate_sdp(value):
 
 
 def helper_environment():
-    # Match the harness allowlist. In particular, no API key or loader overrides.
     allowed = {'HOME', 'USERPROFILE', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP',
                'TMPDIR', 'XDG_RUNTIME_DIR', 'PULSE_SERVER', 'PULSE_COOKIE',
                'PIPEWIRE_REMOTE', 'DBUS_SESSION_BUS_ADDRESS', 'HTTP_PROXY',
@@ -54,7 +53,6 @@ def helper_environment():
 def ssh_command(host, argv):
     if not host or host.startswith('-') or not re.fullmatch(r'[\w.@:-]+', host):
         raise ProbeError('invalid_ssh_host')
-    # SSH accepts one remote shell command, so quote each argument for that shell.
     return ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
             host, 'exec ' + shlex.join(argv)]
 
@@ -80,7 +78,6 @@ async def reap(child):
 async def metadata(argv, pattern, **kwargs):
     child = await spawn(argv, **kwargs)
     try:
-        # Bounded read, not communicate(): an unexpected program cannot fill RAM.
         data = await asyncio.wait_for(child.stdout.read(513), 8)
         await asyncio.wait_for(child.wait(), 2)
         value = data.decode().strip()
@@ -116,7 +113,6 @@ class Helper:
         try:
             return await asyncio.wait_for(operation(), self.timeout)
         except BaseException:
-            # Never reuse a pipe after a timed-out/cancelled partial frame.
             self.broken = True
             await reap(self.child)
             raise
@@ -144,7 +140,6 @@ class Server:
                     if not future.done():
                         future.set_result(frame)
                 elif 'id' in frame and 'method' in frame:
-                    # Never auto-approve an interactive tool or permission request.
                     await self.send({'id': frame['id'], 'error': {
                         'code': -32601, 'message': 'Diagnostic does not handle server requests'}})
                 elif frame.get('method', '').startswith('thread/realtime/'):
@@ -160,7 +155,6 @@ class Server:
             for future in self.pending.values():
                 if not future.done():
                     future.set_exception(ProbeError(code))
-            # Wake a notification waiter even when the queue had filled.
             if self.events.full():
                 self.events.get_nowait()
             self.events.put_nowait(None)
@@ -247,7 +241,6 @@ class Observation:
         async def wait():
             while not (self.started and self.answer is not None):
                 self.accept(await server.event())
-            # Catch a close already queued alongside the two successful events.
             while not server.events.empty():
                 self.accept(await server.event())
             return self.answer
@@ -255,7 +248,6 @@ class Observation:
 
 
 async def exercise(server, helper, build, cwd, report, seconds=0):
-    """One fresh provider thread: no cross-generation SDP without session IDs."""
     thread = None
     started = False
     try:
@@ -288,7 +280,6 @@ async def exercise(server, helper, build, cwd, report, seconds=0):
             raise ProbeError('custom_provider')
         observation = Observation(thread, str(uuid.uuid4()))
         report['stage'] = 'negotiate'
-        # Stop even if the start reply is lost after reaching the provider.
         started = True
         await server.request('thread/realtime/start', {
             'threadId': thread, 'transport': {'type': 'webrtc', 'sdp': sdp},
@@ -321,7 +312,6 @@ async def exercise(server, helper, build, cwd, report, seconds=0):
                 observation.counts[key] > 0 for key in ('userFinals', 'assistantFinals'))
         report['stage'] = 'stop'
     finally:
-        # Local audio closes first, including after cancellation or lost control.
         if not helper.broken:
             try:
                 await asyncio.wait_for(helper.exchange({'type': 'close'}, 'closed'), 3)

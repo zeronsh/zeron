@@ -1,25 +1,19 @@
-"""Shared by the recreation tools: the two native references, sampling,
-and finding the shapes the app drew (filled boxes, their corners and edges)."""
 import io, json, math
 import numpy as np
 from PIL import Image
 
 import os
 W, H, S = 1320, 840, 2
-# The themes captured (ref-<theme>.png), the first the one shapes are read from;
-# NAME, what is being built; GLASS, whether its surfaces keep the alpha the app drew.
 THEMES = os.environ.get("THEMES", "dark,light").split(",")
 P = THEMES[0]
 NAME = os.environ.get("NAME", "session")
 GLASS = os.environ.get("GLASS") == "1"
 
 def raw(path):
-    """A capture as the app drew it: colour (0..255) and alpha (0..1), un-premultiplied."""
     a = np.asarray(Image.open(path).convert("RGBA")).astype(np.float64)
     return a[:, :, :3], a[:, :, 3] / 255
 
 RAW = {t: raw(f"ref-{t}.png") for t in THEMES}
-# What a capture is laid on to be read: the window's own colour, opaque (the app's opaque look).
 GROUND = {"dark": (14, 14, 16), "light": (238, 238, 240)}
 for t in THEMES:
     GROUND.setdefault(t, tuple(int(round(v)) for v in RAW[t][0][400, 4]))
@@ -36,9 +30,6 @@ def raw_at(theme, x, y):
     return rgb[i, j], float(alpha[i, j])
 
 def own(target, parent):
-    """The colour and alpha a surface must be painted in to show as `target` over `parent`
-    (each a colour and an alpha): source-over, undone. Where the alpha it needs is too
-    little to carry the colour, the least alpha that can."""
     (ct, at_), (cp, ap) = target, parent
     if ap >= 0.999: return ct, 1.0
     least = min(max((at_ - ap) / (1 - ap), 0.0), 1.0)
@@ -68,16 +59,12 @@ def near(a, b, tol=7):
     return int(np.abs(np.asarray(a) - np.asarray(b)).sum()) <= tol
 
 def ink_of(theme, box):
-    """The ground under a node (the commonest colour of its box) and its ink (the pixel farthest from it)."""
     p = crop(theme, box).reshape(-1, 3)
     vals, counts = np.unique(p, axis=0, return_counts=True)
     ground = vals[counts.argmax()]
     return ground, p[np.abs(p - ground).sum(axis=1).argmax()]
 
 def ink_span(theme, box, gap=None):
-    """Where the ink lies across a node's box, in points from its left edge: (first, last). Rows that are
-    ink all the way across (a hairline through the box) don't count. With `gap`, the ink ends at the
-    first empty stretch that wide (a title cut short before what follows it on its row)."""
     c = crop(theme, box)
     ground, _ = ink_of(theme, box)
     on = np.abs(c - ground).sum(axis=2) > 24
@@ -93,14 +80,11 @@ def ink_span(theme, box, gap=None):
     return (first / S, (last + 1) / S)
 
 def find_rect(seed, theme=P, tol=7):
-    """The filled box around a point: its bounds in points, corner radius, fill, and 1-point edge if it has one.
-    Text and icons inside block single scan lines, so each side is the farthest any line reaches."""
     a = REFS[theme]
     sx, sy = int(seed[0] * S), int(seed[1] * S)
     fill = a[sy, sx].copy()
     same = np.abs(a - fill).sum(axis=2) <= tol
     def reach(line, start):
-        """How far a line of the mask runs each way from a start index (inclusive bounds)."""
         before = np.where(~line[:start][::-1])[0]
         after = np.where(~line[start + 1:])[0]
         return start - (before[0] if len(before) else start), start + (after[0] if len(after) else len(line) - 1 - start)
@@ -111,7 +95,6 @@ def find_rect(seed, theme=P, tol=7):
         l, r = min(s[0] for s in spans), max(s[1] for s in spans)
         cols = [reach(same[:, x], sy) for x in range(l, r + 1)]
         t, b = min(c[0] for c in cols), max(c[1] for c in cols)
-    # The corner: the radius whose quarter circle best covers what the top-left block shows.
     n = int(min(26 * S, (r - l + 1) // 2, (b - t + 1) // 2))
     radius = 0.0
     if n >= 2:
@@ -124,7 +107,6 @@ def find_rect(seed, theme=P, tol=7):
             if miss < best[0] - 1e-9: best = (miss, R / S)
         radius = best[1]
     box = [l / S, t / S, (r - l + 1) / S, (b - t + 1) / S]
-    # An edge: a ring a point wide of one other colour just outside the fill, on rows that reach the left side.
     edge = None
     rows = [y for y in range(t, b + 1) if same[y, l]][:: max((b - t) // 7, 1)]
     if l - S - 3 >= 0 and len(rows) >= 3:
@@ -137,7 +119,6 @@ def find_rect(seed, theme=P, tol=7):
     return {"box": box, "radius": radius, "fill": fill, "edge": edge, "seed": list(seed)}
 
 def sample_rect(rect, theme):
-    """The same box's fill and edge in another reference."""
     fill = at(theme, *rect["seed"])
     edge = None
     if rect["edge"] is not None:
@@ -146,7 +127,6 @@ def sample_rect(rect, theme):
     return fill, edge
 
 def cover(box, radius, x0, y0, nx, ny):
-    """A rounded box's coverage of each device pixel in a patch (the app's antialiasing: half a pixel either side of the edge)."""
     x, y, w, h = (v * S for v in box)
     r = min(radius * S, w / 2, h / 2)
     px, py = x0 + np.arange(nx) + 0.5, y0 + np.arange(ny) + 0.5
@@ -156,7 +136,6 @@ def cover(box, radius, x0, y0, nx, ny):
     return np.clip(0.5 - d, 0, 1)
 
 def refine(rect, radii, theme=P):
-    """Settle a small box to the half point and its radius: the shape whose painted rim best matches the reference's."""
     a = REFS[theme]
     box, fill = list(rect["box"]), rect["fill"].astype(float)
     m = 3
@@ -185,7 +164,6 @@ def refine(rect, radii, theme=P):
     return rect
 
 def hlines(box, seed, theme=P):
-    """Hairlines across a box: rows that are one other colour nearly all the way across, a pixel or two tall."""
     a = REFS[theme]
     x, y, w, h = box
     fill = at(theme, *seed)

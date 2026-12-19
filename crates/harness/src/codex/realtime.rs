@@ -1,5 +1,3 @@
-//! Ephemeral native subscription voice in the same app-server process as text/MCP.
-//! WebSocket appendAudio is deliberately unavailable: in Codex 0.159 it needs an API key.
 #[path = "realtime_host.rs"]
 mod host;
 use crate::jsonrpc::{Incoming, RpcClient};
@@ -12,8 +10,6 @@ use tokio_util::sync::CancellationToken;
 type AudioAbort = Arc<Mutex<Option<(u64, CancellationToken)>>>;
 use zeron_proto::voice::*;
 
-/// Every Zeron voice session is a projectless orchestrator. Given to both the
-/// realtime voice model and the backing Codex model that runs its delegations.
 pub const ORCHESTRATOR_INSTRUCTIONS: &str = "This is a Zeron voice session and you are the user's orchestrator. Use the Zeron MCP tools to do the work: list and read chats, create new chats with the right agent and project, send them messages, check on their progress, and report back. Delegate coding and file changes to those chats instead of doing them yourself in this session. Keep spoken replies short and conversational.";
 
 #[derive(Clone)]
@@ -69,7 +65,6 @@ impl RealtimeHandle {
     pub fn invalidated(&self) -> bool {
         self.invalidated.load(Ordering::Acquire)
     }
-    /// Immediately closes native capture even if the control actor is waiting on I/O.
     pub fn abort_voice(&self, generation: u64) {
         if let Some((current, cancel)) = self.audio_abort.lock().unwrap().as_ref() {
             if *current == generation {
@@ -154,8 +149,6 @@ impl Drop for BridgeTask {
     }
 }
 
-/// Stops routing realtime notifications once the bridge ends, so a text-only
-/// runtime goes back to plain stdout handling.
 struct VoiceSubscription {
     client: RpcClient,
     overflow: Arc<std::sync::atomic::AtomicBool>,
@@ -181,7 +174,6 @@ pub(super) fn attach(
             cancel.cancel();
         }
     });
-    // Moved into the task so it unsubscribes even when aborted before polling.
     let subscription = VoiceSubscription {
         client: client.clone(),
         overflow: overflow.clone(),
@@ -258,8 +250,6 @@ pub(super) fn attach(
                         if let Some(pending)=start_reply.take(){let _=pending.send(Err(VoiceRejection::InvalidLease));}
                         let result=if had_session{
                             let result=stop(&client,&thread).await;
-                            // Native stop acknowledges submission first. Drain its terminal event
-                            // before a successor can relabel old notifications with a new generation.
                             let closed=tokio::time::timeout(Duration::from_secs(3),async {
                                 while let Some(notification)=wire.recv().await {
                                     if let Incoming::Notification{method,params}=notification {
@@ -397,9 +387,6 @@ async fn probe_details(
     {
         return Err(VoiceRejection::ChatgptRequired);
     }
-    // No account/rateLimits/read: it is a ~1 s backend round trip, and ordinary
-    // quota may be exhausted while permitted credits remain. The native backend
-    // applies spend controls and the final usage decision.
     let v = client
         .request("thread/realtime/listVoices", json!({}))
         .await
@@ -477,7 +464,6 @@ async fn start(
     host.open_devices()
         .await
         .map_err(|_| VoiceRejection::DeviceUnavailable)?;
-    // Keep devices muted/suppressed until the engine confirms the owner stream.
     Ok(host)
 }
 async fn start_external(
@@ -526,8 +512,6 @@ async fn stop(client: &RpcClient, thread: &str) -> Result<(), VoiceRejection> {
     Ok(())
 }
 
-/// Canonical completed items only. Legacy transcript/done has no stable item
-/// identity and is deliberately not committed alongside the canonical stream.
 pub(crate) fn normalize(
     thread: &str,
     generation: u64,

@@ -1,17 +1,3 @@
-//! Each plugin's database (`zeron.db`): a SQLite file of its own, beside its
-//! storage (`<data>/plugins/.storage/<id>.sqlite3`; removing the plugin
-//! removes it, the engine's `RemovePlugin`). No permission: it's the
-//! plugin's alone, as its storage is. For a cache, an index, a history:
-//! anything past what `zeron.store`'s one small JSON file holds.
-//!
-//!   { op = "exec", sql, params? }   → { changes, last_id }
-//!     (no params: a script of several statements, a schema)
-//!   { op = "query", sql, params? }  → { { column = value, … }, … }
-//!
-//! Parameters are always bound (`?`, `?1`), never put in the SQL. A
-//! database holds at most [`MAX_BYTES`], attaches no other file, and loads
-//! no extension.
-
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -26,22 +12,18 @@ use rusqlite::{
 };
 use serde_json::{Map, Value as Json, json};
 
-/// A plugin's database at most.
 pub const MAX_BYTES: u64 = 100 * 1024 * 1024;
 const PAGE: u64 = 4096;
 
-/// Where plugin `id`'s database is under `dir` (the plugins' storage).
 pub fn path_in(dir: &Path, id: &str) -> Option<PathBuf> {
     let safe = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     safe.then(|| dir.join(format!("{id}.sqlite3")))
 }
 
-/// Where plugin `id`'s database is (none without a data dir).
 pub fn path(id: &str) -> Option<PathBuf> {
     path_in(&crate::engine::data_dir()?.join("plugins").join(".storage"), id)
 }
 
-/// Each database open, by its file: one connection, its calls one at a time.
 fn open(path: &Path) -> Result<Arc<Mutex<Connection>>, String> {
     static OPEN: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<Connection>>>>> = OnceLock::new();
     let mut open = OPEN.get_or_init(Default::default).lock().map_err(|_| "the database is stuck")?;
@@ -52,25 +34,18 @@ fn open(path: &Path) -> Result<Arc<Mutex<Connection>>, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
-    // No other file reached through it, and room for MAX_BYTES at most.
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
     conn.execute_batch(&format!("PRAGMA page_size = {PAGE}; PRAGMA journal_mode = WAL; PRAGMA max_page_count = {};", MAX_BYTES / PAGE))
         .map_err(|e| e.to_string())?;
-    // From here, what the plugin's SQL may do: never lift those limits.
     conn.authorizer(Some(authorize));
     let conn = Arc::new(Mutex::new(conn));
     open.insert(path.to_path_buf(), conn.clone());
     Ok(conn)
 }
 
-/// Pragmas a plugin may set (how its own tables behave); any other pragma
-/// only read. `max_page_count`, `journal_mode`, `page_size`,
-/// `writable_schema`, … stay as Zeron set them (R29).
 const SETTABLE_PRAGMAS: &[&str] =
     &["user_version", "application_id", "foreign_keys", "defer_foreign_keys", "recursive_triggers", "case_sensitive_like", "busy_timeout", "cache_size"];
 
-/// What a plugin's SQL may do: anything to its own database but set the
-/// pragmas that bound it, or attach another file.
 fn authorize(context: AuthContext<'_>) -> Authorization {
     match context.action {
         AuthAction::Pragma { pragma_name, pragma_value: Some(_) }
@@ -78,7 +53,6 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
         {
             Authorization::Deny
         }
-        // (A pragma that changes things without a value.)
         AuthAction::Pragma { pragma_name, pragma_value: None }
             if matches!(pragma_name.to_ascii_lowercase().as_str(), "shrink_memory" | "wal_checkpoint" | "incremental_vacuum") =>
         {
@@ -110,13 +84,10 @@ fn value(v: Sql) -> Json {
         Sql::Integer(i) => json!(i),
         Sql::Real(f) => json!(f),
         Sql::Text(s) => json!(s),
-        // (Blobs as their bytes' text: what a plugin wrote, it wrote as text.)
         Sql::Blob(b) => json!(String::from_utf8_lossy(&b)),
     }
 }
 
-/// Does what `asked` says to the database at `path`. Blocks: call it off
-/// the window's thread.
 pub fn call(path: &Path, asked: &Json) -> Result<Json, String> {
     let sql = asked["sql"].as_str().ok_or("Which SQL: `sql`")?;
     let params = bind(&asked["params"])?;
@@ -165,7 +136,6 @@ mod tests {
         call(&db, &json!({ "op": "exec", "sql": "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT, n INTEGER); CREATE INDEX kv_n ON kv(n);" })).unwrap();
         let put = |k: &str, v: &str, n: i64| call(&db, &json!({ "op": "exec", "sql": "INSERT OR REPLACE INTO kv VALUES (?, ?, ?)", "params": [k, v, n] })).unwrap();
         put("a", "one", 1);
-        // (Bound, never spliced: quotes and SQL in a value are just text.)
         assert_eq!(put("b", "'); DROP TABLE kv; --", 2)["changes"], 1);
         let rows = call(&db, &json!({ "op": "query", "sql": "SELECT k, v, n FROM kv WHERE n >= ? ORDER BY n", "params": [1] })).unwrap();
         assert_eq!(rows, json!([{ "k": "a", "v": "one", "n": 1 }, { "k": "b", "v": "'); DROP TABLE kv; --", "n": 2 }]));
@@ -182,8 +152,6 @@ mod tests {
         assert_eq!(path_in(Path::new("/x"), "github").unwrap(), Path::new("/x/github.sqlite3"));
     }
 
-    /// R29: the size limit is Zeron's, not the plugin's to lift (it was
-    /// one `PRAGMA max_page_count` away), and VACUUM INTO writes no file.
     #[test]
     fn a_plugin_cant_lift_its_limits() {
         let db = temp("limits");
@@ -200,7 +168,6 @@ mod tests {
         }
         let limit = call(&db, &json!({ "op": "query", "sql": "PRAGMA max_page_count" })).unwrap();
         assert_eq!(limit[0]["max_page_count"], json!(MAX_BYTES / PAGE), "{limit}");
-        // What a plugin may set, it can.
         call(&db, &json!({ "op": "exec", "sql": "PRAGMA user_version = 3; PRAGMA foreign_keys = ON" })).unwrap();
         let out = db.with_file_name("copied.sqlite3");
         assert!(call(&db, &json!({ "op": "exec", "sql": format!("VACUUM INTO '{}'", out.display()) })).is_err());

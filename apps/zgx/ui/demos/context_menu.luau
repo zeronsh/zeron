@@ -1,20 +1,11 @@
--- The gallery's Context menu page: right-click (or Control-click, or focus
--- one and press Shift+F10 or the Menu key) a session, the empty list around
--- them, a message, a file; and, at the window's corner, one whose menu
--- flips to stay on screen. What a choice did shows under them. A page is
--- { id, title, about, demo, foot }.
-
 local ds = require("@ds")
 local ContextMenu = require("@ds/context_menu")
 
 type Entry = ContextMenu.Entry
--- An entry onto a menu (typed as one, so its icon is checked as an icon).
 local function add(menu: { Entry }, entry: Entry)
 	table.insert(menu, entry)
 end
 
--- Each menu's open state, by name (`menu:s1`, `menu:area`), so `zgx inspect
--- set` can open one without a pointer.
 local opens: { [string]: State<boolean> } = {}
 local function opened(id: string): State<boolean>
 	if not opens[id] then
@@ -22,7 +13,6 @@ local function opened(id: string): State<boolean>
 	end
 	return opens[id]
 end
--- What the last choice did.
 local did = ui.state("context_menu_did", "")
 
 type Session = { id: string, title: string, project: string, time: string, status: ds.StatusKind? }
@@ -46,8 +36,6 @@ local function said(text: string): () -> ()
 	end
 end
 
--- A session's menu, as Zeron's sidebar has it (shell.rs's chat menu), and
--- more: what it would copy, where it would move it, and the keys for each.
 local function session_menu(s: Session): { Entry }
 	local is_pinned = pinned:peek()[s.id] == true
 	local here = moved:peek()[s.id] or s.project
@@ -59,7 +47,6 @@ local function session_menu(s: Session): { Entry }
 			checked = function(): boolean
 				return (moved:get()[s.id] or s.project) == p
 			end,
-			-- Where it is already: nowhere to move it.
 			disabled = p == here,
 			on_select = function()
 				local m = table.clone(moved:peek())
@@ -113,8 +100,6 @@ local function session_menu(s: Session): { Entry }
 	}
 end
 
--- The empty list's: what makes a session, and how the list is shown
--- (toggles that leave it open, to change several at once).
 local function area_menu(): { Entry }
 	return {
 		{ label = "New session", icon = "pen-new-square", shortcut = "cmd+n", on_select = said("Started a new session") },
@@ -260,9 +245,6 @@ local function file_menu(f: File): { Entry }
 	}
 end
 
--- A session row's fill: a wash under the pointer and when pressed; selected,
--- the selected fill throughout (as Surface's flat selection: a wash under it
--- would dim it).
 local SESSION_ROW = ui.variants {
 	base = { bg = "#00000000", hover = { bg = "$hover" }, active = { bg = "$pressed" } },
 	variants = { selected = { [true] = {}, [false] = {} } },
@@ -277,8 +259,6 @@ local SESSION_ROW = ui.variants {
 	defaults = { selected = false },
 }
 
--- A session's row, as the sidebar's (its harness, its title, how long ago),
--- ringed while a menu opened from the keys is open.
 local function session_row(s: Session): Node
 	return ContextMenu {
 		label = "Session actions",
@@ -315,8 +295,6 @@ local function session_row(s: Session): Node
 	}
 end
 
--- A message, as the transcript draws one: the user's in a bubble at the
--- end, the agent's on the page.
 local function message(m: Message): Node
 	local user = m.who == "user"
 	return ui.row {
@@ -379,7 +357,6 @@ local function file_row(f: File): Node
 	}
 end
 
--- (A specimen opens nothing.)
 local function none(): { Entry }?
 	return nil
 end
@@ -417,7 +394,6 @@ return {
 				flex_wrap = true,
 				block(
 					"SESSIONS",
-					-- The list and the room under it: the empty list's own menu.
 					ContextMenu {
 						label = "Session list",
 						open = opened("area"),
@@ -443,7 +419,6 @@ return {
 				),
 			},
 			block("MESSAGES", ui.column { w = 664, gap = "$space.3", table.unpack(messages) }),
-			-- The panels as they open, in place: to see them without a click.
 			block(
 				"PANELS",
 				ui.row {
@@ -465,8 +440,6 @@ return {
 			},
 		}
 	end,
-	-- At the window's bottom-right corner: its menu has no room to the right
-	-- or below, so it opens to the left of the pointer and above it.
 	foot = function(): Node
 		return ui.row {
 			w_full = true,

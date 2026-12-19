@@ -1,9 +1,3 @@
-/**
- * Which device a relayed request comes from (device-link.ts, R14): the edge
- * stamps `fromDevice` on a client's frames only when the dial proved its
- * device with its registered plugin key (or the bearer is a runner's), and
- * never relays a `fromDevice` a client wrote itself.
- */
 import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Verified } from "../../src/auth";
@@ -30,7 +24,6 @@ const newSigner = async (): Promise<Signer> => {
   };
 };
 
-/** `signer`'s key registered for `userId` from `deviceId` (with a ticket). */
 const registered = async (userId: string, deviceId: string): Promise<Signer> => {
   const signer = await newSigner();
   const token = newStepUpToken();
@@ -47,11 +40,9 @@ const registered = async (userId: string, deviceId: string): Promise<Signer> => 
 const dial = (bearer: string, target: string, query: string) =>
   SELF.fetch(`https://edge.test/device/${target}/ws?${query}`, { headers: { authorization: `Bearer ${bearer}`, upgrade: "websocket" } });
 
-/** The proof query a device makes for dialing `target` as `connId`. */
 const proofQuery = async (signer: Signer, device: string, target: string, connId: string, ts = Date.now(), signedTarget = target) =>
   `callerDevice=${device}&callerKey=${signer.key}&callerTs=${ts}&callerProof=${await signer.sign(deviceLinkMessage(signedTarget, connId, ts))}`;
 
-/** A host for `target` that records the headers of what reaches it. */
 const host = async (owner: string, target: string) => {
   const res = await dial(owner, target, "role=host");
   expect(res.status).toBe(101);
@@ -63,8 +54,6 @@ const host = async (owner: string, target: string) => {
   return { ws, seen };
 };
 
-/** Dial as a client, send one frame whose own header claims `forged`, and
- * answer the header the host got. */
 const relayed = async (bearer: string, target: string, query: string, h: Awaited<ReturnType<typeof host>>, connId: string) => {
   const res = await dial(bearer, target, `role=client&connId=${connId}&${query}`);
   expect(res.status).toBe(101);
@@ -87,7 +76,6 @@ describe("relay device stamp", () => {
     expect(good.stamped).toBe("laptop-1");
     expect(good.header).toEqual({ s: "s-c-good", k: "rpc", from: "c-good", fromDevice: "laptop-1" });
 
-    // No proof: connected, but nothing stamped, and the forged field dropped.
     const bare = await relayed(owner, target, "callerDevice=laptop-1", h, "c-bare");
     expect(bare.stamped).toBeNull();
     expect(bare.header).toEqual({ s: "s-c-bare", k: "rpc", from: "c-bare" });

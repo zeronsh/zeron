@@ -1,10 +1,3 @@
--- A relaunch opens the main window where it was left: the session viewed
--- last (not the one most recently active), at once, with no step through
--- a new chat as the chats come; one archived or gone since gives way to
--- the most recent. A second `mount` is the next launch (what the first
--- saved, it finds). On the shell in ui/shell_fixture.luau, which starts
--- launched; each relaunch here undoes that and lets the chats come again.
-
 local SIDE = "#shell-sidebar"
 local LAUNCHED = "screens/shell/route.luau::shell_launch_opened"
 local LAST = "screens/shell/route.luau::shell_last_route"
@@ -16,8 +9,6 @@ local function open(): any
 	return app
 end
 
--- The next launch, as the chats are about to come: they come with `arrive`
--- (a session newer than any, "Brand new", a4).
 local function relaunch(): any
 	local app = open()
 	app:set_state(LAUNCHED, false)
@@ -30,20 +21,17 @@ end
 
 test("a relaunch opens the session viewed last, even with another more recently active", function()
 	local first = open()
-	-- The oldest session, viewed last; then a while (its place saved).
 	first:click(`{SIDE} >> role:button "Answer the review"`)
 	first:frames(30)
 	expect(first:state("shell_route_path")).to_be("/session/b2")
 	expect(first:state("shell_last_route")).to_be("/session/b2")
 
 	local app = relaunch()
-	-- There from the start, before the chats settle it.
 	expect(app:state("shell_route_path")).to_be("/session/b2")
 	app:command("arrive")
 	app:frames(10)
 	expect(app:state("shell_launch_opened")).to_be(true)
 	expect(app:state("shell_route_path")).to_be("/session/b2")
-	-- No step through anywhere else: its one place in the history.
 	expect(history(app).entries).to_equal({ "/session/b2" })
 	expect(app:has("#session-header")).to_be(true)
 	expect(app:text("#page-title")).to_contain("Answer the review")
@@ -81,7 +69,6 @@ end)
 
 test("a relaunch whose session was archived since opens the most recent", function()
 	local first = open()
-	-- (z1: among the archived.)
 	first:set_state(LAST, "/session/z1")
 	first:frames(30)
 
@@ -89,7 +76,6 @@ test("a relaunch whose session was archived since opens the most recent", functi
 	app:command("arrive")
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/session/a4")
-	-- In place of the archived one: no step back to it.
 	expect(history(app).entries).to_equal({ "/session/a4" })
 end)
 
@@ -101,7 +87,6 @@ test("a relaunch whose session is gone opens the most recent, after a moment for
 	local app = relaunch()
 	app:command("arrive")
 	app:frames(10)
-	-- (Not among the chats yet: waited for a moment.)
 	expect(app:state("shell_route_path")).to_be("/session/gone")
 	app:frames(150)
 	expect(app:state("shell_launch_opened")).to_be(true)
@@ -111,12 +96,10 @@ end)
 
 test("a relaunch whose session arrives late stays on it", function()
 	local first = open()
-	-- (a4: not among the chats until `arrive`.)
 	first:set_state(LAST, "/session/a4")
 	first:frames(30)
 
 	local app = relaunch()
-	-- The chats come without it, then with it.
 	app:command("work")
 	app:frames(10)
 	expect(app:state("shell_launch_opened")).to_be(false)
@@ -140,7 +123,6 @@ test("a link followed as it launches wins over where it was left", function()
 	app:command("arrive")
 	app:frames(10)
 	expect(app:state("shell_route_path")).to_be("/session/a2")
-	-- And it's where the next launch opens.
 	app:frames(30)
 	expect(app:state("shell_last_route")).to_be("/session/a2")
 end)

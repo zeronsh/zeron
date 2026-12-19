@@ -1,12 +1,5 @@
--- A segmented control's thumb sits the same inset from its track on every
--- side of the segment it marks: never short of the track's end, never past
--- it, at every width, filling or not (ui/segmented_fixture.luau, whose
--- column stretches its children). (Its corner is the track's less that
--- inset: ds/segmented derives it with control.nest.)
-
 local INSET = 2
 
--- A node's box from the tree: x, y, w, h.
 local function box(app: any, id: string): (number, number, number, number)
 	for line in app:tree(`#{id}`):gmatch("[^\n]+") do
 		if line:find(`#{id} `, 1, true) or line:find(`#{id}$`) then
@@ -23,8 +16,6 @@ local function near(a: number, b: number): boolean
 	return math.abs(a - b) <= 0.5
 end
 
--- The thumb, settled, against its track: which segment it marks (1-based)
--- of `n`, each an equal share when `equal`.
 local function check(app: any, id: string, chosen: number, n: number, equal: boolean)
 	local tx, ty, tw, th = box(app, id)
 	local x, y, w, h = box(app, `{id}-thumb`)
@@ -56,7 +47,6 @@ test("segmented: a filling track's thumb fills its share, the same inset all rou
 	check(app, "fill-410", 3, 3, true)
 	check(app, "fill-300", 2, 3, true)
 	check(app, "fill-600", 1, 2, true)
-	-- Filling: the track is the column's whole width.
 	local _, _, w = box(app, "fill-410")
 	expect(w).to_be(410)
 end)

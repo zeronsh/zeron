@@ -29,11 +29,6 @@ async fn initialize_is_shared_and_curated_metadata_survives_the_live_union() {
     let catalog = catalog.unwrap();
     assert_eq!(catalog.source, "live");
     assert_eq!(commands.unwrap()[0].name, "review");
-    // The fake CLI is 2.1.228: too old for Fable 5.2, Sonnet 5.5 and Haiku
-    // 5.5, which it doesn't report, so their curated rows are dropped. It
-    // reports Fable 5.1 and Opus 5.5 (newer than it, too), which stay.
-    // Best-first, the CLI's default marked rather than moved: its `[1m]`
-    // row folds into the listed base in pickers, so the base carries it.
     assert_eq!(catalog.models[0].id, "claude-fable-5-1");
     for gone in ["claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"] {
         assert!(catalog.models.iter().all(|m| m.id != gone), "{gone}");
@@ -69,8 +64,6 @@ async fn initialize_is_shared_and_curated_metadata_survives_the_live_union() {
             ReasoningLevel::Ultrathink
         ]
     );
-    // Explicit gateway settings from the environment remain selectable, but
-    // initialize must not introduce or promote an unresolved alias.
     for alias in ["default", "opus[1m]", "fable[1m]", "sonnet"] {
         assert_eq!(
             catalog.models.iter().filter(|m| m.id == alias).count(),

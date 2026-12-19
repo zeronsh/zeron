@@ -1,18 +1,3 @@
-/**
- * CloudIndex — ONE Durable Object (`index1`) listing every user who ever had
- * a Cloud device, so billing can walk them without scanning DO storage.
- *
- * CloudAccount DOs register on enable, on sandbox creation and on delete with
- * `{orgId, userId, deviceId, sandboxes: [{provider, sandboxId}]}`; entries
- * are never removed (a deleted device's last month still has to be billed).
- * The hourly cron (billing.ts) walks it to poke each device's reconcile, and
- * once a day compares every configured provider's sandbox list against the
- * known refs: anything a provider runs that no user owns is an `orphan` —
- * billed to us, usually a crashed provision — kept here for the export.
- *
- * Writes are tiny and rare (a handful per user lifecycle), so a single
- * instance is not a hotspot.
- */
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "../env";
 import type { SandboxRef } from "./metering";
@@ -79,8 +64,6 @@ export class CloudIndex extends DurableObject<Env> {
         request.orgId,
         request.userId
       );
-      // A sandbox flagged before its owner registered it (the create→register
-      // window) is not an orphan after all.
       sql.exec("DELETE FROM orphans WHERE provider = ? AND sandbox_id = ?", ref.provider, ref.sandboxId);
     }
   }
@@ -102,14 +85,12 @@ export class CloudIndex extends DurableObject<Env> {
     }));
   }
 
-  /** Ids of every sandbox some user owns on `provider`. */
   knownSandboxes(provider: string): string[] {
     return [...this.ctx.storage.sql.exec("SELECT sandbox_id FROM sandboxes WHERE provider = ?", provider)].map(
       (row) => row.sandbox_id as string
     );
   }
 
-  /** Record the orphans one scan found; returns the ones seen for the first time. */
   recordOrphans(found: readonly { provider: string; sandboxId: string; state: string }[], at: number): string[] {
     const sql = this.ctx.storage.sql;
     const fresh: string[] = [];

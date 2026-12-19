@@ -1,17 +1,3 @@
-//! A computer's agents from the phone: which harnesses it offers and the CLI
-//! logins each one runs on — what desktop Settings → Providers shows for a
-//! device picked in its switcher. Every call goes over the device relay to
-//! that computer's engine, which owns its own CLI logins.
-//!
-//! Signing a computer's agent in: the computer runs the sign-in (its CLI or
-//! engine listens on its own loopback); the phone opens the page, and the
-//! browser's redirect to `localhost:<port>` lands on a listener the phone
-//! binds on that same port. The phone relays that one request to the
-//! computer (`RelayAgentLoginCallback`), which replays it to the waiting
-//! listener — what the desktop does over its P2P tunnel. Device-code and
-//! polling sign-ins need no relay; Claude's paste-the-code fallback takes the
-//! code back to the computer.
-
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -27,19 +13,12 @@ use crate::client::Backend;
 use crate::error::{ClientError, Result};
 use crate::lock;
 
-/// How long the phone's callback listener waits for the browser.
 const LOGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-/// Callback listeners the phone holds for computers' sign-ins, by login id.
 static RELAYS: LazyLock<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> =
     LazyLock::new(Default::default);
 
 impl Client {
-    /// `StartAgentLogin` on `device_id` for `harness` (`provider`: one of the
-    /// agent's login options, `None` for its default). When the page will
-    /// redirect to the computer's loopback, the phone listens on that port
-    /// and relays the redirect; it answers the browser with `done_url` so the
-    /// auth sheet closes by itself.
     pub async fn device_login_start(
         &self,
         device_id: &str,
@@ -78,8 +57,6 @@ impl Client {
         Ok(start)
     }
 
-    /// `PollAgentLogin`: still pending, done, or failed. A page that became
-    /// known only now (an agent that installed first) gets its relay here.
     pub async fn device_login_poll(
         &self,
         device_id: &str,
@@ -113,7 +90,6 @@ impl Client {
         Ok(poll)
     }
 
-    /// `CompleteAgentLogin`: the code Claude's page showed, pasted back.
     pub async fn device_login_complete(
         &self,
         device_id: &str,
@@ -131,7 +107,6 @@ impl Client {
         snapshot
     }
 
-    /// Give up on a computer's sign-in (best effort on the computer).
     pub fn device_login_cancel(&self, device_id: &str, login_id: &str) {
         stop_relay(login_id);
         if !matches!(self.inner.backend(), Backend::Live(_)) {
@@ -153,8 +128,6 @@ impl Client {
         });
     }
 
-    /// Listen on the phone's loopback `port` for the sign-in's browser
-    /// redirect and relay it to the computer.
     async fn relay_login_callback(
         &self,
         device_id: &str,
@@ -250,8 +223,6 @@ impl Client {
         Ok(())
     }
 
-    /// `SetHarnessEnabled` on `device_id`: offer `harness` in its pickers or
-    /// not. Replies with the device's fresh catalog.
     pub async fn set_harness_enabled(
         &self,
         device_id: &str,
@@ -283,7 +254,6 @@ impl Client {
         Ok(list)
     }
 
-    /// `ListAgentAccounts` on `device_id`: its CLI logins per agent.
     pub async fn device_agent_accounts(&self, device_id: &str) -> Result<AgentAccountsSnapshot> {
         self.accounts_call(
             device_id,
@@ -293,7 +263,6 @@ impl Client {
         .await
     }
 
-    /// `ActivateAgentAccount`: the login `harness` runs on from now on.
     pub async fn device_activate_account(
         &self,
         device_id: &str,
@@ -311,7 +280,6 @@ impl Client {
         .await
     }
 
-    /// `ForgetAgentAccount`: drop a saved login from that computer.
     pub async fn device_forget_account(
         &self,
         device_id: &str,
@@ -351,12 +319,10 @@ fn stop_relay(login_id: &str) {
     }
 }
 
-/// Demo mode's toggles and switches, so the screens respond offline.
 static DEMO_DISABLED: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
 static DEMO_ACTIVE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 static DEMO_FORGOTTEN: LazyLock<Mutex<Vec<String>>> = LazyLock::new(Default::default);
 
-/// The demo catalog with the toggles applied.
 pub(crate) fn with_demo_toggles(demo: bool, mut list: Vec<HarnessInfo>) -> Vec<HarnessInfo> {
     if demo {
         let disabled = lock(&DEMO_DISABLED);

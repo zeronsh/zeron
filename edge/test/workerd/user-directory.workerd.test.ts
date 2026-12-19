@@ -17,7 +17,6 @@ const user = (id: string, overrides: Record<string, unknown> = {}) => ({
   ...overrides
 });
 
-/** POST a WorkOS-signed webhook (or a badly signed one). */
 const webhook = async (event: string, data: Record<string, unknown>, opts: { secret?: string; t?: number } = {}) => {
   const payload = JSON.stringify({ id: `event_${crypto.randomUUID()}`, event, data, created_at: new Date().toISOString() });
   const t = opts.t ?? Date.now();
@@ -174,7 +173,6 @@ describe("user directory", () => {
     await webhook("user.created", user("user_num1"));
     await webhook("user.created", user("user_num2", { created_at: "2026-09-01T00:00:00.000Z" }));
     const first = (await find("user_num1"))!.userNumber;
-    // Numbers follow when a user is recorded, not when they joined.
     expect((await find("user_num2"))!.userNumber).toBe(first + 1);
 
     await webhook("user.updated", user("user_num1", { first_name: "Renamed", updated_at: "2026-10-05T00:00:00.000Z" }));
@@ -182,7 +180,6 @@ describe("user directory", () => {
     await webhook("user.deleted", user("user_num1"));
     expect(await find("user_num1")).toMatchObject({ userNumber: first, name: null });
 
-    // A user first seen through their deletion still takes a number.
     await webhook("user.deleted", user("user_num3"));
     expect((await find("user_num3"))!.userNumber).toBe(first + 2);
 
@@ -194,7 +191,6 @@ describe("user directory", () => {
     const stub = env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("legacy-directory"));
     await runInDurableObject(stub, (_instance: UserDirectory, state) => {
       const sql = state.storage.sql;
-      // The table as it was before numbers.
       sql.exec("DROP INDEX users_by_number");
       sql.exec("ALTER TABLE users DROP COLUMN user_number");
       const insert = (id: string, joined: string) =>
@@ -214,7 +210,6 @@ describe("user directory", () => {
       const numbered = () => Object.fromEntries(directory.list().map((u) => [u.userId, u.userNumber]));
       expect(numbered()).toEqual({ user_early: 1, user_tie_a: 2, user_tie_b: 3, user_late: 4 });
 
-      // The next sign-up continues the sequence; a restart renumbers nothing.
       directory.upsert(user("user_after") as never);
       new UserDirectory(state, env as never);
       expect(numbered()).toEqual({ user_early: 1, user_tie_a: 2, user_tie_b: 3, user_late: 4, user_after: 5 });
@@ -239,12 +234,10 @@ describe("user directory", () => {
     await webhook("user.created", user("user_badge1"));
     const first = await admin("/admin/badges/grant", { badgeId: "early-bird", userIds: ["user_badge1", "user_badge1"], note: "beta" });
     expect(await first.json()).toEqual({ granted: 1 });
-    // Re-granting keeps the first grant.
     expect(await (await admin("/admin/badges/grant", { badgeId: "early-bird", userIds: ["user_badge1"] })).json()).toEqual({ granted: 0 });
     const held = (await find("user_badge1"))?.badges as { id: string; note: string | null }[];
     expect(held).toMatchObject([{ id: "early-bird", note: "beta" }]);
 
-    // Renaming keeps holders.
     await admin("/admin/badges", { id: "early-bird", name: "Early Bird 2", icon: "sparkle" });
     const listed = (await (await admin("/admin/badges")).json()) as { badges: { id: string; name: string; icon: string | null; holders: number }[] };
     expect(listed.badges.find((b) => b.id === "early-bird")).toMatchObject({ name: "Early Bird 2", icon: "sparkle", holders: 1 });
@@ -260,7 +253,6 @@ describe("user directory", () => {
     const res = (await (await admin("/admin/badges/grant", { badgeId: "cloud-tester", userIds: "all" })).json()) as { granted: number };
     expect(res.granted).toBeGreaterThanOrEqual(2);
     expect((await find("user_all1"))?.badges).toMatchObject([{ id: "cloud-tester" }]);
-    // "all" is grant-only.
     expect((await admin("/admin/badges/revoke", { badgeId: "cloud-tester", userIds: "all" })).status).toBe(400);
 
     await webhook("user.deleted", user("user_all2"));
@@ -284,7 +276,6 @@ describe("user directory", () => {
 
     const org = await findOrg("org_team");
     expect(org).toMatchObject({ name: "Foo Corp", externalId: "acme", domains: ["foo-corp.com"], createdAt: "2026-10-01T10:00:00.000Z", deletedAt: null });
-    // Pending members are listed but not counted.
     expect(org?.memberCount).toBe(2);
     expect(org?.members).toMatchObject([
       { userId: "user_team1", email: "user_team1@example.com", name: "Ada Lovelace", role: "admin", status: "active", joinedAt: "2026-10-01T10:00:00.000Z" },
@@ -296,7 +287,6 @@ describe("user directory", () => {
 
   it("shows a member's profile whichever delivery lands first", async () => {
     await webhook("organization_membership.created", membership("om_early", "org_early", "user_early_member"));
-    // The membership lands ahead of its org: nothing to list yet.
     expect(await findOrg("org_early")).toBeUndefined();
     await webhook("organization.created", organization("org_early"));
     expect((await findOrg("org_early"))?.members).toMatchObject([{ userId: "user_early_member", email: null }]);
@@ -324,13 +314,11 @@ describe("user directory", () => {
     await webhook("organization_membership.created", membership("om_gone", "org_gone", "user_gone_member"));
     await webhook("organization.deleted", organization("org_gone"));
     await webhook("organization.updated", organization("org_gone", { updated_at: "2026-10-09T00:00:00.000Z" }));
-    // A late membership for the deleted org stays out of the listing.
     await webhook("organization_membership.created", membership("om_gone2", "org_gone", "user_gone_member2"));
     const gone = await findOrg("org_gone");
     expect(gone).toMatchObject({ name: null, externalId: null, domains: [], createdAt: "2026-10-01T10:00:00.000Z", memberCount: 0, members: [] });
     expect(gone?.deletedAt).toBeTruthy();
 
-    // An org first seen through its deletion is still recorded.
     await webhook("organization.deleted", organization("org_never_seen"));
     expect((await findOrg("org_never_seen"))?.deletedAt).toBeTruthy();
   });
@@ -341,7 +329,6 @@ describe("user directory", () => {
     await webhook("organization_membership.created", membership("om_stays", "org_left", "user_stays"));
     await webhook("organization_membership.deleted", membership("om_left", "org_left", "user_left"));
     await webhook("organization_membership.updated", membership("om_left", "org_left", "user_left", { updated_at: "2026-10-09T00:00:00.000Z" }));
-    // A delete that outruns its create leaves nothing to revive.
     await webhook("organization_membership.deleted", membership("om_late", "org_left", "user_late"));
     await webhook("organization_membership.created", membership("om_late", "org_left", "user_late"));
     const org = await findOrg("org_left");

@@ -1,14 +1,4 @@
 #!/bin/sh
-# Copies example plugins into a Zeron data dir's plugins folder and signs
-# them as that engine's account (`zeron plugin sign`), for a scratch engine:
-#
-#   ./install.sh <data-dir> <port> [plugin ...]     (default: every one here)
-#
-# The engine must be running (its IPC on <port>, its token in <data-dir>).
-# Never the production engine: port 27654, ~/.zeron and ~/.comet-native
-# (and anything under them) are refused.
-# `focus` is meant to be signed by another account: install it on that
-# account's engine, then copy its signed folder over (see rig/).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)

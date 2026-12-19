@@ -1,9 +1,3 @@
-//! End-to-end: `gh` visible only through the login shell's PATH is usable.
-//!
-//! This file must stay a single test: it mutates process env (SHELL/PATH/HOME)
-//! and warms the process-global login-shell snapshot cache, so it needs its
-//! own test binary with no parallel siblings.
-
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -82,11 +76,6 @@ printf '%s\n' '[{"number":90,"title":"Login shell pull request","url":"https://g
         ],
     );
 
-    // A GUI/service-launch environment: only the git shim is available
-    // directly, while the user's shell makes `gh` available through its
-    // login PATH. Keeping the direct PATH isolated makes this deterministic
-    // even on systems that install the real GitHub CLI in /usr/bin.
-    // SAFETY: single-test binary — nothing else reads env concurrently.
     unsafe {
         std::env::set_var("SHELL", &fake_shell);
         std::env::set_var("HOME", dir.path());

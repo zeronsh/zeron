@@ -81,7 +81,6 @@ fun ZeronRoot(model: AppModel) {
                 AnimatedContent(client != null, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "root") { signedIn ->
                     if (signedIn) MainNav(model) else SignInScreen(model)
                 }
-                // Mic prompt, keep-awake and the off-stage "call ended" snackbar.
                 sh.zeron.android.voice.VoiceHost(model.voice)
             }
         }
@@ -118,16 +117,12 @@ object Routes {
 private fun MainNav(model: AppModel) {
     val nav = rememberNavController()
     val context = androidx.compose.ui.platform.LocalContext.current
-    // Large screens (tablets, unfolded foldables): sessions beside the open chat.
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-    // (Width alone would split a phone turned sideways.)
-    // From about an iPad mini in portrait up (iPad shows its split there too).
     val wide = maxWidth >= 700.dp && maxHeight >= 480.dp
     val roomy = maxWidth >= 1100.dp
     val sidebarWidth = if (maxWidth < 1000.dp) 320.dp else 380.dp
     val shell = remember { TabletShellState() }
     val open: (String) -> Unit = { id -> if (wide) shell.select(id) else nav.navigate(Routes.chat(id)) }
-    // Folding back to a phone keeps the open chat, full screen; unfolding brings it beside the list.
     LaunchedEffect(wide) {
         if (!wide) {
             val id = shell.selected ?: return@LaunchedEffect
@@ -152,8 +147,6 @@ private fun MainNav(model: AppModel) {
             "archived" -> nav.navigate(Routes.ARCHIVED)
             "chat" -> open(route.removePrefix("chat:"))
             "welcome" -> nav.navigate(Routes.welcome(parts.getOrNull(1)))
-            // Cloud pages straight away (screenshots, tests): `cloud` · `cloud:billing` ·
-            // `cloud:repos` · `billing` · `providers[:cloud|:<device id>]` · `accounts:<target>`.
             "cloud", "billing", "providers", "accounts" -> {
                 val target = when {
                     parts[0] == "cloud" && parts.getOrNull(1) == "billing" -> Routes.BILLING
@@ -167,23 +160,18 @@ private fun MainNav(model: AppModel) {
             }
         }
     }
-    // First run after signing in: the welcome pages (once per account).
     val client by model.client.collectAsState()
     LaunchedEffect(client) {
         if (client != null && model.launch.route == null && shouldShowOnboarding(context, model)) nav.navigate(Routes.welcome(null))
     }
-    // The notification, a snackbar Retry or `voice-stage` asks for the call.
     LaunchedEffect(Unit) {
         model.voice.stageRequests.collect {
             if (nav.currentDestination?.route != Routes.VOICE) nav.navigate(Routes.VOICE) { launchSingleTop = true }
         }
     }
-    // A debug `companion` extra opens over the launch route's chat, once.
     var companionPending by rememberSaveable { mutableStateOf(model.launch.companion) }
-    // And a rig's `send-on-open` is sent there, once.
     var sendPending by rememberSaveable { mutableStateOf(model.launch.sendOnOpen) }
 
-    /** A session page with its companions wired to the nav stack (phone) or the inspector (large screens). */
     @Composable
     fun Session(id: String, onBack: () -> Unit, beside: Boolean = false) {
         val launchChat = model.launch.route?.removePrefix("chat:")
@@ -194,8 +182,6 @@ private fun MainNav(model: AppModel) {
             onOpenVoice = { nav.navigate(Routes.VOICE) { launchSingleTop = true } },
             onVoiceSettings = { nav.navigate(Routes.VOICE_SETTINGS) },
             onOpenSideChat = { side -> if (beside) shell.push(id, InspectorPage.SideChat(side)) else nav.navigate(Routes.chat(side)) },
-            // On the phone the sender's chat goes over this one, so Back returns
-            // here; beside the sidebar it takes the main column (as on iPad).
             onOpenChat = { chat -> if (beside) shell.select(chat) else nav.navigate(Routes.chat(chat)) },
             onOpenTerminal = { chat, terminal -> if (beside) shell.push(chat, InspectorPage.Terminal(terminal)) else nav.navigate(Routes.terminal(chat, terminal)) },
             onOpenSubagent = { parent, doc, title, running ->
@@ -211,8 +197,6 @@ private fun MainNav(model: AppModel) {
 
     Box(
         Modifier.fillMaxSize().onPreviewKeyEvent { e ->
-            // Hardware keyboards (iPad's): Ctrl+N new session, Ctrl+Shift+F search, Ctrl+B sidebar,
-            // Ctrl+J terminal, Ctrl+Alt+0 agents, side chats and terminals.
             if (e.type != KeyEventType.KeyDown || !(e.isCtrlPressed || e.isMetaPressed)) return@onPreviewKeyEvent false
             val chat = if (wide) shell.selected else nav.currentBackStackEntry?.takeIf { it.destination.route == Routes.CHAT }?.arguments?.getString("id")
             when {
@@ -246,7 +230,6 @@ private fun MainNav(model: AppModel) {
                     model,
                     shell,
                     roomy = roomy,
-                    // About a phone's width; narrower windows hold it at its minimum.
                     sidebarWidth = sidebarWidth,
                     sidebar = {
                         if (shell.searching) {
@@ -360,7 +343,6 @@ private fun MainNav(model: AppModel) {
             }
         }
     }
-    // Settings on a large screen: a dialog over the shell with its own pages (iPad's form sheet).
     shell.settings?.let { start ->
         SettingsDialog(model, start, onDismiss = { shell.settings = null }, openChat = { id ->
             shell.settings = null
@@ -374,11 +356,6 @@ private fun MainNav(model: AppModel) {
 
 private val TERMINAL_DEMO = listOf("git log --oneline -5", "cargo test -p zeron-veil")
 
-/**
- * Settings and the pages it leads to (Providers, Cloud, Billing, an agent's
- * logins, Archived, voice): on the phone's stack, or in the large-screen
- * Settings dialog's own. `onClose` ends the dialog from its first page.
- */
 private fun androidx.navigation.NavGraphBuilder.settingsGraph(
     nav: NavHostController,
     model: AppModel,
@@ -440,7 +417,6 @@ private fun androidx.navigation.NavGraphBuilder.settingsGraph(
     }
 }
 
-/** Large screens: Settings over the shell as a dialog with its own stack of pages. */
 @Composable
 private fun SettingsDialog(model: AppModel, start: String, onDismiss: () -> Unit, openChat: (String) -> Unit) {
     androidx.compose.ui.window.Dialog(
@@ -460,13 +436,11 @@ private fun SettingsDialog(model: AppModel, start: String, onDismiss: () -> Unit
     }
 }
 
-/** App-wide snackbars ("Archived · Undo"), just above whatever bottom chrome the page has. */
 @Composable
 private fun androidx.compose.foundation.layout.BoxScope.Toasts(model: AppModel, nav: NavHostController) {
     val host = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
         model.toasts.collect { toast ->
-            // One at a time: a new toast replaces the one showing.
             host.currentSnackbarData?.dismiss()
             launch {
                 val result = host.showSnackbar(toast.message, actionLabel = toast.action, withDismissAction = toast.action != null, duration = SnackbarDuration.Long)
@@ -485,12 +459,6 @@ private fun androidx.compose.foundation.layout.BoxScope.Toasts(model: AppModel, 
     SnackbarHost(host, Modifier.align(Alignment.BottomCenter).imePadding().navigationBarsPadding().padding(bottom = inset))
 }
 
-/**
- * The front page: the Sessions list over a Material 3 bottom app bar —
- * Settings, Search and voice as its actions, New session as its FAB (iOS's
- * bottom bar: Settings · Search · voice · New session). The bar slides away
- * while the list scrolls down and comes back on the way up.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun Home(
@@ -504,7 +472,6 @@ private fun Home(
     onVoice: () -> Unit,
     onVoiceSettings: () -> Unit,
 ) {
-    // The FAB shows its label at rest and tucks to its icon while the list scrolls down (Gmail's Compose).
     var fabExpanded by rememberSaveable { mutableStateOf(true) }
     val fabScroll = remember {
         object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
@@ -524,7 +491,6 @@ private fun Home(
                 onSearch = onSearch,
                 onSettings = onSettings,
                 searchActions = {
-                    // Tap calls (or opens the live call); hold picks the host and style.
                     if (sh.zeron.android.voice.rememberVoiceVisible(model.voice)) {
                         sh.zeron.android.voice.VoiceHeaderButton(
                             model.voice,
@@ -550,7 +516,6 @@ private fun Home(
     }
 }
 
-/** A long-press label for an icon-only control. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 private fun Tip(text: String, content: @Composable () -> Unit) {

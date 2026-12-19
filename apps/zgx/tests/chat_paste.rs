@@ -1,11 +1,3 @@
-//! A paste into the composer, as Zeron's takes one (crates/ui composer.rs
-//! `paste`): text goes in; a picture on the clipboard (a screenshot) becomes
-//! an image the message carries, the host writing it out (src/pasted.rs,
-//! stubbed by the chat fixture as `store.paste_image`). The page is the
-//! chat fixture (`ui/chat_fixture.luau`), mounted headless; a paste arrives
-//! as the platform hands it to the field (`Ui::paste_into`, with no text
-//! for an image), which the Lua test kit can't send.
-
 use std::path::PathBuf;
 
 use zgx_script::{ScriptHost, Value, testing::TestApp};
@@ -16,7 +8,6 @@ fn ui_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
 }
 
-/// The chat fixture on session `s2`, 960 by 700, the message box focused.
 fn session() -> TestApp {
     let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, ui_dir().join("chat_fixture.luau")));
     app.ui.scene.borrow_mut().resize(960., 700.);
@@ -28,7 +19,6 @@ fn session() -> TestApp {
     app
 }
 
-/// A paste into the focused field: `text`, or none (a picture).
 fn paste(app: &mut TestApp, text: Option<&str>) {
     let editor = app.ui.focused_editor().expect("the message box has the keyboard");
     app.ui.paste_into(&editor, text);
@@ -55,7 +45,6 @@ fn a_pasted_picture_is_carried_as_an_image() {
     let images = |tree: &str| tree.matches("Clipboard ").count();
     assert!(images(&tree) >= 1, "the picture rides on the composer:\n{tree}");
     assert!(!tree.contains("image.png"), "pasted picture should get a readable name, not image.png:\n{tree}");
-    // A second is a second image, not the first again.
     let one = images(&tree);
     paste(&mut app, None);
     assert!(images(&app.tree()) > one, "a second picture, beside the first");

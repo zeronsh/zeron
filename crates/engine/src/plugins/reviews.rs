@@ -1,62 +1,24 @@
-//! Who may decide: one-time review capabilities for Zeron's consent window.
-//!
-//! Allowing a plugin (`DecidePlugin {allow: true}`), taking one as yours
-//! (`SignPlugin {id}`) and allowing a template (`DecideTemplate {allow:
-//! true}`) each need a `review`: a random 32-byte capability minted by
-//! `ReviewPlugin {id, hash}` / `ReviewTemplate {pending, hash}` for exactly
-//! that plugin or package as shown, used up by the decision it was minted
-//! for, gone after [`TTL`]. Only a consent window's own host asks for one:
-//! the methods are refused to agents' scoped token
-//! ([`zeron_rpc::agent_allowed`]), and the window's Luau never sees it.
-//!
-//! A plugin's may also be asked for by another of the account's devices
-//! over the device link (Settings → Plugins' device switcher: that device's
-//! consent window shows this device's plugin as this engine lists it). A
-//! review is bound to who asked for it ([`Origin`]): one minted for this
-//! device's app is good only to this device's app, one minted for a peer
-//! only to that same peer, as the edge verified it (`fromDevice`). A dial
-//! the edge didn't verify gets none. Templates' stay this device's.
-//!
-//! What this holds against: an agent through its MCP server (here or on
-//! another device: its token can't mint, and its engine forwards a mint
-//! only for its own app), a plugin or a template (which have no IPC token
-//! at all; they reach the engine only through the app's host actions, none
-//! of which mints a review outside the consent window), another account,
-//! and a stale or replayed decision for something other than what was
-//! shown. Not against code running as the user that reads the app's full
-//! token from the data dir: that code can rewrite the data dir itself.
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use zeron_rpc::RpcError;
 
-/// How long a review stays good: a decision is made while the sheet is up.
 pub const TTL: Duration = Duration::from_secs(10 * 60);
-/// At most this many outstanding at once; the oldest goes first.
 const MAX: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// `DecidePlugin {allow: true}` or `SignPlugin {id}` on plugin `id`.
     Plugin,
-    /// `DecideTemplate {allow: true}` on waiting package `pending`.
     Template,
 }
 
-/// Who a review was minted for, and so the only one who may use it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Origin {
-    /// This device's own app (full-token local IPC).
     Local,
-    /// Another of the account's devices, as the edge verified the link.
     Peer(String),
 }
 
 impl Origin {
-    /// The origin of the call being served, if it may hold a review at all:
-    /// this device's app, or a verified peer. An agent's token or an
-    /// unverified dial may not.
     pub fn of(caller: &zeron_rpc::Caller) -> Option<Origin> {
         match caller {
             zeron_rpc::Caller::Local => Some(Origin::Local),
@@ -79,8 +41,6 @@ pub struct Reviews {
     open: HashMap<String, Review>,
 }
 
-/// The error a missing, stale or mismatched review gets: the app's sheet
-/// mints a fresh one and tries again.
 pub fn needed(what: &str) -> RpcError {
     RpcError::Failed(format!(
         "review: {what} needs Zeron's own consent window (open it there and decide again)"
@@ -88,7 +48,6 @@ pub fn needed(what: &str) -> RpcError {
 }
 
 impl Reviews {
-    /// A fresh review for `subject` as shown (`hash`), good only to `origin`.
     pub fn mint(&mut self, kind: Kind, origin: Origin, subject: &str, hash: &str) -> Result<String, RpcError> {
         self.prune();
         while self.open.len() >= MAX {
@@ -117,10 +76,6 @@ impl Reviews {
         Ok(token)
     }
 
-    /// Use up `token` for `subject` as shown (`hash`): good only once, only
-    /// for what it was minted for, only to whom it was minted for
-    /// (`origin`), only within [`TTL`]. A token presented for something
-    /// else, or by someone else, is used up too (it was leaked or misused).
     pub fn redeem(
         &mut self,
         kind: Kind,
@@ -169,7 +124,6 @@ mod tests {
             "used up"
         );
 
-        // Another plugin, another hash, another kind: refused, and used up.
         for (kind, subject, hash) in [
             (Kind::Plugin, "other", "h1"),
             (Kind::Plugin, "focus", "h2"),
@@ -181,8 +135,6 @@ mod tests {
         }
     }
 
-    /// A review is good only to whom it was minted for: this device's app,
-    /// or the very device that asked over the link.
     #[test]
     fn a_review_is_good_only_to_whom_it_was_minted_for() {
         let mut reviews = Reviews::default();

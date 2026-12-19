@@ -1,6 +1,3 @@
--- Multi-line text field: auto-grow with a cap, and a commit message's
--- subject count.
-
 local TextArea = require("@ds/text_area")
 local kit = require("@demos/kit")
 

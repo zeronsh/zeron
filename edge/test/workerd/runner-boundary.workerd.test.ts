@@ -1,10 +1,3 @@
-/**
- * The Cloud runner trust boundary (docs/design/cloud-device.md, "Trust
- * boundary"): a runner token — possibly stolen by code running in the
- * sandbox — acts as its device, never as the whole user. Like any of the
- * person's devices it reaches their other devices and chats; it never hosts
- * another device's room or writes rows it doesn't own.
- */
 import { describe, expect, it } from "vitest";
 import { encodeHlc, type Op } from "../../src/registry-core";
 import { call, newUser, userBearer, type TestUser } from "./cloud-helpers";
@@ -25,7 +18,6 @@ const rows = async (bearer: string) =>
   ((await (await call("GET", "/registry/org1/rows", bearer)).json()) as { rows: WireRow[] }).rows;
 const find = (list: WireRow[], kind: string, id: string) => list.find((r) => r.kind === kind && r.id === id);
 
-/** A user with a laptop-hosted chat/session/space and a Cloud device. */
 const world = async () => {
   const u: TestUser = newUser("tb");
   const laptop = `laptop-${rand()}`;
@@ -135,7 +127,6 @@ describe("registry writes", () => {
     expect(find(all, "chats", laptopChat)?.deleted).toBe(false);
     expect(find(all, "chats", cloudChat)?.fields.deviceId).toBe(cloud);
 
-    // It may set a laptop chat's fields (not its host), and start a chat there.
     const startedThere = `lc-${rand()}`;
     const allowed = await push(
       runner,
@@ -150,7 +141,6 @@ describe("registry writes", () => {
     expect(find(after, "chats", laptopChat)?.fields).toMatchObject({ deviceId: laptop, title: "renamed from Cloud", archived: true });
     expect(find(after, "chats", startedThere)?.fields.deviceId).toBe(laptop);
 
-    // The same writes from the user's own bearer are not restricted.
     expect((await push(user, [upsert("devices", laptop, { name: "Renamed" }, laptop)])).applied).toBe(1);
   });
 });
@@ -161,18 +151,13 @@ describe("registry reads", () => {
     type Pulled = { seq: number; full: boolean; rows: WireRow[] };
     const pull = async (bearer: string, since: number) =>
       (await (await call("GET", `/registry/org1/rows?since=${since}`, bearer)).json()) as Pulled;
-    // Caught up as of now, as a machine that synced before the change is
-    // (its cursor past the laptop's rows, which it was never sent).
     const head = (await pull(user, 0)).seq;
     const first = await pull(runner, head);
     expect(first.full).toBe(true);
     expect(find(first.rows, "chats", laptopChat)).toBeDefined();
-    // At that cursor still: maybe it never got the reply, so again, but at
-    // most three times in all (a quiet room can't tell applied from lost).
     expect((await pull(runner, head)).full).toBe(true);
     expect((await pull(runner, head)).full).toBe(true);
     expect((await pull(runner, head)).full).toBe(false);
-    // Past it (applied, and a row since): incremental from then on.
     await push(user, [upsert("chats", laptopChat, { title: "renamed" }, "laptop")]);
     const after = (await pull(user, 0)).seq;
     const caughtUp = await pull(runner, after);
@@ -198,7 +183,6 @@ describe("registry reads", () => {
     expect(find(seen, "spaces", space)).toBeDefined();
     expect(find(seen, "preferences", "sidebar")).toBeUndefined();
 
-    // WebSocket: the hello state and every broadcast.
     const socket = (await call("GET", "/registry/org1/ws", runner, undefined, ws)).webSocket!;
     socket.accept();
     const frames: Record<string, unknown>[] = [];
@@ -217,10 +201,8 @@ describe("registry reads", () => {
     await expect.poll(() => frames.filter((f) => f.t === "rows").length).toBe(2);
     const broadcasts = frames.filter((f) => f.t === "rows") as { rows: WireRow[] }[];
     expect(broadcasts[0]!.rows.map((r) => r.id)).toEqual([laptopChat]);
-    expect(broadcasts[1]!.rows).toEqual([]); // the cursor still advances
+    expect(broadcasts[1]!.rows).toEqual([]);
 
-    // Its pushes over the socket get per-op errors plus a partial ack, and
-    // its presence/attribution is its verified device, not the claimed one.
     socket.send(JSON.stringify({ t: "push", batch: "ws-1", ops: [upsert("chats", laptopChat, { deviceId: cloud }, cloud)] }));
     await expect.poll(() => frames.some((f) => f.t === "ack" && f.batch === "ws-1")).toBe(true);
     expect(frames.find((f) => f.t === "error" && f.code === "not_owner")).toMatchObject({

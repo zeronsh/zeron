@@ -1,5 +1,3 @@
--- Text field: every piece and state.
-
 local ds = require("@ds")
 local kit = require("@demos/kit")
 

@@ -1,12 +1,3 @@
--- A reply's work (ds/activity) with a Read of a picture whose result the
--- engine kept a copy of (its `pictures`, the tool's `previewPaths`), a Read
--- of another that kept none, and a command whose result kept two, for
--- tests/tool_pictures.test.luau. The
--- pictures are read from where the transcript reads an agent's shown ones
--- (stubbed: each path is the picture, nothing read).
--- Here, beside app.luau, as a mounted script loads modules from its own
--- directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

@@ -1,25 +1,8 @@
-//! Quitting with "Keep Zeron running after you quit" off (Settings →
-//! General; the engine's `crates/engine/src/keep_running.rs`).
-//!
-//! On (the default) nothing happens here: the engine keeps running, as it
-//! always has. Off: the app tells its engine it quit, and the engine stops
-//! once nothing is pending. Work still running is never ended silently:
-//! the app asks first — "N chats are still working. Keep running in the
-//! background until they finish, or stop them now?" — and only "Stop them
-//! now" stops them (each chat's own Stop). Anything that keeps the question
-//! from being asked (no engine, no answer) leaves the engine running.
-//!
-//! The question's words are the scripts' (`ui.t`, in the language the app
-//! shows), handed over as they change (`app.quit_words`): by the time the
-//! app quits, its scripts are gone.
-
 use std::cell::RefCell;
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
-/// The question, in the app's language: the message for one chat and for
-/// many (its count written as [`COUNT_MARK`]), the detail, and the buttons.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Words {
     pub one: String,
@@ -29,7 +12,6 @@ pub struct Words {
     pub stop: String,
 }
 
-/// The count the scripts word "many" with, replaced by the real one.
 pub const COUNT_MARK: &str = "999999";
 
 impl Default for Words {
@@ -49,7 +31,6 @@ impl Words {
         if working == 1 {
             self.one.clone()
         } else {
-            // (However the scripts' number formatting grouped it.)
             ["999,999", "999\u{a0}999", "999\u{202f}999", "999 999", "999.999", COUNT_MARK]
                 .iter()
                 .fold(self.other.clone(), |text, mark| text.replace(mark, &working.to_string()))
@@ -61,7 +42,6 @@ thread_local! {
     static WORDS: RefCell<Words> = RefCell::new(Words::default());
 }
 
-/// `app.quit_words`: the scripts' words for the question.
 pub fn install(host: &zgx_script::ScriptHost) {
     host.action("app.quit_words", |args| {
         let field = |key: &str| {
@@ -83,16 +63,12 @@ pub fn install(host: &zgx_script::ScriptHost) {
     });
 }
 
-/// What the person chose for work still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     KeepRunning,
     StopNow,
 }
 
-/// What to tell the engine, given what it said: nothing (it keeps running),
-/// or `AppQuitting` with whether to stop the work — asking the person
-/// only when there's work to stop.
 pub fn decide(check: &Json, ask: impl FnOnce(usize) -> Choice) -> Option<Json> {
     if check["keepRunning"].as_bool() != Some(false) {
         return None;
@@ -102,7 +78,6 @@ pub fn decide(check: &Json, ask: impl FnOnce(usize) -> Choice) -> Option<Json> {
     Some(json!({ "stopWork": stop_work }))
 }
 
-/// After the app's windows have closed, as it quits.
 pub fn after_quit() {
     let Some((port, data_dir)) = crate::engine::get().ipc_endpoint() else {
         return;
@@ -112,7 +87,6 @@ pub fn after_quit() {
     };
     let check = match call("QuitCheck", json!({})) {
         Ok(check) => check,
-        // No engine, or one too old to know the setting: it runs on.
         Err(error) => {
             eprintln!("zeron-zgx: quit: the engine didn't say what's running ({error}); it keeps running");
             return;
@@ -127,20 +101,14 @@ pub fn after_quit() {
     }
 }
 
-/// The question, as a native alert (macOS). Elsewhere work keeps running
-/// until it finishes: nothing is stopped without asking.
 #[cfg(target_os = "macos")]
 fn ask(words: &Words, working: usize) -> Choice {
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
     let string = |text: &str| -> *mut Object {
         let text = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
-        // SAFETY: a NUL-terminated UTF-8 string; NSString copies it.
         unsafe { msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()] }
     };
-    // SAFETY: AppKit on the main thread (where the app's run ended), with
-    // its shared application still there; NSAlert is modal and returns the
-    // button pressed (1000 for the first).
     unsafe {
         let alert: *mut Object = msg_send![class!(NSAlert), new];
         let _: () = msg_send![alert, setMessageText: string(&words.message(working))];
@@ -170,7 +138,6 @@ mod tests {
         let check = json!({ "keepRunning": true, "working": 3 });
         assert_eq!(decide(&check, |_| { asked.set(true); Choice::StopNow }), None);
         assert!(!asked.get());
-        // An engine that doesn't say keeps running too.
         assert_eq!(decide(&json!({}), |_| Choice::StopNow), None);
     }
 

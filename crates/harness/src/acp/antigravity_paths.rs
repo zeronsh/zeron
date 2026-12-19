@@ -3,16 +3,21 @@ use std::path::{Path, PathBuf};
 use crate::HarnessError;
 
 pub(super) fn home() -> Result<PathBuf, HarnessError> {
+    resolve_override(None)
+}
+
+pub(super) fn resolve_override(
+    gemini_home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, HarnessError> {
     let cwd = std::env::current_dir()?;
-    // sign-in starts in home; anchor every launch there so project cwd changes
-    // cannot switch the settings and credentials used after authentication.
-    let child_cwd = std::env::var_os("HOME")
-        .map(|home| cwd.join(home))
-        .unwrap_or(cwd);
-    let gemini_home = std::env::var_os("GEMINI_HOME");
     let home = user_home()?;
+    let child_cwd = home.as_deref().map(|h| cwd.join(h)).unwrap_or(cwd);
+    let override_or_env = match gemini_home {
+        Some(value) => Some(value.to_os_string()),
+        None => std::env::var_os("GEMINI_HOME"),
+    };
     resolve_home(
-        gemini_home.as_deref().map(Path::new),
+        override_or_env.as_deref().map(Path::new),
         home.as_deref(),
         &child_cwd,
     )
@@ -126,7 +131,6 @@ pub(super) fn passwd_entry(name: Option<&str>) -> Result<(String, PathBuf), Harn
     loop {
         let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
         let mut result = std::ptr::null_mut();
-        // reentrant lookups keep other auth tasks from overwriting the returned strings.
         let status = unsafe {
             match &name {
                 Some(name) => libc::getpwnam_r(
@@ -154,7 +158,6 @@ pub(super) fn passwd_entry(name: Option<&str>) -> Result<(String, PathBuf), Harn
                 "cannot resolve GEMINI_HOME through the user database; set an absolute path".into(),
             ));
         }
-        // a successful lookup initializes entry; its strings live in buffer until copied.
         let (username, home) = unsafe {
             let entry = entry.assume_init();
             if entry.pw_name.is_null() || entry.pw_dir.is_null() {

@@ -1,21 +1,3 @@
--- Settings' host calls, answered here as the host would (no engine or edge
--- in a test host): your profile and card, your organization, its members
--- and invitations, this computer's engine settings and banners. The shell's
--- fixture requires it, so Settings' pages build headless; the tests drive
--- it (tests/settings_in_place.test.luau).
---
--- What was asked, in order, is `settings_stub_calls` (a state, "name" or
--- "name:detail" each). `ui.command`s change the data as the edge would on
--- its own, or make the next change fail:
---   settings_stub.sign_in          signed in as Ada, in org_1 (else signed out)
---   settings_stub.restoring        the engine hasn't answered yet
---   settings_stub.signed_out       the engine says signed out
---   settings_stub.open_account     a way in to `settings/account` (a link)
---   settings_stub.member_joins     someone accepts an invitation
---   settings_stub.refuse_next      the next change is refused ("refused")
---   settings_stub.not_admin        you're a member, not an admin, from now on
---   settings_stub.signed_in_again  the browser sign-in a delete waits on lands
-
 local host = require("@app/screens/settings/host")
 local api = require("@account/api")
 local auth = require("@account/auth")
@@ -23,22 +5,18 @@ local auth = require("@account/auth")
 local M = {}
 
 local calls = ui.state("settings_stub_calls", {} :: { string })
+local voice = ui.state("settings_stub_voice", { cohere = "absent", supported = true } :: any)
 local refuse = ui.state("settings_stub_refuse", false)
 local role = ui.state("settings_stub_role", "admin")
 local about_next = ui.state("settings_stub_about_next", "ok")
 local delete_word = ui.state("settings_stub_delete_word", "ok")
--- What a delete after signing in again answers: "ok", "wait" (until
--- `settings_stub.signed_in_again`, or cancelled), or a refusal.
 local step_up_word = ui.state("settings_stub_step_up_word", "ok")
--- The account's signing keys: "some" (this computer's, one new on another
--- device, one revoked; listed out of order) or "none".
 local keys_mode = ui.state("settings_stub_keys", "some")
 local signing_keys = {
 	{ key = "k_dev", fingerprint = "9f3a 21c0 77be 04d1 aa10 bb20 cc30 dd40", device_name = "dev", device_id = "d_dev", this_device = false, created_at = 1793600000 },
 	{ key = "k_old", fingerprint = "0b0b 1c1c 2d2d 3e3e 4f4f 5a5a 6b6b 7c7c", device_name = "old-laptop", device_id = "d_old", this_device = false, created_at = 1780000000, revoked_at = 1785000000 },
 	{ key = "k_mac", fingerprint = "a1b2 c3d4 e5f6 0718 2930 4a5b 6c7d 8e9f", device_name = "Ada's MacBook Pro", device_id = "d_mac", this_device = true, created_at = 1790000000 },
 }
--- That wait, while it's open.
 local signing_in: { ok: any, bad: any }? = nil
 local function waiting(): any
 	local p = {}
@@ -61,9 +39,7 @@ local function signed_in_again(word: string?)
 		w.ok(true)
 	end
 end
--- What the next photo upload answers ("ok", or a refusal like "too_large").
 local photo_word = ui.state("settings_stub_photo_word", "ok")
--- The last square a photo was cut at, for a test to read.
 local last_crop = ui.state("settings_stub_last_crop", {} :: any)
 local photo_n = 0
 
@@ -71,7 +47,6 @@ local function log(entry: string)
 	calls:push(entry)
 end
 
--- A promise already settled, as the host's settle: `:after` at once.
 local function settled(value: any, word: string?): any
 	local p = { done = true, value = if word then nil else value, error = if word then { message = word } else nil }
 	function p.after(self: any, ok: ((any) -> ())?, bad: ((any) -> ())?)
@@ -86,7 +61,6 @@ local function settled(value: any, word: string?): any
 	return p
 end
 
--- A change: refused if asked to be, else `value`.
 local function change(value: any): any
 	if refuse:peek() then
 		refuse:set(false)
@@ -125,9 +99,11 @@ local engine: { [string]: any } = {
 	GetTitleSettings = {},
 	GetNativeSubagents = { switchable = { "claude-code" }, off = {} },
 	GetCodeMode = { supported = { "codex", "muse" }, enabled = {} },
+	GetZeronMcpOnly = { supported = { "claude-code", "codex", "pi" }, on = {} },
 	GetBackgroundSettings = { keepRunningAfterQuit = true },
 }
 local banners = { desktop = true, background_only = true, agent_updates = true }
+local error_reporting = { enabled = true, envDisabled = false }
 
 local function find(list: { any }, id: string): number?
 	for i, item in list do
@@ -143,7 +119,17 @@ local answers: { [string]: (arg: any) -> any } = {
 		return settled(table.clone(me))
 	end,
 	["dictation.call"] = function(arg: any)
-		return settled(if arg.op == "status" then { installed = false, size = 670479942 } elseif arg.op == "inputs" then {} else nil)
+		local v = voice:peek()
+		return settled(if arg.op == "status"
+			then {
+				supported = v.supported,
+				models = {
+					{ id = "parakeet-ultra-q8", name = "Parakeet Ultra", size = 740363168, memory = 1150000000, installed = true, present = true, marks = { "nvidia", "moondream" }, languages = table.create(25, "") },
+					{ id = "cohere-transcribe-q5", name = "Cohere Transcribe", size = 1796963840, memory = 2800000000, installed = v.cohere == "installed", present = v.cohere ~= "absent", slow = true, marks = { "cohere" }, languages = table.create(14, "") },
+				},
+			}
+			elseif arg.op == "inputs" then {}
+			else nil)
 	end,
 	["account.rename"] = function(name: string)
 		local r = change(nil)
@@ -154,10 +140,6 @@ local answers: { [string]: (arg: any) -> any } = {
 		me.name, me.first_name, me.last_name = name, first or name, rest or ""
 		return settled(table.clone(me))
 	end,
-	-- Profile's title, photo and deleting the account, as the edge answers
-	-- (src/settings.rs). `settings_stub_delete_word`: what the next delete
-	-- answers ("ok", or a refusal like "last_admin");
-	-- `settings_stub_photo_word`: the next photo upload's.
 	["account.set_title"] = function(title: string)
 		local r = change(nil)
 		if r.error then
@@ -184,7 +166,6 @@ local answers: { [string]: (arg: any) -> any } = {
 		last_crop:set({ x = arg.x, y = arg.y, side = arg.side })
 		return settled(table.clone(me))
 	end,
-	-- A photo's file: the app's own PNG, whatever the address.
 	["account.photo_file"] = function()
 		return settled("assets/favicons/zeron.png")
 	end,
@@ -291,6 +272,9 @@ local answers: { [string]: (arg: any) -> any } = {
 				return r
 			end
 			local get = "Get" .. string.sub(m, 4)
+			if m == "SetZeronMcpOnly" or m == "SetCodeMode" or m == "SetNativeSubagents" then
+				log(`settings.engine:{m}:{arg.params.harness}:{arg.params.targetDeviceId or ""}`)
+			end
 			if m == "SetCommitCredit" then
 				engine[get] = { enabled = arg.params.enabled, cloud = false }
 			elseif m == "SetWorktreeSettings" then
@@ -299,6 +283,16 @@ local answers: { [string]: (arg: any) -> any } = {
 				engine[get] = w
 			elseif m == "SetTitleSettings" or m == "SetBackgroundSettings" then
 				engine[get] = arg.params
+			elseif m == "SetZeronMcpOnly" then
+				local cur = engine[get]
+				local on = table.clone(cur.on)
+				local idx = table.find(on, arg.params.harness)
+				if arg.params.enabled and not idx then
+					table.insert(on, arg.params.harness)
+				elseif not arg.params.enabled and idx then
+					table.remove(on, idx)
+				end
+				engine[get] = { supported = cur.supported, on = on }
 			elseif m == "SetCodeMode" then
 				local cur = engine[get]
 				local enabled = table.clone(cur.enabled)
@@ -330,19 +324,32 @@ local answers: { [string]: (arg: any) -> any } = {
 		end
 		return r
 	end,
+	["errors.get"] = function()
+		return settled({
+			enabled = error_reporting.enabled and not error_reporting.envDisabled,
+			envDisabled = error_reporting.envDisabled,
+		})
+	end,
+	["errors.set"] = function(on: any)
+		local r = change(nil)
+		if r.error then
+			return r
+		end
+		error_reporting.enabled = on == true
+		return settled({
+			enabled = error_reporting.enabled and not error_reporting.envDisabled,
+			envDisabled = error_reporting.envDisabled,
+		})
+	end,
 	["agents.update"] = function()
 		return settled(nil)
 	end,
 	["agents.set_update_policy"] = function()
 		return settled(nil)
 	end,
-	-- The release feed and the engine's updater (src/about.rs): what the
-	-- next check and update answer is `settings_stub_about_next`
-	-- ("ok", "pending", or an outcome word).
 	["about.check"] = function()
 		local next = about_next:peek()
 		if next == "pending" then
-			-- (Still on its way: never settles.)
 			return { done = false, after = function() end }
 		elseif next ~= "ok" then
 			return settled(nil, next)
@@ -352,14 +359,12 @@ local answers: { [string]: (arg: any) -> any } = {
 	["about.apply"] = function()
 		local next = about_next:peek()
 		if next == "pending" then
-			-- (Still on its way: never settles.)
 			return { done = false, after = function() end }
 		elseif next ~= "ok" then
 			return settled(nil, next)
 		end
 		return settled({ version = "0.2.140" })
 	end,
-	-- This computer's fonts (src/fonts.rs), a few of each kind.
 	["fonts.list"] = function()
 		return settled({
 			{ family = "Fira Code", mono = true },
@@ -368,8 +373,6 @@ local answers: { [string]: (arg: any) -> any } = {
 			{ family = "Noto Serif", mono = false },
 		})
 	end,
-	-- A background image kept: the picked file itself (the app's own PNG,
-	-- so a headless host can draw it), 512 square.
 	["wallpaper.keep"] = function(arg: any)
 		local name = string.match(arg.path, "[^/]+$") or arg.path
 		return settled({ path = arg.path, name = name, w = 512, h = 512 })
@@ -381,6 +384,8 @@ local function detail(arg: any): string
 		return arg
 	elseif type(arg) == "table" then
 		return arg.id or arg.method or arg.name or arg.path or ""
+	elseif type(arg) == "boolean" then
+		return tostring(arg)
 	end
 	return ""
 end
@@ -397,16 +402,12 @@ stub.invoke = function(name: string, arg: any?)
 		signed_in_again("cancelled")
 	end
 end
--- A photo picked: the app's own PNG, so a headless host can draw it.
 stub.open_files = function(_opts: any): any
 	log("open_files")
 	return settled({ { path = "assets/favicons/zeron.png", name = "zeron.png", size = 1, type = "image/png" } })
 end
 
--- The account's own calls (account/api), the same way.
 local apis = api :: any
--- (No username yet: a card's art is WebP, which a headless host can't
--- draw, so Profile shows the way to one.)
 apis.username = function(): any
 	log("account.username")
 	return settled(nil)
@@ -440,17 +441,9 @@ apis.invite = function(_org: string, emails: { string }): any
 	end
 	return settled({ sent = sent, failed = failed })
 end
--- This computer's agents and another device's (account/agents): one each, so
--- a switch of device shows whose.
 local agents = require("@account/agents")
 local function agents_of(target: string?): any
-	-- Cloud (the engine answers for it from the vault): Claude Code and
-	-- Codex, always installed; Codex with an account, so on. Muse Code
-	-- signs in there as on a computer. Its keys, a row per vendor, as the
-	-- engine lists them.
 	if target == "cloud" then
-		-- As the engine lists Cloud's cards: every agent's accounts by the
-		-- group they fill, each group with its sign-in and its API key.
 		local function one(id: string, name: string, mark: string, group: any, accounts: { any }): any
 			group.accounts = accounts
 			return {
@@ -509,8 +502,6 @@ agent_stub.target = function(device: string?)
 	log(`agents.target:{device or ""}`)
 	agents.now:set(agents_of(device))
 end
--- A sign-in here is Claude's that asks for a code pasted back (no loopback
--- port free); the code finishes it with an account, or Cancel gives it up.
 local function set_login(id: string, login: string, account: any?)
 	local now = table.clone(agents.now:peek())
 	local list = {}
@@ -527,9 +518,8 @@ local function set_login(id: string, login: string, account: any?)
 	now.list = list
 	agents.now:set(now)
 end
--- A key added on a card: kept (Cloud's vault, or this Mac's agent).
-agent_stub.add_key = function(id: string, provider: string, _key: string, _name: string?): any
-	log(`agents.add_key:{id}:{provider}`)
+agent_stub.add_key = function(id: string, provider: string, _key: string, name: string?): any
+	log(if name then `agents.add_key:{id}:{provider}:{name}` else `agents.add_key:{id}:{provider}`)
 	local p = {}
 	function p.after(_self: any, ok: ((any) -> ())?, _bad: ((any) -> ())?)
 		if ok then
@@ -554,7 +544,6 @@ agent_stub.complete = function(id: string, code: string)
 	set_login(id, "idle", { id = "acc_1", email = "ada@example.net", plan = "Max", session = 0.2, week = 0.4, active = true })
 end
 
--- Renaming a device (account/sessions), as the engine would answer.
 local sessions_stub = require("@account/sessions") :: any
 sessions_stub.rename_device = function(id: string, name: string): any
 	log(`sessions.rename_device:{id}:{name}`)
@@ -570,7 +559,6 @@ auths.sign_out = function(done: (() -> ())?)
 	end
 end
 
--- The launch before the engine has answered, and the engine saying signed out.
 ui.command {
 	id = "settings_stub.restoring",
 	title = "The engine hasn't answered yet",
@@ -595,7 +583,6 @@ ui.command {
 		if at then
 			table.remove(invitations, at)
 		end
-		-- (The page asks again: the edge doesn't tell.)
 		local store = require("@app/screens/settings/store")
 		store.load_members()
 		store.load_invitations()
@@ -627,8 +614,6 @@ ui.command {
 		require("@app/screens/shell/route").settings("account")
 	end,
 }
--- What the main window's theme overrides now (ds.look): its accent, a
--- syntax colour and its fonts, for a test to read.
 local window_theme = ui.state("settings_stub_window_theme", {} :: { [string]: any })
 ui.command {
 	id = "settings_stub.read_theme",
@@ -644,20 +629,14 @@ ui.command {
 			mono = t["font.mono"],
 			secondary = t["text.secondary"],
 			tertiary = t["text.tertiary"],
-			-- (The page's and sidebar's fill and edge, when the window's
-			-- theme says its own.)
 			page_bg = t["zeron.inset.bg"],
 			page_edge = t["zeron.inset.edge"],
-			-- "Accent colour throughout": a status dot, a find's highlight,
-			-- an @file token, a list marker, and a link's ink (nil: the
-			-- text's own).
 			working_dot = t["zeron.status.dot.working"],
 			working = t["zeron.status.working"],
 			find = t["zeron.editor.match"],
 			file_token = t["zeron.composer.token.file"],
 			marker = t["zeron.prose.marker"],
 			link = require("@ds/look").accented_ink(nil)(),
-			-- What the accent's own token is, and what the theme's says.
 			accented_ink = ui.theme.get("zeron.accented.ink"),
 			accent_ink = ui.theme.get("accent"),
 		})
@@ -671,6 +650,13 @@ ui.command {
 	end,
 }
 ui.command {
+	id = "settings_stub.error_reporting_env_disabled",
+	title = "Error reporting disabled by env",
+	run = function()
+		error_reporting.envDisabled = true
+	end,
+}
+ui.command {
 	id = "settings_stub.not_admin",
 	title = "Not an admin",
 	run = function()
@@ -678,10 +664,7 @@ ui.command {
 	end,
 }
 
--- Cloud, Billing and GitHub for Cloud (Settings → Cloud and → Billing),
--- the same way: none until `cloud_stub.offer`.
 require("./cloud_stub")
--- The ACP registry's agents (Settings → Providers → Add an agent).
 require("./registry_stub")
 
 return M

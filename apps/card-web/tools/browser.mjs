@@ -1,6 +1,3 @@
-// A headless Chrome for the tools, through puppeteer-core: the Chrome on this
-// machine (`CHROME` names another), with WebGL on. `page.goto` then
-// `settle(page)` waits for the card to have drawn.
 import puppeteer from "puppeteer-core";
 
 const CHROMES = [
@@ -15,7 +12,7 @@ export async function launch({ swiftshader = false } = {}) {
   const { access } = await import("node:fs/promises");
   let executablePath = null;
   for (const c of CHROMES) {
-    try { await access(c); executablePath = c; break; } catch { /* next */ }
+    try { await access(c); executablePath = c; break; } catch { }
   }
   if (!executablePath) throw new Error("no Chrome found; set CHROME to its executable");
   const args = ["--no-first-run", "--hide-scrollbars", "--disable-gpu-sandbox", "--force-color-profile=srgb"];

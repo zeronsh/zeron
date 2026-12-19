@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""Make every platform's app icon from the art in dist/icon.
-
-    scripts/make-app-icons.py     (needs rsvg-convert, Pillow and Xcode 26+)
-
-dist/icon holds the two finished macOS icons (Default and Dark) and the mark
-alone in ink and ivory. Where a platform can follow the system it gets both
-looks; where it can't (Windows, Linux, macOS before 26) it gets Dark, which
-reads on any taskbar. It also writes the logo the apps draw themselves, the
-mark alone, as each one's zeron-logo.svg.
-
-The results are committed, so packaging needs none of this. Run it when the art
-changes. dist/macos/Zeron.icon/icon.json and the Android colours are written by
-hand; icon.json is tuned to render like the two finished icons. Android is flat
-on purpose: ink and ivory, with the mark and tile as separate layers.
-"""
 
 import io
 import re
@@ -33,9 +18,6 @@ INK = "#141418"
 IVORY = "#F4F1EA"
 MARK = re.search(r' d="([^"]+)"', (ART / "zeron-mark-solid-ink.svg").read_text()).group(1)
 
-# The mark on its 1024 canvas is 700 wide. For a small space, a browser tab or a
-# logo in an app, it's framed square with the canvas's margin taken off: every
-# caller draws it in a square box, and some stretch what doesn't fit.
 TIGHT_AT, TIGHT = 122, 780
 LOGO = re.sub(
     r"(-?\d+\.\d+),(-?\d+\.\d+)",
@@ -45,12 +27,10 @@ LOGO = re.sub(
 
 CORNER_OVER_TILE = 185.4 / 824
 
-# The mark's squares, by row, and where the finished icon has a square in each.
 GRID = ("11101", "11011", "10111")
 ROW_CENTRES = (370, 512, 655)
 FIRST_SQUARE_X, MARK_LEFT, MARK_TOP, MARK_BOTTOM = 225, 162, 306, 718
 
-# icon.json's gradients, for what's behind iOS's corners.
 LIGHT_TILE = ((252, 252, 249), (233, 229, 222))
 DARK_TILE = ((37, 37, 43), (9, 9, 12))
 
@@ -73,7 +53,6 @@ def logo_svg(fill):
 
 
 def inset(icon, size, tile):
-    """The finished icon at `tile` pixels, centred on a clear `size` canvas."""
     canvas = Image.new("RGBA", (size, size))
     scaled = icon.resize((tile, tile), Image.LANCZOS)
     at = (size - tile) // 2
@@ -82,7 +61,6 @@ def inset(icon, size, tile):
 
 
 def macos_before_26(dark):
-    # Apple's grid: an 824 tile on 1024, shadow baked in. The dmg shows it too.
     shadow = rsvg(
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
         '<filter id="s" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="14"/></filter>'
@@ -95,12 +73,9 @@ def macos_before_26(dark):
 
 
 def snapped(dark, size, tile, cell):
-    """A frame too small for the art: the same tile, with its squares redrawn
-    on whole pixels. Scaled down, the 1 pixel gaps between them go grey."""
     frame = inset(dark, size, tile)
     at = (size - tile) // 2
     scale = tile / dark.width
-    # Clear the mark from the tile, keeping the tile's gradient behind it.
     left = max(at + int(MARK_LEFT * scale) - 2, 1)
     for y in range(at + int(MARK_TOP * scale) - 1, at + int(MARK_BOTTOM * scale) + 2):
         colour = frame.getpixel((left, y))
@@ -123,7 +98,6 @@ def snapped(dark, size, tile, cell):
 
 
 def windows_ico(dark, path):
-    # Size → the square's side in whole pixels; larger frames scale the art.
     small = {16: 2, 24: 3, 32: 4, 48: 6}
     frames = []
     for size in (16, 24, 32, 48, 64, 128, 256):
@@ -139,8 +113,6 @@ def windows_ico(dark, path):
 
 
 def ios_render(rendition, tile, work):
-    """iOS draws its own corners, so its icons are square and opaque: Apple's
-    render, with the tile's gradient carried out behind its rounded corners."""
     out = Path(work) / f"{rendition}.png"
     subprocess.run(
         [ICTOOL, str(DOCUMENT), "--export-image", "--output-file", str(out), "--platform", "iOS",
@@ -154,14 +126,11 @@ def ios_render(rendition, tile, work):
         ramp.putpixel((0, y), tuple(round(a + (b - a) * y / 1023) for a, b in zip(top, bottom)) + (255,))
     square = ramp.resize((1024, 1024))
     square.alpha_composite(Image.open(out).convert("RGBA"))
-    # The render's edge has a light rim baked in, and iOS draws its own. A little
-    # larger puts this one outside the system's mask.
     larger = square.resize((1075, 1075), Image.LANCZOS)
     return larger.crop((25, 25, 1049, 1049)).convert("RGB")
 
 
 def adaptive_favicon():
-    """A tab icon that follows the system: ink on a light tab, ivory on a dark one."""
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {TIGHT} {TIGHT}">\n'
         "<style>\n"
@@ -174,9 +143,6 @@ def adaptive_favicon():
 
 
 def android_foreground():
-    """The adaptive icon's foreground, flat, its colour from values/ and
-    values-night/. The mark takes the same share of the 72dp a launcher shows as
-    of the 1024 canvas, and so stays well inside the 66dp safe circle."""
     scale = round(72 / 1024, 5)
     at = round((108 - 1024 * scale) / 2, 4)
     return (
@@ -199,12 +165,10 @@ def android_foreground():
 def main():
     dark = Image.open(ART / "zeron-solid-macos-Dark.png").convert("RGBA")
 
-    # macOS.
     (DOCUMENT / "Assets").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ART / "zeron-mark-solid-ink.svg", DOCUMENT / "Assets/mark.svg")
     macos_before_26(dark).save(ROOT / "dist/macos/icon-1024.png")
 
-    # Linux and Windows.
     inset(dark, 1024, 896).save(ROOT / "dist/zeron.png")
     windows_ico(dark, ROOT / "dist/windows/zeron.ico")
     (ROOT / "dist/zeron.svg").write_text(
@@ -214,7 +178,6 @@ def main():
         "</svg>\n"
     )
 
-    # iOS. Tinted is grayscale on black, which the system colours itself.
     ios = ROOT / "apps/ios/Zeron/Assets.xcassets/AppIcon.appiconset"
     with tempfile.TemporaryDirectory() as work:
         light_icon = ios_render("Default", LIGHT_TILE, work)
@@ -228,12 +191,8 @@ def main():
     )
     tinted.convert("RGB").save(ios / "AppIcon1024-tinted.png")
 
-    # Android.
     (ROOT / "apps/android/app/src/main/res/drawable/ic_launcher_foreground.xml").write_text(android_foreground())
 
-    # The website. Tabs take favicon.svg, and the PNGs are for browsers that
-    # can't. Its pages are dark whatever the system's look, so their logos stay
-    # ivory: ink would vanish. The home-screen icon can't follow the system.
     site = ROOT / "apps/landing/public"
     (site / "favicon.svg").write_text(adaptive_favicon())
     (site / "assets/icons/zeron-mark-solid-ivory.svg").write_text(logo_svg(IVORY))
@@ -241,14 +200,11 @@ def main():
     rsvg(logo_svg(IVORY), 128).save(site / "assets/zeron-favicon-dark.png")
     dark_icon.resize((180, 180), Image.LANCZOS).save(site / "assets/zeron-app-icon.png")
 
-    # The logo the apps draw themselves. Desktop and zgx tint it, iOS and Android
-    # take its shape only. After changing it, run apps/zgx/tools/icon_svgs.py.
     (ROOT / "assets/icons/zeron-logo.svg").write_text(logo_svg("currentColor"))
     (ROOT / "apps/zgx/ui/assets/icons/ui/zeron-logo.svg").write_text(logo_svg("currentColor"))
     (ROOT / "apps/ios/Zeron/Assets.xcassets/zeron-logo.imageset/zeron-logo.svg").write_text(logo_svg("#000000"))
     (ROOT / "apps/android/icons/zeron.svg").write_text(logo_svg("#000000"))
 
-    # zgx's sample project pictures: Zeron's, and the iOS app's.
     favicons = ROOT / "apps/zgx/ui/assets/favicons"
     inset(dark, 64, 60).save(favicons / "zeron.png")
     light_icon.resize((64, 64), Image.LANCZOS).save(favicons / "ios.png")

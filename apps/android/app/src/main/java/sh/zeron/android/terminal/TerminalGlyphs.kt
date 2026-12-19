@@ -8,14 +8,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/**
- * Box drawing (U+2500–257F), block elements (U+2580–259F) and the `⏺`
- * bullet, drawn instead of shaped (iOS `TerminalGlyphs`). Geist Mono has none
- * of them, and a fallback font's glyphs neither fill the roomy line height
- * nor share the cell width: borders broke between rows and Claude Code's
- * block-art mascot fell apart. Painted from the cell's own rect, snapped to
- * pixels, so neighbors meet exactly.
- */
 object TerminalGlyphs {
     fun draws(cp: Int): Boolean = cp in 0x2500..0x259F || cp == 0x23FA
 
@@ -29,7 +21,6 @@ object TerminalGlyphs {
 
     private fun snap(v: Float) = v.roundToInt().toFloat()
 
-    /** `cell` in pixels (y down); `baseline` and `xHeight` place the bullet like a text glyph. */
     fun draw(cp: Int, cell: RectF, baseline: Float, xHeight: Float, color: Int, canvas: Canvas) {
         val r = RectF(snap(cell.left), snap(cell.top), snap(cell.right), snap(cell.bottom))
         fill.color = color
@@ -49,8 +40,6 @@ object TerminalGlyphs {
         canvas.drawRect(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1), fill)
     }
 
-    // ── Block elements ──────────────────────────────────────────────────
-
     private fun block(v: Int, r: RectF, canvas: Canvas, color: Int) {
         fun part(x0: Float, y0: Float, x1: Float, y1: Float) =
             rect(canvas, snap(r.left + r.width() * x0), snap(r.top + r.height() * y0), snap(r.left + r.width() * x1), snap(r.top + r.height() * y1))
@@ -66,7 +55,6 @@ object TerminalGlyphs {
             0x2594 -> part(0f, 0f, 1f, 1f / 8)
             0x2595 -> part(7f / 8, 0f, 1f, 1f)
             else -> {
-                // Quadrants: upper left, upper right, lower left, lower right.
                 val mask = when (v) {
                     0x2596 -> 4; 0x2597 -> 8; 0x2598 -> 1; 0x2599 -> 13; 0x259A -> 9
                     0x259B -> 7; 0x259C -> 11; 0x259D -> 2; 0x259E -> 6; 0x259F -> 14
@@ -80,12 +68,6 @@ object TerminalGlyphs {
         }
     }
 
-    // ── Box drawing ─────────────────────────────────────────────────────
-
-    /**
-     * Per code point from U+2500: the left, up, right and down arms — 0 none,
-     * 1 light, 2 heavy, 3 double. `.` marks the arcs and diagonals.
-     */
     private val arms = arrayOf(
         "1010", "2020", "0101", "0202", "1010", "2020", "0101", "0202",
         "1010", "2020", "0101", "0202", "0011", "0021", "0012", "0022",
@@ -117,7 +99,6 @@ object TerminalGlyphs {
             stroke.strokeWidth = light
             path.reset()
             if (v in 0x256D..0x2570) {
-                // Arcs: down-right, down-left, up-left, up-right.
                 val right = v == 0x256D || v == 0x2570
                 val down = v <= 0x256E
                 val radius = min(r.width(), r.height()) / 2
@@ -147,8 +128,6 @@ object TerminalGlyphs {
         val right = code[2] - '0'
         val down = code[3] - '0'
         fun width(style: Int) = if (style == 2) heavy else light
-        // How far a straight arm reaches past the center to square off a join
-        // with the perpendicular arms (half the thickest, or a double's outer line).
         fun reach(a: Int, b: Int): Float {
             if (a == 3 || b == 3) return gap + light / 2
             val style = max(a, b)
@@ -203,7 +182,6 @@ object TerminalGlyphs {
             else -> 0
         }
         if (dashes > 0) {
-            // Dashed lines: evenly spaced segments with a gap between.
             val horizontalLine = left != 0
             val t = width(max(left, up))
             val length = if (horizontalLine) r.width() else r.height()
