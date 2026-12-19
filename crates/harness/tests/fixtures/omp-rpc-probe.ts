@@ -47,6 +47,13 @@ export default function(pi) {
           msg.stopReason = options?.signal?.aborted ? 'aborted' : 'error';msg.errorMessage = 'local mock failure';
           stream.push({type:'error',reason:msg.stopReason,error:msg});stream.end();return;
         }
+        if(text === 'trigger-real-worker' && !context.messages.some(m=>Array.isArray(m.content)&&m.content.some(x=>x.type==='toolCall'&&x.id==='role-probe-1'))){
+          const call = {type:'toolCall',id:'role-probe-1',name:'task',arguments:{name:'DemoReader',agent:'task',task:'Reply exactly ROLE-PROBE-OK, without using tools.',solutionSpace:'one literal answer'}};
+          msg.content.push(call);msg.stopReason='toolUse';
+          stream.push({type:'toolcall_start',contentIndex:0,partial:msg});
+          stream.push({type:'toolcall_end',contentIndex:0,toolCall:call,partial:msg});
+          stream.push({type:'done',reason:'toolUse',message:msg});stream.end();return;
+        }
         if (text === 'ask' && !asked) {
           const call = {type:'toolCall', id:'ask-1', name:'ask', arguments:{html:'<form><p>Pick one</p><label><input type="radio" name="pick" value="first" checked>First</label><label><input type="radio" name="pick" value="second">Second</label></form>'}};
           msg.content.push(call);msg.stopReason = 'toolUse';
