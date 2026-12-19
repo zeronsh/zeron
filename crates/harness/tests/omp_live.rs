@@ -6,6 +6,15 @@ use zeron_harness::{CancellationToken, Harness, OmpHarness, RunControls, SteerMe
 use zeron_proto::{AgentEvent, DoneStatus, RunRequest, SandboxLevel, UserInputAnswer};
 
 fn isolated_omp() -> (tempfile::TempDir, OmpHarness) {
+    isolated_omp_with_start_model(false)
+}
+
+fn isolated_omp_with_start_model(select_local_mock: bool) -> (tempfile::TempDir, OmpHarness) {
+    let start_model = if select_local_mock {
+        " --model zeron-probe/mock"
+    } else {
+        ""
+    };
     let dir = tempfile::tempdir().unwrap();
     let agent = dir.path().join("agent");
     let extensions = agent.join("extensions");
@@ -31,7 +40,7 @@ fn isolated_omp() -> (tempfile::TempDir, OmpHarness) {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nexport HOME={}\nexec {} \"$@\"\n",
+            "#!/bin/sh\nexport HOME={}\nexec {}{start_model} \"$@\"\n",
             quote(&home),
             quote(&exe)
         ),
@@ -586,5 +595,88 @@ async fn real_omp_steering_bursts_share_the_next_model_call() {
             burst.join("|"),
             late.join("|")
         )
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires OMP with worker RPC; uses only a locally scripted provider"]
+async fn real_omp_bundled_role_becomes_an_isolated_native_worker() {
+    let (dir, harness) = isolated_omp_with_start_model(true);
+    std::fs::write(dir.path().join("agent/config.yml"),"task:\n  batch: false\n  steps: false\n  agentModelOverrides:\n    task: zeron-probe/mock\nretry:\n  enabled: false\ncompaction:\n  enabled: false\n").unwrap();
+    let (c, tx, _) = controls("unused");
+    drop(tx);
+    let req = request(dir.path(), "trigger-real-worker", None);
+    let evs: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(90),
+        harness
+            .run(req, c)
+            .await
+            .unwrap()
+            .map(Result::unwrap)
+            .collect(),
+    )
+    .await
+    .unwrap();
+    let key = evs
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ToolCall {
+                id,
+                call:
+                    zeron_proto::ToolCall::Unknown {
+                        name,
+                        input: Some(meta),
+                    },
+            } if name.starts_with("Agent: task")
+                && meta["workerId"] == "DemoReader"
+                && meta["agentSource"] == "bundled" =>
+            {
+                Some(id.to_owned())
+            }
+            _ => None,
+        })
+        .expect("real OMP role and worker to native chip");
+    let lane: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                parent_tool_use_id,
+                event,
+            } if parent_tool_use_id == &key => Some(&**event),
+            _ => None,
+        })
+        .collect();
+    assert!(lane.iter().any(
+        |e| matches!(e,AgentEvent::SessionStarted{session_id,..} if session_id=="DemoReader")
+    ));
+    let text: String = lane
+        .iter()
+        .filter_map(|e| {
+            if let AgentEvent::TextDelta { text } = e {
+                Some(text.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert!(
+        text.contains("ROLE-PROBE-OK"),
+        "worker received no expected text"
+    );
+    assert_eq!(
+        lane.iter()
+            .filter(|e| matches!(
+                e,
+                AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    println!(
+        "Actual OMP 19.8.3 bundled task produced a Zeron child with {} events, expected worker-only text, and one completed outcome",
+        lane.len()
     );
 }
