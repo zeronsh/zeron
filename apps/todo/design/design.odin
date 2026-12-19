@@ -1,4 +1,4 @@
-package interface
+package todo_design
 
 import "core:fmt"
 import ui "libs:zgx"
@@ -155,7 +155,13 @@ theme_of :: proc(p: Palette) -> ui.Theme {
 	return ui.make_theme(p.base, set[:])
 }
 
+designed: bool
+
 design :: proc() {
+	if designed {
+		return
+	}
+	designed = true
 	ui.name_tokens(&tokens, "todo")
 	ui.declare(tokens[.Halo], "alpha({focus.ring}, 0.3)")
 	ui.declare(tokens[.Edge], "alpha({text.primary}, 0.16)")
@@ -201,6 +207,12 @@ design :: proc() {
 		},
 	)
 
+}
+
+chrome :: proc() {
+	if bar_start != nil {
+		return
+	}
 	bar_start = ui.computed(proc() -> f64 {
 		area, ok := ui.window_titlebar_area()
 		return max(f64(area[0]) + 6, BAR_INSET) if ok else BAR_INSET
@@ -256,13 +268,17 @@ check_box :: proc(done: ui.Bool, label: string, press: ui.Arg) -> ui.Node {
 	})
 }
 
-struck_text :: proc(s: string, struck: bool) -> ui.Node {
+struck_text :: proc(s: ui.Arg, struck: ui.Bool, press: ui.Arg = nil) -> ui.Node {
 	return ui.div({
-		ui.relative(), ui.shrink(1), ui.min_w(0),
-		ui.text({ui.truncate(), ui.text_size(.MD), ui.color(.Text_Tertiary if struck else .Text_Primary), s}),
+		ui.relative(), ui.shrink(1), ui.min_w(0), press,
+		ui.text({
+			ui.truncate(), ui.text_size(.MD),
+			ui.animated(.Color, ui.tween(struck, MOTION_FAST, EASE, ui.Color_Token.Text_Primary, ui.Color_Token.Text_Tertiary)),
+			s,
+		}),
 		ui.row({
 			ui.absolute(), ui.left(0), ui.right(0), ui.top(0), ui.bottom(0), ui.items(.Center),
-			ui.div({ui.w_full(), ui.h(1), ui.bg(.Text_Tertiary), ui.opacity(f32(1) if struck else 0)}),
+			ui.div({ui.w_full(), ui.h(1), ui.bg(.Text_Tertiary), ui.animated(.Opacity, ui.tween(struck, MOTION_FAST, EASE))}),
 		}),
 	})
 }
@@ -271,5 +287,53 @@ meter_bar :: proc(filled: ui.Num) -> ui.Node {
 	return ui.div({
 		ui.w(METER_WIDTH), ui.h(4), ui.shrink(0), ui.rounded(.Full), ui.overflow(.Hidden), ui.bg(.Hover),
 		ui.div({ui.h_full(), ui.rounded(.Full), ui.bg(.Text_Secondary), ui.animated(.W, ui.spring(filled, 170, 26))}),
+	})
+}
+
+field :: proc(value: ui.Str, hint: string, submit: ui.Arg) -> ui.Node {
+	return ui.input({
+		value, ui.label(hint), ui.placeholder(hint), submit,
+		ui.grow(1), ui.h(CONTROL_HEIGHT), ui.px(10), ui.rounded(10), ui.text_size(.MD),
+		ui.bg(ui.rgba(0)), ui.border(1), ui.border_color(.Border_Subtle),
+		ui.hover({ui.border_color(.Border)}),
+		ui.focus_style({ui.border(1), ui.border_color(.Focus_Ring), ui.outline(RING), ui.outline_color(tokens[.Halo]), ui.outline_offset(0)}),
+	})
+}
+
+primary_button :: proc(label: string, press: ui.Arg) -> ui.Node {
+	return ui.button({ui.variant(button_style, Button.Primary), press, label})
+}
+
+ghost_button :: proc(label: string, press: ui.Arg) -> ui.Node {
+	return ui.button({ui.variant(button_style, Button.Ghost), press, label})
+}
+
+icon_button :: proc(label, icon: string, press: ui.Arg) -> ui.Node {
+	return ui.button({ui.variant(button_style, Button.Icon), ui.aria_label(label), ui.tooltip(label), press, icon})
+}
+
+title :: proc(s: ui.Arg) -> ui.Node {
+	return ui.text({ui.variant(text_style, Text.Title), s})
+}
+
+caption :: proc(s: ui.Arg) -> ui.Node {
+	return ui.text({ui.variant(text_style, Text.Caption), s})
+}
+
+word :: proc(head, body: ui.Arg) -> ui.Node {
+	return ui.column({
+		ui.w_full(), ui.p(24), ui.gap(4), ui.shrink(0),
+		ui.text({ui.variant(text_style, Text.Title), head}),
+		ui.text({ui.variant(text_style, Text.Body), body}),
+	})
+}
+
+slot :: proc(name: string, divided := false) -> ui.Node {
+	if !divided {
+		return ui.column({ui.id(name), ui.w_full(), ui.shrink(0), ui.p(10), ui.gap(8)})
+	}
+	return ui.column({
+		ui.id(name), ui.w_full(), ui.shrink(0), ui.p(10), ui.gap(8),
+		ui.border_sides(1, 0, 0, 0), ui.border_color(.Border_Subtle),
 	})
 }

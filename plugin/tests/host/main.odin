@@ -2,16 +2,18 @@ package plugin_host_test
 
 import "core:fmt"
 import "core:os"
+import "core:time"
 import host "../../host"
 import ui "libs:zgx"
 
 failures := 0
 
-check :: proc(ok: bool, what: string, loc := #caller_location) {
+check :: proc(ok: bool, what: string, loc := #caller_location) -> bool {
 	if !ok {
 		failures += 1
 		fmt.eprintfln("plugin_host_test: FAILED %v (line %v)", what, loc.line)
 	}
+	return ok
 }
 
 read_plugin :: proc(path: string) -> []u8 {
@@ -72,6 +74,61 @@ plugin_shows :: proc(path: string, text: string) {
 	ui.destroy(h)
 }
 
+plugin_reaches :: proc(path: string, text: string) {
+	wasm := read_plugin(path)
+	h := ui.headless(640, 480)
+	rt := ui.zgx_headless_runtime(ui.Raw_Headless(h))
+	ui.mount(h, ui.column({ui.text({"The host"}), ui.column({ui.id("side")})}))
+	plugin := host.load(wasm, rt)
+	delete(wasm)
+	check(plugin != nil, "it loads")
+	side := ui.owner("side")
+	check(host.contribute(rt, side, "#side", .Append, plugin) == .None, "its view is contributed")
+	start := time.tick_now()
+	for !ui.has_text(h, text) && time.tick_since(start) < 20 * time.Second {
+		ui.wait(h, 10)
+		time.sleep(2 * time.Millisecond)
+	}
+	check(ui.has_text(h, text), fmt.tprintf("the plugin comes to show %q", text))
+	check(ui.retract(side) == .None, "its view is taken back, and with it its client")
+	check(!ui.has_text(h, text), fmt.tprintf("%q is gone with it", text))
+	ui.wait(h, 100)
+	host.free(plugin)
+	ui.destroy(h)
+}
+
+a_plugin_with_both_entries_starts_each_only_when_asked :: proc(path: string) {
+	wasm := read_plugin(path)
+	h := ui.headless()
+	rt := ui.zgx_headless_runtime(ui.Raw_Headless(h))
+	ui.mount(h, ui.column({ui.column({ui.id("view")}), ui.column({ui.id("again")}), ui.column({ui.id("services")})}))
+	plugin := host.load(wasm, rt)
+	delete(wasm)
+	check(plugin != nil, "it loads")
+	check(host.entries(plugin) == {.Ui, .Service}, "it says it has a view and a service")
+	view := ui.owner("view")
+	check(host.contribute(rt, view, "#view", .Append, plugin) == .None, "its view is contributed")
+	check(ui.has_text(h, "ui 1, service started 0"), "loading it and showing its view started no service")
+	services := ui.owner("services")
+	check(host.start(rt, services, "#services", .Append, plugin) == .None, "its service is started")
+	check(!ui.has_text(h, "ui 2"), "starting its service built no view")
+	again := ui.owner("again")
+	check(host.contribute(rt, again, "#again", .Append, plugin) == .None, "its view is contributed again")
+	check(ui.has_text(h, "ui 2, service started 1"), "its service started once")
+	check(ui.retract(view) == .None && ui.retract(again) == .None && ui.retract(services) == .None, "all are taken back")
+	host.free(plugin)
+	ui.destroy(h)
+}
+
+a_plugin_with_a_view_only_says_so :: proc(path: string) {
+	wasm := read_plugin(path)
+	plugin := host.load(wasm, nil)
+	delete(wasm)
+	check(plugin != nil, "it loads")
+	check(host.entries(plugin) == {.Ui}, "it says it has a view only")
+	host.free(plugin)
+}
+
 plugin_runs_to_the_end :: proc(path: string) {
 	wasm := read_plugin(path)
 	plugin := host.load(wasm, nil)
@@ -81,8 +138,8 @@ plugin_runs_to_the_end :: proc(path: string) {
 }
 
 main :: proc() {
-	if len(os.args) < 3 || (os.args[1] == "shows") != (len(os.args) == 4) {
-		fmt.eprintln("usage: plugin_host_test counter <plugin.wasm> | shows <plugin.wasm> <text> | runs <plugin.wasm>")
+	if len(os.args) < 3 || (os.args[1] == "shows" || os.args[1] == "reaches") != (len(os.args) == 4) {
+		fmt.eprintln("usage: plugin_host_test counter <plugin.wasm> | shows <plugin.wasm> <text> | reaches <plugin.wasm> <text> | entries <plugin.wasm> | view-only <plugin.wasm> | runs <plugin.wasm>")
 		os.exit(2)
 	}
 	switch os.args[1] {
@@ -90,6 +147,12 @@ main :: proc() {
 		counter_is_contributed_and_clicked(os.args[2])
 	case "shows":
 		plugin_shows(os.args[2], os.args[3])
+	case "reaches":
+		plugin_reaches(os.args[2], os.args[3])
+	case "entries":
+		a_plugin_with_both_entries_starts_each_only_when_asked(os.args[2])
+	case "view-only":
+		a_plugin_with_a_view_only_says_so(os.args[2])
 	case "runs":
 		plugin_runs_to_the_end(os.args[2])
 	case:

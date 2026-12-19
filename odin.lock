@@ -33,8 +33,8 @@ module = "github.com/zeronsh/zeron-state-protocol"
 source = "git"
 git = "https://github.com/zeronsh/zeron-state-protocol"
 branch = "main"
-commit = "454cafded1078fa2ed7afde875eb1ca26d59954e"
-hash = "sha256-27c2a269a6ea80f9aeb9271d42d58f98a934450160ff33e83591bcffb1189857"
+commit = "0f6c1d7cc797f1e9594167ac7475ba2d776ee147"
+hash = "sha256-3c4db231e4fcd49dc75c0d40a2d7736c5844d6a36c18d16fe107edee7350b1db"
 aliases = ["zsp"]
 dependencies = ["github.com/zeronsh/odinlibs"]
 

@@ -4,5 +4,5 @@ import guest "../../../guest"
 import example "lib:examples/messages"
 
 main :: proc() {
-	guest.run(example.app)
+	guest.ui(example.app)
 }

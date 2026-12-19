@@ -1,4 +1,6 @@
-use zeron_plugin_tests::{host_checks, plugin, zeron, zgx_src};
+use zeron_plugin_tests::{
+    Node, host_checking, host_checks, host_checks_with, plugin, zeron, zgx_src,
+};
 
 const THREADS_WASM_HAS_NONE: &str = "it starts a thread: wasm has none";
 const ITS_SERVER_ANSWERS_ON_A_THREAD: &str = "its server answers on a thread: wasm has none";
@@ -65,6 +67,19 @@ fn every_zgx_example_built_for_wasm_shows_in_an_odin_host() {
     }
 }
 
+#[test]
+fn a_plugin_with_a_view_and_a_service_starts_neither_on_load_and_each_when_asked() {
+    let wasm = plugin("entries", &zeron().join("plugin/tests/entries"), &[]);
+    assert!(
+        host_checks("entries", &wasm, &[]),
+        "the entries plugin's checks pass"
+    );
+    assert!(
+        host_checks("view-only", &example("counter"), &[]),
+        "a plugin of guest.ui alone says it has a view only"
+    );
+}
+
 fn zgx_odin_tests() -> Vec<String> {
     let dir = zgx_src().join("bindings/odin/tests");
     let mut names = Vec::new();
@@ -115,5 +130,50 @@ fn zgxs_odin_tests_pass_as_one_plugin() {
         "zgx's Odin tests ran to the end in one plugin and passed ({} of them, {} left out as NOT_IN_WASM says)",
         names.len(),
         NOT_IN_WASM.len()
+    );
+}
+
+const WHAT_THE_ZSP_PLUGIN_SHOWS: &str =
+    "zsp: wrote and read note 1, note 2, note 3; asked 2; called FROM WASM; fetch did not wait";
+
+#[test]
+fn a_plugin_writes_reads_asks_and_calls_through_a_zspd_node_over_zgxs_websocket() {
+    let node = Node::start("zsp-node");
+    let wasm = plugin("zsp", &zeron().join("plugin/tests/zsp"), &[]);
+    assert!(
+        host_checks_with(
+            "reaches",
+            &wasm,
+            &[WHAT_THE_ZSP_PLUGIN_SHOWS],
+            &[
+                ("ZERON_ZSP_ADDRESS", &node.address),
+                ("ZERON_ZSP_TOKEN", &node.token)
+            ],
+        ),
+        "the zsp plugin, on zsp's client over zgx's WebSocket to the zspd at {}, shows {WHAT_THE_ZSP_PLUGIN_SHOWS:?}",
+        node.address
+    );
+}
+
+#[test]
+fn a_zsp_plugin_started_before_its_node_opens_its_websocket_again_until_the_node_answers() {
+    let mut node = Node::made("zsp-node-late");
+    let wasm = plugin("zsp", &zeron().join("plugin/tests/zsp"), &[]);
+    let mut host = host_checking(
+        "reaches",
+        &wasm,
+        &[WHAT_THE_ZSP_PLUGIN_SHOWS],
+        &[
+            ("ZERON_ZSP_ADDRESS", &node.address),
+            ("ZERON_ZSP_TOKEN", &node.token),
+        ],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    node.run();
+    let ended = host.wait().expect("the plugin host test runs");
+    assert!(
+        ended.success(),
+        "the zsp plugin, its sockets refused for a second and a half, opens one again once the zspd at {} listens, and shows {WHAT_THE_ZSP_PLUGIN_SHOWS:?}",
+        node.address
     );
 }

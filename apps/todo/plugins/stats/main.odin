@@ -1,66 +1,70 @@
 package stats_plugin
 
 import "core:fmt"
-import zp "../../plugin"
-import "../../sdk"
+import guest "../../../../plugin/guest"
+import zp "../../../../plugin/zsp"
+import d "../../design"
+import m "../../model"
+import ui "libs:zgx"
+import zc "libs:zsp/client"
 
-LIST :: "todos"
-DONE_SLOT :: 17
-
-ACT_CLEAR :: 0
-
-@(export)
-zp_place :: proc "contextless" () -> i32 {
-	return 900
+main :: proc() {
+	guest.ui(view)
 }
 
-@(export)
-zp_ui :: proc "contextless" () {
-	context = zp.enter()
-	columns := make([]sdk.Asked_Column, 1)
-	columns[0] = {DONE_SLOT, .Flag}
-	zp.watch({list = LIST, limit = 1000, columns = columns})
-	d: zp.Doc
-	zp.row(&d, gap = 8)
-	zp.render(&d)
+Stats :: struct {
+	client:   ^zc.Client,
+	counted:  ui.Str,
+	filled:   ui.Num,
+	any_done: ui.Bool,
+	why:      ui.Str,
 }
 
-@(export)
-zp_rows :: proc "contextless" (n: i32) {
-	context = zp.enter()
-	r := sdk.Reader {
-		bytes = zp.inbox(n),
+s: Stats
+
+view :: proc() -> ui.Node {
+	d.design()
+	s.counted = ui.state("")
+	s.filled = ui.state(f64(0))
+	s.any_done = ui.state(false)
+	s.why = ui.state("")
+	s.client = zp.open_given()
+	if asking, why := zc.ask(s.client, m.question(), answered); asking == nil {
+		ui.set(s.counted, why)
 	}
-	rows := sdk.rows_decode(&r, 1)
-	if r.bad || rows.status != .Live {
+	return ui.row({
+		ui.w_full(), ui.items(.Center), ui.gap(10), ui.shrink(0),
+		ui.on_cleanup(proc() {
+			zp.destroy(s.client)
+			s.client = nil
+		}),
+		d.meter_bar(s.filled),
+		d.caption(s.counted),
+		ui.div({ui.grow(1)}),
+		d.caption(s.why),
+		ui.show(s.any_done, proc() -> ui.Node {return d.ghost_button("Clear done", ui.on_click(cleared))}),
+	})
+}
+
+answered :: proc(_: rawptr, a: ^zc.Answer) {
+	if m.seen(a.status) != .Live {
 		return
 	}
 	done := 0
-	for row in rows.rows {
-		if flag, _ := row.values[0].(bool); flag {
-			done += 1
-		}
+	for r in a.rows {
+		done += int(m.done_of(r))
 	}
-	all := len(rows.rows)
-	d: zp.Doc
-	zp.row(&d, gap = 10)
-	zp.meter(&d, {0}, u16(done * 1000 / max(all, 1)))
-	zp.text(&d, .Caption, fmt.tprintf("%d of %d done", done, all))
-	zp.spacer(&d)
-	if done > 0 {
-		zp.button(&d, .Ghost, "Clear done", {ACT_CLEAR})
-	}
-	zp.render(&d)
+	all := len(a.rows)
+	ui.set(s.counted, fmt.tprintf("%d of %d done", done, all))
+	ui.set(s.filled, f64(done) / f64(max(all, 1)) * d.METER_WIDTH)
+	ui.set(s.any_done, done > 0)
 }
 
-@(export)
-zp_event :: proc "contextless" (n: i32) {
-	context = zp.enter()
-	r := sdk.Reader {
-		bytes = zp.inbox(n),
-	}
-	e := sdk.event_decode(&r)
-	if !r.bad && len(e.action) == 1 && e.action[0] == ACT_CLEAR {
-		zp.call("todo.clear")
-	}
+cleared :: proc() {
+	ui.set(s.why, m.ask_for(s.client, m.CLEAR, nil, proc(_: rawptr, fault: Maybe(zc.Fault)) {
+		if s.client != nil {
+			f, faulted := fault.?
+			ui.set(s.why, m.fault_words(f) if faulted else "")
+		}
+	}))
 }

@@ -28,6 +28,8 @@ pub struct Plugin {
     gate: Gate,
     store: Store<Guest>,
     view: Option<TypedFunc<u32, u32>>,
+    service: Option<TypedFunc<u32, u32>>,
+    entries: u32,
     runtime: u32,
     index: u32,
 }
@@ -659,6 +661,8 @@ fn load(runtime: *const Runtime, wasm: &[u8]) -> wasmtime::Result<Box<Plugin>> {
         gate: Gate::default(),
         store: Store::new(engine(), guest),
         view: None,
+        service: None,
+        entries: 0,
         runtime: 0,
         index: 0,
     });
@@ -680,12 +684,19 @@ fn load(runtime: *const Runtime, wasm: &[u8]) -> wasmtime::Result<Box<Plugin>> {
     let view = instance
         .get_typed_func::<u32, u32>(&mut plugin.store, "zgx_guest_view")
         .ok();
+    let service = instance
+        .get_typed_func::<u32, u32>(&mut plugin.store, "zgx_guest_service")
+        .ok();
+    let entries = instance
+        .get_typed_func::<(), u32>(&mut plugin.store, "zgx_guest_entries")
+        .ok();
     let g = plugin.store.data_mut();
     g.memory = Some(memory);
     g.instance = Some(instance);
     g.alloc = Some(alloc);
     g.free = Some(free);
     plugin.view = view;
+    plugin.service = service;
     plugin.runtime = plugin.store.data_mut().hold(runtime as usize);
     let start = instance
         .get_func(&mut plugin.store, "_start")
@@ -704,6 +715,15 @@ fn load(runtime: *const Runtime, wasm: &[u8]) -> wasmtime::Result<Box<Plugin>> {
             Err(e) => return Err(e),
         }
     }
+    plugin.entries = match entries {
+        Some(entries) => {
+            // SAFETY: live, in its box.
+            let _entered = unsafe { enter(raw, None) };
+            // SAFETY: entered.
+            entries.call(unsafe { &mut (*raw).store }, ())?
+        }
+        None => u32::from(plugin.view.is_some()),
+    };
     match code[0].i32() {
         Some(0) | None => Ok(plugin),
         Some(n) => Err(wasmtime::Error::msg(format!(
@@ -853,28 +873,45 @@ pub unsafe extern "C" fn zeron_plugin_load(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zeron_plugin_view(plugin: *mut Plugin) -> *mut View {
+    // SAFETY: the caller's.
+    unsafe { entry(plugin, |p| p.view.clone(), "zgx_guest_view", "view") }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeron_plugin_service(plugin: *mut Plugin) -> *mut View {
+    // SAFETY: the caller's.
+    unsafe { entry(plugin, |p| p.service.clone(), "zgx_guest_service", "service") }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeron_plugin_entries(plugin: *mut Plugin) -> u32 {
+    if plugin.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's: `plugin` came from `zeron_plugin_load`; set once, at load.
+    unsafe { (*plugin).entries }
+}
+
+unsafe fn entry(
+    plugin: *mut Plugin,
+    of: impl Fn(&Plugin) -> Option<TypedFunc<u32, u32>>,
+    export: &str,
+    what: &str,
+) -> *mut View {
     // SAFETY: the caller's: `plugin` came from `zeron_plugin_load`.
     let Some(_entered) = (unsafe { enter(plugin, None) }) else {
         return ptr::null_mut();
     };
     // SAFETY: the caller's, and entered.
-    let (view, runtime, store) = unsafe {
-        (
-            (*plugin).view.clone(),
-            (*plugin).runtime,
-            &mut (*plugin).store,
-        )
-    };
-    let Some(view) = view else {
-        eprintln!(
-            "zeron plugin: the plugin exports no zgx_guest_view (it imports no plugin/guest)"
-        );
+    let (f, runtime, store) = unsafe { (of(&*plugin), (*plugin).runtime, &mut (*plugin).store) };
+    let Some(f) = f else {
+        eprintln!("zeron plugin: the plugin exports no {export} (it imports no plugin/guest)");
         return ptr::null_mut();
     };
-    match view.call(&mut *store, runtime) {
+    match f.call(&mut *store, runtime) {
         Ok(h) => store.data().host(h) as *mut View,
         Err(e) => {
-            eprintln!("zeron plugin: the plugin's view failed: {e:?}");
+            eprintln!("zeron plugin: the plugin's {what} failed: {e:?}");
             ptr::null_mut()
         }
     }

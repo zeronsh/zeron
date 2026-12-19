@@ -13,9 +13,9 @@ dependencies = ["github.com/zeronsh/odinlibs", "github.com/zeronsh/zeron-state-p
 module = "github.com/zeronsh/odinlibs"
 source = "git"
 git = "https://github.com/zeronsh/odinlibs"
-version = "v0.2.7"
-commit = "3979bf10aae63866f7fd47a27fa82b1578500674"
-hash = "sha256-b29ee051ba51a344cead96668695e18d81ac461541033a1be839b6b12fb6a166"
+version = "v0.2.8"
+commit = "13772bb435763be3686148ae44c4329be26fdf9b"
+hash = "sha256-45f5fc492e625068beb65030cb03e66fc770719b60d379674e1def48fa7a27ae"
 aliases = ["odinlibs"]
 
 [[package]]
@@ -23,8 +23,8 @@ module = "github.com/zeronsh/zeron-state-protocol"
 source = "git"
 git = "https://github.com/zeronsh/zeron-state-protocol"
 branch = "main"
-commit = "718a9368e8324a63d72f4298045db9186235aaed"
-hash = "sha256-a1e056e0dc55255ba397b0e3066fba708ac3c70e1555c06348c60089b2482274"
+commit = "0f6c1d7cc797f1e9594167ac7475ba2d776ee147"
+hash = "sha256-3c4db231e4fcd49dc75c0d40a2d7736c5844d6a36c18d16fe107edee7350b1db"
 aliases = ["zsp"]
 dependencies = ["github.com/zeronsh/odinlibs"]
 
