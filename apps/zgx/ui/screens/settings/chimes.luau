@@ -23,15 +23,21 @@ local function busy(status: string): boolean
 	return status == "working" or status == "waiting" or status == "input" or status == "failed"
 end
 
-local function louder(ring: string?, sound: string): string
+local function louder(ring: string?, sound: string): string?
+	if not prefs.chimes(sound) then
+		return ring
+	end
 	if ring == nil or sound == "attention" or (sound == "request" and ring == "done") then
 		return sound
 	end
 	return ring
 end
 
+local connection = ui.shared("engine.connection", 0)
+local playing_connection = ui.state("settings_chimes_engine", nil :: number?)
+
 local function play(ring: string?)
-	if ring and prefs.chimes(ring) then
+	if ring and playing_connection:peek() ~= connection:peek() then
 		host.invoke("sound.play", ring)
 	end
 end
@@ -108,22 +114,37 @@ ui.effect(function()
 end)
 
 local VIEWPORT = "zgx-main"
-local told = ui.state("settings_focus_told", nil :: boolean?)
-local function tell(focused: boolean)
-	told:set(focused)
-	host.call("settings.engine", { method = "SetViewportFocus", params = { viewportId = VIEWPORT, focused = focused } })
-		:after(function() end, function() end)
-end
+local told = ui.state("settings_focus_told", "")
 ui.effect(function()
+	local generation = connection:get()
+	if generation == 0 then
+		return
+	end
 	local active = ui.window.active:get()
-	if active ~= told:peek() then
-		tell(active)
+	local on = prefs.sounds:get()
+	local params = {
+		viewportId = VIEWPORT,
+		focused = active,
+		sessionSounds = {
+			done = on and prefs.sound("done"):get(),
+			request = on and prefs.sound("request"):get(),
+			attention = on and prefs.sound("attention"):get(),
+		},
+	}
+	local function tell()
+		host.call("settings.engine", { method = "SetViewportFocus", params = params }):after(function(reply: any)
+			if connection:peek() == generation then
+				playing_connection:set(if reply and reply.playsSessionSounds then generation else nil)
+			end
+		end, function() end)
+	end
+	local key = ui.json.encode({ generation, params })
+	if told:peek() ~= key then
+		told:set(key)
+		tell()
 	end
 	if active then
-		ui.every(20000, function()
-			tell(true)
-			return true
-		end)
+		ui.every(20000, tell)
 	end
 end)
 

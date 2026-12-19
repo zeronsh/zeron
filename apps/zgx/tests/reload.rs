@@ -362,6 +362,28 @@ fn a_reload_of_the_main_window_moves_and_fetches_nothing() {
 }
 
 #[test]
+fn a_background_window_reports_its_sound_settings_on_reconnect_but_not_reload() {
+    let log: Log = Rc::default();
+    let app = mount("main", "signin", &log);
+    let connection = app.host.shared("engine.connection", 0.);
+    app.host.shared("zgx.window.active", true).set(Value::Bool(false));
+    connection.set(Value::from(1.));
+    app.frames(10);
+    let reports = || log.borrow().iter().filter(|name| *name == "settings.engine").count();
+    log.borrow_mut().clear();
+    app.host.reload().unwrap();
+    app.frames(10);
+    assert_eq!(reports(), 0);
+    connection.set(Value::from(2.));
+    app.frames(10);
+    assert_eq!(reports(), 1);
+    app.host.set_state("settings_sound_attention", Value::Bool(false)).unwrap();
+    app.frames(10);
+    assert_eq!(reports(), 2);
+    assert_eq!(app.error(), None);
+}
+
+#[test]
 fn a_reload_keeps_the_project_editor_open() {
     let log: Log = Rc::default();
     let mut app = mount("main", "signin", &log);
