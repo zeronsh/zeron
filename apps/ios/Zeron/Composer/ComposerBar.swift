@@ -143,6 +143,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         textView.accessibilityIdentifier = "composer-input"
         textView.translatesAutoresizingMaskIntoConstraints = false
         textView.keyboardDismissMode = .interactive
+        if Feel.hardwareKeyboard { textView.inputView = UIView() }
         content.addSubview(textView)
 
         placeholderLabel.font = font
@@ -363,6 +364,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     override func resignFirstResponder() -> Bool { textView.resignFirstResponder() }
 
     func textViewDidBeginEditing(_ textView: UITextView) {
+        Feel.mark("composer.focus")
         updateMode(animated: true)
         onFocusChange?(true)
     }
@@ -590,6 +592,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
 
     private func send(_ mode: DeliveryMode) {
         guard hasContent else { return }
+        Feel.mark("send.tap")
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let body = mentions.encode(textView.text.trimmingCharacters(in: .whitespacesAndNewlines))
         let staged = images
@@ -604,10 +607,23 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     }
 
     override var keyCommands: [UIKeyCommand]? {
-        [UIKeyCommand(title: "Send", action: #selector(commandReturn), input: "\r", modifierFlags: .command)]
+        let plain = UIKeyCommand(action: #selector(plainReturn), input: "\r")
+        plain.wantsPriorityOverSystemBehavior = true
+        return [UIKeyCommand(title: "Send", action: #selector(commandReturn), input: "\r", modifierFlags: .command), plain]
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(plainReturn) {
+            return hasContent && textView.markedTextRange == nil && mentionQuery == nil
+        }
+        return super.canPerformAction(action, withSender: sender)
     }
 
     @objc private func commandReturn() {
         if hasContent { primaryAction() }
+    }
+
+    @objc private func plainReturn() {
+        commandReturn()
     }
 }

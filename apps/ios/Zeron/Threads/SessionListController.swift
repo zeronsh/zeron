@@ -554,6 +554,11 @@ class SessionsViewController: SessionListController {
         navigationItem.rightBarButtonItem?.accessibilityIdentifier = "sessions-options"
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        Feel.mark("home.appear", once: true)
+    }
+
     func enableToolbarSearch() {
         guard navigationItem.searchController == nil else { return }
         let search = UISearchController(searchResultsController: nil)
