@@ -588,3 +588,30 @@ fn a_replacement_that_fails_is_tried_again_and_another_choice_is_kept() {
     assert_eq!(state(&a, MODEL), ULTRA);
     assert_eq!(state(&a, UPGRADE), "");
 }
+
+fn closing_the_first_of_two_fields(visited: &[&str]) -> [String; 3] {
+    let (mut a, _) = at("two_fields_dictation_fixture.luau", ultra());
+    command(&mut a, "open");
+    for name in visited {
+        a.click(&format!("role:textbox \"{name}\""));
+        a.frames(2);
+    }
+    a.click("role:button \"Close first\"");
+    a.frames(10);
+    assert!(a.find("role:textbox \"First\"").is_none());
+    command(&mut a, "begin");
+    command(&mut a, "final");
+    ["dictation_draft", "dictation_first", "dictation_second"].map(|key| state(&a, key))
+}
+#[test]
+fn the_shortcut_after_a_field_closes_never_goes_to_one_not_visited() {
+    for visited in [&["First"][..], &["Message", "First"]] {
+        assert_eq!(closing_the_first_of_two_fields(visited), ["你好 🌎", "", ""], "{visited:?}: draft, first, second");
+    }
+}
+#[test]
+fn the_shortcut_after_a_field_closes_goes_to_the_last_one_visited() {
+    let words = "你好 🌎";
+    assert_eq!(closing_the_first_of_two_fields(&["Second", "First"]), ["", "", words], "draft, first, second");
+    assert_eq!(closing_the_first_of_two_fields(&["Second", "Message", "First"]), [words, "", ""], "draft, first, second");
+}

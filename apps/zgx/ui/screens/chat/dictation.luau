@@ -272,6 +272,16 @@ local function Mic(target: string): Node
 	}
 end
 
+local function last_visited(): any
+	local composer: any = nil
+	for i = #bindings, 1, -1 do
+		local own = bindings[i]
+		if own.visited then return own end
+		if composer == nil and not own.field then composer = own end
+	end
+	return composer
+end
+
 function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: string): any
 	local own: any = {
 		editor = ui.ref(), value = value, key = key, blocked = blocked, id = id,
@@ -308,6 +318,7 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		before_send = function(): boolean return M.before_send(id) end,
 	}
 	own.on_focus = function()
+		own.visited = true
 		local at = table.find(bindings, own)
 		if at then
 			table.remove(bindings, at)
@@ -333,7 +344,7 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		local at = table.find(bindings, own)
 		if at then table.remove(bindings, at) end
 		if binding == own then
-			binding = bindings[#bindings]
+			binding = last_visited()
 			M.cancel()
 		end
 	end)
@@ -345,6 +356,7 @@ function M.field(value: State<string>, blocked: () -> boolean): DsDictation.Bind
 	fields += 1
 	local id = `field-{fields}`
 	local own = M.bind(value, function(): string return id end, blocked, id)
+	own.field = true
 	own.enabled = function(): boolean return prefs.dictation:get() end
 	return own
 end
