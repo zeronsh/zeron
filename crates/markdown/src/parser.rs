@@ -1598,44 +1598,42 @@ fn push_text_autolinked(runs: &mut Vec<InlineRun>, text: &str, style: &InlineSty
         }
     };
     let mut rest = text;
-    while let Some(at) = find_url_start(rest) {
+    while let Some((at, scheme_len)) = find_url_start(rest) {
         let from = &rest[at..];
-        let scheme = if from.starts_with("https://") {
-            "https://".len()
-        } else {
-            "http://".len()
-        };
         let len = bare_url_len(from);
-        if len <= scheme {
-            push(runs, &rest[..at + scheme], style.clone());
-            rest = &from[scheme..];
+        if len <= scheme_len {
+            push(runs, &rest[..at + scheme_len], style.clone());
+            rest = &from[scheme_len..];
             continue;
         }
         push(runs, &rest[..at], style.clone());
+        let mut target = from[..len].to_string();
+        target[..scheme_len].make_ascii_lowercase();
         let mut linked = style.clone();
-        linked.link = Some(from[..len].to_string());
+        linked.link = Some(target);
         push(runs, &from[..len], linked);
         rest = &from[len..];
     }
     push(runs, rest, style.clone());
 }
 
-fn find_url_start(text: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = text[from..].find("http") {
-        let at = from + rel;
-        let after = &text[at..];
-        let is_scheme = after.starts_with("http://") || after.starts_with("https://");
-        let boundary = text[..at]
+fn find_url_start(text: &str) -> Option<(usize, usize)> {
+    text.match_indices(['h', 'H']).find_map(|(at, _)| {
+        if text[..at]
             .chars()
             .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if is_scheme && boundary {
-            return Some(at);
+            .is_some_and(char::is_alphanumeric)
+        {
+            return None;
         }
-        from = at + "http".len();
-    }
-    None
+        let after = &text[at..];
+        ["http://", "https://"].into_iter().find_map(|scheme| {
+            after
+                .get(..scheme.len())
+                .filter(|prefix| prefix.eq_ignore_ascii_case(scheme))
+                .map(|_| (at, scheme.len()))
+        })
+    })
 }
 
 fn bare_url_len(text: &str) -> usize {
@@ -2286,6 +2284,27 @@ mod tests {
             only_link("[https://shown.dev](https://real.dev)\n"),
             Some(("https://shown.dev".into(), "https://real.dev".into()))
         );
+    }
+
+    #[test]
+    fn bare_http_urls_accept_uppercase_and_mixed_case_schemes() {
+        assert_eq!(
+            only_link("See HTTP://Example.com/ReadMe.\n"),
+            Some((
+                "HTTP://Example.com/ReadMe".into(),
+                "http://Example.com/ReadMe".into()
+            ))
+        );
+        assert_eq!(
+            only_link("See (hTtPs://example.com/ReadMe?Name=Demo).\n"),
+            Some((
+                "hTtPs://example.com/ReadMe?Name=Demo".into(),
+                "https://example.com/ReadMe?Name=Demo".into()
+            ))
+        );
+        assert_eq!(only_link("prefixHTTP://example.com\n"), None);
+        assert_eq!(only_link("`HTTPS://example.com` in code\n"), None);
+        assert_eq!(only_link("the HTTPS:// scheme alone\n"), None);
     }
 
     #[test]
