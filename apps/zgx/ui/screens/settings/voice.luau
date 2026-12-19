@@ -73,12 +73,20 @@ end
 
 local fetching = ui.state("settings_voice_fetching", "")
 local switching = ui.state("settings_voice_switching", false)
+local usable = ui.computed(function(): boolean
+	if installed:get() then return true end
+	if prefs.dictation_upgrade:get() == "" then return false end
+	for _, m in models:get() do
+		if m.installed then return true end
+	end
+	return false
+end)
 local function replacing(): boolean
 	local id, d = prefs.dictation_upgrade:get(), dictation.download:get()
 	return id ~= "" and not (d.id == id and d.phase == "download_failed")
 end
 ui.effect(function()
-	local now = (prefs.dictation:get() and (installed:get() or replacing())) or (switching:get() and fetching:get() ~= "")
+	local now = (prefs.dictation:get() and (usable:get() or replacing())) or (switching:get() and fetching:get() ~= "")
 	if on:peek() ~= now then
 		on:set(now)
 	end
@@ -130,7 +138,7 @@ local function flip(want: boolean)
 		if upgrading then
 			prefs.dictation:set(false)
 		end
-	elseif installed:peek() or not want then
+	elseif usable:peek() or not want then
 		prefs.dictation:set(want)
 	elseif m then
 		download(m.id, true)
@@ -362,7 +370,7 @@ function M.view(): Node
 					description = function(): string
 						if not supported:get() then
 							return ui.t("settings.voice.model.unsupported"):get()
-						elseif not installed:get() then
+						elseif not usable:get() then
 							return ui.t("settings.voice.dictation.needs_download", { total = weight(size:get()) }):get()
 						end
 						return ui.t("settings.voice.dictation.description"):get()
