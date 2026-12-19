@@ -3474,9 +3474,16 @@ impl RpcService for EngineRpc {
                 RpcReply::value(&status)
             }
             methods::SET_TITLE_SETTINGS => {
-                let p: crate::registry::TitleSettings = parse_params(params)?;
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Update {
+                    harness: Option<HarnessId>,
+                    model: Option<String>,
+                    use_agent_titles: Option<bool>,
+                }
+                let p: Update = parse_params(params)?;
                 self.registry
-                    .set_title_settings(p)
+                    .update_title_settings(p.harness, p.model, p.use_agent_titles)
                     .map_err(RpcError::Failed)?;
                 RpcReply::value(&self.registry.title_settings())
             }
