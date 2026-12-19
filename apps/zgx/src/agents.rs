@@ -55,6 +55,7 @@ struct Agents {
     look: Cell<Look>,
     harnesses: RefCell<Vec<Json>>,
     accounts: RefCell<BTreeMap<String, Vec<Json>>>,
+    account_warnings: RefCell<HashMap<String, String>>,
     versions: RefCell<HashMap<String, String>>,
     update_status: RefCell<HashMap<String, Update>>,
     target: RefCell<Option<String>>,
@@ -557,6 +558,7 @@ impl Agents {
             look: Cell::new(Look::Looking),
             harnesses: RefCell::default(),
             accounts: RefCell::default(),
+            account_warnings: RefCell::default(),
             versions: RefCell::default(),
             update_status: RefCell::default(),
             target: RefCell::default(),
@@ -586,6 +588,7 @@ impl Agents {
         let updates = self.update_status.borrow();
         let installing = self.installing.borrow();
         let accounts = self.accounts.borrow();
+        let warnings = self.account_warnings.borrow();
         let logins = self.logins.borrow();
         let sign_ins = self.sign_ins.borrow();
         let resets = self.resets.borrow();
@@ -635,6 +638,7 @@ impl Agents {
                     ("id", Value::from(id)),
                     ("name", Value::from(h["name"].as_str().unwrap_or(id))),
                     ("groups", groups.unwrap_or(Value::Nil)),
+                    ("account_warning", warnings.get(id).map_or(Value::Nil, |message| Value::from(message.as_str()))),
                     (
                         "can_add",
                         Value::Bool(!cloud || harness.is_some_and(|h| !zeron_proto::providers::cloud_credentials(h).is_empty())),
@@ -783,6 +787,7 @@ impl Agents {
         }
         self.harnesses.borrow_mut().clear();
         self.accounts.borrow_mut().clear();
+        self.account_warnings.borrow_mut().clear();
         self.versions.borrow_mut().clear();
         self.update_status.borrow_mut().clear();
         self.installing.borrow_mut().clear();
@@ -950,6 +955,12 @@ impl Agents {
             }
         }
         *self.accounts.borrow_mut() = by;
+        *self.account_warnings.borrow_mut() = snapshot["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|warning| Some((warning["harness"].as_str()?.to_owned(), warning["message"].as_str()?.to_owned())))
+            .collect();
         self.publish();
         self.keep_device(key, snapshot);
     }
@@ -1913,6 +1924,12 @@ fn account_value(account: &Json, reset: Option<&Reset>, cloud: bool) -> Value {
             Value::Bool(account["authKind"].as_str() == Some("api-key") && account["displayName"].as_str().is_some()),
         ),
     ];
+    if account["harness"] == "antigravity" && windows.is_empty() {
+        fields.push(("usage_missing", Value::Bool(true)));
+        if let Some(error) = account["usageError"].as_str() {
+            fields.push(("usage_error", Value::from(error)));
+        }
+    }
     if account["codexResetCredits"].is_object() {
         let (count, list) = banked(&account["codexResetCredits"], spent);
         fields.push(("banked", Value::from(count as f64)));

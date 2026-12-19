@@ -45,7 +45,7 @@ fn cloud_harnesses() -> impl Iterator<Item = HarnessId> {
 }
 
 fn cloud_vault_providers() -> Vec<VaultProvider> {
-    let mut out: Vec<VaultProvider> = Vec::new();
+    let mut out = vec![VaultProvider::Antigravity];
     for credential in cloud_harnesses().flat_map(cloud_credentials) {
         if !out.contains(&credential.vault) {
             out.push(credential.vault);
@@ -232,7 +232,10 @@ fn account_ref(harness: HarnessId, account_id: &str) -> Result<(VaultProvider, &
     let (provider, slot) = account_id
         .split_once(':')
         .and_then(|(p, slot)| Some((VaultProvider::parse(p)?, slot)))
-        .filter(|(p, slot)| credential_of(harness, *p).is_some() && !slot.is_empty())
+        .filter(|(p, slot)| {
+            let legacy = harness == HarnessId::Antigravity && *p == VaultProvider::Antigravity;
+            !slot.is_empty() && (legacy || credential_of(harness, *p).is_some())
+        })
         .ok_or_else(|| RpcError::Failed(format!("Unknown Cloud account {account_id}")))?;
     Ok((provider, slot))
 }
@@ -303,7 +306,6 @@ fn usage_harness(provider: VaultProvider) -> Option<HarnessId> {
     match provider {
         VaultProvider::Claude | VaultProvider::AnthropicKey => Some(HarnessId::ClaudeCode),
         VaultProvider::Codex => Some(HarnessId::Codex),
-        VaultProvider::Antigravity => Some(HarnessId::Antigravity),
         _ => None,
     }
 }
@@ -338,6 +340,16 @@ fn card(
             .any(|a| a.active && a.status == VaultConnectionStatus::Connected)
         {
             taken.insert(credential.group);
+        }
+    }
+    if harness == HarnessId::Antigravity
+        && let Some(legacy) = by_provider.get(&VaultProvider::Antigravity)
+    {
+        for account in legacy {
+            let mut row = to_agent_account(harness, VaultProvider::Antigravity, account, false, None, None);
+            row.switchable = false;
+            row.usage_error = Some("Cloud requires a Gemini API key. Remove this saved Google login.".into());
+            out.push(row);
         }
     }
     out
@@ -855,7 +867,7 @@ mod tests {
         );
         assert_eq!(
             login_stepping_aside(HarnessId::Antigravity, VaultProvider::GeminiKey),
-            Some(VaultProvider::Antigravity)
+            None
         );
         assert_eq!(
             login_stepping_aside(HarnessId::Muse, VaultProvider::MetaKey),
@@ -879,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn every_local_sign_in_has_a_cloud_card_row() {
+    fn cloud_accounts_keep_legacy_google_logins_available_for_removal_only() {
         let mut by: HashMap<VaultProvider, Vec<VaultAccount>> = HashMap::new();
         let login = |slot: &str, label: Option<&str>| {
             let mut account = vault(slot, "oauth", true);
@@ -914,7 +926,13 @@ mod tests {
         assert_eq!(nous.auth_kind, Some(AgentAuthKind::Oauth));
         let google = &card(HarnessId::Antigravity, &by, &usages)[0];
         assert_eq!(google.display_name.as_deref(), Some("Google account"));
-        assert!(google.active);
+        assert!(!google.active);
+        assert!(!google.switchable);
+        assert!(usage_harness(VaultProvider::Antigravity).is_none());
+        assert_eq!(
+            account_ref(HarnessId::Antigravity, &google.id).unwrap(),
+            (VaultProvider::Antigravity, "g1")
+        );
         let meta = &card(HarnessId::Muse, &by, &usages)[0];
         assert_eq!(meta.display_name.as_deref(), Some("Meta account"));
         let pi = card(HarnessId::Pi, &by, &usages);

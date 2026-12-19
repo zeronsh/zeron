@@ -91,7 +91,31 @@ stub.switch = function() end
 stub.remove = function() end
 stub.install = function() end
 
-ui.command {
+local command = ui.command
+command {
+	id = "usage_unavailable",
+	title = "Show unavailable Antigravity usage",
+	run = function()
+		local google = agent("antigravity", "Antigravity", "antigravity", {})
+		google.accounts = {
+			{ id = "agy", email = "Google account", plan = "", session = 0, week = 0, active = true,
+				usage_missing = true, usage_error = "Run agy usage to check your login." },
+		}
+		model = { google }
+		publish()
+	end,
+}
+command {
+	id = "sign_in_warning",
+	title = "Show an Antigravity sign-in warning",
+	run = function()
+		local google = find("antigravity")
+		google.accounts = {}
+		google.account_warning = "Could not check Antigravity sign-in."
+		publish()
+	end,
+}
+command {
 	id = "add_account",
 	title = "Add an account to Grok",
 	run = function()
@@ -99,7 +123,7 @@ ui.command {
 		publish()
 	end,
 }
-ui.command {
+command {
 	id = "usage",
 	title = "Move Codex's usage",
 	run = function()
@@ -108,7 +132,7 @@ ui.command {
 		publish()
 	end,
 }
-ui.command {
+command {
 	id = "remove_account",
 	title = "Remove Grok's account",
 	run = function()

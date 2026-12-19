@@ -156,7 +156,7 @@ fn auth_context_child() {
         ".grok/auth.json",
         ".hermes/auth.json",
         ".pi/agent/auth.json",
-        ".gemini/antigravity-acp/oauth_creds.json",
+        ".gemini/antigravity-cli/settings.json",
         ".local/share/devin/credentials.toml",
     ]) {
         let before = harness.model_context().unwrap().unwrap();

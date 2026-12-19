@@ -475,11 +475,10 @@ impl AgentAccounts {
         account_id: &str,
         name: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
-        if account_id.len() != 16
-            || !account_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if harness == HarnessId::Antigravity {
+            return Err(EngineError::Other("Antigravity manages its own credentials.".into()));
+        }
+        if !super::valid_account_id(account_id) {
             return Err(EngineError::Other("Unknown account.".into()));
         }
         if harness == HarnessId::Hermes {

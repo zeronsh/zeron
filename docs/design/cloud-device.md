@@ -649,7 +649,6 @@ secret later without touching records' format.
 | `grok` | The xAI OIDC token set `grok login --device-auth` writes to `auth.json` (`{grokAuth: entry, scope: "{issuer}::{client_id}"}`) | `POST {oidc_issuer}/oauth2/token` (form, `grant_type=refresh_token`, the entry's own `oidc_client_id`); the issuer must be an `https` `x.ai` host |
 | `xai-oauth` | Hermes' `providers["xai-oauth"]` record (`{xaiOauth}`: an xAI OAuth token set with Hermes' API scopes) | `POST {token_endpoint}` (default `https://auth.x.ai/oauth2/token`, an `x.ai` host only; Hermes' public client); kept ≥ 2 h (or half its life) from expiry, since Hermes refreshes an hour ahead itself |
 | `nous` | Hermes' `providers.nous` record (`{nousAuth}`) | `POST {portal}/api/oauth/token` (form `grant_type=refresh_token`, `client_id=hermes-cli`; refresh token in the `x-nous-refresh-token` header); portal an `https` `nousresearch.com` host. Single-use refresh tokens: reuse revokes the session |
-| `antigravity` | Antigravity's `acp_token.json` (`{antigravityToken}`: `client_id`, `client_secret`, `refresh_token`, `scopes`, `project_id`; no access token) | `POST https://oauth2.googleapis.com/token`; Google refresh tokens don't rotate; refreshed once < 50 min remain |
 | `muse` | Muse's whole `auth.json` (`{museAuth}`), its `providers.meta` login | none: Muse mints its model keys from the access token, which lasts until `expires_at`; then `needs_reconnect` |
 | `copilot` | `{copilotToken, login}`: the GitHub token of Copilot's editor app (device flow), which agents exchange for Copilot sessions themselves | none (does not expire; revoked on GitHub) |
 | `devin` | `{devinCredentials}`: Devin's `credentials.toml` as a table (`windsurf_api_key` and its server urls), written by Devin's own browser sign-in | none (long-lived) |
@@ -673,7 +672,7 @@ Which agent runs on which credential is one table, `zeron_proto::providers::clou
 | OpenCode | `codex`, `copilot`, vendor keys | the logins through OpenCode's own credential API (`/api/credential`) when its server starts; keys as env vars |
 | Hermes | `codex`, `nous`, `xai-oauth`, vendor keys | `$HERMES_HOME/auth.json` `providers.*` records (empty refresh token, fresh `last_refresh`, under `auth.lock`); keys as env vars |
 | fx | `ai-gateway-key`, `openai-key`, `anthropic-key` | `AI_GATEWAY_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` |
-| Antigravity | `antigravity`, else `gemini-key` | `acp_token.json` (access token, empty refresh token; a runtime is replaced before its token runs out), else `GEMINI_API_KEY`; `settings.json` `auth.type` to match |
+| Antigravity | `gemini-key` | `GEMINI_API_KEY` with an isolated `GEMINI_HOME` |
 | Muse Code | `muse`, else `meta-key` | its `auth.json` (refresh tokens emptied), else `META_API_KEY` |
 
 Saving a key in Cloud's "API keys" list never signs a login out (a login is shared by several
@@ -715,8 +714,6 @@ API key (`anthropic-key`).
   for Pi: the Claude capture (one `claude` login); Copilot for OpenCode: the Copilot capture.
 - **Hermes' Nous Portal and xAI**: `hermes auth add <provider>` (device code) into a throwaway
   `HERMES_HOME`; its `providers.<id>` record is uploaded.
-- **Antigravity**: its ACP `authenticate` into a throwaway `GEMINI_HOME` with file storage
-  forced (`AGY_ACP_FORCE_FILE_STORAGE=1`); `acp_token.json` is uploaded.
 - **Muse**: its own sign-in into a throwaway config root, file-backed; `auth.json` is uploaded.
 - **API keys**: pasted on the laptop, uploaded once.
 
@@ -902,7 +899,7 @@ refresh contract changes is caught within a day, before users' grants start fail
   (see "Providers"): its grants are drawn in one batched call, keys become its environment
   variables, and its logins go where the agent reads them (Grok's `auth.json` entry, Devin's
   `credentials.toml`, Pi's `openai-codex` / `anthropic` entries, Hermes' `providers.*` records
-  under its `auth.lock`, Antigravity's `acp_token.json` and `settings.json` auth type, Muse's
+  under its `auth.lock`, Muse's
   `auth.json`, OpenCode's `/api/credential` through its harness), always with an empty refresh
   token and rewritten ahead of expiry. A login the sandbox made itself (a real refresh
   token) is left alone. The first run of an agent whose CLI the machine lacks installs it (once;

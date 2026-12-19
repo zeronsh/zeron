@@ -315,6 +315,9 @@ local function card(row: State<agents.Agent>): Node
 	end)
 	return ds.ProviderCard.Card {
 		provider = { id = id, name = first.name, mark = first.mark, icon = (first :: any).icon },
+		account_warning = function(): string?
+			return row:get().account_warning
+		end,
 		version = function()
 			return row:get().version
 		end,

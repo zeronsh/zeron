@@ -1063,6 +1063,50 @@ async fn antigravity_sign_out_logs_the_server_out() {
     antigravity_harness().sign_out().await.expect("signed out");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "set ANTIGRAVITY_ACP_EXECUTABLE to the installed agy binary"]
+async fn antigravity_cli_signed_out_in_empty_home() {
+    use zeron_harness::acp::AntigravityUsageError;
+
+    let cli = PathBuf::from(std::env::var_os("ANTIGRAVITY_ACP_EXECUTABLE").unwrap());
+    assert!(cli.is_absolute() && cli.is_file());
+    if std::env::var_os("ZERON_AGY_ISOLATED_HOME").is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "antigravity_cli_signed_out_in_empty_home",
+                "--ignored",
+            ])
+            .current_dir(root.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.path())
+            .env("ZERON_AGY_ISOLATED_HOME", root.path())
+            .env("ANTIGRAVITY_ACP_EXECUTABLE", cli)
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+
+    let harness = AcpHarness::antigravity().with_executable(cli);
+    let home = PathBuf::from(std::env::var_os("ZERON_AGY_ISOLATED_HOME").unwrap()).join(".gemini");
+    assert!(!harness.antigravity_signed_in(Some(&home)).await.unwrap());
+    assert!(matches!(
+        harness.antigravity_usage_json(Some(&home)).await,
+        Err(AntigravityUsageError::SignedOut)
+    ));
+    assert!(matches!(
+        harness
+            .antigravity_usage_json(Some(&home.join("other")))
+            .await,
+        Err(AntigravityUsageError::Unsupported)
+    ));
+}
+
 #[tokio::test]
 async fn antigravity_run_without_sign_in_points_to_settings_instead_of_a_browser() {
     let workspace = tempfile::Builder::new()
@@ -3526,8 +3570,8 @@ for raw in sys.stdin:
         })
         .collect();
     assert!(
-        texts.iter().any(|t| t.starts_with("WORKING:http://127.0.0.1:")),
-        "expected loopback AGY_ACP_CCPA_BASE_URL proxy in child env: {texts:?}"
+        texts.contains(&"WORKING:"),
+        "Antigravity must use its native upstream without an injected proxy: {texts:?}"
     );
     assert!(
         !texts.iter().any(|t| t.contains("cancelled by the client")),
@@ -3538,7 +3582,7 @@ for raw in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
-async fn antigravity_1_5_24_uses_native_system_prompt_append_auto_mode_and_keychain_ssh_gating() {
+async fn antigravity_uses_native_system_prompt_and_auth_with_auto_mode() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
@@ -3603,13 +3647,12 @@ for raw in sys.stdin:
     .unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. Corrupt/expired oauth token file must NOT force SSH_CONNECTION, allowing Keychain auth.
-    let gemini = dir.path().join("gemini-corrupt");
+    let gemini = dir.path().join("gemini");
     let acp_dir = gemini.join("antigravity-acp");
     std::fs::create_dir_all(&acp_dir).unwrap();
     std::fs::write(
-        acp_dir.join("antigravity-oauth-token"),
-        r#"{"token":{"access_token":"expired","refresh_token":""}}"#,
+        acp_dir.join("acp_token.json"),
+        r#"{"refresh_token":"legacy-login"}"#,
     )
     .unwrap();
 
@@ -3620,8 +3663,6 @@ for raw in sys.stdin:
     req.system_instructions = Some("<zeron_cli>test</zeron_cli>".into());
     req.env
         .insert("GEMINI_HOME".into(), gemini.to_string_lossy().into_owned());
-    req.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
 
     let (ctrl, _, _) = controls();
     let events = run_to_end(&harness, req, ctrl).await;
@@ -3633,347 +3674,11 @@ for raw in sys.stdin:
         })
         .collect();
     assert_eq!(
-        reply,
-        "append=<zeron_cli>test</zeron_cli>|mode=auto|prompt=hello world|ssh=False|force=-",
-        "expected native systemPrompt.append, auto mode, unprefixed prompt, and no SSH_CONNECTION on expired token file"
+        reply, "append=<zeron_cli>test</zeron_cli>|mode=auto|prompt=hello world|ssh=False|force=-",
+        "the CLI must select its own credential store"
     );
-
-    // 2. Valid token file DOES set SSH_CONNECTION so isolated file-backed accounts work.
-    std::fs::write(
-        acp_dir.join("antigravity-oauth-token"),
-        r#"{"token":{"access_token":"ya29.ok","refresh_token":"1//rt"},"auth_method":"consumer"}"#,
-    )
-    .unwrap();
-    let mut req2 = request("hello file");
-    req2.access = AccessMode::Auto;
-    req2.auto_approve = false;
-    req2.env
-        .insert("GEMINI_HOME".into(), gemini.to_string_lossy().into_owned());
-    req2.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-    let (ctrl2, _, _) = controls();
-    let events2 = run_to_end(&harness, req2, ctrl2).await;
-    let reply2: String = events2
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        reply2,
-        "append=|mode=auto|prompt=hello file|ssh=True|force=1"
-    );
-
-    // 3. Access-token-only legacy acp_token.json (no refresh_token, no unified oauth file)
-    //    must NOT force SSH_CONNECTION on a unified CLI launch (would block working Keychain auth).
-    let gemini_legacy = dir.path().join("gemini-legacy-at-only");
-    let acp_legacy_dir = gemini_legacy.join("antigravity-acp");
-    std::fs::create_dir_all(&acp_legacy_dir).unwrap();
-    std::fs::write(
-        acp_legacy_dir.join("acp_token.json"),
-        r#"{"token":"ya29.legacy-access-only","expiry":"2099-01-01T00:00:00"}"#,
-    )
-    .unwrap();
-    let mut req3 = request("hello keychain");
-    req3.access = AccessMode::Auto;
-    req3.auto_approve = false;
-    req3.env.insert(
-        "GEMINI_HOME".into(),
-        gemini_legacy.to_string_lossy().into_owned(),
-    );
-    req3.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-    let (ctrl3, _, _) = controls();
-    let events3 = run_to_end(&harness, req3, ctrl3).await;
-    let reply3: String = events3
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        reply3,
-        "append=|mode=auto|prompt=hello keychain|ssh=False|force=-",
-        "access-token-only legacy acp_token.json must not force SSH_CONNECTION on unified CLI"
-    );
-
-    // 4. Access-token-only unified file (Cloud Runner) with no expiry OR future expiry DOES still
-    //    force SSH_CONNECTION.
-    let gemini_cloud = dir.path().join("gemini-cloud-at-only");
-    let acp_cloud_dir = gemini_cloud.join("antigravity-acp");
-    std::fs::create_dir_all(&acp_cloud_dir).unwrap();
-    std::fs::write(
-        acp_cloud_dir.join("antigravity-oauth-token"),
-        r#"{"token":{"access_token":"ya29.cloud-access-only","refresh_token":""},"auth_method":"consumer"}"#,
-    )
-    .unwrap();
-    let mut req4 = request("hello cloud");
-    req4.access = AccessMode::Auto;
-    req4.auto_approve = false;
-    req4.env.insert(
-        "GEMINI_HOME".into(),
-        gemini_cloud.to_string_lossy().into_owned(),
-    );
-    req4.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-    let (ctrl4, _, _) = controls();
-    let events4 = run_to_end(&harness, req4, ctrl4).await;
-    let reply4: String = events4
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        reply4,
-        "append=|mode=auto|prompt=hello cloud|ssh=True|force=1",
-        "access-token-only unified Cloud Runner token file (no expiry) must still force SSH_CONNECTION"
-    );
-
-    std::fs::write(
-        acp_cloud_dir.join("antigravity-oauth-token"),
-        r#"{"token":{"access_token":"ya29.cloud-future","refresh_token":"","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
-    )
-    .unwrap();
-    let mut req4b = request("hello cloud future");
-    req4b.access = AccessMode::Auto;
-    req4b.auto_approve = false;
-    req4b.env.insert(
-        "GEMINI_HOME".into(),
-        gemini_cloud.to_string_lossy().into_owned(),
-    );
-    req4b.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-    let (ctrl4b, _, _) = controls();
-    let events4b = run_to_end(&harness, req4b, ctrl4b).await;
-    let reply4b: String = events4b
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        reply4b,
-        "append=|mode=auto|prompt=hello cloud future|ssh=True|force=1",
-        "access-token-only unified Cloud Runner token file (future expiry) must still force SSH_CONNECTION"
-    );
-
-    // 5. Access-token-only unified file with an explicitly elapsed expiry must NOT force
-    //    SSH_CONNECTION (allowing Keychain auth), and must be overwritten by migration when a
-    //    valid legacy refresh_token exists.
-    let gemini_elapsed = dir.path().join("gemini-elapsed-at-only");
-    let acp_elapsed_dir = gemini_elapsed.join("antigravity-acp");
-    std::fs::create_dir_all(&acp_elapsed_dir).unwrap();
-    std::fs::write(
-        acp_elapsed_dir.join("antigravity-oauth-token"),
-        r#"{"token":{"access_token":"ya29.elapsed-access-only","refresh_token":"","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
-    )
-    .unwrap();
-    let mut req5 = request("hello elapsed");
-    req5.access = AccessMode::Auto;
-    req5.auto_approve = false;
-    req5.env.insert(
-        "GEMINI_HOME".into(),
-        gemini_elapsed.to_string_lossy().into_owned(),
-    );
-    req5.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-    let (ctrl5, _, _) = controls();
-    let events5 = run_to_end(&harness, req5, ctrl5).await;
-    let reply5: String = events5
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        reply5,
-        "append=|mode=auto|prompt=hello elapsed|ssh=False|force=-",
-        "elapsed access-token-only unified file must not force SSH_CONNECTION"
-    );
-
-    // Now place a valid legacy acp_token.json alongside the elapsed access-only unified file:
-    // launch migration must overwrite the stale unified file and set SSH_CONNECTION.
-    std::fs::write(
-        acp_elapsed_dir.join("acp_token.json"),
-        r#"{"refresh_token":"1//migrated-over-elapsed","client_id":"c"}"#,
-    )
-    .unwrap();
-    let mut req5b = request("hello migrated");
-    req5b.access = AccessMode::Auto;
-    req5b.auto_approve = false;
-    req5b.env.insert(
-        "GEMINI_HOME".into(),
-        gemini_elapsed.to_string_lossy().into_owned(),
-    );
-    req5b.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-    let (ctrl5b, _, _) = controls();
-    let events5b = run_to_end(&harness, req5b, ctrl5b).await;
-    let reply5b: String = events5b
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        reply5b,
-        "append=|mode=auto|prompt=hello migrated|ssh=True|force=1",
-        "migration must replace elapsed access-only unified file with valid legacy refresh_token"
-    );
-    let migrated_doc: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(acp_elapsed_dir.join("antigravity-oauth-token")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        migrated_doc["token"]["refresh_token"],
-        "1//migrated-over-elapsed"
-    );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn antigravity_token_refresh_forces_file_token_storage() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("antigravity");
-    std::fs::write(
-        &bin,
-        r#"#!/usr/bin/env python3
-import json, os, sys
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-file_storage = (
-    os.environ.get("SSH_CONNECTION") == "127.0.0.1 0 127.0.0.1 0"
-    and os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE") == "1"
-)
-token_path = os.path.join(os.environ["GEMINI_HOME"], "antigravity-acp", "antigravity-oauth-token")
-
-for raw in sys.stdin:
-    msg = json.loads(raw)
-    mid = msg.get("id")
-    method = msg.get("method", "")
-    if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
-    elif method == "session/new":
-        if file_storage:
-            doc = json.load(open(token_path))
-            doc["token"]["access_token"] = "ya29.refreshed"
-            doc["token"]["expiry"] = "2099-01-01T00:00:00Z"
-            json.dump(doc, open(token_path, "w"))
-        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-refresh"}})
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let harness = AcpHarness::antigravity().with_executable(&bin);
-    let token = serde_json::json!({
-        "token": {
-            "access_token": "ya29.stale",
-            "token_type": "Bearer",
-            "refresh_token": "1//refresh",
-            "expiry": "2020-01-01T00:00:00Z"
-        },
-        "auth_method": "consumer"
-    });
-    let refreshed = harness
-        .refresh_antigravity_oauth_token(&token)
-        .await
-        .expect("refresh succeeds");
-    assert_eq!(refreshed["token"]["access_token"], "ya29.refreshed");
-    assert_eq!(refreshed["token"]["refresh_token"], "1//refresh");
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "current_thread")]
-async fn antigravity_launch_token_lock_does_not_block_tokio_worker() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("antigravity");
-    std::fs::write(
-        &bin,
-        r#"#!/usr/bin/env python3
-import json, sys
-
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    method = msg.get("method")
-    mid = msg.get("id")
-    if method == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
-    elif method == "session/new":
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1"}}), flush=True)
-    elif method == "session/prompt":
-        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}}}), flush=True)
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}), flush=True)
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let gemini = dir.path().join("gemini-contended");
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let gemini_holder = gemini.clone();
-    let holder = std::thread::spawn(move || {
-        zeron_harness::acp::with_antigravity_token_lock(&gemini_holder, || {
-            locked_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        })
-        .unwrap();
-    });
-    locked_rx.recv().unwrap();
-
-    let harness = AcpHarness::antigravity().with_executable(&bin);
-    let mut req = request("hi");
-    req.env
-        .insert("GEMINI_HOME".into(), gemini.to_string_lossy().into_owned());
-    req.env
-        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-    let (ctrl, _, _) = controls();
-    let launch_task = tokio::spawn(async move { run_to_end(&harness, req, ctrl).await });
-
-    // On a single-threaded Tokio runtime, if launch blocked the worker on `.token.lock`,
-    // this timer/task would never complete while `holder` holds the lock.
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tokio::spawn(async { tokio::time::sleep(std::time::Duration::from_millis(40)).await }),
-    )
-    .await
-    .expect("Tokio worker must remain responsive while launch waits for .token.lock")
-    .unwrap();
-    assert!(
-        !launch_task.is_finished(),
-        "launch must still wait for .token.lock"
-    );
-
-    release_tx.send(()).unwrap();
-    holder.join().unwrap();
-
-    let events = launch_task.await.unwrap();
-    let reply: String = events
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::TextDelta { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(reply, "ok");
+    assert!(!acp_dir.join("antigravity-oauth-token").exists());
+    assert!(!acp_dir.join(".token.lock").exists());
 }
 
 #[cfg(unix)]
