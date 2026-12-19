@@ -544,12 +544,11 @@ const PLUGIN_MEMORY_LIMIT: usize = 512 << 20;
 const PLUGIN_MEMORY_LIMIT: usize = 256 << 20;
 
 pub(crate) fn script_limits() -> zgx_script::Limits {
-    zgx_script::Limits {
-        memory: 0,
-        plugin_memory: PLUGIN_MEMORY_LIMIT,
-        load: LOAD_BUDGET,
-        call: CALL_BUDGET,
-    }
+    zgx_script::Limits { load: Some(LOAD_BUDGET), call: Some(CALL_BUDGET), ..Default::default() }
+}
+
+pub(crate) fn plugin_limits() -> zgx_script::Limits {
+    zgx_script::Limits { memory: Some(PLUGIN_MEMORY_LIMIT), count_state: true, ..script_limits() }
 }
 
 fn script_host(cx: &mut WindowContext, entry: &str) -> ScriptHost {
@@ -934,7 +933,7 @@ fn serve_commands(cx: &mut WindowContext, host: &ScriptHost, role: menu_bar::Rol
         heard.set(now.cloned());
     });
     let listing = (role == menu_bar::Role::Bar).then(|| {
-        let listed = host.shared("app.menu_commands", Value::List(Rc::from([])));
+        let listed = host.shared("app.menu_commands", Value::List(zgx_script::List::from([])));
         let (commands, reserved, from, preview) = (host.commands(), host.reserved_keys(), host.clone(), preview.clone());
         cx.ui.runtime.effect(move || {
             let commands = commands.get();
@@ -1658,18 +1657,20 @@ mod welcome_tests {
 mod script_limits_tests {
     use std::time::{Duration, Instant};
 
-    use zgx_script::{Plugin, ScriptHost, testing::TestApp};
+    use zgx_script::{Script, ScriptHost, testing::TestApp};
 
     #[test]
     fn desktop_script_limits_are_generous_and_bounded() {
         let limits = super::script_limits();
-        assert_eq!(limits.memory, 0);
-        assert!(limits.plugin_memory >= (256 << 20) && limits.plugin_memory <= (512 << 20));
-        assert!(limits.load >= Duration::from_secs(10) && limits.load <= Duration::from_secs(60));
-        assert!(limits.call >= Duration::from_secs(1) && limits.call <= Duration::from_secs(10));
+        assert_eq!(limits.memory, None);
+        let plugin = super::plugin_limits().memory.unwrap();
+        assert!((256 << 20..=512 << 20).contains(&plugin));
+        let (load, call) = (limits.load.unwrap(), limits.call.unwrap());
+        assert!(load >= Duration::from_secs(10) && load <= Duration::from_secs(60));
+        assert!(call >= Duration::from_secs(1) && call <= Duration::from_secs(10));
         let now = Instant::now();
-        assert!(now.checked_add(limits.load).is_some());
-        assert!(now.checked_add(limits.call).is_some());
+        assert!(now.checked_add(load).is_some());
+        assert!(now.checked_add(call).is_some());
     }
 
     #[test]
@@ -1719,11 +1720,7 @@ ui.contribute {
         .unwrap();
         let mut app = TestApp::new(move |runtime| {
             let host = ScriptHost::new(runtime, &entry).limits(super::script_limits());
-            host.set_plugins(vec![Plugin {
-                name: "big".into(),
-                entry: plugin_entry.clone(),
-                grants: vec![],
-            }]);
+            host.set_scripts(vec![Script::file("big", plugin_entry.clone()).limits(super::plugin_limits())]);
             host
         });
         app.frames(10);

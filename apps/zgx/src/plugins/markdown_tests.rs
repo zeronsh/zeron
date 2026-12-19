@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use serde_json::json;
+use super::SetPlugins;
 use zgx_script::{ScriptHost, testing::TestApp};
 
-use super::{Item, expose_own, expose_surface, json_value, records};
+use super::{Item, serve_own, serve_surface, json_value, records};
 
 fn md_hello(status: &str) -> Item {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins-dev").join("md-hello");
@@ -20,10 +21,10 @@ fn reply(items: Vec<Item>) -> TestApp {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/md_blocks_fixture.luau");
     let app = TestApp::new(move |runtime| {
         let host = ScriptHost::new(runtime, path);
-        expose_surface(&host);
+        serve_surface(&host);
         let mut plugins = Vec::new();
         for item in &items {
-            expose_own(&host, item.id());
+            serve_own(&host, item.id());
             let records = records::records_with(&item.permissions(), &item.change(), &Default::default());
             host.shared(&format!("plugin.{}.records", item.id()), zgx_script::Value::Nil).set(json_value(&records));
             for name in ["problem", "result", "ack", "cost"] {

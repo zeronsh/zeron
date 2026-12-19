@@ -134,7 +134,6 @@ return ui.component(function(props: Props): Node
 	end
 
 	return ui.div {
-		id = props.id,
 		absolute = true,
 		top = if horizontal then nil else 0,
 		left = if horizontal then 0 else nil,
