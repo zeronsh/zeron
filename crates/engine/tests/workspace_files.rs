@@ -48,6 +48,92 @@ fn assemble(data_dir: &Path, device_id: &str) -> EngineCore {
     .expect("engine assembles")
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_skills_use_the_monorepo_project_or_chat_folder() {
+    use serde_json::json;
+    use zeron_harness::CodexHarness;
+    use zeron_proto::HarnessId;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    let project = repo.join("project-a");
+    let worktree = root.join("linked");
+    init_repo(&repo).await;
+    git(
+        &repo,
+        &["worktree", "add", "--detach", worktree.to_str().unwrap()],
+    )
+    .await;
+    let skill_path = Path::new(".agents/skills/example-skill/SKILL.md");
+    for cwd in [&project, &worktree] {
+        let skill = cwd.join(skill_path);
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(
+            skill,
+            "---\nname: example-skill\ndescription: Project skill\n---\n",
+        )
+        .unwrap();
+    }
+
+    let core = assemble(&root.join("data"), "device-catalog");
+    let executable =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-skill-catalog.py");
+    core.registry
+        .register(Arc::new(CodexHarness::new().with_executable(executable)));
+    core.workspace
+        .create_space(
+            "project-a",
+            &core.device_id,
+            project.to_str().unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+    core.workspace
+        .create_chat("saved", Some("project-a"), None, None, None)
+        .unwrap();
+    core.workspace.set_chat_harness_session(
+        "saved",
+        "session",
+        project.to_str().unwrap(),
+        Some(HarnessId::Codex),
+    );
+    core.workspace
+        .create_chat(
+            "linked",
+            Some("project-a"),
+            None,
+            None,
+            Some(worktree.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    let mut paths = Vec::new();
+    for target in [
+        json!({"spaceId": "project-a", "harness": "codex"}),
+        json!({"chatId": "saved", "harness": "codex"}),
+        json!({"chatId": "linked", "harness": "codex"}),
+        json!({"spaceId": "project-a", "path": worktree, "harness": "codex"}),
+    ] {
+        let skills = client.call(methods::LIST_SKILLS, target).await.unwrap();
+        paths.push(skills[0]["path"].clone());
+    }
+    let files = client
+        .call(
+            methods::SEARCH_FILES,
+            json!({"chatId": "saved", "query": "README"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(files[0]["path"], "README.md");
+    assert_eq!(
+        paths,
+        [&project, &project, &worktree, &worktree].map(|cwd| json!(cwd.join(skill_path)))
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_file_rpcs_list_search_read_write_and_watch() {
     let temp = tempfile::tempdir().expect("tempdir");

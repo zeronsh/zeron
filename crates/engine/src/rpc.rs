@@ -1396,9 +1396,12 @@ impl EngineRpc {
             .map_err(Into::into)
     }
 
-    async fn catalog_root(&self, p: &FileSearchParams) -> Result<std::path::PathBuf, RpcError> {
-        if p.space_id.is_none() && p.path.is_none() {
-            let Some(chat_id) = &p.chat_id else {
+    async fn catalog_root(
+        &self,
+        target: &zeron_proto::WorkspaceTarget,
+    ) -> Result<std::path::PathBuf, RpcError> {
+        if target.space_id.is_none() && target.checkout_path.is_none() {
+            let Some(chat_id) = &target.chat_id else {
                 return session_home_dir().map_err(|error| RpcError::Failed(error.to_string()));
             };
             let chat = self
@@ -1416,7 +1419,11 @@ impl EngineRpc {
                     .map_err(RpcError::Failed);
             }
         }
-        self.file_search_root(p).await
+        self.workspace_files
+            .resolve_target_folder(target)
+            .await
+            .map(|(cwd, _)| cwd)
+            .map_err(Into::into)
     }
 
     fn chat_image_root(&self, chat_id: &str) -> Result<std::path::PathBuf, RpcError> {
@@ -3560,11 +3567,10 @@ impl RpcService for EngineRpc {
                 }
                 let p: Params = parse_params(params)?;
                 let root = self
-                    .catalog_root(&FileSearchParams {
-                        query: String::new(),
+                    .catalog_root(&zeron_proto::WorkspaceTarget {
                         chat_id: p.chat_id,
                         space_id: p.space_id,
-                        path: p.path,
+                        checkout_path: p.path,
                     })
                     .await?;
                 let skills = self
@@ -3588,11 +3594,10 @@ impl RpcService for EngineRpc {
                 }
                 let p: Params = parse_params(params)?;
                 let root = self
-                    .catalog_root(&FileSearchParams {
-                        query: String::new(),
+                    .catalog_root(&zeron_proto::WorkspaceTarget {
                         chat_id: p.chat_id,
                         space_id: p.space_id,
-                        path: p.path,
+                        checkout_path: p.path,
                     })
                     .await?;
                 let commands = self
