@@ -5438,6 +5438,7 @@ async fn open_session(
         .unwrap_or_default()
         .to_owned();
     let recovered_prompt = if let Some((resume, e)) = fallback {
+        turn_control.note_session_lost();
         let recovery = turn_control.take_recovery_prompt();
         let message = if recovery.is_some() {
             format!(

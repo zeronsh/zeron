@@ -100,6 +100,17 @@ else
 fi
 
 read -r turnline || exit 1
+injected=""
+if has "$turnline" '"method":"thread/inject_items"'; then
+  if has "$turnline" 'inject-unsupported'; then
+    emit "{\"id\":$(rid "$turnline"),\"error\":{\"code\":-32600,\"message\":\"unknown variant thread/inject_items\"}}"
+  else
+    has "$turnline" '"role":"user"' && has "$turnline" '"type":"input_text"' && injected=" with PINEAPPLE"
+    has "$turnline" 'PINEAPPLE' || exit 1
+    emit "{\"id\":$(rid "$turnline"),\"result\":{}}"
+  fi
+  read -r turnline || exit 1
+fi
 tid=$(rid "$turnline")
 
 if has "$turnline" '"method":"thread/compact/start"'; then
@@ -112,7 +123,7 @@ fi
 if has "$turnline" '"method":"review/start"'; then
   has "$turnline" '"delivery":"inline"' || exit 1
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"native-1\"}}}"
-  emit '{"method":"item/completed","params":{"item":{"id":"review-1","type":"exitedReviewMode","review":"Review fixture result"}}}'
+  emit '{"method":"item/completed","params":{"item":{"id":"review-1","type":"exitedReviewMode","review":"Review fixture result'"$injected"'"}}}'
   emit '{"method":"turn/completed","params":{"turn":{"id":"native-1","status":"completed"}}}'
   exec sleep 30
 fi

@@ -926,14 +926,11 @@ impl CodexHarness {
         warm: Option<AppServer>,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let native = command_request(&request.prompt, "")?;
-        if native
-            .as_ref()
-            .is_some_and(|(method, _)| *method == "thread/compact/start")
+        if is_compact(&request.prompt)?
             && request.resume.is_none()
+            && !controls.turn.has_prior_context()
         {
-            return Err(HarnessError::Protocol(
-                "/compact needs an existing Codex conversation".into(),
-            ));
+            return Err(nothing_to_compact());
         }
         if native.is_some() && !request.attachments.is_empty() {
             return Err(HarnessError::Protocol(
@@ -1303,6 +1300,14 @@ fn command_request(
     }
 }
 
+fn is_compact(prompt: &str) -> Result<bool, HarnessError> {
+    Ok(command_request(prompt, "")?.is_some_and(|(method, _)| method == "thread/compact/start"))
+}
+
+fn nothing_to_compact() -> HarnessError {
+    HarnessError::Protocol("/compact needs an existing Codex conversation".into())
+}
+
 async fn start_turn(client: &RpcClient, params: Value) -> Result<String, HarnessError> {
     let text = params
         .pointer("/input/0/text")
@@ -1635,6 +1640,31 @@ async fn run_session(session: Session) {
                 .await?
         };
         let thread_id = thread["thread"]["id"].as_str().unwrap_or("").to_owned();
+        if let Some(context) = turn.take_prior_context() {
+            // Adds to the thread's history without starting a turn.
+            let item = json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": context}],
+            });
+            match client
+                .request(
+                    "thread/inject_items",
+                    json!({"threadId": thread_id, "items": [item]}),
+                )
+                .await
+            {
+                Ok(_) => turn.note_context_saved(),
+                Err(error) => tracing::warn!(
+                    target: "zeron_harness::codex",
+                    %error,
+                    "earlier conversation was not added to the thread"
+                ),
+            }
+            if request.resume.is_none() && !turn.context_saved() && is_compact(&request.prompt)? {
+                return Err(nothing_to_compact());
+            }
+        }
         let mut children = subagents::Subagents::new(thread_id.clone());
         children.restore(&thread["thread"]);
         let voice_context = realtime::ThreadContext {

@@ -47,3 +47,14 @@ recreation using --session-id in the same cwd. Any submitted input revokes that
 proof before the write to stdin. Missing history/custom entries never authorize
 recreating the same UUID; an unrestorable session starts a new one with a
 visible "without the previous context" notice, like the other harnesses.
+
+## Earlier conversation before a first command
+
+A native command cannot carry the conversation in its prompt. When the engine
+hands over context with one, a launch-only extension (`history.mjs`) adds it at
+the first `session_start` as a hidden `zeron-history` custom message with
+`triggerTurn: false`, so no model turn runs. `get_entries` must list the
+message's own id before Zeron counts it as added. It counts as saved only when
+the session file exists or the command changed the session: a command without a
+model turn writes no file, and the engine then sends the context again after a
+restart. A session the command creates (`newSession`) does not get the message.
