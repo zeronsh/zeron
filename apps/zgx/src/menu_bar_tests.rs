@@ -8,6 +8,7 @@ use zgx::{
     actions::{Action, KeyBinding, Keymap, KeymapBinding},
     input::InputEvent,
 };
+use crate::plugins::SetPlugins;
 use zgx_desktop::{AppMenu, AppMenuEntry, AppMenuError, MenuAccelerator, MenuAction};
 use zgx_script::{ScriptHost, testing::TestApp};
 
@@ -145,7 +146,7 @@ impl Window {
     }
 }
 
-pub(crate) fn shell(bar: &Rc<MenuBar>, plugins: Vec<zgx_script::Plugin>) -> Window {
+pub(crate) fn shell(bar: &Rc<MenuBar>, plugins: Vec<crate::plugins::Plugin>) -> Window {
     let w = Window::open(bar, "shell_fixture.luau", Role::Bar, move |host| {
         if !plugins.is_empty() {
             host.set_plugins(plugins);
@@ -171,11 +172,11 @@ pub(crate) fn unreached(w: &mut Window, desktop: &Desktop, expected: &[(String, 
     wrong
 }
 
-pub(crate) fn plugin(dir: &Path, name: &str, body: &str) -> zgx_script::Plugin {
+pub(crate) fn plugin(dir: &Path, name: &str, body: &str) -> crate::plugins::Plugin {
     let d = dir.join(name);
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("init.luau"), body).unwrap();
-    zgx_script::Plugin { name: name.into(), entry: d.join("init.luau"), grants: vec![] }
+    crate::plugins::Plugin { name: name.into(), entry: d.join("init.luau") }
 }
 
 pub(crate) fn scratch(what: &str) -> PathBuf {
@@ -230,12 +231,12 @@ fn alias(key: &str) -> String {
 fn a_plugin_s_key_zeron_has_stays_zeron_s_and_its_row_says_so() {
     let dir = scratch("zerons");
     let body = r#"
-ui.command { id = "mine", title = "Mine", menu = "Keys", key = "cmd+k", run = function() end }
-ui.command { id = "alias", title = "Also new", menu = "Keys", key = "ALIAS", run = function() end }
-ui.command { id = "free", title = "Free", menu = "Keys", key = "cmd+shift+y", run = function() end }
-ui.command { id = "odd", title = "Odd", menu = "Keys", key = "cmd+shift+?", run = function() end }
-ui.command { id = "accent", title = "Accent", menu = "Keys", key = "cmd+é", run = function() end }
-ui.command { id = "nameless", title = "Nameless", menu = "", key = "cmd+shift+u", run = function() end }
+ui.command { id = "keys/mine", title = "Mine", menu = "Keys", key = "cmd+k", run = function() end }
+ui.command { id = "keys/alias", title = "Also new", menu = "Keys", key = "ALIAS", run = function() end }
+ui.command { id = "keys/free", title = "Free", menu = "Keys", key = "cmd+shift+y", run = function() end }
+ui.command { id = "keys/odd", title = "Odd", menu = "Keys", key = "cmd+shift+?", run = function() end }
+ui.command { id = "keys/accent", title = "Accent", menu = "Keys", key = "cmd+é", run = function() end }
+ui.command { id = "keys/nameless", title = "Nameless", menu = "", key = "cmd+shift+u", run = function() end }
 "#
     .replace("ALIAS", &alias("cmd+n"));
     let desktop = Desktop::new();
@@ -271,9 +272,9 @@ fn two_plugins_with_one_key_the_first_keeps_it() {
     let dir = scratch("rivals");
     let desktop = Desktop::new();
     let bar = desktop.bar();
-    let first = plugin(&dir, "first", r#"ui.command { id = "go", title = "Go", menu = "First", key = "cmd+shift+y", run = function() end }"#);
+    let first = plugin(&dir, "first", r#"ui.command { id = "first/go", title = "Go", menu = "First", key = "cmd+shift+y", run = function() end }"#);
     let theirs = alias("cmd+shift+y");
-    let second = plugin(&dir, "second", &format!(r#"ui.command {{ id = "go", title = "Go too", menu = "Second", key = "{theirs}", run = function() end }}"#));
+    let second = plugin(&dir, "second", &format!(r#"ui.command {{ id = "second/go", title = "Go too", menu = "Second", key = "{theirs}", run = function() end }}"#));
     let mut w = shell(&bar, vec![first, second]);
     let expected = zerons(&w);
     assert!(desktop.refusals.borrow().is_empty(), "refused: {:?}", desktop.refusals.borrow());
@@ -293,7 +294,7 @@ fn a_key_alone_from_a_function_is_dropped_and_said() {
     let dir = scratch("bare");
     let desktop = Desktop::new();
     let bar = desktop.bar();
-    let keys = plugin(&dir, "keys", r#"ui.command { id = "go", title = "Go", menu = "Keys", key = function() return "k" end, run = function() end }"#);
+    let keys = plugin(&dir, "keys", r#"ui.command { id = "keys/go", title = "Go", menu = "Keys", key = function() return "k" end, run = function() end }"#);
     let mut w = shell(&bar, vec![keys]);
     assert_eq!(w.reach(&desktop, "k"), None);
     assert!(w.app.host.run_command("keys/go"), "it still runs (from the menu bar)");
@@ -308,8 +309,8 @@ fn a_key_alone_from_a_function_is_dropped_and_said() {
 fn a_plugin_s_commands_come_and_go_with_it() {
     let dir = scratch("comes-and-goes");
     let entry = plugin(&dir, "keys", r#"
-ui.command { id = "mine", title = "Mine", menu = "Keys", key = "cmd+n", run = function() end }
-ui.command { id = "free", title = "Free", menu = "Keys", key = "cmd+shift+y", run = function() end }
+ui.command { id = "keys/mine", title = "Mine", menu = "Keys", key = "cmd+n", run = function() end }
+ui.command { id = "keys/free", title = "Free", menu = "Keys", key = "cmd+shift+y", run = function() end }
 "#);
     let desktop = Desktop::new();
     let bar = desktop.bar();
@@ -338,7 +339,7 @@ fn a_bar_refused_anyway_leaves_zeron_s_own() {
     let desktop = Desktop::new();
     desktop.refuse_plugins.set(true);
     let bar = desktop.bar();
-    let mut w = shell(&bar, vec![plugin(&dir, "keys", r#"ui.command { id = "free", title = "Free", menu = "Keys", key = "cmd+shift+y", run = function() end }"#)]);
+    let mut w = shell(&bar, vec![plugin(&dir, "keys", r#"ui.command { id = "keys/free", title = "Free", menu = "Keys", key = "cmd+shift+y", run = function() end }"#)]);
     let expected = zerons(&w);
     assert!(!desktop.refusals.borrow().is_empty(), "the test's platform refused it");
     let wrong = unreached(&mut w, &desktop, &expected);

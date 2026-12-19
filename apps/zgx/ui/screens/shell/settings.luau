@@ -12,7 +12,6 @@ export type Page = {
 	icon: string?,
 	view: () -> Node,
 	before: string?,
-	private: boolean?,
 	group: string?,
 	tile: { label: string, hue: string? }?,
 }
@@ -362,7 +361,6 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 						end
 						local page = M.page(id) :: Page
 						return ui.column {
-							hook = if page.private then false else nil,
 							w_full = true,
 							items = "center",
 							page.view(),

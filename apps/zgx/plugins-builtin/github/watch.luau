@@ -366,7 +366,7 @@ return function(zeron: any, pulls: any)
 		beat += 1
 		round()
 	end)
-	ui.command {
+	zeron.command {
 		id = "refresh",
 		title = zeron.s("command.refresh"),
 		run = function()

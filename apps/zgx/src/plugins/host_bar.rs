@@ -95,7 +95,6 @@ thread_local! {
     static NOTICES: RefCell<Option<zgx::reactive::Signal<Vec<Shown>>>> = const { RefCell::new(None) };
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CHINESE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static POPUPS_HELD: RefCell<Option<zgx::reactive::Signal<bool>>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,10 +158,6 @@ pub fn links_need_keeping() {
 
 pub fn compose(chrome: View, scripts: View) -> View {
     let scripts = scripts.grow().min_h(0.);
-    let scripts = match POPUPS_HELD.with(|h| h.borrow().clone()) {
-        Some(held) => zgx::compose::provide(zgx::compose::PopupsInWindow(held), scripts),
-        None => scripts,
-    };
     column().w_full().h_full().child(chrome).child(scripts)
 }
 
@@ -340,12 +335,9 @@ fn pill(title: &str, ink: Ink, open: impl FnMut() + 'static) -> View {
 fn toasts(runtime: &zgx::reactive::Runtime, locale: zgx::reactive::Signal<zgx_script::Value>) -> View {
     let now = runtime.signal(preview::current());
     let minimised = runtime.signal(false);
-    let popups_held = runtime.signal(now.with_untracked(Option::is_some));
-    POPUPS_HELD.with(|h| *h.borrow_mut() = Some(popups_held.clone()));
     {
         let (now, minimised) = (now.clone(), minimised.clone());
         preview::on_change(move |p| {
-            popups_held.set(p.is_some());
             if now.with_untracked(|was| was.as_ref().map(|w| &w.id) != p.map(|p| &p.id)) {
                 minimised.set(false);
             }
@@ -581,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_in_a_preview_says_to_keep_it_and_popups_stay_in_the_window() {
+    fn a_link_in_a_preview_says_to_keep_it() {
         preview::set(Some(sleek()));
         let mut app = mount();
         app.frames(4);
@@ -590,11 +582,7 @@ mod tests {
         app.frames(6);
         let texts = host_texts(&mut app);
         assert_eq!(texts.matches("Keep this template to open links").count(), 1, "{texts}");
-        let held = POPUPS_HELD.with(|h| h.borrow().clone()).expect("the toasts hold it");
-        assert!(held.get(), "popups stay in the window during a preview");
         preview::set(None);
-        app.frames(4);
-        assert!(!held.get(), "and go where they like once it's over");
     }
 
     #[test]

@@ -169,7 +169,6 @@ export type Props = {
 	mentions: any?,
 	narrow: (() -> boolean)?,
 	focus: State<number>?,
-	focus_key: (() -> string)?,
 	toolbar_id: string?,
 	drop_overlay: boolean?,
 	open_model: State<number>?,
@@ -1426,7 +1425,6 @@ return ui.component(function(props: Props): Node
 			ui.show(function()
 				return approval() ~= nil
 			end, ui.row {
-				hook = false,
 				gap = "$space.2",
 				items = "center",
 				Button { locale.t("ds.composer.deny"), size = "sm", tone = "ghost", on_click = props.on_deny },
@@ -1667,16 +1665,6 @@ return ui.component(function(props: Props): Node
 		return if type(own) == "string" then own else own:get()
 	end
 
-	local has_keys = ui.use_state(false)
-	local hint_w = ui.use_state(0)
-	local function focus_hint(): string?
-		local combo = if props.focus_key then props.focus_key() else ""
-		if combo == "" or has_keys:get() or read(props.expanded) == true or Draft.size(value) > 0 or narrow() then
-			return nil
-		end
-		return locale.s("ds.composer.focus_hint", { shortcut = ui.shortcut_text(combo) })
-	end
-
 	local function to_draft()
 		local el = field:peek()
 		if el then
@@ -1873,9 +1861,6 @@ return ui.component(function(props: Props): Node
 					return editor_height:get()
 				end,
 				px = 0,
-				pr = function(): any
-					return ui.raw(if focus_hint() then hint_w:get() else 0, "the focus hint's width, so the placeholder never runs under it")
-				end,
 				py = 0,
 				border = 0,
 				rounded = 0,
@@ -1897,14 +1882,12 @@ return ui.component(function(props: Props): Node
 					else m.on_caret,
 				on_change = if spoken then spoken.on_change else nil,
 				on_focus = function()
-					has_keys:set(true)
 					m.on_focus(true)
 					if spoken and spoken.on_focus then
 						spoken.on_focus()
 					end
 				end,
 				on_blur = function()
-					has_keys:set(false)
 					m.on_focus(false)
 					if spoken and spoken.on_blur then
 						spoken.on_blur()
@@ -1963,7 +1946,6 @@ return ui.component(function(props: Props): Node
 						local el = field:peek()
 						if el then
 							el:blur()
-							has_keys:set(false)
 							return true
 						end
 						return false
@@ -2002,25 +1984,6 @@ return ui.component(function(props: Props): Node
 					return false
 				end,
 			}, { takes_paste = props.on_paste_image ~= nil or props.on_files ~= nil })),
-			ui.show(function(): boolean
-				return focus_hint() ~= nil
-			end, ui.text {
-				function(): string
-					return focus_hint() or ""
-				end,
-				on_resize = measure(hint_w, "w"),
-				absolute = true,
-				right = 0,
-				top = 0,
-				pl = "$space.2",
-				text_size = "$font.size.sm",
-				line_height = "$zeron.composer.line",
-				color = "$text.tertiary",
-				opacity = function(): number
-					return if hint_w:get() > 0 then 1 else 0
-				end,
-				pointer_events = "none",
-			}),
 		},
 		ui.div {
 			absolute = true,
@@ -2071,7 +2034,7 @@ return ui.component(function(props: Props): Node
 		end
 		footer_on_tray = on_tray
 		if access then
-			table.insert(left, ui.div { on_resize = measure(access_w, "w"), shrink = 0, hook = false, access })
+			table.insert(left, ui.div { on_resize = measure(access_w, "w"), shrink = 0, access })
 		end
 		if props.branch then
 			local checkout = props.checkout

@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Sandboxed Luau runtime for agent visuals: scripts build a native element tree, canvas drawings, and 3D scenes"
 
 [dependencies]
-mlua = { version = "0.12", features = ["luau"] }
+mlua = { package = "zgx-mlua", version = "0.12.11", features = ["luau"] }
 naga = { version = "29", features = ["glsl-in"] }
 gltf = { version = "1", default-features = false, features = ["import", "utils", "names", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_emissive_strength"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr", "webp"] }

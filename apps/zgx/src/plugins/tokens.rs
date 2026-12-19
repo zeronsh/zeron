@@ -88,10 +88,10 @@ pub fn install(host: &ScriptHost) {
     });
 }
 
-pub fn serve(host: &ScriptHost, id: &str, records: &Shared) {
+pub(crate) fn serve(own: super::Own, records: &Shared) {
     let may = |records: &Shared, key: &str| records.signal().with_untracked(|r| r.field(key).is_some_and(Value::truthy));
     let r = records.clone();
-    host.function(format!("plugin.{id}.file"), move |token: Value| {
+    own.function("file", move |token: Value| {
         let Some(path) = path_of(&crate::auth::text(&token)).filter(|_| may(&r, "files_read")) else {
             return Value::Nil;
         };
@@ -99,7 +99,7 @@ pub fn serve(host: &ScriptHost, id: &str, records: &Shared) {
         Value::record([("path", Value::from(path.as_str())), ("name", Value::from(name.as_str()))])
     });
     let r = records.clone();
-    host.function(format!("plugin.{id}.block"), move |token: Value| {
+    own.function("block", move |token: Value| {
         match block_of(&crate::auth::text(&token)) {
             Some(block) if may(&r, "blocks_read") => block,
             _ => Value::Nil,

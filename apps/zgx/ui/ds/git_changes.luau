@@ -673,7 +673,7 @@ local List = ui.component(function(props: ListProps): Node
 		}
 	end
 	return ui.div {
-		id = id,
+		id = if props.id then nil else id,
 		on_hover = function(inside: boolean) hovered:set(inside) end,
 		w_full = true,
 		grow = 1,
