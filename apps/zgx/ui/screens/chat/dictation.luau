@@ -1,6 +1,7 @@
 -- Dictation: hold the microphone or its shortcut, speak, let go, and the words land in the draft you can still edit (src/dictation.rs records and transcribes; Set
 
 local Button = require("@ds/button")
+local DsDictation = require("@ds/dictation")
 local Icon = require("@ds/icon")
 local toast = require("@ds/toast")
 local keys = require("@app/screens/shell/keys")
@@ -9,6 +10,7 @@ local route = require("@app/screens/shell/route")
 
 local M = {}
 M.state = ui.shared("dictation", { phase = "idle" } :: any)
+M.download = ui.shared("dictation_download", { phase = "idle" } :: any)
 M.active = ui.computed(function(): boolean
 	local p = M.state:get().phase
 	return p == "starting" or p == "listening" or p == "finalizing" or p == "late"
@@ -85,11 +87,110 @@ ui.effect(function()
 end)
 
 ui.effect(function()
+	local on = prefs.dictation_clean:get()
+	pcall(function()
+		ui.call("dictation.call", { op = "clean", on = on }):after(function() end, function() end)
+	end)
+end)
+
+ui.effect(function()
 	local model = prefs.dictation_model:get()
 	pcall(function()
 		ui.call("dictation.call", { op = "use", model = model }):after(function() end, function() end)
 	end)
 end)
+
+local function upgrading(): boolean
+	local id = prefs.dictation_upgrade:peek()
+	return id ~= "" and prefs.dictation_model:peek() == id
+end
+local function size(bytes: number): string
+	return string.format("%.1f", bytes / 1e9)
+end
+local function status(done: (any) -> ())
+	pcall(function()
+		ui.call("dictation.call", { op = "status" }):after(done, function() end)
+	end)
+end
+local upgrade_notice: number? = nil
+local function upgrade()
+	local id = prefs.dictation_upgrade:peek()
+	if id == "" then return end
+	if not prefs.dictation:peek() then prefs.dictation_upgrade:set("") return end
+	status(function(s: any)
+		if prefs.dictation_upgrade:peek() ~= id then return end
+		if not prefs.dictation:peek() then prefs.dictation_upgrade:set("") return end
+		local model: any = nil
+		for _, m in s.models or {} do
+			if m.id == id then model = m end
+		end
+		if model == nil or model.installed or s.supported == false then
+			prefs.dictation_upgrade:set("")
+			return
+		end
+		ui.call("dictation.call", { op = "download", model = id, upgrade = true }):after(function()
+			if M.download:peek().phase ~= "downloading" then return end
+			upgrade_notice = toast.show {
+				key = "dictation-upgrade", tone = "info", duration = 12000,
+				title = ui.t("chat.dictation.upgrade.title", { name = model.name }):get(),
+				body = ui.t("chat.dictation.upgrade.body", { size = size(model.size) }):get(),
+				action = { label = ui.t("common.cancel"):get(), run = function() op("cancel_download") end },
+			}
+		end, function() end)
+	end)
+end
+local function upgrade_waits()
+	local d = M.download:peek()
+	if d.phase == "downloading" then
+		toast.show {
+			key = "dictation-upgrade-waits", tone = "info",
+			title = ui.t("chat.dictation.upgrade.waits"):get(),
+			body = ui.t("chat.dictation.upgrade.progress", { done = size(d.bytes or 0), total = size(d.total or 0) }):get(),
+		}
+	else
+		upgrade()
+	end
+end
+ui.effect(function()
+	local model = prefs.dictation_model:get()
+	local id = prefs.dictation_upgrade:peek()
+	if id ~= "" and model ~= id then prefs.dictation_upgrade:set("") end
+end)
+ui.effect(function()
+	local d = M.download:get()
+	if d.phase ~= "downloading" and upgrade_notice then
+		local id = upgrade_notice
+		upgrade_notice = nil
+		ui.after(0, function() toast.dismiss(id) end)
+	end
+	local id = prefs.dictation_upgrade:peek()
+	if id == "" or d.id ~= id then return end
+	if d.phase == "ready" then
+		prefs.dictation_upgrade:set("")
+		if prefs.dictation_model:peek() == id then
+			ui.call("dictation.call", { op = "use", model = id }):after(function() end, function() end)
+			if d.upgrade then
+				toast.show { key = "dictation-upgrade-ready", title = ui.t("chat.dictation.upgrade.ready"):get(), tone = "success" }
+			end
+		end
+	elseif d.phase == "cancelled" then
+		prefs.dictation_upgrade:set("")
+		status(function(s: any)
+			if prefs.dictation_model:peek() ~= id then return end
+			for _, m in s.models or {} do
+				if m.installed then prefs.dictation_model:set(m.id) return end
+			end
+			prefs.dictation:set(false)
+		end)
+	elseif d.phase == "download_failed" and d.upgrade then
+		toast.show {
+			key = "dictation-upgrade-failed", tone = "warning", duration = 12000,
+			title = ui.t("chat.dictation.upgrade.failed"):get(), body = d.error,
+			action = { label = ui.t("chat.dictation.upgrade.retry"):get(), run = upgrade },
+		}
+	end
+end)
+upgrade()
 
 local TAP = 300
 local starting, held, since = false, false, 0
@@ -115,20 +216,29 @@ local function start(combo: string?, target: string?)
 	from_shortcut:set(chord)
 	chord_key = if chord then string.lower(string.match(combo :: string, "([^+]+)$") or "") else nil
 	local device = prefs.dictation_input:peek()
-	ui.call("dictation.call", { op = "start", device = if device == "system" then nil else device, model = prefs.dictation_model:peek(), hold = combo, target = target }):after(function(r: any)
-		starting = false
-		M.begin(r.serial, target)
-		if not held then op(if ui.now() - since < TAP then "cancel" else "stop") end
-	end, function(err: any)
-		starting, held = false, false
-		from_shortcut:set(false)
-		local why = if type(err) == "table" then tostring(err.message) else tostring(err)
-		if why == "no_model" then
-			route.settings("voice")
-		else
-			say(why)
-		end
-	end)
+	local function ask(model: string, spare: boolean)
+		ui.call("dictation.call", { op = "start", device = if device == "system" then nil else device, model = model, hold = combo, target = target }):after(function(r: any)
+			starting = false
+			M.begin(r.serial, target)
+			if not held then op(if ui.now() - since < TAP then "cancel" else "stop") end
+		end, function(err: any)
+			local why = if type(err) == "table" then tostring(err.message) else tostring(err)
+			if why == "no_model" and not spare and upgrading() then
+				ask("", true)
+				return
+			end
+			starting, held = false, false
+			from_shortcut:set(false)
+			if why ~= "no_model" then
+				say(why)
+			elseif spare then
+				upgrade_waits()
+			else
+				route.settings("voice")
+			end
+		end)
+	end
+	ask(prefs.dictation_model:peek(), false)
 end
 local held_keys = ui.modifiers
 ui.effect(function()
@@ -147,18 +257,17 @@ ui.command {
 	id = command.id, title = keys.title(command), menu = command.menu, key = keys.key(command.id),
 	run = function() start(keys.combo(command.id)) end,
 }
-local function Mic(target: string): Node
+local function press(target: string): DsDictation.Press
 	local released = -1000
-	return Button {
-		id = "dictation-microphone", label = ui.t("chat.dictation.hold"), tone = "ghost", shape = "pill", size = "sm", icon = true,
+	return {
 		on_press = function() start(nil, target) end,
 		on_release = function() released = ui.now(); finish() end,
-		on_key = function(e)
+		on_key = function(e: any): boolean
 			if e.key == "Escape" then M.cancel(); return true end
 			if e.key == "Enter" or e.key == "Space" then if not e["repeat"] then start(e.key, target) end; return true end
 			return false
 		end,
-		on_key_up = function(e)
+		on_key_up = function(e: any): boolean
 			if e.key == "Enter" or e.key == "Space" then finish(); return true end
 			return false
 		end,
@@ -166,8 +275,25 @@ local function Mic(target: string): Node
 			if ui.now() - released < 100 then return end
 			if M.active:peek() then op("stop") else start(nil, target) end
 		end,
+	}
+end
+local function Mic(target: string): Node
+	local p = press(target)
+	return Button {
+		id = "dictation-microphone", label = ui.t("chat.dictation.hold"), tone = "ghost", shape = "pill", size = "sm", icon = true,
+		on_press = p.on_press, on_release = p.on_release, on_key = p.on_key, on_key_up = p.on_key_up, on_click = p.on_click,
 		Icon { name = "microphone", size = 18 },
 	}
+end
+
+local function last_visited(): any
+	local composer: any = nil
+	for i = #bindings, 1, -1 do
+		local own = bindings[i]
+		if own.visited then return own end
+		if composer == nil and not own.field then composer = own end
+	end
+	return composer
 end
 
 function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: string): any
@@ -175,6 +301,7 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		editor = ui.ref(), value = value, key = key, blocked = blocked, id = id,
 		dictating = active_for(id),
 		mic = function(): Node return Mic(id) end,
+		press = press(id),
 		levels = M.levels, phase = M.phase,
 		status = function(): string
 			local p = M.state:get().phase
@@ -205,6 +332,12 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		before_send = function(): boolean return M.before_send(id) end,
 	}
 	own.on_focus = function()
+		own.visited = true
+		local at = table.find(bindings, own)
+		if at then
+			table.remove(bindings, at)
+			table.insert(bindings, own)
+		end
 		if binding ~= own then
 			if pending then M.cancel() end
 			binding = own
@@ -225,12 +358,23 @@ function M.bind(value: any, key: () -> string, blocked: () -> boolean, id: strin
 		local at = table.find(bindings, own)
 		if at then table.remove(bindings, at) end
 		if binding == own then
-			binding = nil
+			binding = last_visited()
 			M.cancel()
 		end
 	end)
 	return own
 end
+
+local fields = 0
+function M.field(value: State<string>, blocked: () -> boolean): DsDictation.Binding
+	fields += 1
+	local id = `field-{fields}`
+	local own = M.bind(value, function(): string return id end, blocked, id)
+	own.field = true
+	own.enabled = function(): boolean return prefs.dictation:get() end
+	return own
+end
+DsDictation.provide(M.field)
 
 local function composing(): boolean
 	local ok, yes = pcall(ui.call_sync, "dictation.composing")

@@ -100,6 +100,7 @@ struct Service {
     listening: Option<Instant>,
     slow: bool,
     state: Json,
+    fetched: Json,
     serial: u64,
     meter: Meter,
     levels_changed: bool,
@@ -124,16 +125,22 @@ impl Service {
             listening: None,
             slow: false,
             state: json!({"phase":"idle"}),
+            fetched: json!({"phase":"idle"}),
             serial: 0,
             meter: Meter::default(),
             levels_changed: false,
         }
     }
+    fn dictating(&self) -> bool {
+        self.session.is_some() || self.waiting.is_some() || self.asking.is_some()
+    }
+    fn aim(&mut self, target: &str) {
+        if self.dictating() {
+            self.state["target"] = json!(target);
+        }
+    }
     fn needs_poll(&self) -> bool {
-        self.session.is_some()
-            || self.download.is_some()
-            || self.waiting.is_some()
-            || self.asking.is_some()
+        self.dictating() || self.download.is_some()
     }
     fn clear_levels(&mut self) {
         self.meter.reset();
@@ -154,11 +161,12 @@ impl Service {
         self.asking = None;
         self.meter.reset();
         self.deadline = None;
+        self.state = json!({"phase":"cancelled", "serial":self.serial});
+    }
+    fn cancel_download(&self) {
         if let Some(job) = &self.download {
             job.cancel.store(true, Ordering::Release);
-            return;
         }
-        self.state = json!({"phase":"cancelled", "serial":self.serial});
     }
     fn stop(&mut self) {
         if self.waiting.take().is_some() || self.asking.take().is_some() {
@@ -217,6 +225,7 @@ impl Service {
                     "present":models.join(&m.id).exists(),
                     "memory":m.memory,
                     "marks":m.marks,
+                    "clean":m.clean,
                     "slow":m.cpu_slow && cfg!(not(target_os = "macos"))})
             })
             .collect();
@@ -227,7 +236,7 @@ impl Service {
         if !zeron_voice::cpu_supported() {
             return Err(zeron_voice::CPU_UNSUPPORTED.into());
         }
-        if self.needs_poll() || DOWNLOADING.load(Ordering::Acquire) {
+        if self.dictating() {
             return Err("Dictation is busy; try again when it finishes".into());
         }
         if !zeron_voice::installed(&dir) {
@@ -268,8 +277,11 @@ impl Service {
         if !zeron_voice::cpu_supported() {
             return Err(zeron_voice::CPU_UNSUPPORTED.into());
         }
-        let total = zeron_voice::model_for(&dir).map_or(0, |m| m.size());
-        self.idle()?;
+        let (id, total) = zeron_voice::model_for(&dir)
+            .map_or_else(Default::default, |m| (m.id.clone(), m.size()));
+        if self.download.is_some() {
+            return Err("A model is already downloading".into());
+        }
         if DOWNLOADING.swap(true, Ordering::AcqRel) {
             return Err("Another window is downloading the model".into());
         }
@@ -285,8 +297,8 @@ impl Service {
             let _ = tell.send(Download::Done(result));
         });
         self.download = Some(DownloadJob { cancel, events });
-        self.state = json!({"phase":"downloading", "bytes":0, "total":total});
-        Ok(self.state.clone())
+        self.fetched = json!({"phase":"downloading", "id":id, "upgrade":args["upgrade"] == true, "bytes":0, "total":total});
+        Ok(self.fetched.clone())
     }
     fn remove(&mut self, args: &Json) -> Result<(), String> {
         let dir = self.dir(args)?;
@@ -331,7 +343,7 @@ impl Service {
         if let Some(job) = &self.download {
             while let Ok(event) = job.events.try_recv() {
                 match event {
-                    Download::Progress(n) => self.state["bytes"] = json!(n),
+                    Download::Progress(n) => self.fetched["bytes"] = json!(n),
                     Download::Done(result) => done = Some(result),
                 }
             }
@@ -342,11 +354,11 @@ impl Service {
                 .take()
                 .is_some_and(|job| job.cancel.load(Ordering::Acquire));
             match result {
-                _ if cancelled => self.state["phase"] = json!("cancelled"),
-                Ok(()) => self.state["phase"] = json!("ready"),
+                _ if cancelled => self.fetched["phase"] = json!("cancelled"),
+                Ok(()) => self.fetched["phase"] = json!("ready"),
                 Err(e) => {
-                    self.state["phase"] = json!("download_failed");
-                    self.state["error"] = json!(e);
+                    self.fetched["phase"] = json!("download_failed");
+                    self.fetched["error"] = json!(e);
                 }
             }
         }
@@ -422,6 +434,7 @@ struct Dictation {
     service: RefCell<Service>,
     lease: RefCell<Option<EditorLease>>,
     shared: zgx_script::Shared,
+    fetched: zgx_script::Shared,
     levels: zgx_script::Shared,
     wake: zgx::task::LatestSender<()>,
 }
@@ -430,6 +443,10 @@ impl Dictation {
         let now = json_value(&self.service.borrow().state);
         if self.shared.signal().with_untracked(Value::clone) != now {
             self.shared.set(now);
+        }
+        let fetched = json_value(&self.service.borrow().fetched);
+        if self.fetched.signal().with_untracked(Value::clone) != fetched {
+            self.fetched.set(fetched);
         }
         let levels = self.service.borrow_mut().take_levels();
         if let Some(levels) = levels {
@@ -458,6 +475,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
 
     let me = Rc::new(Dictation {
         shared: host.shared("dictation", json_value(&json!({"phase":"idle"}))),
+        fetched: host.shared("dictation_download", json_value(&json!({"phase":"idle"}))),
         levels: host.shared("dictation_levels", json_value(&json!([]))),
         service: RefCell::new(Service::new(models)),
         lease: RefCell::default(),
@@ -497,6 +515,10 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                     zeron_voice::keep_ready(u64::try_from(seconds).ok().map(Duration::from_secs));
                     Json::Null
                 }
+                Some("clean") => {
+                    zeron_voice::leave_out_hesitations(args["on"].as_bool().unwrap_or(false));
+                    Json::Null
+                }
                 Some("stop") => {
                     me.service.borrow_mut().stop();
                     Json::Null
@@ -504,6 +526,10 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 Some("cancel") => {
                     me.lease.borrow_mut().take();
                     me.service.borrow_mut().cancel();
+                    Json::Null
+                }
+                Some("cancel_download") => {
+                    me.service.borrow().cancel_download();
                     Json::Null
                 }
                 _ => return Err("Unknown dictation operation".to_string()),
@@ -524,9 +550,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         if lease.is_none() {
             me.service.borrow_mut().cancel();
         } else if let Some(target) = value_json(&asked)["target"].as_str() {
-            if me.service.borrow().session.is_some() {
-                me.service.borrow_mut().state["target"] = json!(target);
-            }
+            me.service.borrow_mut().aim(target);
         }
         *me.lease.borrow_mut() = lease;
         me.publish();
@@ -705,17 +729,49 @@ mod tests {
             cancel: cancel.clone(),
             events,
         });
-        s.state = json!({"phase":"downloading", "bytes":0, "total":1});
+        s.fetched = json!({"phase":"downloading", "bytes":0, "total":1});
         s.cancel();
+        assert!(
+            !cancel.load(Ordering::Acquire),
+            "cancelling a dictation leaves the download"
+        );
+        s.cancel_download();
         assert!(cancel.load(Ordering::Acquire));
-        assert_eq!(s.state["phase"], "downloading");
         s.poll();
-        assert_eq!(s.state["phase"], "downloading");
+        assert_eq!(s.fetched["phase"], "downloading");
         tell.send(Download::Done(Err("Download cancelled".into())))
             .unwrap();
         s.poll();
-        assert_eq!(s.state["phase"], "cancelled");
+        assert_eq!(s.fetched["phase"], "cancelled");
         assert!(s.download.is_none());
+    }
+    #[test]
+    fn dictation_with_an_installed_model_works_while_another_downloads() {
+        if !zeron_voice::cpu_supported() {
+            return;
+        }
+        let root = downloaded();
+        let (mut s, _, events) = asked(&root, true, Duration::ZERO);
+        s.access = Box::new(|| Access::Granted);
+        let (tell, progress) = mpsc::channel();
+        s.download = Some(DownloadJob {
+            cancel: Arc::default(),
+            events: progress,
+        });
+        s.fetched = json!({"phase":"downloading", "bytes":0, "total":9});
+        assert_eq!(s.start(&json!({})).unwrap()["phase"], "starting");
+        assert!(s.download(&json!({})).is_err());
+        tell.send(Download::Progress(5)).unwrap();
+        events.borrow_mut().push_back(Event::Listening);
+        s.poll();
+        assert_eq!(s.state["phase"], "listening");
+        assert_eq!(s.fetched["bytes"], 5);
+        tell.send(Download::Done(Ok(()))).unwrap();
+        events.borrow_mut().push_back(Event::Final("hola".into()));
+        s.poll();
+        assert_eq!(s.state["text"], "hola");
+        assert_eq!(s.fetched["phase"], "ready");
+        assert!(!s.needs_poll());
     }
     fn downloaded() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
@@ -766,6 +822,7 @@ mod tests {
         let started = s.start(&json!({})).unwrap();
         assert_eq!(started["phase"], "starting");
         assert_eq!(started["asking"], true);
+        s.aim("field-1");
         let asked_at = Instant::now();
         while opened.get() == 0 && asked_at.elapsed() < Duration::from_secs(5) {
             s.poll();
@@ -776,6 +833,7 @@ mod tests {
         events.borrow_mut().push_back(Event::Listening);
         s.poll();
         assert_eq!(s.state["phase"], "listening");
+        assert_eq!(s.state["target"], "field-1");
         let (mut s, opened, _) = asked(&root, false, Duration::from_millis(50));
         s.start(&json!({})).unwrap();
         std::thread::sleep(Duration::from_millis(150));
@@ -871,7 +929,7 @@ mod tests {
             host.async_action("dictation.call", move |args: Value| {
                 let args = value_json(&args);
                 let op = args["op"].as_str().unwrap_or("").to_owned();
-                if op != "keep" && op != "use" {
+                if !["keep", "use", "clean"].contains(&op.as_str()) {
                     asked.borrow_mut().push(op.clone());
                 }
                 let state = match op.as_str() {

@@ -2393,7 +2393,7 @@
     },
     "voice": {
       "title": "Voice",
-      "terms": "speech dictation microphone model parakeet cohere",
+      "terms": "speech dictation microphone model parakeet cohere hesitations fillers",
       "description": "Speak into the composer. Transcription runs on this device; audio is never saved or sent.",
       "couldnt": "Voice couldn't do that",
       "microphone": "Microphone",
@@ -2407,6 +2407,10 @@
       "shortcut": {
         "label": "Shortcut",
         "description": "Hold to talk, release to transcribe."
+      },
+      "clean": {
+        "label": "Leave out hesitations",
+        "description": "Drops “um”, repeated words and false starts from what you dictate."
       },
       "keep": {
         "label": "Keep the model ready",
@@ -2430,7 +2434,40 @@
         "download": "Download",
         "use": "Use",
         "in_use": "In use",
-        "remove": "Remove"
+        "remove": "Remove",
+        "separator": ", "
+      },
+      "language": {
+        "ar": "Arabic",
+        "bg": "Bulgarian",
+        "cs": "Czech",
+        "da": "Danish",
+        "de": "German",
+        "el": "Greek",
+        "en": "English",
+        "es": "Spanish",
+        "et": "Estonian",
+        "fi": "Finnish",
+        "fr": "French",
+        "hr": "Croatian",
+        "hu": "Hungarian",
+        "it": "Italian",
+        "ja": "Japanese",
+        "ko": "Korean",
+        "lt": "Lithuanian",
+        "lv": "Latvian",
+        "mt": "Maltese",
+        "nl": "Dutch",
+        "pl": "Polish",
+        "pt": "Portuguese",
+        "ro": "Romanian",
+        "ru": "Russian",
+        "sk": "Slovak",
+        "sl": "Slovenian",
+        "sv": "Swedish",
+        "uk": "Ukrainian",
+        "vi": "Vietnamese",
+        "zh": "Chinese"
       }
     },
     "mcp": {
@@ -3271,7 +3308,16 @@
       "late": "Still transcribing",
       "late_body": "The words land in your draft when they're ready. Escape stops it.",
       "transcribing": "Transcribing…",
-      "starting": "Starting…"
+      "starting": "Starting…",
+      "upgrade": {
+        "title": "Downloading {name}",
+        "body": "It replaces the Cohere model you used ({size} GB).",
+        "waits": "Your speech model is still downloading",
+        "progress": "{done} of {total} GB. You can dictate once it's done.",
+        "ready": "The new Cohere model is ready",
+        "failed": "Couldn't download the new Cohere model",
+        "retry": "Try again"
+      }
     },
     "cloud_machine": {
       "specs": "{vcpu} vCPU · {memory} GB memory · {disk} GB disk",
