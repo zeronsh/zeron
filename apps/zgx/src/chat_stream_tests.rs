@@ -85,7 +85,7 @@ fn goal_deltas_update_the_session_without_rebuilding_the_transcript() {
     let append = || json!({ "append": [{ "entry": "a", "part": "t", "text": "!" }], "count": 1 });
     view.heard_frame(append());
     view.publish_session();
-    assert!(matches!((&original, current_goal()), (Value::Map(a), Value::Map(b)) if Rc::ptr_eq(a, &b)));
+    assert!(matches!((&original, current_goal()), (Value::Map(a), Value::Map(b)) if zgx_script::Slice::ptr_eq(a, &b)));
 
     let mut verifying = goal;
     verifying["status"] = json!("verifying");
@@ -99,7 +99,7 @@ fn goal_deltas_update_the_session_without_rebuilding_the_transcript() {
     view.heard_frame(json!({ "goalCleared": true, "count": 1 }));
     assert!(matches!(current_goal(), Value::Nil));
     assert!(matches!((messages, view.messages.with_untracked(Clone::clone)),
-        (Value::List(a), Value::List(b)) if Rc::ptr_eq(&a, &b)));
+        (Value::List(a), Value::List(b)) if zgx_script::Slice::ptr_eq(&a, &b)));
 }
 
 #[test]
