@@ -3407,6 +3407,206 @@ for raw in sys.stdin:
     assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
 }
 
+fn native_subagent_harness(dir: &tempfile::TempDir) -> AcpHarness {
+    let script = write_executable_script(
+        dir,
+        "native-acp.py",
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+home = pathlib.Path(os.environ["GEMINI_HOME"])
+a = "10000000-0000-4000-8000-000000000001"
+b = "10000000-0000-4000-8000-000000000002"
+def send(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+def update(frame, call, **fields):
+    send(method="session/update", params=dict(sessionId="parent",
+         update=dict(sessionUpdate=frame, toolCallId=call, **fields)))
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send(id=msg["id"], result=dict(protocolVersion=1, agentCapabilities={}))
+    elif method == "session/new":
+        send(id=msg["id"], result=dict(sessionId="parent"))
+    elif method == "session/prompt":
+        prompt = msg["id"]
+        for call in ("a", "b"):
+            update("tool_call", call, kind="execute", title="Run invoke_subagent",
+                   rawInput=dict(Role=" Scout ", TypeName="explorer", Model="small", Prompt=call))
+            update("tool_call_update", call, kind="execute", title="Working")
+        update("tool_call", "bad", title="Run invoke_subagent", status="completed",
+               rawOutput=dict(conversationId=b, logAbsoluteUri="file://remote/transcript.jsonl"))
+        for call, child in (("b", b), ("a", a)):
+            log = home / "antigravity-acp" / "brain" / child / ".system_generated/logs/transcript.jsonl"
+            handle = json.dumps(dict(conversationId=child, logAbsoluteUri=log.as_uri()))
+            output = (dict(rawOutput=handle) if call == "a" else
+                      dict(content=[dict(type="content", content=dict(type="text", text=handle))]))
+            update("tool_call_update", call, status="completed", **output)
+            update("tool_call_update", call, kind="other", title="Finished")
+        while not (home / "wake").exists():
+            time.sleep(0.01)
+        update("tool_call", "w", title="Run send_message", status="completed",
+               rawInput=dict(Recipient=a, Message="again"))
+        update("tool_call", "k", title="Run manage_subagents", status="completed",
+               rawInput=dict(Action="kill", ConversationIds=[a]))
+    elif method == "session/cancel":
+        log = home / "antigravity-acp" / "brain" / b / ".system_generated/logs/transcript.jsonl"
+        with log.open("a") as f:
+            print(json.dumps(dict(type="PLANNER_RESPONSE", step_index=2, content="last bytes")), file=f)
+        send(id=prompt, result=dict(stopReason="cancelled"))
+        break
+"#,
+    );
+    AcpHarness::antigravity().with_executable(script)
+}
+
+#[tokio::test]
+async fn antigravity_native_parallel_children_open_before_logs_and_drain_before_interrupt() {
+    const A: &str = "10000000-0000-4000-8000-000000000001";
+    const B: &str = "10000000-0000-4000-8000-000000000002";
+    let dir = tempfile::tempdir().unwrap();
+    let harness = native_subagent_harness(&dir);
+    let mut req = request("parallel");
+    req.env.insert("GEMINI_HOME".into(), dir.path().display().to_string());
+    let root = dir.path().join("antigravity-acp");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, status TEXT,
+        not_fully_idle INTEGER, killed INTEGER, step_count INTEGER
+    )",
+    )
+    .unwrap();
+    let (controls, _steer, cancel) = controls();
+    let mut stream = harness.run(req, controls).await.unwrap();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            let event = event.unwrap();
+            match &event {
+                AgentEvent::ToolCall { id, call } if id == "a" || id == "b" => {
+                    assert!(call.is_subagent_spawn(), "{call:?}");
+                    assert_eq!(call.subagent_model(), Some("small"));
+                    assert!(!events.iter().any(|e| matches!(e, AgentEvent::ToolCall { id: old, .. } if old == id)));
+                }
+                AgentEvent::ToolResult { id, .. } if id == "a" || id == "b" => {
+                    assert!(matches!(events.last(), Some(AgentEvent::Subagent { parent_tool_use_id, event })
+                        if parent_tool_use_id == id && matches!(&**event, AgentEvent::UserMessage { text } if text == id)));
+                    if id == "a" {
+                        for (child, label) in [(A, "a"), (B, "b")] {
+                            let logs = root.join("brain").join(child).join(".system_generated/logs");
+                            std::fs::create_dir_all(&logs).unwrap();
+                            let lines = format!("{}\n{}\n",
+                                serde_json::json!({"step_index":0,"type":"USER_INPUT","content":label}),
+                                serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":label}));
+                            std::fs::write(logs.join("transcript.jsonl"), lines).unwrap();
+                        }
+                        db.execute("INSERT INTO conversation_summaries VALUES (?1, 'parent', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 2)", [A]).unwrap();
+                    }
+                }
+                AgentEvent::Subagent { parent_tool_use_id, event } if parent_tool_use_id == "a" => {
+                    if let AgentEvent::Done { status: DoneStatus::Completed, .. } = &**event {
+                        std::fs::write(dir.path().join("wake"), []).unwrap();
+                    }
+                    if let AgentEvent::Done { status: DoneStatus::Interrupted, .. } = &**event {
+                        cancel.cancel();
+                    }
+                }
+                AgentEvent::Done { .. } => {
+                    events.push(event);
+                    break;
+                }
+                _ => {}
+            }
+            events.push(event);
+        }
+    }).await.expect("child lifecycle and parent interruption");
+    let lane = |id: &str| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Subagent { parent_tool_use_id, event } if parent_tool_use_id == id => {
+                    Some(*event.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(lane("bad").is_empty());
+    assert!(matches!(lane("a").as_slice(), [
+        AgentEvent::UserMessage { text: a }, AgentEvent::TextDelta { text: first },
+        AgentEvent::Done { status: DoneStatus::Completed, .. }, AgentEvent::UserMessage { text: wake },
+        AgentEvent::Done { status: DoneStatus::Interrupted, .. }
+    ] if a == "a" && first == "a" && wake == "again"));
+    assert!(matches!(lane("b").as_slice(), [
+        AgentEvent::UserMessage { text: b }, AgentEvent::TextDelta { text: second },
+        AgentEvent::TextDelta { text: tail }, AgentEvent::Done { status: DoneStatus::Interrupted, .. }
+    ] if b == "b" && second == "b" && tail == "last bytes"));
+    assert_eq!(dones(&events), [(DoneStatus::Interrupted, None)]);
+}
+
+#[tokio::test]
+async fn antigravity_native_progress_extends_the_watchdog_but_an_idle_handle_does_not() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let mut req = request("watchdog");
+    req.env.insert("GEMINI_HOME".into(), dir.path().display().to_string());
+    let (controls, _steer, _) = controls();
+    let mut stream = native_subagent_harness(&dir).run(req, controls).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.next().await {
+            if matches!(event.unwrap(), AgentEvent::ToolResult { id, .. } if id == "a") {
+                return;
+            }
+        }
+        panic!("missing spawn result");
+    })
+    .await
+    .unwrap();
+
+    tokio::time::pause();
+    let logs = dir
+        .path()
+        .join("antigravity-acp/brain/10000000-0000-4000-8000-000000000001/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut log = std::fs::File::create(logs.join("transcript.jsonl")).unwrap();
+    for step in 0..3 {
+        tokio::time::advance(Duration::from_secs(200)).await;
+        writeln!(
+            log,
+            "{}",
+            serde_json::json!({"type":"PLANNER_RESPONSE","step_index":step,"content":"working"})
+        )
+        .unwrap();
+        let event = stream.next().await.unwrap().unwrap();
+        assert!(matches!(event, AgentEvent::Subagent { parent_tool_use_id, event }
+            if parent_tool_use_id == "a" && matches!(*event, AgentEvent::TextDelta { .. })));
+    }
+
+    tokio::time::advance(Duration::from_secs(331)).await;
+    let mut failed_children = 0;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match stream.next().await.expect("watchdog closed the parent").unwrap() {
+                AgentEvent::Subagent { event, .. }
+                    if matches!(*event, AgentEvent::Done { status: DoneStatus::Errored, .. }) =>
+                {
+                    failed_children += 1;
+                }
+                AgentEvent::Done { status, .. } => {
+                    assert_eq!(status, DoneStatus::Errored);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("an idle handle must not disable stall recovery");
+    assert_eq!(failed_children, 2);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn antigravity_streams_agent_thought_chunk_as_reasoning_delta() {
