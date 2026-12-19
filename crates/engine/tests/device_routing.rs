@@ -1576,6 +1576,107 @@ async fn workspace_file_surface_proxies_over_the_relay() {
         .expect("remote search warm-up");
     assert!(matches!(warm["state"].as_str(), Some("building" | "ready")));
 
+    let remote_file = repo_b.join("src/remote.rs").to_string_lossy().into_owned();
+    let a_state = dirs.path().join("a-files/device-id").to_string_lossy().into_owned();
+    let b_state = dirs.path().join("b-files/device-id").to_string_lossy().into_owned();
+    let metadata = client
+        .call(
+            methods::GET_PATHS_METADATA,
+            serde_json::json!({
+                "paths": [remote_file, "//host/share/x", a_state, b_state],
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect("remote paths metadata");
+    assert_eq!(metadata["entries"][0]["kind"], "file");
+    assert!(metadata["entries"][1].is_null());
+    assert_eq!(metadata["entries"][2]["kind"], "file");
+    assert!(metadata["entries"][3].is_null());
+
+    let host_read = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({ "path": remote_file, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("remote host file read");
+    assert!(
+        host_read["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("REMOTE"))
+    );
+    assert_eq!(host_read["readOnlyReason"], "outsideWorkspace");
+    let remote_state_read = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({ "path": a_state, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("A's state file is an ordinary file for B");
+    assert!(remote_state_read["text"].as_str().is_some_and(|t| !t.is_empty()));
+    let local_error = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({ "path": a_state }),
+        )
+        .await
+        .expect_err("A's state file is blocked on A itself");
+    assert!(
+        matches!(&local_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_BLOCKED),
+        "{local_error}"
+    );
+    let chunk = client
+        .call(
+            methods::READ_HOST_FILE_CHUNK,
+            serde_json::json!({ "path": remote_file, "offset": 0, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("remote host file chunk");
+    assert_eq!(chunk["name"], "remote.rs");
+    assert_eq!(chunk["done"], true);
+    let remote_bytes = std::fs::read(&remote_file).unwrap();
+    assert_eq!(chunk["size"], remote_bytes.len());
+    {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(chunk["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(data, remote_bytes);
+    }
+    client
+        .call(
+            methods::READ_HOST_FILE_CHUNK,
+            serde_json::json!({ "path": a_state, "targetDeviceId": "device-b" }),
+        )
+        .await
+        .expect("A's state file is an ordinary file for B");
+    let local_chunk_error = client
+        .call(
+            methods::READ_HOST_FILE_CHUNK,
+            serde_json::json!({ "path": a_state }),
+        )
+        .await
+        .expect_err("A's state file is blocked on A itself");
+    assert!(
+        matches!(&local_chunk_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_BLOCKED),
+        "{local_chunk_error}"
+    );
+    let missing_error = client
+        .call(
+            methods::READ_HOST_FILE,
+            serde_json::json!({
+                "path": repo_b.join("src/gone.rs").to_string_lossy(),
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect_err("missing file on B");
+    assert!(
+        matches!(&missing_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_NOT_FOUND),
+        "{missing_error}"
+    );
+
     let content = client
         .call(
             methods::SEARCH_WORKSPACE_CONTENT,

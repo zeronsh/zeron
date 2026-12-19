@@ -751,7 +751,8 @@ fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, l
     for chip in chips {
         push(&mut text, &body[at..chip.range.start], (0.0, 0.0), false, None);
         let link = chip.open.map(|url| {
-            links.push(url);
+            let kind = super::display::link_kind(&url);
+            links.push((url, kind));
             (links.len() - 1) as u16
         });
         if let Some(span) = push(&mut text, &chip.label, chip_pad, true, link) {
@@ -961,7 +962,11 @@ fn chat_caption_with(
         lh,
         base: super::style::baseline(lh, regular),
         paints,
-        links: open.map(|id| format!("{OPEN_CHAT_SCHEME}://open?id={id}")).into_iter().collect(),
+        links: open
+            .map(|id| format!("{OPEN_CHAT_SCHEME}://open?id={id}"))
+            .map(|url| { let kind = super::display::link_kind(&url); (url, kind) })
+            .into_iter()
+            .collect(),
         chip: (0.0, 0.0),
         badges: Vec::new(),
         marks: vec![(1, icon)],

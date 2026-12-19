@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Everything is HTTPS except the localhost preview (ui/PreviewScreen): a
+     dev server's page is plain http://<device>.<project>.localhost, loaded
+     through the phone's own CONNECT proxy on 127.0.0.1 (the bytes leave the
+     phone inside DTLS to the computer). Cleartext is allowed for that name and
+     its subdomains only, so no other host can be reached over http. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+    </domain-config>
+</network-security-config>

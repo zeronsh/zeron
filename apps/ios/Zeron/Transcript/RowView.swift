@@ -32,7 +32,7 @@ final class RowCanvas: UIView {
 protocol RowViewDelegate: AnyObject {
     func rowView(_ view: RowView, toggle key: UInt64)
     func rowView(_ view: RowView, toggleDetail detail: UInt64, open: Bool)
-    func rowView(_ view: RowView, open url: URL)
+    func rowView(_ view: RowView, open hit: LinkHit)
     func rowView(_ view: RowView, imageFor reference: String, into imageView: UIImageView)
     func rowView(_ view: RowView, visualFor id: String) -> UIView?
     func rowView(_ view: RowView, perform action: String)
@@ -62,10 +62,20 @@ final class RowView: UIView {
     private func rebuildLinkElements(_ d: RowDisplay) {
         linkElements = d.links.map { l in
             let e = UIAccessibilityElement(accessibilityContainer: self)
-            let url = URL(string: l.url)
-            e.accessibilityLabel = url?.scheme == "zeron-chat" ? "Open chat" : url?.host() ?? l.url
-            e.accessibilityValue = l.url
             e.accessibilityTraits = .link
+            switch l.kind {
+            case .chat: e.accessibilityLabel = "Open chat"
+            case .file(let path, _, _, _):
+                e.accessibilityLabel = path
+                e.accessibilityTraits = .staticText
+                e.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Copy Path") { [weak self] _ in
+                    UIPasteboard.general.string = path
+                    Toast.show("Path copied", in: self?.window)
+                    return true
+                }]
+            default: e.accessibilityLabel = URL(string: l.url)?.host() ?? l.url
+            }
+            e.accessibilityValue = l.url
             e.accessibilityIdentifier = "transcript-link"
             return (e, l)
         }
@@ -341,7 +351,7 @@ final class RowView: UIView {
         vc.present(ImageViewer(image: image, source: iv), animated: true)
     }
 
-    func link(at point: CGPoint) -> URL? {
+    func link(at point: CGPoint) -> LinkHit? {
         guard let d = model?.display else { return nil }
         for l in d.links {
             var p = point
@@ -350,7 +360,7 @@ final class RowView: UIView {
                 p = CGPoint(x: point.x - sv.frame.minX + sv.contentOffset.x, y: point.y - sv.frame.minY)
             }
             let r = CGRect(x: CGFloat(l.x), y: CGFloat(l.y), width: CGFloat(l.w), height: CGFloat(l.h)).insetBy(dx: -4, dy: -2)
-            if r.contains(p) { return URL(string: l.url) }
+            if r.contains(p) { return l }
         }
         return nil
     }

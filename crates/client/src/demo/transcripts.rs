@@ -874,7 +874,9 @@ fn cjk(host: &str, now: i64) -> Vec<SessionMessageEntry> {
 | 日本語 | 吾輩は猫である |
 | 中文 | 我思故我在 |
 | 한국어 | 안녕하세요 |
-| emoji | 🎉🚀✨🧪 |"#,
+| emoji | 🎉🚀✨🧪 |
+
+Open [transcript.rs](zeron-file:crates/ui/src/transcript.rs) or the [dev server](http://localhost:3000/)."#,
             )],
         ),
     ]
@@ -884,6 +886,29 @@ fn short(host: &str, now: i64, prompt: &str, reply: &str) -> Vec<SessionMessageE
     vec![
         user("m1", now - 120_000, prompt),
         assistant("m2", host, now - 100_000, vec![text("t0", reply)]),
+    ]
+}
+
+fn oklch(host: &str, now: i64) -> Vec<SessionMessageEntry> {
+    vec![
+        user("m1", now - 120_000, "OKLCH conversion drifts from the desktop."),
+        assistant(
+            "m2",
+            host,
+            now - 100_000,
+            vec![text(
+                "t0",
+                "Gamma encode matches now. The fix is in [classify](crates/mobile/src/layout/markdown.rs:6), \
+and [the web check](crates/mobile/src/layout/markdown.rs:13-15) is untouched. \
+Further down, [the step helpers](crates/mobile/src/long.rs:80-84) want a look, and so does [mixed.rs](crates/mobile/src/mixed.rs:6).\n\n\
+- In the folder: [lib.rs](crates/mobile/src/lib.rs) and [Cargo.toml](Cargo.toml)\n\
+- Through a symlink: [CLAUDE.md](CLAUDE.md)\n\
+- Outside the folder: [build.log](/tmp/build.log:2) and [todo](~/notes/todo.md)\n\
+- A picture: [screenshot](assets/screenshot.png)\n\
+- Not viewable: [logo](assets/logo.png), [binary](target/debug/zeron), [latest](docs/latest), \
+[gone](src/missing.rs)",
+            )],
+        ),
     ]
 }
 
@@ -1063,12 +1088,7 @@ pub(crate) fn fixture(chat_id: &str, host: &str, last_activity: i64) -> Vec<Sess
         "chat-release-bench" => short(host, now, "Run bench.py and report its time.", "`bench.py` reported **0.90s** for 60 runs (10.9s wall clock, most of it the script's own 10s sleep)."),
         "chat-side" => side(host, now),
         "chat-side-easing" => easing(host, now),
-        "chat-oklch" => short(
-            host,
-            now,
-            "OKLCH conversion drifts from the desktop.",
-            "Gamma encode matches now.",
-        ),
+        "chat-oklch" => oklch(host, now),
         "chat-presence" => short(
             host,
             now,
