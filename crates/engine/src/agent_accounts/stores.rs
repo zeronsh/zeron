@@ -53,6 +53,10 @@ pub(super) fn default_pi_agent_dir() -> PathBuf {
     env_dir("PI_CODING_AGENT_DIR").unwrap_or_else(|| home_dir().join(".pi").join("agent"))
 }
 
+pub(super) fn default_omp_agent_dir() -> PathBuf {
+    zeron_harness::OmpHarness::new().agent_dir()
+}
+
 pub(super) fn default_hermes_home() -> PathBuf {
     if let Some(home) = env_dir("HERMES_HOME") {
         return home;
@@ -1009,6 +1013,60 @@ impl AgentAccounts {
             }
         }
         (slots, active)
+    }
+
+    pub(super) fn omp_slots(&self) -> rusqlite::Result<(Vec<Slot>, HashSet<String>)> {
+        let mut slots = Vec::new();
+        let mut active = HashSet::new();
+        let mut unnamed: HashMap<String, usize> = HashMap::new();
+        for row in zeron_harness::omp::credentials(&self.inner.config.omp_agent_dir)? {
+            let account_key = format!("{}:{}", row.provider, row.id);
+            if !row.disabled {
+                active.insert(account_key.clone());
+            }
+            let label = zeron_proto::providers::account_group_label(HarnessId::Omp, &row.provider);
+            let email = row
+                .identity_key
+                .as_deref()
+                .and_then(|key| key.split('|').find_map(|part| part.strip_prefix("email:")))
+                .filter(|email| !email.is_empty())
+                .map_or_else(
+                    || {
+                        let n = unnamed.entry(row.provider.clone()).or_default();
+                        *n += 1;
+                        format!("{label} #{n}")
+                    },
+                    str::to_string,
+                );
+            slots.push(Slot {
+                id: slot_id_for(HarnessId::Omp, &account_key),
+                harness: HarnessId::Omp,
+                account_key,
+                profile: SlotProfile {
+                    email,
+                    display_name: None,
+                    organization: None,
+                    plan: Some(if row.api_key {
+                        "API key".to_string()
+                    } else {
+                        label
+                    }),
+                    auth_kind: if row.api_key {
+                        AgentAuthKind::ApiKey
+                    } else {
+                        AgentAuthKind::Oauth
+                    },
+                },
+                credentials: serde_json::Value::Null,
+                claude_config: None,
+                saved_at: 0,
+                created_at: None,
+                store_key: Some(row.provider),
+                credentials_verified: false,
+                source_fingerprint: None,
+            });
+        }
+        Ok((slots, active))
     }
 
     pub(super) fn login_home(&self, login_id: &str) -> Result<PathBuf, EngineError> {

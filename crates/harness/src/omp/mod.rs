@@ -100,7 +100,7 @@ impl OmpHarness {
             HarnessError::NotInstalled("Oh My Pi CLI: install omp or set OMP_EXECUTABLE".into())
         })
     }
-    fn agent_dir(&self) -> PathBuf {
+    pub fn agent_dir(&self) -> PathBuf {
         sessions::agent_dir(self.agent_dir.clone())
     }
     fn spawn(
@@ -191,14 +191,48 @@ async fn handshake(process: &mut Process, backlog: &mut Vec<Value>) -> Result<us
             usize::try_from(limit).unwrap_or(usize::MAX)
         }))
 }
-fn credential_providers(agent: &Path) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmpCredential {
+    pub id: i64,
+    pub provider: String,
+    pub api_key: bool,
+    pub identity_key: Option<String>,
+    pub disabled: bool,
+}
+fn open_credentials(agent: &Path) -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::{Connection, OpenFlags};
+    let db = Connection::open_with_flags(
+        agent.join("agent.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    Ok(db)
+}
+pub fn credentials(agent: &Path) -> rusqlite::Result<Vec<OmpCredential>> {
+    if !agent.join("agent.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = open_credentials(agent)?;
+    let mut query = db.prepare(
+        "SELECT id, provider, credential_type, identity_key, disabled_cause IS NOT NULL \
+         FROM auth_credentials WHERE provider NOT LIKE 'mcp_oauth:%' \
+         AND (disabled_cause IS NULL OR (disabled_cause NOT LIKE 'deleted by user%' \
+         AND disabled_cause NOT LIKE 'replaced by%')) ORDER BY provider, id",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok(OmpCredential {
+            id: row.get(0)?,
+            provider: row.get(1)?,
+            api_key: row.get::<_, String>(2)? == "api_key",
+            identity_key: row.get(3)?,
+            disabled: row.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+fn credential_providers(agent: &Path) -> String {
     let read = || -> rusqlite::Result<String> {
-        let db = Connection::open_with_flags(
-            agent.join("agent.db"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        db.busy_timeout(Duration::from_millis(250))?;
+        let db = open_credentials(agent)?;
         let mut query = db.prepare(
             "SELECT provider, credential_type, identity_key, disabled_cause IS NULL, \
              CAST(CASE WHEN credential_type = 'api_key' AND json_valid(data) \
