@@ -3308,7 +3308,16 @@
       "late": "Still transcribing",
       "late_body": "The words land in your draft when they're ready. Escape stops it.",
       "transcribing": "Transcribing…",
-      "starting": "Starting…"
+      "starting": "Starting…",
+      "upgrade": {
+        "title": "Downloading {name}",
+        "body": "It replaces the Cohere model you used ({size} GB).",
+        "waits": "Your speech model is still downloading",
+        "progress": "{done} of {total} GB. You can dictate once it's done.",
+        "ready": "The new Cohere model is ready",
+        "failed": "Couldn't download the new Cohere model",
+        "retry": "Try again"
+      }
     },
     "cloud_machine": {
       "specs": "{vcpu} vCPU · {memory} GB memory · {disk} GB disk",

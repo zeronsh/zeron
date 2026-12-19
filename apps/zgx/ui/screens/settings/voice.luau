@@ -74,13 +74,16 @@ end
 local fetching = ui.state("settings_voice_fetching", "")
 local switching = ui.state("settings_voice_switching", false)
 ui.effect(function()
-	local now = (prefs.dictation:get() and installed:get()) or (switching:get() and fetching:get() ~= "")
+	local now = (prefs.dictation:get() and (installed:get() or prefs.dictation_upgrade:get() ~= "")) or (switching:get() and fetching:get() ~= "")
 	if on:peek() ~= now then
 		on:set(now)
 	end
 end)
 ui.effect(function()
-	local s = dictation.state:get()
+	local s = dictation.download:get()
+	if s.phase == "downloading" and s.id and fetching:peek() == "" then
+		fetching:set(s.id)
+	end
 	local id = fetching:peek()
 	if s.phase == "downloading" or id == "" then
 		return
@@ -88,7 +91,9 @@ ui.effect(function()
 	ui.batch(function()
 		fetching:set("")
 		switching:set(false)
-		if s.phase == "ready" then
+		if s.upgrade then
+			return
+		elseif s.phase == "ready" then
 			prefs.dictation_model:set(id)
 			prefs.dictation:set(true)
 		elseif s.phase == "download_failed" then
@@ -111,12 +116,16 @@ local function download(id: string, from_switch: boolean?)
 	end)
 end
 local function cancel_download()
-	host.call("dictation.call", { op = "cancel" }):after(function() end, refused)
+	host.call("dictation.call", { op = "cancel_download" }):after(function() end, refused)
 end
 local function flip(want: boolean)
 	local m = chosen()
-	if fetching:peek() ~= "" and switching:peek() and not want then
+	local upgrading = prefs.dictation_upgrade:peek() ~= ""
+	if fetching:peek() ~= "" and (switching:peek() or upgrading) and not want then
 		cancel_download()
+		if upgrading then
+			prefs.dictation:set(false)
+		end
 	elseif installed:peek() or not want then
 		prefs.dictation:set(want)
 	elseif m then
@@ -209,7 +218,7 @@ local function model_action(m: () -> any?): Node
 	}
 end
 local function progress(m: any): string?
-	local s = dictation.state:get()
+	local s = dictation.download:get()
 	if fetching:get() ~= m.id or s.phase ~= "downloading" then
 		return nil
 	end

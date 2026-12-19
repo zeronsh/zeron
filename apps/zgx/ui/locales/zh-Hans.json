@@ -3308,7 +3308,16 @@
       "late": "仍在转写",
       "late_body": "文字转写完成后会插入草稿。按 Esc 停止。",
       "transcribing": "正在转写…",
-      "starting": "正在启动…"
+      "starting": "正在启动…",
+      "upgrade": {
+        "title": "正在下载 {name}",
+        "body": "它将取代你之前使用的 Cohere 模型（{size} GB）。",
+        "waits": "语音模型仍在下载",
+        "progress": "已下载 {done} / {total} GB，完成后即可听写。",
+        "ready": "新的 Cohere 模型已就绪",
+        "failed": "无法下载新的 Cohere 模型",
+        "retry": "重试"
+      }
     },
     "cloud_machine": {
       "specs": "{vcpu} vCPU · {memory} GB 内存 · {disk} GB 磁盘",

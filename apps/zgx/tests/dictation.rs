@@ -22,11 +22,16 @@ fn played(host: &ScriptHost, installed: Rc<RefCell<Vec<String>>>) -> Heard {
     let heard: Heard = Rc::default();
     let said = heard.clone();
     let shared = host.shared("dictation", Value::from_json(r#"{"phase":"idle"}"#).unwrap());
+    let fetched = host.shared("dictation_download", Value::from_json(r#"{"phase":"idle"}"#).unwrap());
     host.async_action("dictation.call", move |v: Value| {
         let args: Json = serde_json::from_str(&v.to_json()).unwrap();
         said.borrow_mut().push(args.clone());
         let state = |s: Json| shared.set(Value::from_json(&s.to_string()).unwrap());
+        let fetch = |s: Json| fetched.set(Value::from_json(&s.to_string()).unwrap());
+        let wanted = args["model"].as_str().filter(|id| !id.is_empty()).unwrap_or(ULTRA).to_string();
+        let missing = args["op"] == "start" && !installed.borrow().contains(&wanted);
         let answer = match args["op"].as_str() {
+            Some("start") if missing => Json::Null,
             Some("start") => {
                 let s = json!({"phase":"starting", "serial":1, "target":args["target"], "hold":args["hold"]});
                 state(s.clone());
@@ -41,7 +46,11 @@ fn played(host: &ScriptHost, installed: Rc<RefCell<Vec<String>>>) -> Heard {
                 Json::Null
             }
             Some("download") => {
-                state(json!({"phase":"downloading", "bytes":201000000, "total":740363168}));
+                fetch(json!({"phase":"downloading", "id":wanted, "upgrade":args["upgrade"] == true, "bytes":201000000, "total":740363168}));
+                Json::Null
+            }
+            Some("cancel_download") => {
+                fetch(json!({"phase":"cancelled", "id":"cohere-transcribe-2-q6"}));
                 Json::Null
             }
             Some("remove") => {
@@ -52,11 +61,19 @@ fn played(host: &ScriptHost, installed: Rc<RefCell<Vec<String>>>) -> Heard {
             Some("inputs") => json!([{"id":"usb", "name":"USB microphone"}]),
             _ => Json::Null,
         };
-        async move { Ok(Value::from_json(&answer.to_string()).unwrap()) }
+        async move {
+            if missing {
+                return Err("no_model".to_string());
+            }
+            Ok(Value::from_json(&answer.to_string()).unwrap())
+        }
     });
     heard
 }
 fn at(fixture: &str, installed: Rc<RefCell<Vec<String>>>) -> (TestApp, Heard) {
+    kept_at(fixture, installed, None)
+}
+fn kept_at(fixture: &str, installed: Rc<RefCell<Vec<String>>>, kept: Option<PathBuf>) -> (TestApp, Heard) {
     let fixture = fixture.to_string();
     let heard: Rc<RefCell<Option<Heard>>> = Rc::default();
     let keep = heard.clone();
@@ -64,7 +81,10 @@ fn at(fixture: &str, installed: Rc<RefCell<Vec<String>>>) -> (TestApp, Heard) {
         let host = ScriptHost::new(r, PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui").join(&fixture));
         *keep.borrow_mut() = Some(played(&host, installed.clone()));
         host.action("dictation.guard", |_| {});
-        host
+        match &kept {
+            Some(dir) => host.storage(dir),
+            None => host,
+        }
     });
     app.ui.scene.borrow_mut().resize(960., 700.);
     app.frames(30);
@@ -275,7 +295,7 @@ fn voice_page_downloads_the_default_model_on_first_turning_on_and_removes_it() {
     a.frames(5);
     assert!(a.tree().contains("Downloading · 201 MB of 740 MB"), "{}", a.tree());
     installed.borrow_mut().push(ULTRA.into());
-    a.host.shared("dictation", Value::Nil).set(Value::from_json(r#"{"phase":"ready"}"#).unwrap());
+    a.host.shared("dictation_download", Value::Nil).set(Value::from_json(r#"{"phase":"ready"}"#).unwrap());
     assert!(a.wait_until(|a| a.tree().contains("In use")), "{}", a.tree());
     assert_eq!(flag(&a, DICTATION_ON), Some(true));
     a.click("role:button \"Remove\"");
@@ -296,7 +316,7 @@ fn voice_page_turned_off_mid_download_cancels_it() {
     assert!(a.wait_until(|_| ops(&heard, "download") == 1));
     a.frames(5);
     a.click("role:switch \"Dictation\"");
-    assert!(a.wait_until(|_| ops(&heard, "cancel") == 1));
+    assert!(a.wait_until(|_| ops(&heard, "cancel_download") == 1));
     a.frames(5);
     assert!(a.tree().contains("downloads a 740 MB speech model"), "{}", a.tree());
     assert_eq!(flag(&a, DICTATION_ON), Some(false));
@@ -487,4 +507,84 @@ fn a_reply_without_dictation_is_sent_at_once() {
         assert_eq!(state(&a, "reply_times"), "x");
         assert_eq!(ops(&heard, "stop"), 0);
     }
+}
+
+const COHERE: &str = "cohere-transcribe-2-q6";
+const UPGRADE: &str = "screens/settings/prefs.luau::settings_dictation_upgrade";
+const MODEL: &str = "screens/settings/prefs.luau::settings_dictation_model";
+thread_local! { static KEPT: RefCell<Vec<tempfile::TempDir>> = RefCell::default(); }
+fn upgrading(installed: Rc<RefCell<Vec<String>>>) -> (TestApp, Heard) {
+    let dir = tempfile::tempdir().unwrap();
+    for (key, value) in [(DICTATION_ON, "true"), (MODEL, "\"cohere-transcribe-q5\"")] {
+        let name = key.replace('/', "%2F").replace(':', "%3A");
+        let script = dir.path().join("dictation_fixture.luau");
+        std::fs::create_dir_all(&script).unwrap();
+        std::fs::write(script.join(format!("{name}.json")), value).unwrap();
+    }
+    let (mut a, heard) = kept_at("dictation_fixture.luau", installed, Some(dir.path().to_owned()));
+    KEPT.with(|k| k.borrow_mut().push(dir));
+    assert!(a.wait_until(|_| ops(&heard, "download") == 1));
+    assert_eq!(last(&heard, "download")["model"], COHERE);
+    assert_eq!(last(&heard, "download")["upgrade"], true);
+    a.click("role:textbox \"Message\"");
+    a.frames(5);
+    (a, heard)
+}
+fn fetched(a: &mut TestApp, phase: &str) {
+    a.host
+        .shared("dictation_download", Value::Nil)
+        .set(Value::from_json(&json!({"phase":phase, "id":COHERE, "upgrade":true}).to_string()).unwrap());
+    a.frames(10);
+    assert_eq!(a.error(), None);
+}
+fn press(a: &mut TestApp) {
+    let b = a.bounds("#dictation-microphone");
+    let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
+    a.ui.dispatch(zgx::input::InputEvent::PointerDown { x, y, button: zgx::input::PointerButton::Primary });
+    a.frames(15);
+    assert_eq!(a.error(), None);
+}
+#[test]
+fn the_old_cohere_model_is_replaced_by_itself_with_parakeet_meanwhile() {
+    let installed = ultra();
+    let (mut a, heard) = upgrading(installed.clone());
+    press(&mut a);
+    assert_eq!(ops(&heard, "start"), 2);
+    assert_eq!(last(&heard, "start")["model"], "");
+    assert_eq!(ops(&heard, "cancel_download"), 0);
+    installed.borrow_mut().push(COHERE.into());
+    fetched(&mut a, "ready");
+    assert_eq!(state(&a, UPGRADE), "");
+    assert_eq!(state(&a, MODEL), COHERE);
+    assert_eq!(last(&heard, "use")["model"], COHERE);
+}
+#[test]
+fn with_no_model_meanwhile_the_microphone_says_the_download_is_under_way() {
+    let (mut a, _) = upgrading(Rc::default());
+    press(&mut a);
+    let toasts = format!("{:?}", a.host.states().into_iter().find(|(k, _)| k.ends_with("ds_toasts")));
+    assert!(toasts.contains("still downloading"), "{toasts}");
+    assert_eq!(state(&a, UPGRADE), COHERE);
+}
+#[test]
+fn a_replacement_cancelled_goes_to_an_installed_model_or_turns_dictation_off() {
+    for (installed, model, on) in [(ultra(), ULTRA, true), (Rc::default(), COHERE, false)] {
+        let (mut a, _) = upgrading(installed);
+        fetched(&mut a, "cancelled");
+        assert_eq!(state(&a, UPGRADE), "");
+        assert_eq!(state(&a, MODEL), model);
+        assert_eq!(flag(&a, DICTATION_ON), Some(on));
+    }
+}
+#[test]
+fn a_replacement_that_fails_is_tried_again_and_another_choice_is_kept() {
+    let (mut a, heard) = upgrading(Rc::default());
+    fetched(&mut a, "download_failed");
+    assert_eq!(state(&a, UPGRADE), COHERE);
+    press(&mut a);
+    assert!(a.wait_until(|_| ops(&heard, "download") == 2));
+    a.host.set_state(MODEL, Value::from_json("\"parakeet-ultra-q8\"").unwrap()).unwrap();
+    fetched(&mut a, "ready");
+    assert_eq!(state(&a, MODEL), ULTRA);
+    assert_eq!(state(&a, UPGRADE), "");
 }

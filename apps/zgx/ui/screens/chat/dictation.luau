@@ -10,6 +10,7 @@ local route = require("@app/screens/shell/route")
 
 local M = {}
 M.state = ui.shared("dictation", { phase = "idle" } :: any)
+M.download = ui.shared("dictation_download", { phase = "idle" } :: any)
 M.active = ui.computed(function(): boolean
 	local p = M.state:get().phase
 	return p == "starting" or p == "listening" or p == "finalizing" or p == "late"
@@ -99,6 +100,84 @@ ui.effect(function()
 	end)
 end)
 
+local function upgrading(): boolean
+	local id = prefs.dictation_upgrade:peek()
+	return id ~= "" and prefs.dictation_model:peek() == id
+end
+local function size(bytes: number): string
+	return string.format("%.1f", bytes / 1e9)
+end
+local function status(done: (any) -> ())
+	pcall(function()
+		ui.call("dictation.call", { op = "status" }):after(done, function() end)
+	end)
+end
+local function upgrade()
+	local id = prefs.dictation_upgrade:peek()
+	if id == "" then return end
+	if not prefs.dictation:peek() then prefs.dictation_upgrade:set("") return end
+	status(function(s: any)
+		local model: any = nil
+		for _, m in s.models or {} do
+			if m.id == id then model = m end
+		end
+		if model == nil or model.installed or s.supported == false then
+			prefs.dictation_upgrade:set("")
+			return
+		end
+		ui.call("dictation.call", { op = "download", model = id, upgrade = true }):after(function()
+			toast.show {
+				key = "dictation-upgrade", tone = "info", duration = 12000,
+				title = ui.t("chat.dictation.upgrade.title", { name = model.name }):get(),
+				body = ui.t("chat.dictation.upgrade.body", { size = size(model.size) }):get(),
+				action = { label = ui.t("common.cancel"):get(), run = function() op("cancel_download") end },
+			}
+		end, function() end)
+	end)
+end
+local function upgrade_waits()
+	local d = M.download:peek()
+	if d.phase == "downloading" then
+		toast.show {
+			key = "dictation-upgrade-waits", tone = "info",
+			title = ui.t("chat.dictation.upgrade.waits"):get(),
+			body = ui.t("chat.dictation.upgrade.progress", { done = size(d.bytes or 0), total = size(d.total or 0) }):get(),
+		}
+	else
+		upgrade()
+	end
+end
+ui.effect(function()
+	local d = M.download:get()
+	local id = prefs.dictation_upgrade:peek()
+	if id == "" or d.id ~= id then return end
+	if d.phase == "ready" then
+		prefs.dictation_upgrade:set("")
+		if prefs.dictation_model:peek() == id then
+			ui.call("dictation.call", { op = "use", model = id }):after(function() end, function() end)
+			if d.upgrade then
+				toast.show { key = "dictation-upgrade-ready", title = ui.t("chat.dictation.upgrade.ready"):get(), tone = "success" }
+			end
+		end
+	elseif d.phase == "cancelled" then
+		prefs.dictation_upgrade:set("")
+		status(function(s: any)
+			if prefs.dictation_model:peek() ~= id then return end
+			for _, m in s.models or {} do
+				if m.installed then prefs.dictation_model:set(m.id) return end
+			end
+			prefs.dictation:set(false)
+		end)
+	elseif d.phase == "download_failed" and d.upgrade then
+		toast.show {
+			key = "dictation-upgrade-failed", tone = "warning", duration = 12000,
+			title = ui.t("chat.dictation.upgrade.failed"):get(), body = d.error,
+			action = { label = ui.t("chat.dictation.upgrade.retry"):get(), run = upgrade },
+		}
+	end
+end)
+upgrade()
+
 local TAP = 300
 local starting, held, since = false, false, 0
 local from_shortcut = ui.state("dictation_shortcut_held", false)
@@ -123,20 +202,29 @@ local function start(combo: string?, target: string?)
 	from_shortcut:set(chord)
 	chord_key = if chord then string.lower(string.match(combo :: string, "([^+]+)$") or "") else nil
 	local device = prefs.dictation_input:peek()
-	ui.call("dictation.call", { op = "start", device = if device == "system" then nil else device, model = prefs.dictation_model:peek(), hold = combo, target = target }):after(function(r: any)
-		starting = false
-		M.begin(r.serial, target)
-		if not held then op(if ui.now() - since < TAP then "cancel" else "stop") end
-	end, function(err: any)
-		starting, held = false, false
-		from_shortcut:set(false)
-		local why = if type(err) == "table" then tostring(err.message) else tostring(err)
-		if why == "no_model" then
-			route.settings("voice")
-		else
-			say(why)
-		end
-	end)
+	local function ask(model: string, spare: boolean)
+		ui.call("dictation.call", { op = "start", device = if device == "system" then nil else device, model = model, hold = combo, target = target }):after(function(r: any)
+			starting = false
+			M.begin(r.serial, target)
+			if not held then op(if ui.now() - since < TAP then "cancel" else "stop") end
+		end, function(err: any)
+			local why = if type(err) == "table" then tostring(err.message) else tostring(err)
+			if why == "no_model" and not spare and upgrading() then
+				ask("", true)
+				return
+			end
+			starting, held = false, false
+			from_shortcut:set(false)
+			if why ~= "no_model" then
+				say(why)
+			elseif spare then
+				upgrade_waits()
+			else
+				route.settings("voice")
+			end
+		end)
+	end
+	ask(prefs.dictation_model:peek(), false)
 end
 local held_keys = ui.modifiers
 ui.effect(function()
