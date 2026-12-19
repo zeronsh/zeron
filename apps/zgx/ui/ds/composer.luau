@@ -76,7 +76,7 @@ export type Props = {
 	snap: State<number>?,
 	running: State<boolean>?,
 	access: State<string?>?,
-	access_auto: (() -> boolean)?,
+	access_available: ((string) -> boolean)?,
 	plan: State<boolean>?,
 	model: State<string?>,
 	effort: State<string?>,
@@ -208,27 +208,22 @@ local function worded(t: { [string]: any }, words: { [string]: string }): any
 	return out
 end
 
-local function ACCESS(auto: boolean, chosen: string?): { Dropdown.Item }
-	local items = {
-		worded({ value = "supervised", icon = "access-supervised" }, {
-			label = "ds.composer.access.supervised",
-			description = "ds.composer.access.supervised_hint",
-		}),
-		worded({ value = "edits", icon = "access-edits" }, {
-			label = "ds.composer.access.edits",
-			description = "ds.composer.access.edits_hint",
-		}),
-	}
-	if auto or chosen == "auto" then
-		table.insert(items, worded({ value = "auto", icon = "shield-check", disabled = not auto }, {
-			label = if auto then "ds.composer.access.auto" else "ds.composer.access.auto_unavailable",
-			description = if auto then "ds.composer.access.auto_hint" else "ds.composer.access.auto_unavailable_hint",
-		}))
+local function ACCESS(available: ((string) -> boolean)?, chosen: string?): { Dropdown.Item }
+	local items = {}
+	local function add(mode: string, icon: string)
+		local supported = if available then available(mode) else mode ~= "auto"
+		if supported or chosen == mode then
+			local key = "ds.composer.access." .. mode
+			table.insert(items, worded({ value = mode, icon = icon, disabled = not supported }, {
+				label = if supported then key else key .. "_unavailable",
+				description = if supported then key .. "_hint" else "ds.composer.access.unavailable_hint",
+			}))
+		end
 	end
-	table.insert(items, worded({ value = "full", icon = "access-full" }, {
-		label = "ds.composer.access.full",
-		description = "ds.composer.access.full_hint",
-	}))
+	add("supervised", "access-supervised")
+	add("edits", "access-edits")
+	add("auto", "shield-check")
+	add("full", "access-full")
 	return items
 end
 
@@ -907,10 +902,8 @@ return ui.component(function(props: Props): Node
 		return read(props.disabled) == true
 	end
 	local function access_blocked(): boolean
-		return props.access ~= nil
-			and props.access_auto ~= nil
-			and props.access:get() == "auto"
-			and not props.access_auto()
+		local chosen = props.access and props.access:get()
+		return chosen ~= nil and props.access_available ~= nil and not props.access_available(chosen)
 	end
 	local function dictating(): boolean
 		return props.dictating ~= nil and props.dictating:get()
@@ -1321,7 +1314,7 @@ return ui.component(function(props: Props): Node
 			value = props.access,
 			items = function(): { Dropdown.Item }
 				local chosen = props.access and props.access:get()
-				return ACCESS(props.access_auto ~= nil and props.access_auto(), chosen)
+				return ACCESS(props.access_available, chosen)
 			end,
 			tone = "chip",
 			label = locale.t("ds.composer.access.label") :: any,
@@ -1381,7 +1374,7 @@ return ui.component(function(props: Props): Node
 				right = 0,
 				top = 0,
 				bottom = 0,
-				tooltip = Tooltip { locale.t("ds.composer.send_auto_unavailable") },
+				tooltip = Tooltip { locale.t("ds.composer.send_access_unavailable") },
 			},
 		},
 		send_control()

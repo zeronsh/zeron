@@ -94,6 +94,13 @@ impl Harness for WarmFixture {
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         Ok(vec![])
     }
+    fn access_modes(&self) -> &[AccessMode] {
+        if self.id == HarnessId::Mock {
+            &[AccessMode::Supervised, AccessMode::FullAccess]
+        } else {
+            &[AccessMode::FullAccess]
+        }
+    }
     fn prewarms(&self) -> bool {
         self.prewarms
     }
@@ -332,6 +339,25 @@ impl Rig {
 
 const CHAT: &str = "0f3b2a1c-9d4e-4c5b-8a7f-123456789abc";
 const OTHER: &str = "1f3b2a1c-9d4e-4c5b-8a7f-123456789abc";
+
+#[tokio::test]
+async fn warm_and_send_use_the_same_stricter_permissions() {
+    let rig = rig(true);
+    let mut req = ask("mock-1", &rig.cwd());
+    req.access = AccessMode::AutoAcceptEdits;
+    req.harness = Some(HarnessId::Pi);
+    assert_eq!(rig.warm_with(CHAT, req.clone(), true).await["outcome"], "unsupported");
+    assert!(rig.seen.lock().unwrap().prewarms.is_empty());
+
+    req.harness = Some(HarnessId::Mock);
+    assert_eq!(rig.warm_with(CHAT, req.clone(), true).await["outcome"], "started");
+    req.prompt = "hello".into();
+    rig.send_with(CHAT, req).await;
+    let seen = rig.seen.lock().unwrap();
+    assert_eq!(seen.prewarms[0].1.access, AccessMode::Supervised);
+    assert_eq!(seen.runs[0].1.access, AccessMode::Supervised);
+    assert_eq!(seen.prewarms[0].0, seen.runs[0].0);
+}
 
 #[tokio::test]
 async fn enter_runs_in_the_warm_start_and_nothing_reached_it_before() {
