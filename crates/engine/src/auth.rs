@@ -183,6 +183,8 @@ struct StoredSession {
     user: AuthUser,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workos_client_id: Option<String>,
 }
 
 struct AccessEntry {
@@ -311,13 +313,15 @@ impl Auth {
             .clone()
             .filter(|s| !s.trim().is_empty());
         let session_file = config.data_dir.join("session.json");
-        let stored: Option<StoredSession> = if workos.is_some() {
-            std::fs::read_to_string(&session_file)
+        let stored = workos.as_ref().and_then(|client| {
+            let mut session: StoredSession = std::fs::read_to_string(&session_file)
                 .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-        } else {
-            None
-        };
+                .and_then(|raw| serde_json::from_str(&raw).ok())?;
+            session
+                .workos_client_id
+                .get_or_insert_with(|| client.clone());
+            Some(session)
+        });
         let initial = match (&workos, &stored) {
             (None, _) => AuthState::SignedIn {
                 user: AuthUser {
@@ -436,6 +440,32 @@ impl Auth {
 
     pub fn workos_enabled(&self) -> bool {
         self.inner.workos.is_some()
+    }
+
+    pub fn foreign_session(&self) -> Option<String> {
+        let stored = lock(&self.inner.stored);
+        let theirs = stored.as_ref()?.workos_client_id.as_deref()?;
+        let ours = self.inner.workos.as_deref()?;
+        (ours != theirs).then(|| {
+            format!(
+                "{} was signed in through WorkOS client {theirs}, but this engine signs in \
+                 through {ours} at {}; refusing to start so that session isn't signed out. \
+                 Start Zeron with the ZERON_EDGE_URL and ZERON_WORKOS_CLIENT_ID it was signed \
+                 in with, or give this edge a ZERON_DATA_DIR of its own.",
+                self.session_file().display(),
+                self.inner.config.edge_url,
+            )
+        })
+    }
+
+    pub fn refuse_foreign_session(&self) -> Result<(), EngineError> {
+        match self.foreign_session() {
+            Some(refusal) => {
+                tracing::error!("auth: {refusal}");
+                Err(EngineError::Other(refusal))
+            }
+            None => Ok(()),
+        }
     }
 
     pub fn loaded_workos_session(&self) -> bool {
@@ -919,6 +949,7 @@ impl Auth {
             refresh_token: result.refresh_token,
             user: result.user.clone(),
             org_id: org_id.clone(),
+            workos_client_id: self.inner.workos.clone(),
         };
         self.persist(Some(&session));
         *lock(&self.inner.stored) = Some(session);
