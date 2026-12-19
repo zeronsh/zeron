@@ -516,7 +516,6 @@ return ui.component(function(props: Props): Node
 	}
 
 	return ui.column {
-		id = props.id,
 		w_full = true,
 		gap = "$space.2",
 		top,

@@ -787,7 +787,6 @@ function M.view(): Node
 				),
 				search.anchor("signing_keys", signing_keys.section()),
 				ui.column {
-					hook = false,
 					w_full = true,
 					search.anchor(
 						"sign_out",

@@ -19,7 +19,7 @@ zeron-rpc.workspace = true
 zeron-update.workspace = true
 zeron-notify.workspace = true
 zeron-visual.workspace = true
-mlua = { version = "0.12", features = ["luau"] }
+mlua = { package = "zgx-mlua", version = "0.12.11", features = ["luau"] }
 loro.workspace = true
 tokio.workspace = true
 futures.workspace = true

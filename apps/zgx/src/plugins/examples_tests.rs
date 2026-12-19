@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use super::SetPlugins;
 use zgx_script::{ScriptHost, testing::TestApp};
 
-use super::{Item, expose_own, expose_surface, json_value, records, value_json};
+use super::{Item, serve_own, serve_surface, json_value, records, value_json};
 
 fn example(id: &str) -> Item {
     from(Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins-dev").join(id), id)
@@ -260,11 +261,11 @@ pub(super) fn shell_with(items: Vec<Item>, github: World) -> (TestApp, Heard) {
             host.action("zeron.open", move |v: zgx_script::Value| heard.borrow_mut().push(("zeron.open".into(), v.to_json())));
         }
         host.action("close", |_| {});
-        expose_surface(&host);
+        serve_surface(&host);
         let mut plugins = Vec::new();
         for item in &items {
             let id = item.id().to_string();
-            expose_own(&host, &id);
+            serve_own(&host, &id);
             super::locales::publish(&host, &id, Path::new(item.json["snapshot"].as_str().unwrap()));
             for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "open_url", "setting_status", "cost"] {
                 let (heard, key) = (heard.clone(), format!("plugin.{id}.{name}"));
@@ -920,8 +921,8 @@ fn viewer_with(github: serde_json::Value) -> (TestApp, Heard) {
                 }
             });
         }
-        expose_surface(&host);
-        expose_own(&host, "github");
+        serve_surface(&host);
+        serve_own(&host, "github");
         super::locales::publish(&host, "github", &super::builtin_dir().join("github"));
         for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "store_set", "cost"] {
             host.action(format!("plugin.github.{name}"), |_| {});
@@ -1511,8 +1512,8 @@ fn board() -> (TestApp, Heard) {
     let app = TestApp::new(move |runtime| {
         let host = super::lend_design_system(ScriptHost::new(runtime, &entry), &entry);
         offline(&host);
-        expose_surface(&host);
-        expose_own(&host, "github");
+        serve_surface(&host);
+        serve_own(&host, "github");
         super::locales::publish(&host, "github", &super::builtin_dir().join("github"));
         host.shared("plugin.github.records", zgx_script::Value::Nil).set(json_value(&json!({ "profile": {}, "projects": {
             "p1": { "name": "Atlas", "path": "/work/atlas", "repository": "commit:atlas", "created": 200, "here": true },
@@ -2415,11 +2416,11 @@ fn git_in_within(
         let host = super::lend_design_system(ScriptHost::new(runtime, &entry).limits(limits), &entry);
         host.shared("zgx.window.size", zgx_script::window_size_value(1200., 800.));
         offline(&host);
-        expose_surface(&host);
+        serve_surface(&host);
         let mut plugins = Vec::new();
         for item in &items {
             let id = item.id().to_string();
-            expose_own(&host, &id);
+            serve_own(&host, &id);
             super::locales::publish(&host, &id, Path::new(item.json["snapshot"].as_str().unwrap()));
             for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "store_set", "cost", "open_url", "notify", "compose_comment"] {
                 let (calls, key) = (calls.clone(), format!("plugin.{id}.{name}"));
@@ -3312,7 +3313,7 @@ fn big_diff(n: usize) -> String {
 fn a_large_diff_loads_within_a_plugin_s_memory() {
     let mut w = git_world();
     w["diff"]["text"] = json!(big_diff(8000));
-    let limits = zgx_script::Limits { load: std::time::Duration::from_secs(30), call: std::time::Duration::from_secs(30), ..Default::default() };
+    let limits = zgx_script::Limits { load: Some(std::time::Duration::from_secs(30)), call: Some(std::time::Duration::from_secs(30)), ..Default::default() };
     let (mut app, _heard, _) = git_tab_within(w, None, limits);
     assert!(app.wait_until(|app| app.find("#git-diff").is_some()), "{}", app.tree());
     for _ in 0..40 {
@@ -3398,7 +3399,7 @@ fn settings_pages_lay_out_at_full_width_with_plugins_loaded() {
         if late {
             let items = &items[..1];
             for item in items {
-                expose_own(&app.host, item.id());
+                serve_own(&app.host, item.id());
                 for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "open_url", "setting_status", "cost"] {
                     app.host.action(format!("plugin.{}.{name}", item.id()), |_| {});
                 }
@@ -3431,11 +3432,11 @@ fn shell_with_agents(items: Vec<Item>, answer: serde_json::Value) -> (TestApp, H
         offline(&host);
         host.action("zeron.open", |_| {});
         host.action("close", |_| {});
-        expose_surface(&host);
+        serve_surface(&host);
         let mut plugins = Vec::new();
         for item in &items {
             let id = item.id().to_string();
-            expose_own(&host, &id);
+            serve_own(&host, &id);
             super::locales::publish(&host, &id, Path::new(item.json["snapshot"].as_str().unwrap()));
             for name in ["result", "ack", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "open_url", "setting_status", "cost", "store_set", "service_call"] {
                 let (heard, key) = (heard.clone(), format!("plugin.{id}.{name}"));

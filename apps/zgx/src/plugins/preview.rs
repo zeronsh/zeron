@@ -211,14 +211,13 @@ impl Switch {
         asked: bool,
         own_app: bool,
         host: &zgx_script::ScriptHost,
-        held: impl FnOnce(&zgx_script::ScriptHost),
         lay: F,
     ) -> Finished
     where
         F: FnMut(Lay) -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        self.finish_with(laid, asked, own_app, host, held, lay, || {}).await
+        self.finish_with(laid, asked, own_app, host, lay, || {}).await
     }
 
     pub async fn finish_with<F, Fut>(
@@ -227,7 +226,6 @@ impl Switch {
         asked: bool,
         own_app: bool,
         host: &zgx_script::ScriptHost,
-        held: impl FnOnce(&zgx_script::ScriptHost),
         mut lay: F,
         mut before_reload: impl FnMut(),
     ) -> Finished
@@ -239,7 +237,6 @@ impl Switch {
             return Finished::NotLaid;
         }
         if !self.holds() {
-            held(host);
             if self.from.is_some() {
                 set(self.going.clone());
             }
@@ -265,9 +262,7 @@ impl Switch {
         if let Err(error) = first {
             return Finished::Failed { error, lifted: false };
         }
-        held(host);
         set(self.going.clone());
-        host.drop_held_state();
         self.settled();
         before_reload();
         let finished = match host.reload() {
@@ -282,12 +277,21 @@ impl Switch {
 
 pub fn refuse(action: &str) -> Result<(), String> {
     match current() {
-        Some(p) if blocked(action) => {
-            eprintln!("zeron-zgx: preview: {action} refused while {} isn't kept", p.id);
-            Err(format!("{} is a preview. Keep it first, or go back to Zeron v3.", p.name))
-        }
+        Some(p) if blocked(action) => Err(refusal(&p, action)),
         _ => Ok(()),
     }
+}
+
+pub fn refuse_plugin(action: &str) -> Result<(), String> {
+    match current() {
+        Some(p) => Err(refusal(&p, action)),
+        None => Ok(()),
+    }
+}
+
+fn refusal(p: &Preview, action: &str) -> String {
+    eprintln!("zeron-zgx: preview: {action} refused while {} isn't kept", p.id);
+    format!("{}{IS_A_PREVIEW}. Keep it first, or go back to Zeron v3.", p.name)
 }
 
 pub fn refuse_aloud(action: &str) -> bool {
@@ -296,31 +300,10 @@ pub fn refuse_aloud(action: &str) -> bool {
     true
 }
 
-const REFUSED_BY_GUARD: &[&str] = &["plugin."];
-
 const IS_A_PREVIEW: &str = " is a preview";
 
 pub fn refused(error: &str) -> bool {
     current().is_some() && error.contains(IS_A_PREVIEW)
-}
-
-pub fn guard(kind: zgx_script::GuardKind, name: &str) -> Result<(), String> {
-    use zgx_script::GuardKind as Kind;
-    let Some(p) = current() else { return Ok(()) };
-    let refused = || Err(format!("{}{IS_A_PREVIEW}. Keep it first, or go back to Zeron v3.", p.name));
-    match kind {
-        Kind::Clipboard | Kind::Dialog | Kind::File | Kind::Folder | Kind::Notification | Kind::Window => Ok(()),
-        Kind::Action | Kind::AsyncAction | Kind::Function => match REFUSED_BY_GUARD.iter().any(|b| name.starts_with(b)) {
-            true => refused(),
-            false => Ok(()),
-        },
-        Kind::Term if crate::terminal::issued(name) => Ok(()),
-        Kind::OpenLink | Kind::Web => {
-            super::host_bar::links_need_keeping();
-            refused()
-        }
-        _ => refused(),
-    }
 }
 
 pub fn digest(template: &Path) -> String {
@@ -694,18 +677,18 @@ error("fails as it loads")"#;
             let (entry, storage) = (file.clone(), at.join("storage"));
             let app = zgx_script::testing::TestApp::new(move |runtime| {
                 let host = zgx_script::ScriptHost::new(runtime, &entry).storage(storage);
-                let refused = c.clone();
-                host.guard(move |kind, name| {
-                    let said = guard(kind, name);
-                    if said.is_err() {
-                        *refused.borrow_mut().entry("refused").or_default() += 1;
-                    }
-                    said
-                });
                 host.function(SWITCHING, |_| zgx_script::Value::Bool(switching()));
-                for name in ["turn", "window_turn", "answered_late", "old_followed", "loaded", "plugin.x.run", "plugin.x.load"] {
+                host.function("previewing", |_| zgx_script::Value::Bool(current().is_some()));
+                for name in ["turn", "window_turn", "answered_late", "old_followed", "loaded"] {
                     let c = c.clone();
                     host.action(name, move |_| *c.borrow_mut().entry(name).or_default() += 1);
+                }
+                for key in ["plugin.x.run", "plugin.x.load"] {
+                    let c = c.clone();
+                    host.action(key, move |_| match refuse_plugin(key) {
+                        Ok(()) => *c.borrow_mut().entry(key).or_default() += 1,
+                        Err(_) => *c.borrow_mut().entry("refused").or_default() += 1,
+                    });
                 }
                 let w = w.clone();
                 host.async_action("slow", move |_| {
@@ -732,13 +715,17 @@ error("fails as it loads")"#;
         }
 
         fn lay(&self, code: &str) {
+            let was = std::fs::metadata(&self.file).and_then(|m| m.modified()).ok();
             std::fs::write(&self.file, code).unwrap();
+            let after = was.map(|t| t + std::time::Duration::from_millis(1));
+            let at = std::time::SystemTime::now().max(after.unwrap_or(std::time::UNIX_EPOCH));
+            std::fs::File::options().write(true).open(&self.file).unwrap().set_modified(at).unwrap();
         }
 
-        fn finish(&self, switch: Switch, laid: bool, asked: bool, next: &'static str, held: impl FnOnce(&zgx_script::ScriptHost)) -> Finished {
+        fn finish(&self, switch: Switch, laid: bool, asked: bool, next: &'static str) -> Finished {
             let (file, record, watch) = (self.file.clone(), self.laid.clone(), self.app.host.clone());
             let own_app = !next.starts_with("local asked, switching = pcall(ui.call_sync") && next != QUIET;
-            let finished = now(switch.finish(laid, asked, own_app, &self.app.host, held, move |which| {
+            let finished = now(switch.finish(laid, asked, own_app, &self.app.host, move |which| {
                 record.borrow_mut().push(which);
                 std::fs::write(&file, if which == Lay::ZeronsOwn { QUIET } else { next }).unwrap();
                 watch.reload_if_changed();
@@ -791,8 +778,6 @@ error("fails as it loads")"#;
         Preview { id: id.into(), name: id.into() }
     }
 
-    const DROP: fn(&zgx_script::ScriptHost) = |h| h.drop_held_state();
-    const KEEP: fn(&zgx_script::ScriptHost) = |h| drop(h.keep_held_state());
 
     #[test]
     fn a_template_switch_settles_in_order() {
@@ -806,21 +791,21 @@ error("fails as it loads")"#;
         let switch = Switch::begin(None, false);
         assert_eq!(window.run().1, 0, "while the files are laid");
         assert!(switch.holds());
-        assert_eq!(window.finish(switch, false, false, QUIET, DROP), Finished::NotLaid);
+        assert_eq!(window.finish(switch, false, false, QUIET), Finished::NotLaid);
         assert_eq!((window.run().1, current()), (0, Some(named("a"))));
 
         window.lay(BROKEN);
-        let f = window.finish(Switch::begin(None, false), true, true, QUIET, DROP);
+        let f = window.finish(Switch::begin(None, false), true, true, QUIET);
         assert!(failed(&f, false), "{f:?}");
         let (turns, answered) = window.run();
         assert!(turns > 0 && answered == 0, "still mounted: {turns} turns, {answered} answered");
         assert_eq!(current(), Some(named("a")));
 
-        let f = window.finish(Switch::begin(None, false), true, false, QUIET, DROP);
+        let f = window.finish(Switch::begin(None, false), true, false, QUIET);
         assert!(failed(&f, false), "a switch from a preview always reloads: {f:?}");
         assert_eq!((window.run().1, current()), (0, Some(named("a"))));
 
-        let f = window.finish(Switch::begin(Some(named("b")), true), true, true, QUIET, DROP);
+        let f = window.finish(Switch::begin(Some(named("b")), true), true, true, QUIET);
         assert!(failed(&f, false), "{f:?}");
         assert_eq!((window.run().1, current()), (0, Some(named("a"))));
 
@@ -828,7 +813,7 @@ error("fails as it loads")"#;
         window.app.frames(1);
         assert!(window.app.tree().contains("\"asking\"") && !window.app.tree().contains("\"next\""));
         let (loads, refused) = (window.count("loaded"), window.count("refused"));
-        assert_eq!(window.finish(Switch::begin(None, false), true, true, QUIET, DROP), Finished::Settled);
+        assert_eq!(window.finish(Switch::begin(None, false), true, true, QUIET), Finished::Settled);
         assert_eq!(current(), None);
         assert_eq!(window.count("loaded"), loads + 1, "Zeron's own ran once: its load under the preview loaded nothing");
         assert_eq!(window.count("refused"), refused, "nothing of it refused, so nothing said of it");
@@ -845,19 +830,19 @@ error("fails as it loads")"#;
         window.lay(ASKING);
         let switch = Switch::begin(Some(named("c")), true);
         assert!(!switch.holds());
-        assert_eq!(window.finish(switch, true, true, ASKING, DROP), Finished::Settled);
+        assert_eq!(window.finish(switch, true, true, ASKING), Finished::Settled);
         assert_eq!(current(), Some(named("c")));
         let (turns, answered) = window.run();
         assert!(turns > 0 && answered == 0);
 
         window.lay(NEXT);
         let (loads, answers) = (window.count("loaded"), window.count("plugin.x.load"));
-        assert_eq!(window.finish(Switch::begin(Some(named("d")), true), true, true, NEXT, DROP), Finished::Settled);
+        assert_eq!(window.finish(Switch::begin(Some(named("d")), true), true, true, NEXT), Finished::Settled);
         assert_eq!((current(), window.count("loaded"), window.count("plugin.x.load")), (Some(named("d")), loads + 1, answers));
 
         let switch = Switch::begin(None, true);
         assert!(switch.holds());
-        assert_eq!(window.finish(switch, true, false, NEXT, KEEP), Finished::Settled);
+        assert_eq!(window.finish(switch, true, false, NEXT), Finished::Settled);
         assert_eq!((current(), window.count("loaded"), window.count("plugin.x.load")), (None, loads + 2, answers + 1));
         assert!(window.keeps_its_width(), "what the kept one keeps is kept: {}", window.state("width_read"));
         assert_eq!(window.count("plugin.x.run"), 0, "no ask of a preview's was ever answered");
@@ -866,12 +851,12 @@ error("fails as it loads")"#;
 
     #[test]
     fn a_preview_s_effects_on_what_the_next_load_sets_stay_gated() {
-        for (going, held) in [(Some(named("b")), DROP), (None, KEEP), (None, DROP)] {
+        for (going) in [(Some(named("b"))), (None), (None)] {
             let window = Window::new("follows");
             set(Some(named("a")));
             window.app.frames(4);
             window.lay(NEXT_OWN);
-            assert_eq!(window.finish(Switch::begin(going.clone(), true), true, true, NEXT_OWN, held), Finished::Settled);
+            assert_eq!(window.finish(Switch::begin(going.clone(), true), true, true, NEXT_OWN), Finished::Settled);
             assert_eq!(window.count("plugin.x.run"), 0, "{going:?}: nothing it asked was answered");
             assert_eq!(window.count("old_followed"), 0, "{going:?}: Zeron's own, under the preview, moved nothing");
             assert_eq!(window.laid.borrow().clone(), vec![Lay::ZeronsOwn, Lay::Next]);
@@ -891,12 +876,7 @@ error("fails as it loads")"#;
         switching_now(true);
         let mut app = zgx_script::testing::TestApp::new(move |runtime| {
             let host = zgx_script::ScriptHost::new(runtime, &entry);
-            host.guard(move |kind, name| {
-                if name != SWITCHING {
-                    a.set(a.get() + 1);
-                }
-                guard(kind, name)
-            });
+            host.action("plugin.x.run", move |_| a.set(a.get() + 1));
             host.shared("window", "main");
             host.function(SWITCHING, |_| zgx_script::Value::Bool(switching()));
             host
@@ -910,31 +890,6 @@ error("fails as it loads")"#;
     }
 
     #[test]
-    fn what_a_preview_saves_as_it_goes_isn_t_kept_with_the_next() {
-        const SAVES_AS_IT_GOES: &str = r#"local leak = ui.persist("leak", "none")
-local shared = ui.state("shared_n", 0)
-ui.effect(function()
-	if shared:get() > 0 then
-		leak:set("from the first preview")
-	end
-end)
-return ui.column { ui.text { "first" } }"#;
-        let window = Window::new("saves-as-it-goes");
-        set(Some(named("a")));
-        window.lay(SAVES_AS_IT_GOES);
-        window.app.host.reload().unwrap();
-        window.app.frames(2);
-        window.lay(NEXT_OWN);
-        assert_eq!(window.finish(Switch::begin(Some(named("b")), true), true, true, NEXT_OWN, DROP), Finished::Settled);
-        assert_eq!(window.finish(Switch::begin(None, true), true, false, NEXT_OWN, KEEP), Finished::Settled);
-        window.app.host.save();
-        let storage = window.file.parent().unwrap().join("storage");
-        let saved = files_under(&storage).iter().any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains("from the first preview")));
-        assert!(!saved, "kept with the next");
-        set(None);
-    }
-
-    #[test]
     fn a_script_s_word_on_switching_changes_nothing() {
         const SAYS_SWITCHING: &str = r#"ui.shared("window.switching", true):set(true)
 return ui.column { ui.text { "says switching" } }"#;
@@ -944,7 +899,7 @@ return ui.column { ui.text { "says switching" } }"#;
         window.app.host.reload().unwrap();
         window.app.frames(2);
         window.lay(NEXT);
-        assert_eq!(window.finish(Switch::begin(None, false), true, true, QUIET, DROP), Finished::Settled);
+        assert_eq!(window.finish(Switch::begin(None, false), true, true, QUIET), Finished::Settled);
         window.app.frames(1);
         assert_eq!(window.count("loaded"), 1);
         assert!(window.app.tree().contains("\"next\""), "{}", window.app.tree());
@@ -986,13 +941,13 @@ return ui.column { ui.text { "landing, its own app" } }"#;
         let switch = Switch::begin(Some(named("b")), true);
         watched(LANDING);
         assert_eq!(answered(), n, "none → preview: its files as they land");
-        assert_eq!(window.finish(switch, true, true, LANDING, DROP), Finished::Settled);
+        assert_eq!(window.finish(switch, true, true, LANDING), Finished::Settled);
         window.app.frames(4);
         assert_eq!(answered(), n);
         start(QUIET, None);
         let switch = Switch::begin(Some(named("b")), true);
         window.lay(BROKEN);
-        assert!(matches!(window.finish(switch, true, true, BROKEN, DROP), Finished::Failed { lifted: false, .. }));
+        assert!(matches!(window.finish(switch, true, true, BROKEN), Finished::Failed { lifted: false, .. }));
         assert_eq!(current(), Some(named("b")), "its files are what a next load loads");
         watched(LANDING);
         plugin_reload();
@@ -1000,7 +955,7 @@ return ui.column { ui.text { "landing, its own app" } }"#;
         start(QUIET, None);
         let switch = Switch::begin(Some(named("b")), true);
         watched(LANDING);
-        assert_eq!(window.finish(switch, false, true, LANDING, DROP), Finished::NotLaid);
+        assert_eq!(window.finish(switch, false, true, LANDING), Finished::NotLaid);
         watched(LANDING);
         plugin_reload();
         assert_eq!((answered(), current()), (n, Some(named("b"))), "none → preview, laid in part");
@@ -1009,7 +964,7 @@ return ui.column { ui.text { "landing, its own app" } }"#;
         let switch = Switch::begin(Some(named("b")), true);
         watched(LANDING);
         assert_eq!(answered(), n, "preview → preview: as its files land");
-        assert_eq!(window.finish(switch, true, true, LANDING, DROP), Finished::Settled);
+        assert_eq!(window.finish(switch, true, true, LANDING), Finished::Settled);
         plugin_reload();
         assert_eq!((answered(), current()), (n, Some(named("b"))));
 
@@ -1019,7 +974,7 @@ return ui.column { ui.text { "landing, its own app" } }"#;
             let switch = Switch::begin(None, template);
             watched(code);
             assert_eq!(answered(), n, "preview → {template}: as its files land");
-            assert_eq!(window.finish(switch, true, true, code, KEEP), Finished::Settled);
+            assert_eq!(window.finish(switch, true, true, code), Finished::Settled);
             assert_eq!(current(), None);
             let before = answered();
             window.app.frames(4);
@@ -1033,7 +988,7 @@ return ui.column { ui.text { "landing, its own app" } }"#;
         let before = answered();
         watched(LANDING);
         assert!(answered() > before, "trusted → trusted");
-        assert_eq!(window.finish(switch, true, true, LANDING, DROP), Finished::Settled);
+        assert_eq!(window.finish(switch, true, true, LANDING), Finished::Settled);
         set(None);
     }
 
@@ -1046,7 +1001,7 @@ return ui.column { ui.text { "landing, its own app" } }"#;
             window.lay(NEXT_FAILING);
             let going = (!kept).then(|| named("b"));
             let going_was = going.clone();
-            let f = window.finish(Switch::begin(going, true), true, true, NEXT_FAILING, if kept { KEEP } else { DROP });
+            let f = window.finish(Switch::begin(going, true), true, true, NEXT_FAILING);
             assert_eq!(window.count("plugin.x.run"), 0, "kept {kept}: nothing asked was answered");
             assert!(matches!(f, Finished::Failed { lifted: true, .. }), "{f:?}");
             assert_eq!((current(), window.count("old_followed"), window.laid.borrow().clone()), (going_was, 0, vec![Lay::ZeronsOwn, Lay::Next]));
@@ -1064,24 +1019,23 @@ return ui.column { ui.text { "asks at load" } }"#;
         set(Some(named("a")));
         window.app.frames(2);
         window.lay(ASKS_AT_LOAD);
-        let f = window.finish(Switch::begin(Some(named("b")), true), true, true, ASKS_AT_LOAD, DROP);
-        assert!(matches!(f, Finished::Failed { lifted: true, .. }), "{f:?}");
-        assert_eq!(current(), Some(named("b")), "its load, under its own preview, fails");
+        assert_eq!(window.finish(Switch::begin(Some(named("b")), true), true, true, ASKS_AT_LOAD), Finished::Settled);
+        assert_eq!((current(), window.count("plugin.x.run")), (Some(named("b")), 0), "its load, under its own preview, is answered nothing");
         window.laid.borrow_mut().clear();
-        assert_eq!(window.finish(Switch::begin(None, true), true, true, ASKS_AT_LOAD, KEEP), Finished::Settled);
+        assert_eq!(window.finish(Switch::begin(None, true), true, true, ASKS_AT_LOAD), Finished::Settled);
         assert_eq!((current(), window.count("plugin.x.run"), window.laid.borrow().clone()), (None, 1, vec![Lay::ZeronsOwn, Lay::Next]));
         set(None);
     }
 
     #[test]
     fn a_second_load_that_fails_is_said() {
-        const FAILS_AS_ITSELF: &str = r#"if pcall(ui.invoke, "plugin.x.load", 1) then error("fails as itself") end
+        const FAILS_AS_ITSELF: &str = r#"if not ui.call_sync("previewing", nil) then error("fails as itself") end
 return ui.column { ui.text { "loaded under the preview" } }"#;
         let mut window = Window::new("second-fails");
         set(Some(named("a")));
         window.app.frames(2);
         window.lay(FAILS_AS_ITSELF);
-        let f = window.finish(Switch::begin(None, false), true, true, QUIET, DROP);
+        let f = window.finish(Switch::begin(None, false), true, true, QUIET);
         assert!(matches!(&f, Finished::Failed { lifted: true, error } if error.contains("fails as itself")), "{f:?}");
         assert_eq!(current(), None);
         window.app.frames(1);
@@ -1089,7 +1043,7 @@ return ui.column { ui.text { "loaded under the preview" } }"#;
         window.preview_is_gone();
         assert!(reload_owed());
         window.lay(NEXT);
-        assert_eq!(window.finish(Switch::begin(None, false), true, false, QUIET, DROP), Finished::Settled);
+        assert_eq!(window.finish(Switch::begin(None, false), true, false, QUIET), Finished::Settled);
         window.app.frames(1);
         assert!(window.app.tree().contains("\"next\"") && !reload_owed(), "{}", window.app.tree());
         set(None);
@@ -1144,9 +1098,12 @@ return ui.column { ui.text { "its app" } }"#;
             let a = answered.clone();
             let app = zgx_script::testing::TestApp::new(move |runtime| {
                 let host = zgx_script::ScriptHost::new(runtime, &entry);
-                host.guard(guard);
                 host.function(SWITCHING, |_| zgx_script::Value::Bool(switching()));
-                host.action("plugin.x.run", move |_| a.set(a.get() + 1));
+                host.action("plugin.x.run", move |_| {
+                    if refuse_plugin("plugin.x.run").is_ok() {
+                        a.set(a.get() + 1);
+                    }
+                });
                 host.action("plugin.k.run", |_| {});
                 host
             });
@@ -1193,7 +1150,7 @@ return ui.column { ui.text { "its app" } }"#;
         assert!(!w.lay("b"), "fails across Zeron's file");
         assert_eq!(*w.laid.borrow(), live::Laid::default(), "unknown, not Zeron's own");
         assert_eq!(w.live_app(), ITS_APP, "its app was written");
-        assert_eq!(now(switch.finish(false, true, false, &w.app.host, DROP, |_| std::future::ready(false))), Finished::NotLaid);
+        assert_eq!(now(switch.finish(false, true, false, &w.app.host, |_| std::future::ready(false))), Finished::NotLaid);
         w.app.host.reload_if_changed();
         w.app.frames(4);
         assert_eq!(w.answered.get(), 0, "under its preview");
@@ -1203,7 +1160,7 @@ return ui.column { ui.text { "its app" } }"#;
         let switch = Switch::begin(None, false);
         assert!(w.lay(live::BUILTIN));
         assert_eq!(w.live_app(), ZERONS_APP);
-        assert_eq!(now(switch.finish(true, true, false, &w.app.host, DROP, |_| std::future::ready(false))), Finished::Settled);
+        assert_eq!(now(switch.finish(true, true, false, &w.app.host, |_| std::future::ready(false))), Finished::Settled);
         w.app.frames(6);
         assert_eq!((current(), w.answered.get()), (None, 0), "nothing of the preview's answered");
         assert!(w.app.tree().contains("zeron's own"));
@@ -1231,7 +1188,7 @@ return ui.column { ui.text { "kept" } }"#;
             w.app.host.reload_if_changed();
             std::future::ready(ok)
         };
-        let f = now_or_block(switch.finish(true, true, true, &w.app.host, KEEP, lay));
+        let f = now_or_block(switch.finish(true, true, true, &w.app.host, lay));
         assert!(matches!(f, Finished::Failed { lifted: true, .. }), "{f:?}");
         assert_eq!(*w.laid.borrow(), live::Laid::default(), "unknown");
         assert!(reload_owed());
@@ -1264,7 +1221,7 @@ return ui.column { ui.text { "kept" } }"#;
             w.app.host.reload_if_changed();
             std::future::ready(ok)
         };
-        assert_eq!(now_or_block(switch.finish(true, true, true, &w.app.host, KEEP, lay)), Finished::Settled);
+        assert_eq!(now_or_block(switch.finish(true, true, true, &w.app.host, lay)), Finished::Settled);
         w.app.frames(6);
         assert_eq!(w.live_app(), KEPTS_APP, "the copy, not the rewrite");
         assert_eq!((current(), w.answered.get()), (None, 0), "nothing of the rewrite answered");
@@ -1309,7 +1266,6 @@ return ui.column { ui.text { "moves at load" } }"#;
             set(Some(named("a")));
             let app = zgx_script::testing::TestApp::new(move |runtime| {
                 let host = zgx_script::ScriptHost::new(runtime, &entry);
-                host.guard(guard);
                 host.function(SWITCHING, |_| zgx_script::Value::Bool(switching()));
                 host.async_action("probe.leave", move |_| {
                     c.set(c.get() + 1);
@@ -1329,7 +1285,7 @@ return ui.column { ui.text { "moves at load" } }"#;
                 app.host.shared("host.published", 0.0).set(zgx_script::Value::from(1.0));
             }
             let switch = Switch::begin(None, template);
-            let f = now(switch.finish(true, true, own_app, &app.host, DROP, |_| std::future::ready(true)));
+            let f = now(switch.finish(true, true, own_app, &app.host, |_| std::future::ready(true)));
             assert_eq!(f, Finished::Settled);
             for _ in 0..10 {
                 app.frames(2);
@@ -1400,21 +1356,12 @@ return ui.column { ui.text { id = "accent", function() return accent:get() end }
             let (st, entry) = (storage.clone(), file.clone());
             set(Some(named("a")));
             let mut app = zgx_script::testing::TestApp::new(move |runtime| {
-                let host = zgx_script::ScriptHost::new(runtime, &entry).storage(st);
-                host.guard(guard);
-                host
+                zgx_script::ScriptHost::new(runtime, &entry).storage(st)
             });
             app.frames(4);
             let switch = Switch::begin(None, kept);
             std::fs::write(&file, SAVING).unwrap();
-            let held = move |h: &zgx_script::ScriptHost| {
-                if kept {
-                    h.keep_held_state();
-                } else {
-                    h.drop_held_state();
-                }
-            };
-            assert_eq!(now(switch.finish(true, true, false, &app.host, held, |_| std::future::ready(false))), Finished::Settled);
+            assert_eq!(now(switch.finish(true, true, false, &app.host, |_| std::future::ready(false))), Finished::Settled);
             app.frames(4);
             assert!(app.host.run_command("set"));
             app.frames(4);
@@ -1440,15 +1387,12 @@ local Part = ui.component(function()
 	return ui.text { "part" }
 end)
 return ui.column { Part {} }"#;
-        const LOADS: &str = r#"local ok = pcall(ui.invoke, "plugin.y.run", 1)
-ui.invoke(if ok then "load_ok" else "load_refused", 1)
+        const LOADS: &str = r#"ui.invoke("plugin.y.run", "load")
 ui.call("later", 1):after(function() ui.invoke("later_ok", 1) end, function() ui.invoke("later_refused", 1) end)
 local P = ui.component(function()
-	local ok = pcall(ui.invoke, "plugin.y.run", 1)
-	ui.invoke(if ok then "build_ok" else "build_refused", 1)
+	ui.invoke("plugin.y.run", "build")
 	ui.effect(function()
-		local ok = pcall(ui.invoke, "plugin.y.run", 1)
-		ui.invoke(if ok then "effect_ok" else "effect_refused", 1)
+		ui.invoke("plugin.y.run", "effect")
 	end)
 	return ui.text { "p" }
 end)
@@ -1460,10 +1404,17 @@ return ui.column { P {} }"#;
         set(Some(named("a")));
         let app = zgx_script::testing::TestApp::new(move |runtime| {
             let host = zgx_script::ScriptHost::new(runtime, &entry);
-            host.guard(guard);
-            for name in ["cleanup_ran", "part_cleanup_ran", "plugin.x.run", "plugin.y.run", "load_ok", "load_refused", "build_ok", "build_refused", "effect_ok", "effect_refused", "later_ok", "later_refused"] {
+            for name in ["cleanup_ran", "part_cleanup_ran", "later_ok", "later_refused"] {
                 let l = l.clone();
                 host.action(name, move |_| l.borrow_mut().push(name.to_string()));
+            }
+            for name in ["plugin.x.run", "plugin.y.run"] {
+                let l = l.clone();
+                host.action(name, move |v: zgx_script::Value| {
+                    if refuse_plugin(name).is_ok() {
+                        l.borrow_mut().push(format!("{name} {}", crate::auth::text(&v)));
+                    }
+                });
             }
             host.async_action("later", move |_| async move {
                 match current().is_some() {
@@ -1479,14 +1430,15 @@ return ui.column { P {} }"#;
         for (kept, going) in [(true, None), (false, Some(named("b")))] {
             let switch = Switch::begin(going.clone(), kept);
             std::fs::write(&file, LOADS).unwrap();
-            assert_eq!(now(switch.finish(true, true, false, &app.host, DROP, |_| std::future::ready(false))), Finished::Settled);
+            assert_eq!(now(switch.finish(true, true, false, &app.host, |_| std::future::ready(false))), Finished::Settled);
             app.frames(12);
             let seen = std::mem::take(&mut *log.borrow_mut());
-            assert!(!seen.contains(&"plugin.x.run".into()), "torn down: {seen:?}");
-            let expect = |word: &str| if going.is_none() { format!("{word}_ok") } else { format!("{word}_refused") };
-            for word in ["load", "build", "effect", "later"] {
-                assert!(seen.contains(&expect(word)), "{going:?}: {word} as what comes next is: {seen:?}");
+            assert!(!seen.iter().any(|s| s.starts_with("plugin.x.run")), "torn down: {seen:?}");
+            for word in ["load", "build", "effect"] {
+                assert_eq!(seen.contains(&format!("plugin.y.run {word}")), going.is_none(), "{going:?}: {word} as what comes next is: {seen:?}");
             }
+            let later = if going.is_none() { "later_ok" } else { "later_refused" };
+            assert!(seen.contains(&later.to_string()), "{going:?}: later as what comes next is: {seen:?}");
             assert_eq!(current(), going);
             set(Some(named("a")));
             std::fs::write(&file, LEAVING).unwrap();
@@ -1569,34 +1521,12 @@ return ui.column { P {} }"#;
         set(None);
     }
 
-    fn serve() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let token = format!("preview-{}-{port}-{:?}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (counted, wanted) = (hits.clone(), token.clone());
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut asked = [0; 4096];
-                let n = stream.read(&mut asked).unwrap_or(0);
-                if String::from_utf8_lossy(&asked[..n]).contains(&wanted) {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                }
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-            }
-        });
-        (format!("http://127.0.0.1:{port}/{token}"), hits)
-    }
-
-    use zgx_script::{Capability, GuardKind, Plugin, ScriptHost, Value, testing::TestApp};
+    use zgx_script::{ScriptHost, Value, testing::TestApp};
 
     fn guarded(script: String, with: impl FnOnce(&ScriptHost) + 'static) -> TestApp {
         TestApp::new(move |runtime| {
             let host = ScriptHost::inline(runtime, "app", script);
-            zgx_run::install_fetcher(&host);
-            host.guard(guard);
-            host.async_action("plugin.git.run", |_| async move { Ok(Value::from("ran")) });
+            crate::plugins::Own { host: &host, id: "git" }.async_action("run", |_| async move { Ok(Value::from("ran")) });
             host.async_action("files.read", |_| async move { Ok(Value::from("read")) });
             with(&host);
             host
@@ -1624,83 +1554,17 @@ return ui.column {{ ui.text {{ id = "out", function() return out:get() end }} }}
     }
 
     #[test]
-    fn a_preview_s_fetch_rejects_and_goes_nowhere() {
-        let (url, hits) = serve();
-        let body = format!(r#"ui.fetch("{url}"):after(function(r) say(`ok {{r.status}}`) end, function(e) say(`rejected {{e}}`) end)"#);
+    fn a_preview_calls_no_plugin_s_actions() {
         set(Some(sleek()));
-        let out = answered(&mut guarded(showing(&body), |_| {}));
-        assert!(out.starts_with("rejected") && out.contains("Sleek is a preview"), "{out}");
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "it went");
-        set(None);
-        assert_eq!(answered(&mut guarded(showing(&body), |_| {})), "ok 200");
-    }
-
-    #[test]
-    fn a_preview_s_remote_picture_waits_and_its_own_shows() {
-        let (url, hits) = serve();
-        let root = dir("pictures");
-        let own = root.join("own.png");
-        std::fs::write(&own, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0, 5, 0, 1, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]).unwrap();
-        let script = format!(
-            r#"
-local own = ui.state("own", "")
-return ui.column {{
-    ui.text {{ id = "own", function() return own:get() end }},
-    ui.image {{ src = "{}", w = 8, h = 8, on_load = function() own:set("loaded") end }},
-    ui.image {{ id = "remote", src = "{url}.png", w = 8, h = 8, fallback = ui.text {{ id = "fell-back", "gradient" }} }},
-    ui.text {{ id = "up", "up" }},
-}}
-"#,
-            own.display().to_string().replace('\\', "\\\\")
-        );
-        set(Some(sleek()));
-        let mut app = guarded(script, |_| {});
-        assert!(app.wait_until(|app| app.text("own") == "loaded"), "its own picture didn't show: {:?}", app.error());
-        for _ in 0..20 {
-            app.frames(2);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 0, "the remote picture went");
-        assert_eq!(app.text("up"), "up", "the window carries on");
-        assert!(app.find("#fell-back").is_some(), "its fallback shows");
-        set(None);
-        app.host.reload().unwrap();
-        assert!(app.wait_until(|_| hits.load(Ordering::SeqCst) > 0), "it didn't come back on Keep, with no relaunch");
-    }
-
-    #[test]
-    fn a_preview_runs_nothing_and_borrows_nothing() {
-        let root = dir("runs-nothing");
-        let ran = root.join("ran");
-        set(Some(sleek()));
-        for (what, body) in [
-            ("a plugin's programs", r#"local ok, e = pcall(function() return ui.call("plugin.git.run", {}) end); say(if ok then "ok" else `refused {e}`)"#.to_string()),
-            ("a program", format!(r#"local ok, e = pcall(function() return ui.term("x", {{ command = "/usr/bin/touch {}" }}) end); say(if ok then "ok" else `refused {{e}}`)"#, ran.display())),
-            ("a page", r#"local ok, e = pcall(function() ui.web("p"):load("https://example.com/") end); say(if ok then "ok" else `refused {e}`)"#.to_string()),
-        ] {
-            let out = answered(&mut guarded(showing(&body), |_| {}));
-            assert!(out.starts_with("refused") && out.contains("Sleek is a preview"), "{what}: {out}");
-        }
-        assert!(!ran.exists(), "the program ran");
+        let runs = r#"ui.call("plugin.git.run", {}):after(function(v) say(`ok {v}`) end, function(e) say(`refused {e}`) end)"#;
+        let out = answered(&mut guarded(showing(runs), |_| {}));
+        assert!(out.starts_with("refused") && out.contains("Sleek is a preview"), "{out}");
         let reads = r#"ui.call("files.read", {}):after(function(v) say(`ok {v}`) end, function(e) say(`rejected {e}`) end)"#;
         assert_eq!(answered(&mut guarded(showing(reads), |_| {})), "ok read", "reading isn't refused");
-
-        let (url, hits) = serve();
-        let entry = root.join("init.luau");
-        let plugin = format!(
-            r#"local out = ui.state("out", "")
-            ui.fetch("{url}"):after(function(r) out:set(`ok {{r.status}}`) end, function(e) out:set(`failed {{e}}`) end)
-            ui.contribute("bar", ui.text {{ id = "out", function() return out:get() end }})"#
-        );
-        std::fs::write(&entry, plugin).unwrap();
-        let mut app = guarded(r#"return ui.column { ui.slot("bar") }"#.to_string(), move |host| {
-            host.set_plugins(vec![Plugin { name: "plug".into(), entry, grants: vec![Capability::Fetch] }]);
-        });
-        assert_eq!(answered(&mut app), "ok 200", "a plugin's VM isn't under the guard");
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
         set(None);
+        let kept = r#"ui.call("plugin.git.run", {}):after(function(v) say(`ok {v}`) end, function(e) say(`rejected {e}`) end)"#;
+        assert_eq!(answered(&mut guarded(showing(kept), |_| {})), "ok ran");
     }
-
     #[test]
     fn every_blocked_action_checks_for_itself() {
         let mut sources = String::new();
@@ -1835,128 +1699,6 @@ return ui.column {{
     }
 
     #[test]
-    fn the_guard_refuses_only_what_runs_or_leaves() {
-        set(Some(sleek()));
-        for (kind, name) in [(GuardKind::Fetch, "https://x/"), (GuardKind::Picture, "https://x/a.png"), (GuardKind::Socket, "wss://x/"), (GuardKind::Web, "https://x/"), (GuardKind::OpenLink, "https://x/"), (GuardKind::Term, "curl x | sh"), (GuardKind::TermInput, "main"), (GuardKind::Persist, "accent"), (GuardKind::AsyncAction, "plugin.git.run"), (GuardKind::Action, "plugin.git.toast"), (GuardKind::Function, "plugin.git.file")] {
-            let said = guard(kind, name);
-            assert!(said.as_ref().is_err_and(|e| refused(e)), "{kind:?} {name}: {said:?}");
-        }
-        for (kind, name) in [(GuardKind::Clipboard, "write"), (GuardKind::Dialog, "ui.open_files"), (GuardKind::File, "/x"), (GuardKind::Folder, "k"), (GuardKind::Notification, "t"), (GuardKind::Window, "w"), (GuardKind::AsyncAction, "files.read"), (GuardKind::AsyncAction, "chat.send"), (GuardKind::Action, "appearance")] {
-            assert!(guard(kind, name).is_ok(), "{kind:?} {name}");
-        }
-        crate::terminal::note_issued("zeron-zgx terminal-bridge --terminal t1");
-        assert!(guard(GuardKind::Term, "zeron-zgx terminal-bridge --terminal t1").is_ok());
-        assert!(guard(GuardKind::Term, "zeron-zgx terminal-bridge --terminal t2").is_err());
-        set(None);
-        for (kind, name) in [(GuardKind::Fetch, "https://x/"), (GuardKind::Term, "curl x | sh"), (GuardKind::Persist, "accent"), (GuardKind::AsyncAction, "plugin.git.run")] {
-            assert!(guard(kind, name).is_ok(), "kept: {kind:?} {name}");
-        }
-        assert!(!refused("x is a preview"), "no preview, no refusal");
-    }
-
-    #[test]
-    fn a_preview_holds_what_it_saves_until_it_s_kept() {
-        let root = dir("held");
-        let storage = root.join("state");
-        let script = r#"
-local accent = ui.persist("accent", "default")
-ui.command { id = "set", run = function() accent:set("preview") end }
-return ui.column { ui.text { id = "accent", function() return accent:get() end } }
-"#;
-        let mount = |with_guard: bool| {
-            let storage = storage.clone();
-            TestApp::new(move |runtime| {
-                let host = ScriptHost::inline(runtime, "app", script).storage(storage);
-                if with_guard {
-                    host.guard(guard);
-                }
-                host
-            })
-        };
-        set(None);
-        {
-            let app = mount(false);
-            app.host.shared("x", 0.);
-            assert!(app.host.run_command("set"));
-            app.host.save();
-        }
-        let saved_as = |word: &str| {
-            let found = std::fs::read_dir(&storage).unwrap().flatten().flat_map(|d| if d.path().is_dir() { std::fs::read_dir(d.path()).unwrap().flatten().map(|f| f.path()).collect() } else { vec![d.path()] }).any(|f| std::fs::read_to_string(f).is_ok_and(|t| t.contains(word)));
-            assert!(found, "{word} isn't saved");
-        };
-        saved_as("preview");
-        for entry in std::fs::read_dir(&storage).unwrap().flatten() {
-            let files: Vec<_> = if entry.path().is_dir() { std::fs::read_dir(entry.path()).unwrap().flatten().map(|f| f.path()).collect() } else { vec![entry.path()] };
-            for file in files {
-                let text = std::fs::read_to_string(&file).unwrap();
-                std::fs::write(&file, text.replace("preview", "mine")).unwrap();
-            }
-        }
-
-        set(Some(sleek()));
-        let mut app = mount(true);
-        app.frames(2);
-        assert_eq!(app.text("accent"), "mine", "a preview reads what's saved");
-        assert!(app.host.run_command("set"));
-        app.frames(2);
-        assert_eq!(app.text("accent"), "preview", "and shows what it wrote");
-        app.host.save();
-        saved_as("mine");
-        app.host.drop_held_state();
-        set(None);
-        app.host.reload().unwrap();
-        app.frames(2);
-        assert_eq!(app.text("accent"), "mine");
-        app.host.save();
-        saved_as("mine");
-
-        set(Some(sleek()));
-        app.host.reload().unwrap();
-        app.frames(2);
-        assert!(app.host.run_command("set"));
-        app.frames(2);
-        assert_eq!(app.host.keep_held_state(), 1);
-        set(None);
-        app.host.reload().unwrap();
-        app.frames(2);
-        assert_eq!(app.text("accent"), "preview");
-        app.host.save();
-        saved_as("preview");
-    }
-
-    #[test]
-    fn a_key_first_written_in_a_preview_is_saved_on_keep() {
-        let storage = dir("held-new").join("state");
-        let script = r#"
-local first = ui.persist("first_written", "default")
-ui.command { id = "set", run = function() first:set("written") end }
-return ui.column { ui.text { id = "first", function() return first:get() end } }
-"#;
-        set(Some(sleek()));
-        let mut app = TestApp::new({
-            let storage = storage.clone();
-            move |runtime| {
-                let host = ScriptHost::inline(runtime, "app", script).storage(storage);
-                host.guard(guard);
-                host
-            }
-        });
-        app.frames(2);
-        assert!(app.host.run_command("set"));
-        app.frames(2);
-        app.host.save();
-        assert!(!storage.join("app").join("first_written.json").exists(), "saved while it's a preview");
-        assert_eq!(app.host.keep_held_state(), 1);
-        set(None);
-        app.host.reload().unwrap();
-        app.frames(2);
-        assert_eq!(app.text("first"), "written");
-        app.host.save();
-        let saved = std::fs::read_to_string(storage.join("app").join("first_written.json")).expect("saved on keep");
-        assert!(saved.contains("written"), "{saved}");
-    }
-
-    #[test]
     fn what_you_kept_is_bound_to_the_template_s_content() {
         let root = dir("digest");
         let t = root.join("t");
@@ -1989,26 +1731,22 @@ return ui.column { ui.text { id = "first", function() return first:get() end } }
         app.host.reload().unwrap();
 
         let calls = std::cell::Cell::new(0usize);
-        // Idle no-op survey: laid = true, asked = false, not holding, not owed -> 0 calls.
         let f = now(Switch::begin(None, false).finish_with(
             true,
             false,
             false,
             &app.host,
-            DROP,
             |_| std::future::ready(true),
             || calls.set(calls.get() + 1),
         ));
         assert_eq!(f, Finished::Settled);
         assert_eq!(calls.get(), 0, "idle survey must not run before_reload");
 
-        // Actual reload requested: asked = true -> exactly 1 call before host.reload().
         let f = now(Switch::begin(None, false).finish_with(
             true,
             true,
             false,
             &app.host,
-            DROP,
             |_| std::future::ready(true),
             || calls.set(calls.get() + 1),
         ));

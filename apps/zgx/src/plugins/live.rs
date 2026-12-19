@@ -390,10 +390,7 @@ pub fn named(error: &str, templates: &Path) -> Vec<String> {
     if let Ok(real) = std::fs::canonicalize(&live) {
         spellings.push(spelt(&real));
     }
-    let body = match error.find(": runtime error: ") {
-        Some(at) => &error[at + ": runtime error: ".len()..],
-        None => error,
-    };
+    let body = super::recovery::after_runtime_error(error);
     let is_path = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '-' | '@');
     let mut out: Vec<String> = Vec::new();
     let mut from = 0;

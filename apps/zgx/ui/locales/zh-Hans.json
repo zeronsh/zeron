@@ -669,8 +669,7 @@
         "capacity": "容量 {n} tokens",
         "waiting": "正在等待上下文用量",
         "unreported": "此智能体尚未报告上下文用量"
-      },
-      "focus_hint": "{shortcut} 聚焦"
+      }
     },
     "markdown": {
       "fit_content": "适合内容",

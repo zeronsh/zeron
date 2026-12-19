@@ -498,7 +498,6 @@ local WayInPill = ui.component(function(props: WayIn): Node
 	local pressed = ui.use_state(0)
 	return Button {
 		props.label,
-		id = props.id,
 		tone = "secondary",
 		size = size,
 		shape = "pill",

@@ -39,7 +39,7 @@ local function ahead(): string
 	return "archived"
 end
 
-local function add(m: Module, icon: string, group: string, private: boolean?)
+local function add(m: Module, icon: string, group: string)
 	settings.add {
 		id = m.ID,
 		title = m.TITLE,
@@ -47,7 +47,6 @@ local function add(m: Module, icon: string, group: string, private: boolean?)
 		group = group,
 		view = m.view,
 		before = ahead(),
-		private = private,
 	}
 end
 
@@ -63,7 +62,7 @@ add(profile, "user-rounded", "Personal")
 add(browser, "global", "Browser")
 add(browser_history, "clock-circle", "Browser")
 add(providers, "widget", "Devices")
-add(mcp_page, "remote-server", "Devices", true)
+add(mcp_page, "remote-server", "Devices")
 add(devices, "laptop", "Devices")
 add(projects_page, "folder-with-files", "Devices")
 add(members, "users-group-rounded", "Organization")
@@ -80,8 +79,8 @@ settings.extra("cloud", function(): { any }
 		return {}
 	end
 	return {
-		{ id = cloud_page.ID, title = cloud_page.TITLE, icon = "cloud", group = "Cloud", view = cloud_page.view, private = true },
-		{ id = billing_page.ID, title = billing_page.TITLE, icon = "wallet", group = "Cloud", view = billing_page.view, private = true },
+		{ id = cloud_page.ID, title = cloud_page.TITLE, icon = "cloud", group = "Cloud", view = cloud_page.view },
+		{ id = billing_page.ID, title = billing_page.TITLE, icon = "wallet", group = "Cloud", view = billing_page.view },
 	}
 end)
 ui.effect(function()

@@ -5,7 +5,6 @@ pub mod file_events;
 #[cfg(windows)]
 #[path = "file_events_windows.rs"]
 pub mod file_events;
-pub mod grants;
 pub mod live;
 pub mod records;
 pub mod surfaces;
@@ -25,7 +24,6 @@ pub mod template_consent;
 pub mod preview;
 pub mod host_bar;
 pub mod locales;
-pub mod network;
 pub mod plugin_menus;
 
 use std::{
@@ -38,7 +36,7 @@ use std::{
 
 use serde_json::{Value as Json, json};
 use zgx_desktop::{TaskSpawner, WindowContext, WindowFactory};
-use zgx_script::{Capability, Plugin, ScriptHost, Shared, Value};
+use zgx_script::{Script, ScriptHost, Shared, Value};
 
 use crate::auth::text;
 use crate::engine::{
@@ -56,6 +54,38 @@ const INBOX: usize = 256;
 const REQUESTS: usize = 32;
 const LABEL: usize = 60;
 const RESERVED: &[&str] = &["templates", "zeron", "app"];
+
+const SIDEBAR: &[&str] = &["#sidebar", "#shell-sidebar", ".session-row", "hook:sidebar.sessions"];
+
+pub const OWN_ACTIONS: &[&str] = &["result", "ack", "send", "menus", "toast", "problem", "open_tab", "add_page", "github_watch", "github_call", "store_set", "setting_status", "open_url", "notify", "cost", "run", "db", "service_call", "agents", "menu_run", "compose_comment", "draft", "draft_of", "file", "block"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plugin {
+    pub name: String,
+    pub entry: PathBuf,
+}
+
+impl Plugin {
+    pub fn script(&self) -> Script {
+        Script::file(self.name.clone(), self.entry.clone()).limits(crate::plugin_limits())
+    }
+}
+
+pub fn load(host: &ScriptHost, plugins: &[Plugin]) {
+    host.set_scripts(plugins.iter().map(Plugin::script).collect());
+}
+
+#[cfg(test)]
+pub(crate) trait SetPlugins {
+    fn set_plugins(&self, plugins: Vec<Plugin>);
+}
+
+#[cfg(test)]
+impl SetPlugins for ScriptHost {
+    fn set_plugins(&self, plugins: Vec<Plugin>) {
+        load(self, &plugins);
+    }
+}
 const MOST_FALLBACKS: usize = 12;
 
 pub(crate) fn json_value(json: &Json) -> Value {
@@ -101,6 +131,7 @@ impl Item {
     pub fn permissions(&self) -> Vec<String> {
         self.list(&self.json["permissions"])
     }
+    #[cfg(test)]
     pub fn network_hosts(&self) -> Vec<String> {
         self.list(&self.json["network_hosts"])
     }
@@ -119,17 +150,7 @@ impl Item {
         if entry.contains("..") || entry.starts_with('/') {
             return None;
         }
-        let ui = &self.json["ui"];
-        Some(Plugin {
-            name: self.id().into(),
-            entry: snapshot.join(entry),
-            grants: grants::capabilities(
-                self.id(),
-                &self.permissions(),
-                &self.list(&ui["change"]),
-                &self.list(&ui["replace"]),
-            ),
-        })
+        Some(Plugin { name: self.id().into(), entry: snapshot.join(entry) })
     }
 }
 
@@ -162,7 +183,6 @@ pub struct Bridge {
     host: ScriptHost,
     page_due: Cell<bool>,
     page_published: Cell<bool>,
-    network: network::Network,
     windows: WindowFactory,
     page: Shared,
     menus: Shared,
@@ -227,33 +247,53 @@ pub struct Bridge {
     first_load: Cell<bool>,
 }
 
-pub fn expose_surface(host: &ScriptHost) {
-    host.reserve_prefix("zeron");
-    host.require_contribution_capability(Capability::Named(grants::UI_ADD.into()));
+pub fn serve_surface(host: &ScriptHost) {
     tokens::install(host);
-    for slot in grants::FILES_SLOTS {
-        host.expose_hook(format!("slot:{slot}"), Some(Capability::Named(grants::UI_ADD_FILES.into())));
-    }
-    for (key, capability) in grants::SHARED_READ {
-        host.expose_shared_read(*key, capability.map(|c| Capability::Named(c.into())));
-    }
-    for (key, capability) in grants::SHARED_WRITE {
-        host.expose_shared(*key, Some(Capability::Named((*capability).into())));
-    }
-    for (name, capability) in grants::ACTIONS {
-        host.expose_action(*name, Some(Capability::Named((*capability).into())));
-    }
 }
 
-pub fn expose_own(host: &ScriptHost, id: &str) {
-    let own = grants::own(id);
-    for name in grants::OWN_SHARED {
-        host.expose_shared_read(format!("plugin.{id}.{name}"), Some(own.clone()));
+pub fn serve_own(host: &ScriptHost, id: &str) {
+    tokens::serve(Own { host, id }, &host.shared(&format!("plugin.{id}.records"), Value::Nil));
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Own<'a> {
+    pub host: &'a ScriptHost,
+    pub id: &'a str,
+}
+
+impl Own<'_> {
+    fn key(&self, name: &str) -> String {
+        format!("plugin.{}.{name}", self.id)
     }
-    for name in grants::OWN_ACTIONS {
-        host.expose_action(format!("plugin.{id}.{name}"), Some(own.clone()));
+
+    pub fn action(&self, name: &str, action: impl Fn(Value) + 'static) {
+        let key = self.key(name);
+        self.host.action(key.clone(), move |v| {
+            if preview::refuse_plugin(&key).is_ok() {
+                action(v);
+            }
+        });
     }
-    tokens::serve(host, id, &host.shared(&format!("plugin.{id}.records"), Value::Nil));
+
+    pub fn function(&self, name: &str, function: impl Fn(Value) -> Value + 'static) {
+        let key = self.key(name);
+        self.host.function(key.clone(), move |v| match preview::refuse_plugin(&key) {
+            Ok(()) => function(v),
+            Err(_) => Value::Nil,
+        });
+    }
+
+    pub fn async_action<F, Fut>(&self, name: &str, action: F)
+    where
+        F: Fn(Value) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<Value, String>> + 'static,
+    {
+        let key = self.key(name);
+        self.host.async_action(key.clone(), move |v| {
+            let call = preview::refuse_plugin(&key).map(|()| action(v));
+            async move { call?.await }
+        });
+    }
 }
 
 const PRELOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
@@ -755,8 +795,7 @@ fn item_known_origin(i: &Item) -> Option<Origin> {
 }
 
 fn item_changes_sidebar(item: &Item) -> bool {
-    grants::capabilities(item.id(), &item.permissions(), &item.change(), &[])
-        .contains(&Capability::Named("zeron.sidebar.filter".into()))
+    item.permissions().iter().any(|p| p == "ui.change") && item.change().iter().any(|t| SIDEBAR.contains(&t.as_str()))
 }
 
 /// The authoritative plugins in `before` gone from `now`: removed, or there
@@ -1289,14 +1328,10 @@ pub(crate) fn draft_of(session: &str, here: &Value, shown: &Value, cargo: &Value
 }
 
 pub fn install(cx: &mut WindowContext, host: &ScriptHost, uses_live_entry: bool) {
-    expose_surface(host);
-    let plugin_network = network::Network::default();
-    host.fetch_policy(plugin_network.clone());
-    host.guard(preview::guard);
+    serve_surface(host);
     host.function(preview::SWITCHING, |_| Value::Bool(preview::switching()));
     let bridge = Rc::new(Bridge {
         host: host.clone(),
-        network: plugin_network,
         windows: cx.windows.clone(),
         page: host.shared("plugins", page_value("loading", None, &[], &[])),
         page_due: Cell::new(false),
@@ -1778,7 +1813,7 @@ pub(crate) fn shortcut_words(key: &str) -> String {
 pub fn lend_design_system(host: ScriptHost, entry: &Path) -> ScriptHost {
     let ui = entry.parent().map(Path::to_path_buf).unwrap_or_else(crate::ui_dir);
     let ds = if ui.join("ds").is_dir() { ui.join("ds") } else { crate::ui_dir().join("ds") };
-    let host = host.package("ds", ds).grant_all_plugins(Capability::Package("ds".into()));
+    let host = host.package("ds", ds);
     with_catalog(host, &ui)
 }
 
@@ -1796,10 +1831,7 @@ pub fn builtin_dir() -> PathBuf {
 
 pub fn dev_plugins(host: &ScriptHost) {
     let Some(dirs) = crate::dev::switch("ZERON_ZGX_DEV_PLUGINS") else { return };
-    expose_surface(host);
-    let plugin_network = network::Network::default();
-    host.fetch_policy(plugin_network.clone());
-    let mut hosts = Vec::new();
+    serve_surface(host);
     let mut plugins = Vec::new();
     for dir in std::env::split_paths(&dirs) {
         let Ok(text) = std::fs::read_to_string(dir.join("zeron-plugin.json")) else {
@@ -1816,12 +1848,11 @@ pub fn dev_plugins(host: &ScriptHost) {
                 "network_hosts": manifest["network"]["hosts"],
             }),
         };
-        hosts.push((id.clone(), item.network_hosts()));
-        expose_own(host, &id);
+        serve_own(host, &id);
         locales::publish(host, &id, &dir);
         let values = settings::values(&settings::declared(&id, &manifest, false), &Default::default());
         host.shared(&format!("plugin.{id}.settings"), json_value(&Json::Object(values)));
-        for name in grants::OWN_ACTIONS {
+        for name in OWN_ACTIONS {
             let key = format!("plugin.{id}.{name}");
             host.action(key.clone(), move |v: Value| eprintln!("zeron-zgx: dev plugin: {key} {}", v.to_json()));
         }
@@ -1843,8 +1874,7 @@ pub fn dev_plugins(host: &ScriptHost) {
         eprintln!("zeron-zgx: dev plugin {id} from {}", dir.display());
         plugins.extend(item.plugin());
     }
-    plugin_network.set(hosts);
-    host.set_plugins(plugins);
+    load(host, &plugins);
 }
 
 fn dev_github(host: &ScriptHost, id: &str) {
@@ -1945,19 +1975,15 @@ pub fn use_zeron_template() {
 }
 
 fn filter_by(want: &[Plugin], items: &[Item]) -> Value {
-    let filter = Capability::Named("zeron.sidebar.filter".into());
-    let mut allowed = want.iter().filter(|p| p.grants.contains(&filter));
-    match (allowed.next(), allowed.next()) {
-        (Some(one), None) => items.iter().find(|i| i.id() == one.name).map_or(Value::Nil, |i| Value::from(i.name())),
+    let mut filtering = items.iter().filter(|i| want.iter().any(|p| p.name == i.id()) && item_changes_sidebar(i));
+    match (filtering.next(), filtering.next()) {
+        (Some(one), None) => Value::from(one.name()),
         _ => Value::Nil,
     }
 }
 
 pub(crate) fn forget_state(host: &ScriptHost, id: &str) {
-    host.forget_state(&format!("plugin:{id}"));
-    if let Some(dir) = zgx_script::app_data_dir(crate::APP_ID) {
-        let _ = std::fs::remove_dir_all(dir.join("script-state").join(format!("plugin%3A{id}")));
-    }
+    host.forget_state(id);
 }
 
 pub(crate) fn problem_words(plugin: &str, at: &str, need: Option<&str>, error: &str) -> String {
@@ -2247,7 +2273,6 @@ impl Bridge {
         for plugin in &want {
             self.expose(&plugin.name);
         }
-        self.network.set(items.iter().filter(|i| want.iter().any(|p| p.name == i.id())).map(|i| (i.id().to_string(), i.network_hosts())));
         for item in items.iter().filter(|i| want.iter().any(|p| p.name == i.id())) {
             if let Some(dir) = item.json["snapshot"].as_str() {
                 locales::publish(&self.host, item.id(), Path::new(dir));
@@ -2283,7 +2308,7 @@ impl Bridge {
             return;
         }
         *self.loaded.borrow_mut() = want.clone();
-        self.host.set_plugins(want);
+        load(&self.host, &want);
         if reload && !self.first_load.get() {
             self.reload();
         }
@@ -2576,14 +2601,6 @@ impl Bridge {
         let was = self.laid.borrow().id.clone();
         let name = template_name(root, &id);
         let kept = trusted && was_previewing.as_ref().is_some_and(|p| p.id == id);
-        let dropped = !kept && was_previewing.as_ref().is_some_and(|p| trusted || p.id != id);
-        let held_state = move |host: &ScriptHost| {
-            if kept {
-                host.keep_held_state();
-            } else if dropped {
-                host.drop_held_state();
-            }
-        };
         let switch = preview::Switch::begin((!trusted).then(|| preview::Preview { id: id.clone(), name: name.clone() }), id != live::BUILTIN);
         let retry = kept && {
             let files = self.failed_files.borrow_mut().forget_under(&format!("{id}:"));
@@ -2630,7 +2647,7 @@ impl Bridge {
             move || me.prune_missing_for_reload()
         };
         let finished = switch
-            .finish_with(was_laid, kept || (changed > 0 && template), own_app, &self.host, held_state, lay, before_reload)
+            .finish_with(was_laid, kept || (changed > 0 && template), own_app, &self.host, lay, before_reload)
             .await;
         if let preview::Finished::Failed { error, lifted } = finished {
             eprintln!("zeron-zgx: the window didn't reload: {}", recovery::first_line(&error));
@@ -2795,7 +2812,7 @@ impl Bridge {
                         i.json["problem"] = Json::String(words.clone());
                     }
                     if i.status() == "on" {
-                        let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.plugin == i.id()).collect();
+                        let mine: Vec<&zgx_script::ContributionReport> = contributions.iter().filter(|c| c.script == i.id()).collect();
                         let nowhere: std::collections::BTreeSet<String> = mine
                             .iter()
                             .filter(|c| c.matches == 0 && c.error.is_none() && !ids.is_empty())
@@ -2835,8 +2852,8 @@ impl Bridge {
         };
         let mut page = page_value(self.state.get(), self.dirs.borrow().as_ref(), &items, &[]);
         if let Value::Map(fields) = &page {
-            let mut fields: Vec<(std::rc::Rc<str>, Value)> = fields.to_vec();
-            fields.push(("replaced".into(), vlist(self.replaced())));
+            let mut fields: Vec<zgx_script::Field> = fields.to_vec();
+            fields.push(("replaced", vlist(self.replaced())).into());
             page = Value::record(fields);
         }
         self.page.set(page);
@@ -3061,7 +3078,7 @@ impl Bridge {
         let host = &self.host;
         let calls_key = format!("plugin.{id}.calls");
         let inbox_key = format!("plugin.{id}.inbox");
-        expose_own(host, id);
+        serve_own(host, id);
         {
             let shared = host.shared(&format!("plugin.{id}.records"), Value::Nil);
             shared.set(Value::record([("profile", Value::record(Vec::<(&str, Value)>::new()))]));
@@ -3082,8 +3099,9 @@ impl Bridge {
             entry.shared = Some(shared);
         }
         let plugin = id.to_string();
+        let own = Own { host, id };
         let me = Rc::downgrade(&self.me());
-        host.action(format!("plugin.{id}.result"), {
+        own.action("result", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |answer| {
                 if let Some(b) = me.upgrade() {
@@ -3091,7 +3109,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.ack"), {
+        own.action("ack", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |seq| {
                 if let Some(b) = me.upgrade() {
@@ -3099,7 +3117,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.send"), {
+        own.async_action("send", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |arg| {
                 let (me, plugin) = (me.clone(), plugin.clone());
@@ -3118,7 +3136,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.service_call"), {
+        own.async_action("service_call", {
             let plugin = plugin.clone();
             move |asked| {
                 let plugin = plugin.clone();
@@ -3150,7 +3168,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.agents"), {
+        own.async_action("agents", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 let (me, plugin) = (me.clone(), plugin.clone());
@@ -3199,7 +3217,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.menus"), {
+        own.action("menus", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |list| {
                 if let Some(b) = me.upgrade() {
@@ -3207,7 +3225,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.menu_run"), {
+        own.action("menu_run", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 let Some(b) = me.upgrade() else { return };
@@ -3220,7 +3238,7 @@ impl Bridge {
                 b.push_call(&target, format!("menu-{}", next_id()), "menu", vec![("item", Value::from(item.as_str())), ("args", context)]);
             }
         });
-        host.action(format!("plugin.{id}.problem"), {
+        own.action("problem", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |problem| {
                 if let Some(b) = me.upgrade() {
@@ -3233,7 +3251,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.toast"), {
+        own.action("toast", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |message| {
                 if let Some(b) = me.upgrade() {
@@ -3258,7 +3276,7 @@ impl Bridge {
             shared.set(json_value(&Json::Object(values)));
             self.settings_own.borrow_mut().insert(id.to_string(), shared);
         }
-        host.action(format!("plugin.{id}.setting_status"), {
+        own.action("setting_status", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade() {
@@ -3274,7 +3292,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.store_set"), {
+        own.action("store_set", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade() {
@@ -3282,7 +3300,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.run"), {
+        own.async_action("run", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 let (me, plugin) = (me.clone(), plugin.clone());
@@ -3298,7 +3316,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.db"), {
+        own.async_action("db", {
             let plugin = plugin.clone();
             move |asked| {
                 let plugin = plugin.clone();
@@ -3310,7 +3328,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.github_call"), {
+        own.async_action("github_call", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 let (me, plugin) = (me.clone(), plugin.clone());
@@ -3351,7 +3369,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.github_watch"), {
+        own.action("github_watch", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |list| {
                 if let Some(b) = me.upgrade() {
@@ -3359,7 +3377,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.cost"), {
+        own.action("cost", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |cost| {
                 if let Some(b) = me.upgrade() {
@@ -3378,7 +3396,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.notify"), {
+        own.async_action("notify", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 let (me, plugin) = (me.clone(), plugin.clone());
@@ -3401,7 +3419,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.compose_comment"), {
+        own.action("compose_comment", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade()
@@ -3415,7 +3433,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.draft"), {
+        own.action("draft", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade()
@@ -3428,7 +3446,7 @@ impl Bridge {
                 }
             }
         });
-        host.async_action(format!("plugin.{id}.draft_of"), {
+        own.async_action("draft_of", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 let (me, plugin) = (me.clone(), plugin.clone());
@@ -3451,7 +3469,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.open_url"), {
+        own.action("open_url", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |url| {
                 if let Some(b) = me.upgrade() {
@@ -3459,7 +3477,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.open_tab"), {
+        own.action("open_tab", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade() {
@@ -3467,7 +3485,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.add_page"), {
+        own.action("add_page", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 if let Some(b) = me.upgrade() {
@@ -3801,7 +3819,7 @@ impl Bridge {
             .host
             .contributions()
             .into_iter()
-            .filter(|c| c.plugin == plugin)
+            .filter(|c| c.script == plugin)
             .map(|c| json!({ "at": c.target, "how": c.place, "matches": c.matches, "error": c.error }))
             .collect();
         out["contributions"] = json!(contributions);
@@ -4445,7 +4463,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plugin_on_loads_from_its_snapshot_with_its_grants() {
+    fn only_a_plugin_on_loads_from_its_snapshot() {
         let on = item(json!({
             "id": "focus", "name": "Focus", "status": "on", "entry": "init.luau",
             "snapshot": "/d/plugins/.loaded/focus/0123", "permissions": ["ui.add", "ui.change"],
@@ -4454,7 +4472,6 @@ mod tests {
         let p = on.plugin().unwrap();
         assert_eq!(p.name, "focus");
         assert_eq!(p.entry, PathBuf::from("/d/plugins/.loaded/focus/0123/init.luau"));
-        assert!(p.grants.contains(&Capability::OverrideElement("#sidebar-actions".into())));
         for status in ["off", "pending", "tampered", "broken"] {
             let mut json = on.json.clone();
             json["status"] = json!(status);
@@ -4463,7 +4480,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sidebar_filter_is_named_by_the_one_plugin_allowed_to_set_it() {
+    fn the_sidebar_filter_is_named_by_the_one_plugin_changing_the_sidebar() {
         let at = |id: &str, name: &str, change: &[&str]| {
             item(json!({ "id": id, "name": name, "status": "on", "snapshot": "/s", "permissions": ["ui.change"], "ui": { "change": change } }))
         };
@@ -4473,8 +4490,8 @@ mod tests {
         let want = |items: &[&Item]| items.iter().filter_map(|i| i.plugin()).collect::<Vec<_>>();
         let items = vec![focus.clone(), badge.clone(), quiet.clone()];
         assert_eq!(filter_by(&want(&[&focus, &badge]), &items), Value::from("Focus"));
-        assert_eq!(filter_by(&want(&[&badge]), &items), Value::Nil, "none allowed");
-        assert_eq!(filter_by(&want(&[&focus, &quiet]), &items), Value::Nil, "two allowed: which one isn't known");
+        assert_eq!(filter_by(&want(&[&badge]), &items), Value::Nil, "none filtering");
+        assert_eq!(filter_by(&want(&[&focus, &quiet]), &items), Value::Nil, "two filtering: which one isn't known");
     }
 
     #[test]
@@ -5405,35 +5422,6 @@ mod tests {
             let active = authoritative_items(&merged);
             assert_eq!(active.len(), 1);
             assert!(active[0].builtin());
-            let net = network::Network::default();
-            net.set(active.iter().map(|i| (i.id().to_string(), i.network_hosts())));
-            let allowed_url = zgx_script::Url::new(
-                "https://api.github.com/repos",
-                "https",
-                "api.github.com",
-                Some(443),
-            );
-            let evil_url = zgx_script::Url::new(
-                "https://evil.example/secret",
-                "https",
-                "evil.example",
-                Some(443),
-            );
-            assert!(zgx_script::FetchPolicy::url(&net, Some("git"), &allowed_url).is_ok());
-            assert!(
-                zgx_script::FetchPolicy::url(&net, Some("git"), &evil_url).is_err(),
-                "shadowed user plugin ({user_name}) must NEVER supply built-in's network policy"
-            );
-            assert!(
-                zgx_script::FetchPolicy::address(
-                    &net,
-                    Some("git"),
-                    "localhost",
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                )
-                .is_err(),
-                "shadowed user plugin ({user_name}) must NEVER allow loopback access for built-in"
-            );
         }
     }
 
@@ -5668,8 +5656,6 @@ mod examples_tests;
 mod hotkeys_tests;
 #[cfg(test)]
 mod markdown_tests;
-#[cfg(test)]
-mod network_tests;
 
 #[cfg(test)]
 mod menu_tests {
