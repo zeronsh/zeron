@@ -412,3 +412,79 @@ fn the_shortcut_dictates_into_the_focused_text_area_and_after_it_closes_the_comp
     command(&mut a, "final");
     assert_eq!(state(&a, "dictation_draft"), "你好 🌎");
 }
+
+fn reply(typed: &str) -> (TestApp, Heard) {
+    let (mut a, heard) = at("reply_dictation_fixture.luau", ultra());
+    a.click("role:textbox \"Reply\"");
+    a.frames(2);
+    if !typed.is_empty() {
+        a.type_text("role:textbox \"Reply\"", typed);
+        a.frames(3);
+    }
+    (a, heard)
+}
+const SUBMIT: &str = if cfg!(target_os = "macos") { "cmd+enter" } else { "ctrl+enter" };
+fn submit(a: &mut TestApp, button: bool) {
+    if button {
+        a.click("role:button \"Comment\"");
+    } else {
+        a.keys(SUBMIT);
+    }
+    a.frames(10);
+    assert_eq!(a.error(), None);
+}
+#[test]
+fn a_reply_sent_while_dictating_waits_for_the_words() {
+    for button in [false, true] {
+        for typed in ["notes ", ""] {
+            for released in [false, true] {
+                let (mut a, heard) = reply(typed);
+                command(&mut a, "begin");
+                if released {
+                    command(&mut a, "finalizing");
+                }
+                submit(&mut a, button);
+                let case = format!("button {button}, typed {typed:?}, released {released}");
+                assert_eq!(state(&a, "reply_sent"), "", "{case}");
+                assert_eq!(state(&a, "dictation_notes"), typed, "{case}");
+                assert_eq!(ops(&heard, "stop"), 1, "{case}");
+                command(&mut a, "final");
+                assert_eq!(state(&a, "reply_sent"), format!("{typed}你好 🌎"), "{case}");
+                assert_eq!(state(&a, "reply_times"), "x", "{case}");
+                assert_eq!(state(&a, "dictation_notes"), "", "{case}");
+            }
+        }
+    }
+}
+#[test]
+fn a_reply_whose_dictation_gives_no_words_keeps_its_draft_unsent() {
+    for button in [false, true] {
+        for end in ["fail", "empty", "escape"] {
+            let (mut a, _) = reply("notes ");
+            command(&mut a, "begin");
+            submit(&mut a, button);
+            if end == "escape" {
+                command(&mut a, "finalizing");
+                a.click("role:textbox \"Reply\"");
+                a.keys("Escape");
+                a.frames(10);
+            } else {
+                command(&mut a, end);
+            }
+            assert_eq!(state(&a, "reply_sent"), "", "{end}, button {button}");
+            assert_eq!(state(&a, "dictation_notes"), "notes ", "{end}, button {button}");
+            submit(&mut a, button);
+            assert_eq!(state(&a, "reply_sent"), "notes ", "{end}, button {button}");
+        }
+    }
+}
+#[test]
+fn a_reply_without_dictation_is_sent_at_once() {
+    for button in [false, true] {
+        let (mut a, heard) = reply("notes");
+        submit(&mut a, button);
+        assert_eq!(state(&a, "reply_sent"), "notes");
+        assert_eq!(state(&a, "reply_times"), "x");
+        assert_eq!(ops(&heard, "stop"), 0);
+    }
+}

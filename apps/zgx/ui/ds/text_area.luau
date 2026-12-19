@@ -5,6 +5,12 @@ local Icon = require("@self/icon")
 local motion = require("@self/motion")
 local Dictation = require("@self/dictation")
 
+export type Submitter = {
+	dictating: State<boolean>,
+	press: (() -> ())?,
+	send: (() -> ())?,
+}
+
 export type Props = {
 	value: State<string>,
 	label: Label?,
@@ -20,6 +26,7 @@ export type Props = {
 	name: (string | Message)?,
 	autofocus: boolean?,
 	on_submit: ((text: string) -> ())?,
+	submitter: Submitter?,
 	on_key: ((e: any) -> boolean?)?,
 	highlight: any?,
 	mono: boolean?,
@@ -134,6 +141,31 @@ return ui.component(function(props: Props): Node
 			return props.disabled == true
 		end)
 	end
+	local function submit()
+		if spoken and spoken.before_send() then
+			return
+		end
+		if props.on_submit then
+			props.on_submit(value:peek())
+		end
+	end
+	if spoken then
+		spoken.send = submit
+	end
+	local submitter = props.submitter
+	if submitter then
+		submitter.press = if spoken then spoken.on_send_press else nil
+		submitter.send = submit
+		ui.effect(function()
+			submitter.dictating:set(spoken ~= nil and spoken.dictating:get())
+		end)
+		ui.on_cleanup(function()
+			if submitter.send == submit then
+				submitter.press, submitter.send = nil, nil
+				submitter.dictating:set(false)
+			end
+		end)
+	end
 	local input_ref = if spoken then spoken.editor else ui.ref()
 	local function room(): number
 		if spoken == nil or not spoken.enabled() then
@@ -239,7 +271,7 @@ return ui.component(function(props: Props): Node
 				return true
 			end
 			if e.key == "Enter" and e.cmd and props.on_submit then
-				props.on_submit(value:peek())
+				submit()
 				return true
 			end
 			return false

@@ -20,6 +20,9 @@ export type Binding = {
 	on_caret: () -> (),
 	on_key: (e: any) -> boolean,
 	on_key_up: (e: any) -> boolean,
+	on_send_press: () -> (),
+	before_send: () -> boolean,
+	send: (() -> ())?,
 }
 
 export type Provider = (value: State<string>, blocked: () -> boolean) -> Binding

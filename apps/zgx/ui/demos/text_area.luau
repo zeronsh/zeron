@@ -40,6 +40,10 @@ if not Dictation.provided() then
 			on_caret = nothing,
 			on_key = no,
 			on_key_up = no,
+			on_send_press = nothing,
+			before_send = function(): boolean
+				return false
+			end,
 		}
 	end)
 end
