@@ -1,5 +1,5 @@
 [workspace]
-members = ["tools"]
+members = ["tools", "plugin/host", "plugin/generate", "plugin/tests"]
 resolver = "3"
 
 [profile.release]

@@ -1,0 +1,19 @@
+[package]
+name = "zeron-plugin-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+default = ["fetch", "socket", "scene3d", "video"]
+fetch = []
+socket = []
+scene3d = []
+video = []
+
+[dependencies]
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p1"] }

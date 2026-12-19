@@ -1,0 +1,4 @@
+[zgx]
+commit = "b8c575651bd47d74219753e6712c02d73202be09"
+releases = ["v0.4.0-rc.3"]
+dirty = false
