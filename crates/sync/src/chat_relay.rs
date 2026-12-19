@@ -51,10 +51,10 @@ enum Input {
     RoomFrame(WireFrame),
     Exported { to: String, bytes: Option<Vec<u8>> },
     Policy(RelayPolicy),
-    Host(Option<String>),
+    Host { device: Option<String>, catch_up: bool },
     ReadQueue,
     AskPeers,
-    AskHost(u64),
+    AskHost,
 }
 
 #[derive(Default)]
@@ -104,12 +104,13 @@ impl RelayHandle {
             sink,
             policy,
             host: None,
+            catch_up: false,
+            pulled_hosts: HashSet::new(),
             room: None,
             held: std::collections::VecDeque::new(),
             peers: HashMap::new(),
             want: None,
             round: None,
-            host_ask: 0,
             fruitless: 0,
             stalls: 0,
             exporting: HashSet::new(),
@@ -169,7 +170,12 @@ impl RelayHandle {
     }
 
     pub fn set_host(&self, host: Option<String>) {
-        let _ = self.tx.send(Input::Host(host));
+        self.set_host_mode(host, false);
+    }
+
+    /// A relay-capable remote host can supply history beyond the last stored row.
+    pub fn set_host_mode(&self, device: Option<String>, catch_up: bool) {
+        let _ = self.tx.send(Input::Host { device, catch_up });
     }
 
     pub fn room_up(&self, tx: mpsc::Sender<Vec<u8>>) {
@@ -200,7 +206,7 @@ impl RelayHandle {
 
     pub fn ask_host(&self) -> u64 {
         let ticket = self.counters.host_asks.fetch_add(1, Relaxed) + 1;
-        let _ = self.tx.send(Input::AskHost(ticket));
+        let _ = self.tx.send(Input::AskHost);
         ticket
     }
 
@@ -242,18 +248,20 @@ struct Round {
     buf: Vec<u8>,
     version: Vec<u8>,
     host_ask: u64,
+    host_probe: bool,
 }
 
 struct Driver {
     sink: Arc<dyn ChatDocSink>,
     policy: RelayPolicy,
     host: Option<String>,
+    catch_up: bool,
+    pulled_hosts: HashSet<String>,
     room: Option<mpsc::Sender<Vec<u8>>>,
     held: std::collections::VecDeque<Vec<u8>>,
     peers: HashMap<String, Vec<u8>>,
     want: Option<(String, Instant)>,
     round: Option<Round>,
-    host_ask: u64,
     fruitless: u32,
     stalls: u32,
     exporting: HashSet<String>,
@@ -315,6 +323,7 @@ impl Driver {
                 tracing::debug!(round = ?self.round.as_ref().map(|r| &r.peer), want = ?self.want.as_ref().map(|w| &w.0), "chat relay: room up");
                 self.room = Some(tx);
                 self.held.clear();
+                self.pulled_hosts.clear();
                 self.round = None;
                 self.queue_req_owed = false;
                 self.send_queue_req();
@@ -342,14 +351,16 @@ impl Driver {
                     self.read_queue_again();
                 }
             }
-            Input::Host(host) => self.host = host,
+            Input::Host { device, catch_up } => {
+                self.host = device;
+                self.catch_up = catch_up;
+            }
             Input::ReadQueue => self.send_queue_req(),
             Input::AskPeers => {
                 self.fruitless = 0;
                 self.announce(true);
             }
-            Input::AskHost(ticket) => {
-                self.host_ask = self.host_ask.max(ticket);
+            Input::AskHost => {
                 self.fruitless = 0;
                 if self.host.is_none() {
                     self.announce(true);
@@ -363,13 +374,14 @@ impl Driver {
         let Some(host) = self.host.clone() else {
             return;
         };
-        if self.host_ask <= self.counters.host_answered.load(Relaxed) {
+        let asked = self.counters.host_asks.load(Relaxed);
+        if asked <= self.counters.host_answered.load(Relaxed) {
             return;
         }
         let covered = self
             .round
             .as_ref()
-            .is_some_and(|round| round.peer == host && round.host_ask >= self.host_ask);
+            .is_some_and(|round| round.peer == host && round.host_ask >= asked);
         if !covered {
             self.want = Some((host, now));
         }
@@ -377,6 +389,15 @@ impl Driver {
 
     fn tick(&mut self, now: Instant) {
         self.flush_held(now);
+        // A silent host gets one probe per connection. Partial transfers still use normal repair.
+        if self.round.as_ref().is_some_and(|round| {
+            round.host_probe
+                && (!self.catch_up
+                    || self.host.as_ref() != Some(&round.peer)
+                    || (round.xfer.is_empty() && now >= round.last_progress + SYNC_STALL))
+        }) {
+            self.round = None;
+        }
         if self.round.as_ref().is_some_and(|r| now >= r.last_progress + SYNC_STALL) {
             let round = self.round.take().expect("just checked");
             self.stalls += 1;
@@ -399,8 +420,9 @@ impl Driver {
             && now >= at
         {
             self.want = None;
-            self.start_round(peer, now);
+            self.start_round(peer, now, false);
         }
+        self.catch_up_with_host(now);
         if self.announce_soon.is_some_and(|at| now >= at) {
             self.announce_soon = None;
             self.announce(false);
@@ -475,8 +497,13 @@ impl Driver {
         }
         if self.sink.relay_lacks(&frame.payload) {
             self.fruitless = 0;
-            let at = if hello { now } else { now + GAP_GRACE };
-            self.want_soon(from.clone(), at);
+            if let Some(round) = self.round.as_mut().filter(|round| round.peer == from) {
+                // round_finished checks the announced version after importing the answer.
+                round.host_probe = false;
+            } else {
+                let at = if hello { now } else { now + GAP_GRACE };
+                self.want_soon(from.clone(), at);
+            }
         }
         if hello && self.sink.relay_behind(&frame.payload) {
             self.announce(false);
@@ -496,13 +523,37 @@ impl Driver {
         }
     }
 
-    fn start_round(&mut self, peer: String, now: Instant) {
+    fn catch_up_with_host(&mut self, now: Instant) {
+        if !self.catch_up || !self.room_open() {
+            return;
+        }
+        let Some(host) = self.host.as_ref() else { return };
+        if self.pulled_hosts.contains(host) {
+            return;
+        }
+        if self.round.is_none() {
+            let requested = self.want.take_if(|(peer, _)| peer == host).is_some();
+            self.start_round(host.clone(), now, !requested);
+        }
+        if let Some(round) = &self.round
+            && self.host.as_ref() == Some(&round.peer)
+        {
+            self.pulled_hosts.insert(round.peer.clone());
+        }
+    }
+
+    fn start_round(&mut self, peer: String, now: Instant, host_probe: bool) {
         let Some(version) = self.sink.relay_version() else {
             return;
         };
         self.counters.sync_rounds.fetch_add(1, Relaxed);
         tracing::debug!(peer = %peer, room_open = self.room_open(), "chat relay: sync round");
-        let host_ask = if self.host.as_deref() == Some(peer.as_str()) { self.host_ask } else { 0 };
+        // Include tickets already issued even if their wakeup is still in the input queue.
+        let host_ask = if self.host.as_ref() == Some(&peer) {
+            self.counters.host_asks.load(Relaxed)
+        } else {
+            0
+        };
         self.round = Some(Round {
             peer: peer.clone(),
             last_progress: now,
@@ -510,6 +561,7 @@ impl Driver {
             buf: Vec::new(),
             version: version.clone(),
             host_ask,
+            host_probe: host_probe && host_ask <= self.counters.host_answered.load(Relaxed),
         });
         self.direct(&peer, frame_type::SYNC_REQ, json!({}), &version);
     }
