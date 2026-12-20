@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use zeron_plugin_guard::commands::GhProcessGroup;
 use zeron_proto::{
     ChangeRequestListItem, ChangeRequestMergeability, ChangeRequestReviewDecision,
     ChangeRequestState, ChangeRequestSummary,
@@ -2119,6 +2120,18 @@ trait ProcessRunner: Send + Sync {
 
 struct SystemProcessRunner;
 
+pub(crate) fn spawn_source_control_command(
+    mut command: tokio::process::Command,
+) -> io::Result<(tokio::process::Child, Option<GhProcessGroup>)> {
+    let gh = command.as_std().get_program() == "gh";
+    if gh {
+        GhProcessGroup::configure(command.as_std_mut());
+    }
+    let child = command.spawn()?;
+    let group = gh.then(|| GhProcessGroup::started(child.id().expect("new gh process has a PID")));
+    Ok((child, group))
+}
+
 #[async_trait]
 impl ProcessRunner for SystemProcessRunner {
     async fn run(&self, request: ProcessRequest) -> Result<ProcessOutput, ProcessRunError> {
@@ -2145,7 +2158,7 @@ impl ProcessRunner for SystemProcessRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = tokio::task::spawn_blocking(move || command.spawn())
+        let (mut child, group) = tokio::task::spawn_blocking(move || spawn_source_control_command(command))
             .await
             .map_err(|_| ProcessRunError::Spawn(io::ErrorKind::Other))?
             .map_err(|error| ProcessRunError::Spawn(error.kind()))?;
@@ -2154,7 +2167,11 @@ impl ProcessRunner for SystemProcessRunner {
         let input = child.stdin.take().zip(request.stdin);
         let completed = tokio::time::timeout(request.timeout, async {
             tokio::try_join!(
-                child.wait(),
+                async {
+                    let status = child.wait().await;
+                    drop(group);
+                    status
+                },
                 read_capped(stdout, request.output_limit),
                 read_capped(stderr, request.output_limit),
                 async {
@@ -4395,6 +4412,67 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         let error = result.unwrap_err();
         assert_eq!(error, ChangeRequestError::CommandFailed);
         assert!(!error.to_string().contains("sensitive details"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn gh_keychain_helper_cannot_outlive_the_request() {
+        for mode in ["success", "exit", "timeout", "cancel"] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = dir.path().join("gh");
+            std::fs::write(
+                &gh,
+                r#"#!/bin/sh
+    /bin/sleep 10 </dev/null >/dev/null 2>&1 &
+    echo $! > helper.pid
+    if [ "$1" = success ]; then exit 0; fi
+    if [ "$1" = exit ]; then exit 4; fi
+    wait
+    "#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut request = github_request();
+            request.cwd = Some(dir.path().to_owned());
+            request
+                .env
+                .push(("PATH".into(), dir.path().display().to_string()));
+            request.args.push(mode.into());
+            if mode == "timeout" {
+                request.timeout = Duration::from_secs(1);
+            }
+            let task = tokio::spawn(async move { SystemProcessRunner.run(request).await });
+            let pid_file = dir.path().join("helper.pid");
+            let pid: i32 = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .and_then(|text| text.trim().parse().ok())
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("gh launched its helper");
+            match mode {
+                "success" => assert!(task.await.unwrap().unwrap().success),
+                "exit" => assert!(!task.await.unwrap().unwrap().success),
+                "timeout" => assert_eq!(task.await.unwrap(), Err(ProcessRunError::Timeout)),
+                _ => {
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                }
+            }
+            let gone = tokio::time::timeout(Duration::from_secs(2), async {
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(gone.is_ok(), "gh helper survived {mode}");
+        }
     }
 
     #[tokio::test]

@@ -680,6 +680,7 @@ async fn github_token() -> Option<String> {
     cmd.args(["auth", "token", "--hostname", "github.com"])
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -687,7 +688,10 @@ async fn github_token() -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.as_std_mut().creation_flags(0x08000000);
     }
-    let token = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+    let token = tokio::time::timeout(Duration::from_secs(5), async move {
+        let (child, _group) = crate::source_control::spawn_source_control_command(cmd)?;
+        child.wait_with_output().await
+    })
         .await
         .ok()
         .and_then(Result::ok)

@@ -40,6 +40,30 @@ fn it_takes_stdin_a_folder_and_a_timeout() {
         .contains("isn't installed"));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn gh_keychain_helper_cannot_keep_plugin_pipes_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let gh = dir.path().join("gh");
+    std::fs::write(&gh, "#!/bin/sh\n/bin/sleep 5 &\necho done\nexit 4\n").unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    let result = run_on(
+        &json!({"program": "gh", "args": ["pr", "list"]}),
+        &allowed(&["gh"]),
+        dir.path().to_str().unwrap(),
+        &|_| false,
+    )
+    .unwrap();
+    assert_eq!(result["status"], 4);
+    assert_eq!(result["stdout"], "done\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "blocked on gh's leftover child"
+    );
+}
+
 #[test]
 fn it_sets_only_harmless_variables() {
     let ran = run_on(

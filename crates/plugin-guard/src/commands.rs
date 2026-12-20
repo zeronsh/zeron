@@ -526,6 +526,40 @@ fn find(name: &str, path: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
+/// On macOS gh can return from its own Keychain timeout while its security
+/// subprocess is still blocked. Give each invocation a private process group
+/// and close it when gh exits, even on success or cancellation.
+pub struct GhProcessGroup {
+    #[cfg(target_os = "macos")]
+    pid: Option<libc::pid_t>,
+}
+
+impl GhProcessGroup {
+    pub fn configure(_command: &mut Command) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::CommandExt;
+            _command.process_group(0);
+        }
+    }
+
+    pub fn started(_pid: u32) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            pid: libc::pid_t::try_from(_pid).ok().filter(|&id| id > 1),
+        }
+    }
+}
+
+impl Drop for GhProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(pid) = self.pid {
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+    }
+}
+
 pub fn run(asked: &Json, allowed: &[String]) -> Result<Json, String> {
     run_on(asked, allowed, user_path(), &|_| false)
 }
@@ -603,7 +637,11 @@ pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Pa
         .filter(|s| s.is_finite() && *s > 0.)
         .map(|s| Duration::from_secs_f64(s.min(MAX_TIMEOUT.as_secs_f64())))
         .unwrap_or(DEFAULT_TIMEOUT);
+    if is(Family::Gh) {
+        GhProcessGroup::configure(&mut command);
+    }
     let mut child = command.spawn().map_err(|e| format!("\"{program}\" didn't start: {e}"))?;
+    let group = is(Family::Gh).then(|| GhProcessGroup::started(child.id()));
     if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
         std::thread::spawn(move || {
             let _ = pipe.write_all(text.as_bytes());
@@ -632,6 +670,7 @@ pub fn run_on(asked: &Json, allowed: &[String], path: &str, trusted: &dyn Fn(&Pa
             None => std::thread::sleep(Duration::from_millis(10)),
         }
     };
+    drop(group);
     Ok(json!({
         "status": status,
         "stdout": out.join().unwrap_or_default(),
