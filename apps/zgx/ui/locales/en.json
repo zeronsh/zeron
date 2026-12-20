@@ -125,6 +125,8 @@
       "no_project": "No project"
     },
     "working": {
+      "continue_turn": "Continue",
+      "continue_hint": "No new output for two minutes. Send “Continue” to this turn.",
       "label": "Working",
       "sending": "Sending…",
       "word": "{word}…",

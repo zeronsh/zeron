@@ -638,6 +638,53 @@ async fn wake_at_completion_never_starts_a_follow_up_turn() {
 }
 
 #[tokio::test]
+async fn silent_turn_requires_a_click_and_rejection_cannot_replay_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("quiet");
+    let (mut controls, steer, _) = controls("No");
+    let (_path, rx) = tokio::sync::watch::channel((None, true));
+    let turns = zeron_harness::QuietTurns::default();
+    let mut offers = turns.watch();
+    controls.turn = controls.turn.with_resume_path(rx)
+        .with_auto_continue_after_sleep(Arc::new(std::sync::atomic::AtomicBool::new(true)))
+        .with_quiet_turns(turns.clone(), "chat".into());
+    controls.request_input = Box::new(|_| panic!("silence should not block the composer"));
+    let mut req = request("scenario:wake-race-silent-reject");
+    req.env.insert("FAKE_WAKE".into(), log.to_string_lossy().into_owned());
+    let mut events = harness().run(req, controls).await.unwrap();
+    drop(steer);
+    assert_eq!(offers.next().await.unwrap(), serde_json::json!({}));
+    let mut completed = 0;
+    tokio::time::timeout(Duration::from_secs(150), async {
+        while let Some(event) = events.next().await {
+            match event.unwrap() {
+                AgentEvent::TextDelta { text } if text == "working" => {
+                    std::fs::write(&log, "").unwrap();
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_secs(121)).await;
+                    tokio::time::resume();
+                    let frame = tokio::time::timeout(Duration::from_secs(3), offers.next())
+                        .await.unwrap().unwrap();
+                    let token = frame["chat"].as_str().unwrap();
+                    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+                    assert!(turns.request("chat", token));
+                    assert!(!turns.request("chat", token));
+                }
+                AgentEvent::Done { .. } => completed += 1,
+                AgentEvent::Steered { .. } => panic!("unexpected follow-up"),
+                _ => {}
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(completed, 1);
+    let wire = std::fs::read_to_string(log).unwrap();
+    let rpc: serde_json::Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(rpc["method"], "turn/steer");
+    assert_eq!(rpc["params"]["expectedTurnId"], "t-1");
+    assert_eq!(rpc["params"]["input"][0]["text"], "Continue");
+}
+
+#[tokio::test]
 async fn rejected_steer_falls_back_to_a_follow_up_turn() {
     let (controls, steer, _token) = controls("Yes");
     steer

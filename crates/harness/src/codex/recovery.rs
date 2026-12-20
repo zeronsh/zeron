@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use super::{RequestInputFn, UserInputAnswer, item_type, new_message_id, prompt_input};
 
+const QUIET: Duration = Duration::from_secs(120);
 const GRACE: Duration = Duration::from_secs(30);
 const WAKE_WINDOW: Duration = Duration::from_secs(120);
 // A sleeping socket can stay silent until Codex's idle timer fires several
@@ -23,11 +24,14 @@ pub(super) struct Recovery {
     turn: String,
     progress: Instant,
     tools: HashSet<String>,
+    button: Option<crate::quiet::Button>,
     pending: Option<Pending>,
     offered: bool,
 }
 
 pub(super) enum Action {
+    ShowButton,
+    Clicked,
     Offer,
     Continue,
     Cancel,
@@ -47,6 +51,7 @@ impl Recovery {
             turn: String::new(),
             progress: Instant::now(),
             tools: HashSet::new(),
+            button: None,
             pending: None,
             offered: false,
         }
@@ -61,6 +66,7 @@ impl Recovery {
 
     pub(super) fn progress(&mut self) {
         self.progress = Instant::now();
+        self.button = None;
         self.pending = None;
     }
 
@@ -89,6 +95,7 @@ impl Recovery {
                 WAKE_WINDOW
             };
             if let Some(wake) = wake.filter(|at| *at > self.progress && at.elapsed() < window) {
+                self.button = None;
                 self.pending = Some(Pending {
                     wake,
                     expires: wake + window + GRACE,
@@ -125,9 +132,46 @@ impl Recovery {
         self.pending.is_some()
     }
 
+    pub(super) fn can_watch_silence(&self) -> bool {
+        self.path.is_some() && !self.turn.is_empty() && !self.offered && self.tools.is_empty()
+    }
+
+    // Silence is not proof of a disconnect. Expose a manual action without
+    // interrupting the turn, changing its status, or answering a question.
+    async fn quiet_ready(&mut self) -> Action {
+        let path = self.path.as_mut().unwrap();
+        if let Some(button) = &mut self.button {
+            return tokio::select! {
+                biased;
+                _ = path.changed() => Action::Cancel,
+                result = &mut button.clicked => if result.is_ok() {Action::Clicked} else {Action::Cancel},
+            };
+        }
+        loop {
+            let (wake, online) = *path.borrow_and_update();
+            let since = wake.map_or(self.progress, |at| at.max(self.progress));
+            tokio::select! {
+                biased;
+                changed = path.changed() => {
+                    if changed.is_err() {
+                        self.path = None;
+                        return Action::Cancel;
+                    }
+                }
+                _ = tokio::time::sleep_until(since + QUIET), if online => return Action::ShowButton,
+            }
+        }
+    }
+
+    pub(super) fn show_button(&mut self, turns: &crate::QuietTurns, chat: &str) {
+        self.button = Some(turns.offer(chat));
+    }
+
     // Keep deadlines and the answer receiver across select! cancellations.
     pub(super) async fn ready(&mut self) -> Action {
-        let pending = self.pending.as_mut().unwrap();
+        let Some(pending) = self.pending.as_mut() else {
+            return self.quiet_ready().await;
+        };
         let path = self.path.as_mut().unwrap();
         if let Some((id, rx)) = &mut pending.answer {
             return tokio::select! {
@@ -164,18 +208,30 @@ impl Recovery {
         input: &RequestInputFn,
         automatic: bool,
     ) -> Option<Value> {
-        let mut pending = self.pending.take()?;
+        // A click only belongs to the live button. The same turn-scoped
+        // steer is used for a click, an approval, or a confirmed wake retry.
+        let mut pending = self.pending.take();
+        match action {
+            Action::Cancel | Action::ShowButton => {
+                self.button = None;
+                return None;
+            }
+            Action::Clicked => {
+                self.button.take()?;
+            }
+            Action::Offer | Action::Continue => {
+                pending.as_ref()?;
+            }
+        }
         let path = self.path.as_ref()?;
         if active != Some(&self.turn) || !path.borrow().1 || path.has_changed().unwrap_or(true) {
-            return None;
-        }
-        if matches!(action, Action::Cancel) {
             return None;
         }
         // Consume the single opportunity before asking or dispatching. Changing
         // the preference can never answer an already displayed question.
         self.offered = true;
         if matches!(action, Action::Offer) && !automatic {
+            let mut pending = pending.take()?;
             let question = crate::approval::question(
                 "Approve sending Continue",
                 format!(
@@ -265,6 +321,56 @@ mod tests {
             .unwrap();
             rx
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_button_tracks_silence_and_withdraws_on_progress_stop_or_completion() {
+        use futures::StreamExt;
+        for method in [
+            "item/agentMessage/delta",
+            "item/reasoning/textDelta",
+            "turn/completed",
+            "stop",
+        ] {
+            let (mut r, tx) = setup(false).await;
+            let turns = crate::QuietTurns::default();
+            let mut offers = turns.watch();
+            advance(QUIET).await;
+            assert!(r.ready().now_or_never().is_none());
+            tx.send_replace((None, true));
+            r.progress();
+            advance(QUIET - Duration::from_secs(1)).await;
+            assert!(r.ready().now_or_never().is_none());
+            assert!(matches!(r.ready().await, Action::ShowButton));
+            r.show_button(&turns, "chat");
+            let frame = offers.next().await.unwrap();
+            if method == "stop" {
+                r.progress();
+            } else {
+                r.notification(method, &json!({}), "thread");
+            }
+            assert!(!turns.request("chat", frame["chat"].as_str().unwrap()));
+            assert_eq!(offers.next().await.unwrap(), json!({}));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_button_excludes_tools_and_yields_to_confirmed_wake_recovery() {
+        let (mut r, tx) = setup(true).await;
+        let tool = json!({"item":{"id":"a","type":"commandExecution"}});
+        r.notification("item/started", &tool, "thread");
+        advance(QUIET).await;
+        assert!(!r.can_watch_silence());
+        r.notification("item/completed", &tool, "thread");
+        assert!(r.can_watch_silence());
+        advance(Duration::from_secs(1)).await;
+        tx.send_replace((Some(Instant::now()), true));
+        assert!(matches!(r.ready().await, Action::ShowButton));
+        r.show_button(&crate::QuietTurns::default(), "chat");
+        r.notification("error", &idle_timeout(), "thread");
+        assert!(r.button.is_none());
+        assert!(r.pending());
+        assert!(matches!(r.ready().await, Action::Offer));
     }
 
     #[tokio::test(start_paused = true)]

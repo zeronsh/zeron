@@ -48,6 +48,9 @@ struct Chats {
     views: RefCell<Vec<Weak<View>>>,
     listening: RefCell<Vec<engine::lists::Listening>>,
     held_watch: RefCell<Option<Watch>>,
+    #[cfg(target_os = "macos")]
+    quiet_watch: RefCell<Option<Watch>>,
+    quiet_shared: RefCell<Vec<Shared>>,
     made_here: RefCell<Vec<String>>,
     creating: RefCell<HashMap<String, Json>>,
     /// Hosts the engine named when it made a chat, kept until WatchChats
@@ -911,6 +914,7 @@ struct Open {
 pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     let chats = CHATS.with(Rc::clone);
     chats.catalog.borrow_mut().push(host.shared("chat.catalog", chats.catalog_value()));
+    chats.quiet_shared.borrow_mut().push(host.shared("chat.quiet_turns", json_value(json!({}))));
     chats.asks_shared.borrow_mut().push(host.shared("chat.asks", chats.asks_value()));
     chats.ask_parts_shared.borrow_mut().push(host.shared("chat.ask_details", chats.ask_details_value()));
     let view = Rc::new(View {
@@ -1078,6 +1082,16 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
             sent.map(|_| Value::Nil).map_err(String::from)
         } }
     });
+    host.async_action("chat.continue_quiet", |args| {
+        let allowed = crate::plugins::preview::refuse("chat.continue_quiet");
+        async move {
+            allowed?;
+            let chat = args.field("id").map(text).ok_or("Missing chat")?;
+            let token = args.field("token").map(text).ok_or("Missing continuation")?;
+            let reply = engine::get().call("ContinueQuietTurn", json!({"chatId":chat,"token":token})).await?;
+            Ok(Value::Bool(reply == true))
+        }
+    });
     host.async_action("chat.interrupt", move |id| async move {
         command(&text(&id), json!({ "kind": "interrupt" })).await?;
         Ok(Value::Nil)
@@ -1208,7 +1222,30 @@ fn refs_value(found: &Json) -> Value {
 }
 
 impl Chats {
+    #[cfg(target_os = "macos")]
+    fn publish_quiet(&self, rows: Json) {
+        let value = json_value(rows);
+        for shared in self.quiet_shared.borrow().iter() {
+            shared.set(value.clone());
+        }
+    }
+
     fn connected(self: &Rc<Self>, rpc: &Rpc) {
+        #[cfg(target_os = "macos")]
+        {
+            let update = Rc::downgrade(self);
+            let end = update.clone();
+            self.publish_quiet(json!({}));
+            *self.quiet_watch.borrow_mut() = Some(rpc.watch_ending(
+                "WatchQuietTurns", json!({}),
+                move |rows| {
+                    if let Some(me) = update.upgrade() { me.publish_quiet(rows); }
+                },
+                move |_| {
+                    if let Some(me) = end.upgrade() { me.publish_quiet(json!({})); }
+                },
+            ));
+        }
         let mut listening = Vec::new();
         let weak = Rc::downgrade(self);
         listening.push(engine::lists::listen(rpc, "WatchSessions", move |frame| {
@@ -9025,6 +9062,35 @@ mod tests {
         app.drag(TOGGLE, "~\"And more words\"");
         app.frames(30);
         assert!(!app.ui.has_text_selection(), "a drag from the toggle selected text");
+    }
+
+    #[test]
+    fn quiet_turn_button_sends_the_displayed_offer_only() {
+        use std::{cell::RefCell, rc::Rc};
+        use zgx_script::{ScriptHost, Value, testing::TestApp};
+        let entry = std::env::var_os("ZERON_ZGX_TEST_UI").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ui"))
+            .join("chat_fixture.luau");
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let seen = sent.clone();
+        let mut app = TestApp::new(move |runtime| {
+            let host = ScriptHost::new(runtime, entry);
+            host.async_action("chat.continue_quiet", move |args| {
+                seen.borrow_mut().push(crate::plugins::value_json(&args));
+                async { Ok(Value::Bool(true)) }
+            });
+            host
+        });
+        app.ui.scene.borrow_mut().resize(960., 740.);
+        for cmd in ["go_s2", "start_reply", "quiet_here"] {
+            app.host.run_command(cmd);
+            app.frames(25);
+        }
+        assert!(sent.borrow().is_empty());
+        app.click(r#"role:button "Continue""#);
+        app.frames(15);
+        assert_eq!(*sent.borrow(), vec![serde_json::json!({"id":"s2","token":"offer"})]);
+        assert_eq!(app.error(), None);
     }
 
     #[test]

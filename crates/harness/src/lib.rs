@@ -62,11 +62,17 @@ pub struct TurnControl {
     processes: std::sync::Arc<background::BackgroundWork>,
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
     auto_continue_after_sleep: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    quiet_turns: Option<(QuietTurns, String)>,
     resume_path: Option<tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>>,
     recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl TurnControl {
+    pub fn with_quiet_turns(mut self, turns: QuietTurns, chat_id: String) -> Self {
+        self.quiet_turns = Some((turns, chat_id));
+        self
+    }
+
     pub fn with_resume_path(
         mut self,
         path: tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>,
@@ -510,6 +516,8 @@ pub(crate) mod adapter_install;
 pub mod approval;
 pub mod archive_install;
 mod background;
+mod quiet;
+pub use quiet::QuietTurns;
 pub use background::{MarkOutcome, MarkRefused, OutputSource};
 pub mod bounded_file;
 mod catalog;

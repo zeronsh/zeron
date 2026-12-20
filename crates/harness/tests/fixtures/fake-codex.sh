@@ -399,7 +399,9 @@ case "$turnline" in
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
   emit '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"working"}}'
   while [ ! -f "$FAKE_WAKE" ]; do sleep 0.01; done
-  emit '{"method":"error","params":{"threadId":"th-1","turnId":"t-1","willRetry":true,"error":{"message":"Connection reset by peer"}}}'
+  if ! has "$turnline" 'silent'; then
+    emit '{"method":"error","params":{"threadId":"th-1","turnId":"t-1","willRetry":true,"error":{"message":"Connection reset by peer"}}}'
+  fi
   if has "$turnline" 'reject'; then
     read -r steerline || exit 1
     echo "$steerline" >> "$FAKE_WAKE"

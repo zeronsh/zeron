@@ -125,6 +125,8 @@
       "no_project": "无项目"
     },
     "working": {
+      "continue_turn": "继续",
+      "continue_hint": "已两分钟没有新输出。向当前轮次发送“Continue”。",
       "label": "运行中",
       "sending": "正在发送…",
       "word": "{word}…",

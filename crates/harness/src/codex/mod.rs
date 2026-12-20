@@ -2240,7 +2240,9 @@ async fn run_session(session: Session) {
                 Some(Incoming::Eof) | None => break 'main,
             },
 
-            action = recovery.ready(), if recovery.pending() => {
+            action = recovery.ready(), if recovery.pending() || (turn.quiet_turns.is_some()
+                && !done_current && !current_native && !stopping && !interrupted
+                && router.announced && recovery.can_watch_silence()) => {
                 if done_current || current_native || stopping || interrupted
                     || !router.announced || interrupt.is_cancelled() || turn.stop_pending()
                     || !incoming.is_empty() || !steering.is_empty() || !queued_steers.is_empty()
@@ -2250,6 +2252,10 @@ async fn run_session(session: Session) {
                     || event_tx.is_closed()
                 {
                     recovery.progress();
+                } else if matches!(action, recovery::Action::ShowButton) {
+                    if let Some((turns, chat)) = &turn.quiet_turns {
+                        recovery.show_button(turns, chat);
+                    }
                 } else if let Some(params) = recovery.act(
                     action, &thread_id, router.active.as_deref(), &request_input, turn.auto_continue_after_sleep(),
                 ) {
@@ -2258,7 +2264,7 @@ async fn run_session(session: Session) {
                     let response = client.request_now("turn/steer", params);
                     tokio::spawn(async move {
                         if let Err(e) = response.await {
-                            tracing::debug!(target: "zeron_harness::codex", "wake steer rejected: {e}");
+                            tracing::debug!(target: "zeron_harness::codex", "continuation steer rejected: {e}");
                         }
                     });
                 }

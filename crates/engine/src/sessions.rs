@@ -359,6 +359,7 @@ struct Inner {
     revivals_starting: Mutex<std::collections::HashSet<String>>,
     cancelled_sends: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     user_stops: Mutex<HashMap<String, u64>>,
+    quiet_turns: zeron_harness::QuietTurns,
     auto_continue_after_sleep: Arc<std::sync::atomic::AtomicBool>,
     ipc_port: std::sync::atomic::AtomicU16,
     ipc_ready: tokio::sync::Notify,
@@ -552,6 +553,7 @@ impl SessionsEngine {
                 revivals_starting: Mutex::new(std::collections::HashSet::new()),
                 cancelled_sends: Mutex::new(HashMap::new()),
                 user_stops: Mutex::new(HashMap::new()),
+                quiet_turns: Default::default(),
                 auto_continue_after_sleep: Arc::default(),
                 ipc_port: std::sync::atomic::AtomicU16::new(0),
                 ipc_expected: std::sync::atomic::AtomicBool::new(
@@ -670,6 +672,10 @@ impl SessionsEngine {
 
     async fn ipc_port_ready(&self, limit: std::time::Duration) {
         self.inner.ipc_port_ready(limit).await;
+    }
+
+    pub(crate) fn quiet_turns(&self) -> &zeron_harness::QuietTurns {
+        &self.inner.quiet_turns
     }
 
     pub(crate) fn set_auto_continue_after_sleep(&self, enabled: bool) {
@@ -1614,6 +1620,7 @@ impl SessionsEngine {
             zeron_sync::net_path::spawn_path_monitor();
             turn.with_resume_path(zeron_sync::wake::subscribe_resume_path())
                 .with_auto_continue_after_sleep(self.inner.auto_continue_after_sleep.clone())
+                .with_quiet_turns(self.inner.quiet_turns.clone(), chat_id.to_owned())
         } else {
             turn
         };
