@@ -9,6 +9,9 @@ use super::{RequestInputFn, UserInputAnswer, item_type, new_message_id, prompt_i
 
 const GRACE: Duration = Duration::from_secs(30);
 const WAKE_WINDOW: Duration = Duration::from_secs(120);
+// A sleeping socket can stay silent until Codex's idle timer fires several
+// minutes after wake. Give only that diagnostic the longer detection window.
+const WEBSOCKET_IDLE_WINDOW: Duration = Duration::from_secs(360);
 const CONTINUE: &str = "Continue";
 
 type ResumePath = watch::Receiver<(Option<Instant>, bool)>;
@@ -32,6 +35,7 @@ pub(super) enum Action {
 
 struct Pending {
     wake: Instant,
+    expires: Instant,
     deadline: Option<Instant>,
     answer: Option<(String, oneshot::Receiver<Vec<UserInputAnswer>>)>,
 }
@@ -79,10 +83,15 @@ impl Recovery {
                 return;
             }
             let (wake, online) = *path.borrow_and_update();
-            if let Some(wake) = wake.filter(|at| *at > self.progress && at.elapsed() <= WAKE_WINDOW)
-            {
+            let window = if websocket_idle_timeout(&params["error"]) {
+                WEBSOCKET_IDLE_WINDOW
+            } else {
+                WAKE_WINDOW
+            };
+            if let Some(wake) = wake.filter(|at| *at > self.progress && at.elapsed() < window) {
                 self.pending = Some(Pending {
                     wake,
+                    expires: wake + window + GRACE,
                     deadline: online.then(|| Instant::now() + GRACE),
                     answer: None,
                 });
@@ -130,7 +139,7 @@ impl Recovery {
                 }
             };
         }
-        let expires = pending.wake + WAKE_WINDOW + GRACE;
+        let expires = pending.expires;
         loop {
             tokio::select! {
                 biased;
@@ -185,6 +194,15 @@ impl Recovery {
             "input": prompt_input(CONTINUE),
         }))
     }
+}
+
+fn websocket_idle_timeout(error: &Value) -> bool {
+    ["message", "additionalDetails"].iter().any(|key| {
+        error[*key].as_str().is_some_and(|text| {
+            text.to_ascii_lowercase()
+                .contains("idle timeout waiting for websocket")
+        })
+    })
 }
 
 fn disconnected(params: &Value) -> bool {
@@ -265,6 +283,62 @@ mod tests {
         assert_eq!(steer["input"], json!([{"type":"text","text":"Continue"}]));
         tx.send_replace((Some(Instant::now()), true));
         r.notification("error", &retry(), "thread");
+        assert!(!r.pending());
+    }
+
+    fn idle_timeout() -> Value {
+        let mut error = retry();
+        error["error"]["message"] =
+            json!("stream disconnected before completion: idle timeout waiting for websocket");
+        error
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_websocket_timeout_still_offers_after_a_full_grace() {
+        let (mut r, _tx) = setup(true).await;
+        // A real lid wake was followed by Codex's first retry 285 seconds later.
+        advance(Duration::from_secs(285)).await;
+        r.notification("error", &idle_timeout(), "thread");
+        assert!(r.pending());
+        advance(GRACE - Duration::from_secs(1)).await;
+        assert!(r.ready().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert!(matches!(r.ready().await, Action::Offer));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_timeout_needs_a_stalled_turn_and_still_expires() {
+        let (mut r, _tx) = setup(true).await;
+        advance(Duration::from_secs(285)).await;
+        r.notification("error", &retry(), "thread");
+        assert!(!r.pending());
+        r.progress();
+        r.notification("error", &idle_timeout(), "thread");
+        assert!(!r.pending());
+
+        let (mut r, _tx) = setup(true).await;
+        advance(WEBSOCKET_IDLE_WINDOW + Duration::from_secs(1)).await;
+        r.notification("error", &idle_timeout(), "thread");
+        assert!(!r.pending());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_timeout_in_details_still_requires_a_retryable_disconnect() {
+        let (mut r, _tx) = setup(true).await;
+        advance(Duration::from_secs(285)).await;
+        let mut event = idle_timeout();
+        event["error"]["additionalDetails"] = event["error"]["message"].take();
+        event["error"]["message"] = json!("Reconnecting... 1/5");
+        event["willRetry"] = json!(false);
+        r.notification("error", &event, "thread");
+        assert!(!r.pending());
+
+        let (mut r, _tx) = setup(true).await;
+        advance(Duration::from_secs(285)).await;
+        event["willRetry"] = json!(true);
+        r.notification("error", &event, "thread");
+        assert!(r.pending());
+        r.notification("item/agentMessage/delta", &json!({}), "thread");
         assert!(!r.pending());
     }
 
