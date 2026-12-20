@@ -8633,6 +8633,7 @@ version = "0.3.33"
 name = "zeron-plugin-guard"
 version = "0.3.33"
 dependencies = [
+ "libc",
  "serde_json",
  "tempfile",
 ]
