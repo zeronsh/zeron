@@ -1463,21 +1463,40 @@ return ui.component(function(props: Props): Node
 
 	local voice_seconds = ui.use_state(0)
 	if props.dictating then
-		local since = 0
+		local since, ticking = 0, false
 		local stop: (() -> ())? = nil
-		ui.effect(function()
-			if props.dictating:get() then
-				since = os.time()
-				voice_seconds:set(0)
-				if stop then
-					stop()
-				end
-				stop = ui.every(500, function()
-					voice_seconds:set(os.time() - since)
-				end)
-			elseif stop then
+		local function phase(): string?
+			return if spoken and spoken.phase then spoken.phase:get() else nil
+		end
+		local function capturing(): boolean
+			local p = phase()
+			return props.dictating:get() and (p == nil or p == "listening")
+		end
+		local function halt()
+			if stop then
 				stop()
 				stop = nil
+			end
+		end
+		ui.effect(function()
+			if capturing() then
+				if not ticking then
+					since = ui.now()
+					voice_seconds:set(0)
+					stop = ui.every(500, function()
+						voice_seconds:set(math.floor((ui.now() - since) / 1000))
+					end)
+					ticking = true
+				end
+				return
+			end
+			if ticking then
+				voice_seconds:set(math.floor((ui.now() - since) / 1000))
+				ticking = false
+			end
+			halt()
+			if not props.dictating:get() or phase() == "starting" then
+				voice_seconds:set(0)
 			end
 		end)
 	end
