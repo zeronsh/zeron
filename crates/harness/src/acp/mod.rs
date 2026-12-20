@@ -3621,6 +3621,27 @@ fn split_provider_label(model: &mut Model) {
     });
 }
 
+fn flatten_select_options(option: &Value) -> Vec<(Option<(&str, &str)>, &Value)> {
+    let Some(arr) = option.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(nested) = item.get("options").and_then(Value::as_array) {
+            let group = item.get("group").and_then(Value::as_str).map(|gid| {
+                let gname = item.get("name").and_then(Value::as_str).unwrap_or(gid);
+                (gid, gname)
+            });
+            for child in nested {
+                out.push((group, child));
+            }
+        } else {
+            out.push((None, item));
+        }
+    }
+    out
+}
+
 fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<Model> {
     let config_options = session_response
         .get("configOptions")
@@ -3631,10 +3652,10 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
     let mut ladder: Vec<ReasoningLevel> = config_options
         .iter()
         .find(|o| o.get("category").and_then(Value::as_str) == Some("thought_level"))
-        .and_then(|o| o.get("options").and_then(Value::as_array))
-        .map(|opts| {
-            opts.iter()
-                .filter_map(|o| o.get("value").and_then(Value::as_str))
+        .map(|o| {
+            flatten_select_options(o)
+                .into_iter()
+                .filter_map(|(_, item)| item.get("value").and_then(Value::as_str))
                 .filter_map(reasoning_from_value)
                 .collect()
         })
@@ -3711,24 +3732,34 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
         }
     };
 
-    let model_select: Vec<&Value> = config_options
+    let model_select: Vec<(Option<(&str, &str)>, &Value)> = config_options
         .iter()
         .find(|o| {
             o.get("category").and_then(Value::as_str) == Some("model")
                 && o.get("id").and_then(Value::as_str) != Some("provider")
         })
-        .and_then(|o| o.get("options").and_then(Value::as_array))
-        .map(|opts| opts.iter().collect())
+        .map(flatten_select_options)
         .unwrap_or_default();
     if !model_select.is_empty() {
+        let with_group = |mut model: Model, group: Option<(&str, &str)>| -> Model {
+            if model.provider.is_none()
+                && let Some((gid, gname)) = group
+            {
+                model.provider = Some(zeron_proto::ModelProvider {
+                    id: gid.to_owned(),
+                    name: gname.to_owned(),
+                });
+            }
+            model
+        };
         let raw_ids: Vec<&str> = model_select
             .iter()
-            .filter_map(|o| o.get("value").and_then(Value::as_str))
+            .filter_map(|(_, o)| o.get("value").and_then(Value::as_str))
             .collect();
         let has_real = raw_ids.iter().any(|id| norm_id(id) != "default");
         return model_select
-            .iter()
-            .filter_map(|o| {
+            .into_iter()
+            .filter_map(|(group, o)| {
                 let id = o.get("value").and_then(Value::as_str)?;
                 if has_real && norm_id(id) == "default" {
                     return None;
@@ -3743,12 +3774,15 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
                     let mut window = crate::claude::catalog::context_window();
                     window.default_choice = "1m".into();
                     options.push(window);
-                    return Some(build(
-                        base,
-                        name.map(strip_trailing_parenthetical)
-                            .filter(|n| !n.is_empty()),
-                        description,
-                        options,
+                    return Some(with_group(
+                        build(
+                            base,
+                            name.map(strip_trailing_parenthetical)
+                                .filter(|n| !n.is_empty()),
+                            description,
+                            options,
+                        ),
+                        group,
                     ));
                 }
                 if raw_ids
@@ -3757,7 +3791,7 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
                 {
                     options.push(crate::claude::catalog::context_window());
                 }
-                Some(build(id, name, description, options))
+                Some(with_group(build(id, name, description, options), group))
             })
             .collect();
     }
@@ -3792,11 +3826,9 @@ fn trait_from_config_option(option: &Value) -> Option<ModelOption> {
     let label = option.get("name").and_then(Value::as_str).unwrap_or(id);
     match option.get("type").and_then(Value::as_str)? {
         "select" => {
-            let choices: Vec<ModelOptionChoice> = option
-                .get("options")
-                .and_then(Value::as_array)?
-                .iter()
-                .filter_map(|c| {
+            let choices: Vec<ModelOptionChoice> = flatten_select_options(option)
+                .into_iter()
+                .filter_map(|(_, c)| {
                     let id = c.get("value").and_then(Value::as_str)?;
                     Some(ModelOptionChoice {
                         id: id.to_owned(),
@@ -4625,13 +4657,9 @@ fn validate_config_model_selection(
     else {
         return Ok(());
     };
-    let available: Vec<&str> = option
-        .get("options")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|choice| choice.get("value").and_then(Value::as_str))
+    let available: Vec<&str> = flatten_select_options(option)
+        .into_iter()
+        .filter_map(|(_, choice)| choice.get("value").and_then(Value::as_str))
         .collect();
     let window = model_options.get("contextWindow").and_then(Value::as_str);
     if pick_model_value(requested, &available, window).is_some() {
@@ -4692,13 +4720,9 @@ fn config_option_sets(
         let kind = option.get("type").and_then(Value::as_str).unwrap_or("");
         let category = option.get("category").and_then(Value::as_str);
         let current = option.get("currentValue");
-        let available: Vec<&str> = option
-            .get("options")
-            .and_then(Value::as_array)
-            .map(|a| a.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|o| o.get("value").and_then(Value::as_str))
+        let available: Vec<&str> = flatten_select_options(option)
+            .into_iter()
+            .filter_map(|(_, o)| o.get("value").and_then(Value::as_str))
             .collect();
 
         let wanted: Option<Value> = match (kind, category) {
@@ -5605,11 +5629,10 @@ fn resolve_effort_model(
                     && o.get("id").and_then(Value::as_str) != Some("provider")
             })
         })
-        .and_then(|o| o.get("options").and_then(Value::as_array))
-        .map(|choices| {
-            choices
-                .iter()
-                .filter_map(|c| {
+        .map(|o| {
+            flatten_select_options(o)
+                .into_iter()
+                .filter_map(|(_, c)| {
                     let id = c.get("value").and_then(Value::as_str)?;
                     Some((id, c.get("name").and_then(Value::as_str).unwrap_or(id)))
                 })
@@ -6112,10 +6135,12 @@ async fn select_session_config(
         &request.model_options,
         rules.access,
     );
-    let deferred = matches!(rules.harness, HarnessId::Devin | HarnessId::Antigravity)
-        && sets
-            .iter()
-            .any(|(id, _)| is_model_config_option(&options_snapshot, id));
+    let deferred = matches!(
+        rules.harness,
+        HarnessId::Devin | HarnessId::Antigravity | HarnessId::Registry(_)
+    ) && sets
+        .iter()
+        .any(|(id, _)| is_model_config_option(&options_snapshot, id));
     let mut initial_mode_sets = Vec::new();
     if deferred {
         initial_mode_sets = sets
@@ -10805,6 +10830,130 @@ mod mcp_injection_tests {
         assert!(!is_turn_progress_event(&AgentEvent::AssistantMessageCompleted {
             assistant_message_id: "m1".into(),
         }));
+    }
+
+    #[test]
+    fn grouped_config_options_discover_models_and_providers() {
+        let session = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"provider-a\",\"alpha/model-fast\"]",
+                    "options": [
+                        {
+                            "group": "provider-a",
+                            "name": "Provider A",
+                            "options": [
+                                {
+                                    "value": "[\"provider-a\",\"alpha/model-fast\"]",
+                                    "name": "DeepSeek V4 Flash"
+                                },
+                                {
+                                    "value": "[\"provider-a\",\"beta/model-pro\"]",
+                                    "name": "GPT 6.2 Sol"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [
+                        { "value": "off", "name": "Off" },
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" },
+                        { "value": "max", "name": "Max" }
+                    ]
+                }
+            ]
+        });
+        let models = models_from_session(&session, &[]);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "[\"provider-a\",\"alpha/model-fast\"]");
+        assert_eq!(models[0].label, "DeepSeek V4 Flash");
+        assert_eq!(
+            models[0].provider,
+            Some(zeron_proto::ModelProvider {
+                id: "provider-a".into(),
+                name: "Provider A".into(),
+            })
+        );
+        assert_eq!(
+            models[0].reasoning_levels,
+            vec![ReasoningLevel::Low, ReasoningLevel::High, ReasoningLevel::Max]
+        );
+        assert_eq!(models[1].id, "[\"provider-a\",\"beta/model-pro\"]");
+        assert_eq!(
+            models[1].provider,
+            Some(zeron_proto::ModelProvider {
+                id: "provider-a".into(),
+                name: "Provider A".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn grouped_config_options_validate_and_select_model() {
+        let session = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "[\"deepseek-official\",\"deepseek-v4-flash\"]",
+                    "options": [
+                        {
+                            "group": "provider-a",
+                            "name": "Provider A",
+                            "options": [
+                                {
+                                    "value": "[\"provider-a\",\"alpha/model-fast\"]",
+                                    "name": "DeepSeek V4 Flash"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "low",
+                    "options": [
+                        { "value": "low", "name": "Low" },
+                        { "value": "high", "name": "High" }
+                    ]
+                }
+            ]
+        });
+        let opts = serde_json::Map::new();
+        let requested = "[\"provider-a\",\"alpha/model-fast\"]";
+        assert!(validate_config_model_selection(&session, Some(requested), &opts).is_ok());
+        let agent = zeron_proto::RegistryAgent::new("example.agent").expect("valid registry id");
+        let sets = config_option_sets(
+            HarnessId::Registry(agent),
+            &session,
+            Some(requested),
+            &["high"],
+            &opts,
+            AccessMode::FullAccess,
+        );
+        assert_eq!(
+            sets,
+            vec![
+                ("model".to_owned(), json!({ "value": requested })),
+                ("reasoning_effort".to_owned(), json!({ "value": "high" })),
+            ]
+        );
     }
 }
 
