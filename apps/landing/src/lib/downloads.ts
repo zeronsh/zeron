@@ -1,4 +1,4 @@
-import { ANDROID_APK, DESKTOP_BUILDS, FALLBACK_VERSION, RELEASES_URL, type BuildId } from "../data/releases.ts";
+import { ANDROID_APK, DESKTOP_BUILDS, RELEASES_URL, type BuildId } from "../data/releases.ts";
 
 export interface Client {
   userAgent?: string;
@@ -24,22 +24,11 @@ export function detectTarget(client: Client): Target {
   return { kind: "table" };
 }
 
-export function buildUrl(version: string, build: BuildId): string {
-  return `${RELEASES_URL}zeron-${version}-${DESKTOP_BUILDS[build].file}`;
+export function buildUrl(build: BuildId): string {
+  return `${RELEASES_URL}zeron-latest-${DESKTOP_BUILDS[build].file}`;
 }
 
-export function targetUrl(target: Target, version: string): string | null {
-  if (target.kind === "desktop") return buildUrl(version, target.build);
+export function targetUrl(target: Target): string | null {
+  if (target.kind === "desktop") return buildUrl(target.build);
   return target.kind === "android" ? ANDROID_APK : null;
-}
-
-export function acceptVersion(text: string, floor: string = FALLBACK_VERSION): string | null {
-  const version = text.trim();
-  if (!/^\d+\.\d+\.\d+$/.test(version)) return null;
-  const a = version.split(".").map(Number);
-  const b = floor.split(".").map(Number);
-  for (let i = 0; i < 3; i++) {
-    if (a[i]! !== b[i]!) return a[i]! > b[i]! ? version : null;
-  }
-  return version;
 }

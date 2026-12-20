@@ -1,16 +1,15 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
-import { ANDROID_APK, APP_STORE, DESKTOP_BUILDS, FALLBACK_VERSION, RELEASES_URL } from "../src/data/releases.ts";
+import { ANDROID_APK, APP_STORE, DESKTOP_BUILDS, RELEASES_URL } from "../src/data/releases.ts";
 
 const page = (name: string) => readFileSync(new URL(`../dist/${name}`, import.meta.url), "utf8");
 const home = page("index.html");
 
 describe("the landing page, built", () => {
-  test("links every desktop build at the fallback version without script", () => {
+  test("links every desktop build through the latest release without script", () => {
     for (const [id, build] of Object.entries(DESKTOP_BUILDS)) {
-      const href = `${RELEASES_URL}zeron-${FALLBACK_VERSION}-${build.file}`;
+      const href = `${RELEASES_URL}zeron-latest-${build.file}`;
       expect(home, id).toContain(`href="${href}"`);
-      expect(home, id).toContain(`data-build="${id}"`);
     }
   });
 

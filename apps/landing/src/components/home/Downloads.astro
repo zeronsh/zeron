@@ -1,5 +1,5 @@
 ---
-import { ANDROID_APK, APP_STORE, DESKTOP_BUILDS, FALLBACK_VERSION, INSTALL_COMMAND, RELEASE_NOTES_URL, type BuildId } from "../../data/releases.ts";
+import { ANDROID_APK, APP_STORE, DESKTOP_BUILDS, INSTALL_COMMAND, RELEASE_NOTES_URL, type BuildId } from "../../data/releases.ts";
 import { buildUrl } from "../../lib/downloads.ts";
 import Button from "../ui/Button.astro";
 import CopyCommand from "../ui/CopyCommand.astro";
@@ -27,7 +27,7 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
               <PlatformMark platform={build.platform} />
               <span class="name">{build.name}</span>
               <span class="detail">{build.detail}</span>
-              <Button tone="secondary" size="sm" href={buildUrl(FALLBACK_VERSION, id)} data-build={id}>Download</Button>
+              <Button tone="secondary" size="sm" href={buildUrl(id)}>Download</Button>
             </li>
           ))
         }
@@ -56,15 +56,6 @@ const builds = Object.entries(DESKTOP_BUILDS) as [BuildId, (typeof DESKTOP_BUILD
     <p class="notes"><a href={RELEASE_NOTES_URL}>Release notes and checksums</a></p>
   </div>
 </section>
-
-<script>
-  for (const el of document.querySelectorAll<HTMLElement>("[data-release-version]")) {
-    new MutationObserver(() => {
-      const line = el.closest<HTMLElement>(".version");
-      if (line && el.textContent) line.hidden = false;
-    }).observe(el, { childList: true });
-  }
-</script>
 
 <style>
   .head { display: flex; flex-wrap: wrap; align-items: end; justify-content: space-between; gap: 24px 48px; }

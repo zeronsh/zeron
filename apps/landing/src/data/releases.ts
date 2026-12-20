@@ -2,8 +2,6 @@ export const RELEASES_URL = "https://zeron.sh/releases/";
 export const RELEASE_NOTES_URL = "https://github.com/zeronsh/zeron/releases/latest";
 export const INSTALL_COMMAND = "curl -fsSL https://zeron.sh/install.sh | sh";
 
-export const FALLBACK_VERSION = "0.2.97";
-
 export type Platform = "macos" | "windows" | "linux" | "ios" | "android";
 
 export interface DesktopBuild {

@@ -27,7 +27,7 @@ src/
     home/          one file per section of the landing page
   data/            releases (every download), agents, voices, site links
   lib/downloads    which build a visitor is offered; tested, no DOM
-  scripts/         downloads.ts points the page's links at the latest release
+  scripts/         downloads.ts picks the visitor's build and displays the version
   styles/global    the tokens, taken from the app's own dark theme
 public/
   telemetry.js     the page-view counter, served exactly as written

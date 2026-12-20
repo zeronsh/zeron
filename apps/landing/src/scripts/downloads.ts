@@ -1,15 +1,9 @@
-import { DESKTOP_BUILDS, FALLBACK_VERSION, RELEASES_URL, type BuildId } from "../data/releases.ts";
-import { acceptVersion, buildUrl, detectTarget, targetUrl } from "../lib/downloads.ts";
+import { DESKTOP_BUILDS, RELEASES_URL } from "../data/releases.ts";
+import { detectTarget, targetUrl } from "../lib/downloads.ts";
 
 const target = detectTarget(navigator);
-
-function apply(version: string): void {
-  for (const link of document.querySelectorAll<HTMLAnchorElement>("[data-build]")) {
-    const id = link.dataset.build as BuildId;
-    if (id in DESKTOP_BUILDS) link.href = buildUrl(version, id);
-  }
-  const url = targetUrl(target, version);
-  if (!url) return;
+const url = targetUrl(target);
+if (url) {
   const words =
     target.kind === "desktop"
       ? { os: target.build, label: DESKTOP_BUILDS[target.build].label, hint: DESKTOP_BUILDS[target.build].hint }
@@ -24,16 +18,17 @@ function apply(version: string): void {
   }
 }
 
-apply(FALLBACK_VERSION);
-fetch(`${RELEASES_URL}latest.txt`, { credentials: "omit" })
-  .then((response) => (response.ok ? response.text() : Promise.reject()))
-  .then((text) => {
-    const version = acceptVersion(text);
-    if (!version) return;
-    apply(version);
-    for (const el of document.querySelectorAll<HTMLElement>("[data-release-version]")) {
-      el.textContent = version;
-      el.hidden = false;
-    }
-  })
-  .catch(() => {});
+// The release lookup is informational. Downloads resolve independently at click time.
+const badge = document.querySelector<HTMLElement>("[data-release-version]");
+if (badge) {
+  fetch(`${RELEASES_URL}latest.txt`, { credentials: "omit", cache: "no-store" })
+    .then(async (response) => {
+      if (!response.ok) return;
+      const version = (await response.text()).trim();
+      if (!/^\d+\.\d+\.\d+$/.test(version)) return;
+      badge.textContent = version;
+      const line = badge.closest<HTMLElement>(".version");
+      if (line) line.hidden = false;
+    })
+    .catch(() => {});
+}
