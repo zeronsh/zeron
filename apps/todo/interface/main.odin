@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
-import "core:sys/linux"
 import "core:time"
 import host "../../../plugin/host"
 import zp "../../../plugin/zsp"
@@ -136,12 +135,6 @@ spawn :: proc(role: string, args: ..string) -> (child: os.Process, up: bool) {
 	append(&command, ..args)
 	started, err := os.process_start({command = command[:], stdout = os.stdout, stderr = os.stderr})
 	return started, err == nil
-}
-
-PR_SET_PDEATHSIG :: 1
-
-ends_with_parent :: proc() {
-	_ = linux.prctl(PR_SET_PDEATHSIG, uint(linux.Signal.SIGTERM), 0, 0, 0)
 }
 
 main :: proc() {

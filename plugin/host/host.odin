@@ -15,8 +15,16 @@ when ODIN_OS == .Linux {
 		"system:dl",
 		"system:c",
 	}
+} else when ODIN_OS == .Darwin {
+	foreign import host_lib {
+		HOST_LIB,
+		"system:iconv",
+		"system:System",
+		"system:c",
+		"system:m",
+	}
 } else {
-	#panic("plugin/host lists the native libraries Rust's staticlib needs on Linux only: add this platform's from `cargo rustc --release -p zeron-plugin-host -- --print native-static-libs`")
+	#panic("plugin/host: add this platform's native libraries from `cargo rustc --release -p zeron-plugin-host -- --print native-static-libs`")
 }
 
 Plugin :: distinct rawptr

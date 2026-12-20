@@ -6,7 +6,17 @@ opm sync --locked
 odin=${ODIN:-$(opm toolchain which)}
 foreign=$(cd "${ZGX_FOREIGN:-.opm/foreign}" && pwd)
 collections="-collection:pkg=$PWD/.opm/pkg -collection:libs=$PWD/.opm/libs -collection:foreign=$foreign"
-native="$collections -define:ODIN_NBIO_QUEUE_SIZE=256 -define:ZGX_SHARED=true -extra-linker-flags:-Wl,-rpath,$foreign/zgx/linux-amd64/shared"
+case "$(uname -s)" in
+	Darwin) system=macos ;;
+	Linux) system=linux ;;
+	*) echo "Unsupported system: $(uname -s)" >&2; exit 1 ;;
+esac
+case "$(uname -m)" in
+	arm64|aarch64) arch=arm64 ;;
+	x86_64|amd64) arch=amd64 ;;
+	*) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+native="$collections -define:ODIN_NBIO_QUEUE_SIZE=256 -define:ZGX_SHARED=true -extra-linker-flags:-Wl,-rpath,$foreign/zgx/$system-$arch/shared"
 
 (cd ../.. && cargo build --quiet --release --locked -p zeron-plugin-host)
 mkdir -p "$out/plugins"
