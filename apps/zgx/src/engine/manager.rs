@@ -49,12 +49,17 @@ impl Config {
 }
 
 pub fn build_of(bin: &Path) -> Option<String> {
-    let out = std::process::Command::new(bin)
+    let mut command = std::process::Command::new(bin);
+    command
         .arg("--build-id")
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let out = command.output().ok()?;
     let id = String::from_utf8(out.stdout).ok()?.trim().to_owned();
     (out.status.success() && !id.is_empty() && !id.contains(' ')).then_some(id)
 }
@@ -323,6 +328,11 @@ fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
     }
     let child = command.spawn()?;
     let bin = bin.to_path_buf();
