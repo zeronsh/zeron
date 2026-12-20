@@ -76,10 +76,22 @@ impl RpcService for ManagedRpc {
             }
             methods::GET_BACKGROUND_SETTINGS => RpcReply::value(&keep::load(&self.data_dir)),
             methods::SET_BACKGROUND_SETTINGS => {
-                let settings: keep::BackgroundSettings = serde_json::from_value(params)
+                if !zeron_rpc::caller().is_local() {
+                    return Err(RpcError::Failed("Background settings are local to this device".into()));
+                }
+                let change: keep::BackgroundChange = serde_json::from_value(params)
                     .map_err(|err| RpcError::BadParams(err.to_string()))?;
+                // Serialize partial updates and publish only after a successful save.
+                let runtime = self.runtime.lock().await;
+                if change.auto_continue_after_sleep.is_some() && runtime.is_none() {
+                    return Err(RpcError::Failed("The engine is still starting".into()));
+                }
+                let settings = keep::load(&self.data_dir).changed(change);
                 keep::save(&self.data_dir, &settings)
                     .map_err(|err| RpcError::Failed(format!("couldn't save: {err}")))?;
+                if let Some(runtime) = runtime.as_ref() {
+                    runtime.core().sessions.set_auto_continue_after_sleep(settings.auto_continue_after_sleep);
+                }
                 RpcReply::value(&settings)
             }
             methods::QUIT_CHECK => {

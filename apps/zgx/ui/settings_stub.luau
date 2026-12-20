@@ -100,7 +100,7 @@ local engine: { [string]: any } = {
 	GetNativeSubagents = { switchable = { "claude-code" }, off = {} },
 	GetCodeMode = { supported = { "codex", "muse" }, enabled = {} },
 	GetZeronMcpOnly = { supported = { "claude-code", "codex", "pi" }, on = {} },
-	GetBackgroundSettings = { keepRunningAfterQuit = true },
+	GetBackgroundSettings = { keepRunningAfterQuit = true, autoContinueAfterSleep = false },
 }
 local banners = { desktop = true, background_only = true, agent_updates = true }
 local error_reporting = { enabled = true, envDisabled = false }
@@ -281,7 +281,13 @@ local answers: { [string]: (arg: any) -> any } = {
 				local w = table.clone(engine[get])
 				w.settings = arg.params
 				engine[get] = w
-			elseif m == "SetTitleSettings" or m == "SetBackgroundSettings" then
+			elseif m == "SetBackgroundSettings" then
+				local updated = table.clone(engine[get])
+				for k, v in arg.params do
+					updated[k] = v
+				end
+				engine[get] = updated
+			elseif m == "SetTitleSettings" then
 				engine[get] = arg.params
 			elseif m == "SetZeronMcpOnly" then
 				local cur = engine[get]
@@ -391,6 +397,7 @@ local function detail(arg: any): string
 end
 
 local stub = host :: any
+stub.wake_recovery = true
 stub.call = function(name: string, arg: any?): any
 	log(if detail(arg) ~= "" then `{name}:{detail(arg)}` else name)
 	local answer = answers[name]

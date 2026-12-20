@@ -1234,6 +1234,11 @@
         "cloud": "Always on for Cloud",
         "on": "Agents' commits add zeronsh[bot] as a co-author"
       },
+      "auto_continue_after_sleep": {
+        "label": "Automatically continue interrupted chats after sleep",
+        "description": "If Codex stays disconnected for 30 seconds after the network returns, send “Continue” once to the stalled turn.",
+        "terms": "wake sleep lid resume continue interrupted reconnect network Codex"
+      },
       "keep_running": {
         "label": "Keep Zeron running after you quit",
         "on": "Chats keep working, and other devices can reach them.",

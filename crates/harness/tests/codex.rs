@@ -581,12 +581,17 @@ async fn a_background_command_is_listed_read_and_terminated() {
 
 #[tokio::test]
 async fn wake_at_completion_never_starts_a_follow_up_turn() {
-    for reject in [false, true] {
+    for (reject, automatic) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("wake");
         let (mut controls, steer, _) = controls("Yes");
         let (path, rx) = tokio::sync::watch::channel((None, true));
-        controls.turn = controls.turn.with_resume_path(rx);
+        let preference = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        controls.turn = controls.turn.with_resume_path(rx)
+            .with_auto_continue_after_sleep(preference.clone());
+        if automatic {
+            controls.request_input = Box::new(|_| panic!("automatic mode must not ask"));
+        }
         let mut req = request(if reject {
             "scenario:wake-race-reject"
         } else {
@@ -601,6 +606,8 @@ async fn wake_at_completion_never_starts_a_follow_up_turn() {
             match event.unwrap() {
                 AgentEvent::TextDelta { text } if text == "working" => {
                     // The fixture cannot emit the retry until the turn is active.
+                    // A switch changed while a chat is already working must take effect.
+                    preference.store(automatic, std::sync::atomic::Ordering::Release);
                     path.send_replace((Some(tokio::time::Instant::now()), true));
                     std::fs::write(&log, "").unwrap();
                     if reject {

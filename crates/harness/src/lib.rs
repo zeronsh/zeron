@@ -61,6 +61,7 @@ pub struct TurnControl {
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     processes: std::sync::Arc<background::BackgroundWork>,
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    auto_continue_after_sleep: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     resume_path: Option<tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>>,
     recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
@@ -72,6 +73,21 @@ impl TurnControl {
     ) -> Self {
         self.resume_path = Some(path);
         self
+    }
+
+    /// Shared with the engine so changes apply to an already running Codex turn.
+    pub fn with_auto_continue_after_sleep(
+        mut self,
+        enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.auto_continue_after_sleep = Some(enabled);
+        self
+    }
+
+    fn auto_continue_after_sleep(&self) -> bool {
+        self.auto_continue_after_sleep
+            .as_ref()
+            .is_some_and(|enabled| enabled.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn stop_pending(&self) -> bool {

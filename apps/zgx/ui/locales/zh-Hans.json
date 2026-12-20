@@ -1234,6 +1234,11 @@
         "cloud": "Cloud 始终启用",
         "on": "智能体的提交会将 zeronsh[bot] 添加为共同作者"
       },
+      "auto_continue_after_sleep": {
+        "label": "唤醒后自动继续中断的对话",
+        "description": "网络恢复后，如果 Codex 仍断开连接超过 30 秒，向停滞的轮次发送一次“Continue”。",
+        "terms": "唤醒 睡眠 合盖 恢复 继续 中断 重新连接 网络 Codex"
+      },
       "keep_running": {
         "label": "退出后让 Zeron 继续运行",
         "on": "对话会继续进行，其他设备也能访问它们。",

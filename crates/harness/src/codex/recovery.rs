@@ -162,6 +162,7 @@ impl Recovery {
         thread: &str,
         active: Option<&str>,
         input: &RequestInputFn,
+        automatic: bool,
     ) -> Option<Value> {
         let mut pending = self.pending.take()?;
         let path = self.path.as_ref()?;
@@ -171,9 +172,10 @@ impl Recovery {
         if matches!(action, Action::Cancel) {
             return None;
         }
-        if matches!(action, Action::Offer) {
-            self.offered = true;
-            // Always require an explicit click, even under FullAccess.
+        // Consume the single opportunity before asking or dispatching. Changing
+        // the preference can never answer an already displayed question.
+        self.offered = true;
+        if matches!(action, Action::Offer) && !automatic {
             let question = crate::approval::question(
                 "Approve sending Continue",
                 format!(
@@ -186,7 +188,9 @@ impl Recovery {
             self.pending = Some(pending);
             return None;
         }
-        // The approval records the exact text in the chat.
+        if matches!(action, Action::Offer) {
+            tracing::info!(target: "zeron_harness::codex", "sending automatic Continue after wake");
+        }
         Some(json!({
             "threadId": thread,
             "expectedTurnId": self.turn,
@@ -276,9 +280,14 @@ mod tests {
         assert!(r.ready().now_or_never().is_none());
         let input = answer("Yes");
         let action = r.ready().await;
-        assert!(r.act(action, "thread", Some("turn"), &input).is_none());
+        assert!(
+            r.act(action, "thread", Some("turn"), &input, false)
+                .is_none()
+        );
         let action = r.ready().await;
-        let steer = r.act(action, "thread", Some("turn"), &input).unwrap();
+        let steer = r
+            .act(action, "thread", Some("turn"), &input, false)
+            .unwrap();
         assert_eq!(steer["expectedTurnId"], "turn");
         assert_eq!(steer["input"], json!([{"type":"text","text":"Continue"}]));
         tx.send_replace((Some(Instant::now()), true));
@@ -343,15 +352,83 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn automatic_continuation_is_one_steer_per_turn_even_across_wakes() {
+        let (mut r, tx) = setup(true).await;
+        let never: RequestInputFn = Box::new(|_| panic!("unexpected approval"));
+        r.notification("error", &idle_timeout(), "thread");
+        r.notification("error", &retry(), "thread");
+        advance(GRACE - Duration::from_secs(1)).await;
+        assert!(r.ready().now_or_never().is_none());
+        let action = r.ready().await;
+        let steer = r.act(action, "thread", Some("turn"), &never, true).unwrap();
+        assert_eq!(steer["expectedTurnId"], "turn");
+        assert_eq!(steer["input"], json!([{"type":"text","text":"Continue"}]));
+        assert!(!r.pending());
+        tx.send_replace((Some(Instant::now()), true));
+        r.notification("error", &retry(), "thread");
+        assert!(!r.pending());
+        r.started("another");
+        advance(Duration::from_secs(1)).await;
+        tx.send_replace((Some(Instant::now()), true));
+        let mut next = retry();
+        next["turnId"] = json!("another");
+        r.notification("error", &next, "thread");
+        assert!(r.pending());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn automatic_mode_respects_stop_progress_tools_and_existing_questions() {
+        let never: RequestInputFn = Box::new(|_| panic!("unexpected approval"));
+        for active in [None, Some("replacement")] {
+            let (mut r, _tx) = setup(true).await;
+            r.notification("error", &retry(), "thread");
+            let action = r.ready().await;
+            assert!(r.act(action, "thread", active, &never, true).is_none());
+        }
+        let (mut r, tx) = setup(true).await;
+        r.notification("error", &retry(), "thread");
+        let action = r.ready().await;
+        r.notification(
+            "item/started",
+            &json!({"item":{"id":"f","type":"fileChange"}}),
+            "thread",
+        );
+        assert!(
+            r.act(action, "thread", Some("turn"), &never, true)
+                .is_none()
+        );
+        advance(Duration::from_secs(1)).await;
+        tx.send_replace((Some(Instant::now()), true));
+        r.notification("error", &retry(), "thread");
+        assert!(!r.pending());
+
+        let (mut r, _tx) = setup(true).await;
+        r.notification("error", &retry(), "thread");
+        let action = r.ready().await;
+        assert!(
+            r.act(action, "thread", Some("turn"), &answer("No"), false)
+                .is_none()
+        );
+        let action = r.ready().await;
+        assert!(
+            r.act(action, "thread", Some("turn"), &never, true)
+                .is_none()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn completion_or_replacement_wins_even_with_an_answer_ready() {
         for active in [None, Some("replacement")] {
             let (mut r, _tx) = setup(true).await;
             r.notification("error", &retry(), "thread");
             let input = answer("Yes");
             let action = r.ready().await;
-            assert!(r.act(action, "thread", Some("turn"), &input).is_none());
+            assert!(
+                r.act(action, "thread", Some("turn"), &input, false)
+                    .is_none()
+            );
             let action = r.ready().await;
-            assert!(r.act(action, "thread", active, &input).is_none());
+            assert!(r.act(action, "thread", active, &input, false).is_none());
             assert!(!r.pending());
         }
     }
@@ -425,7 +502,10 @@ mod tests {
             rx
         });
         let action = r.ready().await;
-        assert!(r.act(action, "thread", Some("turn"), &input).is_none());
+        assert!(
+            r.act(action, "thread", Some("turn"), &input, false)
+                .is_none()
+        );
         let answer = received.try_recv().unwrap();
         // A normal steer, a server request and Stop all withdraw the offer.
         r.progress();
@@ -440,12 +520,18 @@ mod tests {
             r.notification("error", &retry(), "thread");
             let input = answer(if lost { "Yes" } else { "No" });
             let action = r.ready().await;
-            assert!(r.act(action, "thread", Some("turn"), &input).is_none());
+            assert!(
+                r.act(action, "thread", Some("turn"), &input, false)
+                    .is_none()
+            );
             if lost {
                 tx.send_modify(|(_, online)| *online = false);
             }
             let action = r.ready().await;
-            assert!(r.act(action, "thread", Some("turn"), &input).is_none());
+            assert!(
+                r.act(action, "thread", Some("turn"), &input, false)
+                    .is_none()
+            );
             assert!(!r.pending());
         }
     }

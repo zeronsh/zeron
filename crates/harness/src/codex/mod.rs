@@ -2245,12 +2245,13 @@ async fn run_session(session: Session) {
                     || !router.announced || interrupt.is_cancelled() || turn.stop_pending()
                     || !incoming.is_empty() || !steering.is_empty() || !queued_steers.is_empty()
                     || !accepted_steers.is_empty() || !open_commands.is_empty()
+                    || turn.background_live() || !turn.watch_waiting().borrow().is_empty()
                     || request_slots.available_permits() != MAX_PENDING_SERVER_REQUESTS
                     || event_tx.is_closed()
                 {
                     recovery.progress();
                 } else if let Some(params) = recovery.act(
-                    action, &thread_id, router.active.as_deref(), &request_input,
+                    action, &thread_id, router.active.as_deref(), &request_input, turn.auto_continue_after_sleep(),
                 ) {
                     // This action expires with the turn. Never pass it through the
                     // regular steer path, which retries rejected input as a new turn.
