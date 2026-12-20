@@ -8,6 +8,17 @@ export async function releaseRoute(request: Request, env: Env, url: URL): Promis
   }
   const key = decodeURIComponent(url.pathname.slice("/releases/".length));
   if (key.length === 0 || key.includes("..")) return json({ error: "bad request" }, 400);
+  // Resolve stable download links only after the publisher has uploaded every artifact.
+  const latest = /^zeron-latest-(macos-arm64\.dmg|windows-x86_64(?:-setup\.exe|\.zip)|linux-(?:x86_64|aarch64)\.tar\.gz)$/.exec(key);
+  if (latest) {
+    const pointer = await env.RELEASES.get("latest.txt");
+    const version = (await pointer?.text())?.trim();
+    if (!version || !/^\d+\.\d+\.\d+$/.test(version)) return json({ error: "release_unavailable" }, 503);
+    return new Response(null, {
+      status: 302,
+      headers: { location: `/releases/zeron-${version}-${latest[1]}`, "cache-control": "no-store" }
+    });
+  }
   const object = await env.RELEASES.get(key);
   if (!object) return json({ error: "not_found" }, 404);
   const mutable = key.endsWith(".txt") || key.endsWith(".json");
