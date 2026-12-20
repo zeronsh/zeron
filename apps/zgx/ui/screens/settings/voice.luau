@@ -73,14 +73,29 @@ end
 
 local fetching = ui.state("settings_voice_fetching", "")
 local switching = ui.state("settings_voice_switching", false)
+local usable = ui.computed(function(): boolean
+	if installed:get() then return true end
+	if prefs.dictation_upgrade:get() == "" then return false end
+	for _, m in models:get() do
+		if m.installed then return true end
+	end
+	return false
+end)
+local function replacing(): boolean
+	local id, d = prefs.dictation_upgrade:get(), dictation.download:get()
+	return id ~= "" and not (d.id == id and d.phase == "download_failed")
+end
 ui.effect(function()
-	local now = (prefs.dictation:get() and installed:get()) or (switching:get() and fetching:get() ~= "")
+	local now = (prefs.dictation:get() and (usable:get() or replacing())) or (switching:get() and fetching:get() ~= "")
 	if on:peek() ~= now then
 		on:set(now)
 	end
 end)
 ui.effect(function()
-	local s = dictation.state:get()
+	local s = dictation.download:get()
+	if s.phase == "downloading" and s.id and fetching:peek() == "" then
+		fetching:set(s.id)
+	end
 	local id = fetching:peek()
 	if s.phase == "downloading" or id == "" then
 		return
@@ -88,7 +103,9 @@ ui.effect(function()
 	ui.batch(function()
 		fetching:set("")
 		switching:set(false)
-		if s.phase == "ready" then
+		if s.upgrade then
+			return
+		elseif s.phase == "ready" then
 			prefs.dictation_model:set(id)
 			prefs.dictation:set(true)
 		elseif s.phase == "download_failed" then
@@ -111,13 +128,17 @@ local function download(id: string, from_switch: boolean?)
 	end)
 end
 local function cancel_download()
-	host.call("dictation.call", { op = "cancel" }):after(function() end, refused)
+	host.call("dictation.call", { op = "cancel_download" }):after(function() end, refused)
 end
 local function flip(want: boolean)
 	local m = chosen()
-	if fetching:peek() ~= "" and switching:peek() and not want then
+	local upgrading = prefs.dictation_upgrade:peek() ~= ""
+	if fetching:peek() ~= "" and (switching:peek() or upgrading) and not want then
 		cancel_download()
-	elseif installed:peek() or not want then
+		if upgrading then
+			prefs.dictation:set(false)
+		end
+	elseif usable:peek() or not want then
 		prefs.dictation:set(want)
 	elseif m then
 		download(m.id, true)
@@ -173,6 +194,16 @@ local function about(m: any): string
 	end
 	return ui.t(if m.slow then "settings.voice.model.about_slow" else "settings.voice.model.about", { size = weight(m.size), n = #(m.languages or {}) }):get()
 end
+local function spoken(m: any): string
+	local names = {}
+	for _, code in m.languages or {} do
+		if code ~= "" then
+			table.insert(names, ui.t(`settings.voice.language.{code}`):get())
+		end
+	end
+	table.sort(names)
+	return table.concat(names, ui.t("settings.voice.model.separator"):get())
+end
 local function model_action(m: () -> any?): Node
 	local function getting(): boolean
 		local now = m()
@@ -199,7 +230,7 @@ local function model_action(m: () -> any?): Node
 	}
 end
 local function progress(m: any): string?
-	local s = dictation.state:get()
+	local s = dictation.download:get()
 	if fetching:get() ~= m.id or s.phase ~= "downloading" then
 		return nil
 	end
@@ -223,8 +254,17 @@ local keep_choices = {
 	{ value = 3600, key = "settings.voice.keep.h1" },
 	{ value = -1, key = "settings.voice.keep.always" },
 }
+local cleans = ui.computed(function(): boolean
+	local m = chosen()
+	return m ~= nil and m.installed and m.clean == true
+end)
 local function keep_row(): Node
 	return ui.show(installed, ds.Settings.Group {
+		ui.show(cleans, ds.Settings.Row {
+			label = ui.t("settings.voice.clean.label"),
+			description = ui.t("settings.voice.clean.description"),
+			control = ds.Switch { value = prefs.dictation_clean, label = ui.t("settings.voice.clean.label") },
+		}),
 		ds.Settings.Row {
 			label = ui.t("settings.voice.keep.label"),
 			description = function(): string
@@ -302,6 +342,7 @@ local function model_rows(): Node
 				label = function(): string return m().name end,
 				badge = ui.show(in_use, ds.Badge { ui.t("settings.voice.model.in_use"), size = "sm" }),
 				description = function(): string return progress(m()) or about(m()) end,
+				detail = function(): string? return spoken(m()) end,
 				control = ui.row {
 					gap = "$space.2",
 					items = "center",
@@ -329,7 +370,7 @@ function M.view(): Node
 					description = function(): string
 						if not supported:get() then
 							return ui.t("settings.voice.model.unsupported"):get()
-						elseif not installed:get() then
+						elseif not usable:get() then
 							return ui.t("settings.voice.dictation.needs_download", { total = weight(size:get()) }):get()
 						end
 						return ui.t("settings.voice.dictation.description"):get()

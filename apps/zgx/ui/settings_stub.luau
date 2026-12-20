@@ -114,6 +114,8 @@ local function find(list: { any }, id: string): number?
 	return nil
 end
 
+local PARAKEET_LANGUAGES = { "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk" }
+local COHERE_LANGUAGES = { "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh" }
 local answers: { [string]: (arg: any) -> any } = {
 	["account.me"] = function()
 		return settled(table.clone(me))
@@ -124,8 +126,9 @@ local answers: { [string]: (arg: any) -> any } = {
 			then {
 				supported = v.supported,
 				models = {
-					{ id = "parakeet-ultra-q8", name = "Parakeet Ultra", size = 740363168, memory = 1150000000, installed = true, present = true, marks = { "nvidia", "moondream" }, languages = table.create(25, "") },
-					{ id = "cohere-transcribe-q5", name = "Cohere Transcribe", size = 1796963840, memory = 2800000000, installed = v.cohere == "installed", present = v.cohere ~= "absent", slow = true, marks = { "cohere" }, languages = table.create(14, "") },
+					{ id = "parakeet-ultra-q8", name = "Parakeet Ultra", size = 740363168, memory = 1150000000, installed = true, present = true, marks = { "nvidia", "moondream" }, languages = PARAKEET_LANGUAGES },
+					{ id = "cohere-transcribe-2-nano-q6", name = "Cohere Transcribe 2 Nano", size = 447513632, memory = 700000000, installed = false, present = false, clean = true, marks = { "cohere" }, languages = COHERE_LANGUAGES },
+					{ id = "cohere-transcribe-2-q6", name = "Cohere Transcribe 2", size = 1864739200, memory = 2200000000, installed = v.cohere == "installed", present = v.cohere ~= "absent", slow = true, clean = true, marks = { "cohere" }, languages = COHERE_LANGUAGES },
 				},
 			}
 			elseif arg.op == "inputs" then {}

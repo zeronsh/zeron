@@ -27,6 +27,21 @@ fn model_each_transcribes_english_and_french() {
             println!("{}: {load} {:?}", m.name, started.elapsed());
         }
         let mut model = Recognizer::load(&dir).unwrap();
+        if m.files
+            .iter()
+            .any(|f| f.role.as_deref() == Some("language"))
+        {
+            model.speaks(&["de", "en"]);
+            let (samples, rate) = clip(include_bytes!("../testdata/en-fleurs-1548.wav"));
+            let short = samples[..rate as usize * 5 / 2].to_vec();
+            let text = model.transcribe(short, rate).unwrap();
+            println!("{}: short clip: {text}", m.name);
+            assert!(
+                text.to_lowercase().contains("when you call"),
+                "{}: {text:?}",
+                m.name
+            );
+        }
         model.speaks(&["en"]);
         for (wav, says) in [
             (

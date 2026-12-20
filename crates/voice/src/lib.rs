@@ -42,6 +42,8 @@ pub struct Manifest {
     pub memory: u64,
     #[serde(default)]
     pub cpu_slow: bool,
+    #[serde(default)]
+    pub clean: bool,
 }
 pub fn models() -> Vec<Manifest> {
     serde_json::from_str(include_str!("../models.json")).expect("pinned model list")
@@ -79,7 +81,7 @@ pub fn cpu_supported() -> bool {
 pub const CPU_UNSUPPORTED: &str =
     "This computer's processor can't run speech models (they need AVX2).";
 
-const RETIRED: &[&str] = &["parakeet-tdt-0.6b-v3-int8"];
+const RETIRED: &[&str] = &["parakeet-tdt-0.6b-v3-int8", "cohere-transcribe-q5"];
 pub fn retire_old_models(models: &Path) {
     for id in RETIRED {
         let dir = models.join(id);
@@ -209,7 +211,8 @@ async fn cancelled(cancel: &AtomicBool) {
 
 pub struct Recognizer {
     session: transcribe_cpp::Session,
-    language: Option<(transcribe_cpp::LangIdSession, Vec<String>, Vec<String>)>,
+    language: Option<(transcribe_cpp::LangIdSession, Vec<String>)>,
+    clean: bool,
 }
 impl Recognizer {
     pub fn load(dir: &Path) -> Result<Self> {
@@ -235,7 +238,6 @@ impl Recognizer {
                 transcribe_cpp::Model::load(dir.join(&f.name))
                     .and_then(|model| model.langid_session())
                     .map_err(failed)?,
-                m.languages.clone(),
                 spoken(sys_locale::get_locales(), &m.languages),
             )),
             None => None,
@@ -244,7 +246,11 @@ impl Recognizer {
         AT_EXIT.call_once(|| unsafe {
             atexit(release_at_exit);
         });
-        Ok(Self { session, language })
+        Ok(Self {
+            session,
+            language,
+            clean: m.clean,
+        })
     }
     pub fn transcribe(&mut self, samples: Vec<f32>, rate: u32) -> Result<String> {
         self.transcribe_until(samples, rate, &Cancel::new())
@@ -256,7 +262,7 @@ impl Recognizer {
         cancel: &Cancel,
     ) -> Result<String> {
         self.session.set_cancel_token(cancel);
-        if let Some((detect, _, _)) = &mut self.language {
+        if let Some((detect, _)) = &mut self.language {
             detect.set_cancel_token(cancel);
         }
         if !(8_000..=192_000).contains(&rate) {
@@ -270,11 +276,17 @@ impl Recognizer {
         }
         let samples = resample::for_model(samples, rate)?;
         let language = self.language(&samples);
+        let transcript_style = if self.clean && CLEAN.load(Ordering::Acquire) {
+            transcribe_cpp::TranscriptStyle::Clean
+        } else {
+            transcribe_cpp::TranscriptStyle::Default
+        };
         self.session
             .run(
                 &samples,
                 &transcribe_cpp::RunOptions {
                     language,
+                    transcript_style,
                     ..Default::default()
                 },
             )
@@ -282,26 +294,24 @@ impl Recognizer {
             .map_err(|_| anyhow::anyhow!("Could not transcribe this recording"))
     }
     fn language(&mut self, pcm: &[f32]) -> Option<String> {
-        let (detect, all, mine) = self.language.as_mut()?;
-        let all = transcribe_cpp::LangIdOptions {
-            allowed: Some(all.clone()),
+        if pcm.len() >= HEARS_FROM {
+            return None;
+        }
+        let (detect, mine) = self.language.as_mut()?;
+        let theirs = transcribe_cpp::LangIdOptions {
+            allowed: Some(mine.clone()),
         };
-        if let Ok(heard) = detect.run(pcm, &all) {
-            if let Some(top) = heard.candidates.first()
-                && top.p >= SURE
-                && heard.allowed_mass >= 0.5
-            {
-                return Some(top.code.clone());
-            }
-            if let Some(theirs) = heard.candidates.iter().find(|c| mine.contains(&c.code)) {
-                return Some(theirs.code.clone());
-            }
+        if mine.len() > 1
+            && let Ok(heard) = detect.run(pcm, &theirs)
+            && let Some(top) = heard.candidates.iter().find(|c| mine.contains(&c.code))
+        {
+            return Some(top.code.clone());
         }
         mine.first().cloned()
     }
     #[cfg(test)]
     fn speaks(&mut self, languages: &[&str]) {
-        if let Some((_, _, mine)) = &mut self.language {
+        if let Some((_, mine)) = &mut self.language {
             *mine = languages.iter().map(|l| l.to_string()).collect();
         }
     }
@@ -325,7 +335,12 @@ fn spoken(locales: impl IntoIterator<Item = String>, supported: &[String]) -> Ve
     out
 }
 
-const SURE: f32 = 0.8;
+const HEARS_FROM: usize = 16_000 * 4;
+
+static CLEAN: AtomicBool = AtomicBool::new(false);
+pub fn leave_out_hesitations(on: bool) {
+    CLEAN.store(on, Ordering::Release);
+}
 
 const SILENT: f32 = 0.0001;
 
@@ -982,8 +997,9 @@ mod tests {
         }
         assert_eq!(manifest().name, "Parakeet Ultra");
         assert_eq!(download_size(), 740363168);
-        let dir = Path::new("models/cohere-transcribe-q5");
-        assert_eq!(model_for(dir).unwrap().name, "Cohere Transcribe");
+        let dir = Path::new("models/cohere-transcribe-2-q6");
+        assert_eq!(model_for(dir).unwrap().name, "Cohere Transcribe 2");
+        assert!(model_for(Path::new("models/cohere-transcribe-q5")).is_none());
         assert!(model_for(Path::new("models/parakeet-tdt-0.6b-v3-int8")).is_none());
         let cohere = model_for(dir).unwrap().languages;
         let locales = ["fr-FR", "en_GB.UTF-8", "fr-CA", "uk-UA"].map(String::from);
