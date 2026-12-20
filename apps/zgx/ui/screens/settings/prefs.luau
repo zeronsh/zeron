@@ -18,6 +18,10 @@ if M.dictation_model:peek() == "cohere-transcribe-q5" then
 end
 M.dictation_keep = ui.persist("settings_dictation_keep", 300)
 M.dictation_clean = ui.persist("settings_dictation_clean", false)
+M.dictation_provider = ui.persist("settings_dictation_provider", "local")
+M.dictation_keys = ui.persist("settings_dictation_api_keys", {} :: { [string]: string })
+M.dictation_cloud_models = ui.persist("settings_dictation_cloud_models", {} :: { [string]: string })
+M.dictation_base_urls = ui.persist("settings_dictation_base_urls", {} :: { [string]: string })
 M.escape_stops = ui.persist("settings_escape_stops", false)
 M.close_panel_with_last_tab = ui.persist("settings_close_panel_with_last_tab", true)
 M.compact_transcript = ui.persist("settings_compact_transcript", false)

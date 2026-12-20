@@ -2393,8 +2393,8 @@
     },
     "voice": {
       "title": "Voice",
-      "terms": "speech dictation microphone model parakeet cohere hesitations fillers",
-      "description": "Speak into the composer. Transcription runs on this device; audio is never saved or sent.",
+      "terms": "speech dictation microphone model parakeet cohere hesitations fillers provider cloud external api openai gemini groq mistral xai grok deepgram assemblyai elevenlabs endpoint",
+      "description": "Speak into the composer. Transcribe with a local speech model or an external provider; audio is sent only when you choose one.",
       "couldnt": "Voice couldn't do that",
       "microphone": "Microphone",
       "system_default": "System default",
@@ -2468,6 +2468,42 @@
         "uk": "Ukrainian",
         "vi": "Vietnamese",
         "zh": "Chinese"
+      },
+      "transcription": {
+        "title": "Transcription"
+      },
+      "provider": {
+        "title": "Provider",
+        "local": "On this device",
+        "openai": "OpenAI",
+        "gemini": "Google Gemini",
+        "groq": "Groq",
+        "mistral": "Mistral",
+        "xai": "xAI (Grok)",
+        "deepgram": "Deepgram",
+        "assemblyai": "AssemblyAI",
+        "elevenlabs": "ElevenLabs",
+        "custom": "Custom (OpenAI compatible)",
+        "unknown": "Choose a transcription provider.",
+        "description_local": "Runs on this device. Audio never leaves your computer.",
+        "description_cloud": "Audio is sent to {provider}. Zeron doesn't store it.",
+        "get_key": "Get API key",
+        "api_key": {
+          "label": "API key",
+          "placeholder": "Paste your API key",
+          "description": "Stored locally on this device. Only sent to {provider}."
+        },
+        "model": {
+          "label": "Model",
+          "placeholder": "Enter a model"
+        },
+        "endpoint": {
+          "label": "Endpoint URL",
+          "description": "OpenAI-compatible endpoint ending before /audio/transcriptions."
+        },
+        "needs_key": "Add an API key for {provider} to use dictation.",
+        "needs_model": "Choose a model for {provider} to use dictation.",
+        "needs_endpoint": "Add an endpoint URL for {provider} to use dictation."
       }
     },
     "mcp": {

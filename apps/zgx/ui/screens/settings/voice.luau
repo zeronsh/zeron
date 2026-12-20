@@ -10,6 +10,7 @@ local search = require("@app/screens/settings/search")
 local visits = require("@app/screens/settings/visits")
 local keys = require("@app/screens/shell/keys")
 local dictation = require("@app/screens/chat/dictation")
+local voice_cloud = require("@app/screens/settings/voice_cloud")
 
 local M = {}
 
@@ -19,6 +20,8 @@ local SHORTCUT = "shell.dictate"
 
 search.index(M.ID, ui.t("settings.voice.title"), ui.t("settings.voice.terms"), {
 	{ key = "dictation", title = ui.t("settings.voice.dictation.label") },
+	{ key = "provider", title = ui.t("settings.voice.provider.title") },
+	{ key = "api_key", title = ui.t("settings.voice.provider.api_key.label") },
 	{ key = "microphone", title = ui.t("settings.voice.microphone") },
 	{ key = "shortcut", title = ui.t("settings.voice.shortcut.label") },
 	{ key = "model", title = ui.t("settings.voice.model.title") },
@@ -44,12 +47,74 @@ end)
 local inputs = ui.state("settings_voice_inputs", {} :: { any })
 local on = ui.state("settings_voice_on", false)
 
+local cloud_key = ui.state("settings_voice_cloud_key", "")
+local cloud_model = ui.state("settings_voice_cloud_model", "")
+local cloud_url = ui.state("settings_voice_cloud_url", "")
+local cloud_synced = ui.state("settings_voice_cloud_synced", "")
+
+local function trim(text: string): string
+	return string.match(text, "^%s*(.-)%s*$") or text
+end
+local function chosen_provider(): any?
+	local id = prefs.dictation_provider:get()
+	if id == voice_cloud.LOCAL then
+		return nil
+	end
+	return voice_cloud.find(id)
+end
+local is_cloud = ui.computed(function(): boolean
+	return prefs.dictation_provider:get() ~= voice_cloud.LOCAL
+end)
+local is_custom = ui.computed(function(): boolean
+	local id = prefs.dictation_provider:get()
+	if id == voice_cloud.LOCAL then
+		return false
+	end
+	for _, p in voice_cloud.providers:get() do
+		if p.id == id then
+			return p.allow_base_url_edit == true
+		end
+	end
+	return false
+end)
+ui.effect(function()
+	local id = prefs.dictation_provider:get()
+	voice_cloud.providers:get()
+	local p = if id ~= voice_cloud.LOCAL then voice_cloud.find(id) else nil
+	local stamp = `{id}:{p ~= nil}`
+	if cloud_synced:peek() ~= stamp then
+		cloud_synced:set(stamp)
+		cloud_key:set(voice_cloud.key(id))
+		cloud_model:set(if p then voice_cloud.model(p) else "")
+		cloud_url:set(if p then voice_cloud.base_url(p) else "")
+	end
+end)
+local function save_cloud_fields()
+	local id = prefs.dictation_provider:peek()
+	if id == voice_cloud.LOCAL then
+		return
+	end
+	local p = voice_cloud.find(id)
+	voice_cloud.set_key(id, trim(cloud_key:peek()))
+	if p then
+		voice_cloud.set_model(id, trim(cloud_model:peek()))
+		if p.allow_base_url_edit then
+			voice_cloud.set_base_url(id, trim(cloud_url:peek()))
+		end
+	end
+end
+
 local function refresh()
 	host.call("dictation.call", { op = "status" }):after(function(s: any)
 		ui.batch(function()
 			models:set(s.models or {})
 			supported:set(s.supported ~= false)
+			voice_cloud.from_status(s)
 		end)
+		local id = prefs.dictation_provider:peek()
+		if id ~= voice_cloud.LOCAL then
+			voice_cloud.ensure(voice_cloud.find(id))
+		end
 	end, function() end)
 	host.call("dictation.call", { op = "inputs" }):after(function(list: any)
 		inputs:set(list)
@@ -74,6 +139,15 @@ end
 local fetching = ui.state("settings_voice_fetching", "")
 local switching = ui.state("settings_voice_switching", false)
 local usable = ui.computed(function(): boolean
+	local id = prefs.dictation_provider:get()
+	if id ~= voice_cloud.LOCAL then
+		for _, p in voice_cloud.providers:get() do
+			if p.id == id then
+				return voice_cloud.ready(p)
+			end
+		end
+		return false
+	end
 	if installed:get() then return true end
 	if prefs.dictation_upgrade:get() == "" then return false end
 	for _, m in models:get() do
@@ -82,6 +156,9 @@ local usable = ui.computed(function(): boolean
 	return false
 end)
 local function replacing(): boolean
+	if prefs.dictation_provider:get() ~= voice_cloud.LOCAL then
+		return false
+	end
 	local id, d = prefs.dictation_upgrade:get(), dictation.download:get()
 	return id ~= "" and not (d.id == id and d.phase == "download_failed")
 end
@@ -131,6 +208,18 @@ local function cancel_download()
 	host.call("dictation.call", { op = "cancel_download" }):after(function() end, refused)
 end
 local function flip(want: boolean)
+	save_cloud_fields()
+	local id = prefs.dictation_provider:peek()
+	if id ~= voice_cloud.LOCAL then
+		local p = voice_cloud.find(id)
+		local problem = voice_cloud.problem(p)
+		if want and problem then
+			refused({ message = problem })
+			return
+		end
+		prefs.dictation:set(want)
+		return
+	end
 	local m = chosen()
 	local upgrading = prefs.dictation_upgrade:peek() ~= ""
 	if fetching:peek() ~= "" and (switching:peek() or upgrading) and not want then
@@ -358,6 +447,156 @@ local function model_rows(): Node
 	})
 end
 
+local function provider_row(): Node
+	return search.anchor("provider", ds.Settings.Row {
+		label = ui.t("settings.voice.provider.title"),
+		description = function(): string
+			local id = prefs.dictation_provider:get()
+			if id == voice_cloud.LOCAL then
+				return ui.t("settings.voice.provider.description_local"):get()
+			end
+			local p = voice_cloud.find(id)
+			if not p then
+				return ui.t("settings.voice.provider.unknown"):get()
+			end
+			return ui.t("settings.voice.provider.description_cloud", { provider = voice_cloud.label(p) }):get()
+		end,
+		control = ds.Select {
+			value = prefs.dictation_provider,
+			name = ui.t("settings.voice.provider.title"),
+			options = function(): { any }
+				local list = { { value = voice_cloud.LOCAL, label = ui.t("settings.voice.provider.local"):get() } }
+				for _, p in voice_cloud.providers:get() do
+					table.insert(list, { value = p.id, label = voice_cloud.label(p) })
+				end
+				return list
+			end,
+			on_change = function(value: string)
+				voice_cloud.choose(value)
+			end,
+			w = 220,
+		},
+	})
+end
+
+local function cloud_rows(): Node
+	local function provider_label(): string
+		local p = chosen_provider()
+		return if p then voice_cloud.label(p) else ui.t("settings.voice.provider.unknown"):get()
+	end
+	local api_key = search.anchor("api_key", ds.Settings.Row {
+		label = ui.t("settings.voice.provider.api_key.label"),
+		description = function(): string
+			return ui.t("settings.voice.provider.api_key.description", { provider = provider_label() }):get()
+		end,
+		badge = ui.show(function(): boolean
+			local p = chosen_provider()
+			return p ~= nil and p.api_key_url ~= nil
+		end, ds.Button {
+			tone = "ghost",
+			size = "sm",
+			on_click = function()
+				local p = chosen_provider()
+				if p and p.api_key_url then
+					host.invoke("open_url", p.api_key_url)
+				end
+			end,
+			ds.Icon { name = "arrow-up-right", size = 12 },
+			ui.t("settings.voice.provider.get_key"),
+		}),
+		stacked = true,
+		control = ds.TextField {
+			value = cloud_key,
+			name = ui.t("settings.voice.provider.api_key.label"),
+			placeholder = ui.t("settings.voice.provider.api_key.placeholder"),
+			password = true,
+			w_full = true,
+			on_commit = function(text: string)
+				local id = prefs.dictation_provider:peek()
+				if id ~= voice_cloud.LOCAL then
+					local value = trim(text)
+					voice_cloud.set_key(id, value)
+					cloud_key:set(value)
+				end
+			end,
+		},
+	})
+	local model = ds.Settings.Row {
+		label = ui.t("settings.voice.provider.model.label"),
+		stacked = true,
+		control = ui.column {
+			w_full = true,
+			ui.show(is_custom, ds.TextField {
+				value = cloud_model,
+				name = ui.t("settings.voice.provider.model.label"),
+				placeholder = ui.t("settings.voice.provider.model.placeholder"),
+				w_full = true,
+				on_commit = function(text: string)
+					local id = prefs.dictation_provider:peek()
+					if id ~= voice_cloud.LOCAL then
+						local value = trim(text)
+						voice_cloud.set_model(id, value)
+						cloud_model:set(value)
+					end
+				end,
+			}),
+			ui.show(function(): boolean
+				local p = chosen_provider()
+				return p ~= nil and p.allow_model_edit ~= true
+			end, ds.Select {
+				value = cloud_model,
+				name = ui.t("settings.voice.provider.model.label"),
+				w_full = true,
+				options = function(): { any }
+					local p = chosen_provider()
+					local list = {}
+					for _, item in (if p then p.models or {} else {}) do
+						table.insert(list, { value = item, label = item })
+					end
+					return list
+				end,
+				on_change = function(value: any)
+					local id = prefs.dictation_provider:peek()
+					if id ~= voice_cloud.LOCAL then
+						voice_cloud.set_model(id, tostring(value))
+					end
+				end,
+			}),
+		},
+	}
+	local endpoint = ds.Settings.Row {
+		label = ui.t("settings.voice.provider.endpoint.label"),
+		description = ui.t("settings.voice.provider.endpoint.description"),
+		stacked = true,
+		control = ds.TextField {
+			value = cloud_url,
+			name = ui.t("settings.voice.provider.endpoint.label"),
+			placeholder = "http://localhost:8000/v1",
+			inputmode = "url",
+			w_full = true,
+			on_commit = function(text: string)
+				local id = prefs.dictation_provider:peek()
+				if id ~= voice_cloud.LOCAL then
+					local value = trim(text)
+					voice_cloud.set_base_url(id, value)
+					cloud_url:set(value)
+				end
+			end,
+		},
+	}
+	return ui.show(is_cloud, ds.Settings.Group {
+		ui.column {
+			w_full = true,
+			api_key,
+			ds.Settings.Rule(),
+			model,
+			ds.Settings.Later(function(): boolean
+				return is_custom:get()
+			end, endpoint),
+		},
+	})
+end
+
 function M.view(): Node
 	visits.once(M.ID, refresh)
 	return ds.Settings.Page {
@@ -368,6 +607,13 @@ function M.view(): Node
 				row("dictation", {
 					label = ui.t("settings.voice.dictation.label"),
 					description = function(): string
+						if is_cloud:get() then
+							local problem = voice_cloud.problem(chosen_provider())
+							if problem then
+								return problem
+							end
+							return ui.t("settings.voice.dictation.description"):get()
+						end
 						if not supported:get() then
 							return ui.t("settings.voice.model.unsupported"):get()
 						elseif not usable:get() then
@@ -414,7 +660,14 @@ function M.view(): Node
 				}),
 			},
 		},
-		model_rows(),
+		ds.Settings.Section {
+			title = ui.t("settings.voice.transcription.title"),
+			ds.Settings.Group { provider_row() },
+			cloud_rows(),
+		},
+		ui.show(function(): boolean
+			return not is_cloud:get()
+		end, model_rows()),
 	}
 end
 
