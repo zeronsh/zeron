@@ -259,6 +259,7 @@ fn local_artwork(root: &Path) -> Option<PathBuf> {
 const IMAGE_MAX: usize = 8 * 1024 * 1024;
 const IMAGE_CHUNK: usize = 384 * 1024;
 const PICTURE_MAX: usize = 24 * 1024 * 1024;
+const PICTURE_CHUNK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
 
 fn image_dir() -> Result<std::path::PathBuf, String> {
     engine::data_dir()
@@ -342,6 +343,48 @@ fn keep_image(hash: &str, mime: &str, bytes: &[u8]) -> Result<std::path::PathBuf
         .and_then(|_| std::fs::rename(&part, &file))
         .map_err(|e| format!("The image couldn't be kept: {e}"))?;
     Ok(file)
+}
+
+fn is_immutable_upload_path(path: &str) -> bool {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 || !parts[parts.len() - 2].eq_ignore_ascii_case("uploads") {
+        return false;
+    }
+    let name = parts[parts.len() - 1];
+    let rest = name.strip_prefix("img_").unwrap_or(name);
+    let Some((prefix, _)) = rest.split_once('-') else {
+        return false;
+    };
+    prefix.len() >= 8 && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn attachment_cache_key(device: &str, path: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for chunk in [device.as_bytes(), b"\0".as_slice(), path.as_bytes()] {
+        for &b in chunk {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("a{h:016x}")
+}
+
+fn cached_attachment_in(dir: &Path, device: &str, path: &str) -> Option<(std::path::PathBuf, u64)> {
+    let key = attachment_cache_key(device, path);
+    for ext in ["png", "jpg", "webp", "gif"] {
+        let file = dir.join(format!("{key}.{ext}"));
+        if let Ok(meta) = std::fs::metadata(&file)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            return Some((file, meta.len()));
+        }
+    }
+    None
+}
+
+fn cached_attachment(device: &str, path: &str) -> Option<(std::path::PathBuf, u64)> {
+    cached_attachment_in(&image_dir().ok()?, device, path)
 }
 
 fn content_matches(found: &Json) -> Value {
@@ -702,18 +745,37 @@ impl Files {
         if !host_absolute(&path) {
             return Err("That picture isn't a path on the chat's device.".into());
         }
+        let target_device = params.get("targetDeviceId").and_then(Json::as_str).unwrap_or("").to_owned();
+        let stable_key = (method == "ReadAttachmentChunk" && is_immutable_upload_path(&path))
+            .then(|| attachment_cache_key(&target_device, &path));
+        if stable_key.is_some()
+            && let Some((file, size)) = cached_attachment(&target_device, &path)
+        {
+            return Ok(Value::record([
+                ("src", Value::from(file.to_string_lossy().as_ref())),
+                ("size", num(Some(size))),
+            ]));
+        }
         params.insert("path".into(), Json::String(path));
         let mut read = PictureRead::default();
         loop {
             params.insert("offset".into(), json!(read.offset));
-            let chunk = self.call(method, params.clone()).await?;
+            let chunk = engine::get()
+                .call_with_timeout(method, Json::Object(params.clone()), PICTURE_CHUNK_TIMEOUT)
+                .await
+                .map_err(said)?;
             if read.take(&chunk)? {
                 break;
             }
         }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        read.bytes.hash(&mut hasher);
-        let hash = format!("r{:016x}{:x}", hasher.finish(), read.bytes.len());
+        let hash = match stable_key {
+            Some(key) => key,
+            None => {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                read.bytes.hash(&mut hasher);
+                format!("r{:016x}{:x}", hasher.finish(), read.bytes.len())
+            }
+        };
         let file = keep_image(&hash, &read.mime, &read.bytes)?;
         Ok(Value::record([
             ("src", Value::from(file.to_string_lossy().as_ref())),
@@ -1095,6 +1157,49 @@ mod tests {
         for path in ["", "a.png", r"uploads\a.png", "C:", "C:a.png", "1:/a.png"] {
             assert!(!host_absolute(path), "{path}");
         }
+    }
+
+    #[test]
+    fn immutable_upload_path_matches_zeron_uploads_only() {
+        use super::is_immutable_upload_path;
+        for path in [
+            r"C:\Users\Admin\AppData\Local\Zeron\orgs\o1\u1\uploads\b5426493-Clipboard_12.41.38_PM.png",
+            r"C:\Users\Admin\AppData\Local\Zeron\orgs\o1\u1\uploads\img_49a17e78-1932-41fc-b592-7fcfdcf45639-image.png",
+            "/Users/me/Library/Application Support/Zeron/orgs/o1/u1/uploads/9e97a72f-shot.png",
+        ] {
+            assert!(is_immutable_upload_path(path), "{path}");
+        }
+        for path in [
+            r"C:\repo\uploads\logo.png",
+            r"C:\repo\uploads\deadbeef.png",
+            r"C:\repo\images\b5426493-Clipboard.png",
+            r"C:\repo\uploads\abc123-short.png",
+            "",
+        ] {
+            assert!(!is_immutable_upload_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn attachment_cache_key_is_stable_and_hits_disk_cache() {
+        use super::{attachment_cache_key, cached_attachment_in};
+        let path_a = r"C:\Users\Admin\AppData\Local\Zeron\orgs\o1\u1\uploads\b5426493-shot.png";
+        let key = attachment_cache_key("dev-a", path_a);
+        assert_eq!(key, attachment_cache_key("dev-a", path_a));
+        assert_ne!(key, attachment_cache_key("dev-b", path_a));
+        assert_eq!(key.len(), 17);
+        assert!(key.bytes().all(|b| b.is_ascii_alphanumeric()));
+
+        let dir = std::env::temp_dir().join(format!("zgx-attach-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(cached_attachment_in(&dir, "dev-a", path_a), None);
+
+        let file = dir.join(format!("{key}.png"));
+        std::fs::write(&file, b"png-bytes").unwrap();
+        assert_eq!(cached_attachment_in(&dir, "dev-a", path_a), Some((file, 9)));
+        assert_eq!(cached_attachment_in(&dir, "dev-b", path_a), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn chunk(mime: &str, data: &[u8], next: u64, done: bool) -> serde_json::Value {
