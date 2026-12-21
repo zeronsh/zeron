@@ -345,8 +345,16 @@ async fn idle_traffic(original: bool) -> (u64, u64) {
 
 #[tokio::test(start_paused = true)]
 async fn healthy_idle_traffic_does_not_increase() {
-    let baseline = idle_traffic(true).await;
-    let current = idle_traffic(false).await;
-    assert_eq!(current, baseline);
-    assert_eq!(current, (400, 240), "40 masked pings and 40 unmasked pongs");
+    let pings = |(sent, received): (u64, u64)| {
+        let n = sent / 10;
+        assert_eq!((sent, received), (n * 10, n * 6), "masked pings and unmasked pongs");
+        assert!(
+            (40..=41).contains(&n),
+            "a ping every 15 s for 601 s, on the wall clock's beat: {n}"
+        );
+        n
+    };
+    let baseline = pings(idle_traffic(true).await);
+    let current = pings(idle_traffic(false).await);
+    assert!(current <= baseline.max(40), "{current} pings against {baseline}");
 }
