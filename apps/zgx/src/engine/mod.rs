@@ -222,6 +222,13 @@ impl Engine {
         rpc.call(method, params).await
     }
 
+    pub async fn call_with_timeout(&self, method: &str, params: Json, timeout: Duration) -> Result<Json, String> {
+        let Some(rpc) = self.connection_for_call().await else {
+            return Err("offline".into());
+        };
+        rpc.call_with_timeout(method, params, timeout).await
+    }
+
     pub async fn call_soon(&self, method: &str, params: Json) -> Result<Json, String> {
         let Some(rpc) = self.connection(CONNECT_WAIT).await else {
             return Err("offline".into());
