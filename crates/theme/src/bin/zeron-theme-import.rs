@@ -21,8 +21,8 @@ impl From<AppearanceArg> for Appearance {
     }
 }
 
-/// Convert a VS Code JSON/JSONC color theme into a complete Zeron theme draft.
 #[derive(Debug, Parser)]
+#[command(about = "Convert a VS Code JSON/JSONC color theme into a complete Zeron theme draft.")]
 struct Args {
     #[arg(long)]
     input: PathBuf,

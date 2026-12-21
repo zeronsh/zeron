@@ -1,4 +1,3 @@
-//! Ephemeral client-media control. Never persist these payloads in sync/queues.
 use super::{VoiceLease, VoiceRejection};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
@@ -10,7 +9,6 @@ pub const LEASE_SECS: u64 = 15;
 pub const ATTEMPT_TTL_SECS: u64 = 300;
 pub const MAX_ATTEMPTS: usize = 256;
 
-/// Random capability, not a timestamp or a user-chosen label.
 #[derive(Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct AttemptKey(String);

@@ -1,50 +1,3 @@
-//! Each plugin's settings: declared in its manifest, drawn by Zeron (a page
-//! of its own in Settings, under Plugins, while it's on), kept for it alone.
-//!
-//! A manifest lists them under `settings`, each `{ id, kind, label,
-//! description?, default?, section? }` and, by kind:
-//!
-//! - `switch`: on or off (`default` a boolean, else off);
-//! - `choice`: one of `options` (`[{ value, label }]`, values text), drawn
-//!   as a `style` of `"select"` (the default) or `"segmented"`;
-//! - `text`: words (`placeholder?`), at most [`MAX_TEXT`] characters;
-//! - `number`: `min?`, `max?`, `step?`, `unit?` (said after the field);
-//! - `shortcut`: a key combination as Zeron writes them (`ctrl+alt+space`),
-//!   or none (`""`);
-//! - `folder`: a folder you choose (its absolute path), or none (`""`);
-//! - `permission` (Zeron's own plugins alone): a macOS permission row,
-//!   `{ kind, permission }` with `permission` one of [`PERMISSIONS`]. Zeron
-//!   says everything on it (its words, whether it's granted, the way to
-//!   grant it); it has no value. Anyone else's is left out.
-//! - `wallpaper`: the row that uses the plugin's drawing as a new chat's
-//!   wallpaper, `{ kind, section? }`, for a plugin that replaces a new chat's
-//!   background (`#new-chat-background` in its `ui.change`; anyone else's
-//!   is left out). Zeron says everything on it and keeps what's chosen (the
-//!   app's: one plugin's wallpaper at a time, with Zeron's effect over it);
-//!   it has no value of the plugin's.
-//!
-//! A choice's option may say what it does (`description`), said in the
-//! setting's place while it's chosen. The manifest's top-level
-//! `settings_description` (plain text, [`MAX_PAGE_DESCRIPTION`] characters
-//! at most) is said under the page's title in Zeron's generic line's place.
-//!
-//! A plugin may report a status for any of its settings
-//! (`plugin.<id>.setting_status { id, badge, tone, text? }`, the SDK's
-//! `zeron.set_status`): a short badge in a fixed tone ([`TONES`]) and words
-//! in the setting's description's place, plain text, drawn by Zeron beside
-//! the control. Held while the plugin is on; it goes when it's off.
-//!
-//! What you set is kept in `<data>/plugins/.storage/<id>.settings.json`,
-//! and only what you set: a setting you never touched follows the
-//! manifest's default, so a default the plugin changes reaches you. A value
-//! that no longer fits its setting (an option dropped, a kind changed) is
-//! ignored for its default. Removing the plugin removes the file (the
-//! engine's `RemovePlugin`, and the app's Remove).
-//!
-//! The plugin reads its values (with defaults) from `plugin.<id>.settings`,
-//! its own and read only; only Zeron's page sets them (`plugins.setting_set`,
-//! an action no plugin reaches).
-
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -52,47 +5,33 @@ use std::{
 
 use serde_json::{Map, Value as Json, json};
 
-/// The most settings a plugin declares (the rest are left out).
 pub const MAX_SETTINGS: usize = 40;
-/// The most options a choice has.
 pub const MAX_OPTIONS: usize = 24;
-/// The most characters a text setting holds.
 pub const MAX_TEXT: usize = 2000;
 const MAX_LABEL: usize = 80;
 const MAX_DESCRIPTION: usize = 400;
 const KINDS: &[&str] = &["switch", "choice", "text", "number", "shortcut", "folder", "permission", "wallpaper"];
-/// The place a plugin replaces to draw a new chat's wallpaper.
 pub const WALLPAPER_PLACE: &str = "#new-chat-background";
 
-/// Whether a row of `kind` is Zeron's own words, with no value of the
-/// plugin's (a permission's, the wallpaper's).
 fn zeron_s(kind: &str) -> bool {
     kind == "permission" || kind == "wallpaper"
 }
-/// The permissions a `permission` row can be.
 pub const PERMISSIONS: &[&str] = &["screen-recording", "accessibility"];
-/// A status's tones.
 pub const TONES: &[&str] = &["neutral", "success", "warning", "danger"];
 const MAX_BADGE: usize = 24;
 const MAX_STATUS_TEXT: usize = 200;
-/// The most characters a page's own description says.
 pub const MAX_PAGE_DESCRIPTION: usize = 200;
 
-/// What a manifest says under its page's title (`settings_description`),
-/// plain, or none.
 pub fn page_description(manifest: &Json) -> Option<String> {
     let text = plain(manifest["settings_description"].as_str()?, MAX_PAGE_DESCRIPTION);
     (!text.is_empty()).then_some(text)
 }
 
-/// One declared setting, as the page draws it (its manifest's fields,
-/// checked and filled in: a default that fits, a choice's style).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setting {
     pub id: String,
     pub kind: String,
     pub default: Json,
-    /// Everything the page reads (label, description, options, …).
     pub json: Json,
 }
 
@@ -109,8 +48,6 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// A key combination as Zeron writes them: modifiers then a key, `+`
-/// between, at least one of Control, Option or Command held.
 pub fn valid_shortcut(combo: &str) -> bool {
     let parts: Vec<&str> = combo.split('+').collect();
     let Some((key, mods)) = parts.split_last() else { return false };
@@ -120,7 +57,6 @@ pub fn valid_shortcut(combo: &str) -> bool {
     held && key_ok && mods.iter().all(|m| known.contains(m)) && combo.len() <= 40
 }
 
-/// `value` as `setting` holds it, or none where it doesn't fit.
 pub fn fit(setting: &Setting, value: &Json) -> Option<Json> {
     let j = &setting.json;
     match setting.kind.as_str() {
@@ -146,16 +82,11 @@ pub fn fit(setting: &Setting, value: &Json) -> Option<Json> {
     }
 }
 
-/// The settings `manifest` declares, each checked: one that isn't a
-/// setting (no id, an unknown kind, a choice with no options, an id used
-/// already, a permission row of a plugin not Zeron's own: `builtin`) is
-/// left out, and said once on stderr.
 pub fn declared(plugin: &str, manifest: &Json, builtin: bool) -> Vec<Setting> {
     let mut out: Vec<Setting> = Vec::new();
     let Some(list) = manifest["settings"].as_array() else { return out };
     for raw in list.iter().take(MAX_SETTINGS) {
         let skip = |why: &str| eprintln!("zeron-zgx: plugin {plugin}: a setting left out: {why}");
-        // A permission row's id is its permission, unless it says another.
         let id = raw["id"].as_str().or(match raw["kind"].as_str() {
             Some("permission") => raw["permission"].as_str(),
             Some("wallpaper") => Some("wallpaper"),
@@ -183,7 +114,6 @@ pub fn declared(plugin: &str, manifest: &Json, builtin: bool) -> Vec<Setting> {
                 skip(&format!("{id}: a plugin has one wallpaper row"));
                 continue;
             }
-            // Nothing of the plugin's own on it: Zeron says it all.
             let mut json = json!({ "id": id, "kind": kind });
             if let Some(s) = short(raw.get("section"), MAX_LABEL) {
                 json["section"] = json!(s);
@@ -200,7 +130,6 @@ pub fn declared(plugin: &str, manifest: &Json, builtin: bool) -> Vec<Setting> {
                 skip(&format!("{id}'s permission must be one of {}", PERMISSIONS.join(", ")));
                 continue;
             };
-            // Nothing of the plugin's own on it: Zeron says it all.
             let mut json = json!({ "id": id, "kind": kind, "permission": permission });
             if let Some(s) = short(raw.get("section"), MAX_LABEL) {
                 json["section"] = json!(s);
@@ -264,12 +193,9 @@ pub fn declared(plugin: &str, manifest: &Json, builtin: bool) -> Vec<Setting> {
             _ => {}
         }
         let mut setting = Setting { id: id.to_string(), kind: kind.to_string(), default: Json::Null, json };
-        // Its default: the manifest's where it fits, else the kind's own
-        // (off, the first option, nothing, the least it takes).
         let fallback = match kind {
             "switch" => json!(false),
             "choice" => setting.json["options"][0]["value"].clone(),
-            // (Nought, within its bounds.)
             "number" => fit(&setting, &json!(0.0)).unwrap_or(json!(0.0)),
             _ => json!(""),
         };
@@ -284,8 +210,6 @@ pub fn declared(plugin: &str, manifest: &Json, builtin: bool) -> Vec<Setting> {
     out
 }
 
-/// `declared`'s values: what was set where it still fits, else its default
-/// (a permission row has none).
 pub fn values(declared: &[Setting], stored: &Map<String, Json>) -> Map<String, Json> {
     declared
         .iter()
@@ -294,8 +218,6 @@ pub fn values(declared: &[Setting], stored: &Map<String, Json>) -> Map<String, J
         .collect()
 }
 
-/// One line of plain text, at most `most` characters: control characters
-/// (new lines among them) become spaces.
 fn plain(text: &str, most: usize) -> String {
     let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let words: Vec<&str> = flat.split_whitespace().collect();
@@ -303,9 +225,6 @@ fn plain(text: &str, most: usize) -> String {
     cut.trim_end().to_string()
 }
 
-/// A status a plugin reports for `setting`, as Zeron draws it: `{ badge,
-/// tone, text? }` (none: cleared, an empty badge and text clear it too),
-/// or why not.
 pub fn status(setting: &Setting, asked: &Json) -> Result<Option<Json>, String> {
     if zeron_s(&setting.kind) {
         return Err(format!("A {} row's status is Zeron's", setting.kind));
@@ -332,13 +251,11 @@ pub fn status(setting: &Setting, asked: &Json) -> Result<Option<Json>, String> {
     Ok(Some(out))
 }
 
-/// Where plugin `id`'s settings are kept, under `dir` (`.storage`).
 pub fn path_in(dir: &Path, id: &str) -> Option<PathBuf> {
     let safe = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     safe.then(|| dir.join(format!("{id}.settings.json")))
 }
 
-/// `<data>/plugins/.storage`, where each plugin's storage is kept.
 pub fn storage_dir() -> Option<PathBuf> {
     crate::engine::data_dir().map(|d| d.join("plugins").join(".storage"))
 }
@@ -364,68 +281,47 @@ fn save(dir: &Path, id: &str, held: &Map<String, Json>) -> Result<(), String> {
     std::fs::rename(&aside, &path).map_err(|e| e.to_string())
 }
 
-/// Plugin `id`'s settings let go of (it was removed).
 pub fn forget_in(dir: &Path, id: &str) {
     if let Some(path) = path_in(dir, id) {
         let _ = std::fs::remove_file(path);
     }
 }
 
-/// One plugin's settings as the window holds them.
 #[derive(Clone, Debug, Default)]
 struct Held {
     name: String,
-    /// What it was read as (the engine's content hash): read again only as
-    /// it changes.
     hash: String,
     declared: Vec<Setting>,
-    /// What its page says under its title (`settings_description`).
     description: Option<String>,
     stored: Map<String, Json>,
-    /// What the plugin reports of its settings, by id (`status`): held
-    /// while it's on.
     status: Map<String, Json>,
 }
 
-/// Every plugin's settings: the plugins on now, what each declares, and
-/// what you set.
 #[derive(Default)]
 pub struct Book {
     dir: Option<PathBuf>,
     held: BTreeMap<String, Held>,
 }
 
-/// A plugin on now, as `Book::sync` follows it.
 #[derive(Clone, Debug, Default)]
 pub struct On {
     pub id: String,
     pub name: String,
-    /// What it was read as (the engine's content hash).
     pub hash: String,
-    /// One of Zeron's own (shipped inside the app): it may declare
-    /// permission rows.
     pub builtin: bool,
 }
 
-/// What `sync` found, for the window to publish.
 #[derive(Debug, Default, PartialEq)]
 pub struct Changed {
-    /// The list the Settings window draws changed.
     pub list: bool,
-    /// These plugins' values changed (each one's `plugin.<id>.settings`).
     pub values: Vec<String>,
 }
 
 impl Book {
-    /// Settings kept under `dir` (`.storage`; none: nowhere, nothing kept).
     pub fn new(dir: Option<PathBuf>) -> Self {
         Self { dir, held: BTreeMap::new() }
     }
 
-    /// Follows the plugins on now (`(id, name, hash)`), returning what
-    /// changed; `read` gives one's manifest (from its snapshot), asked only
-    /// as its hash changes. A plugin no longer on goes from the list; its
-    /// values stay on disk for when it's back.
     pub fn sync(&mut self, on: &[On], read: impl Fn(&str) -> Option<Json>) -> Changed {
         let mut changed = Changed::default();
         let keep: HashMap<&str, ()> = on.iter().map(|o| (o.id.as_str(), ())).collect();
@@ -446,7 +342,6 @@ impl Book {
                 None => self.dir.as_deref().map(|d| load(d, id)).unwrap_or_default(),
             };
             let had = self.held.get(id).map(|h| (h.name.clone(), h.declared.clone(), h.description.clone()));
-            // What it reported of settings it still declares.
             let mut status = self.held.get(id).map(|h| h.status.clone()).unwrap_or_default();
             status.retain(|k, _| declared.iter().any(|s| s.id == *k && !zeron_s(&s.kind)));
             let held = Held { name: name.clone(), hash: hash.clone(), declared, description, stored, status };
@@ -461,13 +356,10 @@ impl Book {
         changed
     }
 
-    /// Plugin `id`'s values, defaults filled in (none declared: empty).
     pub fn values(&self, id: &str) -> Map<String, Json> {
         self.held.get(id).map(|h| values(&h.declared, &h.stored)).unwrap_or_default()
     }
 
-    /// The values plugin `id` starts from before it's synced (its manifest
-    /// read now, what you set read from disk).
     pub fn values_from(&self, id: &str, manifest: Option<&Json>) -> Map<String, Json> {
         if self.held.contains_key(id) {
             return self.values(id);
@@ -477,8 +369,6 @@ impl Book {
         values(&declared, &stored)
     }
 
-    /// Sets plugin `plugin`'s setting `id` (null: back to its default),
-    /// kept on disk at once; says why not.
     pub fn set(&mut self, plugin: &str, id: &str, value: &Json) -> Result<(), String> {
         let held = self.held.get_mut(plugin).ok_or("That plugin isn't on")?;
         let setting = held.declared.iter().find(|s| s.id == id).ok_or("It has no such setting")?;
@@ -495,8 +385,6 @@ impl Book {
         Ok(())
     }
 
-    /// Plugin `plugin` reports a status for its setting `id` (null, or an
-    /// empty one: cleared); says why not. Whether anything changed.
     pub fn set_status(&mut self, plugin: &str, id: &str, asked: &Json) -> Result<bool, String> {
         let held = self.held.get_mut(plugin).ok_or("That plugin isn't on")?;
         let setting = held.declared.iter().find(|s| s.id == id).ok_or("It has no such setting")?;
@@ -509,7 +397,6 @@ impl Book {
         Ok(was != next)
     }
 
-    /// Plugin `id`'s settings let go of, on disk too (it was removed).
     pub fn forget(&mut self, id: &str) {
         self.held.remove(id);
         if let Some(dir) = &self.dir {
@@ -517,8 +404,6 @@ impl Book {
         }
     }
 
-    /// The plugins on with settings, by name (then id), each with what it
-    /// declares and its values: what Settings draws a page of each from.
     pub fn list(&self) -> Json {
         let mut list: Vec<(&String, &Held)> = self.held.iter().filter(|(_, h)| !h.declared.is_empty()).collect();
         list.sort_by(|a, b| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()).then_with(|| a.0.cmp(b.0)));
@@ -539,7 +424,6 @@ impl Book {
     }
 }
 
-/// A plugin's manifest, from its snapshot (what the engine checked).
 pub fn manifest_in(snapshot: &Path) -> Option<Json> {
     let text = std::fs::read_to_string(snapshot.join("zeron-plugin.json")).ok()?;
     serde_json::from_str(&text).ok()
@@ -573,7 +457,6 @@ mod tests {
         dir
     }
 
-    /// `book` following `list` (`(id, name, hash, manifest)`).
     fn sync(book: &mut Book, list: &[(&str, &str, &str, Json)]) -> Changed {
         let on: Vec<On> = list.iter().map(|(i, n, h, _)| On { id: i.to_string(), name: n.to_string(), hash: h.to_string(), builtin: false }).collect();
         book.sync(&on, |id| list.iter().find(|(i, ..)| *i == id).map(|(.., m)| m.clone()))
@@ -587,7 +470,6 @@ mod tests {
         assert_eq!(d[1].json["style"], "segmented");
         assert_eq!(d[3].json["unit"], "seconds");
         assert_eq!(d[5].default, json!(""), "a folder starts with none");
-        // A default that doesn't fit falls back to the kind's own.
         let m = json!({ "settings": [{ "id": "n", "kind": "number", "min": 5, "default": "six" }, { "id": "c", "kind": "choice", "options": [{ "value": "a" }], "default": "z" }] });
         let d = declared("x", &m, false);
         assert_eq!((d[0].default.clone(), d[1].default.clone()), (json!(5.0), json!("a")));
@@ -605,7 +487,6 @@ mod tests {
         assert_eq!(fit(&d[4], &json!("shift+k")), None, "a shortcut holds Control, Option or Command");
         assert_eq!(fit(&d[4], &json!("")), Some(json!("")), "or is none");
         assert_eq!(fit(&d[5], &json!("relative/path")), None);
-        // A folder is absolute as this platform reads it.
         let pictures = if cfg!(windows) { r"C:\Users\me\Pictures" } else { "/Users/me/Pictures" };
         assert_eq!(fit(&d[5], &json!(pictures)), Some(json!(pictures)));
         if cfg!(windows) {
@@ -622,12 +503,10 @@ mod tests {
         assert!(changed.list && changed.values == ["demo"]);
         assert_eq!(book.list().as_array().unwrap().len(), 1);
         book.set("demo", "greeting", &json!("Hi")).unwrap();
-        // Turned off: its page goes; what you set stays.
         let changed = sync(&mut book, &[]);
         assert!(changed.list);
         assert_eq!(book.list(), json!([]));
         assert!(book.set("demo", "greeting", &json!("x")).is_err(), "one that's off isn't set");
-        // Back on: as you left it.
         sync(&mut book, &[("demo", "Demo", "h1", manifest())]);
         assert_eq!(book.values("demo")["greeting"], "Hi");
         let _ = std::fs::remove_dir_all(dir);
@@ -642,12 +521,10 @@ mod tests {
         assert!(book.set("demo", "tone", &json!("loud")).is_err());
         let kept: Json = serde_json::from_str(&std::fs::read_to_string(dir.join("demo.settings.json")).unwrap()).unwrap();
         assert_eq!(kept, json!({ "tone": "dry" }), "defaults aren't written down");
-        // A new run.
         let mut again = Book::new(Some(dir.clone()));
         assert_eq!(again.values_from("demo", Some(&manifest()))["tone"], "dry");
         sync(&mut again, &[("demo", "Demo", "h1", manifest())]);
         assert_eq!(again.values("demo")["tone"], "dry");
-        // Back to its default: nothing kept, the file gone.
         again.set("demo", "tone", &Json::Null).unwrap();
         assert_eq!(again.values("demo")["tone"], "warm");
         assert!(!dir.join("demo.settings.json").exists());
@@ -667,7 +544,6 @@ mod tests {
         assert_eq!(changed.values, ["demo"]);
         let v = book.values("demo");
         assert_eq!((v["greeting"].as_str(), v["tone"].as_str()), (Some("Howdy"), Some("dry")), "the new default, what you set kept");
-        // An option dropped: what you'd chosen goes back to the default.
         m["settings"][1]["options"] = json!([{ "value": "warm" }]);
         sync(&mut book, &[("demo", "Demo", "h3", m)]);
         assert_eq!(book.values("demo")["tone"], "warm");
@@ -722,7 +598,6 @@ mod tests {
         assert_eq!(d[0].json, json!({ "id": "wallpaper", "kind": "wallpaper", "section": "Wallpaper" }), "no words of the plugin's");
         assert_eq!(values(&d, &Map::new()).keys().collect::<Vec<_>>(), ["scene"], "it has no value of the plugin's");
         assert!(status(&d[0], &json!({ "badge": "On" })).is_err());
-        // Not replacing the background: left out.
         m["ui"] = json!({ "change": [] });
         assert_eq!(declared("p", &m, true).iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["scene"]);
     }
@@ -740,7 +615,6 @@ mod tests {
         assert_eq!(ids, ["screen-recording", "accessibility"], "an unknown permission is left out");
         assert_eq!(d[0].json, json!({ "id": "screen-recording", "kind": "permission", "permission": "screen-recording", "section": "Permissions" }), "no words of the plugin's");
         assert!(values(&d, &Map::new()).is_empty(), "a permission row has no value");
-        // Built-in comes from the engine's flag, as the book is told it.
         let mut book = Book::new(None);
         let on = |builtin| [On { id: "p".into(), name: "P".into(), hash: format!("{builtin}"), builtin }];
         book.sync(&on(false), |_| Some(m.clone()));
@@ -756,19 +630,16 @@ mod tests {
         assert!(book.set_status("demo", "keys", &json!({ "badge": "Ready", "tone": "success" })).unwrap());
         assert!(!book.set_status("demo", "keys", &json!({ "badge": "Ready", "tone": "success" })).unwrap(), "the same again changes nothing");
         assert_eq!(book.list()[0]["status"]["keys"], json!({ "badge": "Ready", "tone": "success" }));
-        // Plain: one line, cut short; a tone that isn't one is refused.
         book.set_status("demo", "keys", &json!({ "badge": "Set up\nnow please, it's broken", "tone": "warning", "text": "Choose\tanother <b>key</b>" })).unwrap();
         assert_eq!(book.list()[0]["status"]["keys"], json!({ "badge": "Set up now please, it's", "tone": "warning", "text": "Choose another <b>key</b>" }));
         assert!(book.set_status("demo", "keys", &json!({ "badge": "x", "tone": "blink" })).is_err());
         assert!(book.set_status("demo", "nope", &json!({ "badge": "x" })).is_err());
-        // Cleared by null, or by nothing to say.
         book.set_status("demo", "keys", &Json::Null).unwrap();
         assert!(book.list()[0]["status"].as_object().unwrap().is_empty());
         book.set_status("demo", "tone", &json!({ "badge": "Beta" })).unwrap();
         assert_eq!(book.list()[0]["status"]["tone"]["tone"], "neutral");
         book.set_status("demo", "tone", &json!({ "badge": "", "text": "  " })).unwrap();
         assert!(book.list()[0]["status"].get("tone").is_none());
-        // Off: gone. On again: none until it says so again.
         book.set_status("demo", "keys", &json!({ "badge": "Ready", "tone": "success" })).unwrap();
         sync(&mut book, &[]);
         assert!(book.set_status("demo", "keys", &json!({ "badge": "Ready" })).is_err(), "one that's off reports nothing");
@@ -776,9 +647,6 @@ mod tests {
         assert!(book.list()[0]["status"].as_object().unwrap().is_empty());
     }
 
-    /// Appshots' page today (ui/screens/settings/appshots.luau), written as
-    /// a manifest's settings (not wired in): every row declarable, as one of
-    /// Zeron's own plugins.
     #[test]
     fn appshots_page_is_declarable() {
         let m: Json = serde_json::from_str(r#"{"settings_description": "Set up once, one permission at a time. Screen Recording captures the window; Accessibility optionally adds off-screen application text.", "settings": [{"id": "enabled", "kind": "switch", "section": "Capture", "label": "Capture Appshots", "description": "Captures are staged for review and never sent automatically.", "default": false}, {"id": "sound", "kind": "switch", "section": "Capture", "label": "Capture sound", "description": "Play a sound when an Appshot is ready.", "default": true}, {"id": "shortcut", "kind": "shortcut", "section": "Capture", "label": "Global shortcut", "description": "The shortcut works while another application has focus.", "default": "ctrl+alt+space"}, {"id": "destination", "kind": "choice", "style": "select", "section": "Capture", "label": "Destination", "default": "automatic", "options": [{"value": "automatic", "label": "Automatic", "description": "Use the open session, or the new-session composer when no session is open."}, {"value": "last", "label": "Last session", "description": "Use the open session, or return to the last session used for an Appshot."}, {"value": "new", "label": "New session", "description": "Stage captures in a new-session composer, keeping existing drafts intact."}]}, {"kind": "permission", "permission": "screen-recording", "section": "Permissions"}, {"kind": "permission", "permission": "accessibility", "section": "Permissions"}]}"#).unwrap();
@@ -790,7 +658,6 @@ mod tests {
         book.sync(&[On { id: "appshots".into(), name: "Appshots".into(), hash: "h".into(), builtin: true }], |_| Some(m.clone()));
         let v = book.values("appshots");
         assert_eq!((v["enabled"].clone(), v["sound"].clone(), v["shortcut"].clone(), v["destination"].clone()), (json!(false), json!(true), json!("ctrl+alt+space"), json!("automatic")));
-        // The shortcut's registration, as Appshots would report it.
         assert!(book.set_status("appshots", "shortcut", &json!({ "badge": "Set up", "tone": "warning", "text": "This shortcut is unavailable. Choose a different key combination." })).unwrap());
         assert!(book.set_status("appshots", "screen-recording", &json!({ "badge": "Ready" })).is_err(), "a permission's status is Zeron's");
     }
@@ -805,7 +672,6 @@ mod tests {
         assert_eq!(page_description(&m).map(|d| d.chars().count()), Some(MAX_PAGE_DESCRIPTION));
         m["settings_description"] = json!(" \n ");
         assert_eq!(page_description(&m), None);
-        // Published with the page, and followed as an update changes it.
         let mut book = Book::new(None);
         m["settings_description"] = json!("Greets you.");
         sync(&mut book, &[("demo", "Demo", "h1", m.clone())]);

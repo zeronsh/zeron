@@ -38,12 +38,6 @@ import sh.zeron.android.core.CloudStore
 import sh.zeron.android.design.ZIcon
 import sh.zeron.android.design.ZIcons
 
-/**
- * New Cloud Project (iOS `CloudRepoPickerViewController`): the GitHub
- * repositories Cloud reaches. Picking one makes it a project that lives on
- * Cloud alone — every session in it runs on its own Cloud machine, cloning
- * the repository.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun CloudRepoPickerScreen(model: AppModel, onBack: () -> Unit, onCreated: (projectId: String) -> Unit) {
@@ -55,7 +49,6 @@ fun CloudRepoPickerScreen(model: AppModel, onBack: () -> Unit, onCreated: (proje
     var creating by remember { mutableStateOf<String?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var connecting by remember { mutableStateOf(false) }
-    // The repository read is in flight (`cloud.repos` stays null on failure).
     var loading by remember { mutableStateOf(true) }
     var attempt by remember { mutableIntStateOf(0) }
     LaunchedEffect(attempt) {
@@ -123,7 +116,7 @@ fun CloudRepoPickerScreen(model: AppModel, onBack: () -> Unit, onCreated: (proje
                         trailing = {
                             if (busy) {
                                 LoadingIndicator(Modifier.size(28.dp))
-                            } else if (repo.pushedAtMs > 946_684_800_000L) { // a real push time (the demo sends only sort keys)
+                            } else if (repo.pushedAtMs > 946_684_800_000L) {
                                 Text(CloudStore.shortDate(repo.pushedAtMs), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.outline)
                             }
                         },
@@ -140,7 +133,6 @@ fun CloudRepoPickerScreen(model: AppModel, onBack: () -> Unit, onCreated: (proje
                     modifier = Modifier.padding(horizontal = 28.dp, vertical = 24.dp),
                 )
             }
-            // Still reading, or the read failed: say which, never a blank page.
             cloud.repos == null && loading -> loadingItem()
             cloud.repos == null -> item("failed") {
                 EmptyRepos(
@@ -182,7 +174,6 @@ fun CloudRepoPickerScreen(model: AppModel, onBack: () -> Unit, onCreated: (proje
     }
 }
 
-/** A centred empty state: a tile, a title over a muted line, and its one way forward. */
 @Composable
 private fun EmptyRepos(title: String, body: String, icon: Int, action: @Composable () -> Unit) {
     Column(

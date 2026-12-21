@@ -1,26 +1,8 @@
--- Find in a Markdown text, by its words as drawn (not its source): a
--- block's text parts in the order ds/markdown draws them, and where a query
--- falls in each. The chat's find counts with these (screens/chat/find), and
--- ds/markdown marks with them, so a match's number is the same on both
--- sides: the `k`th in its top-level block, counting through the block's
--- paragraphs (a heading's, a list's items', a quote's, a table's cells
--- column by column, a code block's lines) in that order.
---
--- A query never spans two parts (a paragraph and the next), and case is
--- ignored.
-
--- (By its path: a test reads this module directly.)
 local Source = require("./math_source")
 local prepare = Source.prepare
 
 local M = {}
 
--- Pictures that follow one another (blocks of their own, nothing between:
--- ui.markdown makes one of each picture on a line of its own) as one
--- block, `{ t = "pics", list = { … } }`, drawn together on a tray. The same
--- pictures give the very same table each time (kept by the first one's
--- table), so a reply being written doesn't build its pictures again with
--- every word.
 local trays: { [any]: { block: any, list: { any } } } = setmetatable({}, { __mode = "k" }) :: any
 
 local function same(a: { any }, b: { any }): boolean
@@ -65,7 +47,6 @@ local function together(list: { MarkdownBlock }): { MarkdownBlock }
 end
 M.together = together
 
--- Whether two parsed blocks are the same throughout.
 local function alike(a: any, b: any): boolean
 	if a == b then
 		return true
@@ -86,33 +67,17 @@ local function alike(a: any, b: any): boolean
 	return true
 end
 
--- A text that grows under a key (a reply streaming in), parsed for what's
--- new alone. Its math is read on from where the last read could go on
--- (ds/math_source `feed`). Its settled start (`head`: up to a line after a
--- blank one that nothing later can join, ds/math_source's `cut`) keeps the
--- blocks it was parsed into, and only what follows it (the block being
--- written, about) goes to ui.markdown under the key. (Its math read makes
--- that part's text change in place, not only grow, as a `$x$` closes: so
--- ui.markdown parses again what's past the cut alone, not the whole.) The
--- head's pictures are put together as it grows, a run at its end waiting
--- for what follows.
 type Stream = {
 	scan: Source.Scan,
 	breaks: boolean,
-	-- the pieces of the read the head is made of, and its blocks
 	cut: number,
 	head: { MarkdownBlock },
-	-- a cut tried and found to parse otherwise in two (not tried again)
 	tried: number,
-	-- the head's blocks with pictures together, as far as `grouped`, and the
-	-- pictures at its end
 	together: { MarkdownBlock },
 	carry: { MarkdownBlock },
 	grouped: number,
 }
 local streams: { [string]: Stream } = {}
--- How many of a list's first blocks are the very tables the last parse
--- under its key began with (ds/markdown keeps what it drew of them).
 local settled_of: { [any]: number } = setmetatable({}, { __mode = "k" }) :: any
 local stream_count = 0
 
@@ -122,7 +87,6 @@ local function stream_of(key: string, breaks: boolean): Stream
 		return s
 	end
 	if not s then
-		-- (A text's while it streams; forgotten in a lump now and then.)
 		stream_count += 1
 		if stream_count > 64 then
 			streams, stream_count = {}, 1
@@ -149,10 +113,7 @@ local function streamed(text: string, o: MarkdownOptions): { MarkdownBlock }
 	if over or sc.cut < s.cut then
 		s.cut, s.head, s.tried, s.together, s.carry, s.grouped = 0, {}, 0, {}, {}, 0
 	end
-	-- (What the last parse began with, before the head gains this one's.)
 	local settled = #s.together
-	-- (A find's current block, which a lazy parse parses first, counted from
-	-- the head's end.)
 	local first = (o :: any).first
 	local opts: MarkdownOptions = o
 	if first ~= nil and #s.head > 0 then
@@ -160,9 +121,6 @@ local function streamed(text: string, o: MarkdownOptions): { MarkdownBlock }
 		;(opts :: any).first = if first > #s.head then first - #s.head else nil
 	end
 	local blocks = ui.markdown(Source.since(sc, s.cut), opts)
-	-- Cut further on: what's between the cuts joins the head, if parsed in
-	-- two it's what it is parsed whole (pending ones, a long text landing
-	-- whole and parsed over frames, wait until they're parsed).
 	if sc.cut > s.cut and sc.cut ~= s.tried then
 		local pending = false
 		for _, b in blocks do
@@ -189,12 +147,10 @@ local function streamed(text: string, o: MarkdownOptions): { MarkdownBlock }
 				s.cut = sc.cut
 				blocks = rest
 			else
-				-- (The key's parse goes on from the head's end again.)
 				blocks = ui.markdown(Source.since(sc, s.cut), opts)
 			end
 		end
 	end
-	-- The head's pictures together, the blocks it gained alone.
 	local head, grouped, carry = s.head, s.together, s.carry
 	for j = s.grouped + 1, #head do
 		local b = head[j]
@@ -227,17 +183,10 @@ local function streamed(text: string, o: MarkdownOptions): { MarkdownBlock }
 	return out
 end
 
--- How many of `list`'s first blocks (a parse under a key) are the very
--- tables the last parse under that key began with: 0 when unknown.
 function M.settled(list: { MarkdownBlock }): number
 	return settled_of[list] or 0
 end
 
--- A text's top-level blocks, as ds/markdown draws them (it parses with
--- this): its math read first (ds/math_source), pictures together one block.
--- `opts`: ui.markdown's (`breaks`: a line break is a break, as a prompt's
--- are; `key`: a text that grows, parsed for what's new alone), or `breaks`
--- alone.
 function M.parse(text: string, opts: (boolean | MarkdownOptions)?): { MarkdownBlock }
 	local o: MarkdownOptions = if type(opts) == "table" then opts else { breaks = opts == true }
 	if o.key then
@@ -246,8 +195,6 @@ function M.parse(text: string, opts: (boolean | MarkdownOptions)?): { MarkdownBl
 	return together(ui.markdown(prepare(text), o))
 end
 
--- Where `q` (lower case, not empty) falls in `text`: each match's first and
--- last byte, from the start, not overlapping.
 function M.occurrences(text: string, q: string): { { number } }
 	local out: { { number } } = {}
 	if q == "" then
@@ -266,10 +213,6 @@ function M.occurrences(text: string, q: string): { { number } }
 	return out
 end
 
--- A paragraph's words: its runs' text, joined. A picture among them (a run
--- `{ x = alt, img = src }`) is drawn as a picture or as a link, never as
--- words to find: it counts as one byte no query holds (NUL), so ds/markdown
--- marks the same matches whichever it draws, and none spans it.
 M.PICTURE = "\0"
 function M.words(runs: { MarkdownRun }): string
 	local out: { string } = {}
@@ -279,9 +222,6 @@ function M.words(runs: { MarkdownRun }): string
 	return table.concat(out)
 end
 
--- A block's parts, in the order they're drawn. (Display math draws a
--- formula, not its source, and a picture its picture: neither has words to
--- find.)
 function M.parts(b: MarkdownBlock, out: { string }?): { string }
 	local list = out or {}
 	if b.t == "p" or b.t == "h" then
@@ -301,7 +241,6 @@ function M.parts(b: MarkdownBlock, out: { string }?): { string }
 			M.parts(child, list)
 		end
 	elseif b.t == "table" then
-		-- (Row by row, as ds/markdown builds them.)
 		for _, head in b.head do
 			table.insert(list, M.words(head))
 		end
@@ -314,7 +253,6 @@ function M.parts(b: MarkdownBlock, out: { string }?): { string }
 	return list
 end
 
--- How many times `q` (lower case) falls in a block.
 function M.count(b: MarkdownBlock, q: string): number
 	local n = 0
 	for _, part in M.parts(b) do

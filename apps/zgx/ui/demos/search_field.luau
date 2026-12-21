@@ -1,5 +1,3 @@
--- Search field.
-
 local SearchField = require("@ds/search_field")
 local kit = require("@demos/kit")
 

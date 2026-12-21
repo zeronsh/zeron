@@ -1,23 +1,13 @@
 import CoreText
 import UIKit
 
-/// A display list plus everything expensive to derive from it (CTLines),
-/// built once per (row, version, width) — safely off the main thread.
-/// Lines take their color from the context, so theme switches only repaint.
 final class RowModel: @unchecked Sendable {
     let display: RowDisplay
     let lines: [CTLine?]
-    /// Runs/boxes grouped by scroller (index 0 = the row canvas itself).
     let runsByLayer: [[Int]]
     let boxesByLayer: [[Int]]
-    /// Math glyphs per layer.
     let glyphsByLayer: [[Int]]
-    /// The math fonts those glyphs name, by table index — resolved here, off
-    /// the main thread (a face's first use copies its ~1–2 MB out of the
-    /// core), so drawing only reads loaded fonts.
     private let mathFonts: [UInt8: CTFont]
-    /// Overflow fades per layer, each with the runs it masks. Those runs are
-    /// painted through the fade instead of in the plain pass.
     let fadesByLayer: [[(fade: Int, runs: [Int])]]
     private let fadedRun: Set<Int>
 
@@ -76,7 +66,6 @@ final class RowModel: @unchecked Sendable {
         self.fadedRun = faded
     }
 
-    /// Alpha ramp used to erase text across a fade (clear → opaque).
     private static let ramp = CGGradient(colorSpace: CGColorSpaceCreateDeviceGray(), colorComponents: [0, 0, 0, 1], locations: [0, 1], count: 2)!
     private static let rampBottom = CGGradient(colorSpace: CGColorSpaceCreateDeviceGray(), colorComponents: [0, 0, 0, 0.92], locations: [0, 1], count: 2)!
 
@@ -97,8 +86,6 @@ final class RowModel: @unchecked Sendable {
         }
     }
 
-    /// One math glyph, its origin on (`x`, `y`); flipped like a run, and
-    /// scaled from the face's reference size to the glyph's.
     private func drawGlyph(_ i: Int, in ctx: CGContext) {
         let g = display.glyphs[i]
         guard let font = mathFonts[g.font] else { return }
@@ -109,16 +96,12 @@ final class RowModel: @unchecked Sendable {
         ctx.setFillColor(Palette.color(g.color).cgColor)
         ctx.translateBy(x: CGFloat(g.x), y: CGFloat(g.y))
         ctx.scaleBy(x: scale, y: -scale)
-        // Text matrix and position aren't graphics state: a prior CTLineDraw
-        // leaves the position at its line's end, which would shift the glyph.
         ctx.textMatrix = .identity
         ctx.textPosition = .zero
         CTFontDrawGlyphs(font, &glyph, &origin, 1, ctx)
         ctx.restoreGState()
     }
 
-    /// Canvas-layer runs whose line box sits inside `rect`, in one color
-    /// (the shimmer highlight re-draws the title this way).
     func drawRuns(in rect: CGRect, color: UIColor, ctx: CGContext, traits: UITraitCollection) {
         traits.performAsCurrent {
             ctx.textMatrix = .identity
@@ -140,9 +123,6 @@ final class RowModel: @unchecked Sendable {
         }
     }
 
-    /// Runs under a fade: painted into a transparency layer, clipped at a
-    /// trailing fade's end, then erased along the ramp — the text itself
-    /// fades, whatever the background.
     private func drawFades(layer: Int, in ctx: CGContext, hairline: CGFloat) {
         for (fi, runs) in fadesByLayer[layer] where !runs.isEmpty {
             let f = display.fades[fi]
@@ -173,9 +153,6 @@ final class RowModel: @unchecked Sendable {
         }
     }
 
-    /// Paint one layer (0 = row canvas, n = scroller n-1) in its coordinates.
-    /// Which runs to paint: `veilFrom` splits a streaming row into settled
-    /// text (start < veilFrom) and freshly appended text (the fading overlay).
     enum Pass {
         case all
         case settled(veilFrom: UInt32)
@@ -184,8 +161,6 @@ final class RowModel: @unchecked Sendable {
 
     func draw(layer: Int, in ctx: CGContext, traits: UITraitCollection, hairline: CGFloat, pass: Pass = .all) {
         traits.performAsCurrent {
-            // A formula's fills (rules, decorations) veil with its glyphs;
-            // every other box is settled chrome.
             for i in boxesByLayer[layer] {
                 let b = display.boxes[i]
                 switch pass {
@@ -214,7 +189,6 @@ final class RowModel: @unchecked Sendable {
             for i in runsByLayer[layer] {
                 guard let line = lines[i], !fadedRun.contains(i) else { continue }
                 let run = display.runs[i]
-                // Split a run straddling the veil boundary at the glyph edge.
                 var clip: CGRect?
                 switch pass {
                 case .all:
@@ -239,7 +213,6 @@ final class RowModel: @unchecked Sendable {
                 defer { if clip != nil { ctx.restoreGState() } }
                 drawRun(i, line, in: ctx, hairline: hairline)
             }
-            // A formula is one placeholder in the text: it veils whole.
             for i in glyphsByLayer[layer] {
                 let start = display.glyphs[i].start
                 switch pass {
@@ -254,7 +227,6 @@ final class RowModel: @unchecked Sendable {
     }
 }
 
-/// style id → CTFont for one transcript (ids are per layout view).
 final class StyleFonts: @unchecked Sendable {
     struct Entry {
         let font: CTFont

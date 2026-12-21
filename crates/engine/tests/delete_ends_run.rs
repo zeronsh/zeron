@@ -1,15 +1,3 @@
-//! Deleting a chat ends its live run, and the agent's process with it
-//! (2026-11-11, beta.6 staging: a deleted Claude Code chat's `claude --print`
-//! and its MCP servers, ≈550 MB, stayed warm under the engine until the
-//! 30-minute idle reaper). Whatever removes the row — Delete here, a delete
-//! on another device that syncs in, a deleted project's sweep — and whether
-//! the run is mid-turn, parked, or held by background work, the process
-//! exits at once. Archiving keeps the run: an archived chat is still one.
-//!
-//! The harness here spawns a real child process per `run()` and kills it when
-//! the run's interrupt token fires, as the real drivers tear their child
-//! down.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,13 +18,10 @@ const CHAT: &str = "chat-delete-ends-run";
 
 #[derive(Default)]
 struct Ledger {
-    /// Each live agent process's pid and turn control, by its first prompt.
     pids: Mutex<std::collections::HashMap<String, u32>>,
     turns: Mutex<std::collections::HashMap<String, TurnControl>>,
 }
 
-/// One real child process per `run()`. A prompt containing `hold` stays in
-/// flight until the run is torn down; any other prompt completes at once.
 struct ChildHarness {
     ledger: Arc<Ledger>,
 }
@@ -191,10 +176,14 @@ fn request(prompt: &str) -> RunRequest {
         auto_approve: false,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -203,7 +192,6 @@ fn status(core: &EngineCore, chat: &str) -> Option<SessionStatus> {
 }
 
 fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
@@ -218,7 +206,6 @@ async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     }
 }
 
-/// Start `chat`'s run and return its child's pid once `ready` holds.
 async fn start_in(rig: &Rig, chat: &str, prompt: &str, ready: SessionStatus) -> u32 {
     rig.core
         .sessions
@@ -263,7 +250,6 @@ async fn assert_ended(rig: &Rig, pid: u32) {
     assert_ended_in(rig, CHAT, pid).await;
 }
 
-/// The run's last words (and its status) never bring a deleted chat back.
 async fn assert_stays_deleted(rig: &Rig, chat: &str) {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(rig.core.workspace.chat(chat).unwrap().is_none(), "{chat}'s row came back");
@@ -295,15 +281,12 @@ async fn deleting_a_chat_mid_turn_ends_its_agent_process() {
 async fn deleting_a_chat_whose_agent_holds_background_work_ends_it() {
     let rig = rig();
     let pid = start(&rig, "do the thing", SessionStatus::Idle).await;
-    // The idle reaper would wait on this work; a delete does not.
     let turn = rig.ledger.turns.lock().unwrap()["do the thing"].clone();
     turn.set_background(1);
     delete_chat(&rig).await;
     assert_ended(&rig, pid).await;
 }
 
-/// A row removed without this engine's Delete RPC — a delete made on another
-/// device syncing in, a deleted project's orphan sweep — ends the run too.
 #[tokio::test]
 async fn a_chat_row_removed_by_sync_ends_its_agent_process() {
     let rig = rig();
@@ -313,9 +296,6 @@ async fn a_chat_row_removed_by_sync_ends_its_agent_process() {
     assert_stays_deleted(&rig, CHAT).await;
 }
 
-/// A row removed by sync leaves the chat's doc open here, a message queued
-/// behind the turn with it: ending the run must not send that message as a
-/// new one.
 #[tokio::test]
 async fn a_message_queued_behind_a_deleted_chats_turn_starts_no_run() {
     let rig = rig();
@@ -352,9 +332,6 @@ async fn archiving_a_chat_keeps_its_run() {
     assert!(rig.core.sessions.has_run(CHAT));
 }
 
-/// A deleted chat's children on this computer go with it, and theirs in
-/// turn: the apps show a child under its parent, so one left behind could
-/// not be reached, yet would keep its doc and its warm agent.
 #[tokio::test]
 async fn deleting_a_parent_deletes_its_local_children_and_ends_their_runs() {
     let rig = rig();

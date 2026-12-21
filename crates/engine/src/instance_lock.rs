@@ -1,13 +1,3 @@
-//! Single-instance lock — an exclusive OS lock on `{data_dir}/engine.lock`
-//! held for the engine's lifetime. Two engines sharing one data dir would race the
-//! SQLite snapshots DB and the append-only run journals (WAL + `busy_timeout` guard
-//! individual statements, not whole-file ownership), so the second instance must
-//! fail fast with a clear error instead of corrupting state.
-//!
-//! The lock is taken in `EngineCore::assemble_with_identity` BEFORE any store is opened
-//! and before the IPC port binds, which also closes the race where a headed app's
-//! TCP probe sees no daemon during another instance's startup window.
-
 use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::io::Write;
@@ -15,8 +5,6 @@ use std::path::Path;
 
 use crate::EngineError;
 
-/// Held lock on the data dir. Dropping it (engine shutdown / process exit)
-/// releases the advisory lock; a crash releases it too (kernel-owned).
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: File,
@@ -26,9 +14,6 @@ pub struct InstanceLock {
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         use std::os::unix::io::AsRawFd;
-        // A child between fork and exec can still own a duplicate descriptor.
-        // Release the shared open-file-description lock explicitly instead of
-        // waiting for every inherited descriptor to close.
         loop {
             let rc = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
             if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
@@ -39,9 +24,6 @@ impl Drop for InstanceLock {
 }
 
 impl InstanceLock {
-    /// Acquire the exclusive lock, non-blocking. Errors with a descriptive
-    /// message (including the holder's pid when readable) if another engine
-    /// already owns this data dir.
     pub fn acquire(data_dir: &Path) -> Result<Self, EngineError> {
         let path = data_dir.join("engine.lock");
         let file = OpenOptions::new()
@@ -54,13 +36,7 @@ impl InstanceLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            // Bounded EWOULDBLOCK retries: a fork→exec window in ANY process
-            // that inherited the previous holder's fd (git scans, harness
-            // spawns — fds are duplicated between fork and CLOEXEC-at-exec)
-            // keeps the flock alive for a few milliseconds after release. A
-            // real second engine holds it forever; transient artifacts clear
-            // well within the budget.
-            let mut retries = 40u32; // × 25ms = 1s budget
+            let mut retries = 40u32;
             loop {
                 let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
                 if rc == 0 {
@@ -68,7 +44,7 @@ impl InstanceLock {
                 }
                 let errno = std::io::Error::last_os_error();
                 match errno.raw_os_error() {
-                    Some(libc::EINTR) => continue, // signal-interrupted: retry
+                    Some(libc::EINTR) => continue,
                     Some(libc::EWOULDBLOCK) if retries > 0 => {
                         retries -= 1;
                         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -83,8 +59,6 @@ impl InstanceLock {
                             if holder.is_empty() { "unknown" } else { holder },
                         )));
                     }
-                    // Anything else (ENOLCK, filesystem without flock, …) is an
-                    // environment problem, not a second engine — surface it as-is.
                     _ => return Err(EngineError::Io(errno)),
                 }
             }
@@ -102,7 +76,6 @@ impl InstanceLock {
             }
         }
 
-        // Best-effort pid stamp for the contention error message above.
         #[cfg(unix)]
         {
             let mut file = &file;
@@ -112,20 +85,11 @@ impl InstanceLock {
         }
         #[cfg(windows)]
         {
-            // Windows locks the complete byte range, so another handle cannot read the
-            // locked file. Keep diagnostics in an unlocked sidecar; its contents are
-            // considered only after the OS lock probe reports contention.
             let _ = std::fs::write(windows_pid_path(data_dir), std::process::id().to_string());
         }
         Ok(Self { _file: file })
     }
 
-    /// Best-effort liveness probe: the pid stamped by the engine currently holding
-    /// this data dir's lock, `None` when no engine is running (or the platform
-    /// cannot test a lock without taking it). Used by `zeron status` and the
-    /// login/logout guards; a single non-blocking try — no retry budget — so a
-    /// starting engine's transient fork-window artifacts read as "running", which
-    /// is the safe direction for those callers.
     pub fn holder(data_dir: &Path) -> Option<String> {
         let path = data_dir.join("engine.lock");
         #[cfg(unix)]
@@ -140,8 +104,6 @@ impl InstanceLock {
                 .ok()?;
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc == 0 {
-                // We took it: nothing is running. Closing the fd releases it, but
-                // unlock explicitly so the window is as small as possible.
                 unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
                 return None;
             }
@@ -211,8 +173,6 @@ mod tests {
     fn drop_releases_lock_while_a_duplicate_descriptor_remains_open() {
         let dir = tempfile::tempdir().unwrap();
         let lock = InstanceLock::acquire(dir.path()).expect("acquire");
-        // dup shares the same open file description as a descriptor inherited
-        // across fork, without needing to fork the multithreaded test process.
         let inherited = lock._file.try_clone().expect("duplicate descriptor");
         drop(lock);
         assert_eq!(InstanceLock::holder(dir.path()), None);
@@ -232,7 +192,6 @@ mod tests {
             InstanceLock::holder(dir.path()).as_deref(),
             Some(std::process::id().to_string().as_str()),
         );
-        // The probe must not have stolen the lock from the holder.
         InstanceLock::acquire(dir.path()).expect_err("still held after probe");
         drop(lock);
         assert_eq!(InstanceLock::holder(dir.path()), None, "released");

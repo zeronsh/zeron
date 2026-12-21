@@ -1,6 +1,3 @@
--- The top bar's update button (screens/shell/updates): only with something to
--- say, three marks at most, and its list by device with what each row can do.
-
 local function row(device: string, name: string, harness: string, action: string?, connected: boolean?): any
 	return {
 		id = `{device}:{harness}`,
@@ -46,7 +43,6 @@ test("the button wears three marks at most and says how many", function()
 	expect(app:has("#updates-mark-4")).to_be(false)
 end)
 
--- A node's box, from the tree's first line: `@n … x,y WxH`.
 local function box(app: any, target: string): { x: number, w: number }
 	local x, w = app:tree(target):match("^%s*@%d+[^\n]- ([%-%d.]+),[%-%d.]+ ([%d.]+)x[%d.]+")
 	return { x = tonumber(x) :: number, w = tonumber(w) :: number }
@@ -84,7 +80,6 @@ test("the list goes by device, and offers what each row can do", function()
 	expect(app:has('"metal"')).to_be(true)
 	expect(app:has('role:button "Update · Claude Code"')).to_be(true)
 	expect(app:has('role:button "View steps · Codex"')).to_be(true)
-	-- A device out of reach says so, and its action waits.
 	expect(app:has('"Offline"')).to_be(true)
 end)
 
@@ -133,18 +128,15 @@ test("Update all says what it will do first, and what it can't reach", function(
 	app:frames(10)
 	app:click("#updates-all")
 	app:frames(20)
-	-- A dialog: what goes, and what can't, and why.
 	expect(app:has("#updates-review")).to_be(true)
 	expect(app:has('"Update all?"')).to_be(true)
 	expect(app:has('"2 updates across 2 devices"')).to_be(true)
 	expect(app:has('"Not included"')).to_be(true)
 	expect(app:has('"away · Offline"')).to_be(true)
 	expect(app:has('"Agents wait for what\'s running to finish"')).to_be(true)
-	-- Nothing happens until it's said yes to.
 	app:click('role:button "Cancel"')
 	app:wait('"never shown, only waited past"', { timeout_ms = 200 })
 	app:frames(10)
-	-- (A closed dialog's content is kept, hidden.)
 	expect(not app:has("#updates-review") or string.find(app:tree("#updates-review"), " hidden", 1, true) ~= nil).to_be(true)
 end)
 
@@ -215,7 +207,6 @@ test("the list scrolls under the head, which stays and takes its own presses", f
 	app:frames(20)
 	expect(y_of("#updates-all")).to_be(head)
 	expect(y_of('role:button "Update · Agent 1"') < first).to_be(true)
-	-- Nothing's pressed through the head.
 	expect(app:has('role:button "Update · Agent 12"')).to_be(true)
 end)
 
@@ -237,18 +228,15 @@ test("skipping a row hides it until a newer version, and Undo brings it back", f
 	expect(app:has("#update-row-here:agent-1")).to_be(false)
 	expect(app:has("#update-row-here:agent-2")).to_be(true)
 	expect(app:tree("#updates-button")).to_contain("1 update")
-	-- Undo.
 	app:click('role:button "Undo"')
 	app:frames(10)
 	expect(app:tree("#updates-button")).to_contain("2 updates")
-	-- (Pressing Undo was a press outside the panel.)
 	if not app:has("#update-row-here:agent-1") or string.find(app:tree("#update-row-here:agent-1"), " hidden", 1, true) then
 		app:click("#updates-button")
 		app:frames(10)
 	end
 	app:click("#update-skip-here:agent-1")
 	app:frames(10)
-	-- The same version again stays skipped; a newer one shows.
 	local newer = some(2)
 	app:set_state("updates", { rows = newer })
 	app:frames(10)
@@ -291,7 +279,6 @@ test("a long line fades at its end, beside Skip and its action", function()
 	app:frames(10)
 	expect(app:has("#update-skip-here:muse")).to_be(true)
 	expect(app:has("#update-action-here:muse")).to_be(true)
-	-- At its own width, past the row's room: faded, not cut to an ellipsis.
 	local width = string.match(app:tree("#update-row-here:muse"), 'text "verification.-" %-?%d+,%-?%d+ (%d+)x')
 	expect((tonumber(width) or 0) > 340).to_be(true)
 end)
@@ -317,7 +304,6 @@ test("Skip sits before a row's action, and actions keep the row's end", function
 	local _, grok_end = span("#update-action-here:grok")
 	expect(muse_end).to_be(action_end)
 	expect(grok_end).to_be(action_end)
-	-- Nothing to skip mid-update.
 	expect(app:has("#update-skip-here:grok")).to_be(false)
 end)
 
@@ -325,7 +311,6 @@ test("no title: Update all alone over the list, and with nothing to run together
 	local app = open({ row("here", "Codex", "codex", "update"), row("here", "Grok", "grok", "update") })
 	app:click("#updates-button")
 	app:frames(10)
-	-- (Its name's there for what reads it aloud, not as words on show.)
 	expect(string.find(app:tree(), 'text "Updates"', 1, true)).to_be(nil)
 	expect(app:has("#updates-all")).to_be(true)
 	local function top(sel: string): number
@@ -363,7 +348,6 @@ test("the panel is as tall as its rows, up to its most", function()
 	local most = height()
 	expect(most > three).to_be(true)
 	expect(most).to_be(242)
-	-- And back.
 	app:set_state("updates", { rows = list(1) })
 	app:frames(20)
 	expect(height()).to_be(one)

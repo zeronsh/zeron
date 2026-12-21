@@ -28,16 +28,6 @@ import uniffi.zeron_core.OrbPreset
 import uniffi.zeron_core.OrbRenderer
 import uniffi.zeron_core.VoiceOrb
 
-/**
- * The desktop voice orb (`zeron-orb`), iOS `OrbView` for Compose: the core
- * runs the same geometry, clock, audio response and 300 ms state crossfades
- * as the GPUI widget, and this canvas only paints the frames — lines, then
- * disks back to front, in monochrome ink on a transparent canvas.
- *
- * Redraws at 30 fps (the desktop rate) while the screen is started; stopped,
- * its clock stops too, so motion resumes where it left off. Animator duration
- * scale 0 (Remove animations) shows the desktop's static frame.
- */
 @Composable
 fun VoiceOrbView(
     orb: VoiceOrb,
@@ -49,7 +39,6 @@ fun VoiceOrbView(
     val renderer = remember(preset) { OrbRenderer(preset, orb) }
     val shown = remember(renderer) { ShownOrb(orb) }
     DisposableEffect(renderer) { onDispose { renderer.close() } }
-    // Normalized 0…1 peaks: they quicken the motion, like the desktop orb.
     SideEffect { renderer.setAudioLevels(microphone, speaker) }
 
     val reducedMotion = rememberReducedMotion()
@@ -63,7 +52,6 @@ fun VoiceOrbView(
             renderer.setOrb(orb)
         }
         if (!running) {
-            // Stop the clock now, so the hidden time never plays back as a jump.
             frame = renderer.nextFrame(false, reducedMotion)
             return@LaunchedEffect
         }
@@ -82,7 +70,6 @@ fun VoiceOrbView(
     Canvas(modifier.clearAndSetSemantics {}) {
         val f = frame ?: return@Canvas
         if (f.size <= 0f) return@Canvas
-        // The preset's artwork, scaled uniformly to fit and centered.
         val s = minOf(size.width, size.height) / f.size
         translate((size.width - f.size * s) / 2f, (size.height - f.size * s) / 2f) {
             scale(s, s, pivot = Offset.Zero) {
@@ -111,14 +98,12 @@ fun VoiceOrbView(
 
 private class ShownOrb(var orb: VoiceOrb)
 
-/** Ink `white` on paper; dark appearances mirror it (desktop `ink_color`). */
 private fun ink(white: Float, alpha: Float, dark: Boolean): Color {
     val w = white.coerceIn(0f, 1f)
     val g = if (dark) 1f - w else w
     return Color(g, g, g, alpha.coerceIn(0f, 1f))
 }
 
-/** "Remove animations" (animator duration scale 0): the static frame. */
 @Composable
 internal fun rememberReducedMotion(): Boolean {
     val context = LocalContext.current

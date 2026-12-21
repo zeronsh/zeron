@@ -1,12 +1,8 @@
-//! Typography: bundled faces, the transcript's type scale, and the resolved
-//! `StyleId`s layout uses. Numbers drive layout; colors are paint.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use zeron_text::{FaceId, FontBook, FontMetrics, StyleId, StyleOptions};
 
-/// Faces the platform registers (same bytes it hands CoreText/Skia).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
 pub enum FaceRole {
     Sans,
@@ -57,7 +53,6 @@ impl FaceRole {
         }
     }
 
-    /// Nearest registered substitute when a face is missing.
     fn fallbacks(self) -> &'static [FaceRole] {
         use FaceRole::*;
         match self {
@@ -72,7 +67,6 @@ impl FaceRole {
     }
 }
 
-/// Inverse of `FaceRole::of` (for harnesses that name a face directly).
 pub(crate) fn decompose(face: FaceRole) -> (Family, Weight, bool) {
     use FaceRole::*;
     match face {
@@ -91,7 +85,6 @@ pub(crate) fn decompose(face: FaceRole) -> (Family, Weight, bool) {
     }
 }
 
-/// Transcript rhythm in points at text scale 1.0.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TypeScale {
     pub body: (f32, f32),
@@ -109,7 +102,6 @@ pub(crate) const TYPE: TypeScale = TypeScale {
     small: (13.5, 19.0),
 };
 
-/// One resolved style: its id plus the metrics layout needs for baselines.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Resolved {
     pub id: StyleId,
@@ -122,11 +114,9 @@ pub(crate) struct StyleKey {
     pub family: Family,
     pub weight: Weight,
     pub italic: bool,
-    /// Size in 1/100 pt (post-scale) so keys hash exactly.
     pub centi: u32,
 }
 
-/// A style the platform must be able to draw: `id` → (face, size).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct StyleDesc {
     pub id: u16,
@@ -135,14 +125,11 @@ pub struct StyleDesc {
     pub ligatures: bool,
 }
 
-/// Faces + interned styles. Owned by the layout thread; the platform gets a
-/// copy of the style table whenever it grows.
 pub(crate) struct Typography {
     pub book: FontBook,
     faces: HashMap<FaceRole, FaceId>,
     styles: HashMap<StyleKey, Resolved>,
     table: Vec<StyleDesc>,
-    /// Shared with the fallback measurer bridge (id → font description).
     registry: Arc<Mutex<HashMap<u16, StyleDesc>>>,
     pub scale: f32,
 }
@@ -183,7 +170,6 @@ impl Typography {
             .find_map(|r| self.faces.get(&r).map(|id| (r, *id)))
     }
 
-    /// Resolve (and intern) a style at `size` points before text scale.
     pub fn style(&mut self, family: Family, weight: Weight, italic: bool, size: f32) -> Resolved {
         let size = (size * self.scale * 100.0).round() / 100.0;
         let key = StyleKey {
@@ -198,7 +184,6 @@ impl Typography {
         let (role, face) = self
             .face(FaceRole::of(family, weight, italic))
             .expect("the Sans face is registered before layout");
-        // Code keeps ligatures off: `->`/`!=` must read as typed.
         let ligatures = family == Family::Sans;
         let id = self.book.add_style(
             face,
@@ -234,14 +219,11 @@ impl Typography {
         &self.table
     }
 
-    /// Line-box scale for a size given at scale 1.0.
     pub fn px(&self, v: f32) -> f32 {
         v * self.scale
     }
 }
 
-/// Baseline offset inside a line box of height `lh` for a style (CSS
-/// half-leading: the ascent+descent box is centered in the line box).
 pub(crate) fn baseline(lh: f32, style: Resolved) -> f32 {
     (lh - (style.ascent + style.descent)) / 2.0 + style.ascent
 }

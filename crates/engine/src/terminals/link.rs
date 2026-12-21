@@ -1,7 +1,3 @@
-//! Direct terminal links: the protocol and both ends live in
-//! `zeron-term-link` (the phone speaks it too); this is the host's
-//! `terminal/{id}` stream service over this engine's PTYs.
-
 pub use zeron_term_link::link::*;
 
 use super::Terminals;
@@ -28,11 +24,6 @@ impl HostTerminals for Terminals {
     }
 }
 
-/// The host's `terminal/{id}` stream service. Only another of the user's own
-/// devices may attach: a Cloud machine runs agent code, and a link it opens
-/// back over a connection this device made to it must not reach a shell
-/// here. (Opening this device's terminals FROM a Cloud machine was never a
-/// thing any viewer does; Cloud terminals are reached the other way round.)
 pub struct Service {
     terminals: Terminals,
 }
@@ -43,7 +34,6 @@ impl Service {
     }
 }
 
-/// Whether `peer` may attach to this device's terminals.
 fn peer_allowed(peer: Option<&str>) -> bool {
     peer.is_some_and(|peer| !zeron_proto::is_cloud_device(peer, ""))
 }
@@ -138,7 +128,6 @@ mod tests {
             .unwrap();
         until(&mut link, &mut seen, |s| text(s).contains("33 101")).await;
 
-        // A second link resuming after what we saw replays nothing old.
         let last = seen
             .iter()
             .map(|e| match e {
@@ -174,8 +163,6 @@ mod tests {
         terminals.close(&session.id).unwrap();
     }
 
-    /// Frames must stay intact while output floods one way and keys stream
-    /// the other: every select branch races the half-read frames.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn heavy_output_and_typing_never_desynchronize_the_stream() {
         let dir = tempfile::tempdir().unwrap();
@@ -183,7 +170,6 @@ mod tests {
         let session = terminals
             .open_with_shell(dir.path().to_str().unwrap(), 80, 24, Some("/bin/sh"))
             .unwrap();
-        // A small pipe forces partial reads of every large frame.
         let (viewer, host) = tokio::io::duplex(4 * 1024);
         tokio::spawn(serve(terminals.clone(), session.id.clone(), host));
         let mut link = attach(viewer, 0, "viewer").await.unwrap();
@@ -197,7 +183,6 @@ mod tests {
         let typer = {
             let outgoing = link.outgoing.clone();
             tokio::spawn(async move {
-                // Keys the shell will see after the flood (harmless spaces).
                 for seq in 2..400u64 {
                     if outgoing
                         .send(Outgoing::Input {

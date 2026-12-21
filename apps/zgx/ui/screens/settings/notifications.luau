@@ -1,9 +1,4 @@
--- Settings → Notifications: the shipping app's (crates/ui
--- settings/notifications.rs). Desktop banners are the engine's to post (it
--- keeps posting them with the window closed), so their switches are its
--- file's (`notifications.get`/`.set`, src/settings.rs); the session chimes
--- are this app's (prefs.luau, played by chimes.luau). Each sub-setting
--- stays put while its parent is off, dimmed and out of reach.
+-- Settings → Notifications: the shipping app's (crates/ui settings/notifications.rs).
 
 local host = require("@app/screens/settings/host")
 local ds = require("@ds")
@@ -27,12 +22,9 @@ search.index(M.ID, ui.t("settings.notifications.title"), ui.t("settings.notifica
 	{ key = "sound_attention", title = ui.t("settings.notifications.sound_attention.label"), section = ui.t("settings.notifications.sounds_section"), terms = ui.t("settings.notifications.sound_attention.terms") },
 })
 
--- The banners' switches, as the engine's file has them (on, unread).
 local desktop = ui.state("settings_banners", true)
 local background_only = ui.state("settings_banners_background", true)
 local agent_updates = ui.state("settings_banners_updates", true)
--- Whether they couldn't be read (the switches then hold still, as they'd
--- say what isn't so).
 local unread = ui.state("settings_banners_unread", false)
 
 local function load()
@@ -48,13 +40,11 @@ local function load()
 	end)
 end
 
--- A flip, written to the engine's file; back as it was if it can't be.
 local function banner_switch(label: Label, value: State<boolean>, field: string): Node
 	return ds.Switch {
 		value = value,
 		label = label,
 		on_change = function(on: boolean)
-			-- (Unread, the file isn't written over with a guess.)
 			if unread:peek() then
 				value:set(not on)
 				return
@@ -67,8 +57,6 @@ local function banner_switch(label: Label, value: State<boolean>, field: string)
 	}
 end
 
--- A row that hangs off another: dimmed and out of reach while `parent` is
--- off.
 local function under(parent: State<boolean>, key: string, props: any): Node
 	return search.anchor(
 		key,

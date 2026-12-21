@@ -1,7 +1,3 @@
-//! Tiny dependency-free PNG encoder for demo images (stored deflate blocks —
-//! big files, zero code). Produces a soft diagonal gradient with a few
-//! "card" rectangles so screenshots show something recognizable.
-
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in bytes {
@@ -49,7 +45,6 @@ fn zlib_stored(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// An RGB PNG, `width × height`, tinted by `seed`.
 pub(crate) fn gradient(width: u32, height: u32, seed: u32) -> Vec<u8> {
     let tint = [(92u8, 124u8, 250u8), (236, 72, 153), (16, 185, 129)][seed as usize % 3];
     let mut raw = Vec::with_capacity(((width * 3 + 1) * height) as usize);

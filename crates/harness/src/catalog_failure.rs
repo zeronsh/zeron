@@ -1,4 +1,3 @@
-//! Stable failure codes for model discovery without changing the model RPC shape.
 use crate::HarnessError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +36,7 @@ impl CatalogFailure {
         match error {
             HarnessError::Discovery(error) => return error.code,
             HarnessError::NotInstalled(_) => return CatalogFailureCode::MissingExecutable,
+            HarnessError::NotSignedIn(_) => return CatalogFailureCode::AuthRequired,
             HarnessError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return CatalogFailureCode::MissingExecutable;
             }
@@ -46,9 +46,12 @@ impl CatalogFailure {
             _ => {}
         }
         let text = error.to_string().to_ascii_lowercase();
-        if text.contains("enoent")
-            || text.contains("harness binary not found")
-            || text.contains("no such file or directory")
+        let runtime_fs_enoent =
+            text.contains("enoent: no such file or directory,") && !text.contains("spawn ");
+        if !runtime_fs_enoent
+            && (text.contains("enoent")
+                || text.contains("harness binary not found")
+                || text.contains("no such file or directory"))
         {
             return CatalogFailureCode::MissingExecutable;
         }
@@ -58,6 +61,8 @@ impl CatalogFailure {
         if auth_status
             || [
                 "not logged in",
+                "not signed in",
+                "isn't signed in",
                 "authentication",
                 "unauthenticated",
                 "not authenticated",
@@ -103,12 +108,19 @@ mod tests {
     fn discovery_errors_have_conservative_stable_codes() {
         for (message, expected) in [
             ("not logged in", CatalogFailureCode::AuthRequired),
+            ("Antigravity isn't signed in", CatalogFailureCode::AuthRequired),
+            ("not signed in", CatalogFailureCode::AuthRequired),
+            ("session/new failed (code -32000): internal", CatalogFailureCode::Failed),
             ("Authentication failed", CatalogFailureCode::AuthRequired),
             ("unauthenticated", CatalogFailureCode::AuthRequired),
             ("invalid API key", CatalogFailureCode::AuthRequired),
             ("HTTP 401", CatalogFailureCode::AuthRequired),
             ("status: 403", CatalogFailureCode::AuthRequired),
             ("spawn ENOENT", CatalogFailureCode::MissingExecutable),
+            (
+                "claude exited unexpectedly (exit code 1): Error: ENOENT: no such file or directory, open '/tmp/plugin.json'",
+                CatalogFailureCode::Failed,
+            ),
             ("operation timed out", CatalogFailureCode::Timeout),
             ("model v401 not found", CatalogFailureCode::Failed),
             ("rate limit 429", CatalogFailureCode::Failed),
@@ -119,6 +131,10 @@ mod tests {
                 "{message}"
             );
         }
+        assert_eq!(
+            CatalogFailure::classify(&HarnessError::NotSignedIn("Antigravity".into())),
+            CatalogFailureCode::AuthRequired
+        );
         assert_eq!(
             CatalogFailure::classify(&HarnessError::NotInstalled("cli".into())),
             CatalogFailureCode::MissingExecutable

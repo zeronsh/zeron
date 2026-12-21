@@ -1,11 +1,13 @@
--- One progress and one complete geometry per frame. The editor stays
--- compact until a whole line fits above the controls, then takes its final
--- expanded width in one step. It never wraps through interpolated insets.
 local Layout = require("@ds/composer_layout")
 local M = {}
 
 local function mix(a: number, b: number, p: number): number
 	return a + (b - a) * p
+end
+
+local function smoothstep(a: number, b: number, x: number): number
+	local t = math.clamp((x - a) / (b - a), 0, 1)
+	return t * t * (3 - 2 * t)
 end
 
 function M.frame(from: Layout.Geometry, to: Layout.Geometry, progress: number): Layout.Geometry
@@ -16,14 +18,43 @@ function M.frame(from: Layout.Geometry, to: Layout.Geometry, progress: number): 
 	local g = table.clone(to)
 	g.height = mix(from.height, to.height, p)
 	g.header_height = mix(from.header_height, to.header_height, p)
+	local top = mix(from.text.top, to.text.top, p)
+	local from_bottom = from.height - Layout.BORDER * 2 - from.text.top - from.text.height
+	local to_bottom = to.height - Layout.BORDER * 2 - to.text.top - to.text.height
+	local bottom = mix(from_bottom, to_bottom, p)
+	local available = math.max(0, g.height - Layout.BORDER * 2 - top - bottom)
+
+	local expanding_x = to.expanded and from.text.left > to.text.left + 0.01
+	local contracting_x = not to.expanded and from.text.left < to.text.left - 0.01
+	local left: number
+	local right: number
+	local control_x_p: number
+	if expanding_x then
+		local p2 = p * p
+		local px = p2 * p2
+		left = mix(from.text.left, to.text.left, px)
+		right = mix(from.text.right, to.text.right, p)
+		control_x_p = smoothstep(0.72, 1, p)
+	elseif contracting_x then
+		local inv = 1 - p
+		local qx = 1 - inv * inv
+		left = mix(from.text.left, to.text.left, qx)
+		right = mix(from.text.right, to.text.right, qx)
+		control_x_p = smoothstep(0, 0.35, p)
+	else
+		left = mix(from.text.left, to.text.left, p)
+		right = mix(from.text.right, to.text.right, p)
+		control_x_p = p
+	end
+
 	g.controls = {
 		leading = {
-			left = mix(from.controls.leading.left, to.controls.leading.left, p),
+			left = mix(from.controls.leading.left, to.controls.leading.left, control_x_p),
 			bottom = mix(from.controls.leading.bottom, to.controls.leading.bottom, p),
 			height = to.controls.leading.height,
 		},
 		trailing = {
-			right = mix(from.controls.trailing.right, to.controls.trailing.right, p),
+			right = mix(from.controls.trailing.right, to.controls.trailing.right, control_x_p),
 			bottom = mix(from.controls.trailing.bottom, to.controls.trailing.bottom, p),
 			height = to.controls.trailing.height,
 		},
@@ -33,29 +64,14 @@ function M.frame(from: Layout.Geometry, to: Layout.Geometry, progress: number): 
 			bottom = mix(from.controls.voice.bottom, to.controls.voice.bottom, p),
 		},
 	}
-	-- Animate the vertical envelope continuously, deriving the viewport
-	-- from the current container and reserved space. Switching width must
-	-- not also jump the text vertically or leave it over the buttons.
-	local top = mix(from.text.top, to.text.top, p)
-	local from_bottom = from.height - Layout.BORDER * 2 - from.text.top - from.text.height
-	local to_bottom = to.height - Layout.BORDER * 2 - to.text.top - to.text.height
-	local bottom = mix(from_bottom, to_bottom, p)
-	local available = math.max(0, g.height - Layout.BORDER * 2 - top - bottom)
+
 	local controls = math.max(g.controls.leading.bottom + g.controls.leading.height,
 		g.controls.trailing.bottom + g.controls.trailing.height)
 	local expand = to.expanded and bottom >= controls - 0.001
 		and available >= math.min(to.line_height, to.text.height) - 0.001
-	local left = if expand then to.text.left else to.compact_text.left
-	local right = if expand then to.text.right else to.compact_text.right
-	if not expand then
-		-- Keep compact text and controls beside each other, including themes
-		-- with deeply inset expanded controls. Their vertical anchors move.
-		g.controls.leading.left = to.compact_inset
-		g.controls.trailing.right = to.compact_inset
-	end
 	g.text = {
 		left = left, right = right,
-		width = math.max(0, to.width - Layout.BORDER * 2 - left - right),
+		width = if p == 0 then from.text.width else to.text.width,
 		top = top, height = available,
 	}
 	g.expanded = expand
@@ -63,8 +79,6 @@ function M.frame(from: Layout.Geometry, to: Layout.Geometry, progress: number): 
 	return g
 end
 
--- Changes in natural content height at the viewport cap, or in hysteresis
--- metadata, don't change the destination and must not restart a run.
 local function same_shape(a: Layout.Geometry, b: Layout.Geometry): boolean
 	if a.height ~= b.height or a.mode ~= b.mode or a.expanded ~= b.expanded
 		or a.header_height ~= b.header_height then
@@ -87,6 +101,87 @@ end
 
 function M.same_destination(a: Layout.Geometry, b: Layout.Geometry): boolean
 	return a.width == b.width and a.text.width == b.text.width and same_shape(a, b)
+end
+
+function M.editor_height(shown: Layout.Geometry, dest: Layout.Geometry, pending: Layout.Sample?, live_width: number?): number
+	local h = math.max(shown.text.height, dest.text.height)
+	local capped = dest.natural_height > dest.height + 0.01
+	local expanded_need = dest.text.height
+	local opening_to_expanded = not shown.expanded and dest.expanded
+	local width = if live_width and live_width > 0 then live_width else dest.width
+	local compact_w = if width > 0
+		then math.max(0, width - Layout.BORDER * 2 - shown.compact_text.left - shown.compact_text.right)
+		else shown.text.width
+
+	if pending then
+		local pending_h = math.min(Layout.TEXT_MAX_VIEWPORT, math.max(pending.wrapped_height, pending.line_height))
+		if pending.wrapped_height > Layout.TEXT_MAX_VIEWPORT + 0.01 then
+			capped = true
+		end
+		if not shown.expanded and not dest.expanded and (
+			(compact_w > 0 and pending.unwrapped_width > compact_w)
+			or pending.wrapped_height > pending.line_height + 0.01
+		) then
+			opening_to_expanded = true
+			expanded_need = math.max(expanded_need, Layout.TEXT_MIN_VIEWPORT, pending_h)
+		else
+			expanded_need = math.max(expanded_need, pending_h)
+		end
+		h = math.max(h, expanded_need)
+	end
+
+	if opening_to_expanded and not capped and compact_w > 0 then
+		local expanded_w = Layout.measurement(width).width
+		if expanded_w > compact_w then
+			local lh = math.max(1, if pending then pending.line_height else dest.line_height)
+			local compact_fit = math.ceil(expanded_need * (expanded_w / compact_w) / lh) * lh + lh * 2
+			h = math.max(h, compact_fit)
+		end
+	end
+
+	return h
+end
+
+function M.editor_width(shown: Layout.Geometry, dest: Layout.Geometry, live_width: number?): number?
+	if math.abs(shown.text.left - dest.text.left) <= 0.01
+		and math.abs(shown.text.right - dest.text.right) <= 0.01 then
+		return nil
+	end
+	local width = if live_width and live_width > 0 then live_width else dest.width
+	if width > 0 then
+		return math.max(0, width - Layout.BORDER * 2 - dest.text.left - dest.text.right)
+	end
+	if dest.text.width > 0 then
+		return dest.text.width
+	end
+	return nil
+end
+
+function M.clip_height(shown: Layout.Geometry, dest: Layout.Geometry): number
+	if not shown.expanded and dest.expanded then
+		local inner_h = shown.height - Layout.BORDER * 2
+		local leading_right = shown.controls.leading.left + shown.controls.leading.height
+		if shown.text.left >= leading_right - 0.01 then
+			local two_lines = math.min(dest.text.height, shown.line_height * 2)
+			local room = math.min(two_lines, math.max(0, inner_h - shown.text.top))
+			return math.max(shown.text.height, room)
+		end
+		local leading_top = inner_h - shown.controls.leading.bottom - shown.controls.leading.height
+		local above_leading = math.max(0, leading_top - shown.text.top)
+		return math.min(shown.text.height, above_leading)
+	end
+	return shown.text.height
+end
+
+local function is_single_line_growth(shown: Layout.Geometry, next: Layout.Geometry): boolean
+	if not shown.expanded or not next.expanded then
+		return false
+	end
+	if shown.header_height ~= next.header_height then
+		return false
+	end
+	local delta = next.text.height - shown.text.height
+	return delta > 0 and delta <= math.max(1, next.line_height) * 1.5 + 0.01
 end
 
 function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, settlement: ReadOnlyState<{ revision: number, status: string }>?)
@@ -156,8 +251,7 @@ function M.use(target: ReadOnlyState<Layout.Geometry>, snap: State<number>?, set
 			return
 		end
 		local shown = frame:peek()
-		-- Layout already applies width; an otherwise unchanged frame needs no run.
-		if same_shape(shown, next) then
+		if same_shape(shown, next) or is_single_line_growth(shown, next) then
 			settle(next)
 			return
 		end

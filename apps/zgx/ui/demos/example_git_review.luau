@@ -1,15 +1,3 @@
--- The git journey, third page: the review. The pull request as its
--- reviewers see it, in the app's own three tabs (pull_request_detail.rs:
--- Summary, Code, Activity). Summary is where to act: what it is, its checks
--- folded to a line, the verdicts so far, and the one place to approve, ask
--- for changes, or just comment. Code is the change itself: its files and
--- the diff of the one chosen, with a thread on a line and a + on any
--- other to start one. Activity is what happened, in order: the commits as
--- one event, each comment, the checks, each verdict. Then the checks
--- running, a check that failed, changes asked for, and the request
--- approved; each at the window's width and a side pane's. The pieces are
--- in git_parts.luau.
-
 local ds = require("@ds")
 local Markdown = require("@ds/markdown")
 local git = require("@demos/git_parts")
@@ -21,19 +9,11 @@ local tab = ui.state("ex_gr_tab", "summary")
 local draft = ui.state("ex_gr_draft", "")
 local review = ui.state("ex_gr_review", "")
 local resolved = ui.state("ex_gr_resolved", false)
--- The Code tab: the file chosen for the diff (the window's width), the
--- files open in place and the folders folded (a pane's), the filter, the
--- line a comment is being written on, its words, and the comments made
--- (by file and line).
 local chosen = ui.state("ex_gr_chosen", "ui/ds/badge.luau")
 local open = ui.state("ex_gr_open", { ["ui/ds/badge.luau"] = true } :: { [string]: boolean })
 local folded = ui.state("ex_gr_folded", {} :: { [string]: boolean })
 local filter = ui.state("ex_gr_filter", "")
 local list_offset = ui.state("ex_gr_list_scroll", 0)
--- Where the diff's pane is scrolled to, and the pane's frame as an element
--- (kept from its `on_resize`: that handle reports a live `y`, a ref's
--- doesn't): a comment opening under a line brings itself into view
--- through them.
 local pane_offset = ui.state("ex_gr_code_scroll", 0)
 local pane_frame: any = nil
 local composing = ui.state("ex_gr_composing", "")
@@ -67,7 +47,6 @@ local function checks_for(state: string): { git.Check }
 	}
 end
 
--- The failing check's log, open in the block when something failed.
 local FAILED_LOG = {
 	"FAIL badge renders a pull request's state (ui/ds/badge.test.luau:88)",
 	"  expected ink $zeron.pr.open, got $zeron.tone.neutral.ink",
@@ -94,7 +73,6 @@ return {
 	title = "Review",
 	about = "The git journey, 3 of 4: the pull request as its reviewers see it, in the app's three tabs. Summary to act (checks folded to a line, verdicts, the review box), Code to read the change and comment on a line, Activity for what happened in order. Then the checks running, one that failed, changes asked for, and the request approved; at the window's width and a side pane's.",
 	demo = function()
-		-- The verdicts so far, over the review box: what each reviewer said.
 		local function verdicts(state: string): Node?
 			if state == "changes" then
 				return ds.Settings.Group {
@@ -129,8 +107,6 @@ return {
 			end
 			return nil
 		end
-		-- The review box: a note, then the verdict it goes with. Narrow, the
-		-- three ways stack, the way on first.
 		local function review_box(state: string, narrow: boolean): Node
 			if state == "approved" then
 				return ds.Callout {
@@ -152,10 +128,6 @@ return {
 					else ui.row { w_full = true, justify = "end", gap = "$space.2", comment, changes, approve },
 			}
 		end
-		-- Summary: what it is and where it stands, and the way to say so. A
-		-- failure is said once, by the checks block, which then comes first:
-		-- it is what a reviewer needs before the description, and opening it
-		-- shows the failing check and its log without a scroll.
 		local function summary(state: string, checks: { git.Check }, narrow: boolean): Node
 			local failed = state == "failed"
 			local block = git.checks_block { list = checks, open = git.checks_open, log = if failed then git.log(FAILED_LOG) else nil }
@@ -171,11 +143,6 @@ return {
 				ds.Settings.Section { title = "Review", verdicts(state), review_box(state, narrow) },
 			}
 		end
-		-- What stands under a line of a file, top to bottom: the thread
-		-- already there, one made here, and the comment being written. Each
-		-- is the design system's band, built with the diff's gutter as its
-		-- inset, joined to the block above it. A comment is keyed by file and
-		-- line ("ui/ds/badge.luau|n45").
 		local function blocks_under(state: string, path: string, key: string): { git.Block }?
 			local out: { git.Block } = {}
 			local at = `{path}|{key}`
@@ -220,28 +187,18 @@ return {
 			end
 			return if #out > 0 then out else nil
 		end
-		-- Code: the changed files as one list (four, or a thousand), in their
-		-- folders, with a filter and what there is over it. At the window's
-		-- width the diff of the file chosen stands beside the list in a pane
-		-- of its own, with the thread on its line 42 and a + on any line to
-		-- start one; at a pane's width a file opens its diff in place under
-		-- its row, threads and all, and the list is the one scroll surface.
 		local function code(state: string, narrow: boolean): Node
 			local files = Changes.files(git.many:peek())
 			local by_path: { [string]: Changes.File } = {}
 			for _, f in files do
 				by_path[f.path] = f
 			end
-			-- The chosen file is one of these; the first, if not.
 			if not by_path[chosen:peek()] and files[1] then
 				ui.after(0, function()
 					chosen:set(files[1].path)
 				end)
 			end
 			if narrow then
-				-- The files in their card (what there is and the filter as its
-				-- head), each opening its diff in place; a comment opening under
-				-- a line brings itself into the list's frame.
 				local list_frame: any = nil
 				return Changes.panel {
 					files = files,
@@ -285,8 +242,6 @@ return {
 					},
 				})
 			end
-			-- Another file, another diff; a comment opened or made under a
-			-- line, a block in place under it.
 			local diff = ui.presence(function(): string
 				return chosen:get()
 			end, function(_: string): Node
@@ -310,8 +265,6 @@ return {
 					diff,
 				},
 			}
-			-- The list's card and the diff's start on one line, their heads of
-			-- one height, so their first rows share a line.
 			local panel = Changes.panel {
 				files = files,
 				filter = filter,
@@ -341,8 +294,6 @@ return {
 			local review_state = if state == "changes" then "changes" elseif state == "approved" then "approved" else "pending"
 			local checks_state = if state == "running" then "running" elseif state == "failed" then "failing" else "passing"
 			local events = git.events { checks = checks, verdicts = verdicts_for(state) }
-			-- The Code tab is built in place at the window's height; the
-			-- other two come and go under the tabs.
 			local content: Node = if fixed
 				then code(state, narrow)
 				else ui.presence(tab_now, function(t: string): Node

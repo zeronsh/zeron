@@ -1,18 +1,8 @@
-//! Tool permissions under a run's [`AccessMode`]. Full access answers every
-//! `session/request_permission` with the agent's preferred allow option, as
-//! ACP runs always have. Any other mode goes by the request's
-//! `toolCall.kind`: looking around (read, search, think) is always allowed,
-//! file changes (edit, delete, move) are allowed under auto-accept edits,
-//! and the rest — commands, fetches, an unknown or missing kind — is asked
-//! of the person. Yes allows once, no rejects once, and a permission no one
-//! can be asked about (setup, a control call) is refused.
 use serde_json::{Value, json};
 use zeron_proto::{AccessMode, ToolCall, UserInputQuestion};
 
 use crate::approval::{self, Action};
 
-/// What a permission asks for, from its tool call's `kind`; `None` for
-/// looking around, which no mode asks about.
 fn action(params: &Value) -> Option<Action> {
     match params["toolCall"]["kind"].as_str() {
         Some("read" | "search" | "think") => None,
@@ -21,15 +11,13 @@ fn action(params: &Value) -> Option<Action> {
     }
 }
 
-/// Whether `access` lets the permission in `params` through unasked.
 pub(super) fn allowed_without_asking(access: AccessMode, params: &Value) -> bool {
+    if access == AccessMode::Auto {
+        return false;
+    }
     action(params).is_none_or(|action| approval::allowed_without_asking(access, action))
 }
 
-/// The answer to a permission: yes selects `allow_once` — never
-/// `allow_always`, which would stop the agent asking — and no `reject_once`
-/// (else `reject_always`). Without such an option the request is
-/// `cancelled`, never answered with another one.
 pub(super) fn outcome(options: &[Value], allow: bool) -> Value {
     let kinds: &[&str] = if allow {
         &["allow_once"]
@@ -46,9 +34,35 @@ pub(super) fn outcome(options: &[Value], allow: bool) -> Value {
     }
 }
 
-/// What a permission asks the person: the command or the files when the
-/// tool call carries them, else the tool's title.
+pub(super) const REVIEW_NOTE: &str = " Auto review flagged this: ";
+
+const REVIEW_REASON_MAX: usize = 300;
+
+fn review_reason(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped = match flat.char_indices().nth(REVIEW_REASON_MAX) {
+        Some((at, _)) => format!("{}…", flat[..at].trim_end()),
+        None => flat,
+    };
+    capped.trim_end_matches(['.', '!', '?']).to_owned()
+}
+
 pub(super) fn question(agent: &str, params: &Value) -> UserInputQuestion {
+    let mut question = base_question(agent, params);
+    let reason = review_reason(
+        params["_meta"]["autoReview"]["explanation"]
+            .as_str()
+            .unwrap_or_default(),
+    );
+    if !reason.is_empty() {
+        let asked = question.question.trim_end_matches(" Allow it?");
+        question.question = format!("{asked}{REVIEW_NOTE}{reason}. Allow it?");
+        question.note = Some(reason);
+    }
+    question
+}
+
+fn base_question(agent: &str, params: &Value) -> UserInputQuestion {
     let tool = &params["toolCall"];
     match super::normalize::typed_call(tool) {
         ToolCall::Exec { command } if !command.is_empty() => approval::command(agent, &command),
@@ -101,9 +115,46 @@ mod tests {
             );
             assert!(allowed_without_asking(FullAccess, &kind(other)), "{other}");
         }
-        // No kind at all asks like a command would.
         let kindless = permission(json!({ "toolCallId": "t" }));
         assert!(!allowed_without_asking(AutoAcceptEdits, &kindless));
+    }
+
+    #[test]
+    fn auto_asks_about_everything_it_receives() {
+        for kind in ["read", "search", "think", "edit", "execute"] {
+            let params = permission(json!({ "toolCallId": "t", "kind": kind }));
+            assert!(!allowed_without_asking(AccessMode::Auto, &params), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_reviewers_reason_joins_the_question() {
+        let mut params =
+            permission(json!({ "kind": "execute", "rawInput": { "command": "git push" } }));
+        let plain = question("Grok", &params).question;
+        assert_eq!(plain, "Grok wants to run `git push`. Allow it?");
+        params["_meta"] = json!({ "autoReview": { "outcome": "blocked", "explanation": "Force-push is not allowed to auto-run." } });
+        assert_eq!(
+            question("Grok", &params).question,
+            "Grok wants to run `git push`. Auto review flagged this: Force-push is not allowed to auto-run. Allow it?"
+        );
+        params["_meta"]["autoReview"]["explanation"] =
+            json!(format!("Line one.\nLine two?!{}", "x".repeat(400)));
+        let asked = question("Grok", &params).question;
+        let reason = asked
+            .split(REVIEW_NOTE)
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(" Allow it?");
+        assert!(reason.starts_with("Line one. Line two?!xxx"), "{reason}");
+        assert!(reason.ends_with("…."), "{reason}");
+        assert_eq!(reason.chars().count(), REVIEW_REASON_MAX + 2);
+        assert_eq!(
+            question("Grok", &params).note.as_deref(),
+            Some(reason.trim_end_matches('.'))
+        );
+        params["_meta"]["autoReview"]["explanation"] = json!("Blocked!");
+        assert!(question("Grok", &params).question.ends_with("flagged this: Blocked. Allow it?"));
     }
 
     #[test]
@@ -118,13 +169,11 @@ mod tests {
             |options: &[Value], allow| outcome(options, allow)["outcome"]["optionId"].clone();
         assert_eq!(picked(&options, true), "once");
         assert_eq!(picked(&options, false), "no");
-        // Only a lasting allow on offer: a yes must not grant it.
         assert_eq!(
             outcome(&options[..1], true),
             json!({ "outcome": { "outcome": "cancelled" } })
         );
         assert_eq!(picked(&options[..3], false), "never");
-        // Nothing to refuse with: cancelled, not an allow.
         assert_eq!(
             outcome(&options[..2], false),
             json!({ "outcome": { "outcome": "cancelled" } })

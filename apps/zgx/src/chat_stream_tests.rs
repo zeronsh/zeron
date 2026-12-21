@@ -1,5 +1,3 @@
-//! A streaming reply's frames, fed through the view as the engine sends them.
-
 use super::*;
 use zgx_script::testing::TestApp;
 
@@ -30,7 +28,6 @@ fn json_of(state: &Shared) -> Json {
     state.with_untracked(|value| serde_json::from_str(&value.to_json()).unwrap())
 }
 
-/// The reply row's text blocks: (id, its words).
 fn text_blocks(view: &View) -> Vec<(String, String)> {
     let messages = json_of(&view.messages);
     let reply = messages.as_array().unwrap().iter().find(|m| m["id"] == "a").expect("the reply has a row");
@@ -43,9 +40,6 @@ fn text_blocks(view: &View) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A text part the engine wrote empty (an empty text delta folded after a
-/// thought, say) whose words then come as appends: its block shows them as
-/// they come, not only once the reply settles.
 #[test]
 fn a_text_part_that_begins_empty_shows_its_words_while_they_stream() {
     let (_app, view) = open_chat();
@@ -66,7 +60,6 @@ fn a_text_part_that_begins_empty_shows_its_words_while_they_stream() {
     let draft = json_of(&view.draft);
     assert_eq!((draft["part"].as_str(), draft["part_text"].as_str()), (Some("t1"), Some("Hello")));
 
-    // More words are the draft's alone (the row isn't rebuilt per word).
     let before = json_of(&view.messages);
     view.heard_frame(append(" there", 11));
     assert_eq!(json_of(&view.messages), before);

@@ -1,35 +1,3 @@
-//! Changes under the templates folder, from directory change notifications
-//! (Windows): the app waits for one with nothing running meanwhile, as it
-//! does on macOS (file_events.rs, FSEvents). Windows once looked twice a
-//! second instead, and each look's second half (`publish_page`: every script
-//! walked, read and scanned) ran on the UI thread, about 6% of a core at
-//! idle, minimized or not.
-//!
-//! One thread per watched root reads `ReadDirectoryChangesW` over its tree;
-//! an event names the entry, so as on macOS only what's watched counts: a
-//! watched file written, replaced or removed, a watched folder made or
-//! removed, an entry of one made, removed or renamed, or a folder made on
-//! the way to one not made yet. A file written beside them (the app
-//! composing `.live`, a log) wakes nothing.
-//!
-//! Nothing is let go of silently:
-//! - each read is in place before `watch` returns (overlapped I/O, the first
-//!   read issued by `Reader::start`), so a change right after a look is
-//!   heard;
-//! - lost events (the buffer overflowed: no bytes, or `ERROR_NOTIFY_ENUM_DIR`)
-//!   wake the loop, which looks at everything;
-//! - a reader that stops by itself (its root removed, a file system that
-//!   doesn't notify, a dropped share) wakes the loop and is started again at
-//!   the next `watch`, its roots the same or not;
-//! - a root that can't be read, or a reader that stopped, leaves the watch
-//!   `degraded`: the loop then looks on its timer too (`changed_or_every`),
-//!   as it did before there were events.
-//!
-//! A reader owns its directory handle: it's closed by the reader's thread,
-//! after the read is cancelled and done, and the reader's drop waits for that.
-//! A folder behind a junction or symbolic link is read as a root of its own
-//! (a tree read doesn't follow them). A root not made yet is read from the
-//! nearest folder that is, by its own entries.
 use std::{
     collections::HashSet,
     os::windows::fs::MetadataExt,
@@ -58,23 +26,18 @@ use windows_sys::Win32::{
 
 pub struct FileEvents {
     shared: Arc<Shared>,
-    /// One reader per root, and the roots they read.
     readers: Vec<Reader>,
     roots: Vec<(PathBuf, bool)>,
-    /// A root couldn't be read at the last `watch`.
     unread: bool,
     tell: zgx::task::LatestSender<()>,
     changed: zgx::task::LatestReceiver<()>,
 }
 
-/// What the readers match their events against, and whom they tell.
 struct Shared {
     wanted: Mutex<Wanted>,
     tell: zgx::task::LatestSender<()>,
 }
 
-/// The paths a change to which is heard, spelt for comparing (absolute,
-/// `\` separators, lower case: Windows' names don't differ by case).
 #[derive(Default)]
 struct Wanted {
     files: HashSet<String>,
@@ -82,7 +45,6 @@ struct Wanted {
 }
 
 impl FileEvents {
-    /// Nothing watched yet.
     pub fn new() -> Option<Self> {
         let (tell, changed) = zgx::task::latest::<()>();
         Some(Self {
@@ -95,22 +57,15 @@ impl FileEvents {
         })
     }
 
-    /// Watch `files` (written, replaced, removed) and `dirs` (an entry made,
-    /// removed or renamed) from now on, instead of what was watched before.
-    /// The readers start again if the roots they read changed, or one of them
-    /// stopped or couldn't start.
     pub fn watch(&mut self, files: Vec<PathBuf>, dirs: Vec<PathBuf>) {
         let wanted = Wanted {
             files: files.iter().map(|f| key(f)).collect(),
             dirs: dirs.iter().map(|d| key(d)).collect(),
         };
-        // Matched against before a new reader can hear anything.
         *self.shared.wanted.lock().unwrap_or_else(PoisonError::into_inner) = wanted;
         let folders = files.iter().filter_map(|f| f.parent().map(Path::to_path_buf)).chain(dirs);
         let roots = roots(folders.map(|f| reachable(&absolute(&f))).collect());
         if roots != self.roots || self.degraded() {
-            // The new readers' first reads are in place before the old ones
-            // stop: a change between the two is heard by one of them.
             let mut readers = Vec::with_capacity(roots.len());
             let mut unread = false;
             for (root, tree) in &roots {
@@ -125,25 +80,18 @@ impl FileEvents {
         }
     }
 
-    /// Whether something watched may change unheard: a root couldn't be
-    /// read, or a reader stopped. The loop looks on a timer too meanwhile.
     pub fn degraded(&self) -> bool {
         self.unread || self.readers.iter().any(Reader::stopped)
     }
 
-    /// Something to wake `changed` without the kernel (the folder moved).
     pub fn poke(&self) -> zgx::task::LatestSender<()> {
         self.tell.clone()
     }
 
-    /// Wait for a change to what is watched, or a poke; `false` once
-    /// nothing can change any more.
     pub async fn changed(&mut self) -> bool {
         self.changed.recv().await.is_some()
     }
 
-    /// `changed`, or `every` gone by while the watch is `degraded` (what it
-    /// may not hear, looked at as often as before there were events).
     pub async fn changed_or_every(&mut self, every: Duration) -> bool {
         if !self.degraded() {
             return self.changed().await;
@@ -167,20 +115,15 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// `path` as compared: absolute, `\` separators, no trailing one, lower case.
 fn key(path: &Path) -> String {
     let text = absolute(path).to_string_lossy().replace('/', "\\");
     text.strip_prefix(r"\\?\").unwrap_or(&text).trim_end_matches('\\').to_lowercase()
 }
 
-/// Whether `path` is under `root` (and isn't it), by their keys.
 fn under(path: &Path, root: &Path) -> bool {
     key(path).starts_with(&format!("{}\\", key(root)))
 }
 
-/// The folder to read for `folder`: itself and its whole tree if it's there;
-/// else the nearest one that is, for its own entries only (the next folder
-/// on the way made is heard, and the loop reads from there).
 fn reachable(folder: &Path) -> (PathBuf, bool) {
     if folder.is_dir() {
         return (folder.to_path_buf(), true);
@@ -195,14 +138,10 @@ fn reachable(folder: &Path) -> (PathBuf, bool) {
     (folder.to_path_buf(), false)
 }
 
-/// Whether `path` is a junction or a symbolic link (a reparse point a tree
-/// read doesn't follow).
 fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
 }
 
-/// Whether reaching `folder` from `root`, a folder above it, goes through a
-/// link: a tree read of `root` wouldn't hear it.
 fn through_link(root: &Path, folder: &Path) -> bool {
     let root = key(root);
     let mut at = Some(folder);
@@ -218,8 +157,6 @@ fn through_link(root: &Path, folder: &Path) -> bool {
     false
 }
 
-/// The fewest roots that hear `folders`: a tree read holds every folder under
-/// it but those reached through a link, which are roots of their own.
 fn roots(mut folders: Vec<(PathBuf, bool)>) -> Vec<(PathBuf, bool)> {
     folders.sort_by_key(|(f, tree)| (key(f), !tree));
     folders.dedup_by(|b, a| key(&a.0) == key(&b.0));
@@ -234,11 +171,6 @@ fn roots(mut folders: Vec<(PathBuf, bool)>) -> Vec<(PathBuf, bool)> {
 }
 
 impl Wanted {
-    /// Whether `action` on `path` (a full path) is a change to what is
-    /// watched: a watched file's (any action), a watched folder made, removed
-    /// or renamed, an entry of one made, removed or renamed (a file only
-    /// written beside watched ones isn't: the folder doesn't change), or a
-    /// folder made on the way to something watched that isn't there yet.
     fn concerns(&self, path: &Path, action: u32) -> bool {
         let entry = matches!(
             action,
@@ -262,21 +194,14 @@ impl Wanted {
     }
 }
 
-/// A thread reading one root's changes until dropped (or until it can't).
 struct Reader {
-    /// Set to stop the thread (an event handle, kept as its value: a HANDLE
-    /// is not Send).
     stop: usize,
-    /// The thread stopped by itself: its root is unheard.
     stopped: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 const BUFFER: usize = 64 * 1024;
 
-/// One reader's overlapped read: its buffer (u32s, as the records are
-/// DWORD-aligned) and `OVERLAPPED`, boxed so their addresses hold while the
-/// read is pending.
 struct Io {
     handle: HANDLE,
     done: HANDLE,
@@ -284,18 +209,14 @@ struct Io {
     buffer: Vec<u32>,
     overlapped: OVERLAPPED,
 }
-// The thread is its one user once it starts.
 unsafe impl Send for Io {}
 
 impl Io {
-    /// Issue the next read; false if it couldn't be.
     fn issue(&mut self) -> bool {
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_LAST_WRITE
             | FILE_NOTIFY_CHANGE_SIZE;
-        // SAFETY: our event, handle, buffer and OVERLAPPED; the buffer and
-        // OVERLAPPED stay where they are (boxed) until the read is done.
         unsafe {
             ResetEvent(self.done);
             self.overlapped = std::mem::zeroed();
@@ -316,7 +237,6 @@ impl Io {
 
 impl Drop for Io {
     fn drop(&mut self) {
-        // SAFETY: the handles this read owns, closed once, after it's done.
         unsafe {
             CloseHandle(self.handle);
             CloseHandle(self.done);
@@ -325,11 +245,8 @@ impl Drop for Io {
 }
 
 impl Reader {
-    /// A reader of `root` (its tree with `tree`), its first read in place
-    /// when it returns; `None` if it can't be read.
     fn start(root: &Path, tree: bool, shared: &Arc<Shared>) -> Option<Self> {
         let wide: Vec<u16> = root.as_os_str().encode_wide_nul();
-        // SAFETY: a NUL-terminated path; the handle is owned by `Io` below.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -344,12 +261,10 @@ impl Reader {
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
             return None;
         }
-        // SAFETY: two unnamed manual-reset events of ours.
         let (done, stop) = unsafe {
             (CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()), CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()))
         };
         if done.is_null() || stop.is_null() {
-            // SAFETY: what was made above, closed once.
             unsafe {
                 CloseHandle(handle);
                 if !done.is_null() {
@@ -361,11 +276,9 @@ impl Reader {
             }
             return None;
         }
-        // SAFETY: an all-zero OVERLAPPED is its documented initial state.
         let overlapped = unsafe { std::mem::zeroed() };
         let mut io = Box::new(Io { handle, done, tree, buffer: vec![0u32; BUFFER / 4], overlapped });
         if !io.issue() {
-            // SAFETY: the stop event, ours; `io` closes the rest.
             unsafe { CloseHandle(stop) };
             return None;
         }
@@ -378,9 +291,6 @@ impl Reader {
         match spawned {
             Ok(thread) => Some(Self { stop: stop_value, stopped, thread: Some(thread) }),
             Err(_) => {
-                // (The closure, and `io` with it, is dropped: its read is
-                // cancelled by closing its handle.)
-                // SAFETY: the stop event, ours.
                 unsafe { CloseHandle(stop) };
                 None
             }
@@ -392,18 +302,12 @@ impl Reader {
     }
 }
 
-/// The reader's thread: each read's records matched and told, until `stop`
-/// is set or a read fails (then `stopped`, and the loop told).
 fn read(mut io: Box<Io>, stop: HANDLE, root: &Path, shared: &Shared, stopped: &AtomicBool) {
     loop {
         let waits = [io.done, stop];
-        // SAFETY: our two events, alive across the wait.
         let woke = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE) };
         if woke != WAIT_OBJECT_0 {
-            // Stopped (or the wait failed): the read cancelled and let finish
-            // before its buffer goes.
             let mut read = 0u32;
-            // SAFETY: our handle and its pending read's OVERLAPPED.
             unsafe {
                 CancelIoEx(io.handle, &io.overlapped);
                 GetOverlappedResult(io.handle, &io.overlapped, &mut read, 1);
@@ -411,25 +315,19 @@ fn read(mut io: Box<Io>, stop: HANDLE, root: &Path, shared: &Shared, stopped: &A
             return;
         }
         let mut read = 0u32;
-        // SAFETY: the read just signalled done; its OVERLAPPED is ours.
         let ok = unsafe { GetOverlappedResult(io.handle, &io.overlapped, &mut read, 0) } != 0;
         let concerned = if ok {
-            // No bytes: the changes overflowed the buffer. Look at everything.
             read == 0 || {
                 let wanted = shared.wanted.lock().unwrap_or_else(PoisonError::into_inner);
                 records(&io.buffer, read as usize).any(|(rel, action)| wanted.concerns(&root.join(rel), action))
             }
         } else {
-            // SAFETY: reads this thread's last error.
             let error = unsafe { GetLastError() };
             if error != ERROR_NOTIFY_ENUM_DIR {
-                // The root removed, a file system that doesn't notify, a share
-                // gone: unheard from now on. The loop looks, and starts it again.
                 stopped.store(true, Ordering::Release);
                 shared.tell.send(());
                 return;
             }
-            // Too many changes to list: look at everything.
             true
         };
         if concerned {
@@ -445,26 +343,18 @@ fn read(mut io: Box<Io>, stop: HANDLE, root: &Path, shared: &Shared, stopped: &A
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        // SAFETY: the stop event, alive until the thread has seen it.
         unsafe { SetEvent(self.stop as HANDLE) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        // SAFETY: the stop event, closed once, after the thread is done.
         unsafe { CloseHandle(self.stop as HANDLE) };
     }
 }
 
-/// The records in the first `len` bytes of `buffer`: each one's name
-/// (relative to the root) and action. The last record isn't padded to the
-/// struct's size (a one-letter name ends 2 bytes short of it): what's
-/// checked is the fixed fields and the name, read from the bytes.
 fn records(buffer: &[u32], len: usize) -> impl Iterator<Item = (PathBuf, u32)> + '_ {
-    // SAFETY: the buffer's own bytes, as many as it holds.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 4) };
     let bytes = &bytes[..len.min(bytes.len())];
     let field = |at: usize| -> Option<u32> { Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?)) };
-    // NextEntryOffset, Action, FileNameLength, then FileName.
     const NAME: usize = 12;
     let mut at = Some(0usize);
     std::iter::from_fn(move || {
@@ -506,7 +396,6 @@ mod tests {
         }
     }
 
-    /// Whether a change is reported within `limit`.
     fn heard(events: &mut FileEvents, limit: Duration) -> bool {
         let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
@@ -568,8 +457,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The last record of a read isn't padded: a one-letter name is still
-    /// heard.
     #[test]
     fn a_one_letter_name_is_heard() {
         let dir = scratch("letter");
@@ -604,9 +491,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What the app writes itself (`.live`, under the templates folder) and
-    /// files written beside watched ones wake nothing: the idle window stays
-    /// asleep.
     #[test]
     fn what_isn_t_watched_under_a_watched_folder_wakes_nothing() {
         let dir = scratch("unrelated");
@@ -629,8 +513,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The templates folder before it's made, two levels down: each folder
-    /// on the way is heard, and so is the folder itself.
     #[test]
     fn a_folder_not_made_yet_is_heard_once_it_is() {
         let dir = scratch("later");
@@ -644,7 +526,6 @@ mod tests {
         for made in [dir.join("data"), dir.join("data").join("zeron"), templates.clone()] {
             std::fs::create_dir(&made).unwrap();
             assert!(heard(&mut events, SOON), "{} made", made.display());
-            // Watched again (as the loop does), from the folder now there.
             watch(&mut events);
             quiet(&mut events);
         }
@@ -653,9 +534,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A watched folder removed and made again before the loop next watches
-    /// (the roots the same as before): its reader stopped, the loop is told,
-    /// and the next watch starts it again.
     #[test]
     fn a_root_removed_and_made_again_is_read_again() {
         let dir = scratch("again");
@@ -678,8 +556,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A template folder that's a junction to a checkout elsewhere (a tree
-    /// read doesn't follow it): read as a root of its own.
     #[test]
     fn a_folder_reached_through_a_junction_is_heard() {
         let dir = scratch("junction");
@@ -709,8 +585,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Readers replaced by a watch of other folders: the new ones hear, and
-    /// the old ones are gone (dropping them waits for their threads).
     #[test]
     fn a_watch_of_other_folders_replaces_its_readers() {
         let (first, second) = (scratch("first"), scratch("second"));
@@ -727,8 +601,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&second);
     }
 
-    /// A root that can't be read (a drive that isn't there) leaves the watch
-    /// degraded: the loop looks on its timer too.
     #[test]
     fn a_root_that_can_t_be_read_is_degraded() {
         let missing = ('D'..='Z').rev().map(|d| PathBuf::from(format!("{d}:\\"))).find(|p| !p.exists()).expect("a free drive letter");

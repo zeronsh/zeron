@@ -1,20 +1,6 @@
 --!strict
--- The branch graph beside History's rows: which lane each commit is in,
--- and the lines through its row, worked out once for the commits in
--- order (newest first, a parent never before its child: `git log
--- --topo-order`) and drawn a row at a time.
---
--- Lanes are columns, each waiting for the commit it leads to. A commit
--- takes the lane that waits for it (the leftmost, when two do: the others
--- join it), hands that lane to its first parent, and opens a lane for each
--- other parent (or joins one that waits for it already). A lane never
--- moves sideways, so every line through a row is straight, but for those
--- that meet or leave the row's commit. Each lane keeps its colour from
--- where it starts.
 
 export type Line = {
-	-- From lane `a` to lane `b`; `from`/`to` are 0 (the row's top), 0.5
-	-- (its commit's middle) or 1 (its foot).
 	a: number,
 	b: number,
 	from: number,
@@ -26,9 +12,7 @@ export type Row = { col: number, color: number, lines: { Line }, lanes: number }
 
 local M = {}
 
--- The rows for `commits` ({ sha, parents }), and the most lanes any row has.
 function M.layout(commits: { { sha: string, parents: { string } } }): ({ Row }, number)
-	-- (A free lane is `false`, never a hole: `#lanes` stays the count.)
 	local lanes: { string | false } = {}
 	local colors: { number } = {}
 	local next_color = 0
@@ -49,7 +33,6 @@ function M.layout(commits: { { sha: string, parents: { string } } }): ({ Row }, 
 	end
 	for _, c in commits do
 		local lines: { Line } = {}
-		-- Its lane: the leftmost waiting for it, or a new one (a branch's tip).
 		local col: number? = nil
 		local n = #lanes
 		for j = 1, n do
@@ -63,8 +46,6 @@ function M.layout(commits: { { sha: string, parents: { string } } }): ({ Row }, 
 			colors[col :: number] = new_color()
 		end
 		local here = col :: number
-		-- Into the row: each lane from the top, straight down, or into the
-		-- commit if it waited for it.
 		for j = 1, math.max(n, here) do
 			local w = lanes[j]
 			if w then
@@ -73,17 +54,13 @@ function M.layout(commits: { { sha: string, parents: { string } } }): ({ Row }, 
 				end
 			end
 		end
-		-- The lanes that met here are free now.
 		for j = 1, n do
 			if lanes[j] == c.sha then
 				lanes[j] = false
 			end
 		end
 		local color = colors[here]
-		-- Out of the row: its first parent down its own lane; each other
-		-- parent down the lane that waits for it, or a new one.
 		local parents = c.parents
-		-- (The lanes this commit opens: they start at its middle.)
 		local opened: { [number]: boolean } = {}
 		if #parents == 0 then
 			lanes[here] = false
@@ -108,14 +85,12 @@ function M.layout(commits: { { sha: string, parents: { string } } }): ({ Row }, 
 				table.insert(lines, { a = here, b = into :: number, from = 0.5, to = 1, color = colors[into :: number] })
 			end
 		end
-		-- Lanes passing by, top to foot.
 		for j = 1, #lanes do
 			local w = lanes[j]
 			if w and j ~= here and not opened[j] then
 				table.insert(lines, 1, { a = j, b = j, from = 0, to = 1, color = colors[j] })
 			end
 		end
-		-- (Free lanes at the end go.)
 		while #lanes > 0 and not lanes[#lanes] do
 			table.remove(lanes)
 		end

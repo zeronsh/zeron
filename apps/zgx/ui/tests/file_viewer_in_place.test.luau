@@ -1,10 +1,3 @@
--- The file viewer's header follows the open file in place: another file
--- opened keeps the header's nodes, the folders it shares with the last
--- where they were, and shows the new file's name, folders and status.
--- (The header was built again for every file, keyed by its path.) On the
--- viewers in ui/viewer_fixture.luau, one per header shape.
-
--- A node's identity, by its kind and label (or text) under `scope`: `@id`.
 local function node(app: any, scope: string, kind: string?, label: string): string?
 	local pattern = if kind then ` {kind} "{label}"` else ` "{label}"`
 	for line in app:tree(scope):gmatch("[^\n]+") do
@@ -36,7 +29,6 @@ test("another file keeps the header, its shared folders in place", function()
 	expect(src).never.to_be_nil()
 	expect(name).never.to_be_nil()
 
-	-- A file beside it, then one a folder deeper: the shared crumbs stay.
 	open(app, "src/ds/card.luau", "added")
 	expect(`name @{node(app, "#line", "text", "card.luau")}`).to_be(`name @{name}`)
 	expect(`src @{node(app, "#line", "button", "Show src in the tree")}`).to_be(`src @{src}`)

@@ -1,9 +1,3 @@
-//! One-off recovery tool (untracked): inspect and repair chat/workspace docs
-//! in a docs.sqlite3 store. Modes:
-//!   dump-workspace    <data_dir>
-//!   inspect-workspace <data_dir> <chat_id>
-//!   inspect-chat      <data_dir> <chat_id>
-//!   cut-chat          <data_dir> <chat_id> <from_index>
 use loro::{LoroDoc, ToJson};
 use zeron_doc::SessionDoc;
 use zeron_sync::DocsStore;

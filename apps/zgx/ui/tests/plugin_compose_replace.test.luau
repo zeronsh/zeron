@@ -1,9 +1,3 @@
--- What a plugin allowed "compose" puts in a chat's draft
--- (`zeron.compose(text, opts)`, handed on by screens/plugins as the host
--- asks it): after what's there, or in place of its words with its chips
--- kept (`replace`), in the chat shown or another (`session`), never sent.
--- On the shell in ui/shell_fixture.luau, the host's asks made here.
-
 local seq = 0
 local function ask(app: any, value: any)
 	seq += 1
@@ -32,10 +26,8 @@ test("a plugin's words replace the draft's, or follow them on a line of their ow
 	expect(app:text(BOX)).to_be("Please fix the build.")
 	ask(app, { text = "It fails on main." })
 	expect(app:text(BOX)).to_be("Please fix the build.\nIt fails on main.")
-	-- Words alone, as ever: after what's there.
 	ask(app, "Thanks.")
 	expect(app:text(BOX)).to_be("Please fix the build.\nIt fails on main.\nThanks.")
-	-- Nothing sent.
 	expect(app:state("calls")).never.to_contain("send:a1")
 end)
 

@@ -1,30 +1,3 @@
-//! Templates, for agents: a template is a whole replacement of Zeron's
-//! interface (its Luau app: `app.luau`, `screens/`, `ds/`, `assets/`…), kept
-//! under `<data>/templates/<id>/`. The app runs the main window from Zeron's
-//! own files overlaid with the active template's; this module only stores
-//! templates and answers the agent tools (`ListTemplates`, `CreateTemplate`,
-//! `UseTemplate`, `TemplateStatus`, `DeleteTemplate`, `DescribeApp`).
-//!
-//! The templates folder:
-//!
-//! - `.zeron/`: Zeron's own app, written by the app (read here only), with
-//!   `zeron-template.json`, `.hashes.json` (`{rel: hash}` for each of its
-//!   files) and `.catalog.json` (`{screens: [..]}`);
-//! - `.active`: the active template's id (`zeron` when absent or empty);
-//! - `.active.by.json`: who switched to it, when an agent or another device
-//!   did (`{id, by, at}`; a record for the app's preview bar, nothing more);
-//! - `.status.json`: written by the app, `{id: {root?, files: {rel: error}}}`;
-//! - `<id>/`: a template: `zeron-template.json`, any subset of Zeron's files
-//!   (it inherits the rest), `.base.json` (`{rel: Zeron's hash as copied}`)
-//!   and an optional `preview.png`;
-//! - `.removed/<id>-<unix>/`: deleted templates;
-//! - `.pending/`: someone else's packages, waiting for you to allow them
-//!   (`template_packages`); an installed one keeps `.imported.json`.
-//!
-//! Nothing here follows a symlink or writes outside the templates folder: an
-//! id is one path component, every relative path is checked, and folders
-//! are walked without following links.
-
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -37,19 +10,15 @@ pub const MANIFEST: &str = "zeron-template.json";
 pub const HASHES: &str = ".hashes.json";
 pub const CATALOG: &str = ".catalog.json";
 pub const ACTIVE: &str = ".active";
-/// Who switched to the active template when it wasn't this device's own app:
-/// `{id, by, at}` (`UseTemplate`). A record for the app's preview bar.
 pub const ACTIVE_BY: &str = ".active.by.json";
 pub const STATUS: &str = ".status.json";
 pub const BASE: &str = ".base.json";
 pub const PREVIEW: &str = "preview.png";
 pub const REMOVED: &str = ".removed";
-/// The one dotfile an app keeps, at its root.
 const LUAURC: &str = ".luaurc";
 
 const NOT_SET_UP: &str = "Zeron hasn't set up its templates yet. Open Zeron once, then try again.";
 
-/// The short guide `CreateTemplate` and `DescribeApp` give.
 pub const MAP: &str = "\
 app.luau is the root: it builds the window from the rest.
 screens/shell is the window: sidebar.luau, title_bar.luau, page.luau, settings.luau.
@@ -74,13 +43,10 @@ struct Manifest {
     version: Option<String>,
     #[serde(default)]
     zeron_version: Option<String>,
-    /// One of Zeron's official templates (Zeron v2), as the app installs
-    /// it: its id.
     #[serde(default)]
     builtin_template: Option<String>,
 }
 
-/// `.status.json[id]`.
 #[derive(Debug, Default, Deserialize)]
 struct Health {
     #[serde(default)]
@@ -89,7 +55,6 @@ struct Health {
     files: BTreeMap<String, String>,
 }
 
-/// `id` is a template's id: `^[a-z0-9][a-z0-9-]{1,39}$`.
 pub fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     (2..=40).contains(&bytes.len())
@@ -99,10 +64,7 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// `rel` as a path inside `dir`, if it is one: normal components only (no
-/// `..`, no absolute part) and no dotfile, but `.luaurc` at the root.
 pub fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
-    // (And one that stays inside on every system: crates/plugin-guard.)
     if !zeron_plugin_guard::path::is_safe(rel) {
         return None;
     }
@@ -110,8 +72,6 @@ pub fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
     if path.is_absolute() {
         return None;
     }
-    // Every `/`-separated part must be a plain name: `Path::components`
-    // alone would quietly drop `.` and empty parts.
     if rel
         .split('/')
         .any(|part| part.is_empty() || part.starts_with('.') && rel != LUAURC)
@@ -132,7 +92,6 @@ pub fn inside(dir: &Path, rel: &str) -> Option<PathBuf> {
     Some(dir.join(path))
 }
 
-/// Reads a regular file (never through a link).
 pub(super) fn read_regular(path: &Path) -> Option<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
@@ -151,7 +110,6 @@ fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-/// Zeron's own app folder, if the app has written it.
 fn zeron_dir(dir: &Path) -> Result<PathBuf, String> {
     let zeron = dir.join(ZERON_DIR);
     if zeron.is_dir() {
@@ -161,7 +119,6 @@ fn zeron_dir(dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// An installed template's folder: a valid id that names a real folder.
 pub(super) fn template_dir(dir: &Path, id: &str) -> Option<PathBuf> {
     if !valid_id(id) || id == ZERON {
         return None;
@@ -170,7 +127,6 @@ pub(super) fn template_dir(dir: &Path, id: &str) -> Option<PathBuf> {
     is_real_dir(&path).then_some(path)
 }
 
-/// Every installed template id, unsorted.
 fn installed(dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -182,9 +138,6 @@ fn installed(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The app files under `root`, as relative paths (`/`-separated), sorted:
-/// regular files only, links skipped, no dotfiles but the root's `.luaurc`,
-/// and none of `skip` at the root.
 pub fn app_files(root: &Path, skip: &[&str]) -> Vec<String> {
     fn walk(root: &Path, at: &Path, prefix: &str, skip: &[&str], out: &mut Vec<String>) {
         let Ok(entries) = std::fs::read_dir(at) else {
@@ -205,7 +158,6 @@ pub fn app_files(root: &Path, skip: &[&str]) -> Vec<String> {
             if inside(root, &rel).is_none() {
                 continue;
             }
-            // `DirEntry::file_type` doesn't follow links.
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -222,18 +174,14 @@ pub fn app_files(root: &Path, skip: &[&str]) -> Vec<String> {
     out
 }
 
-/// Zeron's own app files (its folder without its bookkeeping).
 fn zeron_files(zeron: &Path) -> Vec<String> {
     app_files(zeron, &[MANIFEST, HASHES, CATALOG])
 }
 
-/// A template's own app files.
 pub(super) fn own_files(template: &Path) -> Vec<String> {
     app_files(template, &[MANIFEST, BASE, PREVIEW, super::guides::README])
 }
 
-/// The active template's id, as `.active` says: `zeron` when it's absent,
-/// empty, or names a template that isn't installed.
 pub fn active(dir: &Path) -> String {
     let id = read_regular(&dir.join(ACTIVE))
         .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
@@ -252,20 +200,12 @@ fn health(dir: &Path, id: &str) -> Health {
         .unwrap_or_default()
 }
 
-/// Whether a template made for Zeron `made_for` is out of date in Zeron
-/// `now`: both known, and not the same. One with no version recorded (written
-/// by hand) never is, nor one stamped "0.0.0" (what development builds
-/// stamped before Zeron's version reached them). A save to Zeron's own while
-/// developing changes no version, so only a real update says so; which files
-/// changed is `TemplateStatus`'s (`out_of_date` below).
 fn version_out_of_date(made_for: &str, now: &str) -> bool {
     let known = |v: &str| !v.is_empty() && v != "0.0.0";
     let (made_for, now) = (made_for.trim(), now.trim());
     known(made_for) && known(now) && made_for != now
 }
 
-/// The template's files whose Zeron original has changed since they were
-/// copied (and that Zeron still has).
 fn out_of_date(template: &Path, hashes: &BTreeMap<String, String>) -> Vec<String> {
     let base: BTreeMap<String, String> = read_json(&template.join(BASE));
     base.into_iter()
@@ -295,12 +235,6 @@ fn set_active(dir: &Path, id: &str) -> Result<(), String> {
     write_atomic(dir, ACTIVE, id.as_bytes())
 }
 
-/// Whether `folder` (template `id`) is one of Zeron's official templates as
-/// the app installs it (apps/zgx `plugins::official`): marked with its id,
-/// at that id (or `<id>-N`, where someone's has it), and no one's package.
-/// Built in, as the default is: it comes and updates with Zeron, and it
-/// isn't deleted. (Whether it's this build's, byte for byte, is the app's to
-/// say before it runs it with Zeron's powers; this only keeps it listed.)
 fn official(id: &str, folder: &Path, manifest: &Manifest) -> bool {
     let Some(mark) = manifest.builtin_template.as_deref().filter(|m| !m.is_empty()) else {
         return false;
@@ -313,7 +247,6 @@ fn official(id: &str, folder: &Path, manifest: &Manifest) -> bool {
     at_its_id && super::template_packages::imported(folder).is_none()
 }
 
-/// One template, as `ListTemplates` lists it.
 fn entry(
     dir: &Path,
     id: &str,
@@ -358,15 +291,12 @@ fn entry(
     if is_regular_file(&preview) {
         out["preview"] = json!(preview.display().to_string());
     }
-    // Someone's, installed from a package: by whom, as it was signed.
     if !builtin && let Some(imported) = super::template_packages::imported(folder) {
         out["imported"] = imported;
     }
     out
 }
 
-/// `ListTemplates`: `{dir, active, templates: [..]}`, Zeron's first, then by
-/// name.
 pub fn list(dir: &Path) -> Result<Value, String> {
     let zeron = zeron_dir(dir)?;
     let active = active(dir);
@@ -393,7 +323,6 @@ pub fn list(dir: &Path) -> Result<Value, String> {
     Ok(json!({ "dir": dir.display().to_string(), "active": active, "templates": templates }))
 }
 
-/// Copies `rel` from `from_root` to `to_root` (both checked, no links).
 fn copy_file(from_root: &Path, to_root: &Path, rel: &str) -> Result<(), String> {
     let from = inside(from_root, rel).ok_or_else(|| format!("{rel} isn't an app file"))?;
     let to = inside(to_root, rel).ok_or_else(|| format!("{rel} isn't an app file"))?;
@@ -405,8 +334,6 @@ fn copy_file(from_root: &Path, to_root: &Path, rel: &str) -> Result<(), String> 
     std::fs::write(&to, bytes).map_err(|e| format!("Couldn't copy {rel}: {e}"))
 }
 
-/// Writes a new template into `tmp`: Zeron's files, then `from`'s, its
-/// manifest and its `.base.json`.
 fn fill(tmp: &Path, zeron: &Path, from: Option<&Path>, id: &str, name: &str, guide: &Path) -> Result<(), String> {
     let zeron_manifest: Manifest = read_json(&zeron.join(MANIFEST));
     let hashes: BTreeMap<String, String> = read_json(&zeron.join(HASHES));
@@ -440,13 +367,10 @@ fn fill(tmp: &Path, zeron: &Path, from: Option<&Path>, id: &str, name: &str, gui
         .map_err(|e| format!("Couldn't write {MANIFEST}: {e}"))?;
     std::fs::write(tmp.join(BASE), pretty(&json!(base)))
         .map_err(|e| format!("Couldn't write {BASE}: {e}"))?;
-    // Its README, linking the guide (never part of its app).
     std::fs::write(tmp.join(super::guides::README), super::guides::template_readme(name, guide))
         .map_err(|e| format!("Couldn't write {}: {e}", super::guides::README))
 }
 
-/// `CreateTemplate`: a full copy of Zeron's app (overlaid with `from`'s
-/// files) as a new template. `{id, dir, files, map}`.
 pub fn create(dir: &Path, id: &str, name: &str, from: Option<&str>, guide: &Path) -> Result<Value, String> {
     if !valid_id(id) {
         return Err(format!(
@@ -500,16 +424,6 @@ pub fn create(dir: &Path, id: &str, name: &str, from: Option<&str>, guide: &Path
     }))
 }
 
-/// `UseTemplate`: `{active, preview, by?}`. `zeron` works with nothing else
-/// in place.
-///
-/// A plain switch, never an approval: the app runs any template the person
-/// hasn't kept in its own consent window as a preview (a host bar to Keep
-/// or Revert, and only what's safe until they keep it), so `preview` says
-/// a switch to anything but Zeron's own may land as one; the app's bar is
-/// the truth. `by` is who asked when it wasn't this device's own app (an
-/// agent's chat, another device), kept beside `.active` in [`ACTIVE_BY`]
-/// for the app to name in its bar: a record, never an authority.
 pub fn use_template(dir: &Path, id: &str, by: Option<&Value>) -> Result<Value, String> {
     let id = id.trim();
     if id != ZERON && template_dir(dir, id).is_none() {
@@ -536,8 +450,6 @@ pub fn use_template(dir: &Path, id: &str, by: Option<&Value>) -> Result<Value, S
     Ok(reply)
 }
 
-/// `TemplateStatus`: `{id, active, root_error?, file_errors, out_of_date,
-/// files, inherits}`.
 pub fn status(dir: &Path, id: &str) -> Result<Value, String> {
     let zeron = zeron_dir(dir)?;
     let folder = if id == ZERON {
@@ -573,7 +485,6 @@ pub fn status(dir: &Path, id: &str) -> Result<Value, String> {
     Ok(out)
 }
 
-/// `DeleteTemplate`: moves it to `.removed/<id>-<unix>`. `{deleted, active}`.
 pub fn delete(dir: &Path, id: &str) -> Result<Value, String> {
     if id == ZERON {
         return Err("The default template can't be deleted.".into());
@@ -602,7 +513,6 @@ pub fn delete(dir: &Path, id: &str) -> Result<Value, String> {
     Ok(json!({ "deleted": id, "active": active(dir) }))
 }
 
-/// `DescribeApp`: `{screens, map}`.
 pub fn describe(dir: &Path) -> Result<Value, String> {
     let zeron = zeron_dir(dir)?;
     let catalog: BTreeMap<String, Value> = read_json(&zeron.join(CATALOG));
@@ -631,7 +541,6 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// A templates folder with Zeron's own app written.
     fn with_zeron(name: &str) -> PathBuf {
         let d = dir(name);
         let z = d.join(ZERON_DIR);
@@ -695,7 +604,6 @@ mod tests {
         );
         assert!(list["templates"][1].get("preview").is_none());
 
-        // Before the app has written its own, it says how to get it.
         assert!(
             super::list(&dir("list-empty"))
                 .unwrap_err()
@@ -725,10 +633,8 @@ mod tests {
             std::fs::read_to_string(t.join("screens/shell/sidebar.luau")).unwrap(),
             "-- sidebar"
         );
-        // Its README links the guide, and isn't one of its files.
         let readme = std::fs::read_to_string(t.join(super::super::guides::README)).unwrap();
         assert!(readme.contains("docs/templates.md") && readme.starts_with("# Mine"));
-        // Zeron's bookkeeping and stray dotfiles stay behind.
         assert!(
             !t.join(HASHES).exists()
                 && !t.join(CATALOG).exists()
@@ -744,7 +650,6 @@ mod tests {
         assert_eq!(base["app.luau"], "a1");
         assert_eq!(base["screens/shell/sidebar.luau"], "s1");
         assert_eq!(base.as_object().unwrap().len(), 5);
-        // No temp folder is left behind.
         let left: Vec<_> = std::fs::read_dir(&d)
             .unwrap()
             .flatten()
@@ -765,7 +670,6 @@ mod tests {
         write(&first.join("app.luau"), "-- first's app");
         write(&first.join("screens/extra.luau"), "-- extra");
         write(&first.join(PREVIEW), "png");
-        // first's copy of the sidebar was taken from an older Zeron.
         let mut base: BTreeMap<String, String> = read_json(&first.join(BASE));
         base.insert("screens/shell/sidebar.luau".into(), "s0".into());
         std::fs::write(first.join(BASE), serde_json::to_vec(&base).unwrap()).unwrap();
@@ -793,7 +697,6 @@ mod tests {
         let base: BTreeMap<String, String> = read_json(&t.join(BASE));
         assert_eq!(base["screens/shell/sidebar.luau"], "s0");
         assert_eq!(base["ds/tokens.luau"], "t1");
-        // A file of first's own has no Zeron original.
         assert!(!base.contains_key("screens/extra.luau"));
 
         assert!(
@@ -828,7 +731,6 @@ mod tests {
                 .unwrap_err()
                 .contains("already")
         );
-        // Nothing appeared outside the templates folder.
         assert!(!d.parent().unwrap().join("x").exists());
     }
 
@@ -850,14 +752,12 @@ mod tests {
         assert!(use_template(&d, "../..", None).is_err());
         assert_eq!(std::fs::read_to_string(d.join(ACTIVE)).unwrap(), "mine");
 
-        // The escape hatch works with nothing set up at all.
         let bare = dir("use-bare");
         assert_eq!(
             use_template(&bare, "zeron", None).unwrap(),
             json!({ "active": "zeron", "preview": false })
         );
         assert_eq!(std::fs::read_to_string(bare.join(ACTIVE)).unwrap(), "zeron");
-        // An absent or empty .active is Zeron.
         std::fs::write(bare.join(ACTIVE), "  \n").unwrap();
         assert_eq!(active(&bare), "zeron");
     }
@@ -870,12 +770,10 @@ mod tests {
         create(&d, "dead", "Dead", None, Path::new("docs/templates.md")).unwrap();
         create(&d, "fresh", "Fresh", None, Path::new("docs/templates.md")).unwrap();
         use_template(&d, "mine", None).unwrap();
-        // slim was made for an earlier Zeron; fresh for this one.
         write(
             &d.join("slim").join(MANIFEST),
             r#"{"id":"slim","name":"Slim","author":"you","version":"1.0.0","zeron_version":"0.8.0"}"#,
         );
-        // slim keeps only two files and inherits the rest.
         for rel in ["ds/tokens.luau", "screens/chat/init.luau", ".luaurc"] {
             std::fs::remove_file(d.join("slim").join(rel)).unwrap();
         }
@@ -883,7 +781,6 @@ mod tests {
             &d.join(STATUS),
             r#"{"mine":{"files":{"screens/shell/sidebar.luau":"sidebar.luau:3: attempt to index nil"}},"dead":{"root":"app.luau:1: syntax error"}}"#,
         );
-        // Zeron's sidebar and tokens changed since; its chat was dropped.
         zeron_hashes(
             &d,
             r#"{"app.luau":"a1",".luaurc":"r1","screens/shell/sidebar.luau":"s2","ds/tokens.luau":"t2"}"#,
@@ -908,7 +805,6 @@ mod tests {
         assert_eq!(slim["active"], false);
         assert_eq!(slim["files"], 2);
         assert_eq!(slim["inherits"], 3);
-        // Its tokens are Zeron's again, so they can't be out of date.
         assert_eq!(slim["out_of_date"], json!(["screens/shell/sidebar.luau"]));
 
         assert_eq!(
@@ -943,8 +839,6 @@ mod tests {
         );
         assert_eq!(of("slim")["status"], "out_of_date");
         assert_eq!(of("slim")["zeron_version"], "0.8.0");
-        // Zeron's files changed under it (a save while developing), but it's
-        // this Zeron's: not out of date, though its status names the files.
         assert_eq!(of("fresh")["status"], "ok");
         assert_eq!(
             status(&d, "fresh").unwrap()["out_of_date"],
@@ -996,9 +890,6 @@ mod tests {
         assert!(d.join(ZERON_DIR).join("app.luau").is_file());
     }
 
-    /// Zeron v2, as the app installs it, is built in: listed so, and never
-    /// deleted. One that only says so (someone's package, another id) is
-    /// an ordinary template.
     #[test]
     fn plugins_templates_an_official_template_is_built_in() {
         let d = with_zeron("official");
@@ -1097,8 +988,6 @@ mod tests {
         );
         assert!(std::fs::symlink_metadata(d.join("mine/screens/secret.luau")).is_err());
 
-        // A linked template folder isn't a template: it can't be used,
-        // copied from, or deleted (which would move what it points at).
         let elsewhere = with_zeron("links-elsewhere");
         create(&elsewhere, "real", "Real", None, Path::new("docs/templates.md")).unwrap();
         symlink(elsewhere.join("real"), d.join("linked")).unwrap();
@@ -1108,13 +997,11 @@ mod tests {
         assert!(elsewhere.join("real/app.luau").is_file());
         assert!(!ids(&list(&d).unwrap()).contains(&"linked".to_owned()));
 
-        // A template whose id is taken by a link isn't overwritten.
         assert!(
             create(&d, "linked", "Linked", None, Path::new("docs/templates.md"))
                 .unwrap_err()
                 .contains("already")
         );
-        // A linked .base.json isn't read.
         let mine = d.join("mine");
         std::fs::remove_file(mine.join(BASE)).unwrap();
         write(&outside.join("base.json"), r#"{"app.luau":"zzz"}"#);

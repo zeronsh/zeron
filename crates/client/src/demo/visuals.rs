@@ -1,12 +1,3 @@
-//! Agent visuals the demo serves (`show_visual` scripts), one of each kind:
-//! a dashboard with controls, a pointer-driven canvas, an orbiting scene and
-//! a light shader.
-//!
-//! To preview visuals a desktop rendered instead, point
-//! `ZERON_DEMO_VISUALS` at a JSON list of `{ "id", "title", "path" }` (the
-//! part's id and title, and its script on disk): the demo chat shows those,
-//! reading each script and the files stored beside it.
-
 use std::sync::OnceLock;
 
 use zeron_doc::parts::MessagePart;
@@ -18,7 +9,6 @@ pub(crate) struct Local {
     pub path: String,
 }
 
-/// Visuals listed by `ZERON_DEMO_VISUALS` (empty without it).
 pub(crate) fn local() -> &'static [Local] {
     static LOCAL: OnceLock<Vec<Local>> = OnceLock::new();
     LOCAL.get_or_init(|| {
@@ -32,7 +22,6 @@ pub(crate) fn local() -> &'static [Local] {
     })
 }
 
-/// A listed visual's script, manifest or one of its assets.
 fn local_file(path: &str) -> Option<Vec<u8>> {
     local().iter().find_map(|visual| {
         let stem = visual.path.strip_suffix("-visual.luau");
@@ -58,7 +47,6 @@ pub(crate) fn path(id: &str) -> String {
     format!("/Users/dev/.zeron/uploads/{id}-visual.luau")
 }
 
-/// The file at `path`, if it's a demo visual's.
 pub(crate) fn read(path: &str) -> Option<Vec<u8>> {
     DEMO_VISUALS
         .iter()

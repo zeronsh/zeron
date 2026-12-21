@@ -1,13 +1,3 @@
-//! Isolate inheritable handles from unrelated std/Tokio CreateProcess calls.
-//! HANDLE_LIST alone only protects incoming inheritance: making local handles
-//! inheritable would still leak them into concurrent ordinary subprocesses.
-//! Microsoft's documented solution is an inert parent process holding duplicates:
-//! https://devblogs.microsoft.com/oldnewthing/20200306-00/?p=103538
-//!
-//! This suspended copy of our image never executes application code. It joins
-//! the job atomically, then the agent inherits that job and its selected handles
-//! through PARENT_PROCESS. Keep it alive until agent exit so parent-liveness
-//! checks work. Job termination also kills the escrow; no helper binary ships.
 use crate::windows_process::{Attributes, Job};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -28,8 +18,6 @@ pub(super) struct Escrow {
 }
 impl Drop for Escrow {
     fn drop(&mut self) {
-        // This handle can only refer to our never-resumed helper. On an early
-        // return before agent ownership exists, dropping the job is a backstop.
         unsafe { TerminateProcess(self.process.as_raw_handle(), 1) };
     }
 }
@@ -46,8 +34,6 @@ impl Escrow {
         startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
         startup.lpAttributeList = attrs.ptr();
         let mut info = PROCESS_INFORMATION::default();
-        // No inherited handles and no execution. Explicit image, no command
-        // interpreter, no global job assignment to the application itself.
         if unsafe {
             CreateProcessW(
                 image.as_ptr(),
@@ -66,7 +52,6 @@ impl Escrow {
             return Err(io::Error::last_os_error());
         }
         let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
-        // Closing the thread handle does not resume it.
         drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
         Ok(Self {
             process,
@@ -79,9 +64,6 @@ impl Escrow {
             .iter()
             .map(|handle| {
                 let mut remote = std::ptr::null_mut();
-                // These handle values belong to the escrow's table, not ours. They
-                // must never be wrapped in OwnedHandle in this process. Escrow/job
-                // destruction closes all duplicates, including partial failures.
                 if unsafe {
                     DuplicateHandle(
                         GetCurrentProcess(),
@@ -103,8 +85,6 @@ impl Escrow {
     pub(super) fn release(&self, handles: &[RawHandle]) -> io::Result<()> {
         for &handle in handles {
             let mut temporary = std::ptr::null_mut();
-            // Move each remote duplicate back as non-inheritable, then close it.
-            // Keeping the helper alive must not keep agent pipes artificially open.
             if unsafe {
                 DuplicateHandle(
                     self.process.as_raw_handle(),

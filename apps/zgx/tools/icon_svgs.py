@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Writes ui/ds/icon_svgs.luau: every icon in ui/assets/icons/ui as its SVG
-source, by name, for ds/icon to draw as `code:` (a plugin lent the design
-system loads no file outside its own folder, so the icons travel as code).
-Run after adding or changing an icon there; the test
-`the_design_system_s_icons_are_its_assets_inlined` says when it's due."""
 import pathlib
 
 here = pathlib.Path(__file__).resolve().parent.parent

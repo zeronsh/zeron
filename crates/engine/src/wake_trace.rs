@@ -1,12 +1,3 @@
-//! When this boot of a Cloud session machine reached each stage on the way to
-//! the first run's output, reported once to the edge, which joins it with its
-//! side of the wake (`edge/src/cloud/wake.ts`) for an operator to read. On for
-//! Cloud runners only: everywhere else [`mark`] is one atomic load.
-//!
-//! The stages run from outside this process in: the machine's kernel (how long
-//! the provider's restore took to reach it), `exec` of this binary (systemd,
-//! then the lazy disk loading it), then the engine's own road to the run.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,51 +7,36 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// `Engine::run` began: the binary is loaded and running.
     EngineRun,
-    /// The look for a newer release answered (`wake_update`).
     UpdateChecked,
-    /// There is one, and it's on the disk: restarting into it.
     UpdateRestart,
-    /// The wait for an update ended, on whichever version: work may start.
     Released,
-    /// The first runner token (the edge reads this as "online").
     Token,
-    /// The host relay joined the device room.
     Relay,
-    /// The first nudge arrived.
     Nudge,
-    /// The first prompt was picked out of the chat's queue.
     Command,
-    /// Credentials ready, the first agent CLI being started.
     AgentSpawn,
-    /// The agent CLI reported its session: it is up.
     AgentStarted,
-    /// The agent's first text, thought or tool call.
     FirstOutput,
 }
 
 #[derive(Default, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Timeline {
-    /// The version that answered, and the one it updated to on the way, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_to: Option<String>,
-    /// How the wake's look for a release ended (`wake_update::gate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     update_result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update_checked: Option<i64>,
-    /// It found a release and began installing it.
     #[serde(skip_serializing_if = "Option::is_none")]
     update_started: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     update_restart: Option<i64>,
-    /// The engine after that restart began.
     #[serde(skip_serializing_if = "Option::is_none")]
     resumed: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,7 +91,6 @@ impl Timeline {
         }
     }
 
-    /// First wins: a stage is when this boot first got there.
     fn mark(&mut self, stage: Stage, now: i64) {
         let slot = match stage {
             Stage::EngineRun => &mut self.engine_run,
@@ -139,9 +114,7 @@ struct Reporter {
     tokens: Arc<dyn zeron_rpc::TokenSource>,
 }
 
-/// Carries a wake's timeline across the restart into an update.
 const PERSIST_FILE: &str = "wake-trace.json";
-/// A file older than this is some earlier wake's.
 const PERSIST_FRESH_MS: i64 = 15 * 60_000;
 
 #[derive(Serialize, Deserialize)]
@@ -173,8 +146,6 @@ fn with_trace<T>(change: impl FnOnce(&mut Trace) -> T) -> T {
     change(&mut TRACE.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// This process is a Cloud runner: start keeping time, carrying on from the wake
-/// that restarted into it, if one did.
 pub fn enable(data_dir: &Path) {
     let now = now_ms();
     let (machine_boot, process_start) = process_times(now);
@@ -187,8 +158,6 @@ pub fn enable(data_dir: &Path) {
     mark(Stage::EngineRun);
 }
 
-/// What this start knows: an earlier part of the same wake keeps its times, as the
-/// wake began there, and this start is when it resumed.
 fn merged(
     earlier: Option<Timeline>,
     machine_boot: Option<i64>,
@@ -211,15 +180,12 @@ fn merged(
     }
 }
 
-/// Left in place until the wait is over ([`forget_persisted`]): a new version that
-/// dies on trial hands over to the old one, which is still the same wake.
 fn read_persisted(data_dir: &Path, now: i64) -> Option<Timeline> {
     let bytes = std::fs::read(data_dir.join(PERSIST_FILE)).ok()?;
     let persisted: Persisted = serde_json::from_slice(&bytes).ok()?;
     (now - persisted.at < PERSIST_FRESH_MS).then_some(persisted.timeline)
 }
 
-/// The wait for an update is over: the next start is another wake.
 pub fn forget_persisted() {
     if !ENABLED.load(Ordering::Acquire) {
         return;
@@ -229,7 +195,6 @@ pub fn forget_persisted() {
     }
 }
 
-/// Before a restart into an update: the next start carries on from here.
 pub fn persist() {
     if !ENABLED.load(Ordering::Acquire) {
         return;
@@ -250,7 +215,6 @@ pub fn persist() {
     }
 }
 
-/// It found `version` and is installing it.
 pub fn note_updating(version: &str) {
     if !ENABLED.load(Ordering::Acquire) {
         return;
@@ -263,7 +227,6 @@ pub fn note_updating(version: &str) {
     });
 }
 
-/// How its look for a release ended.
 pub fn note_result(result: &str) {
     if !ENABLED.load(Ordering::Acquire) {
         return;
@@ -271,12 +234,10 @@ pub fn note_result(result: &str) {
     with_trace(|trace| trace.timeline.update_result = Some(result.to_owned()));
 }
 
-/// This wake went to install a release.
 pub fn was_updating() -> bool {
     ENABLED.load(Ordering::Acquire) && with_trace(|trace| trace.timeline.update_started.is_some())
 }
 
-/// The release this very process is, when a wake updated to it.
 pub fn updated_to() -> Option<String> {
     if !ENABLED.load(Ordering::Acquire) {
         return None;
@@ -285,8 +246,6 @@ pub fn updated_to() -> Option<String> {
         .filter(|version| version == zeron_update::current_version())
 }
 
-/// Tell the edge how far this wake has got, so a longer one reads as what it is.
-/// Best effort, and never in the wake's way.
 pub fn announce_stage(stage: Option<&'static str>) {
     if !ENABLED.load(Ordering::Acquire) {
         return;
@@ -303,7 +262,6 @@ pub fn announce_stage(stage: Option<&'static str>) {
     }
 }
 
-/// Where the report goes, once the runner has its edge and tokens.
 pub fn report_to(edge_url: &str, tokens: Arc<dyn zeron_rpc::TokenSource>) {
     let edge_url = edge_url.trim_end_matches('/').to_owned();
     with_trace(|trace| trace.reporter = Some(Reporter { edge_url, tokens }));
@@ -318,7 +276,6 @@ pub fn mark(stage: Stage) {
     tracing::info!(?stage, "cloud boot stage");
 }
 
-/// The first prompt out of the queue, with the time its sender stamped on it.
 pub fn mark_command(sent: i64) {
     if !ENABLED.load(Ordering::Acquire) {
         return;
@@ -329,8 +286,6 @@ pub fn mark_command(sent: i64) {
     mark(Stage::Command);
 }
 
-/// An event of a run's agent: its start, then the first real output, which
-/// closes this boot's timeline.
 pub fn note_agent_event(session_started: bool) {
     if !ENABLED.load(Ordering::Acquire) {
         return;
@@ -359,7 +314,6 @@ pub fn note_agent_event(session_started: bool) {
     }
 }
 
-/// Best effort, and never in a run's way.
 async fn send(url: String, tokens: Arc<dyn zeron_rpc::TokenSource>, body: impl Serialize) {
     let http = crate::runner::http_client();
     for attempt in 0..3 {
@@ -373,8 +327,6 @@ async fn send(url: String, tokens: Arc<dyn zeron_rpc::TokenSource>, body: impl S
             Ok(res) if res.status().is_success() => return,
             Ok(res) => {
                 tracing::debug!(status = res.status().as_u16(), %url, "wake report refused");
-                // Too old an edge, or a device it no longer knows: retrying
-                // can't change that.
                 if res.status().is_client_error() {
                     return;
                 }
@@ -384,8 +336,6 @@ async fn send(url: String, tokens: Arc<dyn zeron_rpc::TokenSource>, body: impl S
     }
 }
 
-/// When the machine's kernel started and when this process did. Linux only;
-/// `None` elsewhere or if `/proc` says something unexpected.
 fn process_times(now: i64) -> (Option<i64>, Option<i64>) {
     let uptime = std::fs::read_to_string("/proc/uptime").ok();
     let stat = std::fs::read_to_string("/proc/self/stat").ok();
@@ -399,15 +349,11 @@ fn process_times(now: i64) -> (Option<i64>, Option<i64>) {
     (boot, start)
 }
 
-/// `/proc/uptime`: seconds since boot, first field.
 fn machine_boot_at(proc_uptime: &str, now: i64) -> Option<i64> {
     let seconds: f64 = proc_uptime.split_whitespace().next()?.parse().ok()?;
     Some(now - (seconds * 1000.0) as i64)
 }
 
-/// `/proc/self/stat` field 22: this process's start, in clock ticks after boot
-/// (100 per second on every Linux this runs on). The second field is the
-/// command in parentheses, which may itself hold spaces or parentheses.
 fn process_start_at(proc_stat: &str, machine_boot: i64) -> Option<i64> {
     let after_command = &proc_stat[proc_stat.rfind(')')? + 1..];
     let ticks: i64 = after_command.split_whitespace().nth(19)?.parse().ok()?;
@@ -460,7 +406,6 @@ mod tests {
 
         let earlier = read_persisted(dir.path(), 2_000);
         assert!(earlier.is_some());
-        // Still there for the old version, if this one dies on trial.
         assert_eq!(read_persisted(dir.path(), 2_100), earlier);
         let merged = merged(earlier, Some(1_900), Some(1_950), 2_000);
         assert_eq!(merged.token, Some(100), "the wake began before the restart");
@@ -472,7 +417,6 @@ mod tests {
             Some(zeron_update::current_version())
         );
 
-        // Some earlier wake's, left by a restart that never happened.
         std::fs::write(
             dir.path().join(PERSIST_FILE),
             serde_json::to_vec(&Persisted {
@@ -499,9 +443,6 @@ mod tests {
 
     #[test]
     fn reads_this_process_start_past_a_command_with_spaces_and_parentheses() {
-        // pid (comm) state ppid pgrp session tty_nr tpgid flags minflt cminflt
-        // majflt cmajflt utime stime cutime cstime priority nice threads
-        // itrealvalue starttime …
         let stat = "42 (zeron (a) b) S 1 42 42 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 8 0 350 12345";
         assert_eq!(process_start_at(stat, 1_000), Some(4_500));
         assert_eq!(process_start_at("garbage", 1_000), None);

@@ -1,11 +1,3 @@
-//! A turn cut off by its machine dying (design doc, "A killed turn"). The engine
-//! marks a command handled before running it, so the command plane never runs it
-//! twice; what happens next has to be a resume or a clear failure, never a chat
-//! that just stops at the user's message.
-//!
-//! Each test manufactures the disk a killed machine comes back with, then boots
-//! an engine over it, as the wake does.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,11 +41,15 @@ fn run_request(prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -112,8 +108,6 @@ impl Harness for Recording {
     }
 }
 
-/// A data dir whose chat holds `entries` (and `commands`), as a killed machine's
-/// disk or the room's replica left it.
 struct Disk {
     _tmp: tempfile::TempDir,
     dir: std::path::PathBuf,
@@ -197,7 +191,6 @@ impl Disk {
         self
     }
 
-    /// The journal of a turn the machine's death left open.
     fn open_journal(self) -> Self {
         let journal = RunJournal::open(self.store_dir().join("journals")).unwrap();
         journal
@@ -239,13 +232,10 @@ impl Disk {
         self
     }
 
-    /// Boot over it, with a harness that records what it's asked to run.
     fn boot(&self) -> (EngineCore, RequestLog) {
         self.boot_with(|_| {})
     }
 
-    /// The disk a bad snapshot or restore leaves: the chat's own pages intact,
-    /// a page further on (the outbox's) torn, so every check of the file fails.
     fn boot_damaged(&self) -> (EngineCore, RequestLog) {
         let store = DocsStore::open(self.store_dir()).unwrap();
         store
@@ -291,9 +281,6 @@ impl Disk {
         set_up(&registry);
         let core = EngineCore::assemble(&self.dir, Arc::new(registry), HarnessId::Mock, None)
             .expect("engine core assembles");
-        // No port here: a turn revived on boot goes on at once rather than
-        // waiting out `ipc_port_ready`'s limit for one. (A real machine's
-        // boot records its port; no test here reads the tools a port adds.)
         core.sessions.set_no_ipc_port();
         (core, requests)
     }
@@ -326,7 +313,6 @@ async fn wait_for(mut what: impl FnMut() -> bool, label: &str) {
     }
 }
 
-/// Long enough for anything that was going to happen after a boot to happen.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(600)).await;
 }
@@ -341,9 +327,6 @@ fn on_a_cloud_machine() {
     }));
 }
 
-// ── what the journal saw ─────────────────────────────────────────────────────
-
-/// What the credential broker does: an agent started without this has no login.
 struct Logins;
 
 #[async_trait]
@@ -359,8 +342,6 @@ impl zeron_engine::registry::RunEnvironment for Logins {
     }
 }
 
-/// Seen on a real machine: boot recovery beat the broker to it, and Codex came
-/// up with no login and no way to find its earlier conversation.
 #[tokio::test]
 async fn a_revived_turn_waits_for_the_machines_logins() {
     let now = now_ms();
@@ -427,8 +408,6 @@ async fn a_kill_before_the_reply_reached_disk_resumes_too() {
 
 #[tokio::test]
 async fn a_kill_found_days_later_with_no_reply_says_so_instead_of_stopping_silently() {
-    // A machine that died and was only woken days later, whose reply never
-    // reached its disk: too stale to resume, and nothing to stamp.
     let now = now_ms();
     let disk = Disk::new()
         .user_message("m1", now - 3 * DAY_MS)
@@ -498,7 +477,6 @@ async fn a_turn_the_user_stopped_gets_no_note() {
 
 #[tokio::test]
 async fn a_resume_that_cant_start_says_so() {
-    // Nothing can run it: the harness is gone from this build.
     let now = now_ms();
     let disk = Disk::new().user_message("m1", now - 5_000).open_journal();
     let store = DocsStore::open(disk.store_dir()).unwrap();
@@ -526,13 +504,10 @@ async fn a_resume_that_cant_start_says_so() {
     core.shutdown().await;
 }
 
-// ── what the journal never saw: a disk older than the room ───────────────────
-
 #[tokio::test]
 async fn a_reply_streaming_with_no_journal_is_settled_on_a_cloud_machine() {
     on_a_cloud_machine();
     let now = now_ms();
-    // The room holds what the snapshot this disk came back from doesn't.
     let disk = Disk::new()
         .user_message("m1", now - 60_000)
         .streaming_reply("a1", now - 30_000)
@@ -575,7 +550,6 @@ async fn a_delivered_message_this_disk_never_ran_is_noted() {
 async fn a_message_this_disk_did_run_is_left_alone() {
     on_a_cloud_machine();
     let now = now_ms();
-    // It ran here and ended with no reply: nothing was lost with the disk.
     let disk = Disk::new()
         .user_message("m1", now - 60_000)
         .run_command("c1", "m1", SessionCommandStatus::Applied)
@@ -592,8 +566,6 @@ async fn a_message_this_disk_did_run_is_left_alone() {
 async fn a_message_still_pending_just_runs() {
     on_a_cloud_machine();
     let now = now_ms();
-    // Rolled back past the moment it ran: this disk's ledger hasn't seen it, so
-    // the drain runs it, once. The rollback is what makes this a retry.
     let disk = Disk::new().user_message("m1", now - 60_000).run_command(
         "c1",
         "m1",
@@ -612,8 +584,6 @@ async fn a_message_still_pending_just_runs() {
 async fn consumed_but_unresolved_is_rejected_where_the_sender_sees_it() {
     on_a_cloud_machine();
     let now = now_ms();
-    // Killed between the ledger write and the outcome: never run twice, and
-    // never left "sending" either.
     let disk = Disk::new()
         .user_message("m1", now - 60_000)
         .run_command("c1", "m1", SessionCommandStatus::Pending)
@@ -636,12 +606,6 @@ async fn consumed_but_unresolved_is_rejected_where_the_sender_sees_it() {
     core.shutdown().await;
 }
 
-// ── a damaged store ──────────────────────────────────────────────────────────
-
-/// Seen on staging: a machine's store came back from a sleep with torn pages,
-/// every read of the chat failed, and the message sent to it waited for good
-/// while the machine read "ready". The store is rebuilt at open, and the
-/// message runs, once.
 #[tokio::test]
 async fn a_damaged_store_is_rebuilt_and_the_waiting_message_runs_once() {
     on_a_cloud_machine();
@@ -665,8 +629,6 @@ async fn a_damaged_store_is_rebuilt_and_the_waiting_message_runs_once() {
     core.shutdown().await;
 }
 
-/// A command the damaged store's ledger had already marked handled stays
-/// handled: the rebuilt store keeps every ledger row it could read.
 #[tokio::test]
 async fn a_rebuilt_store_never_runs_a_handled_command_again() {
     on_a_cloud_machine();

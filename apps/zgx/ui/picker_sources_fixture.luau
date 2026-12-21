@@ -1,11 +1,3 @@
--- A model picker on an agent reaching models through two providers (Pi
--- signed in to Codex and OpenCode, listing GPT-5.5 from each), for
--- tests/model_picker_sources.test.luau: namesakes, a model only one
--- provider has, a long name from both, and an agent with no providers.
--- The model chosen is `test_picker_model`; `test_picker_open` bumped opens
--- it. Here, beside app.luau, as a mounted script loads modules from its own
--- directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -29,7 +21,6 @@ local MODELS: { ModelPicker.Model } = {
 	{ value = "pi/openai-codex/long", label = LONG, harness = "pi", provider = CODEX },
 	{ value = "pi/opencode/long", label = LONG, harness = "pi", provider = OPENCODE },
 	{ value = "claude/opus", label = "Opus", harness = "claude", efforts = THREE },
-	-- The same name as Pi's, in another agent: its tab tells them apart.
 	{ value = "claude/gpt-5.5", label = "GPT-5.5", harness = "claude" },
 }
 

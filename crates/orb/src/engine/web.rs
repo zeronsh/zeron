@@ -1,6 +1,3 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Web: a constellation wires itself — the "connecting" state.
-
 use crate::engine::{
     core::{Dot, Frame, Line, frac, hash_d, lerp, make_proj, radius_scale, vnoise, with_fib_dirs},
     profiles::{MAX_NODE_N, MAX_SIGNALS, ModeOpts, count_usize},
@@ -8,10 +5,6 @@ use crate::engine::{
 use std::cell::RefCell;
 
 thread_local! {
-    /// Reused between frames so the steady-state animation loop never
-    /// allocates. Holds `(unit_x, unit_y, unit_z, proj_x, proj_y, proj_z)`
-    /// per node: projecting once up front turns the O(n²) edge scan from
-    /// ~2n² projections into n.
     static NODES: RefCell<Vec<[f32; 6]>> = const { RefCell::new(Vec::new()) };
     static EDGES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
@@ -60,8 +53,6 @@ pub fn draw_web_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
                     let dy = a[1] - b[1];
                     let dz = a[2] - b[2];
                     let d2 = dx * dx + dy * dy + dz * dz;
-                    // Compare squared distances — avoids a sqrt for every
-                    // rejected pair, and most pairs are rejected.
                     if d2 >= thr * thr {
                         continue;
                     }

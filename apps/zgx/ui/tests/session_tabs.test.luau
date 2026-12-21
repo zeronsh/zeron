@@ -1,8 +1,3 @@
--- The sessions' tabs on the top bar: they start just past the sidebar's "…" (with
--- the sidebar shut, past Back and Forward), and the one showing is never left in
--- the overflow. And a new chat's page stays a card with the sidebar closed. On
--- the shell in ui/shell_fixture.luau.
-
 local CHATS = { "Fix the build", "Write the docs", "Tidy the tests", "Ship the release", "Answer the review" }
 local IDS = { "a1", "a2", "a3", "b1", "b2" }
 
@@ -17,8 +12,6 @@ local function open(app: any, title: string)
 	app:frames(30)
 end
 
--- A tab for each chat, each composed with a partner (a chat alone has none), the
--- last showing.
 local function all_open(): any
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 800)
@@ -35,7 +28,6 @@ local function all_open(): any
 	return app
 end
 
--- Wholly in the strip's room.
 local function in_view(app: any, id: string)
 	local room, tab = box(app, "#session-tabs-scroll"), box(app, `#session-tab-{id}`)
 	expect(tab.x >= room.x - 0.5).to_be(true)
@@ -47,7 +39,6 @@ test("the tabs start past the sidebar's menu, and past Back and Forward with it 
 	local menu = box(app, 'role:button "Sidebar view options"')
 	local open_x = box(app, "#session-tabs").x
 	expect(open_x >= menu.x + menu.w).to_be(true)
-	-- (All the way left: over the sidebar, not from the page's card.)
 	expect(open_x < box(app, "#shell-page").x).to_be(true)
 
 	app:click('#titlebar >> "Toggle sidebar"')
@@ -67,8 +58,6 @@ test("the sidebar's menu still takes a click with the tabs along the top bar", f
 	expect(app:error()).to_be_nil()
 end)
 
--- Nothing laid over the page takes its clicks: the composer takes the keyboard, the
--- model picker opens.
 local function page_takes_clicks(app: any)
 	app:click('#chat-composer-dock >> role:textbox "Message"')
 	app:frames(10)
@@ -97,8 +86,6 @@ test("the page takes clicks: a new chat, a chat alone, and panes side by side", 
 	app:set_state("inset_split_trees", { { kind = "row", children = { { kind = "leaf", id = "a1" }, { kind = "leaf", id = "a2" } } } })
 	app:frames(30)
 	page_takes_clicks(app)
-	-- (Each pane, under the same layers, takes the focus at a click: the composer
-	-- goes to it.)
 	app:click("#split-pane-a1")
 	app:frames(30)
 	local at_a1 = box(app, "#chat-composer-dock").x
@@ -115,7 +102,6 @@ test("settings stand under the top bar: the tabs still there, the list and page 
 	expect(app:has("#session-tab-b2")).to_be(true)
 	local settings = box(app, "#shell-settings")
 	expect(settings.y).to_be(42)
-	-- A tab goes back to its chat.
 	app:click("#session-tab-a1")
 	app:frames(30)
 	expect(app:has("#shell-settings")).to_be(false)
@@ -161,7 +147,6 @@ test("an open panel stands beside settings, and its toggle closes it there", fun
 	expect(box(app, "#shell-files").w).to_be(panel.w)
 	local settings = box(app, "#settings")
 	expect(settings.x + settings.w <= panel.x).to_be(true)
-	-- Expanded, it has what's past the list, not under it.
 	app:click("#panel-expand")
 	app:frames(60)
 	local nav, wide = box(app, "#settings-nav"), box(app, "#shell-files")
@@ -201,7 +186,6 @@ test("each tab opened is in view, with the panel open and the strip narrow", fun
 	local app = all_open()
 	app:click('#titlebar >> role:button "Panel"')
 	app:frames(60)
-	-- (By the keys: with two panes and the panel, the sidebar has stepped aside.)
 	local function go(id: string)
 		for _ = 1, 12 do
 			if tostring(app:state("shell_route_path")):find(id, 1, true) then
@@ -218,7 +202,6 @@ test("each tab opened is in view, with the panel open and the strip narrow", fun
 			in_view(app, id)
 		end
 	end
-	-- Back along them, each hidden in turn by the one before.
 	for i = #IDS, 1, -1 do
 		go(IDS[i])
 		in_view(app, IDS[i])
@@ -241,7 +224,6 @@ test("a new chat's page stays a card with the sidebar closed", function()
 	app:frames(30)
 	local before = box(app, "#shell-page")
 	app:click('#titlebar >> "Toggle sidebar"')
-	-- (No flat page on the way: the same set in throughout its slide.)
 	for _ = 1, 8 do
 		app:frames(5)
 		expect(box(app, "#shell-page").y).to_be(before.y)
@@ -252,7 +234,6 @@ test("a new chat's page stays a card with the sidebar closed", function()
 	expect(app:error()).to_be_nil()
 end)
 
--- The tabs as they stand, by chat.
 local function tabs_shown(app: any): { [string]: boolean }
 	local out: { [string]: boolean } = {}
 	for id in app:tree("#session-tabs"):gmatch("#session%-tab%-([%w_]+)") do
@@ -301,7 +282,6 @@ end)
 
 test("Close Tabs to the Left and to the Right close only that side", function()
 	local app = all_open()
-	-- (b2 shows, to the right: left of a3 goes, and the chat showing stays.)
 	choose(app, "a3", "Close Tabs to the Left")
 	local now = tabs_shown(app)
 	expect(now.a1).to_be_nil()
@@ -309,7 +289,6 @@ test("Close Tabs to the Left and to the Right close only that side", function()
 	expect(now.a3).to_be(true)
 	expect(now.b2).to_be(true)
 	expect(tostring(app:state("shell_route_path")):find("b2", 1, true) ~= nil).to_be(true)
-	-- (Right of a3 takes the chat showing with it: a3 opens.)
 	choose(app, "a3", "Close Tabs to the Right")
 	now = tabs_shown(app)
 	expect(now.a3).to_be(true)
@@ -325,8 +304,6 @@ test("a tab still opens its chat on a click, and reorders by a drag, with its me
 	app:frames(20)
 	expect(tostring(app:state("shell_route_path")):find("a1", 1, true) ~= nil).to_be(true)
 	expect(box(app, "#session-tab-a1").x < box(app, "#session-tab-a2").x).to_be(true)
-	-- (To the tab past the next: its leading edge passes the next one's middle
-	-- on the way.)
 	app:drag("#session-tab-a1", "#session-tab-a3")
 	app:frames(40)
 	expect(box(app, "#session-tab-a2").x < box(app, "#session-tab-a1").x).to_be(true)
@@ -334,12 +311,9 @@ test("a tab still opens its chat on a click, and reorders by a drag, with its me
 	expect(app:error()).to_be_nil()
 end)
 
--- Carried off the strip onto a pane's edge, a chat's tab lands in that split,
--- as a sidebar row does: the split's panes show where only once it's off.
 test("a session tab carried onto a split pane's edge joins that split", function()
 	local app = all_open()
 	expect(app:has("#split-pane-a1")).to_be(false)
-	-- (Onto the pane's right edge: its transcript's rail stands there.)
 	app:drag("#session-tab-a1", "#split-pane-p5 >> #transcript-rail")
 	app:frames(40)
 	expect(app:has("#split-pane-a1")).to_be(true)
@@ -347,8 +321,6 @@ test("a session tab carried onto a split pane's edge joins that split", function
 	expect(app:error()).to_be_nil()
 end)
 
--- A tab carried off the strip and let go over nothing flies back into its
--- place: one tab throughout, none left behind in the strip while it's away.
 test("a tab let go off the strip goes back to its place", function()
 	local app = all_open()
 	app:frames(20)
@@ -361,7 +333,6 @@ test("a tab let go off the strip goes back to its place", function()
 	expect(app:error()).to_be_nil()
 end)
 
--- Those chats split side by side, the focus on the first.
 local function split(app: any, chats: { string })
 	local children = {}
 	for _, id in chats do
@@ -386,13 +357,11 @@ test("a chat alone has one tab, replaced as you navigate, until chats are compos
 	local now = tabs_shown(app)
 	expect(now.a1).to_be_nil()
 	expect(now.a2).to_be(true)
-	-- Composed: its tab stays, and the next chat alone has one beside it.
 	split(app, { "a1", "a2" })
 	open(app, "Ship the release")
 	now = tabs_shown(app)
 	expect(now.a1).to_be(true)
 	expect(now.b1).to_be(true)
-	-- That one's replaced, where it stands; the composed one's left alone.
 	local at = box(app, "#session-tab-b1").x
 	open(app, "Tidy the tests")
 	app:frames(30)
@@ -414,7 +383,6 @@ test("a tab left with one chat is the tab for a chat alone, and ⌘W on it goes 
 	app:frames(40)
 	expect(#(app:state("inset_split_trees") :: any)).to_be(1)
 	expect(app:state("shell_route_path") ~= "/").to_be(true)
-	-- With a split there to go to, still a new chat.
 	app:set_state("inset_split_trees", {
 		{ kind = "leaf", id = "a1", key = "solo" },
 		{ kind = "row", key = "pair", children = { { kind = "leaf", id = "a3" }, { kind = "leaf", id = "b1" } } },
@@ -441,7 +409,6 @@ test("a tab's panes stack, three at most, the pane focused at the far left", fun
 	expect(app:wait("#session-tab-a1-tile-4", { timeout_ms = 200 })).to_be(false)
 	app:frames(30)
 	local front, middle, back = box(app, "#session-tab-a1-tile-1"), box(app, "#session-tab-a1-tile-2"), box(app, "#session-tab-a1-tile-3")
-	-- (The pane focused at the far left, the others behind it to the right.)
 	expect(middle.x > front.x).to_be(true)
 	expect(back.x > middle.x).to_be(true)
 	expect(front.x < box(app, "#session-tab-a1").x + 8).to_be(true)
@@ -490,7 +457,6 @@ local function panes_of(app: any, key: string): { string }
 	return {}
 end
 
--- A chat alone in a tab, and two in another.
 local function two_tabs(app: any)
 	app:set_state("inset_split_trees", {
 		{ kind = "leaf", id = "a1", key = "solo" },
@@ -529,7 +495,6 @@ test("a closed split's tab stays closed: a chat of its opened again takes the ta
 	expect(#kept).to_be(1)
 	expect(kept[1].kind).to_be("leaf")
 	expect(kept[1].id).to_be("a1")
-	-- Nor is the other chat kept anywhere.
 	expect(app:has("#split-pane-b1")).to_be(false)
 	expect(app:error()).to_be_nil()
 end)
@@ -541,7 +506,6 @@ test("tabs kept from before keep their order, a split where its first chat stood
 	app:set_state("inset_split_trees", { { kind = "row", children = { { kind = "leaf", id = "a2" }, { kind = "leaf", id = "a3" } } } })
 	app:set_state("shell_session_tabs", { "a1", "a2", "b1", "a3" })
 	app:frames(30)
-	-- (Of the chats alone, one tab: the last.)
 	local kept = app:state("inset_split_trees") :: any
 	expect(#kept).to_be(2)
 	expect(kept[1].kind).to_be("row")
@@ -559,12 +523,10 @@ test("a tab's corner says a chat awaits you over one at work, and its × comes u
 	app:resize(1400, 800)
 	app:frames(30)
 	open(app, "Fix the build")
-	-- (Fix the build is at work; Ship the release awaits you; Write the docs, neither.)
 	split(app, { "a1", "a2" })
 	expect(has(app, "#session-tab-a1-state")).to_be(true)
 	expect(app:tree("#session-tab-a1-state"):find("Working", 1, true) ~= nil).to_be(true)
 
-	-- In a split with one awaiting you, that's what it says.
 	split(app, { "a1", "b1" })
 	expect(has(app, "#session-tab-a1-state")).to_be(true)
 	local both = app:tree("#session-tab-a1-state") :: string
@@ -645,7 +607,6 @@ test("a split turned from a row to a column has a divider that goes up and down"
 	expect(app:error()).to_be_nil()
 end)
 
--- The chosen tab's wash is one pill, gliding under whichever tab is chosen.
 test("the chosen tab's wash glides to the tab chosen", function()
 	local app = all_open()
 	app:click("#session-tab-a2")
@@ -655,7 +616,6 @@ test("the chosen tab's wash glides to the tab chosen", function()
 	expect(math.abs(pill.w - a2.w) <= 0.5).to_be(true)
 	app:click("#session-tab-b1")
 	app:frames(2)
-	-- (On its way: past where it was, short of where it goes.)
 	local b1 = box(app, "#session-tab-b1")
 	local mid = box(app, "#session-tab-chosen")
 	expect(mid.x > a2.x and mid.x < b1.x).to_be(true)
@@ -664,8 +624,6 @@ test("the chosen tab's wash glides to the tab chosen", function()
 	expect(app:error()).to_be_nil()
 end)
 
--- The tab for a chat alone, replaced as you navigate by one just as wide (both
--- titles as long as a tab's may show), still stands on the chosen tab's wash.
 test("a chat alone's tab replaced by one as wide still has the chosen tab's wash", function()
 	local app = mount("shell_fixture.luau")
 	app:resize(1400, 800)
@@ -689,12 +647,8 @@ test("a chat alone's tab replaced by one as wide still has the chosen tab's wash
 	expect(app:error()).to_be_nil()
 end)
 
--- The arrows go from tab to tab, choosing each, the keyboard going with them;
--- Home and End go to the ends.
 test("the arrows go from tab to tab, choosing each", function()
 	local app = all_open()
-	-- (Arriving on a1 gives its composer the keys; a press on the tab
-	-- already chosen gives them to the tab.)
 	app:click("#session-tab-a1")
 	app:frames(20)
 	app:click("#session-tab-a1")

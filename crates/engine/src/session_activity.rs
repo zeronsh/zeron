@@ -1,6 +1,3 @@
-//! One projection for local watchers, the synced registry, sidebar, and MCP.
-//! Native execution state stays separate from terminal-reported activity.
-
 use super::*;
 use zeron_proto::TerminalActivity;
 
@@ -29,11 +26,7 @@ impl SessionsEngine {
         }
         let inner = Arc::downgrade(&self.inner);
         let task = tokio::spawn(async move {
-            // Only checks: a refresh is stored once a heartbeat old, so this
-            // bounds terminal leases to a heartbeat plus one tick apart.
-            let mut tick = tokio::time::interval(super::HEARTBEAT_CHECK);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            tick.tick().await;
+            let mut tick = zeron_sync::wake::beat_interval(super::HEARTBEAT_CHECK);
             let mut previous = Vec::<Session>::new();
             loop {
                 let Some(inner) = inner.upgrade() else { break };
@@ -49,10 +42,6 @@ impl SessionsEngine {
                     &terminals.borrow_and_update(),
                     now,
                 );
-                // Unrelated native transitions must not turn terminal leases
-                // into per-event registry writes. Refresh them at most every
-                // heartbeat (each refresh is a stored write) unless an actual
-                // program report changed.
                 for row in &mut current {
                     if let Some(old) = previous_by_id.get(row.chat_id.as_str())
                         && old.terminal_activity == row.terminal_activity
@@ -71,12 +60,6 @@ impl SessionsEngine {
                         row.updated_at = native_at.unwrap_or(old.updated_at).max(old.updated_at);
                     }
                 }
-                // This task owns registry publication once installed, avoiding
-                // a native row racing a terminal projection and erasing it.
-                // A row whose chat hasn't reached this workspace yet is held
-                // back, and stays unpublished so it is written once the chat
-                // arrives (the chats watch wakes this loop) — not at the
-                // chat's next transition.
                 let mut unpublished = std::collections::HashSet::new();
                 for row in &current {
                     if previous_by_id
@@ -111,6 +94,7 @@ impl SessionsEngine {
                         true
                     }
                 });
+                let leasing = leases_running(&current);
                 previous = current
                     .into_iter()
                     .filter(|row| !unpublished.contains(&row.chat_id))
@@ -120,15 +104,13 @@ impl SessionsEngine {
                     changed = native.changed() => if changed.is_err() { break },
                     changed = terminals.changed() => if changed.is_err() { break },
                     changed = chats.changed() => if changed.is_err() { break },
-                    _ = tick.tick() => {},
+                    _ = tick.tick(), if leasing => {},
                 }
             }
         });
         *lock(&self.inner.activity_task) = Some(task);
     }
 
-    /// Drain the projection before the registry's final snapshot. Shutdown
-    /// closes PTYs first; no live terminal lease may survive an engine restart.
     pub(crate) async fn stop_activity_projection(&self) {
         let task = lock(&self.inner.activity_task).take();
         if let Some(task) = task {
@@ -160,6 +142,14 @@ impl SessionsEngine {
     }
 }
 
+fn leases_running(rows: &[Session]) -> bool {
+    rows.iter().any(|row| {
+        row.terminal_activity
+            .as_ref()
+            .is_some_and(|activity| activity.report.state.active())
+    })
+}
+
 fn project(
     device: &str,
     native: &[Session],
@@ -183,10 +173,9 @@ fn project(
             last_turn_outcome: None,
             terminal_activity: None,
             waiting: None,
+            blocked_on_wait: false,
         });
         row.terminal_activity = Some(activity.clone());
-        // OSC 7501 has no heartbeat requirement. The PTY owner supplies the
-        // registry lease, even for a quiet blocked program with no viewers.
         row.updated_at = row.updated_at.max(if activity.report.state.active() {
             now
         } else {
@@ -201,9 +190,6 @@ mod tests {
     use super::*;
     use zeron_proto::{ProgramInputKind, ProgramState, ProgramStatus};
 
-    /// A run can start before its chat's row reaches this workspace (it is
-    /// created on another device, or the row is still syncing). Its status
-    /// must land in the registry when the row does, not at the next change.
     #[tokio::test]
     async fn status_for_a_chat_whose_row_arrives_later_is_published_then() {
         let dir = tempfile::tempdir().unwrap();
@@ -259,6 +245,7 @@ mod tests {
             last_turn_outcome: None,
             terminal_activity: None,
             waiting: None,
+            blocked_on_wait: false,
         };
         let activity = TerminalActivity {
             terminal_id: "pty".into(),

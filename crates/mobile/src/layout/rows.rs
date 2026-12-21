@@ -1,12 +1,3 @@
-//! Transcript entries → rows. One row per top-level markdown block, user
-//! message, tool group, chip or image (desktop's `rows_for_entry` model), with
-//! stable keys (`{msg}#{part}.{block}`, `{msg}#g{n}`) so rows survive reparses
-//! and optimistic sends swap to host echoes without flicker.
-//!
-//! Everything here is width-independent: [`RowCore`]s hold prepared text and
-//! are rebuilt only when their source changes. Heights at a width are the
-//! frame's job.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +15,6 @@ use super::markdown::{Ctx, PBlock, PText, Px, place, place_text, prepare_block, 
 use super::style::{Family, TYPE, Weight};
 use super::tools::{ThoughtState, ToolGroup, place_tools};
 
-/// Row kinds the painter may style differently (e.g. context menus).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum RowKind {
     Markdown,
@@ -37,32 +27,25 @@ pub enum RowKind {
     Visual,
 }
 
-/// A user message awaiting its host echo (client-minted id = the echo's id).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingUser {
     pub id: String,
     pub text: String,
 }
 
-/// What the row builder reads from a session snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct TranscriptInput {
     pub entries: Vec<Arc<SessionMessageEntry>>,
     pub pending: Vec<PendingUser>,
-    /// A turn is running (drives the tail working indicator).
     pub working: bool,
     pub working_since_ms: Option<i64>,
     pub streaming: bool,
-    /// The chats this workspace lists, for an agent message's sender: its
-    /// live title and provider, and whether it opens.
     pub workspace: Option<Arc<zeron_client::workspace::WorkspaceSnapshot>>,
 }
 
-/// The link an agent message's sender caption opens: that chat.
 pub const OPEN_CHAT_SCHEME: &str = "zeron-chat";
 
 pub(crate) fn row_key(id: &str) -> u64 {
-    // FNV-1a: stable across launches so platform caches may persist keys.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in id.as_bytes() {
         h ^= *b as u64;
@@ -77,12 +60,9 @@ pub(crate) fn next_version() -> u64 {
 }
 
 pub(crate) struct UserBubble {
-    /// `Message from [mark] Chat` over the bubble, for a message another
-    /// chat sent through Zeron's `send_message`.
     pub sender: Option<PText>,
     pub text: PText,
     pub images: Vec<String>,
-    /// Non-image attachments (desktop-sent ZIPs, docs): icon asset + name.
     pub files: Vec<(String, PText)>,
     pub pending: bool,
     pub expanded: bool,
@@ -95,14 +75,11 @@ pub(crate) struct Chip {
     pub text: PText,
 }
 
-/// An error, as a card: a red wash with lighter red text, and, when signing
-/// in fixes it (signed out, a usage limit), a button that starts that.
 pub(crate) struct Notice {
     pub text: PText,
     pub action: Option<(&'static str, &'static str)>,
 }
 
-// Cores are built once and shared behind Arc; boxing variants only adds a hop.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Content {
     Block(PBlock),
@@ -110,16 +87,12 @@ pub(crate) enum Content {
     Tools(ToolGroup),
     Chip(Chip),
     Notice(Notice),
-    /// One muted line on the agent's side: `Message to [mark] Chat` for a
-    /// message this chat's agent sent. Faded while sending.
     Caption { text: PText, pending: bool },
     Image { reference: String },
     Working { since_ms: Option<i64>, streaming: bool },
-    /// An agent visual: its height comes from its worker.
     Visual(Arc<crate::visual::VisualSlot>),
 }
 
-/// A width-independent row: identity, top gap class and prepared content.
 pub(crate) struct RowCore {
     pub key: u64,
     pub version: u64,
@@ -129,7 +102,6 @@ pub(crate) struct RowCore {
     pub copy_text: String,
 }
 
-/// A row in transcript order: shared core + its context-dependent top gap.
 #[derive(Clone)]
 pub(crate) struct Placed {
     pub core: Arc<RowCore>,
@@ -147,7 +119,6 @@ pub(crate) enum Gap {
 
 pub(crate) mod geom {
     pub const MARGIN_X: f32 = 18.0;
-    /// The message column's width cap on wide screens (iPad, landscape).
     pub const READING_WIDTH: f32 = 768.0;
     pub const GAP_FIRST: f32 = 14.0;
     pub const GAP_TURN: f32 = 30.0;
@@ -157,16 +128,13 @@ pub(crate) mod geom {
     pub const BUBBLE_PAD_X: f32 = 15.0;
     pub const BUBBLE_PAD_Y: f32 = 10.0;
     pub const BUBBLE_RADIUS: f32 = 20.0;
-    /// Width of a trailing overflow fade.
     pub const FADE: f32 = 28.0;
     pub const BUBBLE_FOLD_LINES: usize = 8;
     pub const BUBBLE_FOLD_SHOW: usize = 6;
     pub const THUMB: f32 = 76.0;
     pub const FILE_PILL: f32 = 32.0;
-    /// Between a caption over a user bubble (an agent sender) and the bubble.
     pub const CAPTION_GAP: f32 = 6.0;
     pub const CHIP_LINE: f32 = 32.0;
-    /// Error cards: inner padding, and their action button.
     pub const NOTICE_PAD: f32 = 12.0;
     pub const NOTICE_BUTTON: f32 = 32.0;
     pub const NOTICE_BUTTON_W: f32 = 80.0;
@@ -190,7 +158,6 @@ impl Gap {
 
 struct PartState {
     parser: IncrementalParser,
-    /// Last source fed to the parser (ptr-cheap equality short-circuit).
     source_len: usize,
     source_hash: u64,
     streaming: bool,
@@ -203,28 +170,20 @@ struct EntryState {
     rows: Vec<Placed>,
 }
 
-/// Builds rows incrementally across snapshots.
 #[derive(Default)]
 pub(crate) struct RowBuilder {
     parts: HashMap<String, PartState>,
-    /// Reasoning parts' parse + prepared detail, keyed `{entry}#{part}`.
     pub(crate) thoughts: HashMap<String, ThoughtState>,
     entries: HashMap<String, EntryState>,
     pending: HashMap<String, (String, Arc<RowCore>)>,
     working: Option<Arc<RowCore>>,
     pub expanded: HashSet<u64>,
     pub collapsed: HashSet<u64>,
-    /// Per-tool inline detail overrides (row detail key → open).
     pub detail_open: HashMap<u64, bool>,
-    /// Visual rows' links to their workers, by visual id (kept across
-    /// rebuilds: the worker holds the same slot).
     pub visual_slots: HashMap<String, Arc<crate::visual::VisualSlot>>,
 }
 
 pub(crate) fn quick_hash(s: &str) -> u64 {
-    // Change detector for a part's text: the whole text, so a same-length
-    // rewrite is caught too. Only parts of messages that changed get here,
-    // and re-parsing them is already linear in their length.
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
@@ -232,7 +191,6 @@ pub(crate) fn quick_hash(s: &str) -> u64 {
 }
 
 impl RowBuilder {
-    /// Rows for `input`, reusing every row whose source is unchanged.
     pub fn build(&mut self, ctx: &mut Ctx, input: &TranscriptInput) -> Vec<Placed> {
         let mut out: Vec<Placed> = Vec::with_capacity(self.entries.len() * 2 + 4);
         let mut live_entries: HashSet<&str> = HashSet::with_capacity(input.entries.len());
@@ -278,7 +236,6 @@ impl RowBuilder {
         self.parts.retain(|id, _| live_parts.contains(id));
         self.thoughts.retain(|id, _| live_parts.contains(id));
 
-        // Optimistic sends not yet echoed by the host.
         let mut live_pending = HashSet::new();
         for p in &input.pending {
             if live_entries.contains(p.id.as_str()) {
@@ -324,23 +281,29 @@ impl RowBuilder {
         out
     }
 
-    /// Drop cached rows owning `key` so the next build re-prepares them
-    /// (disclosure toggles). Only that entry pays.
     pub fn invalidate(&mut self, key: u64) {
         self.entries.retain(|_, s| !s.rows.iter().any(|p| p.core.key == key));
         self.pending.retain(|_, (_, row)| row.key != key);
     }
 
-    /// Context outside the entry that changes its rows: gaps, and an agent
-    /// message's sender as the workspace lists it (a rename, a provider).
     fn entry_sig(&self, entry: &SessionMessageEntry, first: bool, prev: Option<MessageRole>, workspace: Option<&WorkspaceSnapshot>) -> u64 {
         let gaps = (first as u64) | ((prev.map_or(0, |r| r as u64 + 1)) << 1);
         use std::hash::{Hash, Hasher};
         if entry.role != MessageRole::User {
-            // Messages this agent sent: each recipient as the workspace lists it.
             let mut h = None::<std::collections::hash_map::DefaultHasher>;
             for part in &entry.parts {
-                let MessagePart::Tool { call, .. } = part else { continue };
+                let MessagePart::Tool { call, chats, .. } = part else { continue };
+                if zeron_proto::delegation::delegating(call).is_some() {
+                    let h = h.get_or_insert_with(|| {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        gaps.hash(&mut h);
+                        h
+                    });
+                    for chat in chats {
+                        recipient_chat(chat, workspace).hash(h);
+                        delegated_state(chat, workspace).hash(h);
+                    }
+                }
                 for message in zeron_proto::agent_messages::outgoing_messages(call).into_iter().flatten() {
                     let h = h.get_or_insert_with(|| {
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -400,6 +363,9 @@ impl RowBuilder {
                 .collect::<Vec<_>>()
                 .join("\n");
             let gap = if first { Gap::First } else { Gap::Turn };
+            if zeron_proto::delegation::wake_notice(&text).is_some() {
+                return rows;
+            }
             rows.push(Placed { core: Arc::new(self.user_row(ctx, &entry.id, &text, false, workspace)), gap });
             return rows;
         }
@@ -421,19 +387,36 @@ impl RowBuilder {
         let nparts = entry.parts.len();
         for (pi, part) in entry.parts.iter().enumerate() {
             match part {
-                // Consecutive tools and thoughts share a group; subagent
-                // spawns never share one with ordinary tools (desktop genus).
                 MessagePart::Tool { id, call, is_error, resolved, .. }
                     if let Some(sent) = zeron_proto::agent_messages::outgoing_messages(call) =>
                 {
-                    // A message to another chat reads as one line naming the
-                    // recipient, not a tool: it leaves the group, one line
-                    // per recipient.
                     flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
                     for (mi, message) in sent.iter().enumerate() {
                         let gap = gap_for(&rows, false);
                         let row = self.outgoing_row(ctx, &entry.id, &format!("{id}.m{mi}"), message, !*resolved, *is_error, workspace);
                         rows.push(Placed { core: Arc::new(row), gap });
+                    }
+                }
+                MessagePart::Tool { id, call, is_error, resolved, chats, .. }
+                    if let Some((kind, started)) = zeron_proto::delegation::delegating(call) =>
+                {
+                    flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
+                    for (mi, one) in started.iter().enumerate() {
+                        let gap = gap_for(&rows, false);
+                        let chat = chats.get(mi).filter(|chat| !chat.is_empty());
+                        let failed = *is_error || (!chats.is_empty() && chat.is_none());
+                        let lead = delegated_lead(kind, failed);
+                        let core = delegated_row_core(
+                            ctx,
+                            &entry.id,
+                            &format!("{id}.d{mi}"),
+                            lead,
+                            chat.or(one.chat.as_ref()),
+                            one,
+                            !*resolved,
+                            workspace,
+                        );
+                        rows.push(Placed { core: Arc::new(core), gap });
                     }
                 }
                 MessagePart::Tool { call, .. } => {
@@ -502,11 +485,8 @@ impl RowBuilder {
                             use zeron_proto::view::InputOutcome;
                             let (text, white_space) = match zeron_proto::view::input_outcome(questions, *resolved, answers.as_deref()) {
                                 InputOutcome::Pending => (questions.first().map_or("Awaiting your answer…".to_owned(), |q| q.question.clone()), WhiteSpace::Normal),
-                                // Resolved before answers were recorded.
                                 InputOutcome::Unrecorded => ("Answered a question".to_owned(), WhiteSpace::Normal),
                                 InputOutcome::Closed(line) => (line.to_string(), WhiteSpace::Normal),
-                                // `Recherche → Deep dive`, one line per question: each
-                                // line is already single-line, so the breaks are the joins.
                                 InputOutcome::Answered(lines) => (lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"), WhiteSpace::PreLine),
                             };
                             let gap = gap_for(&rows, false);
@@ -557,8 +537,6 @@ impl RowBuilder {
         let mut next = Vec::with_capacity(tree.blocks.len());
         for (bi, block) in tree.blocks.iter().enumerate() {
             let copy = text.get(block.range.clone()).unwrap_or("").trim_end();
-            // Same rendering isn't enough: the source can still differ (a
-            // closing `**` that renders identically) and Copy reads the source.
             let reuse = state
                 .blocks
                 .get(bi)
@@ -566,7 +544,6 @@ impl RowBuilder {
                 .map(|(_, core)| core.clone());
             let core = reuse.unwrap_or_else(|| {
                 let id = format!("{pkey}.{bi}");
-                // Each block is its own row: its formulas share one budget.
                 ctx.math_area = 0.0;
                 let content = prepare_block(ctx, &block.block, 0, false);
                 Arc::new(RowCore {
@@ -584,8 +561,6 @@ impl RowBuilder {
         next
     }
 
-    /// A message this chat's agent sent another (`send_message`): one line
-    /// naming the recipient. Faded while sending; a failed send says so.
     #[allow(clippy::too_many_arguments)]
     fn outgoing_row(
         &mut self,
@@ -602,7 +577,6 @@ impl RowBuilder {
         RowCore {
             key: row_key(&format!("{entry_id}#{part_id}")),
             version: next_version(),
-            // Agent content, not a prompt: user rows anchor the turn scroll.
             kind: RowKind::Markdown,
             entry_id: Arc::from(entry_id),
             content: Content::Caption { text: chat_caption(ctx, lead, &title, harness.as_deref(), id.as_deref()), pending },
@@ -612,36 +586,31 @@ impl RowBuilder {
 
     fn user_row(&mut self, ctx: &mut Ctx, id: &str, content: &str, pending: bool, workspace: Option<&WorkspaceSnapshot>) -> RowCore {
         let key = row_key(&format!("{id}#u"));
-        // An agent's message: its sender rides over the bubble, and only the
-        // body under the routing header goes in it.
         let (sender, content) = match zeron_proto::agent_messages::agent_message_sender(content) {
             Some((sender, body)) => (Some(sender_caption(ctx, &sender, workspace)), body),
             None => (None, content),
         };
-        // Shared parser: strips the image trailer *and* hidden Appshot context.
         let parsed = zeron_client::attachments::parse_user_message(content);
         let (size, lh) = TYPE.body;
         let style = ctx.typo.style(Family::Sans, Weight::Regular, false, size);
         let lh = ctx.typo.px(lh);
-        // Chips stand in for their attachments (as on the desktop): those
-        // leave the strip, and an image chip opens its upload on tap.
         let mentions = zeron_proto::attachment_mentions::attachment_mentions(&parsed.text);
         let chipped = |path: &str| mentions.iter().any(|mention| mention.names_attachment(path));
         let previews: Vec<(u32, String)> = mentions
             .iter()
-            .filter(|mention| mention.is_image)
+            .filter(|mention| {
+                mention.is_image
+                    || zeron_proto::attachment_mentions::is_image_path(&mention.label)
+            })
             .filter_map(|mention| {
                 let image = parsed.images.iter().find(|image| mention.names_attachment(&image.path))?;
                 Some((mention.index, image.path.clone()))
             })
             .collect();
         let text = prepare_user_text(ctx, parsed.text.trim(), style, lh, &previews);
-        // Copied text reads attachment chips as their plain label.
         let body = zeron_proto::attachment_mentions::attachment_mention_prompt(&parsed.text);
         let (msize, mlh) = TYPE.small;
         let mstyle = ctx.typo.style(Family::Sans, Weight::Medium, false, msize);
-        // Only images go to image widgets; other files (desktop-sent ZIPs)
-        // get a name pill, never an image load.
         let (images, others): (Vec<_>, Vec<_>) = parsed
             .images
             .into_iter()
@@ -684,8 +653,6 @@ impl RowBuilder {
 
 }
 
-/// One chip in a sent prompt: its source range, label and icon, and for an
-/// image chip the link that opens its upload.
 struct UserChip {
     range: std::ops::Range<usize>,
     label: String,
@@ -693,7 +660,6 @@ struct UserChip {
     open: Option<String>,
 }
 
-/// The link an image chip opens: the host attachment ref, percent-encoded.
 fn image_preview_link(reference: &str) -> String {
     let mut out = String::from("zeron-preview://image?ref=");
     for byte in reference.bytes() {
@@ -706,10 +672,6 @@ fn image_preview_link(reference: &str) -> String {
     out
 }
 
-/// The chips a sent prompt's canonical links read as, like the desktop's:
-/// files and folders (`zeron-file:`), skills and commands (`zeron-invoke:`),
-/// and attachments (`zeron-image:` / `zeron-attachment:`), in text order.
-/// `previews` pairs image chip numbers with the uploads they open.
 fn user_chips(body: &str, previews: &[(u32, String)]) -> Vec<UserChip> {
     let mut chips: Vec<UserChip> = zeron_proto::file_mentions::file_mention_links(body)
         .into_iter()
@@ -726,17 +688,20 @@ fn user_chips(body: &str, previews: &[(u32, String)]) -> Vec<UserChip> {
         icon: if invocation.prefix() == '/' { "command" } else { "wand.and.stars" }.to_owned(),
         open: None,
     }));
-    chips.extend(zeron_proto::attachment_mentions::attachment_mentions(body).into_iter().map(|mention| UserChip {
-        range: mention.range,
-        icon: if mention.is_image { "photo".to_owned() } else { file_icon_asset(&mention.label) },
-        open: previews
-            .iter()
-            .find(|(index, _)| mention.is_image && *index == mention.index)
-            .map(|(_, reference)| image_preview_link(reference)),
-        label: mention.label,
+    chips.extend(zeron_proto::attachment_mentions::attachment_mentions(body).into_iter().map(|mention| {
+        let is_image = mention.is_image
+            || zeron_proto::attachment_mentions::is_image_path(&mention.label);
+        UserChip {
+            range: mention.range,
+            icon: if is_image { "photo".to_owned() } else { file_icon_asset(&mention.label) },
+            open: previews
+                .iter()
+                .find(|(index, _)| is_image && *index == mention.index)
+                .map(|(_, reference)| image_preview_link(reference)),
+            label: mention.label,
+        }
     }));
     chips.sort_by_key(|chip| chip.range.start);
-    // Links never nest; drop any overlap rather than paint two chips at once.
     let mut end = 0;
     chips.retain(|chip| {
         let keep = chip.range.start >= end;
@@ -748,15 +713,11 @@ fn user_chips(body: &str, previews: &[(u32, String)]) -> Vec<UserChip> {
     chips
 }
 
-/// User prompt text with its canonical links shown as atomic chips: the
-/// desktop's soft pill with an icon well, the label in the body font.
 fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, lh: f32, previews: &[(u32, String)]) -> PText {
     let chips = user_chips(body, previews);
     if chips.is_empty() {
         return prepare_plain(ctx, body, style, lh, ColorRole::Text, WhiteSpace::PreWrap);
     }
-    // The pill sits two points inside the line box, centered like the
-    // desktop's; its icon well is the pill's height less a point each side.
     let chip_h = lh - ctx.typo.px(4.0);
     let chip_pad = (1.0 + (chip_h - 2.0) + ctx.typo.px(5.0), ctx.typo.px(6.0));
     let mut text = String::with_capacity(body.len());
@@ -765,7 +726,6 @@ fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, l
     let mut badges = Vec::new();
     let mut links = Vec::new();
     let mut at = 0;
-    // Returns the index of the span pushed for a non-empty piece.
     let mut push = |text: &mut String, piece: &str, pad: (f32, f32), atomic: bool, link: Option<u16>| {
         if piece.is_empty() {
             return None;
@@ -860,9 +820,64 @@ fn notice_row(ctx: &mut Ctx, entry_id: &str, part_id: &str, message: &str) -> Ro
     }
 }
 
-/// An agent message's sender as this workspace lists it: its live title
-/// (the header's for an untitled or unlisted chat), its provider, and
-/// whether it is listed (and so opens).
+fn delegated_lead(kind: zeron_proto::delegation::DelegatingKind, failed: bool) -> &'static str {
+    use zeron_proto::delegation::DelegatingKind;
+    match (kind, failed) {
+        (DelegatingKind::Subagents, false) => "Delegated to",
+        (DelegatingKind::Subagents, true) => "Couldn't delegate to",
+        (DelegatingKind::Chats, false) => "Started",
+        (DelegatingKind::Chats, true) => "Couldn't start",
+        (DelegatingKind::Message, false) => "Message to",
+        (DelegatingKind::Message, true) => "Couldn't message",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delegated_row_core(
+    ctx: &mut Ctx,
+    entry_id: &str,
+    part: &str,
+    lead: &str,
+    chat: Option<&String>,
+    one: &zeron_proto::delegation::Delegating,
+    pending: bool,
+    workspace: Option<&WorkspaceSnapshot>,
+) -> RowCore {
+    let listed = chat.map(|chat| recipient_chat(chat, workspace));
+    let opens = listed.as_ref().and_then(|(_, _, id)| id.clone());
+    let called = one.title.clone();
+    let (title, harness) = match listed {
+        Some((title, harness, Some(_))) => (title, harness),
+        _ => (called.unwrap_or_else(|| "a subagent".into()), one.harness.clone()),
+    };
+    let note = opens.as_deref().and_then(|id| delegated_state(id, workspace));
+    let copy = match note {
+        Some((word, _)) => format!("{lead} {title} · {word}"),
+        None => format!("{lead} {title}"),
+    };
+    RowCore {
+        key: row_key(&format!("{entry_id}#{part}")),
+        version: next_version(),
+        kind: RowKind::Markdown,
+        entry_id: Arc::from(entry_id),
+        content: Content::Caption {
+            text: chat_caption_with(ctx, lead, &title, harness.as_deref(), opens.as_deref(), note),
+            pending,
+        },
+        copy_text: copy,
+    }
+}
+
+fn delegated_state(chat: &str, workspace: Option<&WorkspaceSnapshot>) -> Option<(&'static str, ColorRole)> {
+    let row = workspace?.session(chat)?;
+    match row.indicator {
+        zeron_proto::ChatIndicator::Working | zeron_proto::ChatIndicator::Waiting => Some(("Working", ColorRole::TextTertiary)),
+        zeron_proto::ChatIndicator::AwaitingInput => Some(("Needs you", ColorRole::Warning)),
+        zeron_proto::ChatIndicator::Errored => Some(("Failed", ColorRole::Danger)),
+        zeron_proto::ChatIndicator::Completed | zeron_proto::ChatIndicator::Idle => None,
+    }
+}
+
 fn sender_chat(sender: &zeron_proto::agent_messages::AgentSender, workspace: Option<&WorkspaceSnapshot>) -> (String, Option<String>, bool) {
     let row = workspace.and_then(|ws| ws.session(&sender.chat_id));
     let title = row
@@ -873,9 +888,6 @@ fn sender_chat(sender: &zeron_proto::agent_messages::AgentSender, workspace: Opt
     (title, row.and_then(|row| row.harness.clone()).filter(|h| !h.is_empty()), row.is_some())
 }
 
-/// The chat a message this agent sent went to, as this workspace lists it:
-/// its title (the call's own key when unlisted), its provider, and its id
-/// when listed (and so it opens).
 fn recipient_chat(key: &str, workspace: Option<&WorkspaceSnapshot>) -> (String, Option<String>, Option<String>) {
     let row = workspace.and_then(|ws| {
         let chats: Vec<(&str, Option<&str>)> = ws
@@ -894,34 +906,49 @@ fn recipient_chat(key: &str, workspace: Option<&WorkspaceSnapshot>) -> (String, 
     (title, row.harness.clone().filter(|h| !h.is_empty()), Some(row.id.clone()))
 }
 
-/// `Message from [mark] Chat`, the desktop's caption over an agent-sent
-/// bubble: the sending chat's provider mark (a chat glyph when unknown) and
-/// title, which opens that chat when the workspace lists it.
 fn sender_caption(ctx: &mut Ctx, sender: &zeron_proto::agent_messages::AgentSender, workspace: Option<&WorkspaceSnapshot>) -> PText {
     let (title, harness, known) = sender_chat(sender, workspace);
     chat_caption(ctx, "Message from", &title, harness.as_deref(), known.then_some(sender.chat_id.as_str()))
 }
 
-/// `{lead} [mark] Chat`: a muted one-line caption over a message between
-/// chats, the chat's provider mark (a chat glyph when unknown) beside its
-/// title, which opens chat `open`.
 fn chat_caption(ctx: &mut Ctx, lead: &str, title: &str, harness: Option<&str>, open: Option<&str>) -> PText {
+    chat_caption_with(ctx, lead, title, harness, open, None)
+}
+
+fn chat_caption_with(
+    ctx: &mut Ctx,
+    lead: &str,
+    title: &str,
+    harness: Option<&str>,
+    open: Option<&str>,
+    note: Option<(&str, ColorRole)>,
+) -> PText {
     let (size, lh) = TYPE.small;
     let regular = ctx.typo.style(Family::Sans, Weight::Regular, false, size);
     let medium = ctx.typo.style(Family::Sans, Weight::Medium, false, size);
     let lh = ctx.typo.px(lh);
     let mark = ctx.typo.px(14.0);
-    // The mark rides a zero-width word joiner's padding, with a space on
-    // either side, so it sits as far from the title as from the lead.
-    let text = format!("{lead} \u{2060} {title}");
+    let mut text = format!("{lead} \u{2060} {title}");
     let split = lead.len() + 1;
-    let spans = vec![
+    let named = text.len();
+    if let Some((word, _)) = note {
+        text.push_str(" · ");
+        text.push_str(word);
+    }
+    let mut spans = vec![
         zeron_text::Span { range: 0..split, style: regular.id, pad_start: 0.0, pad_end: 0.0, atomic: false, inline_box: None },
-        zeron_text::Span { range: split..text.len(), style: medium.id, pad_start: mark + 4.0, pad_end: 0.0, atomic: false, inline_box: None },
+        zeron_text::Span { range: split..named, style: medium.id, pad_start: mark + 4.0, pad_end: 0.0, atomic: false, inline_box: None },
     ];
+    if note.is_some() {
+        spans.push(zeron_text::Span { range: named..text.len(), style: regular.id, pad_start: 0.0, pad_end: 0.0, atomic: false, inline_box: None });
+    }
     let icon = harness.map_or_else(|| "bubble.left".to_owned(), |h| format!("brand:{h}"));
-    // One link (one tap target, one accessibility element): the chat.
-    let paint = |link| super::markdown::SpanPaint { color: ColorRole::TextSecondary, decoration: super::display::Decoration::None, link, chip: false };
+    let paint_in = |color, link| super::markdown::SpanPaint { color, decoration: super::display::Decoration::None, link, chip: false };
+    let paint = |link| paint_in(ColorRole::TextSecondary, link);
+    let mut paints = vec![paint(None), paint(open.map(|_| 0))];
+    if let Some((_, ink)) = note {
+        paints.push(paint_in(ink, None));
+    }
     let p = zeron_text::prepare(
         &ctx.typo.book,
         ctx.cache,
@@ -933,7 +960,7 @@ fn chat_caption(ctx: &mut Ctx, lead: &str, title: &str, harness: Option<&str>, o
         p,
         lh,
         base: super::style::baseline(lh, regular),
-        paints: vec![paint(None), paint(open.map(|_| 0))],
+        paints,
         links: open.map(|id| format!("{OPEN_CHAT_SCHEME}://open?id={id}")).into_iter().collect(),
         chip: (0.0, 0.0),
         badges: Vec::new(),
@@ -942,9 +969,6 @@ fn chat_caption(ctx: &mut Ctx, lead: &str, title: &str, harness: Option<&str>, o
     }
 }
 
-/// The provider-switch seam: "Switched from [logo] to [logo]", each
-/// provider by its logo alone (its name stays in the copied text). A seam
-/// written without harness ids names them instead.
 fn switch_row(ctx: &mut Ctx, entry_id: &str, part_id: &str, from: (&str, Option<&str>), to: (&str, Option<&str>)) -> RowCore {
     let (size, lh) = TYPE.small;
     let style = ctx.typo.style(Family::Sans, Weight::Medium, false, size);
@@ -955,8 +979,6 @@ fn switch_row(ctx: &mut Ctx, entry_id: &str, part_id: &str, from: (&str, Option<
     let mut marks = Vec::new();
     let mut push = |text: &mut String, piece: &str, harness: Option<&str>| {
         let start = text.len();
-        // A logo stands in for the name: a zero-width word joiner carries the
-        // padding the logo is drawn in.
         text.push_str(if harness.is_some() { "\u{2060}" } else { piece });
         let pad = if harness.is_some() { mark + 4.0 } else { 0.0 };
         spans.push(zeron_text::Span { range: start..text.len(), style: style.id, pad_start: pad, pad_end: 0.0, atomic: harness.is_some(), inline_box: None });
@@ -994,16 +1016,11 @@ fn switch_row(ctx: &mut Ctx, entry_id: &str, part_id: &str, from: (&str, Option<
     }
 }
 
-/// The message column's width in a viewport `width` wide.
 pub(crate) fn column_width(px: Px, width: f32) -> f32 {
     use geom::*;
-    // Comfortable measure on iPad/landscape: cap the column, center it.
     (width - px.v(MARGIN_X) * 2.0).clamp(40.0, px.v(READING_WIDTH))
 }
 
-/// Lays out (and optionally paints) one row at `width` (full viewport width).
-/// `visual` is a visual row's measured height (its slot's, read with the
-/// frame's version).
 pub(crate) fn place_row(
     core: &RowCore,
     gap: Gap,
@@ -1035,7 +1052,6 @@ pub(crate) fn place_row(
             h.max(th + px.v(8.0))
         }
         Content::Caption { text, pending } => {
-            // Left-aligned like the agent's text; a long title fades.
             if let Some(out) = out.as_deref_mut() {
                 let w = text.p.max_content_width().ceil().min(cw);
                 let first = out.runs.len();
@@ -1049,9 +1065,6 @@ pub(crate) fn place_row(
             text.lh
         }
         Content::Notice(n) => {
-            // Card: padding, the warning glyph beside the text, and the
-            // action button trailing it; text and button centered on each
-            // other.
             let pad = px.v(NOTICE_PAD);
             let icon = px.v(16.0);
             let gap = px.v(10.0);
@@ -1059,7 +1072,6 @@ pub(crate) fn place_row(
             let button = n.action.map(|_| (px.v(NOTICE_BUTTON_W), px.v(NOTICE_BUTTON)));
             let trailing = button.map_or(0.0, |(w, _)| w + gap);
             let text_w = (cw - (text_x - x) - pad - trailing).max(px.v(40.0));
-            // Measure first (no output), then paint the card under the text.
             let th = place_text(&n.text, text_x, top + pad, text_w, None);
             let body = button.map_or(th, |(_, bh)| th.max(bh));
             let h = body + pad * 2.0;
@@ -1091,7 +1103,6 @@ pub(crate) fn place_row(
             side
         }
         Content::Visual(slot) => {
-            // Until its worker has measured it: the loading line.
             let h = visual.unwrap_or(px.v(VISUAL_LOADING));
             if let Some(out) = out {
                 out.widget(WidgetKind::Visual { id: slot.id.clone() }, (x, top, cw, h), None);
@@ -1116,15 +1127,9 @@ pub(crate) fn place_row(
     top + body
 }
 
-/// Draw at most `max_lines` of `t`; returns the drawn height. Overflow
-/// fades instead of cutting: a one-line slot keeps the line unwrapped and
-/// fades it out at the slot's right edge; a multi-line slot fades its last
-/// visible line downward.
 pub(crate) fn place_text_lines(t: &PText, x: f32, y: f32, width: f32, max_lines: usize, px: Px, out: &mut DisplayBuilder) -> f32 {
     let runs_before = out.runs.len();
     if max_lines == 1 && t.p.max_content_width() > width {
-        // One unwrapped line; runs starting past the slot are dropped, the
-        // straddling one is clipped by the fade.
         place_text(t, x, y, t.p.max_content_width() + 1.0, Some(out));
         let limit = x + width;
         let first_baseline = y + t.base;
@@ -1169,29 +1174,24 @@ fn place_user(u: &UserBubble, px: Px, x: f32, y: f32, cw: f32, out: Option<&mut 
     let side = px.v(THUMB);
     let gap = px.v(6.0);
     let pill_h = px.v(FILE_PILL);
-    // Thumbnails row, then one pill per file, stacked above the bubble.
     let files_y = if u.images.is_empty() { 0.0 } else { side + gap };
     let attach_h = (files_y + u.files.len() as f32 * (pill_h + gap) - gap).max(0.0);
     let thumbs_h = if attach_h > 0.0 { attach_h + if bubble_h > 0.0 { px.v(8.0) } else { 0.0 } } else { 0.0 };
     let caption_h = u.sender.as_ref().map_or(0.0, |c| c.lh + px.v(CAPTION_GAP));
     let h = caption_h + thumbs_h + bubble_h;
     let Some(out) = out else { return h };
-    // The sender caption, right-aligned over everything and never wider than
-    // the bubble under it; a long title fades.
     if let Some(caption) = &u.sender {
         let under = if bubble_h > 0.0 { bubble_w } else { max_w };
         let cw_caption = caption.p.max_content_width().ceil().min(under);
         place_text_lines(caption, x + cw - cw_caption, y, cw_caption, 1, px, out);
     }
     let y = y + caption_h;
-    // Thumbnails right-aligned above the bubble.
     let mut tx = x + cw - side;
     for img in u.images.iter().rev() {
         out.fill(tx, y, side, side, px.v(12.0), ColorRole::ChipBackground);
         out.widget(WidgetKind::Image { reference: img.clone() }, (tx, y, side, side), None);
         tx -= side + gap;
     }
-    // Files: right-aligned icon + name pills; long names fade at the edge.
     let is = px.v(16.0);
     let inset = px.v(10.0) + is + px.v(8.0);
     let chrome = inset + px.v(12.0);
@@ -1217,7 +1217,6 @@ fn place_user(u: &UserBubble, px: Px, x: f32, y: f32, cw: f32, out: Option<&mut 
             out.widget(WidgetKind::Disclosure { expanded: u.expanded }, (bx, my - px.v(8.0), bubble_w, u.more.lh + px.v(16.0)), None);
         }
         if u.pending {
-            // Faded until the host echoes it; the painter animates alpha.
             for r in out.runs.iter_mut().rev().take_while(|r| r.baseline >= by) {
                 r.color = ColorRole::TextSecondary;
             }
@@ -1226,12 +1225,10 @@ fn place_user(u: &UserBubble, px: Px, x: f32, y: f32, cw: f32, out: Option<&mut 
     h
 }
 
-/// Heap held by a row's prepared text (diagnostics; blocks recurse).
 pub(crate) fn content_heap_bytes(content: &Content) -> usize {
     fn formula_bytes(f: &zatex::Formula) -> usize {
         f.items.capacity() * std::mem::size_of::<zatex::Item>()
     }
-    // The side table itself, then each formula's items.
     fn math_bytes(t: &PText) -> usize {
         t.math.capacity() * std::mem::size_of::<(usize, zatex::Formula)>() + t.math.iter().map(|(_, f)| formula_bytes(f)).sum::<usize>()
     }

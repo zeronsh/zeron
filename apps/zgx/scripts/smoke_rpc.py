@@ -1,4 +1,3 @@
-"""A minimal IPC call to an isolated zeron engine: rpc.py <port> <data_dir> <method> <json params>."""
 import base64, json, os, socket, struct, sys
 
 port, data_dir, method, params = int(sys.argv[1]), sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
@@ -41,7 +40,7 @@ def recv():
             n = struct.unpack(">Q", recv_exact(8))[0]
         payload = recv_exact(n)
         op = b0 & 0x0F
-        if op == 9:  # ping
+        if op == 9:
             continue
         message += payload
         if b0 & 0x80:

@@ -1,5 +1,3 @@
--- Onboarding: a hero, a step header, and option cards (one, or several).
-
 local onboarding = require("@ds/onboarding")
 local Button = require("@ds/button")
 local Mark = require("@ds/mark")

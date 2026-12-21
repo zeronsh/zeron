@@ -1,17 +1,3 @@
-//! The hosted model list: a small JSON file on Zeron's edge
-//! (`<edge>/models/v1.json`) that lets the model pickers learn new models,
-//! a better order and better labels without a Zeron release.
-//!
-//! It only ever adjusts the catalog the harness already built (curated rows
-//! plus what the installed CLI reports): it can add a row the installed CLI is
-//! new enough for, reorder rows, relabel them and hide them. It never changes
-//! what a row launches, its effort ladder or options of a row that exists, and
-//! a bad, oversized or missing list leaves the built-in catalog as it is.
-//!
-//! The engine fetches it (so every client and device it serves gets it),
-//! lazily when a catalog is listed and the copy on disk is older than
-//! [`TTL`], with `If-None-Match`. The last good list is kept on disk and used
-//! offline; a list that fails [`validate`] is dropped and never cached.
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -21,11 +7,8 @@ use std::{
 };
 use zeron_proto::{HarnessId, Model, ModelOption, ModelOptionChoice, ReasoningLevel};
 
-/// The schema this engine reads. A breaking change ships at a new path
-/// (`/models/v2.json`) with `schema: 2`; this engine keeps reading v1.
 pub const SCHEMA: u32 = 1;
 pub const PATH: &str = "/models/v1.json";
-/// Larger bodies are refused unread past this many bytes.
 pub const MAX_BYTES: usize = 64 * 1024;
 const MAX_HARNESSES: usize = 16;
 const MAX_MODELS: usize = 100;
@@ -33,21 +16,15 @@ const MAX_ALIASES: usize = 8;
 const MAX_ID: usize = 128;
 const MAX_LABEL: usize = 64;
 const MAX_DESCRIPTION: usize = 200;
-/// How long a fetched list is fresh; after this a listing refetches it.
 pub const TTL: Duration = Duration::from_secs(6 * 60 * 60);
-/// After a failed fetch, wait this long before the next try.
 const RETRY: Duration = Duration::from_secs(30 * 60);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_EDGE: &str = "https://edge.zeron.sh";
-
-// ── format ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostedList {
     pub schema: u32,
-    /// Keyed by the harness's wire id (`claude-code`, `codex`, …). Unknown
-    /// harness ids are kept and ignored (a newer list may name more).
     #[serde(default)]
     pub harnesses: HashMap<String, HostedHarness>,
 }
@@ -62,33 +39,19 @@ pub struct HostedHarness {
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostedModel {
-    /// The id the CLI is launched with. Matches a catalog row exactly.
     pub id: String,
     pub label: Option<String>,
     pub description: Option<String>,
-    /// Lower sorts first. Rows the list doesn't order stay after the row
-    /// they followed.
     pub order: Option<i32>,
-    /// Preselect this row. Only used when the catalog didn't come from the
-    /// CLI itself (the CLI's own default always wins).
     #[serde(default)]
     pub default: bool,
-    /// The oldest CLI version that runs this model. Required to add a row;
-    /// on an existing row, an older (known) CLI hides it.
     pub min_cli: Option<String>,
     #[serde(default)]
     pub hidden: bool,
-    /// Other ids the CLI may report for this model (a dated snapshot, a
-    /// gateway name). When both are listed, the alias row folds into this one.
     #[serde(default)]
     pub aliases: Vec<String>,
-    /// For an added row only: its effort ladder, in the CLI's words
-    /// (`low`, `medium`, `high`, `xhigh`, `max`).
     #[serde(default)]
     pub efforts: Vec<String>,
-    /// For an added row only: named option sets the engine knows
-    /// (`fastMode`, `thinking`, `contextWindow`, `contextWindow1m`). Unknown
-    /// names are skipped.
     #[serde(default)]
     pub options: Vec<String>,
 }
@@ -106,8 +69,6 @@ fn valid_text(text: &str, max: usize) -> bool {
     !trimmed.is_empty() && trimmed.chars().count() <= max && !text.chars().any(char::is_control)
 }
 
-/// Parse and check a hosted list. Any error rejects the whole list: a list
-/// that is half right is not used at all.
 pub fn validate(bytes: &[u8]) -> Result<HostedList, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!(
@@ -204,8 +165,6 @@ fn select(id: &str, label: &str, choices: [(&str, &str); 2], default: &str) -> M
     }
 }
 
-/// The option sets a hosted row may name: the same selects the curated
-/// catalogs build, so an added row reads like a curated one.
 fn option(name: &str) -> Option<ModelOption> {
     let toggle = |id, label| select(id, label, [("off", "Off"), ("on", "On")], "off");
     let window = |default| {
@@ -225,14 +184,9 @@ fn option(name: &str) -> Option<ModelOption> {
     })
 }
 
-// ── merge ───────────────────────────────────────────────────────────────
-
-/// What the catalog was built from, for the default rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// From the CLI (live, or its saved copy): its default stands.
     Cli,
-    /// The built-in rows only: a hosted default may replace the built-in guess.
     BuiltIn,
 }
 
@@ -243,20 +197,6 @@ fn too_old(min: Option<&str>, cli: Option<&semver::Version>) -> bool {
     }
 }
 
-/// Apply one harness's hosted entries to the catalog it built. `cli` is the
-/// installed CLI's version, when known.
-///
-/// The rules, in order:
-/// 1. Aliases: when a row and its alias are both listed, the alias row goes
-///    (its default mark moves to the row).
-/// 2. Add: an entry with no row becomes one only if it has `minCli` and the
-///    CLI is known to be at least that version, and it isn't hidden.
-/// 3. Relabel: `label` / `description` replace the row's text.
-/// 4. Hide: `hidden`, or `minCli` above a known CLI, drops the row — never the
-///    preselected row, and never every row.
-/// 5. Default: on a built-in catalog, a hosted default row is preselected.
-/// 6. Order: rows with `order` sort by it; every other row stays right after
-///    the row it followed.
 pub fn apply(
     mut models: Vec<Model>,
     hosted: &HostedHarness,
@@ -269,7 +209,6 @@ pub fn apply(
     let cli = cli.and_then(|v| semver::Version::parse(v.trim()).ok());
     let entry = |id: &str| hosted.models.iter().find(|m| m.id == id);
 
-    // 1. aliases
     for hosted in &hosted.models {
         if !models.iter().any(|m| m.id == hosted.id) {
             continue;
@@ -286,7 +225,6 @@ pub fn apply(
         }
     }
 
-    // 2. add
     for hosted in &hosted.models {
         let known_alias = hosted
             .aliases
@@ -318,7 +256,6 @@ pub fn apply(
         });
     }
 
-    // 3. relabel
     for model in &mut models {
         if let Some(hosted) = entry(&model.id) {
             if let Some(label) = &hosted.label {
@@ -330,7 +267,6 @@ pub fn apply(
         }
     }
 
-    // 4. hide
     let hide = |model: &Model| {
         !model.default
             && entry(&model.id)
@@ -340,7 +276,6 @@ pub fn apply(
         models.retain(|m| !hide(m));
     }
 
-    // 5. default
     if source == Source::BuiltIn
         && let Some(default) = hosted.models.iter().find(|h| h.default)
         && models.iter().any(|m| m.id == default.id)
@@ -350,7 +285,6 @@ pub fn apply(
         }
     }
 
-    // 6. order
     let mut key = i64::MIN;
     let mut keyed: Vec<(i64, Model)> = models
         .into_iter()
@@ -365,15 +299,12 @@ pub fn apply(
     keyed.into_iter().map(|(_, model)| model).collect()
 }
 
-// ── cache + fetch ──────────────────────────────────────────────────────
-
 #[derive(Serialize, Deserialize)]
 struct Saved {
     schema_version: u32,
     fetched_at: u64,
     url: String,
     etag: Option<String>,
-    /// The list as served (re-validated on every read).
     body: String,
 }
 
@@ -384,8 +315,6 @@ fn now() -> u64 {
         .as_secs()
 }
 
-/// The list's URL on `edge`, or `None` when that edge may not serve it: only
-/// HTTPS on Zeron's own domain (`zeron.sh` and its subdomains).
 pub fn list_url(edge: &str) -> Option<String> {
     let url = reqwest::Url::parse(edge.trim()).ok()?;
     let host = url.host_str()?;
@@ -398,13 +327,10 @@ struct State {
     list: Option<HostedList>,
     fetched_at: u64,
     etag: Option<String>,
-    /// No fetch before this (unix seconds): backoff after a failure.
     retry_at: u64,
     fetching: bool,
 }
 
-/// The engine's copy of the hosted list: read from disk once, refreshed in
-/// the background, applied to every catalog the engine lists.
 pub struct HostedModels {
     path: PathBuf,
     url: Option<String>,
@@ -413,7 +339,6 @@ pub struct HostedModels {
 }
 
 impl HostedModels {
-    /// For the engine's own edge (`ZERON_EDGE_URL`, production's when unset).
     pub fn for_engine(data_dir: &Path) -> Arc<Self> {
         let edge = std::env::var("ZERON_EDGE_URL")
             .ok()
@@ -426,8 +351,6 @@ impl HostedModels {
         Self::new(data_dir, url, false)
     }
 
-    /// The one copy per data dir, shared by every catalog listing. Unit
-    /// tests get one that never fetches.
     pub fn shared(data_dir: &Path) -> Arc<Self> {
         static SHARED: std::sync::OnceLock<Mutex<HashMap<PathBuf, Arc<HostedModels>>>> =
             std::sync::OnceLock::new();
@@ -444,7 +367,6 @@ impl HostedModels {
             .clone()
     }
 
-    /// `insecure_for_tests` lets a test serve plain HTTP from loopback.
     fn new(data_dir: &Path, url: Option<String>, insecure_for_tests: bool) -> Arc<Self> {
         let path = data_dir.join("model-catalogs").join("hosted-v1.json");
         let saved = std::fs::read(&path)
@@ -464,7 +386,6 @@ impl HostedModels {
         let client = url.as_ref().and_then(|_| {
             reqwest::Client::builder()
                 .https_only(!insecure_for_tests)
-                // A redirect could leave our domain: none are followed.
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(TIMEOUT)
                 .user_agent(concat!("zeron-engine/", env!("CARGO_PKG_VERSION")))
@@ -485,7 +406,6 @@ impl HostedModels {
         })
     }
 
-    /// The current list's entries for `harness`, if any.
     pub fn for_harness(&self, harness: HarnessId) -> Option<HostedHarness> {
         let state = self.state.lock().unwrap();
         state
@@ -496,8 +416,6 @@ impl HostedModels {
             .cloned()
     }
 
-    /// Apply the current list to a catalog; also starts a background refresh
-    /// when the list is stale (the refreshed list applies from the next call).
     pub fn apply(
         self: &Arc<Self>,
         harness: HarnessId,
@@ -543,8 +461,6 @@ impl HostedModels {
         });
     }
 
-    /// Fetch once (conditional on the saved ETag), validate, then save and
-    /// use it. On any failure the list in use is kept.
     pub async fn fetch(&self) -> Result<(), String> {
         let (Some(client), Some(url)) = (&self.client, &self.url) else {
             return Err("no list URL".into());
@@ -571,7 +487,6 @@ impl HostedModels {
             return Ok(());
         }
         if status == reqwest::StatusCode::NOT_FOUND {
-            // No list published here: the built-in catalog alone, from now on.
             let mut state = self.state.lock().unwrap();
             state.list = None;
             state.etag = None;

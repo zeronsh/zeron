@@ -1,15 +1,3 @@
-//! The relay layer's device half (docs/design/relay-layer.md).
-//!
-//! Delivery here is a hint, not a guarantee. A chat's ops travel over the room's
-//! relay, which may lose, reorder or repeat them. Loro imports are idempotent, and
-//! devices compare version vectors to find and fetch what they missed, so a failure
-//! only costs time. Nothing in this file is ever the only copy of anything durable: a host's
-//! ops live in its doc, and another device's sends stay in its outbox until the
-//! room's offline queue has acked them.
-//!
-//! [`RelayHandle`] owns one task per chat, with no socket of its own.
-//! [`crate::chat_client::ChatClient`] feeds it the room's frames.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -22,61 +10,38 @@ use tokio::time::Instant;
 use crate::chat_client::{ChatDocSink, MAX_PUSH_BYTES};
 use crate::chat_frames::{self as wire, WireFrame, frame_type};
 
-/// Fragment and window of one sync transfer. The requester pulls each window, so
-/// a thin link sets the pace; the fragment is small enough that a 2 KiB/s link
-/// still shows progress inside [`SYNC_STALL`].
 const SYNC_FRAGMENT: usize = 64 * 1024;
 const SYNC_WINDOW: usize = 512 * 1024;
-/// A transfer with no new fragment for this long has lost a frame or its peer.
 const SYNC_STALL: Duration = Duration::from_secs(60);
-/// A finished export kept for resume, and how many at once.
 const EXPORT_TTL: Duration = Duration::from_secs(60);
 const EXPORT_CAP: usize = 4;
-/// Wait before asking for a gap: the frame that fills it may be in flight.
 const GAP_GRACE: Duration = Duration::from_millis(750);
-/// Announces after a local change. An idle chat sends nothing, so its room can
-/// hibernate.
 const ANNOUNCE_SOON: Duration = Duration::from_secs(2);
 const ANNOUNCE_SETTLE: Duration = Duration::from_secs(30);
-/// How often to re-check whether queue rows are saved and can be confirmed.
 const DELIVERED_POLL: Duration = Duration::from_millis(500);
-/// Sync rounds that may end with no progress before waiting for an announce.
 const MAX_FRUITLESS_ROUNDS: u32 = 3;
-/// Stalled rounds in a row before waiting for a peer to announce instead.
 const MAX_STALLS: u32 = 3;
 const MAX_DELIVERED_IDS: usize = 100;
-/// Frames queued toward the room before later ones are dropped. They heal.
 pub const PATH_QUEUE: usize = 256;
-/// Frames waiting for room in that queue, in order, before any is given up.
 const HELD_MAX: usize = 1024;
-/// How soon frames held back are offered again.
 const HELD_RETRY: Duration = Duration::from_millis(100);
-/// A queue read the room's full channel refused is asked again after this.
 const QUEUE_REQ_RETRY: Duration = Duration::from_millis(200);
 
-/// What a device does with the room's offline queue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelayPolicy {
-    /// The chat's host: confirm saved queue rows, so the room can delete them.
     pub confirm_queue: bool,
 }
 
-/// What became of a relayed update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayImport {
     Applied,
-    /// Held until missing history arrives. Nothing advanced.
     Parked,
-    /// Bytes this build can't read, perhaps a newer format. Not retried live, but
-    /// a queue row stays queued rather than be confirmed and lost.
     Unreadable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayEvent {
-    /// A reader that can't take relay frames is in the room. The host must store.
     LegacyPeer,
-    /// A remote update landed.
     Applied,
 }
 
@@ -89,35 +54,28 @@ enum Input {
     Host(Option<String>),
     ReadQueue,
     AskPeers,
+    AskHost(u64),
 }
 
 #[derive(Default)]
 struct Counters {
     room_frames_sent: AtomicU64,
     room_frames_received: AtomicU64,
-    /// Frames that never reached the room: it had gone, or too many were waiting.
     room_frames_dropped: AtomicU64,
     sync_rounds: AtomicU64,
-    /// Queue reads asked for and answered, for catch-up to wait on.
     queue_reads_asked: AtomicU64,
     queue_reads_done: AtomicU64,
-    /// When a peer's frame last arrived, in ms since this task began.
+    host_asks: AtomicU64,
+    host_answered: AtomicU64,
     last_inbound_ms: AtomicU64,
-    /// When the room last came up, on the same clock.
     last_room_up_ms: AtomicU64,
-    /// What the next hello tells the room.
     knows_relay_gen: AtomicBool,
     relaying: AtomicBool,
-    /// Pushes go to the room's offline queue. Here rather than on the client, so
-    /// it's already set when the client's first dial and first pull run.
     queue_pushes: AtomicBool,
-    /// Answer a sync only from the chat's host: this device is on a metered link
-    /// and isn't anyone else's source of truth.
     serve_host_only: AtomicBool,
     started: Option<std::time::Instant>,
 }
 
-/// What's gone through the room, for tests and rollout measurements.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RelayStats {
     pub room_frames_sent: u64,
@@ -126,7 +84,6 @@ pub struct RelayStats {
     pub sync_rounds: u64,
 }
 
-/// One chat's relay task. Dropping every clone ends it.
 #[derive(Clone)]
 pub struct RelayHandle {
     tx: mpsc::UnboundedSender<Input>,
@@ -152,6 +109,7 @@ impl RelayHandle {
             peers: HashMap::new(),
             want: None,
             round: None,
+            host_ask: 0,
             fruitless: 0,
             stalls: 0,
             exporting: HashSet::new(),
@@ -178,9 +136,6 @@ impl RelayHandle {
         &self.device
     }
 
-    /// A local commit. `to_room`: the host, whose ops the room relays. Another
-    /// device's ops reach the room through its outbox, so here they only lead to an
-    /// announce.
     pub fn local_update(&self, bytes: Vec<u8>, to_room: bool) {
         let _ = self.tx.send(Input::Local { bytes, to_room });
     }
@@ -189,7 +144,6 @@ impl RelayHandle {
         let _ = self.tx.send(Input::Policy(policy));
     }
 
-    /// What this device knows about the chat, for the next hello.
     pub fn set_hello(&self, knows_relay_gen: bool, relaying: bool) {
         self.counters.knows_relay_gen.store(knows_relay_gen, Relaxed);
         self.counters.relaying.store(relaying, Relaxed);
@@ -202,7 +156,6 @@ impl RelayHandle {
         )
     }
 
-    /// Send pushes to the room's offline queue, when the room has one.
     pub fn set_queue_pushes(&self, queue: bool) {
         self.counters.queue_pushes.store(queue, Relaxed);
     }
@@ -211,21 +164,15 @@ impl RelayHandle {
         self.counters.queue_pushes.load(Relaxed)
     }
 
-    /// A phone: serve only the chat's host, which may be missing this device's
-    /// sends. A viewer asking a phone instead could pull a whole chat up its
-    /// cellular link, and the host answers that better.
     pub fn set_serve_host_only(&self, host_only: bool) {
         self.counters.serve_host_only.store(host_only, Relaxed);
     }
 
-    /// Which peer to ask first when several have what this device lacks.
     pub fn set_host(&self, host: Option<String>) {
         let _ = self.tx.send(Input::Host(host));
     }
 
-    /// The room offered the layer on a new session: frames for it go here.
     pub fn room_up(&self, tx: mpsc::Sender<Vec<u8>>) {
-        // Any earlier read died with its socket. This session asks once.
         let done = self.counters.queue_reads_done.load(Relaxed);
         self.counters.queue_reads_asked.store(done + 1, Relaxed);
         let since_start = self.counters.started.map_or(0, |at| at.elapsed().as_millis() as u64);
@@ -233,16 +180,10 @@ impl RelayHandle {
         let _ = self.tx.send(Input::RoomUp(tx));
     }
 
-    /// Every queue read asked of this session has been answered, so a wake can't
-    /// be called done with its message still unread.
     pub fn queue_settled(&self) -> bool {
         self.counters.queue_reads_done.load(Relaxed) >= self.counters.queue_reads_asked.load(Relaxed)
     }
 
-    /// A peer's frame arrived within `window`: it may be mid-sync with this device.
-    /// Joining counts too. A host woken for a reader joins after that reader's
-    /// announce went by, and the reader only asks once it hears the host's: a
-    /// host that left as soon as it had caught up was gone before the question.
     pub fn recently_active(&self, window: Duration) -> bool {
         let last = self
             .counters
@@ -253,16 +194,24 @@ impl RelayHandle {
         last > 0 && now.saturating_sub(last) < window.as_millis() as u64
     }
 
-    /// Say where this device is, so a peer holding more answers.
     pub(crate) fn ask_peers(&self) {
         let _ = self.tx.send(Input::AskPeers);
+    }
+
+    pub fn ask_host(&self) -> u64 {
+        let ticket = self.counters.host_asks.fetch_add(1, Relaxed) + 1;
+        let _ = self.tx.send(Input::AskHost(ticket));
+        ticket
+    }
+
+    pub fn host_answered(&self, ticket: u64) -> bool {
+        self.counters.host_answered.load(Relaxed) >= ticket
     }
 
     pub fn room_frame(&self, frame: WireFrame) {
         let _ = self.tx.send(Input::RoomFrame(frame));
     }
 
-    /// Re-read the offline queue: a wake said something's waiting.
     pub(crate) fn read_queue(&self) {
         self.counters.queue_reads_asked.fetch_add(1, Relaxed);
         let _ = self.tx.send(Input::ReadQueue);
@@ -286,14 +235,13 @@ impl RelayHandle {
     }
 }
 
-/// An inbound sync transfer.
 struct Round {
     peer: String,
     last_progress: Instant,
     xfer: String,
     buf: Vec<u8>,
-    /// The version it started from, to tell whether the round achieved anything.
     version: Vec<u8>,
+    host_ask: u64,
 }
 
 struct Driver {
@@ -301,29 +249,19 @@ struct Driver {
     policy: RelayPolicy,
     host: Option<String>,
     room: Option<mpsc::Sender<Vec<u8>>>,
-    /// Frames the room's queue had no space for yet, oldest first. A frame is never
-    /// skipped: a lost update parks every one after it on the peers, and a lost sync
-    /// frame left a round waiting out [`SYNC_STALL`].
     held: std::collections::VecDeque<Vec<u8>>,
-    /// Each peer's last announced version.
     peers: HashMap<String, Vec<u8>>,
     want: Option<(String, Instant)>,
     round: Option<Round>,
+    host_ask: u64,
     fruitless: u32,
-    /// Stalled rounds in a row, against any peer.
     stalls: u32,
-    /// Peers with an export under way. One each: a repeat waits for the first.
     exporting: HashSet<String>,
     announce_soon: Option<Instant>,
     announce_settle: Option<Instant>,
-    /// Finished exports kept for the next window.
     exports: HashMap<String, (Vec<u8>, Instant)>,
-    /// Queue rows imported but not yet confirmed to the room.
     unconfirmed: Vec<String>,
-    /// A queue row parked on missing history: re-read the queue once it's filled.
     parked_queue: bool,
-    /// A queue read that didn't fit in the room's channel: it's counted as asked,
-    /// so it has to go out, or catch-up would wait on it for the whole session.
     queue_req_owed: bool,
     events: broadcast::Sender<RelayEvent>,
     counters: Arc<Counters>,
@@ -376,16 +314,12 @@ impl Driver {
             Input::RoomUp(tx) => {
                 tracing::debug!(round = ?self.round.as_ref().map(|r| &r.peer), want = ?self.want.as_ref().map(|w| &w.0), "chat relay: room up");
                 self.room = Some(tx);
-                // Held for the session that ended: what they were for starts over below.
                 self.held.clear();
-                // A round over the old socket won't finish, and waiting out its
-                // stall would turn a brief drop into a minute's delay.
                 self.round = None;
-                // Read what waits for us, and say where we are: whoever has more
-                // answers, and whatever a dropped socket lost comes back.
                 self.queue_req_owed = false;
                 self.send_queue_req();
                 self.announce(true);
+                self.want_host_answer(now);
             }
             Input::RoomFrame(frame) => {
                 self.counters.room_frames_received.fetch_add(1, Relaxed);
@@ -402,7 +336,6 @@ impl Driver {
                 self.exported(to, bytes);
             }
             Input::Policy(policy) => {
-                // Now the host: what's queued was read without confirming it.
                 let became_host = policy.confirm_queue && !self.policy.confirm_queue;
                 self.policy = policy;
                 if became_host && self.room_open() {
@@ -415,6 +348,30 @@ impl Driver {
                 self.fruitless = 0;
                 self.announce(true);
             }
+            Input::AskHost(ticket) => {
+                self.host_ask = self.host_ask.max(ticket);
+                self.fruitless = 0;
+                if self.host.is_none() {
+                    self.announce(true);
+                }
+                self.want_host_answer(now);
+            }
+        }
+    }
+
+    fn want_host_answer(&mut self, now: Instant) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        if self.host_ask <= self.counters.host_answered.load(Relaxed) {
+            return;
+        }
+        let covered = self
+            .round
+            .as_ref()
+            .is_some_and(|round| round.peer == host && round.host_ask >= self.host_ask);
+        if !covered {
+            self.want = Some((host, now));
         }
     }
 
@@ -424,8 +381,6 @@ impl Driver {
             let round = self.round.take().expect("just checked");
             self.stalls += 1;
             tracing::info!(peer = %round.peer, stalls = self.stalls, "chat relay: sync stalled");
-            // Anyone else who has more goes first. A peer that keeps stalling is
-            // gone: stop waking the room for it until it announces again.
             let other = self
                 .peers
                 .iter()
@@ -463,7 +418,6 @@ impl Driver {
     }
 
     fn local(&mut self, bytes: Vec<u8>, to_room: bool, now: Instant) {
-        // Too big for one frame: the announce below brings peers to fetch it.
         if to_room && bytes.len() <= MAX_PUSH_BYTES {
             self.to_room(wire::encode(frame_type::RELAY, &json!({}), &bytes));
         }
@@ -509,16 +463,11 @@ impl Driver {
 
     fn announced(&mut self, from: String, frame: WireFrame, now: Instant) {
         let hello = frame.header["hello"].as_bool() == Some(true);
-        // That peer has just joined. A round asked of it before then went nowhere (the
-        // room only forwards to who's there), and nothing it sent has come back: ask
-        // again now rather than wait out the stall.
         if hello && let Some(round) = self.round.as_mut().filter(|round| round.peer == from) {
             if round.xfer.is_empty() && round.buf.is_empty() {
                 self.round = None;
                 self.want = Some((from.clone(), now));
             } else {
-                // Mid-transfer: the window in flight may be lost. Ask for the rest
-                // from here; a peer that lost its export says so and it starts over.
                 round.last_progress = now;
                 let (xfer, offset) = (round.xfer.clone(), round.buf.len());
                 self.direct(&from, frame_type::SYNC_REQ, json!({ "xfer": xfer, "offset": offset }), &[]);
@@ -535,8 +484,6 @@ impl Driver {
         self.peers.insert(from, frame.payload);
     }
 
-    /// Ask `peer` at `at`, unless a nearer request or a round is under way. The
-    /// host wins a tie, since it's the source of truth.
     fn want_soon(&mut self, peer: String, at: Instant) {
         let replace = match &self.want {
             None => true,
@@ -555,21 +502,20 @@ impl Driver {
         };
         self.counters.sync_rounds.fetch_add(1, Relaxed);
         tracing::debug!(peer = %peer, room_open = self.room_open(), "chat relay: sync round");
+        let host_ask = if self.host.as_deref() == Some(peer.as_str()) { self.host_ask } else { 0 };
         self.round = Some(Round {
             peer: peer.clone(),
             last_progress: now,
             xfer: String::new(),
             buf: Vec::new(),
             version: version.clone(),
+            host_ask,
         });
         self.direct(&peer, frame_type::SYNC_REQ, json!({}), &version);
     }
 
-    /// Answer off this task: an export of a large chat takes real time.
     fn sync_requested(&mut self, from: String, frame: WireFrame) {
         if self.counters.serve_host_only.load(Relaxed) && self.host.as_deref() != Some(from.as_str()) {
-            // Reads as a task with nothing to give: bounded retries, then the
-            // requester waits for an announce from someone who can answer.
             self.direct(&from, frame_type::SYNC_DATA, json!({ "xfer": "", "offset": 0, "total": 0, "gone": true, "noDoc": true }), &[]);
             return;
         }
@@ -578,7 +524,6 @@ impl Driver {
             if self.exports.contains_key(xfer) {
                 self.send_window(&from, xfer, offset);
             } else {
-                // Expired: the requester starts again from its current version.
                 self.direct(&from, frame_type::SYNC_DATA, json!({ "xfer": "", "offset": 0, "total": 0, "gone": true }), &[]);
             }
             return;
@@ -597,8 +542,6 @@ impl Driver {
     }
 
     fn exported(&mut self, to: String, bytes: Option<Vec<u8>>) {
-        // Nothing to export from: this task outlived its doc. "Empty" would read
-        // as "you have everything".
         let Some(bytes) = bytes else {
             self.direct(&to, frame_type::SYNC_DATA, json!({ "xfer": "", "offset": 0, "total": 0, "gone": true, "noDoc": true }), &[]);
             return;
@@ -622,7 +565,6 @@ impl Driver {
         let Some((bytes, kept)) = self.exports.get_mut(xfer) else {
             return;
         };
-        // In use: a slow link's transfer can take far longer than the TTL.
         *kept = Instant::now();
         let total = bytes.len();
         let end = (offset + SYNC_WINDOW).min(total);
@@ -655,7 +597,6 @@ impl Driver {
             return;
         }
         if xfer.is_empty() {
-            // Whole in one frame. Safe to import even unasked.
             if total > 0 {
                 self.sink.relay_import(&frame.payload, true);
                 let _ = self.events.send(RelayEvent::Applied);
@@ -674,7 +615,6 @@ impl Driver {
             round.buf.reserve_exact(total.min(64 * 1024 * 1024));
         }
         if round.xfer != xfer || offset != round.buf.len() {
-            // A lost or stale fragment. Ask again from wherever the doc is now.
             self.round = None;
             self.want = Some((from, now + GAP_GRACE));
             return;
@@ -693,11 +633,14 @@ impl Driver {
         }
     }
 
-    /// See whether anyone still has more, and don't spin if asking achieves nothing.
     fn round_finished(&mut self, now: Instant) {
         let Some(round) = self.round.take() else {
             return;
         };
+        if round.host_ask > 0 {
+            self.counters.host_answered.fetch_max(round.host_ask, Relaxed);
+        }
+        self.want_host_answer(now);
         let version = self.sink.relay_version().unwrap_or_default();
         self.fruitless = if version == round.version { self.fruitless + 1 } else { 0 };
         if std::mem::take(&mut self.parked_queue) {
@@ -722,14 +665,11 @@ impl Driver {
         }
     }
 
-    /// A queue read this task decided on. Counted, or its answer would look like
-    /// the answer to a read still under way.
     fn read_queue_again(&mut self) {
         self.counters.queue_reads_asked.fetch_add(1, Relaxed);
         self.send_queue_req();
     }
 
-    /// One queue read, already counted as asked. Owed again if it didn't go out.
     fn send_queue_req(&mut self) {
         if !self.to_room(wire::encode(frame_type::QUEUE_REQ, &json!({}), &[])) {
             self.queue_req_owed = true;
@@ -740,15 +680,12 @@ impl Driver {
         if self.unconfirmed.is_empty() || !self.room_open() || !self.sink.relay_durable() {
             return;
         }
-        // The stored copy goes only once this device has saved its own.
         for ids in std::mem::take(&mut self.unconfirmed).chunks(MAX_DELIVERED_IDS) {
             self.to_room(wire::encode(frame_type::DELIVERED, &json!({ "batchIds": ids }), &[]));
         }
     }
 
     fn announce(&mut self, hello: bool) {
-        // No room that offered the layer: nobody to tell, and the room's coming up
-        // announces anyway. Saves encoding the version on every commit's settle.
         if self.room.is_none() {
             return;
         }
@@ -760,15 +697,12 @@ impl Driver {
         self.to_room(wire::encode(frame_type::ANNOUNCE, &header, &version));
     }
 
-    /// To one device, through the room.
     fn direct(&mut self, to: &str, kind: u8, mut header: Value, payload: &[u8]) {
         header["to"] = json!(to);
         let sent = self.to_room(wire::encode(kind, &header, payload));
         tracing::debug!(kind, to, sent, "chat relay: direct");
     }
 
-    /// Send a frame, or hold it until the room's queue has space. False only when it
-    /// can't go at all: no room, a room that has gone, or too many already waiting.
     fn to_room(&mut self, frame: Vec<u8>) -> bool {
         if !self.room_open() {
             if self.room.is_some() {
@@ -797,7 +731,6 @@ impl Driver {
         true
     }
 
-    /// Offer what's held again, oldest first, as far as the queue has space.
     fn flush_held(&mut self, now: Instant) {
         while let Some(frame) = self.held.pop_front() {
             let Some(room) = self.room.as_ref() else {
@@ -833,8 +766,6 @@ impl Driver {
         }
     }
 
-    /// This device's request never went out: ask again soon, not after
-    /// [`SYNC_STALL`]. A room that comes back starts a round of its own.
     fn restart_lost_round(&mut self, now: Instant) {
         if let Some(round) = self.round.take() {
             self.want_soon(round.peer, now + GAP_GRACE);

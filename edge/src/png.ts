@@ -1,9 +1,3 @@
-/**
- * A PNG stripped to its picture: IHDR, PLTE, tRNS, IDAT and IEND kept, every
- * other chunk (tEXt, zTXt, iTXt, eXIf, tIME, pHYs, iCCP …) dropped, so a
- * generated card picture carries no metadata. apps/card-web/tools/png-strip.mjs
- * is the same in JavaScript.
- */
 const KEEP = new Set(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"]);
 const SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
 
@@ -33,7 +27,6 @@ export const stripPng = (bytes: Uint8Array | ArrayBuffer): Uint8Array => {
   return out;
 };
 
-/** The chunk types of a PNG, in order (a test's eyes). */
 export const pngChunkTypes = (bytes: Uint8Array): string[] => {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const types: string[] = [];

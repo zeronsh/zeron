@@ -1,23 +1,3 @@
-//! One Muse session over one host: open (or resume) it, run its turns, and
-//! carry Zeron's steering, stops and answers in.
-//!
-//! - TURNS. A fresh turn's id is its `turn/start` command id, so the run
-//!   knows it before the ack and owns every frame naming it. Its end is the
-//!   host's `turn/completed` — authoritative, also for the wake turns Muse
-//!   starts on its own when background work finishes (`turn/started` for a
-//!   turn nobody submitted).
-//! - STEERING. Every later prompt is `turn/start` with `ifBusy: "steer"`:
-//!   one atomic command that steers the running turn or starts one when
-//!   idle, so a prompt can never fall between the two. Each is confirmed
-//!   (`Steered`) when its user-message item enters the conversation.
-//! - STOP. `turn/interrupt` ends the turn in place (`cancelled`), leaving
-//!   the host and its background subagents running.
-//! - APPROVALS are answered from the choices the host offers, one stage at
-//!   a time: a staged approval (`cd app && make` is two) moves to its next
-//!   requirement with `approval/updated`, and each waits for its own
-//!   decision. Full access allows each once, supervised asks the person
-//!   (yes allows once, no rejects), a read-only title run denies.
-//!   QUESTIONS go to the user through [`RunControls::request_input`].
 use super::{
     catalog,
     host::{Host, failed},
@@ -43,15 +23,14 @@ use zeron_proto::{
 pub(super) type Input =
     dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync;
 
-/// Anthropic-style caps on inline images apply to Muse too.
 const MAX_INLINE_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What a request in flight was for.
 enum Pending {
-    /// A prompt's `turn/start`; `turn` is the id it would start.
-    Prompt { turn: String },
-    /// Anything else: only a refusal matters.
+    Prompt {
+        turn: String,
+        instructions_attached: bool,
+    },
     Other(&'static str),
 }
 
@@ -65,29 +44,24 @@ pub(super) struct Runner {
     root: String,
     assistant: String,
     norm: Normalizer,
-    /// The turn this run is in, and turns joined into it.
     active: Option<String>,
     joined: HashSet<String>,
-    /// The first prompt was sent and its turn has not ended.
     first: bool,
     interrupting: bool,
     pub error: Option<String>,
     pending: HashMap<u64, Pending>,
-    /// Prompts accepted but not yet seen entering the conversation.
     deliveries: VecDeque<()>,
-    /// The first user message of the opening prompt is not a delivery.
     initial_message: bool,
     seen_messages: HashSet<String>,
     pub input: Option<Arc<Input>>,
     dialogs: JoinSet<()>,
     questions: HashMap<String, AbortHandle>,
-    /// Per open approval, the requirement last decided (or being asked),
-    /// so a repeated `approval/updated` for it is not decided twice.
     approvals: HashMap<String, Value>,
-    /// Supervised approvals waiting on the person, by approval id.
     asking: HashMap<String, AbortHandle>,
     pub turn: TurnControl,
+    pub exe: Option<std::path::PathBuf>,
     lost_context: Option<String>,
+    prompt_instructions: crate::PromptInstructions,
 }
 
 impl Runner {
@@ -99,6 +73,12 @@ impl Runner {
     ) -> Self {
         let client = host.client();
         let root = workspace_root(Path::new(&request.cwd));
+        let prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Muse,
+            request.system_instructions.as_deref(),
+            request.resume.as_deref(),
+            false,
+        );
         Self {
             host,
             client,
@@ -124,7 +104,9 @@ impl Runner {
             approvals: HashMap::new(),
             asking: HashMap::new(),
             turn: TurnControl::default(),
+            exe: None,
             lost_context: None,
+            prompt_instructions,
         }
     }
 
@@ -147,7 +129,6 @@ impl Runner {
         .await
     }
 
-    /// The run's last word for an unfinished turn (teardown, crash).
     pub async fn finish(&mut self) -> Result<(), HarnessError> {
         if self.active.is_none() && !self.first {
             return Ok(());
@@ -187,8 +168,6 @@ impl Runner {
         }
     }
 
-    /// Without an explicit profile Muse applies its configured default, which
-    /// can be an AI reviewer deciding approvals instead of the run.
     fn permission_profile(&self) -> &'static str {
         if super::full_access(&self.request) {
             ":unrestricted"
@@ -197,9 +176,6 @@ impl Runner {
         }
     }
 
-    /// Zeron's MCP server, as a session-scoped stdio server. `optional`: a
-    /// server that cannot start must not fail the whole turn.
-    /// The plugins' native servers ([`RunRequest::extra_mcp`]) ride beside it.
     fn config(&self) -> Option<Value> {
         session_mcp_config(
             self.request.mcp.as_ref(),
@@ -208,12 +184,7 @@ impl Runner {
         )
     }
 
-    /// Open the session: resume the stored one, or start fresh — also when
-    /// the stored one is gone, with a notice (the engine would otherwise try
-    /// the same dead id forever).
     async fn open(&mut self, backlog: &mut Vec<Inbound>) -> Result<Value, HarnessError> {
-        // Experimental: `usage/changed` (the subscription meters, observed
-        // from Meta's model stream) is delivered only on opted-in connections.
         self.host.initialize_with(self.read_only, true).await?;
         if let Some(id) = self.request.resume.clone() {
             let mut params = json!({
@@ -274,8 +245,6 @@ impl Runner {
         Ok(result)
     }
 
-    /// Run the opening prompt, then every steer, until steering closes and
-    /// the last turn has ended.
     pub async fn run(
         &mut self,
         steering: &mut mpsc::Receiver<SteerMessage>,
@@ -294,20 +263,39 @@ impl Runner {
         }
         self.started(model.unwrap_or_else(|| "default".into()))
             .await?;
-        if let Some(message) = self.lost_context.take() {
-            self.emit(AgentEvent::Error { message }).await?;
+        let lost_context = self.lost_context.take();
+        if let Some(message) = lost_context.as_ref() {
+            self.emit(AgentEvent::Error {
+                message: message.clone(),
+            })
+            .await?;
         }
-        let prompt = if self.read_only {
-            format!(
-                "{}\n\n<session_request>\n{}\n</session_request>",
-                crate::TITLE_INSTRUCTIONS,
-                self.request.prompt
+        self.prompt_instructions = crate::PromptInstructions::new(
+            HarnessId::Muse,
+            self.request.system_instructions.as_deref(),
+            self.request.resume.as_deref(),
+            lost_context.is_some(),
+        );
+        self.prompt_instructions.bind_session_id(&self.session);
+        let (prompt, instructions_attached) = if self.read_only {
+            (
+                format!(
+                    "{}\n\n<session_request>\n{}\n</session_request>",
+                    crate::TITLE_INSTRUCTIONS,
+                    self.request.prompt
+                ),
+                false,
             )
         } else {
-            self.request.prompt.clone()
+            self.prompt_instructions.prepare(
+                &self.request.prompt,
+                crate::starts_with_slash_command(&self.request.prompt),
+            )
         };
         let attachments = self.request.attachments.clone();
-        let turn = self.submit(&prompt, &attachments, "queue").await?;
+        let turn = self
+            .submit(&prompt, &attachments, "queue", instructions_attached)
+            .await?;
         self.active = Some(turn);
         self.first = true;
         for frame in backlog {
@@ -338,12 +326,12 @@ impl Runner {
         Ok(())
     }
 
-    /// `turn/start` for `prompt`; returns the id a fresh turn would get.
     async fn submit(
         &mut self,
         prompt: &str,
         attachments: &[String],
         if_busy: &str,
+        instructions_attached: bool,
     ) -> Result<String, HarnessError> {
         let turn = command_id();
         let mut input = Vec::new();
@@ -361,11 +349,6 @@ impl Runner {
             "displayText": if prompt.is_empty() { "Image attachment" } else { prompt },
             "ifBusy": if_busy,
         });
-        // A resumed session keeps the root it was created with; pin it to
-        // this run's checkout so edits land where Zeron tracks them. The root
-        // is sticky (it binds at this turn and persists), and Muse refuses it
-        // on a steer, which may launch no turn to bind it to: the run's first
-        // prompt carries it, later ones inherit it.
         if if_busy != "steer" {
             params["workspaceRoots"] = json!([self.root]);
         }
@@ -373,14 +356,17 @@ impl Runner {
             params["reasoningEffort"] = json!(effort);
         }
         let id = self.client.request("turn/start", params)?;
-        self.pending
-            .insert(id, Pending::Prompt { turn: turn.clone() });
+        self.pending.insert(
+            id,
+            Pending::Prompt {
+                turn: turn.clone(),
+                instructions_attached,
+            },
+        );
         Ok(turn)
     }
 
     async fn steer(&mut self, steer: SteerMessage) -> Result<(), HarnessError> {
-        // A changed model applies on the live session before the prompt it
-        // came with (commands run in order); the effort rides the turn.
         if let Some(next) = steer.config {
             let model_changed = next.model != self.request.model;
             self.request.model = next.model.clone();
@@ -390,12 +376,19 @@ impl Runner {
                 self.set_model(&model)?;
             }
         }
+        let (delivered, instructions_attached) = if self.read_only {
+            (steer.prompt.clone(), false)
+        } else {
+            self.prompt_instructions.prepare(
+                &steer.prompt,
+                crate::starts_with_slash_command(&steer.prompt),
+            )
+        };
         let turn = self
-            .submit(&steer.prompt, &steer.attachments, "steer")
+            .submit(&delivered, &steer.attachments, "steer", instructions_attached)
             .await?;
         self.deliveries.push_back(());
         if self.active.is_none() {
-            // Idle: this prompt starts the next turn, under its own id.
             self.begin(turn);
         }
         Ok(())
@@ -409,13 +402,11 @@ impl Runner {
         self.norm.reset();
     }
 
-    /// End the turn in place; `turn/completed` (cancelled) ends it for real.
     fn stop(&mut self) {
         let Some(turn) = self.active.clone() else {
             return;
         };
         self.interrupting = true;
-        // Muse runs a joined turn first, so a stop must end it too.
         for joined in self.joined.iter().cloned().collect::<Vec<_>>() {
             let _ = self.interrupt_turn(&joined);
         }
@@ -431,7 +422,6 @@ impl Runner {
         Ok(())
     }
 
-    /// Runtime teardown: stop the turn, give Muse `grace` to confirm.
     pub async fn interrupt(&mut self, grace: Duration) {
         self.dialogs.abort_all();
         if self.active.is_none() || self.session.is_empty() {
@@ -451,9 +441,6 @@ impl Runner {
         .await;
     }
 
-    /// Its background subagents to the host: the count that holds the
-    /// runtime, and the agents themselves, waited on (Muse starts a wake
-    /// turn of its own when one ends).
     fn publish_background(&self) {
         self.turn.set_background(self.norm.running_subagents.len());
         self.turn.set_wakes_on_background(true);
@@ -461,11 +448,7 @@ impl Runner {
         ids.sort();
         self.turn.set_background_agents(
             ids.into_iter()
-                .map(|id| zeron_proto::WaitingOn {
-                    id: id.clone(),
-                    kind: zeron_proto::WaitingKind::Agent,
-                    label: "Subagent".into(),
-                })
+                .map(|id| zeron_proto::WaitingOn::runtime(id.clone(), zeron_proto::WaitingKind::Agent, "Subagent"))
                 .collect(),
         );
     }
@@ -503,26 +486,30 @@ impl Runner {
             return Ok(());
         };
         match (pending, result) {
-            (Pending::Prompt { turn }, Ok(ack)) => {
+            (
+                Pending::Prompt {
+                    turn,
+                    instructions_attached,
+                },
+                Ok(ack),
+            ) => {
+                self.prompt_instructions
+                    .acknowledge_sent(instructions_attached);
                 let absorbed = string(&ack, "turnId").to_owned();
                 if absorbed.is_empty() || self.owns(&absorbed) {
                     return Ok(());
                 }
                 if string(&ack, "disposition") != "queued" && self.active.as_deref() == Some(&turn)
                 {
-                    // An idle prompt went into a turn that was already running
-                    // (a wake not yet announced): that turn is the run's now.
                     self.active = Some(absorbed);
                 } else {
-                    // Queued behind the running turn: Muse runs it next.
                     self.joined.insert(absorbed);
                 }
             }
-            (Pending::Prompt { turn }, Err(failure)) => {
+            (Pending::Prompt { turn, .. }, Err(failure)) => {
                 let message = format!("Muse could not take the message: {}", failure.message);
                 self.deliveries.pop_front();
                 if self.active.as_deref() == Some(&turn) {
-                    // The turn this prompt would have started never began.
                     self.error = Some(message);
                     return self.end(DoneStatus::Errored).await;
                 }
@@ -543,14 +530,10 @@ impl Runner {
     }
 
     async fn notification(&mut self, method: &str, params: Value) -> Result<(), HarnessError> {
-        // Account-wide, so it names no session: the engine records it on the
-        // account this run uses.
         if method == "usage/changed" {
             if let Some(usage) = super::account::MuseUsage::parse(&params) {
                 self.emit(AgentEvent::PlanUsage {
                     windows: usage.windows(),
-                    // Muse 1.4 reports the tier as an opaque numeric id:
-                    // a label only when it reads as one.
                     plan_label: Some(usage.tier)
                         .filter(|tier| tier.chars().any(|c| c.is_alphabetic())),
                 })
@@ -574,7 +557,6 @@ impl Runner {
                 if self.active.is_some() {
                     self.joined.insert(turn);
                 } else {
-                    // A wake: Muse resumed on its own (background work ended).
                     self.turn.note_wake();
                     self.begin(turn);
                     self.assistant = uuid::Uuid::new_v4().to_string();
@@ -592,7 +574,6 @@ impl Runner {
                 let kind = string(item, "kind");
                 let ours = turn.as_deref().is_none_or(|t| self.owns(t));
                 if self.active.is_none() || !ours {
-                    // Background work finishing outside a turn still counts down.
                     if matches!(kind, "subagent" | "workflow") {
                         self.norm.item(item);
                         self.publish_background();
@@ -626,7 +607,6 @@ impl Runner {
                 if self.active.as_deref() == Some(&turn) {
                     let (status, error) = terminal(&params, self.interrupting);
                     self.error = error;
-                    // Steers accepted into this turn were part of it.
                     while !self.deliveries.is_empty() && status == DoneStatus::Completed {
                         self.confirm_delivery().await?;
                     }
@@ -684,7 +664,12 @@ impl Runner {
         self.joined.clear();
         self.interrupting = false;
         self.deliveries.clear();
-        let error = self.error.take();
+        let mut error = self.error.take();
+        if let (Some(said), Some(exe)) = (error.as_deref(), self.exe.as_deref())
+            && super::account::says_signed_out(said)
+        {
+            error = Some(super::account::explain_no_models(exe, &self.request.env, said).await);
+        }
         self.emit(AgentEvent::Done {
             status,
             result: None,
@@ -696,8 +681,6 @@ impl Runner {
         Ok(())
     }
 
-    /// Decide the approval's current stage, once; a stage already resolved
-    /// (the update that reports a decision) is left alone.
     fn approve(&mut self, params: &Value) -> Result<(), HarnessError> {
         let approval = string(params, "approvalId").to_owned();
         let requirement = params["currentRequirementId"].clone();
@@ -728,8 +711,6 @@ impl Runner {
                 })
                 .cloned()
         };
-        // A person's yes allows this once; only a run that asks nothing
-        // may take a broader choice when Muse offers no single one.
         let once = pick("approved", Some("once")).or_else(|| pick("approved", None));
         let deny = pick("denied", None).or_else(|| pick("abort", None));
         let decide = {
@@ -785,7 +766,6 @@ impl Runner {
         Ok(())
     }
 
-    /// A question for the user; answered (or cancelled) off the event loop.
     fn ask(&mut self, params: &Value) {
         let user_input = string(params, "userInputId").to_owned();
         let client = self.client.clone();
@@ -802,6 +782,7 @@ impl Runner {
         let questions: Vec<UserInputQuestion> = raw
             .iter()
             .map(|q| UserInputQuestion {
+                note: None,
                 id: string(q, "id").into(),
                 header: string(q, "header").into(),
                 question: string(q, "question").into(),
@@ -820,8 +801,6 @@ impl Runner {
         let id = user_input.clone();
         let task = self.dialogs.spawn(async move {
             let answers = answers.await.unwrap_or_default();
-            // No answers: the questions were closed unanswered (or the run
-            // stopped waiting) — Muse's own decline, not an empty pick.
             if answers.is_empty() {
                 let _ = client.request(
                     "userInput/cancel",
@@ -850,8 +829,6 @@ impl Runner {
     }
 }
 
-/// What a supervised approval asks: the stage's own command when the
-/// approval has several ("stage 2 of 3"), else the subject's.
 fn approval_question(params: &Value, stage: Option<&Value>) -> UserInputQuestion {
     let subject = &params["subject"];
     match string(subject, "kind") {
@@ -889,8 +866,6 @@ fn approval_question(params: &Value, stage: Option<&Value>) -> UserInputQuestion
     }
 }
 
-/// One MSP answer: offered labels select, anything else is free text
-/// (≤ 500 characters, the host's limit).
 fn answer(question: &UserInputQuestion, labels: &[String]) -> Value {
     let (selected, free): (Vec<&String>, Vec<&String>) = labels
         .iter()
@@ -916,15 +891,11 @@ fn answer(question: &UserInputQuestion, labels: &[String]) -> Value {
             "note"
         }] = json!(free_text);
     } else if selected.is_empty() {
-        // Every answer must say something; an unanswered question declines.
         answer["freeText"] = json!("(no answer)");
     }
     answer
 }
 
-/// Muse rejects a non-canonical workspace root (macOS `/tmp`), and on
-/// Windows only the verbatim (`\\?\`) canonical form — which is what
-/// `canonicalize` returns there.
 fn workspace_root(cwd: &Path) -> String {
     std::fs::canonicalize(cwd)
         .unwrap_or_else(|_| cwd.to_path_buf())
@@ -932,27 +903,32 @@ fn workspace_root(cwd: &Path) -> String {
         .into_owned()
 }
 
-/// Inline attachments as image parts, best-effort: the path refs already
-/// ride the prompt text, so an unreadable or unsupported file must not fail
-/// the turn.
 async fn load_images(paths: &[String]) -> Vec<Value> {
     use base64::Engine as _;
     let mut parts = Vec::new();
     for path in paths {
-        let Ok(bytes) = tokio::fs::read(path).await else {
-            continue;
-        };
-        if bytes.is_empty() || bytes.len() as u64 > MAX_INLINE_IMAGE_BYTES {
-            continue;
+        let owned = std::path::PathBuf::from(path);
+        let read = tokio::task::spawn_blocking(move || {
+            crate::bounded_file::read_if_header(&owned, MAX_INLINE_IMAGE_BYTES, 12, |head| {
+                if head.is_empty() {
+                    return None;
+                }
+                media_type(&owned, head)
+            })
+            .map(|found| {
+                found.map(|(media, bytes)| {
+                    json!({
+                        "type": "image",
+                        "base64Data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                        "mediaType": media,
+                    })
+                })
+            })
+        })
+        .await;
+        if let Ok(Ok(Some(part))) = read {
+            parts.push(part);
         }
-        let Some(media) = media_type(Path::new(path), &bytes) else {
-            continue;
-        };
-        parts.push(json!({
-            "type": "image",
-            "base64Data": base64::engine::general_purpose::STANDARD.encode(&bytes),
-            "mediaType": media,
-        }));
     }
     parts
 }
@@ -999,6 +975,7 @@ mod tests {
 
     fn question(multi: bool) -> UserInputQuestion {
         UserInputQuestion {
+            note: None,
             id: "q".into(),
             header: "h".into(),
             question: "?".into(),
@@ -1044,9 +1021,6 @@ mod tests {
     }
 }
 
-/// `mcpServers` for a session: Zeron's own server and the plugins' native
-/// ones, each optional. `None` when there are none, or when the build can't
-/// take session servers (`granted` lacks `sessionMcp`).
 fn session_mcp_config(
     mcp: Option<&zeron_proto::McpServer>,
     extras: &[zeron_proto::McpServer],
@@ -1089,12 +1063,14 @@ mod session_mcp_tests {
             command: "/opt/zeron/zeron".into(),
             args: vec!["mcp".into()],
             env: Default::default(),
+            http: None,
         };
         let extra = zeron_proto::McpServer {
             name: "plugin-focus".into(),
             command: "/data/plugins/.loaded/focus/0123/bin/server".into(),
             args: vec![],
             env: [("FOCUS".to_owned(), "1".to_owned())].into_iter().collect(),
+            http: None,
         };
         assert_eq!(session_mcp_config(None, &[], true), None);
         assert_eq!(
@@ -1115,5 +1091,29 @@ mod session_mcp_tests {
         );
         let only = session_mcp_config(None, &[extra], true).unwrap();
         assert_eq!(only["mcpServers"].as_object().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn load_images_skips_huge_and_special_files_without_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.png");
+        std::fs::write(&png, b"\x89PNG\r\n\x1a\nbody").unwrap();
+
+        let huge = dir.path().join("archive.tar");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+
+        let mut paths = vec![huge.display().to_string(), png.display().to_string()];
+        #[cfg(unix)]
+        {
+            let zero = dir.path().join("zero.png");
+            std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+            paths.push(zero.display().to_string());
+        }
+
+        let parts = load_images(&paths).await;
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["mediaType"], "image/png");
     }
 }

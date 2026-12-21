@@ -1,20 +1,3 @@
-/**
- * Cloud billing through Stripe: the plan catalog, Checkout and Billing Portal
- * sessions, and webhook verification + normalization.
- *
- * - Plans are monthly subscriptions. Each paid billing period grants the
- *   plan's credits for that period; they expire when it ends.
- * - Credit packs are one-off payments. Their credits never expire and are
- *   spent after the period's plan credits.
- * - The account a payment belongs to rides Stripe metadata (`orgId`,
- *   `userId`) on the Checkout session, its subscription and its payment
- *   intent, so every webhook routes straight to the user's CloudAccount DO.
- *
- * Configuration (Worker secrets/vars): `STRIPE_SECRET_KEY`,
- * `STRIPE_WEBHOOK_SECRET`, and the Price ids `STRIPE_PRICE_BASE`,
- * `STRIPE_PRICE_PRO`, `STRIPE_PRICE_MAX` (monthly) and `STRIPE_PRICE_CREDITS`
- * (one-off, one pack). Billing reads as unavailable until all are set.
- */
 import type { Env } from "../env";
 
 export type StripeEnv = Pick<
@@ -38,7 +21,6 @@ export interface Plan {
   readonly monthlyCredits: number;
 }
 
-/** The monthly plans, cheapest first. A credit is a minute of a small machine. */
 export const PLANS: readonly Plan[] = [
   { id: "base", name: "Base", priceCents: 2_000, monthlyCredits: 45_000 },
   { id: "pro", name: "Pro", priceCents: 5_000, monthlyCredits: 112_500 },
@@ -51,10 +33,8 @@ export interface CreditPack {
   readonly credits: number;
 }
 
-/** Credits that never expire, a little dearer than plan credits. */
 export const CREDIT_PACK: CreditPack = { id: "credits", priceCents: 1_000, credits: 12_000 };
 
-/** Most packs one Checkout may buy. */
 export const MAX_PACKS = 20;
 
 export const planById = (id: string): Plan | undefined => PLANS.find((plan) => plan.id === id);
@@ -70,7 +50,6 @@ export const planPrice = (env: StripeEnv, plan: PlanId): string | undefined => e
 export const planByPrice = (env: StripeEnv, price: string | undefined): Plan | undefined =>
   price ? PLANS.find((plan) => planPrice(env, plan.id) === price) : undefined;
 
-/** Everything billing needs is configured on this deployment. */
 export const billingAvailable = (env: StripeEnv): boolean =>
   Boolean(
     env.STRIPE_SECRET_KEY &&
@@ -78,8 +57,6 @@ export const billingAvailable = (env: StripeEnv): boolean =>
       env.STRIPE_PRICE_CREDITS &&
       PLANS.every((plan) => planPrice(env, plan.id))
   );
-
-// ── API ─────────────────────────────────────────────────────────────────────
 
 export class StripeError extends Error {
   constructor(
@@ -95,7 +72,6 @@ interface FormObject {
   readonly [key: string]: FormValue;
 }
 
-/** Stripe's form encoding: nested keys as `a[b][0][c]`. */
 export const formEncode = (body: FormObject): string => {
   const pairs: string[] = [];
   const walk = (prefix: string, value: FormValue): void => {
@@ -130,7 +106,6 @@ const stripePost = async <T>(env: StripeEnv, path: string, body: FormObject): Pr
       const error = (JSON.parse(text) as { error?: { message?: string } }).error;
       if (error?.message) message = error.message;
     } catch {
-      // keep the status line
     }
     throw new StripeError(message, response.status >= 500 ? 502 : 400);
   }
@@ -146,7 +121,6 @@ export type CheckoutRequest =
   | { readonly kind: "subscription"; readonly plan: PlanId }
   | { readonly kind: "credits"; readonly packs: number };
 
-/** A Stripe-hosted Checkout page for a plan or for credit packs. */
 export const createCheckout = async (
   env: StripeEnv,
   account: AccountRef,
@@ -160,7 +134,6 @@ export const createCheckout = async (
     cancel_url: `${returnUrl}?result=canceled`,
     client_reference_id: `${account.orgId}:${account.userId}`,
     ...(customer ? { customer } : {}),
-    // The account's coupons also serve an older product: no codes here.
     allow_promotion_codes: false
   };
   if (request.kind === "subscription") {
@@ -183,26 +156,20 @@ export const createCheckout = async (
     line_items: [{ price: env.STRIPE_PRICE_CREDITS, quantity: request.packs }],
     metadata: { ...metadata, credits },
     payment_intent_data: { metadata: { ...metadata, credits } },
-    // A customer for later purchases and the portal, even on a one-off.
     ...(customer ? {} : { customer_creation: "always" })
   });
   return session.url;
 };
 
-/** The Stripe Billing Portal: change plan, payment method, invoices, cancel. */
 export const createPortal = async (env: StripeEnv, customer: string, returnUrl: string): Promise<string> => {
   const session = await stripePost<{ url: string }>(env, "billing_portal/sessions", {
     customer,
     return_url: `${returnUrl}?result=portal`,
-    // Cloud's own portal: the account's default may serve other products.
     ...(env.STRIPE_PORTAL_CONFIGURATION ? { configuration: env.STRIPE_PORTAL_CONFIGURATION } : {})
   });
   return session.url;
 };
 
-// ── webhooks ────────────────────────────────────────────────────────────────
-
-/** How far a webhook's signed timestamp may drift (Stripe's default). */
 export const SIGNATURE_TOLERANCE_S = 300;
 
 const hex = (bytes: ArrayBuffer): string =>
@@ -215,7 +182,6 @@ const timingSafeEqual = (a: string, b: string): boolean => {
   return diff === 0;
 };
 
-/** Sign `payload` the way Stripe does (tests and the verifier share it). */
 export const signPayload = async (secret: string, timestamp: number, payload: string): Promise<string> => {
   const key = await crypto.subtle.importKey(
     "raw",
@@ -227,7 +193,6 @@ export const signPayload = async (secret: string, timestamp: number, payload: st
   return hex(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${timestamp}.${payload}`)));
 };
 
-/** `Stripe-Signature: t=…,v1=…[,v1=…]` over the raw body, within tolerance. */
 export const verifySignature = async (
   secret: string,
   header: string | null,
@@ -251,14 +216,11 @@ export const verifySignature = async (
 export interface SubscriptionState {
   readonly id: string;
   readonly plan: PlanId;
-  /** Stripe status: `active`, `trialing`, `past_due`, `canceled`, … */
   readonly status: string;
-  /** Unix ms the current period ends (renews or lapses). */
   readonly periodEnd: number;
   readonly cancelAtPeriodEnd: boolean;
 }
 
-/** A webhook reduced to what the account acts on. */
 export type BillingEvent =
   | {
       readonly type: "credits_purchased";
@@ -280,7 +242,6 @@ export type BillingEvent =
       readonly account: AccountRef;
       readonly customer?: string;
       readonly subscription: SubscriptionState;
-      /** The event's own time (Unix ms): Stripe doesn't deliver in order. */
       readonly createdAt?: number;
     }
   | {
@@ -290,7 +251,6 @@ export type BillingEvent =
       readonly customer?: string;
       readonly invoice: string;
       readonly plan: PlanId;
-      /** Unix ms. */
       readonly start: number;
       readonly end: number;
     };
@@ -315,7 +275,6 @@ const subscriptionState = (env: StripeEnv, sub: Json): SubscriptionState | undef
   const item = obj((obj(sub.items)?.data as unknown[] | undefined)?.[0]);
   const plan = planByPrice(env, idOf(obj(item?.price)) ?? str(obj(item?.price)?.id));
   const id = str(sub.id);
-  // Newer API versions moved the period onto the item.
   const periodEnd = num(sub.current_period_end) ?? num(item?.current_period_end);
   if (!id || !plan || periodEnd === undefined) return undefined;
   return {
@@ -327,7 +286,6 @@ const subscriptionState = (env: StripeEnv, sub: Json): SubscriptionState | undef
   };
 };
 
-/** Normalize a verified webhook; `undefined` for events billing ignores. */
 export const parseEvent = (env: StripeEnv, event: Json): BillingEvent | undefined => {
   const eventId = str(event.id);
   const type = str(event.type);
@@ -363,16 +321,11 @@ export const parseEvent = (env: StripeEnv, event: Json): BillingEvent | undefine
       };
     }
     case "invoice.paid": {
-      // The subscription's metadata, wherever this API version puts it.
       const account =
         accountOf(obj(data.subscription_details)?.metadata) ??
         accountOf(obj(obj(data.parent)?.subscription_details)?.metadata);
       const invoice = str(data.id);
       if (!account || !invoice) return undefined;
-      // A plan's credits come with the invoice that starts or renews it. A
-      // plan change's mid-period invoice grants nothing: switching back and
-      // forth must not mint a month of credits each time (Cloud's portal
-      // switches plans without proration, from the next period).
       const reason = str(data.billing_reason);
       if (reason !== "subscription_create" && reason !== "subscription_cycle") return undefined;
       const lines = (obj(data.lines)?.data as unknown[] | undefined) ?? [];
@@ -384,8 +337,6 @@ export const parseEvent = (env: StripeEnv, event: Json): BillingEvent | undefine
           str(obj(obj(line.pricing)?.price_details)?.price) ??
           str(obj(obj(line.plan))?.id);
         const plan = planByPrice(env, price);
-        // A plan change's invoice credits the unused old plan with a
-        // negative line: only what was paid for grants credits.
         if ((num(line.amount) ?? 0) < 0) continue;
         if (line.proration === true || obj(obj(line.parent)?.subscription_item_details)?.proration === true) continue;
         const period = obj(line.period);

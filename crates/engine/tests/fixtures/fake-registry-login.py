@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""A fake agent from the ACP registry, for its sign-in: `initialize` offers
-one method the agent runs itself; `authenticate` opens its page through
-$BROWSER, an OAuth authorize URL whose redirect_uri is a loopback port this
-agent listens on, and finishes once the browser lands there with a code
-(as a real CLI's login does). Driven by tests/registry_login_tunnel.rs."""
 import json
 import os
 import socket

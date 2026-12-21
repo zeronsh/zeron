@@ -1,5 +1,3 @@
-//! Client side: request/stream multiplexing over string frames + the WebSocket dialer.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,10 +6,6 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{ClientFrame, RpcError, ServerFrame};
 
-/// Per-stream queue depth. Bounded: route_frame awaits a full queue, pausing
-/// the connection reader — transport backpressure instead of unbounded growth
-/// when a consumer stalls behind a fast producer (watch frames every 120ms
-/// during streaming used to pile up whole-transcript payloads here).
 const STREAM_QUEUE_CAP: usize = 256;
 
 enum Pending {
@@ -33,20 +27,15 @@ impl Shared {
     }
 }
 
-/// A multiplexing RPC client over any string-frame duplex ([`crate::memory_client`] or
-/// [`connect_ws`]). Cheap to clone-by-Arc internally; use one per connection.
 pub struct RpcClient {
     out: mpsc::Sender<String>,
     shared: Arc<Shared>,
     next_id: AtomicU64,
     reader: tokio::task::JoinHandle<()>,
-    /// Flips to true once the server side of the duplex is gone.
     closed: tokio::sync::watch::Receiver<bool>,
-    /// Why the transport failed, when it did; set before `closed` flips.
     close_reason: Arc<std::sync::OnceLock<String>>,
 }
 
-/// Owned stream receiver whose drop immediately cancels the server task.
 pub struct RpcSubscription {
     id: u64,
     items: mpsc::Receiver<serde_json::Value>,
@@ -88,7 +77,6 @@ impl Drop for RpcSubscription {
 }
 
 impl RpcClient {
-    /// Wrap an existing duplex: `out` carries client frames, `inbound` server frames.
     pub fn new(out: mpsc::Sender<String>, mut inbound: mpsc::Receiver<String>) -> Self {
         let shared = Arc::new(Shared {
             pending: Mutex::new(HashMap::new()),
@@ -113,7 +101,6 @@ impl RpcClient {
                     route_frame(&reader_shared, &reader_out, frame).await;
                 }
             }
-            // Connection closed: fail everything still pending.
             let drained: Vec<Pending> = {
                 let mut pending = reader_shared.lock();
                 pending.drain().map(|(_, p)| p).collect()
@@ -130,7 +117,6 @@ impl RpcClient {
                     }
                     Pending::Stream(_) | Pending::CheckedStream { ready: None, .. } => {}
                 }
-                // Stream item receivers end by sender drop.
             }
             let _ = closed_tx.send(true);
         });
@@ -144,20 +130,19 @@ impl RpcClient {
         }
     }
 
-    /// Why the connection failed (an oversized frame, a reset socket), once
-    /// [`Self::closed`] resolved; `None` for a clean close.
+    pub fn outstanding(&self) -> usize {
+        self.shared.lock().len()
+    }
+
     pub fn close_reason(&self) -> Option<String> {
         self.close_reason.get().cloned()
     }
 
-    /// Resolves once the connection has closed (the server went away). An
-    /// in-memory client's never does while its service lives.
     pub async fn closed(&self) {
         let mut closed = self.closed.clone();
         let _ = closed.wait_for(|closed| *closed).await;
     }
 
-    /// Unary request.
     pub async fn call(
         &self,
         method: &str,
@@ -179,7 +164,6 @@ impl RpcClient {
         rx.await.map_err(|_| RpcError::Closed)?
     }
 
-    /// Typed unary request.
     pub async fn call_as<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
@@ -189,8 +173,6 @@ impl RpcClient {
         serde_json::from_value(value).map_err(|e| RpcError::BadParams(e.to_string()))
     }
 
-    /// Legacy streaming request. Cancellation on receiver drop is only detected
-    /// when another item arrives. Prefer `subscribe_scoped` for owned streams.
     pub async fn subscribe(
         &self,
         method: &str,
@@ -212,8 +194,6 @@ impl RpcClient {
         Ok(rx)
     }
 
-    /// A drop-cancelled stream without waiting for its first item. Unlike a
-    /// checked subscription this also works for legitimately silent streams.
     pub async fn subscribe_scoped(
         &self,
         method: &str,
@@ -222,8 +202,6 @@ impl RpcClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAP);
         self.shared.lock().insert(id, Pending::Stream(tx));
-        // Own cancellation before the send, including cancellation while the
-        // outbound channel is backpressured.
         let subscription = RpcSubscription {
             id,
             items: rx,
@@ -240,10 +218,6 @@ impl RpcClient {
         Ok(subscription)
     }
 
-    /// Streaming request with a server acknowledgement before returning.
-    ///
-    /// Use this for optional/versioned stream methods: an older server's
-    /// `unknown method` is returned distinctly instead of looking like an empty stream.
     pub async fn subscribe_checked(
         &self,
         method: &str,
@@ -306,7 +280,6 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
                 let _ = ready.send(Err(error));
             }
             Some(Pending::Stream(_)) | Some(Pending::CheckedStream { ready: None, .. }) | None => {
-                // Stream errored: the sender drop closes the receiver.
                 tracing::debug!(id, %error, "rpc: stream ended with error");
             }
         }
@@ -333,8 +306,6 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
         if let Some(ready) = ready {
             let _ = ready.send(Ok(()));
         }
-        // Clone the sender out of the lock: the bounded send must await
-        // (backpressure) without holding `shared`.
         let tx = match shared.lock().get(&id) {
             Some(Pending::Stream(tx)) => Some(tx.clone()),
             Some(Pending::CheckedStream { items, .. }) => Some(items.clone()),
@@ -345,7 +316,6 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
             None => false,
         };
         if dead {
-            // Receiver was dropped — cancel server-side and forget the stream.
             shared.lock().remove(&id);
             if let Ok(json) = serde_json::to_string(&ClientFrame {
                 id,
@@ -377,20 +347,8 @@ fn wire_error(error: String) -> RpcError {
     }
 }
 
-/// How long a dial may take before we give up.
-///
-/// This is localhost: a real engine answers in milliseconds. Without a bound,
-/// *any* other process holding the port accepts the TCP connection and then
-/// never completes the WebSocket handshake, and the caller waits forever — a
-/// stranger on port 27654 would hang the app at boot rather than degrade it.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Dial the engine's localhost IPC on `port`, presenting the bearer the
-/// engine published ([`crate::ipc_auth`]). Tokens are resolved at dial time
-/// — `$ZERON_IPC_TOKEN`, `$ZERON_IPC_TOKEN_FILE`, then
-/// `{data_dir}/ipc-token` — and tried in that order, so a stale explicit token
-/// falls back to the file the restarted engine just rewrote. With no token at
-/// all the dial goes out bare (an engine that predates IPC auth accepts it).
 pub async fn connect_ipc(
     port: u16,
     data_dir: Option<&std::path::Path>,
@@ -398,11 +356,6 @@ pub async fn connect_ipc(
     connect_ipc_with(port, data_dir, crate::ipc_auth::client_tokens(data_dir)).await
 }
 
-/// [`connect_ipc`] for an agent's `zeron mcp` server: with the agent-scoped
-/// token only — `$ZERON_IPC_TOKEN_FILE` (what the engine hands it), else
-/// `{data_dir}/ipc-token-agent` (a `zeron mcp` someone configured by hand).
-/// Never the app's full token, so whatever runs the server reaches only
-/// what its tools need ([`crate::agent_allowed`]).
 pub async fn connect_ipc_as_agent(
     port: u16,
     data_dir: Option<&std::path::Path>,
@@ -421,7 +374,6 @@ async fn connect_ipc_with(
     }
     for token in &tokens {
         match dial(&url, Some(token)).await {
-            // A stale or garbled candidate: try the next one.
             Err(DialError::Unauthorized | DialError::Malformed) => continue,
             Err(DialError::Other(error)) => return Err(error),
             Ok(client) => return Ok(client),
@@ -436,9 +388,6 @@ async fn connect_ipc_with(
     )))
 }
 
-/// Dial a WebSocket RPC server (`ws://127.0.0.1:{ipc_port}`), presenting
-/// `token` as `Authorization: Bearer` when given. Prefer [`connect_ipc`] for
-/// the engine's own port: it reads the current token for you.
 pub async fn connect_ws(url: &str, token: Option<&str>) -> Result<RpcClient, RpcError> {
     dial(url, token).await.map_err(|error| match error {
         DialError::Unauthorized => {
@@ -450,9 +399,7 @@ pub async fn connect_ws(url: &str, token: Option<&str>) -> Result<RpcClient, Rpc
 }
 
 enum DialError {
-    /// The server answered the handshake with 401: wrong or missing bearer.
     Unauthorized,
-    /// The token can't be sent as a header value (a garbled token file).
     Malformed,
     Other(RpcError),
 }
@@ -469,8 +416,6 @@ async fn dial(url: &str, token: Option<&str>) -> Result<RpcClient, DialError> {
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| DialError::Malformed)?;
         request.headers_mut().insert(header::AUTHORIZATION, value);
     }
-    // An agent's MCP server says which chat it serves, for the engine's
-    // record of who asked (claimed, never an authority).
     if let Some(chat) = std::env::var("ZERON_CHAT_ID").ok().filter(|c| !c.is_empty())
         && let Ok(value) = HeaderValue::from_str(&chat)
     {
@@ -478,8 +423,6 @@ async fn dial(url: &str, token: Option<&str>) -> Result<RpcClient, DialError> {
     }
     let (ws, _) = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        // Nagle off: terminal keystrokes are tiny frames that must not wait
-        // for the previous one's ACK.
         tokio_tungstenite::connect_async_with_config(request, Some(crate::ws::config()), true),
     )
     .await

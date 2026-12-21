@@ -1,15 +1,3 @@
-//! Answers to terminal queries, given by the host beside the PTY.
-//!
-//! Programs ask the terminal about itself at startup (device attributes,
-//! version, cursor position, keyboard modes) and wait briefly for the answer.
-//! A viewer answering from its own emulator is fine locally, but for a
-//! terminal on another device the answer crosses the network twice and lands
-//! after the program stopped waiting — where it reads as typed keys (an
-//! agent CLI sees stray Escapes and quits). So the host runs a grid-only
-//! emulator over the same output and answers at once; viewers that know this
-//! stay silent (`TerminalSession::host_replies`). The host's emulator keeps no
-//! scrollback: it exists to know the modes, the size and the cursor.
-
 use std::sync::{Arc, Mutex, PoisonError};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -35,7 +23,6 @@ impl Dimensions for Size {
     }
 }
 
-/// Collects the emulator's answers (its `PtyWrite` events).
 #[derive(Clone, Default)]
 struct Answers(Arc<Mutex<Vec<u8>>>);
 
@@ -70,11 +57,8 @@ impl HostReplies {
         }
     }
 
-    /// Fold PTY output in; returns the answers it calls for, in order.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.advance(&mut self.term, bytes);
-        // Nothing is drawn here, so a synchronized update has no reason to
-        // hold queries back: apply it now.
         if self.parser.sync_timeout().sync_timeout().is_some() {
             self.parser.stop_sync(&mut self.term);
         }
@@ -106,17 +90,11 @@ mod tests {
     #[test]
     fn startup_queries_are_answered_at_once() {
         let mut host = HostReplies::new(80, 24);
-        // Primary device attributes.
         assert_eq!(host.feed(b"\x1b[c"), b"\x1b[?6c");
-        // Cursor position, 1-based, tracking what was drawn.
         assert_eq!(host.feed(b"hello\x1b[6n"), b"\x1b[1;6R");
-        // Plain output asks nothing.
         assert!(host.feed(b"just text\r\n").is_empty());
     }
 
-    /// End to end in a real PTY: a program asking for the cursor position
-    /// gets its answer from the host — and none while a viewer that answers
-    /// queries itself is attached (two answers would read as typed keys).
     #[cfg(unix)]
     #[tokio::test]
     async fn the_host_answers_in_the_pty_unless_a_self_answering_viewer_is_attached() {
@@ -127,7 +105,6 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let terminals = crate::Terminals::new();
-        // The echoed command line never contains `GOT[`; only its output does.
         let ask = "stty -echo; printf '\\033[6n'; IFS= read -rsd R -t 2 pos; \
                    printf '%s[%s]\\n' GOT \"${pos#*[}\"; stty echo\n";
         let got =
@@ -178,7 +155,6 @@ mod tests {
         let mut host = HostReplies::new(80, 24);
         host.resize(100, 30);
         assert_eq!(host.feed(b"\x1b[999;999H\x1b[6n"), b"\x1b[30;100R");
-        // A query inside an open synchronized update is still answered.
         assert_eq!(host.feed(b"\x1b[?2026h\x1b[1;1H\x1b[6n"), b"\x1b[1;1R");
     }
 }

@@ -1,13 +1,7 @@
 #!/bin/sh
-# Fake zeron cursor shim for zeron-harness tests: speaks the shim's JSONL
-# protocol (see crates/harness/src/cursor/shim.mjs) without node or the SDK.
-# Driven by crates/harness/tests/cursor.rs.
 
 emit() { printf '%s\n' "$1"; }
 
-# Models mode (argv, no stdin protocol): one catalog frame, real 1.0.28
-# shapes — parameterized Auto + its bare `default` alias twin (skipped by the
-# harness) + a plain model + one whose default variant is Max Mode.
 if [ "$1" = "models" ]; then
   emit '{"ev":"models","items":[{"id":"auto-smart","displayName":"Auto","parameters":[{"id":"optimize_for","displayName":"Optimize For","values":[{"value":"intelligence","displayName":"Intelligence"},{"value":"balanced","displayName":"Balance"},{"value":"cost","displayName":"Cost"}]}],"variants":[{"params":[{"id":"optimize_for","value":"balanced"}],"displayName":"Auto","isDefault":true}]},{"id":"default","displayName":"Auto","aliases":["auto"]},{"id":"claude-fable-5","displayName":"Claude Fable 5","description":"Anthropic frontier","parameters":[{"id":"thinking","values":[{"value":"enabled"},{"value":"disabled"}]}]},{"id":"grok-4.7","displayName":"Grok 4.7","parameters":[{"id":"context","values":[{"value":"256k"},{"value":"500k"}]}],"variants":[{"params":[{"id":"context","value":"500k"}],"displayName":"Grok 4.7","isDefault":true,"isMaxMode":true}]}]}'
   exit 0
@@ -103,17 +97,14 @@ case "$first" in
   emit '{"ev":"text","text":"Hello from cursor"}'
   emit '{"ev":"tool","phase":"start","id":"c1","name":"shell","args":{"command":"ls -la"}}'
   emit '{"ev":"tool","phase":"end","id":"c1","name":"shell","args":{"command":"ls -la"},"error":false}'
-  # A spawned subagent: the task chip on the parent feed, its interior tagged.
   emit '{"ev":"tool","phase":"start","id":"task1","name":"task","args":{"description":"scan repo"}}'
   emit '{"ev":"text","text":"sub scanning","parent":"task1"}'
   emit '{"ev":"tool","phase":"start","id":"s1","name":"grep","args":{"pattern":"todo"},"parent":"task1"}'
   emit '{"ev":"tool","phase":"end","id":"s1","name":"grep","args":{"pattern":"todo"},"error":false,"parent":"task1"}'
   emit '{"ev":"tool","phase":"end","id":"task1","name":"task","args":{"description":"scan repo"},"error":false}'
-  # Unknown frame kinds must be tolerated.
   emit '{"ev":"someNewThing","x":1}'
   emit '{"ev":"usage","input":11,"output":5}'
   emit '{"ev":"turn","status":"finished"}'
-  # Parked: wait for a follow-up or stdin EOF.
   read -r next || exit 0
   case "$next" in
   *'"op":"steer"'*)
@@ -126,7 +117,6 @@ case "$first" in
   ;;
 
 *scenario:stop-wedge*)
-  # The SDK's cancel wedges: a stop is never answered.
   emit '{"ev":"ready","agentId":"agent-stop","model":"auto"}'
   emit '{"ev":"text","text":"working"}'
   read -r msg || exit 0
@@ -150,7 +140,6 @@ case "$first" in
   ;;
 
 *scenario:image-cap*)
-  # Only the small attachment is inlined; the large one rides as a path ref.
   case "$first" in
     *'"images":[{"data":"iVBORw0KGgpzbWFsbA==","mimeType":"image/png","type":"image"}]'*) ;;
     *) emit '{"ev":"fatal","message":"image caps not applied"}'; exit 1 ;;

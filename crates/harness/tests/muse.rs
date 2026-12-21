@@ -1,7 +1,4 @@
 #![cfg(unix)]
-//! The Muse driver against a stand-in `muse serve` replaying MSP sessions
-//! (recorded from a real Muse Code 1.4.x host, plus hand-written error
-//! shapes): see fixtures/muse/fake-muse.py.
 use futures::StreamExt;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
@@ -20,7 +17,6 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/muse")
 }
 
-/// The fake as `muse` in its own dir (with the catalog it serves).
 fn harness(dir: &Path) -> MuseHarness {
     let exe = dir.join("muse");
     std::fs::copy(fixtures().join("fake-muse.py"), &exe).unwrap();
@@ -43,9 +39,10 @@ fn request(dir: &Path, scenario: &str, prompt: &str) -> RunRequest {
         cwd: work.display().to_string(),
         sandbox: SandboxLevel::WorkspaceWrite,
         auto_approve: false,
-        // Supervised unless a test says otherwise: it exercises the most.
         access: AccessMode::Supervised,
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
@@ -63,6 +60,8 @@ fn request(dir: &Path, scenario: &str, prompt: &str) -> RunRequest {
         .into_iter()
         .collect(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -85,7 +84,6 @@ fn controls(answers: Vec<UserInputAnswer>) -> (RunControls, Controls) {
             steering,
             interrupt: interrupt.clone(),
             request_input: Box::new(move |questions| {
-                // An answer for question "*" answers every question asked.
                 let answers: Vec<UserInputAnswer> = answers
                     .iter()
                     .flat_map(|a| {
@@ -118,7 +116,6 @@ fn controls(answers: Vec<UserInputAnswer>) -> (RunControls, Controls) {
 
 type Events = futures::stream::BoxStream<'static, Result<AgentEvent, zeron_harness::HarnessError>>;
 
-/// Events up to and including the next `Done`.
 async fn turn(stream: &mut Events) -> Vec<AgentEvent> {
     let mut events = Vec::new();
     loop {
@@ -183,7 +180,6 @@ fn sent<'a>(frames: &'a [Value], method: &str) -> Vec<&'a Value> {
     frames.iter().filter(|f| f["method"] == method).collect()
 }
 
-/// The stream ends once steering closes and the runtime is idle.
 async fn ends(mut stream: Events, controls: Controls) {
     drop(controls.steer);
     let rest = tokio::time::timeout(Duration::from_secs(10), async {
@@ -228,8 +224,6 @@ async fn a_turn_streams_text_and_usage_then_ends_on_turn_completed() {
             window: Some(1007997)
         }
     )));
-    // The account's subscription meters, from `usage/changed` (hand-added to
-    // the recording: Muse sends it to opted-in connections only).
     let plan = events
         .iter()
         .find_map(|e| match e {
@@ -272,7 +266,6 @@ async fn a_turn_streams_text_and_usage_then_ends_on_turn_completed() {
         turn_start["params"]["workspaceRoots"][0],
         root.to_str().unwrap()
     );
-    // Every command carries its own idempotency handle; queries none.
     assert!(
         sent(&frames, "initialize")[0]["params"]
             .get("commandId")
@@ -331,7 +324,6 @@ async fn an_approval_is_allowed_once_and_a_later_prompt_starts_the_next_turn() {
     let frames = log(dir.path(), "inbound.ndjson");
     let decide = sent(&frames, "approval/decide")[0];
     assert_eq!(decide["params"]["choiceId"], "allow_once");
-    // Supervised: the person was asked first.
     let asked = controls.asked.try_recv().expect("the approval was asked");
     assert_eq!(asked[0].header, "Approve command");
     assert_eq!(
@@ -339,7 +331,6 @@ async fn an_approval_is_allowed_once_and_a_later_prompt_starts_the_next_turn() {
         "Muse wants to run `touch muse-approved.txt`. Allow it?"
     );
     assert!(decide["params"]["requirementId"]["approvalId"].is_string());
-    // The host's own approval request was answered.
     assert!(
         frames
             .iter()
@@ -372,8 +363,6 @@ fn yes() -> UserInputAnswer {
     }
 }
 
-/// `mkdir -p out && touch out/…` is one approval of two stages; Muse moves
-/// to the second with `approval/updated`, and the turn waits on it.
 #[tokio::test]
 async fn full_access_decides_every_stage_of_an_approval() {
     let dir = tempfile::tempdir().unwrap();
@@ -469,7 +458,6 @@ async fn a_stop_interrupts_the_turn_in_place() {
         sent(&frames, "turn/interrupt")[0]["params"]["turnId"],
         turn_id
     );
-    // The runtime is still up: nothing more until steering closes.
     assert!(
         tokio::time::timeout(Duration::from_millis(300), stream.next())
             .await
@@ -520,7 +508,6 @@ async fn a_subagent_is_a_spawn_chip_with_its_result() {
         })
         .expect("spawn chip");
     assert_eq!(chip.1, "Agent: Reply with exactly: Hello");
-    // Its own spawn tool row is not repeated.
     assert!(!events.iter().any(|e| matches!(e,
         AgentEvent::ToolCall { call: ToolCall::Unknown { name, .. }, .. } if name == "subagent_spawn")));
     assert_eq!(done(&events).0, DoneStatus::Completed);
@@ -633,7 +620,6 @@ async fn a_question_goes_to_the_user_and_back() {
 async fn a_question_closed_unanswered_is_cancelled_not_answered() {
     let dir = tempfile::tempdir().unwrap();
     let harness = harness(dir.path());
-    // No answers: the person closed the questions.
     let (run, controls) = controls(vec![]);
     let mut stream = harness
         .run(request(dir.path(), "question-dismissed", "ask me"), run)
@@ -677,7 +663,6 @@ async fn a_title_runs_on_a_read_only_host_and_ends_with_its_turn() {
         .unwrap();
     let events = turn(&mut stream).await;
     assert_eq!(done(&events).0, DoneStatus::Completed);
-    // A title run takes no steering: the stream ends with its one turn.
     assert!(
         tokio::time::timeout(Duration::from_secs(10), stream.next())
             .await
@@ -707,10 +692,36 @@ async fn a_title_runs_on_a_read_only_host_and_ends_with_its_turn() {
     assert!(prompt.contains("fix the login bug"));
 }
 
-/// A steer stays at its step boundary until a real Muse host has shown that
-/// a stop keeps its background work and doesn't abort a turn that is only
-/// writing (Codex's background commands stayed open and did just that).
 #[test]
 fn a_steer_does_not_stop_the_turn() {
     assert!(!MuseHarness::new().steer_stops_tool());
+}
+
+#[tokio::test]
+async fn code_mode_launches_muse_with_additive_override_and_requires_fresh_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = harness(dir.path());
+    let off = request(dir.path(), "simple", "hi");
+    let mut on = off.clone();
+    on.code_mode = true;
+    assert!(!driver.same_runtime(&off, &on));
+    assert!(!driver.reconfigures_in_place(&off, &on));
+
+    for code_mode in [false, true] {
+        let run_dir = tempfile::tempdir().unwrap();
+        let driver = harness(run_dir.path());
+        let mut req = request(run_dir.path(), "simple", "hi");
+        req.code_mode = code_mode;
+        let (run, ctrl) = controls(vec![]);
+        let mut stream = driver.run(req, run).await.unwrap();
+        let events = turn(&mut stream).await;
+        assert_eq!(done(&events).0, DoneStatus::Completed);
+        ends(stream, ctrl).await;
+        let launch = log(run_dir.path(), "launch.ndjson");
+        let args = launch[0]["args"].as_array().expect("launch args");
+        let has_override = args.windows(2).any(|pair| {
+            pair[0] == "-c" && pair[1] == r#"run.code_mode="additive""#
+        });
+        assert_eq!(has_override, code_mode, "args: {args:?}");
+    }
 }

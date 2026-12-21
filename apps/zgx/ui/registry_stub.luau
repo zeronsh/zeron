@@ -1,15 +1,3 @@
--- The ACP registry's agents (account/registry), answered here as the host
--- would: no engine in a test host. Required by ui/settings_stub.luau, so
--- Settings → Providers → Add an agent builds headless; the tests drive it
--- (tests/add_agent.test.luau). Adding one puts it in this computer's agents
--- (account/agents) as the engine would: a harness `acp.<id>`.
---
--- What was asked is in `registry_stub_calls` ("registry.add:<id>", …).
--- `ui.command`s change what the next call does:
---   registry_stub.fail_next     the next add fails with the engine's words
---   registry_stub.newer         the registry has a newer Gemini CLI
---   registry_stub.offline       the registry can't be reached (the copy shows)
-
 local registry = require("@account/registry")
 local agents = require("@account/agents")
 
@@ -33,7 +21,6 @@ local function agent(fields: any): registry.Agent
 	return a :: any
 end
 
--- The registry as this computer sees it (a few of the real one's).
 local model: { registry.Agent } = {
 	agent { id = "claude-acp", name = "Claude Agent", by = "Anthropic", version = "0.99.1", about = "Anthropic's Claude, through its ACP wrapper.", kind = "npx", host = "npmjs.com", built_in = "claude-code" },
 	agent { id = "fast-agent", name = "fast-agent", by = "fast-agent.ai", version = "0.10.1", about = "Code and build agents with multi-provider support.", kind = "uvx", readiness = "needs-uv", host = "pypi.org", license = "Apache-2.0" },
@@ -85,7 +72,6 @@ local function find(id: string): any
 	return nil
 end
 
--- A promise already settled, as the host's.
 local function settled(word: string?): any
 	local p = {}
 	function p.after(_self: any, ok: ((any) -> ())?, bad: ((any) -> ())?)
@@ -100,7 +86,6 @@ local function settled(word: string?): any
 	return p
 end
 
--- The added agent in this computer's agents, as the engine lists it.
 local function list_agent(a: any, on: boolean)
 	local now = table.clone(agents.now:peek())
 	local list = {}
@@ -114,8 +99,6 @@ local function list_agent(a: any, on: boolean)
 			id = a.harness,
 			name = a.name,
 			registry = true,
-			-- (As the update coordinator reports it: the version added, and
-			-- the registry's when it's newer.)
 			version = if a.added ~= "" then a.added else nil,
 			latest = if a.added and a.added ~= "" and a.added ~= a.version then a.version else nil,
 			icon = a.icon,
@@ -151,7 +134,6 @@ stub.add = function(id: string): any
 	list_agent(a, true)
 	return settled(nil)
 end
--- Each agent's environment, as the device keeps it.
 local envs: { [string]: string } = {}
 stub.env_get = function(id: string): any
 	calls:push(`registry.env_get:{id}`)
@@ -177,7 +159,6 @@ stub.env_set = function(id: string, env: string): any
 	end
 	return p
 end
--- One of your own: listed, and among this computer's agents.
 stub.add_own = function(name: string, command: string, env: string): any
 	calls:push(`registry.add_own:{name}:{command}`)
 	if string.find(command, "nowhere", 1, true) then
@@ -202,9 +183,6 @@ stub.remove = function(id: string): any
 	return settled(nil)
 end
 
--- A registry agent's sign-in: its own, under way, asking for a device code
--- (as the engine's poll says it); other agents' as the settings stub has
--- them.
 local agents_stub = agents :: any
 local sign_in_before = agents_stub.sign_in
 agents_stub.sign_in = function(id: string)
@@ -231,8 +209,6 @@ agents_stub.sign_in = function(id: string)
 	agents.now:set(now)
 end
 
--- A registry agent's sign-in that asks for typed input (as the engine's
--- poll says it): failed, with the command a terminal runs.
 ui.command {
 	id = "registry_stub.needs_terminal",
 	title = "Gemini CLI's sign-in needs a terminal",
@@ -244,8 +220,6 @@ ui.command {
 			if a.id == "acp.gemini" then
 				a.login = "failed"
 				a.login_note = "This sign-in asks for something only a terminal can answer."
-				-- (A capture runs a stand-in that asks for a key, as such a
-				-- sign-in would.)
 				a.login_command = if ui.state("registry_stub_real_terminal", false):peek()
 					then "printf 'Gemini CLI sign-in\\n\\nPaste your Gemini API key: '; read -r key; printf '\\nSigned in.\\n'"
 					else "/agents/gemini/node_modules/.bin/gemini --acp login"
@@ -257,11 +231,7 @@ ui.command {
 	end,
 }
 
--- The sign-in terminal (screens/settings/sign_in_terminal) on stand-ins for
--- the host's terminal and zgx's: what it opened, typed and closed, in
--- `registry_stub_calls`. Every other terminal as it was.
 local tapi = require("@app/screens/panel/terminal_api") :: any
--- (On, the real host's terminal stands: a capture with an engine running.)
 local real_terminal = ui.state("registry_stub_real_terminal", false)
 local function ours(target: any): boolean
 	return not real_terminal:peek()
@@ -324,8 +294,6 @@ tapi.view = function(props: any): Node
 	return ui.column { id = "sign-in-terminal", label = "Terminal", grow = 1, ui.text { "terminal", literal = true } }
 end
 
--- A registry agent's sign-in as it says it is: Gemini CLI signed in
--- already (as whom, and offering a sign-out), and signed out by it.
 local function set_sign_in(id: string, fields: { [string]: any })
 	local now = table.clone(agents.now:peek())
 	local list = {}
@@ -348,8 +316,6 @@ ui.command {
 		set_sign_in("acp.gemini", { signed_in = true, signed_in_as = "ada@example.com", can_sign_out = true })
 	end,
 }
--- The ways Gemini CLI offers to sign in, as it says them: its own, another
--- it signs in itself, and a key it reads from its environment.
 ui.command {
 	id = "registry_stub.methods",
 	title = "Gemini CLI offers its ways to sign in",
@@ -374,7 +340,6 @@ agents_stub.sign_in_with = function(id: string, method: string)
 	calls:push(`agents.sign_in_with:{id}:{method}`)
 end
 agents_stub.set_key = function(id: string, var: string, value: string)
-	-- (The key itself is never recorded.)
 	calls:push(`agents.set_key:{id}:{var}:{#value}`)
 end
 agents_stub.sign_out = function(id: string)
@@ -382,12 +347,10 @@ agents_stub.sign_out = function(id: string)
 	set_sign_in(id, { signed_in = false, signed_in_as = false, can_sign_out = true })
 end
 
--- The sign-in's page, opened again.
 agents_stub.open_page = function(id: string)
 	calls:push(`agents.open_page:{id}`)
 end
 
--- A failed sign-in let go, as the host does.
 local dismiss_before = agents_stub.dismiss
 agents_stub.dismiss = function(id: string)
 	if string.sub(id, 1, 4) ~= "acp." then
@@ -412,8 +375,6 @@ agents_stub.dismiss = function(id: string)
 	agents.now:set(now)
 end
 
--- The sign-in terminal on its own (a capture with an engine running, whose
--- agents aren't these).
 ui.command {
 	id = "registry_stub.sign_in_terminal",
 	title = "Open Gemini CLI's sign-in terminal",

@@ -33,50 +33,34 @@ import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.floor
 
-/**
- * Cloud for this account (iOS `CloudStore`): status and credits, GitHub, the
- * agents' logins, billing. Every screen reads it; reads are cached so a page
- * paints at once and revalidates. Snapshot state, main thread only.
- */
 @Stable
 class CloudStore(private val scope: CoroutineScope, private val client: () -> CoreClient?, private val workspaceChanged: () -> Unit) {
-    /** The agents Cloud runs, with the vault providers behind them. */
     data class Agent(
         val harness: String,
         val name: String,
-        /** Subscription sign-in provider (`claude` · `codex`). */
         val login: String,
-        /** API key provider (`anthropic-key` · `openai-key`). */
         val key: String,
-        /** What signing in is called ("Sign in with Claude"). */
         val signInTitle: String,
         val keyName: String,
     )
 
-    /** What's wrong with Cloud as a whole, for the top of its page. */
-    data class Problem(val title: String, val detail: String, /** Credits fix it: the row leads to Billing. */ val billing: Boolean)
+    data class Problem(val title: String, val detail: String, val billing: Boolean)
 
     var info by mutableStateOf<CloudInfo?>(null); private set
     var vault by mutableStateOf<VaultInfo?>(null); private set
     var repos by mutableStateOf<List<GithubRepoInfo>?>(null); private set
     var accounts by mutableStateOf<Map<String, List<CloudAccountInfo>>>(emptyMap()); private set
-    /** Each Cloud login's plan usage by `provider:slot` (read by the vault), and why it couldn't be read. */
     var usage by mutableStateOf<Map<String, CloudUsageInfo>>(emptyMap()); private set
     var usageErrors by mutableStateOf<Map<String, String>>(emptyMap()); private set
     var billing by mutableStateOf<BillingInfo?>(null); private set
-    /** Why the last billing read failed (shown with Retry until one succeeds). */
     var billingError by mutableStateOf<String?>(null); private set
-    /** The account's session machines (read when a Cloud chat needs them). */
     var sessions by mutableStateOf<List<CloudSessionInfo>>(emptyList()); private set
     var loading by mutableStateOf(false); private set
     var error by mutableStateOf<String?>(null); private set
 
-    // ── reading ───────────────────────────────────────────────────────────
-
     val available: Boolean get() = info?.available == true
     val credits: Double? get() = billing?.creditsTotal ?: info?.credits
 
-    /** Cloud can't start or wake a machine (the desktop's rule). */
     val outOfCredits: Boolean get() = (info?.credits ?: billing?.creditsTotal)?.let { it <= 0 } == true
 
     val problem: Problem?
@@ -88,7 +72,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
             return null
         }
 
-    /** Why a Cloud chat's machine isn't running, when the edge said. */
     fun sessionError(chatId: String, device: String?): String? {
         val s = sessions.firstOrNull { it.chatId == chatId } ?: sessions.firstOrNull { it.deviceId == device } ?: return null
         return if (s.state == "error") s.error ?: "Its machine failed to start." else null
@@ -97,7 +80,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
     val githubAccount: String? get() = vault?.connections?.firstOrNull { it.provider == "github" && !it.needsReconnect }?.account
     val githubConnected: Boolean get() = vault?.connections?.any { it.provider == "github" && !it.needsReconnect } == true
 
-    /** The active login (or key) Cloud uses for `agent`. */
     fun activeAccount(agent: Agent): CloudAccountInfo? =
         accounts[agent.login]?.firstOrNull { it.active } ?: accounts[agent.key]?.firstOrNull { it.active }
 
@@ -105,20 +87,15 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
         !accounts[agent.login].isNullOrEmpty() || !accounts[agent.key].isNullOrEmpty() ||
             vault?.connections?.any { (it.provider == agent.login || it.provider == agent.key) && it.accounts > 0u } == true
 
-    /** Cloud reaches `repo` (`owner/name`): its sessions can run there. */
     fun reaches(repo: String?): Boolean {
         if (!available || repo == null) return false
         return repos?.any { it.fullName.equals(repo, ignoreCase = true) } == true
     }
 
-    // ── loading ───────────────────────────────────────────────────────────
-
     private var refreshJob: Job? = null
-    /** How long until a failed status read is tried again (30 s, doubling to 5 min). */
     private var retryDelayMs = 30_000L
     private var sessionsReadAt = 0L
 
-    /** Re-read everything (status first: the rest needs Cloud set up). */
     fun refresh() {
         val c = client() ?: return
         if (refreshJob?.isActive == true) return
@@ -126,7 +103,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
         refreshJob = scope.launch {
             try {
                 var status = c.cloudStatus()
-                // Cloud is part of every signed-in account: set it up.
                 if (status.available && status.state == "off") status = runCatching { c.cloudEnable() }.getOrDefault(status)
                 if (client() !== c) return@launch
                 info = status
@@ -150,7 +126,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
             } catch (e: Exception) {
                 if (client() !== c) return@launch
                 error = message(e)
-                // Until a read answers, Cloud reads as not offered: ask again rather than hide it for good.
                 val wait = retryDelayMs
                 retryDelayMs = minOf(wait * 2, 300_000L)
                 scope.launch {
@@ -170,7 +145,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
             .toMap()
     }
 
-    /** Re-read the session machines (at most every few seconds). */
     fun refreshSessions() {
         val c = client() ?: return
         if (!available && info != null) return
@@ -198,7 +172,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
         }
     }
 
-    /** Re-read every Cloud login's plan usage (keys have none). */
     fun refreshUsage() {
         val c = client() ?: return
         val logins = agents.flatMap { agent -> accounts[agent.login].orEmpty().map { agent.login to it.slot } }
@@ -235,7 +208,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
         status?.let { info = it }
     }
 
-    /** Forget everything (sign-out). */
     fun reset() {
         refreshJob?.cancel()
         refreshJob = null
@@ -254,8 +226,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
         loading = false
     }
 
-    // ── accounts ──────────────────────────────────────────────────────────
-
     suspend fun activate(account: CloudAccountInfo, provider: String) {
         val c = client() ?: return
         accounts = accounts + (provider to c.vaultActivate(provider, account.slot))
@@ -273,9 +243,6 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
         refreshAccounts()
     }
 
-    // ── projects ──────────────────────────────────────────────────────────
-
-    /** Make `repo` (`owner/name`) a project on Cloud alone; returns its id. */
     suspend fun createProject(repo: String): String {
         val c = client() ?: throw CoreException.Closed()
         return c.createCloudProject(repo).also { workspaceChanged() }
@@ -287,10 +254,10 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
             Agent("codex", "Codex", "codex", "openai-key", "Sign in with ChatGPT", "OpenAI API key"),
         )
 
-        /** The agents Cloud runs. */
-        val harnesses = agents.map { it.harness }
+        val harnesses = listOf(
+            "claude-code", "codex", "cursor", "devin", "grok", "hermes", "fx", "pi", "opencode", "antigravity", "muse",
+        )
 
-        /** Short enough for a snackbar beside its button. */
         const val OUT_OF_CREDITS = "Out of Cloud credits"
 
         fun message(e: Throwable): String = when (e) {
@@ -308,46 +275,29 @@ class CloudStore(private val scope: CoroutineScope, private val client: () -> Co
             else -> e.message ?: "Something went wrong."
         }
 
-        /** A Cloud error worth a button: out of credits gets "Add credits". */
         fun isOutOfCredits(e: Throwable) = message(e).contains("out of Cloud credits", ignoreCase = true)
 
-        /** "41,250". */
         fun credits(value: Double): String = NumberFormat.getIntegerInstance().format(floor(value).toLong())
 
-        /** "$20" / "$12.50". */
         fun price(cents: UInt): String = if (cents % 100u == 0u) "$${cents / 100u}" else String.format(Locale.US, "$%.2f", cents.toDouble() / 100)
 
         fun shortDate(ms: Long): String = SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(ms))
     }
 }
 
-/**
- * Pages opened in the browser that come back through a `zeron://` link (a
- * provider's sign-in, GitHub, Stripe): tells a waiting flow whether the
- * browser returned through its link or was just closed.
- */
 class BrowserReturns {
-    /** `zeron://…` links the app was opened with (not the account callback). */
     val links = MutableSharedFlow<Uri>(extraBufferCapacity = 8)
-    /** The app came back to the foreground. */
     val resumes = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
 
-    /** Open `url` in a Custom Tab. */
     fun open(context: Context, url: String) {
         CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, Uri.parse(url))
     }
 
-    /**
-     * Open `url` and wait until the user is back: true when the browser came
-     * back through a `zeron://<host>` link, false when it was closed (the
-     * app resumed with no link).
-     */
     suspend fun browse(context: Context, url: String, host: String): Boolean = coroutineScope {
         val returned = kotlinx.coroutines.CompletableDeferred<Boolean>()
         val link = launch { links.first { it.host == host }; returned.complete(true) }
         val resume = launch {
             resumes.first()
-            // The link (if any) is delivered just before the resume.
             delay(900)
             returned.complete(false)
         }
@@ -358,11 +308,9 @@ class BrowserReturns {
         result
     }
 
-    /** Like [browse], but also done when `finished` completes first (the server saw the sign-in). */
     suspend fun <T> browseUntil(context: Context, url: String, host: String, finished: suspend () -> T): T? = coroutineScope {
         val work = async { runCatching { finished() } }
         val closed = async { !browse(context, url, host) }
-        // Wait for whichever lands first; a closed browser gives the server a moment to catch up.
         while (!work.isCompleted && !closed.isCompleted) delay(100)
         if (closed.isCompleted && closed.await() && !work.isCompleted) {
             withTimeoutOrNull(4_000) { work.await() }?.getOrThrow() ?: run {
@@ -376,17 +324,10 @@ class BrowserReturns {
     }
 
     companion object {
-        /** Where a provider sign-in sends the browser once it's done. */
         const val SIGNED_IN = "zeron://signed-in"
     }
 }
 
-/**
- * Signs in to Claude or ChatGPT for Cloud (iOS `ProviderSignIn`): the
- * provider's own page in a Custom Tab, which hands back through
- * `zeron://signed-in`; the login then lands in Cloud's vault (no token stays
- * on the phone). Throws [CancellationException] when the page was closed.
- */
 suspend fun AppModel.signInToCloud(context: Context, agent: CloudStore.Agent) {
     val c = client.value ?: throw CoreException.Closed()
     val start = c.providerLoginStart(agent.login, BrowserReturns.SIGNED_IN)

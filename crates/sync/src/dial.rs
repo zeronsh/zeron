@@ -1,20 +1,3 @@
-//! Happy-eyeballs WebSocket dialing (RFC 8305, simplified).
-//!
-//! `tokio_tungstenite::connect_async` tries resolved addresses SEQUENTIALLY
-//! with no per-address bound, so a network that advertises IPv6 but blackholes
-//! it (captive portals, airplane wifi) hangs the first SYN until the caller's
-//! whole-dial timeout — and the retry repeats the identical order, so the
-//! socket never comes up at all. Browsers (and this codebase's reqwest stack
-//! via hyper-util) race address families and connect fine on the same network;
-//! every WebSocket dial goes through here so they behave the same way:
-//! resolve, interleave v6/v4, start one TCP attempt every [`STAGGER`] (or
-//! immediately when the previous attempt fails), first connected stream wins
-//! and the losers are dropped mid-flight.
-//!
-//! The winner also gets `TCP_NODELAY` — the protocols upstairs exchange
-//! back-to-back small frames (join → eph-join, ack → push) that Nagle would
-//! pointlessly pair with delayed ACKs.
-
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
@@ -26,27 +9,17 @@ use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::{Error as WsError, UrlError};
 
-/// Delay before starting the next address attempt while one is still pending
-/// (RFC 8305 §5's "Connection Attempt Delay"; 250ms is its recommended value).
 const STAGGER: Duration = Duration::from_millis(250);
 
 pub type WsStream = crate::socket::Connection<MaybeTlsStream<crate::socket::ProgressIo<TcpStream>>>;
 
-/// Dial `url` (ws/wss) with happy-eyeballs TCP racing, then run TLS + the
-/// WebSocket handshake on the winning stream. A success also broadcasts
-/// [`crate::wake::notify_online`] so sibling sockets waiting out a reconnect
-/// backoff redial immediately instead of sleeping through the recovery.
 pub async fn connect_ws(url: &str) -> Result<WsStream, WsError> {
     connect_ws_with_headers(url).await.map(|(ws, _)| ws)
 }
 
-/// [`connect_ws`], with the upgrade response's headers (what the server
-/// said about the connection, e.g. the device room's verified caller).
 pub async fn connect_ws_with_headers(
     url: &str,
 ) -> Result<(WsStream, tokio_tungstenite::tungstenite::http::HeaderMap), WsError> {
-    // Bound DNS, all TCP attempts, TLS and HTTP upgrade together. Some
-    // callers (notably the host relay) have no outer connection deadline.
     tokio::time::timeout(Duration::from_secs(20), connect_ws_inner(url))
         .await
         .map_err(|_| {
@@ -57,10 +30,6 @@ pub async fn connect_ws_with_headers(
         })?
 }
 
-/// tungstenite's default refuses any frame over 16 MiB, and a Durable Object
-/// sends each message as one frame however the sender fragmented it: a host's
-/// large reply then ended the whole link in the reader. The cap only stops
-/// runaways, like the local socket's (`zeron_rpc`'s `ws::config`).
 fn ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     const MAX_MESSAGE_BYTES: usize = 512 << 20;
     tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
@@ -91,7 +60,6 @@ async fn connect_ws_inner(
     let stream = race_connect(interleave_families(addrs))
         .await
         .map_err(|err| io::Error::new(err.kind(), format!("{host}:{port}: {err}")))?;
-    // Best-effort: a socket that works without NODELAY beats no socket.
     let _ = stream.set_nodelay(true);
     let (stream, progress) = crate::socket::ProgressIo::new(stream);
     let (ws, response) =
@@ -107,9 +75,6 @@ async fn connect_ws_inner(
     ))
 }
 
-/// Race TCP connects over an already-ordered address list: one new attempt per
-/// [`STAGGER`] tick (immediately on a failure), first success wins, losers are
-/// dropped mid-flight.
 async fn race_connect(mut queue: VecDeque<SocketAddr>) -> io::Result<TcpStream> {
     let Some(first) = queue.pop_front() else {
         return Err(io::Error::new(
@@ -127,13 +92,11 @@ async fn race_connect(mut queue: VecDeque<SocketAddr>) -> io::Result<TcpStream> 
             res = pending.next(), if !pending.is_empty() => match res {
                 Some(Ok(stream)) => return Ok(stream),
                 Some(Err(err)) => {
-                    // A failure advances the schedule immediately (§5).
                     match queue.pop_front() {
                         Some(addr) => {
                             pending.push(TcpStream::connect(addr));
                             stagger.as_mut().reset(tokio::time::Instant::now() + STAGGER);
                         }
-                        // Last attempt standing: its error is the verdict.
                         None if pending.is_empty() => return Err(err),
                         None => {}
                     }
@@ -150,8 +113,6 @@ async fn race_connect(mut queue: VecDeque<SocketAddr>) -> io::Result<TcpStream> 
     }
 }
 
-/// Alternate address families starting with the resolver's first pick,
-/// preserving resolver order within each family (RFC 8305 §4).
 fn interleave_families(addrs: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
     let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
     let (preferred, other): (Vec<_>, Vec<_>) =
@@ -193,7 +154,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // TCP is established. The peer never answers the HTTP upgrade.
         tokio::time::pause();
         let result = tokio::time::timeout(Duration::from_secs(21), &mut dial).await;
         server.abort();
@@ -237,10 +197,6 @@ mod tests {
 
     #[tokio::test]
     async fn blackholed_first_address_does_not_block_the_working_one() {
-        // A listener that accepts (the "IPv4 works" side) behind an RFC 5737
-        // TEST-NET address that never answers (the blackholed side). The race
-        // must connect via the listener in ~STAGGER instead of hanging on the
-        // black hole the way a sequential dial does.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let queue: VecDeque<SocketAddr> = vec![
@@ -263,8 +219,6 @@ mod tests {
 
     #[tokio::test]
     async fn all_failures_surface_the_last_error() {
-        // Two closed ports on loopback: both refuse, the error must surface
-        // rather than the loop hanging or panicking.
         let a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (pa, pb) = (

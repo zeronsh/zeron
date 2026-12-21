@@ -1,17 +1,8 @@
 #!/usr/bin/env python3
-"""Zeron's colour palette: hues by steps, as Tailwind's, made in OKLCH so
-every hue at a step has the same perceived lightness (a 600 weighs the same
-in any hue), with a softer chroma than Tailwind's to sit on the glass.
-
-Writes ui/ds/palette.luau. Tune the tables below and run it again:
-
-    python3 tools/palette.py
-"""
 
 import math
 import os
 
-# Each step's lightness (OKLCH L), and its share of the hue's chroma.
 STEPS = [
     ("50", 0.975, 0.10),
     ("100", 0.945, 0.22),
@@ -26,9 +17,6 @@ STEPS = [
     ("950", 0.265, 0.44),
 ]
 
-# Hues: OKLCH hue angle, peak chroma, and a lightness lift (the warm hues
-# read dark and muddy at a cool hue's lightness: yellow's 500 is not an
-# olive).
 HUES = [
     ("gray", 286, 0.010, 0.00),
     ("red", 25, 0.165, 0.00),
@@ -70,7 +58,6 @@ def in_gamut(rgb):
 
 
 def hex_of(L, C, h):
-    # Out of sRGB, chroma gives way (the hue and lightness hold).
     while C > 0 and not in_gamut(to_srgb(L, C, h)):
         C -= 0.002
     def enc(x):
@@ -93,7 +80,6 @@ def main():
     for name, hue, chroma, lift in HUES:
         cells = []
         for step, L, share in STEPS:
-            # The lift fades out toward the ends (50 and 950 stay put).
             t = 1 - abs((L - 0.62) / 0.36)
             cells.append(f'["{step}"] = "{hex_of(min(L + lift * max(t, 0), 0.985), chroma * share, hue)}"')
         out.append(f"\t{name} = {{ {', '.join(cells)} }},")

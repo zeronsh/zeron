@@ -4,10 +4,6 @@ import { MAX_PHOTO_BYTES, handleAuthRoute } from "../../src/auth-routes";
 import type { Env } from "../../src/env";
 import { signWorkOsPayload } from "../../src/user-directory";
 
-// Settings → Profile's own routes: a title (PATCH /auth/me {title}), a photo
-// of one's own (PUT|DELETE /auth/me/photo, served at GET /auth/avatars/{key})
-// and deleting the account (DELETE /auth/me). WorkOS is workos-fake.ts.
-
 const edgeEnv = { ...(env as unknown as Env), WORKOS_API_KEY: "sk_test" };
 
 const directory = () => env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("users1"));
@@ -54,14 +50,11 @@ const member = async (orgId: string, role: "admin" | "member", profile: Record<s
   return { userId, email, membershipId: membership.id! };
 };
 
-/** The directory has them (their webhook landed). */
 const recorded = async (userId: string, email: string) => {
   const seeded = (await workos()).users.find((u) => u.id === userId)!;
   await directory().upsert({ ...seeded, email, profile_picture_url: null, created_at: seeded.updated_at } as never);
 };
 
-// Real pictures: uploads are parsed and rebuilt (image-check.ts). A 1×1 PNG,
-// and a JPEG sound in structure (JFIF, tables, a 1×1 frame, one scan).
 const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="), (c) => c.charCodeAt(0));
 const JPEG = Uint8Array.from([
   0xff, 0xd8, 0xff, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
@@ -71,8 +64,6 @@ const JPEG = Uint8Array.from([
   0xff, 0xda, 0, 8, 1, 1, 0, 0, 0x3f, 0, 0x12, 0x34, 0xff, 0xd9
 ]);
 
-/** Sign in interactively (a code exchange through the fake) and keep the
- * step-up ticket it earns: deleting the account needs one (step-up.ts). */
 const signIn = async (userId: string): Promise<string> => {
   const res = await call("POST", "/auth/exchange", undefined, { code: `code:${userId}` });
   expect(res.status).toBe(200);
@@ -113,7 +104,6 @@ describe("a title", () => {
     expect((await call("GET", "/auth/me", userId)).body.title).toBe("Analyst");
     const members = (await call("GET", `/auth/orgs/${orgId}/members`, userId)).body.members as { title: string | null }[];
     expect(members[0]!.title).toBe("Analyst");
-    // Name and title together; then cleared with "" (or null).
     expect((await call("PATCH", "/auth/me", userId, { name: "Ada King", title: "Countess" })).body).toMatchObject({
       name: "Ada King",
       title: "Countess"
@@ -147,7 +137,6 @@ describe("an image of one's own (a project's icon)", () => {
     const { key, url } = (await put.json()) as { key: string; url: string };
     expect(keyOf(url)).toBe(key);
     expect(url).not.toContain(userId);
-    // Not their photo: the profile is untouched.
     expect((await call("GET", "/auth/me", userId)).body.avatar).toBeNull();
 
     const served = await send("GET", `/auth/avatars/${key}`);
@@ -155,7 +144,6 @@ describe("an image of one's own (a project's icon)", () => {
     expect(served.headers.get("cache-control")).toContain("immutable");
     expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG);
 
-    // Someone else's delete is a missing one's; a photo isn't deletable here.
     expect((await send("DELETE", `/auth/me/images/${key}`, other)).status).toBe(404);
     const photo = keyOf(((await (await send("PUT", "/auth/me/photo", userId, { bytes: PNG })).json()) as { avatar: string }).avatar);
     expect((await send("DELETE", `/auth/me/images/${photo}`, userId)).status).toBe(404);
@@ -195,21 +183,18 @@ describe("a photo", () => {
     const members = (await call("GET", `/auth/orgs/${orgId}/members`, userId)).body.members as { avatar: string }[];
     expect(members[0]!.avatar).toBe(`https://edge.test/auth/avatars/${first}`);
 
-    // Anyone may see it, without a bearer; it never changes, so it caches.
     const served = await send("GET", `/auth/avatars/${first}`);
     expect(served.status).toBe(200);
     expect(served.headers.get("content-type")).toBe("image/png");
     expect(served.headers.get("cache-control")).toContain("immutable");
     expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG);
 
-    // Replaced: a new key, the old one gone.
     const again = await send("PUT", "/auth/me/photo", userId, { bytes: JPEG, type: "image/jpeg" });
     const second = keyOf(((await again.json()) as { avatar: string }).avatar);
     expect(second).not.toBe(first);
     expect((await send("GET", `/auth/avatars/${first}`)).status).toBe(404);
     expect((await send("GET", `/auth/avatars/${second}`)).headers.get("content-type")).toBe("image/jpeg");
 
-    // Removed: back to the sign-in's.
     const removed = await send("DELETE", "/auth/me/photo", userId);
     expect(((await removed.json()) as { avatar: string }).avatar).toBe("https://img.example.net/signin.png");
     expect((await send("GET", `/auth/avatars/${second}`)).status).toBe(404);
@@ -240,7 +225,6 @@ describe("deleting an account", () => {
       expect((await call("DELETE", "/auth/me", userId, body)).status, JSON.stringify(body)).toBe(400);
     }
     expect((await workos()).users.some((u) => u.id === userId)).toBe(true);
-    // (Case and spaces aside.)
     expect((await call("DELETE", "/auth/me", userId, { confirm: ` ${email.toUpperCase()} `, stepUp: await signIn(userId) })).body).toEqual({ ok: true });
   });
 
@@ -253,10 +237,8 @@ describe("deleting an account", () => {
       body: { error: "last_admin", organization: orgId }
     });
     expect((await workos()).users.some((u) => u.id === admin.userId)).toBe(true);
-    // Another admin: fine.
     await call("PATCH", `/auth/orgs/${orgId}/members/${other.membershipId}`, admin.userId, { role: "admin" });
     expect((await call("DELETE", "/auth/me", admin.userId, { confirm: admin.email, stepUp: await signIn(admin.userId) })).status).toBe(200);
-    // Alone in an org: fine too.
     const solo = await member(newId("org"), "admin");
     expect((await call("DELETE", "/auth/me", solo.userId, { confirm: solo.email, stepUp: await signIn(solo.userId) })).status).toBe(200);
   });
@@ -287,7 +269,6 @@ describe("deleting an account", () => {
     expect(await directory().username(userId)).toBeNull();
     expect(await directory().card(username)).toBeUndefined();
     expect((await send("GET", `/auth/avatars/${key}`)).status).toBe(404);
-    // Nothing of theirs in the logs.
     const text = JSON.stringify(logged);
     expect(text).not.toContain(userId);
     expect(text).not.toContain(email);
@@ -298,7 +279,6 @@ describe("deleting an account", () => {
     const { userId, email } = await member(orgId, "member");
     await recorded(userId, email);
     expect(await call("DELETE", "/auth/me", userId, { confirm: email, stepUp: await signIn(userId) })).toEqual({ status: 200, body: { ok: true } });
-    // (Theirs and their org's only: other test files share the fake.)
     const mine = async () => {
       const state = await workos();
       return {
@@ -311,7 +291,6 @@ describe("deleting an account", () => {
     const after = await mine();
     expect(await call("DELETE", "/auth/me", userId, { confirm: email })).toEqual({ status: 200, body: { ok: true } });
     expect(await mine()).toEqual(after);
-    // Still never without the address typed.
     expect((await call("DELETE", "/auth/me", userId, {})).status).toBe(400);
   });
 
@@ -322,16 +301,13 @@ describe("deleting an account", () => {
     const username = `r${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}`;
     expect((await directory().claimUsername(userId, username, 1)).error).toBeUndefined();
     const key = keyOf(((await (await send("PUT", "/auth/me/photo", userId, { bytes: PNG })).json()) as { avatar: string }).avatar);
-    // WorkOS deleted them, but the edge never got to its part.
     await fetch(`https://api.workos.com/user_management/users/${userId}`, { method: "DELETE" });
     expect(await directory().username(userId)).toBe(username);
-    // A wrong address is still refused while their address is on record.
     expect((await call("DELETE", "/auth/me", userId, { confirm: "someone@example.net" })).status).toBe(400);
     expect(await call("DELETE", "/auth/me", userId, { confirm: email })).toEqual({ status: 200, body: { ok: true } });
     expect(await directory().profiles([userId])).toEqual({});
     expect(await directory().username(userId)).toBeNull();
     expect((await send("GET", `/auth/avatars/${key}`)).status).toBe(404);
-    // Retired: no one else can take the name.
     const other = await member(newId("org"), "member");
     await recorded(other.userId, other.email);
     expect((await directory().claimUsername(other.userId, username, 1)).error).toBeDefined();
@@ -346,7 +322,6 @@ describe("deleting an account", () => {
       method: "POST",
       body: JSON.stringify({ path: `/user_management/users/${userId}`, times: 1, method: "DELETE" })
     });
-    // One sign-in's ticket: a failed attempt doesn't use it up.
     const ticket = await signIn(userId);
     expect(await call("DELETE", "/auth/me", userId, { confirm: email, stepUp: ticket })).toEqual({ status: 502, body: { error: "upstream" } });
     expect((await workos()).users.some((u) => u.id === userId)).toBe(true);

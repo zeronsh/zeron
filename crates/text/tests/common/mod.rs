@@ -1,5 +1,3 @@
-//! Shared fixture: the app's Geist faces (read from crates/ui) plus a deterministic fallback.
-
 #![allow(dead_code)]
 
 use std::path::PathBuf;
@@ -12,13 +10,11 @@ use zeron_text::*;
 
 pub fn font_bytes(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../ui/assets/fonts")
+        .join("../../assets/fonts")
         .join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
 }
 
-/// Deterministic stand-in for the platform engine: 1em per wide grapheme (emoji, CJK), 0.55em
-/// otherwise. Records every call.
 pub struct TestFallback {
     pub sizes: Vec<f32>,
     pub calls: AtomicUsize,
@@ -111,11 +107,9 @@ impl Fixture {
             .map_or(0, |f| f.calls.load(Ordering::Relaxed))
     }
 
-    /// Adds a style to the book, keeping the fallback's size table in sync.
     pub fn style(&mut self, face: FaceId, size: f32, opts: StyleOptions) -> StyleId {
         let id = self.book.add_style(face, size, opts);
         if let Some(fb) = &self.fallback {
-            // Rebuild the fallback with the new size table.
             let sizes: Vec<f32> = (0..self.book.style_count())
                 .map(|i| self.book.style(StyleId(i as u16)).size)
                 .collect();
@@ -143,7 +137,6 @@ impl Fixture {
         prepare(&self.book, &mut self.cache, text, spans, &opts)
     }
 
-    /// Width of `text` as one prepared unbreakable line in `style`.
     pub fn width(&mut self, text: &str, style: StyleId) -> f32 {
         let spans = [Span::new(0..text.len(), style)];
         let opts = PrepareOptions {

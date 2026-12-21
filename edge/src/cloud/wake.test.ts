@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import { SandboxError, type ExecResult, type SandboxProvider, type SandboxState } from "./sandbox-provider";
 import { ENGINE_START_GRACE_MS, FAST_WAKE_DEADLINE_MS, fastWake, parseEngineTiming, parseWakeStage, slowWakeMs, wakePollMs, wakeTiming } from "./wake";
 
-/** A provider on a scripted clock: every state read and timer moves it. */
 const scripted = (script: {
   states: (SandboxState | Error)[];
   resume?: () => Promise<void>;
@@ -64,7 +63,6 @@ describe("fastWake", () => {
     const wake = await fastWake(s.provider, "bx", s.options);
     expect(s.calls.slice(0, 3)).toEqual(["get", "resume", "exec"]);
     expect(wake.state).toBe("ready");
-    // Three polls: 750 ms after the resume, where a Workflow sleep charged 2 s a poll.
     expect(wake.stages.ready! - wake.stages.resumed!).toBeLessThanOrEqual(750 + ENGINE_START_GRACE_MS);
     expect(wake.stages.ready! - wake.stages.resumed!).toBe(750);
   });
@@ -75,7 +73,6 @@ describe("fastWake", () => {
     expect(wake.state).toBe("ready");
     expect(wake.stages.engineExit).toBe(0);
     expect(wake.stages.engineStarted).toBeDefined();
-    // The first read (to decide on the resume), and at most the one in flight.
     expect(s.calls.filter((c) => c === "get").length).toBeLessThanOrEqual(2);
   });
 

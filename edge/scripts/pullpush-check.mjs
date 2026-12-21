@@ -1,5 +1,3 @@
-// Checks the plain-HTTPS pull/push endpoints (450kbps cold-open PR) against
-// a running `wrangler dev --var AUTH_MODE:dev` on :8787.
 import { randomUUID } from "node:crypto";
 
 const base = process.env.EDGE_URL ?? "http://127.0.0.1:8787";
@@ -17,7 +15,6 @@ const fail = (m) => {
 
 const auth = { authorization: `Bearer ${token}` };
 
-// ── registry: push over HTTP, then pull the delta ─────────────────────────
 {
   const now = Date.now();
   const hlc = `${String(now).padStart(13, "0")}-000001-${device}`;
@@ -38,7 +35,6 @@ const auth = { authorization: `Bearer ${token}` };
     fail(`registry push: ${res.status} ${JSON.stringify(ack)}`);
   } else ok(`registry push acked seq=${ack.seq} applied=${ack.applied}`);
 
-  // replay: LWW no-op, still acked
   const replay = await fetch(`${base}/registry/${org}/push?device=${device}`, {
     method: "POST",
     headers: { ...auth, "content-type": "application/json" },
@@ -66,7 +62,6 @@ const auth = { authorization: `Bearer ${token}` };
   } else ok("registry pull at cursor is an empty delta");
 }
 
-// ── chat2: push rows over HTTP, pull framed backfill ──────────────────────
 const FRAME = { state: 0x02, row: 0x04, rowsDone: 0x05 };
 const decodeFrames = (buf) => {
   const bytes = new Uint8Array(buf);
@@ -87,7 +82,6 @@ const decodeFrames = (buf) => {
 };
 
 {
-  // claim the room via a checkpoint POST (owner gate), then push rows
   const seed = await fetch(`${base}/chat2/${chatId}/checkpoint?seqCovered=0`, {
     method: "POST",
     headers: { ...auth, "x-chat2-frontier": "" },
@@ -135,7 +129,6 @@ const decodeFrames = (buf) => {
     fail(`chat2 pull row: ${row && JSON.stringify(row.header)}`);
   } else ok("chat2 pull row bytes intact");
 
-  // exclude own rows
   const own = await fetch(
     `${base}/chat2/${chatId}/rows?after=0&device=${device}&excludeOwn=1`,
     { headers: auth }

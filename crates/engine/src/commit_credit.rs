@@ -1,18 +1,3 @@
-//! Credit Zeron in the commits its agents make: a
-//! `Co-authored-by: zeronsh[bot]` trailer, which GitHub counts as a
-//! contribution by the Zeron app.
-//!
-//! Agents commit with `git` themselves (every harness, any repository), so
-//! the trailer comes from a git hook that only the agents' processes see:
-//! their environment points `core.hooksPath` at a folder of wrappers
-//! (`GIT_CONFIG_COUNT` config, appended to any the user already sets). Each
-//! wrapper runs the repository's own hook — its `core.hooksPath` from the
-//! repository or user config, else `.git/hooks` — and `commit-msg` then adds
-//! the trailer once that hook passed. Commits made by hand never see it.
-//!
-//! Always on for a Cloud machine (Zeron's own); on a user's device while its
-//! setting is on (off by default: the user's own repositories).
-
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -22,14 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::EngineError;
 
-/// The GitHub App's bot account (`zeronsh[bot]`, user id 346184242): its
-/// noreply address is what GitHub resolves a co-author trailer to.
 pub const TRAILER: &str =
     "Co-authored-by: zeronsh[bot] <346184242+zeronsh[bot]@users.noreply.github.com>";
 
-/// Hooks the wrappers stand in for. `reference-transaction` and
-/// `post-index-change` are left out: they run on every ref or index write,
-/// and a wrapper there would slow every git command an agent runs.
 const HOOKS: &[&str] = &[
     "applypatch-msg",
     "pre-applypatch",
@@ -49,8 +29,6 @@ const HOOKS: &[&str] = &[
     "sendemail-validate",
 ];
 
-/// `{ "enabled": bool }` — the device's setting, and whether this is a Cloud
-/// machine (always on there).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitCreditStatus {
@@ -64,7 +42,6 @@ struct Stored {
     enabled: bool,
 }
 
-/// Off by default on a user's device: their own repositories.
 impl Default for Stored {
     fn default() -> Self {
         Self { enabled: false }
@@ -127,9 +104,6 @@ impl CommitCredit {
         Ok(self.status())
     }
 
-    /// Point an agent's git at the hook wrappers when crediting is on. The
-    /// wrappers are (re)written first, so a deleted folder heals; a failure
-    /// leaves the run as it was rather than failing it.
     pub fn apply(&self, env: &mut BTreeMap<String, String>) {
         if !self.status().enabled {
             return;
@@ -142,9 +116,6 @@ impl CommitCredit {
     }
 }
 
-/// Append `key = value` to the git config an environment carries
-/// (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n`), after
-/// any the run or the engine's own environment already set.
 fn add_git_config(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
     let count = env
         .get("GIT_CONFIG_COUNT")
@@ -152,7 +123,6 @@ fn add_git_config(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
         .or_else(|| std::env::var("GIT_CONFIG_COUNT").ok())
         .and_then(|count| count.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    // Entries the engine inherited must ride along under the new count.
     for n in 0..count {
         for name in [
             format!("GIT_CONFIG_KEY_{n}"),
@@ -170,8 +140,6 @@ fn add_git_config(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
     env.insert("GIT_CONFIG_COUNT".into(), (count + 1).to_string());
 }
 
-/// The wrapper every hook name runs: the repository's own hook first, then
-/// (for `commit-msg`) the trailer.
 fn wrapper_script() -> String {
     format!(
         r#"#!/bin/sh
@@ -259,8 +227,6 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let none = BTreeMap::new();
         assert!(git(repo.path(), &none, &["init", "-q"]).status.success());
-        // The repository's own commit-msg hook: it must still run (and see
-        // the message before the trailer), and can still reject.
         let hook = repo.path().join(".git/hooks/commit-msg");
         std::fs::write(&hook, "#!/bin/sh\ngrep -q reject \"$1\" && exit 1\necho ran >> \"$(git rev-parse --git-dir)/hook-ran\"\n").unwrap();
         use std::os::unix::fs::PermissionsExt as _;
@@ -291,7 +257,6 @@ mod tests {
             "the repository's hook ran"
         );
 
-        // An amend keeps one trailer, not two.
         assert!(
             git(
                 repo.path(),
@@ -303,7 +268,6 @@ mod tests {
         );
         assert_eq!(message(repo.path()).matches(TRAILER).count(), 1);
 
-        // The repository's hook still rejects.
         assert!(
             !git(
                 repo.path(),
@@ -314,7 +278,6 @@ mod tests {
             .success()
         );
 
-        // A commit made by hand (no agent environment) is left alone.
         assert!(
             git(
                 repo.path(),
@@ -344,7 +307,6 @@ mod tests {
         let mut env = BTreeMap::new();
         credit.apply(&mut env);
         assert!(env.is_empty());
-        // Persisted.
         assert!(!CommitCredit::open(data.path(), false).status().enabled);
 
         let cloud = CommitCredit::open(data.path(), true);

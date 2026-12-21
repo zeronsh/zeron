@@ -1,9 +1,3 @@
--- A wide picture (2400 by 600, a row of circles) in every small frame that
--- crops one: the composer's chip and its Appshot chip, a sent message's
--- thumbnail, an avatar, and a bare `ui.image` cropped with a `fallback` and
--- without (the dock's thumbnail's shape). Each is cropped, never squeezed:
--- a circle stays round. For src/picture_aspect_tests.rs.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -18,8 +12,6 @@ local CARGO = ui.state("aspect_cargo", {
 	{ id = "c2", kind = "appshot", name = "Safari", src = WIDE, appshot = { app = "Safari" } },
 } :: { cargo.Item })
 
--- A frame of `w` by `h` cropping the picture (`fit = "cover"`), with or
--- without a fallback.
 local function bare(id: string, fallback: boolean): Node
 	return ui.overlay {
 		id = id,

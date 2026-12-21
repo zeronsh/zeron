@@ -1,15 +1,3 @@
-//! The composer's tray over a wallpaper (ds/composer `.composer-tray`): the
-//! pill's glass continued under the footer, tucked up behind the pill. Its
-//! top is square and its foot takes the trays' radius, and it draws no edge
-//! of its own (the pill keeps its edge): a rounded top, or a hairline round
-//! it, showed as a second curve against the pill's corner.
-//!
-//! Read off the scene, where zgx paints it: a token `rounded` with
-//! `rounded_tl`/`rounded_tr` of 0 drew a rounded top regardless (the
-//! refinement lost to the token), so this checks what's painted, not the
-//! props. With Zeron's radii and a template's (Hot Pink: the pill's 36, the
-//! trays' 24), as ui/composer_place_fixture.luau sets them.
-
 use std::path::PathBuf;
 
 use zgx::scene::NodeKind;
@@ -21,7 +9,6 @@ fn ui_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
 }
 
-/// The fixture over its wallpaper, `radii` "default" or "hot".
 fn composer(radii: &str) -> TestApp {
     let radii = radii.to_owned();
     let app = TestApp::new(move |runtime| {
@@ -30,7 +17,6 @@ fn composer(radii: &str) -> TestApp {
         host
     });
     app.ui.scene.borrow_mut().resize(900., 420.);
-    // (The tray eases in: real time for its fade.)
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(12));
         app.frames(2);
@@ -38,8 +24,6 @@ fn composer(radii: &str) -> TestApp {
     app
 }
 
-/// The tray's painted corners (top-left, top-right, bottom-right,
-/// bottom-left) and whether any edge is drawn round it.
 fn tray(app: &mut TestApp) -> ([f32; 4], bool) {
     let id = app.find(".composer-tray").unwrap_or_else(|| panic!("no tray over the wallpaper:\n{}", app.tree()));
     let scene = app.ui.scene.borrow();

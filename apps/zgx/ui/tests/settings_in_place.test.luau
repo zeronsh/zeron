@@ -1,12 +1,3 @@
--- Settings' pages follow their data in place: a member joining, a role
--- changed, an invitation revoked, your name saved leave every other row
--- (and the page) the same node; a change the edge refuses goes back where
--- it was. The search finds pages and single settings and opens them; the
--- invite dialog sends and keeps what didn't go; signing out ends at setup.
--- On the shell in ui/shell_fixture.luau, Settings' host calls answered by
--- ui/settings_stub.luau.
-
--- A node's identity under `scope`, by its kind and label: `@id`.
 local function node(app: any, scope: string, kind: string, label: string): string?
 	for line in app:tree(scope):gmatch("[^\n]+") do
 		if line:find(` {kind} "{label}"`, 1, true) then
@@ -16,7 +7,6 @@ local function node(app: any, scope: string, kind: string, label: string): strin
 	return nil
 end
 
--- Whether `text` shows anywhere under `scope`.
 local function shows(app: any, scope: string, text: string): boolean
 	return app:tree(scope):find(text, 1, true) ~= nil
 end
@@ -56,7 +46,6 @@ test("the pages list under Personal, Devices and Organization", function()
 	for _, label in { "Personal", "Devices", "Organization", "General", "Appearance", "Notifications", "Account", "Providers", "Members" } do
 		expect(app:has(`{NAV} >> "{label}"`)).to_be(true)
 	end
-	-- The account's page is "Account" (its id still `profile`): no "Profile".
 	expect(app:has(`{NAV} >> "Profile"`)).to_be(false)
 	expect(app:state("shell_route_path")).to_be("/settings/general")
 	expect(shows(app, PAGE, "Send messages with")).to_be(true)
@@ -67,7 +56,6 @@ test("the search finds a page and a setting, and opens the setting's page at it"
 	local app = open()
 	app:type(`{NAV} >> #settings-search`, "task completed")
 	app:frames(10)
-	-- The results stand in the pages' place.
 	expect(app:has(`{NAV} >> "General"`)).to_be(false)
 	expect(app:has(`#settings-search-results >> "Task completed"`)).to_be(true)
 	expect(shows(app, "#settings-search-results", "Notifications · Sounds")).to_be(true)
@@ -75,14 +63,12 @@ test("the search finds a page and a setting, and opens the setting's page at it"
 	app:frames(30)
 	expect(app:state("shell_route_path")).to_be("/settings/notifications")
 	expect(app:state("settings_search_lit")).to_be("sound_done")
-	-- A word that misses nothing else finds the page itself.
 	app:fill(`{NAV} >> "Search settings"`, "members")
 	app:frames(10)
 	expect(app:has(`#settings-search-results >> "Members"`)).to_be(true)
 	app:fill(`{NAV} >> "Search settings"`, "zzzz")
 	app:frames(10)
 	expect(app:has(`#settings-search-results >> "No settings match."`)).to_be(true)
-	-- Cleared, the pages come back.
 	app:fill(`{NAV} >> "Search settings"`, "")
 	app:frames(10)
 	expect(app:has(`{NAV} >> "General"`)).to_be(true)
@@ -100,7 +86,6 @@ test("a member joining and a role changed leave the other rows the same nodes", 
 	expect(shows(app, PAGE, "Edsger Dijkstra")).to_be(true)
 	expect(node(app, PAGE, "text", "Grace Hopper")).to_be(grace)
 	expect(node(app, PAGE, "text", "Alan Turing")).to_be(alan)
-	-- Grace made an admin: her row stays hers.
 	app:click(`{PAGE} >> "Grace Hopper's role"`)
 	app:frames(10)
 	app:click('role:menuitem "Admin"')
@@ -115,13 +100,11 @@ test("an invitation revoked goes at once, and comes back if the edge refuses", f
 	expect(shows(app, PAGE, "edsger@example.net")).to_be(true)
 	expect(shows(app, PAGE, "barbara@example.net")).to_be(true)
 	local barbara = node(app, PAGE, "text", "barbara@example.net")
-	-- Refused: the row comes back, and a toast says why.
 	app:command("settings_stub.refuse_next")
 	app:click(`{PAGE} >> role:button "Revoke"[1]`)
 	app:frames(20)
 	expect(shows(app, PAGE, "edsger@example.net")).to_be(true)
 	expect(app:has('"Couldn\'t revoke the invitation"')).to_be(true)
-	-- Taken: gone, the other row the same node.
 	app:click(`{PAGE} >> role:button "Revoke"[1]`)
 	app:frames(20)
 	expect(shows(app, PAGE, "edsger@example.net")).to_be(false)
@@ -137,7 +120,6 @@ test("inviting sends, keeps those that didn't go, and lists the rest as invited"
 	app:click('role:button "Send invites"')
 	app:frames(20)
 	expect(asked(app, "account.invite:2")).to_be(true)
-	-- The one that didn't go stays in the field, saying why.
 	expect(app:has('"Already a member or invited."')).to_be(true)
 	expect(shows(app, PAGE, "linus@example.net")).to_be(true)
 end)
@@ -169,7 +151,6 @@ test("your name saves in place, the field and the page staying the same nodes", 
 	expect(asked(app, "account.rename:Ada King")).to_be(true)
 	expect(node(app, PAGE, "textbox", "Name")).to_be(field)
 	expect(app:text(`{PAGE} >> role:textbox "Name"`)).to_be("Ada King")
-	-- Refused: back to what it was.
 	app:command("settings_stub.refuse_next")
 	app:fill(`{PAGE} >> role:textbox "Name"`, "Countess")
 	app:frames(5)
@@ -183,14 +164,12 @@ test("an engine switch flips at once, and back if refused", function()
 	local app = open()
 	local credit = `{PAGE} >> role:switch "Credit Zeron in commits"`
 	expect(app:tree(credit)).to_contain("unchecked")
-	-- (Under General's other rows: brought into view.)
 	app:scroll(PAGE, 600)
 	app:frames(4)
 	app:click(credit)
 	app:frames(10)
 	expect(asked(app, "settings.engine:SetCommitCredit")).to_be(true)
 	expect(app:tree(credit)).never.to_contain("unchecked")
-	-- Refused: it goes back on.
 	app:command("settings_stub.refuse_next")
 	app:click(credit)
 	app:frames(10)
@@ -250,7 +229,6 @@ test("Providers shows another device's agents when it's chosen", function()
 	expect(asked(app, "agents.target:box")).to_be(true)
 	expect(shows(app, PAGE, "Codex")).to_be(true)
 	expect(shows(app, PAGE, "Claude Code")).to_be(false)
-	-- Back to this computer: no device named, the engine's own.
 	app:click(`{PAGE} >> role:button "Device"`)
 	app:frames(10)
 	app:click('role:menuitem "MacBook Pro"')
@@ -259,7 +237,6 @@ test("Providers shows another device's agents when it's chosen", function()
 	expect(shows(app, PAGE, "Claude Code")).to_be(true)
 end)
 
--- A node's box under `scope`: x, y, w, h.
 local function box(app: any, target: string): (number, number, number, number)
 	local tree: string = app:tree(target)
 	local line = string.match(tree, "[^\n]+") or ""
@@ -269,21 +246,16 @@ end
 
 test("Profile, too narrow for two columns, centres the card over groups at the page's measure", function()
 	local app = open("Account")
-	-- The narrowest main window (760 wide).
 	app:resize(760, 900)
 	app:frames(30)
 	local cx, cy, cw = box(app, "#setting-card")
 	local gx, gy, gw = box(app, "#setting-photo")
 	local tx = box(app, `{PAGE} >> role:heading "Account"`)
 	expect(cw > 0 and gw > 0).to_be(true)
-	-- Over the groups, and on their middle.
 	expect(cy < gy).to_be(true)
 	expect(math.abs((cx + cw / 2) - (gx + gw / 2)) <= 1).to_be(true)
-	-- The groups take the page's measure: the title sits on the rows' text,
-	-- 17 in from the card's edge (16 from a row's box, inside the card's 1).
 	expect(tx - gx).to_be(16)
 	expect(gw > 400).to_be(true)
-	-- Wide again, the card stands beside them.
 	app:resize(1200, 900)
 	app:frames(30)
 	local cx2, cy2 = box(app, "#setting-card")
@@ -306,12 +278,10 @@ test("an accent chosen in Appearance is the one the window wears, kept as chosen
 	expect(app:has(`{PAGE} >> role:radio "Theme default"`)).to_be(true)
 	app:click(`{PAGE} >> role:radio "Orange"`)
 	app:frames(10)
-	-- The setting the shell's `theme` reads (ds.look), and the swatch on.
 	expect(app:state("accent")).to_be("orange")
 	expect(app:tree(`{PAGE} >> role:radio "Orange"`)).to_contain("checked")
 	expect(app:tree(`{PAGE} >> role:radio "Theme default"`)).to_contain("unchecked")
 	expect(shows(app, PAGE, "Orange")).to_be(true)
-	-- Back to the theme's own.
 	app:click(`{PAGE} >> role:radio "Theme default"`)
 	app:frames(10)
 	expect(app:state("accent")).to_be("default")
@@ -392,7 +362,6 @@ end)
 test("Appearance's code font size is kept as chosen, for the editor to read", function()
 	local app = open("Appearance")
 	expect(app:state("settings_code_font_size")).to_be(13)
-	-- (Below the page's fold: scrolled to first.)
 	app:scroll(PAGE, 200)
 	app:frames(10)
 	app:click(`{PAGE} >> role:button "Code & diff font size"`)
@@ -404,7 +373,6 @@ end)
 
 test("Shortcuts lists the shell's shortcuts under their groups, each with its keys", function()
 	local app = open("Shortcuts")
-	-- (Until the shell's table is in, the page says so.)
 	if shows(app, PAGE, "No shortcuts yet") then
 		return
 	end
@@ -419,7 +387,6 @@ test("Appearance's conversation width is a slider kept as set, within production
 	expect(app:state("settings_conversation_width")).to_be(660)
 	local slider = `{PAGE} >> role:slider ~"Conversation width"`
 	expect(app:has(slider)).to_be(true)
-	-- (Under the theme and motion sections: brought into view.)
 	app:scroll(PAGE, 600)
 	app:frames(4)
 	app:click(slider)
@@ -450,19 +417,16 @@ end)
 
 test("a new chat's picture: chosen, kept, named, removed; its effect said, and gone with it", function()
 	local app = open("Appearance")
-	-- (Tall enough that the New chat section shows whole.)
 	app:resize(1200, 1800)
 	app:set_state("shell_wallpaper", "none")
 	app:set_state("shell_wallpaper_effect", "halftone")
 	app:frames(6)
-	-- Nothing to draw over: no effect to choose.
 	expect(shows(app, PAGE, "colored print dots")).to_be(false)
 	app:set_state("shell_wallpaper", "image")
 	app:frames(6)
 	expect(shows(app, PAGE, "No image chosen")).to_be(true)
 	app:click(`{PAGE} >> role:button "Choose Image"`)
 	app:frames(10)
-	-- Kept by the host (its copy), then shown by its name.
 	expect(asked(app, "wallpaper.keep:assets/favicons/zeron.png")).to_be(true)
 	expect(shows(app, PAGE, "zeron.png")).to_be(true)
 	expect(shows(app, PAGE, "colored print dots")).to_be(true)
@@ -478,7 +442,6 @@ test("a new chat's picture: chosen, kept, named, removed; its effect said, and g
 	expect(shows(app, PAGE, "colored print dots")).to_be(false)
 end)
 
--- About & updates: the host's `about` stood in for, each state of an update.
 local ABOUT = "About & updates"
 local function about(app: any, fields: { [string]: any })
 	local now = { app_version = "0.2.131", app_build = "1793000000", available = false }
@@ -498,12 +461,9 @@ test("About says which Zeron this is, and that this app isn't what updates", fun
 	expect(shows(app, PAGE, "abcdef1 · ")).to_be(true)
 	expect(shows(app, PAGE, "Not packaged yet")).to_be(true)
 	expect(shows(app, PAGE, "Updates go to the engine on this computer")).to_be(true)
-	-- Copied for a bug report.
 	app:click(`{PAGE} >> role:button "Copy"`)
 	app:frames(6)
-	-- (Found where it is: the whole tree's first 200 lines are the page's.)
 	expect(app:has('"Version info copied"')).to_be(true)
-	-- The links open in the browser, the notes at this version's.
 	app:scroll(PAGE, 2000)
 	app:frames(4)
 	app:click(`{PAGE} >> role:button "Release notes"`)
@@ -516,13 +476,11 @@ test("an engine up to date says so and when it was checked; a check finds a newe
 	about(app, { engine_version = "0.2.131", latest = "0.2.131", checked_at = os.time() * 1000 })
 	expect(shows(app, PAGE, "Zeron is up to date")).to_be(true)
 	expect(shows(app, PAGE, "checked just now")).to_be(true)
-	-- Checking: said while the feed is asked.
 	app:set_state("settings_stub_about_next", "pending")
 	app:click(`{PAGE} >> role:button "Check for updates"`)
 	app:frames(6)
 	expect(shows(app, PAGE, "Checking for updates…")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Check for updates"`)).to_be(false)
-	-- Offline: said, and asked again.
 	app:set_state("about_doing", "")
 	app:set_state("settings_stub_about_next", "offline")
 	app:click(`{PAGE} >> role:button "Check for updates"`)
@@ -532,7 +490,6 @@ test("an engine up to date says so and when it was checked; a check finds a newe
 	app:click(`{PAGE} >> role:button "Try again"`)
 	app:frames(6)
 	expect(asked(app, "about.check")).to_be(true)
-	-- What the host then says: a newer release.
 	about(app, { engine_version = "0.2.131", latest = "0.2.140", available = true, checked_at = os.time() * 1000 })
 	expect(shows(app, PAGE, "Zeron 0.2.140 is available")).to_be(true)
 	expect(shows(app, PAGE, "You have 0.2.131")).to_be(true)
@@ -546,7 +503,6 @@ test("updating the engine says so, then that it runs the new version; the app's 
 	app:frames(6)
 	expect(shows(app, PAGE, "Updating the engine…")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Update engine"`)).to_be(false)
-	-- Done: starting again, then running it.
 	app:set_state("about_doing", "")
 	app:set_state("settings_stub_about_next", "ok")
 	app:click(`{PAGE} >> role:button "Update engine"`)
@@ -556,17 +512,31 @@ test("updating the engine says so, then that it runs the new version; the app's 
 	expect(shows(app, PAGE, "The engine is starting again on it")).to_be(true)
 	about(app, { engine_version = "0.2.140", latest = "0.2.140", available = false })
 	expect(shows(app, PAGE, "The engine is running the new version")).to_be(true)
-	-- The Zeron app's own engine: updated from the app.
 	app:set_state("about_doing", "")
 	about(app, { engine_version = "0.2.131", latest = "0.2.140", available = true })
 	app:set_state("settings_stub_about_next", "unmanaged")
 	app:click(`{PAGE} >> role:button "Update engine"`)
 	app:frames(6)
 	expect(shows(app, PAGE, "Update from the Zeron app")).to_be(true)
-	-- The engine's own check failing, with none here since.
 	app:set_state("about_doing", "")
 	about(app, { engine_version = "0.2.131", error = "feed unreachable" })
 	expect(shows(app, PAGE, "The engine couldn't reach the release feed")).to_be(true)
+end)
+
+test("an agent's settings dialog leaves as it was: its rows still its agent's while it fades", function()
+	local app = open("Providers")
+	app:click(`{PAGE} >> role:button "Claude Code settings"`)
+	app:frames(30)
+	local dialog = 'role:dialog "Agent settings"'
+	local said = "Hide Claude Code's own MCP servers"
+	expect(shows(app, dialog, said)).to_be(true)
+	app:click('role:button "Done"')
+	app:frames(2)
+	expect((app:tree(dialog):match("^[^\n]*"))).never.to_contain("hidden")
+	expect(shows(app, dialog, said)).to_be(true)
+	app:wait('"never shown, only waited past"', { timeout_ms = 400 })
+	app:frames(4)
+	expect((app:tree(dialog):match("^[^\n]*"))).to_contain("hidden")
 end)
 
 test("an agent's settings turn its $ skills and / commands on and off, kept for the composer by agent", function()
@@ -580,11 +550,9 @@ test("an agent's settings turn its $ skills and / commands on and off, kept for 
 	expect(app:tree('role:switch "Use $ for skills"')).to_contain("unchecked")
 	app:click('role:switch "Separate / commands"')
 	app:frames(6)
-	-- Kept by agent, only what's off.
 	local kept = (app:state("settings_skill_completion") :: any)["claude-code"]
 	expect(kept.dollar).to_be(false)
 	expect(kept.separate).to_be(false)
-	-- Back on: nothing kept for it.
 	app:click('role:switch "Use $ for skills"')
 	app:click('role:switch "Separate / commands"')
 	app:frames(6)
@@ -601,11 +569,9 @@ test("a sign-in that asks for a code takes it pasted back, and the account arriv
 	app:frames(4)
 	app:click(`{PAGE} >> role:button "Finish"`)
 	app:frames(10)
-	-- Trimmed; the account in the code's place.
 	expect(asked(app, "agents.complete:claude-code:abc123#state")).to_be(true)
 	expect(shows(app, PAGE, "Paste the authorization code")).to_be(false)
 	expect(shows(app, PAGE, "Max")).to_be(true)
-	-- Another, given up.
 	app:click(`{PAGE} >> role:button "Add account"`)
 	app:frames(10)
 	app:click(`{PAGE} >> role:button "Cancel"`)
@@ -655,7 +621,6 @@ test("signed out, Account shows no forms: what an account gives, and the way to 
 	app:frames(30)
 	expect(app:has(`{PAGE} >> role:heading "Account"`)).to_be(true)
 	expect(shows(app, PAGE, "Sign in to show up as yourself across Zeron.")).to_be(true)
-	-- What an account gives, and the card yours will be.
 	expect(shows(app, PAGE, "Your member card")).to_be(true)
 	expect(shows(app, PAGE, "Yours when you sign in")).to_be(true)
 	for _, field in { 'role:textbox "Name"', 'role:textbox "Title"', 'role:button "Save changes"', 'role:button "Change"' } do
@@ -664,13 +629,10 @@ test("signed out, Account shows no forms: what an account gives, and the way to 
 	for _, words in { "Username", "Sign out", "Delete account", "Photo" } do
 		expect(app:has(`{PAGE} >> "{words}"`)).to_be(false)
 	end
-	-- One Sign in, the page's primary (not the danger row's ink), and it
-	-- starts signing in.
 	expect(app:has(`{PAGE} >> role:button "Sign in"`)).to_be(true)
 	app:click(`{PAGE} >> role:button "Sign in"`)
 	app:frames(10)
 	expect(asked(app, "app.onboard")).to_be(true)
-	-- Signed in: the forms, and Sign out in its place.
 	app:command("settings_stub.sign_in")
 	app:frames(30)
 	expect(app:has(`{PAGE} >> role:textbox "Name"`)).to_be(true)
@@ -681,7 +643,6 @@ test("signed out, Account shows no forms: what an account gives, and the way to 
 	expect(app:has(`{PAGE} >> role:button "Sign in"`)).to_be(false)
 end)
 
--- Profile: your title, your photo and deleting your account.
 test("a title is saved with the name's Save, and comes back from the edge", function()
 	local app = open("Account")
 	app:type('role:textbox "Title"', "Analyst")
@@ -689,13 +650,11 @@ test("a title is saved with the name's Save, and comes back from the edge", func
 	app:click(`{PAGE} >> role:button "Save changes"`)
 	app:frames(10)
 	expect(asked(app, "account.set_title:Analyst")).to_be(true)
-	-- Only what changed: the name wasn't.
 	for _, c in calls(app) do
 		expect(string.find(c, "account.rename", 1, true)).to_be_nil()
 	end
 	expect(((app:state("settings_me") :: any) or {}).title).to_be("Analyst")
 	expect(app:tree(`{PAGE} >> role:button "Save changes"`)).to_contain("disabled")
-	-- Too long: said, and not saved.
 	app:type('role:textbox "Title"', string.rep("x", 81))
 	app:frames(6)
 	expect(shows(app, PAGE, "longer than a title needs to be")).to_be(true)
@@ -711,16 +670,12 @@ test("a photo is placed in a circle, cut from the middle at first, and can be re
 	expect(app:has('role:dialog "Your photo" >> #photo-crop')).to_be(true)
 	app:click('role:dialog "Your photo" >> role:button "Use photo"')
 	app:frames(10)
-	-- 1200 × 800 at first: the middle 800 square.
 	local crop = app:state("settings_stub_last_crop") :: any
 	expect(crop.side).to_be(800)
 	expect(crop.x).to_be(200)
 	expect(crop.y).to_be(0)
-	-- (Closed: it eases out.)
 	expect(app:state("settings_photo_cropping")).to_be(false)
-	-- Yours now: said, removable, and the sidebar's too.
 	expect(shows(app, PAGE, "Shows beside your name across Zeron")).to_be(true)
-	-- Its buttons at the row's end, beside the words, not wrapped under them.
 	local rx, ry = box(app, `{PAGE} >> role:button "Remove"`)
 	local _, py, _, ph = box(app, "#setting-photo")
 	local lx = box(app, `#setting-photo >> "Photo"`)
@@ -740,16 +695,12 @@ test("zooming the photo cuts a smaller square, kept inside the picture", functio
 	app:set_state("settings_photo_zoom", 2)
 	app:set_state("settings_photo_centre", { x = 0.95, y = 0.05 })
 	app:frames(4)
-	-- (Dragging past the edge settles it back; set here directly, the cut
-	-- is what the edge's host is asked for.)
 	app:click('role:dialog "Your photo" >> role:button "Use photo"')
 	app:frames(10)
 	local crop = app:state("settings_stub_last_crop") :: any
 	expect(crop.side).to_be(400)
 end)
 
--- Deleting: opened from its row, typed, confirmed. `word` is what the stub's
--- edge answers ("ok", or a refusal).
 local DELETE_DIALOG = 'role:dialog "Delete your account?"'
 local function try_delete(app: any, typed: string, word: string)
 	app:set_state("settings_stub_delete_word", word)
@@ -778,7 +729,6 @@ test("deleting the account takes your address typed back, then signs out to setu
 	app:click(`{PAGE} >> role:button "Delete account"`)
 	app:frames(10)
 	expect(app:tree(`{DELETE_DIALOG} >> role:button "Delete account"`)).to_contain("disabled")
-	-- Another address: still can't.
 	app:type(`{DELETE_DIALOG} >> role:textbox ~"Type"`, "someone@example.net")
 	app:frames(6)
 	expect(app:tree(`{DELETE_DIALOG} >> role:button "Delete account"`)).to_contain("disabled")
@@ -787,12 +737,10 @@ test("deleting the account takes your address typed back, then signs out to setu
 	expect(deletes_asked(app)).to_be(0)
 	app:key("Escape")
 	app:frames(20)
-	-- The only admin: refused, said why in plain words, nothing signed out.
 	try_delete(app, "ada@example.net", "last_admin")
 	expect(app:has('"Couldn\'t delete your account"')).to_be(true)
 	expect(app:has('"You\'re the only admin of your organization. Make someone else an admin first."')).to_be(true)
 	expect(asked(app, "account.sign_out")).to_be(false)
-	-- Allowed: gone, signed out, setup.
 	try_delete(app, "ada@example.net", "ok")
 	expect(asked(app, "account.sign_out")).to_be(true)
 	expect(asked(app, "app.onboard")).to_be(true)
@@ -810,7 +758,6 @@ test("typing your address and then cancelling deletes nothing", function()
 	app:frames(20)
 	expect(deletes_asked(app)).to_be(0)
 	expect(app:state("settings_deleting_account")).to_be(false)
-	-- Nor clicking away inside it.
 	app:click(`{PAGE} >> role:button "Delete account"`)
 	app:frames(10)
 	app:type(`{DELETE_DIALOG} >> role:textbox ~"Type"`, "ada@example.net")
@@ -818,7 +765,6 @@ test("typing your address and then cancelling deletes nothing", function()
 	app:click(DELETE_DIALOG)
 	app:frames(10)
 	expect(deletes_asked(app)).to_be(0)
-	-- Enter in the field is a confirm, once.
 	app:click(`{DELETE_DIALOG} >> role:textbox ~"Type"`)
 	app:key("Enter")
 	app:frames(20)
@@ -827,15 +773,12 @@ end)
 
 test("a delete that didn't go through says so plainly and can be tried again", function()
 	local app = open("Account")
-	-- Offline: said as what happened, no mechanism; still signed in.
 	try_delete(app, "ada@example.net", "offline")
 	expect(app:has('"Zeron can\'t be reached right now."')).to_be(true)
 	expect(asked(app, "account.sign_out")).to_be(false)
-	-- The edge failed: said plainly.
 	try_delete(app, "ada@example.net", "failed")
 	expect(app:has('"Something went wrong."')).to_be(true)
 	expect(asked(app, "account.sign_out")).to_be(false)
-	-- Again, and through: the row isn't stuck busy from before.
 	expect(app:has(`{PAGE} >> role:button "Delete account"`)).to_be(true)
 	try_delete(app, "ada@example.net", "ok")
 	expect(deletes_asked(app)).to_be(3)
@@ -843,21 +786,16 @@ test("a delete that didn't go through says so plainly and can be tried again", f
 	expect(asked(app, "app.onboard")).to_be(true)
 end)
 
--- Only just after signing in can the account be deleted (no agent on this
--- Mac can): the engine asks for it, the browser opens, and it goes once
--- you're back.
 test("deleting asks you to sign in again first, then deletes once you have", function()
 	local app = open("Account")
 	app:set_state("settings_stub_step_up_word", "wait")
 	try_delete(app, "ada@example.net", "step_up_required")
 	expect(asked(app, "account.delete_signed_in")).to_be(true)
-	-- Waiting: said in the dialog, still open, nothing signed out.
 	expect(app:state("settings_deleting_account")).to_be(true)
 	expect(app:state("settings_delete_signing_in")).to_be(true)
 	expect(app:has(`{DELETE_DIALOG} >> "To delete your account, sign in again"`)).to_be(true)
 	expect(app:state("settings_delete_busy")).to_be(true)
 	expect(asked(app, "account.sign_out")).to_be(false)
-	-- Signed in again: gone, signed out here, setup.
 	app:command("settings_stub.signed_in_again")
 	app:frames(20)
 	expect(app:state("settings_delete_signing_in")).to_be(false)
@@ -875,10 +813,8 @@ test("closing the dialog while you sign in again stops waiting, and deletes noth
 	expect(asked(app, "account.cancel_step_up")).to_be(true)
 	expect(app:state("settings_delete_signing_in")).to_be(false)
 	expect(app:state("settings_delete_busy")).to_be(false)
-	-- You stopped it: nothing to say, nothing signed out.
 	expect(app:has('"Couldn\'t delete your account"')).to_be(false)
 	expect(asked(app, "account.sign_out")).to_be(false)
-	-- And it can be asked again.
 	app:set_state("settings_stub_step_up_word", "ok")
 	try_delete(app, "ada@example.net", "step_up_required")
 	expect(asked(app, "app.onboard")).to_be(true)
@@ -891,11 +827,9 @@ test("a sign-in again that doesn't land, or a refusal after it, says so plainly"
 	expect(app:has('"Signing in again took too long, so nothing was deleted. Try again."')).to_be(true)
 	expect(app:state("settings_delete_signing_in")).to_be(false)
 	expect(app:state("settings_deleting_account")).to_be(false)
-	-- Signed in again, then the only admin: refused, said why.
 	app:set_state("settings_stub_step_up_word", "last_admin")
 	try_delete(app, "ada@example.net", "step_up_required")
 	expect(app:has('"You\'re the only admin of your organization. Make someone else an admin first."')).to_be(true)
-	-- Busy, or the edge couldn't: nothing was deleted, try again.
 	try_delete(app, "ada@example.net", "busy")
 	expect(app:has('"Someone in your organization is changing roles right now. Try again in a moment."')).to_be(true)
 	try_delete(app, "ada@example.net", "try_again")
@@ -903,9 +837,6 @@ test("a sign-in again that doesn't land, or a refusal after it, says so plainly"
 	expect(asked(app, "account.sign_out")).to_be(false)
 end)
 
--- Signing keys: the keys your devices sign what you make with.
--- How many shown lines under `scope` hold `text` (a closing dialog's
--- hidden buttons aside).
 local function count(app: any, scope: string, text: string): number
 	local n = 0
 	for line in app:tree(scope):gmatch("[^\n]+") do
@@ -926,8 +857,6 @@ test("signing keys list this computer first, then the others; a revoked one stay
 	local _, dev = box(app, `{PAGE} >> "dev"`)
 	local _, old = box(app, `{PAGE} >> "old-laptop"`)
 	expect(mac < dev and dev < old).to_be(true)
-	-- Short fingerprints, the day each was added; the revoked one says when
-	-- it went and has nothing to do.
 	expect(shows(app, PAGE, "a1b2 c3d4 e5f6 0718")).to_be(true)
 	expect(shows(app, PAGE, "2930 4a5b")).to_be(false)
 	expect(shows(app, PAGE, "Added ")).to_be(true)
@@ -939,7 +868,6 @@ test("revoking a signing key asks first, then the engine revokes it and it shows
 	local app = open("Account")
 	app:scroll(PAGE, 2000)
 	app:frames(10)
-	-- Asked, then let go: nothing revoked.
 	app:click(`{PAGE} >> role:button "Revoke"[2]`)
 	app:frames(10)
 	local dialog = 'role:dialog "Revoke this key?"'
@@ -947,7 +875,6 @@ test("revoking a signing key asks first, then the engine revokes it and it shows
 	app:click(`{dialog} >> role:button "Cancel"`)
 	app:frames(20)
 	expect(asked(app, "account.revoke_key:k_dev")).to_be(false)
-	-- Asked, and confirmed: the engine revokes it; the row says so.
 	app:click(`{PAGE} >> role:button "Revoke"[2]`)
 	app:frames(10)
 	app:click(`{dialog} >> role:button "Revoke"`)
@@ -962,7 +889,6 @@ test("a signing key added on another device is New for one visit", function()
 	app:scroll(PAGE, 2000)
 	app:frames(10)
 	expect(app:has(`{PAGE} >> "New"`)).to_be(true)
-	-- The next visit: seen.
 	app:click(`{NAV} >> role:tab "General"`)
 	app:frames(20)
 	app:click(`{NAV} >> role:tab "Account"`)
@@ -1000,12 +926,10 @@ test("your photo shows at both sidebars' feet once chosen, and goes when removed
 	app:frames(10)
 	app:click('role:dialog "Your photo" >> role:button "Use photo"')
 	app:frames(20)
-	-- The file shown is the photo's (the stub's: the app's own PNG).
 	local photo = app:state("account_photo") :: any
 	expect(string.find(photo.avatar, "/auth/avatars/", 1, true)).never.to_be_nil()
 	expect((app:state("account_photo_files") :: any)[photo.avatar]).to_be("assets/favicons/zeron.png")
 	expect(app:tree(foot)).to_contain("img")
-	-- The chats' sidebar too.
 	app:click(`{NAV} >> role:button "Back to chats"`)
 	app:frames(30)
 	expect(app:tree('#shell-sidebar >> role:button "Ada"')).to_contain("img")
@@ -1034,25 +958,19 @@ end)
 test("the pages are one tab list: the open one selected, the arrows between them; the search's hint reads as one", function()
 	local app = open("Members")
 	expect(app:has(`{NAV} >> role:tablist "Settings pages"`)).to_be(true)
-	-- "Back to chats" is a way out, not a page.
 	expect(app:has(`{NAV} >> role:button "Back to chats"`)).to_be(true)
-	-- From the search, Tab lands on the open page (the selected tab), not
-	-- the first; one more Tab leaves the list for the page.
 	app:click(`{NAV} >> role:textbox "Search settings"`)
 	app:key("Tab")
 	app:frames(4)
 	expect(app:tree(`{NAV} >> role:tab "Members"`)).to_contain("focused")
 	expect(app:tree(`{NAV} >> role:tab "General"`)).never.to_contain("focused")
-	-- ↓: the next page has the focus, still in the list.
 	app:key("ArrowDown")
 	app:frames(4)
 	expect(app:tree(`{NAV} >> role:tab "Members"`)).never.to_contain("focused")
 	expect(app:tree(`{NAV} >> role:tablist "Settings pages"`)).to_contain("focused")
 	app:key("Tab")
 	app:frames(4)
-	-- (Out of the pages' list: on to the foot's you and settings.)
 	expect(app:tree(`{NAV} >> role:tablist "Settings pages"`)).never.to_contain("focused")
-	-- ⌘F, said once (Ctrl+F off a Mac, said as such).
 	expect(app:has(`{NAV} >> #settings-search >> "Command F"`) or app:has(`{NAV} >> #settings-search >> "Ctrl F"`)).to_be(true)
 end)
 
@@ -1062,13 +980,10 @@ test("Shortcuts shows the Appshot hotkey while Appshots are on, as set, and send
 	app:set_state("appshots_enabled", true)
 	app:frames(10)
 	expect(shows(app, PAGE, "Capture Appshot")).to_be(true)
-	-- (As this platform says the keys: macOS's names, or Ctrl, Alt elsewhere.)
 	expect(app:has(`{PAGE} >> "Control Option Space"`) or app:has(`{PAGE} >> "Ctrl Alt Space"`)).to_be(true)
 	app:set_state("appshots_shortcut", "cmd+shift+2")
 	app:frames(10)
-	-- (Said in the order macOS writes them: ⇧⌘2; elsewhere Ctrl+Shift+2.)
 	expect(app:has(`{PAGE} >> "Shift Command 2"`) or app:has(`{PAGE} >> "Ctrl Shift 2"`)).to_be(true)
-	-- (The wheel over the page's heading: its middle is past the window's foot.)
 	app:scroll(`{PAGE} >> role:heading "Shortcuts"`, 3000)
 	app:frames(4)
 	app:click(`{PAGE} >> role:button "Change"`)
@@ -1089,7 +1004,6 @@ test("Providers stands on the page's middle, as General does", function()
 	expect(math.abs(px - gx) < 1).to_be(true)
 end)
 
--- A node's box under `scope`, by a line's text: { x, y, w, h }.
 local function box_of(app: any, scope: string, part: string): { x: number, y: number, w: number, h: number }?
 	for l in app:tree(scope):gmatch("[^\n]+") do
 		if l:find(part, 1, true) then
@@ -1102,9 +1016,6 @@ local function box_of(app: any, scope: string, part: string): { x: number, y: nu
 	return nil
 end
 
--- Each of Appearance's wallpaper states: one card, a hairline only
--- between rows that are there (none under the last), and every control
--- inline at its row's end (to the right of the words, on their line).
 local NEW_CHAT = "#appearance-new-chat"
 local function inline(app: any, label: string, control: string)
 	local words, ctl = box_of(app, NEW_CHAT, `text "{label}"`), box_of(app, NEW_CHAT, control)
@@ -1117,19 +1028,16 @@ end
 test("the wallpaper's rows stand inline in one card, a hairline only between them, in each state", function()
 	local app = open("Appearance")
 	app:resize(1200, 1800)
-	-- None: one row, no hairline at all.
 	app:set_state("shell_wallpaper", "none")
 	app:set_state("shell_wallpaper_image", nil)
 	app:frames(10)
 	expect(app:count(`{NEW_CHAT} >> .settings-rule`)).to_be(0)
 	inline(app, "Wallpaper", `button "Wallpaper"`)
-	-- Image, none chosen yet: its row under a hairline; no effect to choose.
 	app:set_state("shell_wallpaper", "image")
 	app:frames(10)
 	expect(app:count(`{NEW_CHAT} >> .settings-rule`)).to_be(2)
 	inline(app, "Wallpaper", `button "Wallpaper"`)
 	inline(app, "No image chosen", `button "Choose Image"`)
-	-- A picture, plain and under an effect: three rows, two hairlines.
 	for _, effect in { "none", "dither" } do
 		app:set_state("shell_wallpaper_image", { path = "assets/favicons/zeron.png", name = "zeron.png", w = 512, h = 512, x = 0.5, y = 0.5, zoom = 1 })
 		app:set_state("shell_wallpaper_effect", effect)
@@ -1140,7 +1048,6 @@ test("the wallpaper's rows stand inline in one card, a hairline only between the
 		inline(app, "Effect", `button "Effect"`)
 	end
 	expect(shows(app, NEW_CHAT, "Rebuilds the artwork with a dithered")).to_be(true)
-	-- Back to None: the picture's rows go, hairlines with them.
 	app:set_state("shell_wallpaper", "none")
 	app:frames(10)
 	expect(app:count(`{NEW_CHAT} >> .settings-rule`)).to_be(0)

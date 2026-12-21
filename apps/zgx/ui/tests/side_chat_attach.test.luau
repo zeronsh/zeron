@@ -1,9 +1,3 @@
--- A side chat takes attachments as the chat page does (crates/ui's
--- `chat_dropzone`, around each side chat too): its + picks files, the whole
--- of its tab is a drop target for files and a sidebar session, what's carried
--- shows as chips on its own composer, and its message goes with them. None of
--- it touches the chat page's draft. On the page in ui/lanes_fixture.luau.
-
 local function open(): any
 	local app = mount("lanes_fixture.luau")
 	app:resize(1200, 900)
@@ -37,7 +31,6 @@ test("a side chat's + attaches files as chips, and its message carries them", fu
 	app:frames(10)
 	expect(calls(app)).to_contain("send:side-a:have a look")
 	expect(calls(app)).to_contain("attach:side-a:file:notes.txt")
-	-- Sent: off the composer, on the prompt.
 	expect(app:has('#lane-composer-tab1 >> "notes.txt"')).to_be(false)
 	expect(app:has('.side-chat-tab >> "notes.txt"')).to_be(true)
 end)
@@ -148,16 +141,13 @@ test("what's carried over a side chat dims that tab alone, and is let go of", fu
 	carried(true)
 	expect(app:has("#lane-drop-tab1")).to_be(true)
 	expect(app:has("#lane-drop-mention-tab1")).to_be(false)
-	-- No word of them for a while: let go.
 	app:frames(600)
 	expect(app:has("#lane-drop-tab1")).to_be(false)
 	carried(true)
-	-- The pointer back over it, a moment after: the drag is over.
 	app:frames(30)
 	app:hover(".side-chat-tab")
 	app:frames(2)
 	expect(app:has("#lane-drop-tab1")).to_be(false)
-	-- A sidebar session, the window's own drag: "Drop to mention", kept.
 	carried("session")
 	expect(app:has("#lane-drop-mention-tab1")).to_be(true)
 	app:frames(30)

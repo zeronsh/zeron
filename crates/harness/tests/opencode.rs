@@ -1,11 +1,3 @@
-//! Native opencode driver against a scripted in-test HTTP/SSE server.
-//!
-//! The fake speaks just enough of the v1 surface (`/global/health`,
-//! `/session`, `/session/{id}/prompt_async`, `/session/{id}/abort`,
-//! `/provider`, `/command`, `/global/event`) and hands the TEST full control
-//! of bus timing via `emit()` — the premature-done class is exactly about
-//! what happens between events, so the fixtures must own the clock.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,30 +13,17 @@ use zeron_proto::{
     UserInputAnswer,
 };
 
-// ---------------------------------------------------------------------------
-// Fake server
-// ---------------------------------------------------------------------------
-
 #[derive(Clone)]
 struct FakeOpencode {
     base: String,
     events: broadcast::Sender<(u64, String)>,
-    /// Every emitted frame, sequence-stamped — replayed to late SSE
-    /// subscribers so tests may emit before the driver's stream connects.
     backlog: Arc<Mutex<Vec<(u64, String)>>>,
-    /// Recorded `(path, body)` of every POST.
     posts: Arc<Mutex<Vec<(String, Value)>>>,
     providers: Arc<Mutex<Value>>,
     statuses: Arc<Mutex<serde_json::Map<String, Value>>>,
     commands: Arc<Mutex<Value>>,
-    /// Whether an SSE subscriber existed when the FIRST prompt_async landed
-    /// (the no-replay bus makes prompting before the subscription a real
-    /// event-loss race — observed live on fast-failing turns).
     first_prompt_had_subscriber: Arc<Mutex<Option<bool>>>,
-    /// Leading 500s to answer `POST /session` with (the opencode
-    /// lazy-migration crash class: first access 500s, retry succeeds).
     fail_session_creates: Arc<Mutex<u32>>,
-    /// Answer `POST …/abort` with a 500 (a wedged server).
     fail_aborts: Arc<Mutex<bool>>,
 }
 
@@ -80,8 +59,6 @@ impl FakeOpencode {
         fake
     }
 
-    /// Push one bus event (the driver accepts both the bare and the
-    /// `/global/event` envelope; the fake uses the enveloped form).
     fn emit(&self, payload: Value) {
         if payload["type"] == "session.status"
             && let Some(id) = payload["properties"]["sessionID"].as_str()
@@ -118,8 +95,6 @@ impl FakeOpencode {
     async fn serve(self, mut stream: tokio::net::TcpStream) {
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
-        // One request per connection is enough for reqwest's default pool
-        // behavior in these tests; keep-alive requests re-enter here.
         loop {
             let header_end = loop {
                 if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -158,8 +133,6 @@ impl FakeOpencode {
             let path = target.split('?').next().unwrap_or_default().to_owned();
 
             if method == "GET" && path == "/global/event" {
-                // Subscribe FIRST, then snapshot the backlog: frames landing
-                // in between arrive on both channels and dedupe by sequence.
                 let mut rx = self.events.subscribe();
                 let replay = self.backlog.lock().unwrap().clone();
                 let mut next_seq = replay.len() as u64;
@@ -260,10 +233,6 @@ impl FakeOpencode {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
         mcp: None,
@@ -277,11 +246,15 @@ fn request(prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         resume: None,
         worktree: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -315,7 +288,6 @@ fn harness(fake: &FakeOpencode) -> OpencodeHarness {
     OpencodeHarness::new().with_base_url(fake.base.clone())
 }
 
-/// Emit the standard opening frames of an assistant turn.
 fn assistant_message(fake: &FakeOpencode, session: &str, message: &str) {
     fake.emit(json!({
         "type": "session.status",
@@ -344,7 +316,6 @@ async fn next_event(
         .expect("ok event")
 }
 
-/// Poll until `path` has received `n` POSTs; returns their bodies.
 async fn wait_posts(fake: &FakeOpencode, path: &str, n: usize) -> Vec<Value> {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -359,7 +330,6 @@ async fn wait_posts(fake: &FakeOpencode, path: &str, n: usize) -> Vec<Value> {
     .unwrap_or_else(|_| panic!("{path} never saw {n} posts"))
 }
 
-/// Drain until a Done arrives; returns everything seen (Done last).
 async fn drain_to_done(
     stream: &mut (impl futures::Stream<Item = Result<AgentEvent, HarnessError>> + Unpin),
 ) -> Vec<AgentEvent> {
@@ -373,10 +343,6 @@ async fn drain_to_done(
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn thinking_streams_and_the_turn_settles_only_on_idle() {
@@ -392,7 +358,6 @@ async fn thinking_streams_and_the_turn_settles_only_on_idle() {
         &started,
         AgentEvent::SessionStarted { session_id, .. } if session_id == "ses_test"
     ));
-    // AvailableCommands from /command.
     let commands = next_event(&mut stream).await;
     assert!(matches!(
         &commands,
@@ -400,8 +365,6 @@ async fn thinking_streams_and_the_turn_settles_only_on_idle() {
     ));
 
     assistant_message(&fake, "ses_test", "msg_1");
-    // Reasoning part: open snapshot → deltas → closing snapshot (full text,
-    // must dedup to nothing).
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -429,8 +392,6 @@ async fn thinking_streams_and_the_turn_settles_only_on_idle() {
         }},
     }));
 
-    // Text streams; the turn must NOT settle during the quiet gap after it —
-    // only idle ends the turn (the premature-done regression).
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -461,11 +422,6 @@ async fn thinking_streams_and_the_turn_settles_only_on_idle() {
 
 #[tokio::test]
 async fn session_create_retries_once_through_the_lazy_migration_500() {
-    // opencode 1.18.x's first directory-scoped request can 500 inside
-    // Project.migrateProjectId while still committing the project row, so
-    // the retried create succeeds — the turn must not die (field report:
-    // `POST /session: 500 UnknownError`, ref-keyed `no such column:
-    // project_id` in the server log).
     let fake = FakeOpencode::start().await;
     *fake.fail_session_creates.lock().unwrap() = 1;
     let (controls, _steer, _token) = controls();
@@ -482,7 +438,6 @@ async fn session_create_retries_once_through_the_lazy_migration_500() {
     let commands = next_event(&mut stream).await;
     assert!(matches!(&commands, AgentEvent::AvailableCommands { .. }));
 
-    // Exactly one retry: the 500 must not surface as a chip or a dead turn.
     let creates = wait_posts(&fake, "/session", 2).await;
     assert_eq!(creates.len(), 2);
     assistant_message(&fake, "ses_test", "msg_1");
@@ -504,16 +459,14 @@ async fn session_create_retries_once_through_the_lazy_migration_500() {
 
 #[tokio::test]
 async fn foreign_session_idle_never_settles_our_turn() {
-    // The exact bug in opencode's own ACP layer: the first idle observed —
-    // any session's — settled the turn.
     let fake = FakeOpencode::start().await;
     let (controls, _steer, _token) = controls();
     let mut stream = harness(&fake)
         .run(request("hi"), controls)
         .await
         .expect("run starts");
-    let _ = next_event(&mut stream).await; // SessionStarted
-    let _ = next_event(&mut stream).await; // AvailableCommands
+    let _ = next_event(&mut stream).await;
+    let _ = next_event(&mut stream).await;
 
     assistant_message(&fake, "ses_test", "msg_1");
     idle(&fake, "ses_OTHER");
@@ -552,7 +505,6 @@ async fn model_and_advertised_variant_ride_the_prompt() {
     let prompts = wait_posts(&fake, "/session/ses_test/prompt_async", 1).await;
     assert_eq!(prompts[0]["model"]["providerID"], "anthropic");
     assert_eq!(prompts[0]["model"]["modelID"], "opus");
-    // XHigh isn't advertised: the ladder clamps to "high".
     assert_eq!(prompts[0]["variant"], "high");
     assert_eq!(prompts[0]["parts"][0]["text"], "hi");
 
@@ -580,7 +532,7 @@ async fn steer_queues_mid_turn_and_delivers_at_idle() {
             "type": "text", "text": "working",
         }},
     }));
-    let _ = next_event(&mut stream).await; // TextDelta
+    let _ = next_event(&mut stream).await;
 
     steer
         .send(SteerMessage {
@@ -591,7 +543,6 @@ async fn steer_queues_mid_turn_and_delivers_at_idle() {
         })
         .await
         .unwrap();
-    // Give the steer time to land in the queue, then end turn 1.
     tokio::time::sleep(Duration::from_millis(100)).await;
     idle(&fake, "ses_test");
 
@@ -600,11 +551,9 @@ async fn steer_queues_mid_turn_and_delivers_at_idle() {
         matches!(&ev, AgentEvent::Steered { .. }),
         "queued steer must continue the run at the turn boundary, got {ev:?}"
     );
-    // The steer went out as a second prompt on the SAME session.
     let prompts = wait_posts(&fake, "/session/ses_test/prompt_async", 2).await;
     assert_eq!(prompts[1]["parts"][0]["text"], "also do this");
 
-    // Turn 2 settles normally.
     assistant_message(&fake, "ses_test", "msg_2");
     idle(&fake, "ses_test");
     let events = drain_to_done(&mut stream).await;
@@ -642,8 +591,6 @@ async fn interrupt_aborts_and_settles_interrupted() {
     ));
 }
 
-/// Start a run on `driver` with a turn stop wired in, and wait until its
-/// first turn streams.
 async fn stoppable_turn(
     fake: &FakeOpencode,
     driver: OpencodeHarness,
@@ -679,9 +626,6 @@ async fn stoppable_turn(
     (stream, steer, turn)
 }
 
-/// A stop the server never acknowledged must not leave the session taking
-/// prompts: the turn may still be running. The runtime goes, its mailbox
-/// closed before the stop reads settled.
 async fn assert_torn_down(
     stream: &mut futures::stream::BoxStream<'static, Result<AgentEvent, HarnessError>>,
     steer: &mpsc::Sender<SteerMessage>,
@@ -725,7 +669,6 @@ async fn a_stop_the_server_never_settles_tears_the_runtime_down() {
     let (mut stream, steer, turn) = stoppable_turn(&fake, driver).await;
     turn.stop_turn();
     wait_posts(&fake, "/session/ses_test/abort", 1).await;
-    // Accepted, but no idle ever follows.
     assert_torn_down(&mut stream, &steer).await;
 }
 
@@ -735,7 +678,6 @@ async fn an_acknowledged_stop_drops_late_output_and_keeps_the_session() {
     let (mut stream, steer, turn) = stoppable_turn(&fake, harness(&fake)).await;
     turn.stop_turn();
     wait_posts(&fake, "/session/ses_test/abort", 1).await;
-    // The stopped turn's output still in flight when the abort landed.
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -756,7 +698,6 @@ async fn an_acknowledged_stop_drops_late_output_and_keeps_the_session() {
         "the stopped turn's late output is dropped"
     );
 
-    // The same session takes the next prompt.
     steer
         .send(SteerMessage::text("carry on"))
         .await
@@ -775,9 +716,6 @@ async fn an_acknowledged_stop_drops_late_output_and_keeps_the_session() {
     ));
 }
 
-/// A stop keeps the server up for the next prompt, so subagents must not
-/// outlive it: a background one does not end with its parent. Every child
-/// the bus announced is aborted, and so is any the server lists.
 #[tokio::test]
 async fn a_stop_aborts_the_turns_subagent_sessions() {
     let fake = FakeOpencode::start().await;
@@ -788,7 +726,6 @@ async fn a_stop_aborts_the_turns_subagent_sessions() {
             "id": "ses_child", "parentID": "ses_test", "title": "scan (@explore subagent)",
         }},
     }));
-    // A text frame after it proves the child was seen before the stop.
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -829,7 +766,6 @@ async fn images_sent_mid_turn_ride_the_queued_prompt() {
     let _ = next_event(&mut stream).await;
     let _ = next_event(&mut stream).await;
     assistant_message(&fake, "ses_test", "msg_1");
-    // A running tool holds the steers for the turn's end (no preempt).
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -838,7 +774,7 @@ async fn images_sent_mid_turn_ride_the_queued_prompt() {
             "state": { "status": "running", "input": { "command": "sleep 1" } },
         }},
     }));
-    let _ = next_event(&mut stream).await; // ToolStarted
+    let _ = next_event(&mut stream).await;
     for (text, image) in [("first", "/tmp/one.png"), ("second", "/tmp/two.png")] {
         steer
             .send(SteerMessage {
@@ -877,9 +813,6 @@ async fn images_sent_mid_turn_ride_the_queued_prompt() {
     assert_eq!(images, ["file:///tmp/one.png", "file:///tmp/two.png"]);
 }
 
-/// A model switch reaches the live server: from the next prompt between
-/// turns, and mid-turn from the prompt of the message it was sent with —
-/// never merged into a prompt sent with the previous model.
 #[tokio::test]
 async fn a_model_switch_rides_the_next_prompt() {
     let fake = FakeOpencode::start().await;
@@ -907,7 +840,6 @@ async fn a_model_switch_rides_the_next_prompt() {
     steer.send(send("on b", Some(&switched))).await.unwrap();
     wait_posts(&fake, "/session/ses_test/prompt_async", 2).await;
     assistant_message(&fake, "ses_test", "msg_2");
-    // A running tool holds what follows for the turn's end.
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -952,8 +884,6 @@ async fn a_model_switch_rides_the_next_prompt() {
     );
 }
 
-/// A supervised plan-mode run names the plan agent on its prompt, and puts
-/// a command to the person instead of approving it: "No" rejects it.
 #[tokio::test]
 async fn supervised_plan_run_names_the_plan_agent_and_asks_before_commands() {
     let fake = FakeOpencode::start().await;
@@ -1042,7 +972,6 @@ async fn provider_retries_surface_and_cap_out() {
         panic!("expected the give-up chip, got {ev:?}");
     };
     assert!(message.contains("Giving up"), "{message}");
-    // The driver aborted the turn; the server answers with idle.
     wait_posts(&fake, "/session/ses_test/abort", 1).await;
     idle(&fake, "ses_test");
     let events = drain_to_done(&mut stream).await;
@@ -1079,9 +1008,6 @@ async fn session_error_with_no_content_settles_errored() {
         &ev,
         AgentEvent::Error { message } if message.contains("no credentials")
     ));
-    // opencode re-emits the same failure with an exception-name prefix and a
-    // stack — that must NOT mint a second chip (field report: every failure
-    // rendered twice).
     fake.emit(json!({
         "type": "session.error",
         "properties": { "sessionID": "ses_test", "error": {
@@ -1118,7 +1044,6 @@ async fn subagent_task_streams_tagged_and_settles_from_the_task_part() {
     let _ = next_event(&mut stream).await;
 
     assistant_message(&fake, "ses_test", "msg_1");
-    // The task tool part registers the chip and binds by metadata.
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -1138,7 +1063,6 @@ async fn subagent_task_streams_tagged_and_settles_from_the_task_part() {
             if id == "prt_task" && name == "Agent: Viz probe"
     ));
 
-    // Child comes up and streams: prompt in, assistant text out — tagged.
     fake.emit(json!({
         "type": "session.created",
         "properties": { "info": {
@@ -1182,7 +1106,6 @@ async fn subagent_task_streams_tagged_and_settles_from_the_task_part() {
             if matches!(&**event, AgentEvent::TextDelta { text } if text == "finished")
     ));
 
-    // The task part completing settles the chip: ToolResult + tagged Done.
     fake.emit(json!({
         "type": "message.part.updated",
         "properties": { "part": {
@@ -1265,10 +1188,6 @@ async fn slash_command_routes_through_the_command_endpoint() {
 
 #[tokio::test]
 async fn first_prompt_waits_for_the_live_event_subscription() {
-    // The v1 bus has no replay: a fast-failing turn (bad model id) emits
-    // busy → session.error → idle within ~200ms of the prompt. Prompting
-    // before the SSE stream exists loses the whole turn (observed live,
-    // 1.18.21) — the driver must gate the first prompt on the connection.
     let fake = FakeOpencode::start().await;
     let (controls, _steer, _token) = controls();
     let mut stream = harness(&fake)
@@ -1284,8 +1203,6 @@ async fn first_prompt_waits_for_the_live_event_subscription() {
         "prompt must not be posted before the /global/event subscription exists"
     );
 
-    // And the fast-failure lifecycle settles promptly (all three frames in
-    // one burst), not via the stall watchdog.
     fake.emit(json!({
         "type": "session.status",
         "properties": { "sessionID": "ses_test", "status": { "type": "busy" } },
@@ -1332,7 +1249,6 @@ async fn models_discover_from_the_provider_catalog() {
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "opencode/big-pickle");
     assert!(models[0].options.is_empty(), "v1 must not advertise agents");
-    // Commands were primed off the same probe.
     let commands = harness.commands().await.expect("commands");
     assert_eq!(commands[0].name, "init");
 }
@@ -1352,8 +1268,6 @@ async fn models_keep_large_catalog_on_empty_response_and_recover() {
     assert_eq!(harness.models().await.unwrap().len(), 512);
 
     fake.set_providers(json!({"all": [], "connected": []}));
-    // An empty response without a credential-context change is a failed probe,
-    // so the last successful catalog remains available.
     let retained = harness.models().await.unwrap();
     assert_eq!(retained.len(), 512);
     assert!(
@@ -1459,11 +1373,6 @@ async fn dollar_selected_skill_uses_opencode_native_command_with_arguments() {
     drain_to_done(&mut stream).await;
 }
 
-// ---------------------------------------------------------------------------
-// Live
-// ---------------------------------------------------------------------------
-
-/// Collect a live turn: its text and its terminal status and error.
 async fn live_turn(
     stream: &mut (impl futures::Stream<Item = Result<AgentEvent, HarnessError>> + Unpin),
 ) -> (String, DoneStatus, Option<String>, Vec<String>) {
@@ -1484,12 +1393,6 @@ async fn live_turn(
     }
 }
 
-/// Real turns against an installed opencode, isolated from the user's own
-/// data, config and logins (opencode's anonymous tier needs no account):
-/// an attachment whose name carries URL-reserved characters, a follow-up
-/// prompt, and a stop that keeps the session. Run with
-/// `ZERON_OPENCODE_LIVE_EXE=/path/to/opencode [ZERON_OPENCODE_LIVE_MODEL=provider/model]
-/// cargo test -p zeron-harness --test opencode live_ -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "drives a real opencode; set ZERON_OPENCODE_LIVE_EXE"]
 async fn live_turns_against_a_real_opencode() {
@@ -1502,8 +1405,6 @@ async fn live_turns_against_a_real_opencode() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project dir");
     std::fs::create_dir_all(&project).unwrap();
-    // A 1x1 PNG under a name `file://{path}` used to mangle (Windows file
-    // names cannot hold `?`).
     let shot = project.join(if cfg!(windows) {
         "shot #1 %.png"
     } else {
@@ -1594,12 +1495,6 @@ async fn live_turns_against_a_real_opencode() {
     drop(steer);
 }
 
-/// Restricted access modes against an installed opencode (isolated like
-/// [`live_turns_against_a_real_opencode`]): supervised asks before the
-/// command and the file and, refused, leaves no file; auto-accept edits
-/// writes the file unasked and still asks before the command. Run with
-/// `ZERON_OPENCODE_LIVE_EXE=/path/to/opencode cargo test -p zeron-harness
-/// --test opencode live_access -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "drives a real opencode; set ZERON_OPENCODE_LIVE_EXE"]
 async fn live_access_modes_against_a_real_opencode() {

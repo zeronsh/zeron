@@ -1,8 +1,3 @@
--- The git pages' pieces, put together: a changes panel (staging with a
--- tri-state folder, file status, counts, the diff's toolbar, a commit
--- message with its subject count, a split commit), a pull request list,
--- and a review thread with its reply. Every piece is a general primitive.
-
 local Checkbox = require("@ds/checkbox")
 local TextArea = require("@ds/text_area")
 local SplitButton = require("@ds/split_button")
@@ -40,7 +35,6 @@ local ADA: people.Who = { id = "ada", name = "Ada Lovelace" }
 local GRACE: people.Who = { id = "grace", name = "Grace Hopper" }
 local ALAN: people.Who = { id = "alan", name = "Alan Turing" }
 
--- A staging row: its box, status letter, name (fading), counts.
 local function file_row(i: number, f: any): Node
 	return ui.row {
 		h = 28,

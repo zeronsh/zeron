@@ -1,6 +1,3 @@
-//! Full authenticated Worker → catalog → SDP/ICE → P2P → HTTP integration.
-//! Run against `wrangler dev --local --var AUTH_MODE:dev --port 27641`:
-//! ZERON_PREVIEW_TEST_EDGE=http://127.0.0.1:27641 cargo test -p zeron-preview --test coordinator -- --ignored
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -51,7 +48,7 @@ async fn authenticated_coordinator_pairs_devices_for_large_http_preview() {
             for _ in 0..512 { socket.write_all(&[42;8192]).await.unwrap(); }
             socket.shutdown().await.unwrap();
         });
-        host.replace_local(vec![("/work/project".into(),Listener { pid:std::process::id(),parent:1,cwd:"/work/project".into(),args:vec!["node".into(),"vite".into()],started_at:1,address,zeron_owned:true,origin:Some("chat:chat".into()),chat_id:Some("chat".into()),signing_in:false })]).unwrap();
+        host.replace_local(vec![("/work/project".into(),Listener { pid:std::process::id(),parent:1,cwd:"/work/project".into(),args:vec!["node".into(),"vite".into()],started_at:1,address,zeron_owned:true,origin:Some("chat:chat".into()),chat_id:Some("chat".into()),signing_in:false,test_run:false })]).unwrap();
         let host_backend = Arc::new(Backend(host.clone())); let viewer_backend = Arc::new(Backend(viewer.clone()));
         let (host_peers, host_output) = Peers::new("host".into(),host_backend,stop.child_token());
         let (viewer_peers, viewer_output) = Peers::new("viewer".into(),viewer_backend.clone(),stop.child_token());
@@ -59,7 +56,7 @@ async fn authenticated_coordinator_pairs_devices_for_large_http_preview() {
         let config = || Config { edge_url:edge.clone(),org_id:"preview-test".into(),tokens:tokens.clone() };
         let host_signal = tokio::spawn(signaling::run(config(),host.clone(),host_peers,host_output,stop.child_token()));
         let viewer_signal = tokio::spawn(signaling::run(config(),viewer.clone(),viewer_peers.clone(),viewer_output,stop.child_token()));
-        let (port, listeners) = proxy::serve(Router { catalog:viewer.clone(),local:mux::local(viewer_backend,stop.child_token()),peers:viewer_peers },0,stop.child_token()).await.unwrap(); viewer.set_proxy_status(port,None);
+        let (port, listeners) = proxy::serve(Router { catalog:viewer.clone(),local:mux::local(viewer_backend,stop.child_token()).unwrap(),peers:viewer_peers },0,stop.child_token()).await.unwrap(); viewer.set_proxy_status(port,None);
         let mut changes = viewer.subscribe();
         changes.wait_for(|snapshot|snapshot.services.len()==1).await.unwrap();
         let service = viewer.snapshot().services[0].clone(); assert_eq!(service.device_id,"host"); assert_eq!(service.hostname,"macbook.project.localhost");

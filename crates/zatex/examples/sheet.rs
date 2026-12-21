@@ -1,10 +1,3 @@
-//! Renders formulas side by side in several math fonts to a PNG.
-//!
-//! cargo run -p zatex --example sheet -- out.png [formula…]
-//!
-//! With no formulas, renders a built-in sample set. Fonts: the six faces
-//! `zatex::bundled` ships (each but STIX Two falling back to STIX Two).
-
 use std::sync::Arc;
 
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -127,7 +120,6 @@ fn main() {
         for (j, cell) in row.iter().enumerate() {
             if let Some(f) = cell {
                 let top = y + (row_h[i] - f.height()) / 2.0;
-                // The formula's box, so ink overhang is visible.
                 let rect =
                     tiny_skia::Rect::from_xywh(x, top, f.width.max(0.5), f.height().max(0.5));
                 if let Some(rect) = rect {

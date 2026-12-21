@@ -1,24 +1,7 @@
-//! Frontend-agnostic view logic: the derivations every viewport needs and none
-//! of them should own — sort orders, staleness gating, sidebar grouping, the
-//! boot gate, relative times.
-//!
-//! This lives in `proto` rather than in the viewport crate so the rules stay
-//! pure and independently testable: the same workspace doc must produce the
-//! same row order on every surface, and there is exactly one implementation
-//! and one test suite per rule.
-//!
-//! Everything in this module is pure. `chat_indicator` (the status derivation
-//! these gate on) is in [`crate::entities`].
-
 use chrono::{DateTime, Utc};
 
 use crate::{AuthState, Chat, ChatIndicator, Session, SessionStatus, Space, WorkspaceScope};
 
-// ---------------------------------------------------------------------------
-// Connection + status
-// ---------------------------------------------------------------------------
-
-/// Viewport ⇄ engine connection lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,
@@ -26,7 +9,6 @@ pub enum ConnectionStatus {
     Failed(String),
 }
 
-/// What a chat's status dot / working indicator should show right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Indicator {
     None,
@@ -35,23 +17,10 @@ pub enum Indicator {
     Errored,
 }
 
-/// A `Working`/`AwaitingInput` session older than this is treated as dead — a
-/// crashed backend must never show an eternal "Working" (feature-inventory
-/// §1.12). Engines heartbeat sessions well inside this window.
 pub const SESSION_STALE_MS: i64 = 45_000;
 
-/// How often a host restamps `updated_at` on a session row that says
-/// something readers drop once it goes stale ([`session_expires`]). Every
-/// restamp is a stored registry write, so it is as rare as shipped readers
-/// allow: they judge staleness against [`SESSION_STALE_MS`] with no other
-/// signal. Hosts check every 5 s, so restamps land at most 30 s apart and
-/// leave 15 s for delivery and clock skew.
 pub const SESSION_HEARTBEAT_MS: i64 = 25_000;
 
-/// Whether a session row says anything that [`SESSION_STALE_MS`] expires: a
-/// live status, running subagents, background processes or a wait. Only
-/// such a row needs its host's heartbeat; any other row reads the same
-/// stale or fresh. Terminal activity is restamped by its own projection.
 pub fn session_expires(session: &Session) -> bool {
     matches!(
         session.status,
@@ -61,8 +30,6 @@ pub fn session_expires(session: &Session) -> bool {
         || session.waiting.is_some()
 }
 
-/// Only live activity expires. Completed/error records remain useful after
-/// process exit; a lost heartbeat is never evidence of successful completion.
 pub fn session_stale(session: &Session, now: DateTime<Utc>) -> bool {
     matches!(
         session.activity_status(),
@@ -73,12 +40,10 @@ pub fn session_stale(session: &Session, now: DateTime<Utc>) -> bool {
         > SESSION_STALE_MS
 }
 
-/// Staleness-checked indicator for a session row. Pure.
 pub fn effective_indicator(session: Option<&Session>, now: DateTime<Utc>) -> Indicator {
     indicator_for_status(session, now, true)
 }
 
-/// Native execution controls must not offer Stop/steer for a terminal report.
 pub fn native_indicator(session: Option<&Session>, now: DateTime<Utc>) -> Indicator {
     indicator_for_status(session, now, false)
 }
@@ -115,36 +80,24 @@ fn indicator_for_status(
     }
 }
 
-/// Subagents running under a chat, staleness-checked like
-/// [`effective_indicator`]: a session row nobody has refreshed inside
-/// [`SESSION_STALE_MS`] belongs to a dead engine and counts nothing. Pure.
 pub fn running_subagents(session: Option<&Session>, now: DateTime<Utc>) -> u32 {
     session
         .filter(|s| now.signed_duration_since(s.updated_at).num_milliseconds() <= SESSION_STALE_MS)
         .map_or(0, |s| s.running_subagents)
 }
 
-/// Background processes of a chat, staleness-checked like
-/// [`running_subagents`]: engines heartbeat a live runtime's row, so a row
-/// past [`SESSION_STALE_MS`] belongs to an engine that took its processes
-/// with it. Pure.
 pub fn background_tasks(session: Option<&Session>, now: DateTime<Utc>) -> &[crate::BackgroundTask] {
     session
         .filter(|s| now.signed_duration_since(s.updated_at).num_milliseconds() <= SESSION_STALE_MS)
         .map_or(&[], |s| s.background_tasks.as_slice())
 }
 
-/// What a chat's agent waits on after its turn ended, while its engine still
-/// says so: a row nobody refreshed inside [`SESSION_STALE_MS`] belongs to an
-/// engine that is gone, and its wait with it. Pure.
 pub fn waiting(session: Option<&Session>, now: DateTime<Utc>) -> Option<&crate::SessionWaiting> {
     session
         .filter(|s| now.signed_duration_since(s.updated_at).num_milliseconds() <= SESSION_STALE_MS)
         .and_then(|s| s.waiting.as_ref())
 }
 
-/// A session whose wait has gone stale, read as if it held none: its turn
-/// did end, so it reads as finished (unseen) rather than idle or waiting.
 fn without_stale_wait<'a>(
     session: Option<&'a Session>,
     now: DateTime<Utc>,
@@ -158,16 +111,10 @@ fn without_stale_wait<'a>(
     Some(std::borrow::Cow::Borrowed(session))
 }
 
-/// The full display status for a chat row / tab dot: live states win, then the
-/// synced seen marker decides completed-vs-idle. Staleness gating rides on
-/// [`effective_indicator`] and [`waiting`]; the derivation itself is
-/// [`crate::chat_indicator`].
 pub fn display_status(chat: &Chat, session: Option<&Session>, now: DateTime<Utc>) -> ChatIndicator {
     display_status_from(chat.seen_marks(), session, now)
 }
 
-/// [`display_status`] from a chat's [`crate::SeenMarks`] alone, for a viewport
-/// that holds chats as raw rows. The same rule, not a copy of it.
 pub fn display_status_from(
     chat: crate::SeenMarks,
     session: Option<&Session>,
@@ -180,7 +127,6 @@ pub fn display_status_from(
     crate::entities::indicator_from(chat, session.as_deref(), true)
 }
 
-/// Same seen/outcome rules, restricted to native work for composer controls.
 pub fn native_display_status(
     chat: &Chat,
     session: Option<&Session>,
@@ -198,7 +144,6 @@ pub fn native_display_status(
     crate::entities::indicator_from(chat.seen_marks(), session.as_deref(), false)
 }
 
-/// Includes terminal-only results, which do not append an assistant message.
 pub fn has_unseen_activity(chat: &Chat, session: Option<&Session>) -> bool {
     chat.unseen()
         || session
@@ -213,31 +158,17 @@ pub fn has_unseen_activity(chat: &Chat, session: Option<&Session>) -> bool {
             })
 }
 
-/// Attention bucket for the sidebar's Active list — lower is more urgent.
 pub fn attention_rank(status: ChatIndicator) -> u8 {
     match status {
         ChatIndicator::AwaitingInput => 0,
         ChatIndicator::Errored => 1,
         ChatIndicator::Working => 2,
-        // (It isn't the person's yet: after work, before anything done.)
         ChatIndicator::Waiting => 3,
         ChatIndicator::Completed => 4,
         ChatIndicator::Idle => 5,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Sort orders
-// ---------------------------------------------------------------------------
-
-/// Active-list order: pure recency (`last_message_at` desc, `created_at`
-/// fallback), id tiebreak so the sort is total. Deliberately NOT
-/// attention-bucketed: status drives the DOT, never the position — bucketing
-/// meant that merely OPENING a completed session (completed → seen → idle)
-/// dropped its row under the pointer (user report: "their position in the
-/// scrollbar changes"). Matches the old sidebar, which rendered chats in
-/// recency order and let the dots carry urgency; [`attention_rank`] still
-/// aggregates the space rows' urgency dot.
 pub fn sort_active(rows: &mut Vec<(ChatIndicator, &Chat)>) {
     rows.sort_by(|(_, a), (_, b)| {
         let ka = a.last_message_at.unwrap_or(a.created_at);
@@ -246,8 +177,6 @@ pub fn sort_active(rows: &mut Vec<(ChatIndicator, &Chat)>) {
     });
 }
 
-/// Session-tab order for a space: creation order (activity never reorders
-/// tabs), id tiebreak. Pure.
 pub fn sort_tabs(chats: &mut [&Chat]) {
     chats.sort_by(|a, b| {
         a.created_at
@@ -256,8 +185,6 @@ pub fn sort_tabs(chats: &mut [&Chat]) {
     });
 }
 
-/// Spaces list order: creation order, id tiebreak — total and stable across
-/// devices. Pure.
 pub fn sort_spaces(spaces: &mut [Space]) {
     spaces.sort_by(|a, b| {
         a.created_at
@@ -266,9 +193,6 @@ pub fn sort_spaces(spaces: &mut [Space]) {
     });
 }
 
-/// The project a space belongs to: spaces sharing a repository identity —
-/// clones and worktrees of one repository, on any device — are one project.
-/// A space without an identity is a project of its own. Pure.
 pub fn project_key(space: &Space) -> String {
     match space.repository_id.as_deref() {
         Some(repository_id) => format!("repo:{repository_id}"),
@@ -276,11 +200,6 @@ pub fn project_key(space: &Space) -> String {
     }
 }
 
-/// The repository identity for a Cloud project of `github_repo`. A Cloud
-/// project lives on the logical Cloud device, where no engine runs, so
-/// whoever creates it stamps it: with the identity a clone of the same
-/// repository already has (a full clone's `commit:<root>`), so the two read
-/// as one project, else the normalized remote form. Pure.
 pub fn cloud_repository_id(spaces: &[Space], github_repo: &str) -> String {
     spaces
         .iter()
@@ -291,16 +210,12 @@ pub fn cloud_repository_id(spaces: &[Space], github_repo: &str) -> String {
                 .is_some_and(|repo| repo.eq_ignore_ascii_case(github_repo))
         })
         .filter_map(|s| s.repository_id.as_deref().map(|id| (s, id)))
-        // The repository itself, not a folder inside it (`<identity>:<path>`).
         .filter(|(_, id)| !id.strip_prefix("commit:").unwrap_or(id).contains(':'))
         .min_by_key(|(s, id)| (!id.starts_with("commit:"), s.created_at, s.id.as_str()))
         .map(|(_, id)| id.to_string())
         .unwrap_or_else(|| format!("github.com/{}", github_repo.to_lowercase()))
 }
 
-/// The space that speaks for `space`'s whole project: the oldest member, id
-/// tiebreak. Its name and color stand for every member, and the choice is
-/// the same on every device, so a repository looks alike everywhere. Pure.
 pub fn representative_space<'a>(spaces: &'a [Space], space: &'a Space) -> &'a Space {
     let Some(repository_id) = space.repository_id.as_deref() else {
         return space;
@@ -312,9 +227,6 @@ pub fn representative_space<'a>(spaces: &'a [Space], space: &'a Space) -> &'a Sp
         .unwrap_or(space)
 }
 
-/// Sidebar order: `last_message_at` desc, falling back to `created_at`; ties
-/// break by `created_at` desc then id so the sort is total and stable across
-/// devices. Pure.
 pub fn sort_chats(chats: &mut [Chat]) {
     chats.sort_by(|a, b| {
         let ka = a.last_message_at.unwrap_or(a.created_at);
@@ -325,28 +237,15 @@ pub fn sort_chats(chats: &mut [Chat]) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Boot gate
-// ---------------------------------------------------------------------------
-
-/// The app gate (zeron's App.tsx phases). Pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatePhase {
-    /// Booting / probing — splash covers this.
     Loading,
-    /// Engine unreachable and embedding failed.
     Failed(String),
-    /// Engine up, but signed out — show the sign-in card.
     SignIn,
-    /// Signed in but no organization selected — "Create your workspace".
     OrgGate,
-    /// Render the shell.
     Ready,
 }
 
-/// Missing scope is treated as synced. Current engines always publish
-/// [`WorkspaceScope`] before becoming ready, while old daemons are deliberately
-/// kept behind the account gate instead of being mistaken for local runtimes.
 pub fn gate_phase(
     connection: &ConnectionStatus,
     workspace_scope: Option<WorkspaceScope>,
@@ -392,7 +291,6 @@ mod project_tests {
             s.github_repo = Some(repo.into());
             s
         };
-        // No clone yet: the remote form.
         assert_eq!(cloud_repository_id(&[], "Acme/App"), "github.com/acme/app");
         let spaces = vec![
             github(
@@ -407,8 +305,6 @@ mod project_tests {
             ),
             github(space("other", "mac", Some("commit:def"), 0), "acme/other"),
         ];
-        // A full clone's commit identity wins over a shallow clone's remote
-        // form; a folder inside the repository and Cloud's own rows don't count.
         assert_eq!(cloud_repository_id(&spaces, "acme/app"), "commit:abc");
         assert_eq!(
             cloud_repository_id(&spaces[..1], "acme/app"),
@@ -458,6 +354,7 @@ mod gate_tests {
             running_subagents: running,
             background_tasks: Vec::new(),
             waiting: None,
+            blocked_on_wait: false,
         }
     }
 
@@ -476,11 +373,7 @@ mod gate_tests {
         s.status = SessionStatus::Idle;
         s.waiting = Some(crate::SessionWaiting {
             since: updated_at,
-            on: vec![crate::WaitingOn {
-                id: "bn1".into(),
-                kind: crate::WaitingKind::Process,
-                label: "cargo test".into(),
-            }],
+            on: vec![crate::WaitingOn::runtime("bn1", crate::WaitingKind::Process, "cargo test")],
         });
         s
     }
@@ -492,8 +385,6 @@ mod gate_tests {
         let fresh = waiting_session(now - chrono::Duration::seconds(10));
         assert_eq!(display_status(&chat, Some(&fresh), now), ChatIndicator::Waiting);
         assert!(waiting(Some(&fresh), now).is_some());
-        // The engine that held it went away: the turn did end, so it reads
-        // as finished and unseen, never waiting forever, never idle.
         let stale = waiting_session(now - chrono::Duration::milliseconds(SESSION_STALE_MS + 1));
         assert!(waiting(Some(&stale), now).is_none());
         assert_eq!(display_status(&chat, Some(&stale), now), ChatIndicator::Completed);
@@ -520,11 +411,9 @@ mod gate_tests {
         assert_eq!(chat.sleep_state(now), SleepState::Awake);
         chat.sleep = Some(ChatSleep { until: now + hour, at: now - hour, woke_at: None });
         assert_eq!(chat.sleep_state(now), SleepState::Asleep { until: now + hour });
-        // Its time passed: woke then, until it's seen.
         assert_eq!(chat.sleep_state(now + hour * 2), SleepState::Woke { at: now + hour });
         chat.last_seen_at = Some(now + hour + chrono::Duration::seconds(1));
         assert_eq!(chat.sleep_state(now + hour * 2), SleepState::Awake);
-        // Woken early by its engine: woke then, whatever its time says.
         chat.last_seen_at = Some(now - hour);
         chat.sleep.as_mut().unwrap().woke_at = Some(now);
         assert_eq!(chat.sleep_state(now), SleepState::Woke { at: now });
@@ -535,7 +424,6 @@ mod gate_tests {
         let now = Utc::now();
         let fresh = running_session(3, now - chrono::Duration::seconds(10));
         assert_eq!(running_subagents(Some(&fresh), now), 3);
-        // A crashed engine's row must not badge a chat forever.
         let stale = running_session(
             3,
             now - chrono::Duration::milliseconds(SESSION_STALE_MS + 1),
@@ -590,6 +478,7 @@ mod gate_tests {
         session.last_turn_outcome = Some(crate::NativeTurnOutcome {
             status: DoneStatus::Interrupted,
             finished_at: now,
+            resumes: false,
         });
         assert_eq!(
             display_status(&chat, Some(&session), now),
@@ -598,6 +487,7 @@ mod gate_tests {
         session.last_turn_outcome = Some(crate::NativeTurnOutcome {
             status: DoneStatus::Completed,
             finished_at: now,
+            resumes: false,
         });
         assert_eq!(
             display_status(&chat, Some(&session), now),
@@ -706,10 +596,6 @@ mod gate_tests {
     }
 }
 
-/// Parse an `AuthStatus` frame tolerantly. The engine currently serializes its
-/// own enum (`{"_tag": "SignedIn", ...}`) while the proto type expects
-/// `{"state": "signedIn", ...}` — accept both so either side can converge
-/// without breaking a viewport.
 pub fn parse_auth_state(value: &serde_json::Value) -> Option<AuthState> {
     if let Ok(state) = serde_json::from_value::<AuthState>(value.clone()) {
         return Some(state);
@@ -737,18 +623,12 @@ pub fn parse_auth_state(value: &serde_json::Value) -> Option<AuthState> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Sidebar grouping
-// ---------------------------------------------------------------------------
-
-/// One grouped-by-project sidebar section.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatGroup<'a> {
     pub label: String,
     pub chats: Vec<&'a Chat>,
 }
 
-/// Project label for a chat: the basename of its cwd, or "No project".
 pub fn project_label(cwd: Option<&str>) -> String {
     let Some(cwd) = cwd.map(str::trim).filter(|c| !c.is_empty()) else {
         return "No project".to_string();
@@ -763,8 +643,6 @@ pub fn project_label(cwd: Option<&str>) -> String {
         .unwrap_or_else(|| cwd.to_string())
 }
 
-/// Group chats by project label, preserving the incoming (recency) order both
-/// for groups (by their most recent chat) and rows within a group. Pure.
 pub fn group_chats<'a>(chats: impl IntoIterator<Item = &'a Chat>) -> Vec<ChatGroup<'a>> {
     let mut groups: Vec<ChatGroup<'a>> = Vec::new();
     for chat in chats {
@@ -780,11 +658,8 @@ pub fn group_chats<'a>(chats: impl IntoIterator<Item = &'a Chat>) -> Vec<ChatGro
     groups
 }
 
-/// Compact relative time ("now", "5m", "3h", "2d", "1w", …) — no "ago" suffix;
-/// port of zeron's `formatTimeAgo`.
 pub fn format_time_ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let s = now.signed_duration_since(then).num_seconds().max(0);
-    // Under a minute reads as "now" — otherwise 45–59s floors to a bare "0m".
     if s < 60 {
         return "now".to_string();
     }
@@ -811,9 +686,6 @@ pub fn format_time_ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
     format!("{}y", d / 365)
 }
 
-/// Session-row sub-line, "project · branch" (zeron `chatLocation`): the repo
-/// checkout identity. Either part may be missing; empty when both are. A
-/// projectless chat names no project and no folder.
 pub fn chat_location(chat: &Chat) -> Option<String> {
     let project = chat
         .cwd
@@ -834,17 +706,6 @@ pub fn chat_location(chat: &Chat) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tool summaries (pure)
-// ---------------------------------------------------------------------------
-
-/// Collapse model-generated text onto ONE line for single-line surfaces (tool
-/// chips, titles, previews): newlines, tabs and runs of whitespace become
-/// single spaces, trimmed.
-///
-/// Both viewports need this for the same reason from opposite directions — gpui
-/// breaks on a literal `\n` before its ellipsis logic, and a terminal cell grid
-/// would take an embedded newline as a cursor move.
 pub fn single_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -857,8 +718,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// Per-kind chip label + one-line detail. Labels match zeron's `describeTool`
-/// (tool-chip.tsx) exactly, so the two viewports name a tool identically.
 pub fn tool_chip_content(call: &crate::ToolCall) -> (&'static str, String) {
     let (label, detail) = tool_chip_content_raw(call);
     (label, single_line(&detail))
@@ -889,11 +748,6 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
             ("Todo", format!("{done}/{} done", items.len()))
         }
         ToolCall::Mcp { server, tool, .. } => ("MCP", format!("{server} · {tool}")),
-        // Subagent spawns decode as Unknown named "Agent[: <description>]"
-        // (every native driver's convention): label them "Agent" with the
-        // description as the detail — "Tool · Agent: scan repo" read as two
-        // labels fighting.
-        // A Cloud machine's own setup ("Cloned acme/app").
         call @ ToolCall::Unknown { name, .. } if crate::cloud_setup_step(call).is_some() => {
             ("Cloud", name.clone())
         }
@@ -905,13 +759,8 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
     }
 }
 
-/// The ToolGroup summary line — "Ran 3 commands · edited 2 files".
-///
-/// Takes `(call, is_error)` pairs so each viewport can keep its own row model;
-/// the summary itself is one implementation for both.
 pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
     use crate::ToolCall;
-    // A Cloud machine's setup steps read as what happened to the machine.
     if !tools.is_empty() {
         let steps: Option<Vec<&str>> = tools
             .iter()
@@ -993,7 +842,6 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
         segments.push(format!("{failed} failed"));
     }
     let mut summary = segments.join(" · ");
-    // Capitalize the first segment only (zeron's style).
     if let Some(first) = summary.get(0..1) {
         let upper = first.to_uppercase();
         summary.replace_range(0..1, &upper);
@@ -1001,44 +849,21 @@ pub fn tool_group_summary(tools: &[(crate::ToolCall, bool)]) -> String {
     summary
 }
 
-// ---------------------------------------------------------------------------
-// Question answers (pure)
-// ---------------------------------------------------------------------------
-
-/// Longest answer or label a one-line surface shows, in chars. The doc keeps
-/// the whole answer; a chip only summarizes it.
 const ANSWER_DISPLAY_MAX: usize = 160;
 
-/// What became of the questions an agent asked — one derivation for every
-/// surface that shows them (the desktop chip, the iOS chip, `read_chat`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputOutcome {
-    /// Still waiting on the person.
     Pending,
-    /// Resolved before answers were recorded on the transcript: only that it
-    /// was resolved is known.
     Unrecorded,
-    /// Closed without an answer: dismissed, or the run stopped waiting —
-    /// `Recherche → Not answered`.
     Closed(AnswerLine),
-    /// One line per question, in the order asked.
     Answered(Vec<AnswerLine>),
 }
 
-/// One question and what came back, ready for a one-line surface:
-/// `Recherche → Deep dive`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerLine {
-    /// The question's header — or its text, when headers don't tell the
-    /// questions apart (an MCP form names every field "<server> asks").
     pub label: String,
-    /// What the agent received: picked options joined with ", ", typed text
-    /// in quotes, "Skipped" when nothing was given.
     pub answer: String,
-    /// Some of the answer is text the person typed rather than an offered
-    /// option.
     pub typed: bool,
-    /// Nothing was given for this question.
     pub skipped: bool,
 }
 
@@ -1048,9 +873,6 @@ impl std::fmt::Display for AnswerLine {
     }
 }
 
-/// [`InputOutcome`] from an input part's fields. `answers` is `None` on parts
-/// written before answers were recorded, `Some([])` when the questions closed
-/// unanswered.
 pub fn input_outcome(
     questions: &[crate::UserInputQuestion],
     resolved: bool,
@@ -1109,8 +931,6 @@ pub fn input_outcome(
     InputOutcome::Answered(lines)
 }
 
-/// What a one-line surface calls a set of questions: the first one's
-/// header, "Question" when it has none.
 pub fn input_header(questions: &[crate::UserInputQuestion]) -> String {
     questions
         .first()
@@ -1147,58 +967,27 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// The status-dot palette, as oklch triples (L, C, H°).
-///
-/// Colors live here rather than in the viewport because the *meaning* of a
-/// dot is part of the protocol, not the presentation — a given status must
-/// read the same on every surface. `zeron-ui` has the oklch→sRGB math.
 pub mod dot {
-    /// Running. Pink, not amber: the harsh yellow read as a warning, and running
-    /// is routine (user request).
     pub const WORKING: (f32, f32, f32) = (0.718, 0.202, 349.761);
-    /// Asking a question. Indigo — must read differently from "busy" at a glance.
     pub const AWAITING: (f32, f32, f32) = (0.673, 0.182, 276.935);
-    /// Errored. Red-400.
     pub const ERRORED: (f32, f32, f32) = (0.704, 0.191, 22.216);
-    /// Finished but unseen. Emerald — reads as "ready for you".
     pub const COMPLETED: (f32, f32, f32) = (0.765, 0.177, 163.223);
 }
 
-// ---------------------------------------------------------------------------
-// Checkout selection (new sessions)
-// ---------------------------------------------------------------------------
-
-/// Where a new session runs (t3code's env-mode: `local | worktree`).
-///
-/// "Current worktree" is deliberately **not** a third mode — it is `Local` when
-/// the picked ref already happens to be materialized as a worktree, in which
-/// case the session reuses that checkout's path. Modelling it as three states
-/// would let the UI hold a combination the engine cannot honour.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CheckoutKind {
-    /// The space's own folder — or the picked ref's existing worktree.
     #[default]
     Local,
-    /// A fresh isolated worktree created off the picked base ref on send.
     NewWorktree,
 }
 
-/// The resolved on-send checkout action.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CheckoutPlan {
-    /// Run in the space folder as-is. `branch` is the checkout's branch (the
-    /// picked or current ref), carried onto `createChat` so the session names
-    /// it from the first frame; `None` = refs never loaded.
     CurrentCheckout { branch: Option<String> },
-    /// Reuse the picked ref's existing worktree (a cwd override; no git).
     ReuseWorktree { path: String, branch: String },
-    /// `CreateWorktree` off `base` on send (the engine mints a `zeron/<name>`
-    /// branch). `base: None` = refs never loaded — send falls back to the space
-    /// folder rather than failing.
     NewWorktree { base: Option<String> },
 }
 
-/// Resolve the on-send action from the mode and the picked ref.
 pub fn checkout_plan(kind: CheckoutKind, picked: Option<&crate::RepoRef>) -> CheckoutPlan {
     let name = picked.map(|r| r.name.clone());
     match kind {
@@ -1213,7 +1002,6 @@ pub fn checkout_plan(kind: CheckoutKind, picked: Option<&crate::RepoRef>) -> Che
     }
 }
 
-/// Label of the checkout-kind trigger (t3code `resolveEnvModeLabel`).
 pub fn checkout_label(kind: CheckoutKind, picked: Option<&crate::RepoRef>) -> &'static str {
     match kind {
         CheckoutKind::NewWorktree => "New worktree",
@@ -1250,8 +1038,6 @@ mod checkout_tests {
 
     #[test]
     fn local_resolves_by_whether_the_ref_has_a_worktree() {
-        // The same mode means two different things depending on the ref — which
-        // is exactly why "current worktree" is not its own state.
         assert_eq!(
             checkout_plan(CheckoutKind::Local, Some(&plain("main"))),
             CheckoutPlan::CurrentCheckout {
@@ -1265,8 +1051,6 @@ mod checkout_tests {
                 branch: "feat".into()
             }
         );
-        // No ref picked at all is still the space folder — with no branch to
-        // stamp until refs load.
         assert_eq!(
             checkout_plan(CheckoutKind::Local, None),
             CheckoutPlan::CurrentCheckout { branch: None }
@@ -1281,8 +1065,6 @@ mod checkout_tests {
                 base: Some("main".into())
             }
         );
-        // Refs never loaded: send falls back to the space folder rather than
-        // failing, so the base is allowed to be absent.
         assert_eq!(
             checkout_plan(CheckoutKind::NewWorktree, None),
             CheckoutPlan::NewWorktree { base: None }
@@ -1313,6 +1095,7 @@ mod input_outcome_tests {
 
     fn question(id: &str, header: &str, text: &str, options: &[&str]) -> UserInputQuestion {
         UserInputQuestion {
+            note: None,
             id: id.into(),
             header: header.into(),
             question: text.into(),
@@ -1341,20 +1124,16 @@ mod input_outcome_tests {
     fn resolution_without_answers_reads_as_what_is_known() {
         let qs = [question("q", "Recherche", "How deep?", &["Deep dive"])];
         assert_eq!(input_outcome(&qs, false, None), InputOutcome::Pending);
-        // Answers may already be stamped while the part still reads open.
         assert_eq!(
             input_outcome(&qs, false, Some(&[answer("q", &["Deep dive"])])),
             InputOutcome::Pending
         );
-        // Older docs: resolved, but never recorded what was answered — must
-        // not claim it went unanswered.
         assert_eq!(input_outcome(&qs, true, None), InputOutcome::Unrecorded);
         let InputOutcome::Closed(closed) = input_outcome(&qs, true, Some(&[])) else {
             panic!("closed");
         };
         assert_eq!(closed.to_string(), "Recherche → Not answered");
         assert!(closed.skipped);
-        // No header to name the questions by.
         let bare = [question("q", " ", "How deep?", &[])];
         let InputOutcome::Closed(closed) = input_outcome(&bare, true, Some(&[])) else {
             panic!("closed");
@@ -1404,7 +1183,6 @@ mod input_outcome_tests {
 
     #[test]
     fn shared_headers_fall_back_to_the_question_text() {
-        // An MCP form asks every field under one "<server> asks" header.
         let qs = [
             question("a", "figma asks", "File name", &[]),
             question("b", "figma asks", "Make it public?", &["Yes", "No"]),
@@ -1465,7 +1243,6 @@ mod cloud_setup_tests {
             tool_group_summary(&[(start, false), (clone.clone(), true)]),
             "Set up the Cloud machine · 1 failed"
         );
-        // Mixed with ordinary tools: the ordinary summary.
         let exec = ToolCall::Exec {
             command: "ls".into(),
         };

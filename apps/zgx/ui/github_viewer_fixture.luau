@@ -1,25 +1,11 @@
--- GitHub's pull request viewer (plugins-builtin/github/viewer.luau) in a
--- plugin tab's place, as the panel draws one, with the design system set up
--- as the app sets it up (its tokens declared, its themes loaded): for the
--- viewer's tests (src/plugins/examples_tests.rs) and its pictures
--- (src/audit_shots.rs, `AUDIT_PLUGINS`). The host plays GitHub.
---
--- `github_fixture.width` narrows the tab to a side pane's width (0: the
--- window's); `github_fixture.light` draws it light; `github_fixture.template`
--- ("pink") lays a template's few tokens over Zeron's (a hot pink, as
--- people's own do: only some tokens set).
-
 local ds = require("@ds")
 ds.setup()
 
 local width = ui.state("github_fixture.width", 0)
 local template = ui.state("github_fixture.template", "")
 local light = ui.state("github_fixture.light", false)
--- The pull request it shows (a real one, with real gh: any address).
 local address = ui.state("github_fixture.url", "https://github.com/zeronsh/zgx/pull/1264")
 
--- A template that sets only some tokens, over each of Zeron's themes: its
--- accent, its window and its cards (a hot pink), the rest Zeron's own.
 ui.theme.register {
 	name = "pink-light",
 	type = "light",
@@ -41,8 +27,6 @@ ui.theme.register {
 	},
 }
 
--- (Drawn again as the template, the scheme or the width changes: the tab's
--- slot is the plugin's again, as a panel's is when it opens.)
 return ui.presence(function(): string
 	return `{template:get()}|{light:get()}|{width:get()}|{address:get()}`
 end, function(): Node

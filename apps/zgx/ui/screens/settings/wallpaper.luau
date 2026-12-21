@@ -1,15 +1,4 @@
--- A new chat's picture of your own, as the shipping app's "New thread
--- background" (crates/ui settings.rs, settings/appearance.rs): one image,
--- chosen, replaced, adjusted or removed. The host keeps a copy of it
--- (`wallpaper.keep`), so the original can move or go; replacing or
--- removing it lets that copy go (`wallpaper.forget`).
---
---   wallpaper.choose()       asks for a picture, keeps it, and shows it
---   wallpaper.remove()       no picture (a new chat opens on nothing)
---   wallpaper.missing()      whether the kept copy has gone
---   wallpaper.adjusting      the Adjust dialog's state (open, its draft)
---   wallpaper.problem_text() what went wrong, in the locale shown ("" nothing)
---   wallpaper.EffectSelect(state)  Zeron's effects, as a select
+-- A new chat's picture of your own, as the shipping app's "New thread background" (crates/ui settings.rs, settings/appearance.rs): one image, chosen, replaced, ad
 
 local ds = require("@ds")
 local appearance = require("@app/screens/shell/appearance")
@@ -17,8 +6,6 @@ local host = require("@app/screens/settings/host")
 
 local M = {}
 
--- Zeron's effects as a select (Appearance's over your picture, and on a
--- plugin's settings page over its wallpaper).
 function M.EffectSelect(value: State<string>): Node
 	return ds.Select {
 		value = value,
@@ -34,20 +21,17 @@ function M.EffectSelect(value: State<string>): Node
 	}
 end
 
--- What went wrong ("" nothing: else its message's key).
 M.problem = ui.state("wallpaper_problem", "")
 function M.problem_text(): string
 	local key = M.problem:get()
 	return if key ~= "" then ui.t(key):get() else ""
 end
 
--- Whether the picture kept has gone (its file removed by hand).
 function M.missing(): boolean
 	local image = appearance.image:get()
 	if image == nil then
 		return false
 	end
-	-- (Its header read: nothing there, or not a picture.)
 	local ok, w = pcall(ui.image_size, image.path)
 	return not ok or w == nil
 end
@@ -92,8 +76,6 @@ function M.remove()
 	end
 end
 
--- The Adjust dialog: open, and where the picture stands while it's moved
--- (kept only on Done).
 M.adjusting = ui.state("wallpaper_adjusting", false)
 M.draft = ui.state("wallpaper_adjust_draft", { x = 0.5, y = 0.5, zoom = 1 })
 

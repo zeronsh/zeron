@@ -1,30 +1,8 @@
-// The card's pages as strings: the share page at /@username (X's Player Card
-// and Open Graph tags, the card itself, a line of facts), the player (the
-// iframe X shows inside a post: the card alone), the embed test page and the
-// mock index. No dependencies: the edge worker imports it as it is
-// (edge/src/card-routes.ts) and the static build (tools/build.mjs) too.
-//
-// A page shows only the public card (edge/src/user-directory.ts's
-// `PublicCard`: username, firstName, userNumber, joinedOn, badges, scene,
-// holo, sky) and embeds exactly that as its `#card` data block, nothing
-// else; the art is resolved on the client from the scenes manifest by the
-// public `scene`. Member-written text (a first name, a badge's name) lands
-// in HTML on the site's origin, so every string goes through `escapeHtml`,
-// and the data block escapes `<` so nothing can close it early. The still
-// picture is the fallback for a card that can't draw: its `<img>` names it
-// in `data-src` and card-page.js loads it only then, so a page view never
-// fetches it, and the browser drawing the picture (card-image.ts loads the
-// player) never asks for the picture it is making.
-
 export const escapeHtml = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-/** The public card's keys, in the order the edge serves them; a page embeds
- * these and only these. */
 export const PUBLIC_KEYS = ["username", "firstName", "userNumber", "joinedOn", "badges", "scene", "holo", "sky"];
 
-/** Exactly the public card: the known keys in their order, badges reduced
- * to id, name and icon. Anything else a caller passes is dropped. */
 export function publicCard(card) {
   return {
     username: String(card.username),
@@ -40,18 +18,11 @@ export function publicCard(card) {
 
 const dataBlock = (card) => `<script type="application/json" id="card">${JSON.stringify(publicCard(card)).replaceAll("<", "\\u003c")}</script>`;
 
-/** What a card is called on its pages: the first name, or the handle. */
 export const nameOf = (card) => (card.firstName ? String(card.firstName) : `@${card.username}`);
 
-// How big the player is on X: square, as the reference; the card scales to
-// fit it with room for its shadow.
 export const PLAYER = { width: 480, height: 480 };
-// The still picture X shows where it won't load the player: the same shape
-// as the player, at 2.5x.
 export const IMAGE = { width: 1200, height: 1200 };
 
-/** The page's URLs. `site`: the public origin (https://zeron.sh); `base`:
- * where card.js, the fonts and the art live (`<site>/card` by default). */
 export function urlsFor(card, site, base = `${site}/card`) {
   const u = encodeURIComponent(String(card.username || ""));
   return {
@@ -76,9 +47,6 @@ const head = (title, description, urls, extra = "") => `<!doctype html>
 <link rel="stylesheet" href="${urls.style}" />
 ${extra}</head>`;
 
-/** The share page: what a post links to. Its meta tags make X show the
- * player; its body shows the same card for anyone who opens the link.
- * `options.site`: the X handle for `twitter:site`. */
 export function renderShare(card, urls, options = {}) {
   const name = nameOf(card);
   const title = `${name} — Zeron member #${Number(card.userNumber)}`;
@@ -121,10 +89,6 @@ ${dataBlock(card)}
 `;
 }
 
-/** The player: the card alone, filling the iframe. Its query parameters
- * (`?theme`, `?scale`, `?origin`, `?pose`, `?lit`, `?drift`, `?tilt`,
- * `?arrive`, `?still`, `?caption`, `?dpr`, `?frame`) drive captures and
- * tests; see card-page.js. */
 export function renderPlayer(card, urls) {
   const name = nameOf(card);
   const alt = `${name}'s Zeron member card`;
@@ -142,9 +106,6 @@ ${dataBlock(card)}
 `;
 }
 
-/** A page that stands in for a post on X: the player in an iframe at the
- * post's size, in a column as wide as a timeline's, with a narrower phone
- * frame too. `?u=` picks the member, `?w=` the column's width. */
 export function renderEmbedTest(members, urls) {
   const options = members.map((m) => `<option value="${escapeHtml(m.username)}">@${escapeHtml(m.username)}</option>`).join("");
   return `<!doctype html>

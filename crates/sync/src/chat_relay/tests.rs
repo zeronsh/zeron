@@ -1,8 +1,3 @@
-//! Convergence of the relay layer with real Loro docs, through a room that
-//! follows the DO's relay rules (`edge/src/chat-room.ts`, tested against real
-//! workerd in `chat-relay.workerd.test.ts`) and can lose or reorder anything.
-//! Virtual clock: a five-minute scenario runs in milliseconds.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,8 +11,6 @@ use tokio_util::sync::CancellationToken;
 use super::{RelayEvent, RelayHandle, RelayImport, RelayPolicy};
 use crate::chat_client::{ChatDocSink, RowImportOutcome};
 use crate::chat_frames::{self as wire, frame_type};
-
-// ── a doc behind the sink ───────────────────────────────────────────────────
 
 struct DocSink {
     doc: LoroDoc,
@@ -75,21 +68,14 @@ impl ChatDocSink for DocSink {
     }
 }
 
-// ── a room with faults ──────────────────────────────────────────────────────
-
 #[derive(Default)]
 struct RoomState {
     sockets: HashMap<String, RelayHandle>,
     queue: Vec<(String, String, Vec<u8>)>,
-    /// Drop this many of the next `relay` frames (the room's copy only).
     drop_relay: usize,
-    /// Drop every `syncData` frame while set.
     drop_sync: bool,
-    /// Let this many more `syncData` frames through, then drop the rest.
     sync_budget: Option<usize>,
-    /// Hold each window of a transfer back this long, as a thin link would.
     slow_sync: Option<Duration>,
-    /// Hold `relay` frames and release them in reverse.
     reorder: bool,
     held: Vec<(String, wire::WireFrame)>,
     relayed_frames: usize,
@@ -100,7 +86,6 @@ struct RoomState {
 struct Room(Arc<Mutex<RoomState>>);
 
 impl Room {
-    /// Connect a device. Its frames run the DO's rules until it `leave`s.
     fn join(&self, device: &str, relay: &RelayHandle) -> CancellationToken {
         self.0.lock().unwrap().sockets.insert(device.to_string(), relay.clone());
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(super::PATH_QUEUE);
@@ -219,7 +204,6 @@ impl Room {
         }
     }
 
-    /// What `enqueue` does, as the outbox path reaches it.
     fn enqueue(&self, from: &str, batch: &str, bytes: Vec<u8>) {
         let mut room = self.0.lock().unwrap();
         room.queue.push((from.to_string(), batch.to_string(), bytes.clone()));
@@ -258,14 +242,11 @@ impl Room {
     }
 }
 
-// ── devices ─────────────────────────────────────────────────────────────────
-
 struct Device {
     name: String,
     doc: LoroDoc,
     sink: Arc<DocSink>,
     relay: RelayHandle,
-    /// Ops published so far: what a local-update hook hands out.
     sent: Mutex<VersionVector>,
 }
 
@@ -291,7 +272,6 @@ impl Device {
         Self::new(name, RelayPolicy::default())
     }
 
-    /// Commit text, returning the update a local-update hook would publish.
     fn commit(&self, text: &str) -> Vec<u8> {
         let body = self.doc.get_text("body");
         body.insert(body.len_unicode(), text).unwrap();
@@ -302,7 +282,6 @@ impl Device {
         bytes
     }
 
-    /// A host's commit: the relay layer alone carries it.
     fn stream(&self, text: &str) {
         let bytes = self.commit(text);
         self.relay.local_update(bytes, true);
@@ -339,8 +318,6 @@ async fn until(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-// ── scenarios ───────────────────────────────────────────────────────────────
-
 #[tokio::test(start_paused = true)]
 async fn two_devices_follow_a_streaming_host_with_nothing_stored() {
     let room = Room::default();
@@ -372,7 +349,6 @@ async fn a_late_joiner_catches_up_from_the_host_alone() {
     let _late_socket = room.join("late", &late.relay);
     converged(&[&host, &late]).await;
     assert!(late.body().contains("before the join 499"));
-    // And it stays live afterward.
     host.stream("after the join");
     converged(&[&host, &late]).await;
     assert!(late.body().ends_with("after the join"));
@@ -383,7 +359,6 @@ async fn a_chat_larger_than_several_windows_transfers_whole() {
     let room = Room::default();
     let host = Device::host("host");
     let _host_socket = room.join("host", &host.relay);
-    // Incompressible enough that the export spans many windows.
     let mut text = String::new();
     for i in 0..400_000u64 {
         text.push_str(&format!("{:x}", i.wrapping_mul(0x9E3779B97F4A7C15)));
@@ -406,7 +381,6 @@ async fn a_message_to_an_offline_host_waits_and_leaves_only_once_saved() {
     let _other_socket = room.join("other", &other.relay);
     tokio::time::sleep(Duration::from_millis(50)).await;
     room.enqueue("phone", "m1", phone.commit("sent while the host slept"));
-    // The other device sees it without the host.
     converged(&[&phone, &other]).await;
     assert_eq!(room.queue_len(), 1);
 
@@ -420,7 +394,6 @@ async fn a_message_to_an_offline_host_waits_and_leaves_only_once_saved() {
     host.sink.durable.store(true, Ordering::SeqCst);
     until("the queue to empty", || room.queue_len() == 0).await;
 
-    // A device arriving now gets it from the host. The edge has nothing left.
     let late = Device::viewer("late");
     let _late_socket = room.join("late", &late.relay);
     converged(&[&host, &late]).await;
@@ -452,7 +425,6 @@ async fn the_host_going_offline_mid_stream_loses_nothing_on_its_return() {
     converged(&[&host, &viewer]).await;
     host_socket.cancel();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // Host keeps working unreachable; viewer keeps sending.
     host.stream("written offline ");
     room.enqueue("viewer", "m1", viewer.commit("sent meanwhile "));
     tokio::time::sleep(Duration::from_secs(120)).await;
@@ -512,7 +484,6 @@ async fn a_lost_tail_is_recovered_within_seconds() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     host.stream("kept ");
     converged(&[&host, &viewer]).await;
-    // The end of the turn is lost, and nothing follows it.
     room.0.lock().unwrap().drop_relay = 3;
     for tail in ["lost a ", "lost b ", "lost c"] {
         host.stream(tail);
@@ -568,7 +539,6 @@ async fn a_host_that_lost_ops_gets_them_back_from_a_viewer() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     host.stream("the only copy is about to be on the viewer");
     converged(&[&host, &viewer]).await;
-    // The host restarts from a snapshot older than these ops.
     let restarted = Device::host("host");
     let _socket = room.join("host", &restarted.relay);
     converged(&[&restarted, &viewer]).await;
@@ -581,7 +551,6 @@ async fn asking_a_peer_that_cannot_help_does_not_spin() {
     let viewer = Device::viewer("viewer");
     let _socket = room.join("viewer", &viewer.relay);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // A peer claims ops it never hands over: it answers with nothing.
     let claimant = LoroDoc::new();
     claimant.get_text("body").insert(0, "never sent").unwrap();
     claimant.commit();
@@ -616,15 +585,12 @@ async fn a_queue_row_that_parks_is_held_until_its_history_arrives() {
     let phone = Device::viewer("phone");
     let _sockets = (room.join("host", &host.relay), room.join("phone", &phone.relay));
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // Two messages. The room's copy of the first is delayed past the second.
     let first = phone.commit("first ");
     let second = phone.commit("second");
     room.enqueue("phone", "m2", second);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(host.body(), "");
     assert_eq!(room.queue_len(), 1, "m2 parked on m1: it mustn't be confirmed");
-    // Version exchange fills the gap from the phone, and the row is confirmed
-    // only when it's re-read and imports cleanly.
     converged(&[&host, &phone]).await;
     assert_eq!(host.body(), "first second");
     until("m2 to be confirmed", || room.queue_len() == 0).await;
@@ -646,8 +612,6 @@ async fn a_legacy_peer_reaches_the_engine() {
 
 #[tokio::test(start_paused = true)]
 async fn a_slow_transfer_outlasts_its_exports_ttl() {
-    // Every window takes longer than the export's lifetime to arrive, as a thin
-    // link's would. A request in time keeps it alive.
     let room = Room::default();
     let host = Device::host("host");
     let _host_socket = room.join("host", &host.relay);
@@ -674,7 +638,6 @@ async fn a_round_with_a_peer_that_left_gives_way_to_one_that_is_here() {
     helper.commit("only the helper has this");
     let _sockets = (room.join("viewer", &viewer.relay), room.join("helper", &helper.relay));
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // A peer announces more, then never answers.
     let gone = LoroDoc::new();
     gone.get_text("other").insert(0, "never sent").unwrap();
     gone.commit();
@@ -692,8 +655,6 @@ async fn a_round_with_a_peer_that_left_gives_way_to_one_that_is_here() {
 
 #[tokio::test(start_paused = true)]
 async fn a_round_asked_of_a_host_that_wasnt_there_restarts_when_it_joins() {
-    // A phone back from the background asks the host, whose socket had closed. The
-    // ask goes nowhere. The host's join must start a new round, not wait for a stall.
     let room = Room::default();
     let host = Device::host("host");
     host.commit("written while the phone was away");
@@ -725,7 +686,6 @@ async fn a_transfer_cut_off_by_a_reconnecting_host_resumes_when_it_rejoins() {
     host.commit(&text);
     let host_socket = room.join("host", &host.relay);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // The first few fragments arrive, then the host's socket drops what's in flight.
     room.0.lock().unwrap().sync_budget = Some(3);
     let phone = Device::viewer("phone");
     let _phone_socket = room.join("phone", &phone.relay);
@@ -745,7 +705,7 @@ async fn a_transfer_cut_off_by_a_reconnecting_host_resumes_when_it_rejoins() {
 async fn a_queue_read_the_room_had_no_room_for_goes_out_later() {
     let host = Device::host("host");
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1);
-    tx.try_send(Vec::new()).unwrap(); // the room's channel is full
+    tx.try_send(Vec::new()).unwrap();
     host.relay.room_up(tx);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!host.relay.queue_settled());
@@ -846,9 +806,6 @@ async fn a_read_the_task_decided_on_is_counted() {
 
 #[tokio::test(start_paused = true)]
 async fn joining_the_room_counts_as_recent_activity() {
-    // A host woken for a reader joins after that reader's announce went by. Until
-    // the reader hears the host and asks, nothing arrives, and a host that read
-    // that as idle left before the question came.
     let relay = RelayHandle::spawn("host", DocSink::new(LoroDoc::new()), RelayPolicy { confirm_queue: true });
     assert!(!relay.recently_active(Duration::from_secs(15)), "nothing has happened yet");
     let (tx, _rx) = mpsc::channel(super::PATH_QUEUE);
@@ -860,9 +817,6 @@ async fn joining_the_room_counts_as_recent_activity() {
 
 #[tokio::test(start_paused = true)]
 async fn frames_a_full_room_queue_cant_take_yet_go_later_in_order() {
-    // A slow socket fills the path to the room. A frame skipped then parks every
-    // later one on the peers until a sync round; a skipped sync frame left the
-    // round waiting a minute.
     let relay = RelayHandle::spawn("host", DocSink::new(LoroDoc::new()), RelayPolicy { confirm_queue: true });
     let (tx, mut rx) = mpsc::channel(2);
     relay.room_up(tx);
@@ -895,4 +849,58 @@ async fn frames_for_a_room_that_has_gone_are_counted() {
         relay.local_update(vec![i; 4], true);
     }
     until("the drops to be counted", || relay.stats().room_frames_dropped >= 3).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn asking_the_host_brings_what_no_frame_or_announce_did() {
+    let room = Room::default();
+    let host = Device::host("host");
+    let viewer = Device::viewer("viewer");
+    viewer.relay.set_host(Some("host".into()));
+    let _sockets = (room.join("host", &host.relay), room.join("viewer", &viewer.relay));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    host.stream("seen ");
+    converged(&[&host, &viewer]).await;
+    tokio::time::sleep(super::ANNOUNCE_SETTLE + Duration::from_secs(1)).await;
+    host.commit("never relayed");
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(viewer.body(), "seen ", "nothing heals it by itself");
+
+    let ticket = viewer.relay.ask_host();
+    assert!(!viewer.relay.host_answered(ticket));
+    let asked = tokio::time::Instant::now();
+    converged(&[&host, &viewer]).await;
+    until("the host's answer", || viewer.relay.host_answered(ticket)).await;
+    assert!(asked.elapsed() < Duration::from_secs(5), "took {:?}", asked.elapsed());
+
+    let rounds = viewer.relay.stats().sync_rounds;
+    let again = viewer.relay.ask_host();
+    until("the second answer", || viewer.relay.host_answered(again)).await;
+    assert_eq!(viewer.relay.stats().sync_rounds, rounds + 1, "one round per ask");
+    assert_eq!(viewer.body(), host.body());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ask_of_a_host_that_has_left_is_answered_when_it_joins() {
+    let room = Room::default();
+    let host = Device::host("host");
+    let viewer = Device::viewer("viewer");
+    viewer.relay.set_host(Some("host".into()));
+    let host_socket = room.join("host", &host.relay);
+    let _viewer_socket = room.join("viewer", &viewer.relay);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    host.stream("seen ");
+    converged(&[&host, &viewer]).await;
+    host.commit("written as the host left");
+    host_socket.cancel();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let ticket = viewer.relay.ask_host();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(!viewer.relay.host_answered(ticket), "nobody to answer");
+    let _back = room.join("host", &host.relay);
+    let joined = tokio::time::Instant::now();
+    converged(&[&host, &viewer]).await;
+    until("the host's answer", || viewer.relay.host_answered(ticket)).await;
+    assert!(joined.elapsed() < Duration::from_secs(5), "took {:?}", joined.elapsed());
 }

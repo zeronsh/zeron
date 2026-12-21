@@ -1,37 +1,3 @@
--- Zeron's composer, from the design system's parts: a pill holding the
--- draft, + on the left to attach, the microphone and Send on the right;
--- under it a footer of chips the same size: the access mode (with plan
--- mode's switch in its panel) and where it works (a folder or worktree,
--- the project › the branch, its panel choosing the device and checkout too)
--- on the left; on the right the model, and a ring for how much of its
--- context is used (hovered, a card of the numbers). Over a wallpaper (a new
--- chat's art) the pill's glass continues under the footer as a tray, so
--- the chips sit on the composer rather than on the art. The
--- footer keeps to one line: short of room, it folds a step at a time:
--- "Plan" goes, then the access mode's name (leaving its icon, in the accent
--- while plan mode is on), then the branch's, leaving its icon at the left. Its geometry is Zeron's
--- (crates/ui/src/composer.rs): 26-point corners, 28-point round controls,
--- one 49-point line while the draft fits beside the controls.
---
--- Past that (or always, with `expanded`, as a new chat's is) it opens out:
--- the text on top, growing with it from 76 to 260 points and scrolling past
--- that, the controls in a row beneath. The pill grows from its bottom edge
--- (it sits at the foot of a column), the controls stay put, and only the
--- text moves.
---
--- Everything else is in the pill or behind it. In it, over the draft: the
--- cargo (ds/composer_cargo: what the message carries, as chips), or what
--- the agent asks (ds/composer_ask: a question's options, an approval), the
--- draft then being the answer. Over it, the deck (ds/composer_dock: the
--- alerts, the queue, subagents, what is running, the plan): folded, a pill
--- floating over it; opened, its own top. A notice (offline, a failed send,
--- a draft restored) is the first of the alerts, there till it's over.
--- Mentions (ds/composer_mentions) open at the caret. Dictating, a track
--- unrolls from the microphone over the controls: a dot, "Listening", the
--- voice, a clock.
---
--- `Composer { value = draft, model = model, models = { … }, on_send = … }`.
-
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 local control = require("@self/control")
@@ -56,9 +22,11 @@ local Tooltip = require("@self/tooltip")
 local VoiceWave = require("@self/voice_wave").VoiceWave
 local context_usage = require("@self/context_usage")
 local TextMetrics = require("@self/composer_metrics")
+local Draft = require("@self/draft_text")
 local Layout = require("@self/composer_layout")
 local ComposerMotion = require("@self/composer_motion")
 local EditorMenu = require("@self/editor_menu")
+local ComposerAtoms = require("@self/composer_atoms")
 
 type ViewGeometry = {
 	height: number, header_height: number, tray_inset: number,
@@ -66,13 +34,8 @@ type ViewGeometry = {
 	controls: Layout.Controls,
 }
 
--- What the model's context holds, as its agent reports it: the tokens in
--- it and the window's size (either may be missing).
 export type Usage = context_usage.Usage
 
--- A device it can run on: its name; Cloud (a machine of its own), this
--- device ("You"), or one out of reach.
--- `disabled`: shown but not to be picked, `description` saying why.
 export type Device = {
 	value: string,
 	label: string,
@@ -82,143 +45,88 @@ export type Device = {
 	description: string?,
 	disabled: boolean?,
 }
--- A line above the composer: its tone (a dot in its ink; danger, an
--- "Error" badge), what it says, a spinner in place of the dot while
--- something is on its way, an action at its end (its name; the composer's
--- `on_notice_action` does it), and whether it can be put away
--- (`on_dismiss_notice`). Data alone: a state holds no functions.
 export type Notice = {
 	tone: ("neutral" | "info" | "success" | "warning" | "danger")?,
 	text: string,
 	spinner: boolean?,
 	action: string?,
 	dismissable: boolean?,
-	-- Worth knowing, not worth raising: read with the deck's alerts once
-	-- they're open, never putting up the pill on its own.
 	quiet: boolean?,
 }
 export type Answer = { values: { string }, text: string }
--- Where an existing chat works (`branch_fixed`).
-export type Fixed = { device: string?, name: string?, worktree: boolean, project: string?, hue: string?, src: string?, emoji: string? }
+export type Fixed = {
+	device: string?,
+	name: string?,
+	worktree: boolean,
+	project: string?,
+	hue: string?,
+	src: string?,
+	emoji: string?,
+	cloud: boolean?,
+	reach: string?,
+}
 export type Sizes = { rest: number, target: number, presented: number, active: boolean, ready: boolean, settling: boolean, context: number }
 export type Props = {
 	on_sizes: ((sizes: Sizes) -> ())?,
 	value: State<string>,
 	placeholder: (string | Message)?,
-	-- What sends (the shipping app's setting): "enter", ↩ sends and ⇧↩
-	-- breaks the line; "mod_enter", ⌘↩ sends and ↩ breaks the line. ⌘↩
-	-- sends either way. Enter by default.
 	send_with: (() -> string)?,
-	-- A name to keep its measures and footer fold under, across the
-	-- composer being made again (a reload), so it is laid out as it was
-	-- from its first frame rather than growing into place. Without one,
-	-- each composer measures afresh.
 	keep: string?,
-	-- Always opened out (a new chat's), rather than one line while it fits.
 	expanded: (boolean | () -> boolean)?,
-	-- Moved as the composer is shown for something else (a new chat's
-	-- page or a session's, as the route switches): its form and size are
-	-- there at once for a moment after, not eased. Growing in place (more
-	-- lines, a tray, chips) still eases.
 	snap: State<number>?,
-	-- A turn is running: Send becomes Stop while the draft is empty, and
-	-- queues what is typed.
 	running: State<boolean>?,
-	-- What the agent may do unasked: "supervised", "edits", "auto" or
-	-- "full"; and plan mode (explore and propose before changing anything).
 	access: State<string?>?,
-	-- The chat's agent has an auto mode of its own (Claude Code's, Codex's
-	-- auto-review): the picker offers Auto.
 	access_auto: (() -> boolean)?,
 	plan: State<boolean>?,
-	-- The model (a ModelPicker: its agents' tabs, its models, its reasoning,
-	-- Fast mode and its other options' picks).
 	model: State<string?>,
 	effort: State<string?>,
 	fast: State<boolean>?,
 	options: State<{ [string]: string }>?,
-	-- The agents and their models (ds.ModelPicker's: lists, or states or
-	-- functions of them, followed in place as a catalog comes and changes).
 	harnesses: { ModelPicker.Harness } | State<{ ModelPicker.Harness }> | () -> { ModelPicker.Harness },
 	models: { ModelPicker.Model } | State<{ ModelPicker.Model }> | () -> { ModelPicker.Model },
 	models_loading: (() -> boolean)?,
-	-- The model's name while the catalog doesn't list it (ds.ModelPicker's
-	-- `model_label`).
 	model_label: (() -> string?)?,
-	-- What runs while no model is chosen, shown and not sent
-	-- (ds.ModelPicker's `default_model`).
 	default_model: (() -> string?)?,
-	-- A model's agent's accounts, putting one in use, and asking after them
-	-- again (ds.ModelPicker's).
 	accounts: ((harness: string, model: string, provider: string?) -> { ModelPicker.Account }?)?,
 	account_group: ((harness: string, provider: string?) -> ModelPicker.AccountGroup?)?,
 	on_account: ((harness: string, id: string) -> ())?,
 	on_accounts_open: (() -> ())?,
-	-- How much of the model's context is used (0 to 1): a ring beside its
-	-- chip.
 	context: (number | () -> number)?,
-	-- Or what it holds (tokens and window, as the agent reports them): the
-	-- ring shows only once a window is reported (an agent that never says
-	-- one has none), and hovering or focusing it opens a card saying the
-	-- numbers, as Zeron's does (crates/ui/src/context_usage.rs).
 	usage: (() -> Usage?)?,
-	-- The footer stands over a wallpaper (a new chat's art): the pill's glass
-	-- continues under it as a tray, the chips on it rather than on the art,
-	-- easing in and out as the art comes and goes. Without, it stays bare.
 	over_art: (() -> boolean)?,
-	-- Where it works: the device, the checkout ("local" or "worktree") and
-	-- the branch, one chip; its panel lists the branches under rows
-	-- choosing the device and the checkout.
 	device: State<string?>?,
 	devices: ({ Device } | State<{ Device }> | () -> { Device })?,
 	checkout: State<string?>?,
 	branch: State<string?>?,
 	branches: ({ Dropdown.Item } | State<{ Dropdown.Item }> | () -> { Dropdown.Item })?,
-	-- What the branches' list says with none to show (still loading, none
-	-- found, none matching what is searched for).
 	branches_empty: ((query: string) -> Dropdown.Empty)?,
-	-- Where an existing chat works, fixed (its branch, live, whether its
-	-- folder is a worktree, and its project's name, hue and artwork): the
-	-- chip says so and opens nothing, as a chat can't move. Nil (a new
-	-- chat): the picker.
 	branch_fixed: (() -> Fixed?)?,
+	on_reach: ((reach: string) -> ())?,
+	reach: State<string?>?,
+	reach_default: (() -> string?)?,
 	on_send: ((text: string) -> ())?,
 	on_stop: (() -> ())?,
-	-- A bare Escape no one else took (no mention list, question or
-	-- dictation): true if it did something with it.
 	on_escape: (() -> boolean)?,
 	on_attach: (() -> ())?,
-	-- Its menus open below it (a composer with room under it: a new
-	-- session's, floating mid-page); by default, above (one at the window's
-	-- foot). A function follows where the composer is (one travelling
-	-- between the two).
 	menus_below: (boolean | () -> boolean)?,
-	-- The project it works in ("none": no project), the projects to pick
-	-- from, and making a new one.
 	project: State<string?>?,
 	projects: ({ Project } | State<{ Project }> | () -> { Project })?,
 	on_new_project: (() -> ())?,
 
-	-- What the message carries (chips over the draft), and what to do about
-	-- one: take it off, try its upload again, open it.
 	cargo: State<{ cargo.Item }>?,
 	on_remove_cargo: ((id: string) -> ())?,
 	on_retry_cargo: ((id: string) -> ())?,
 	on_open_cargo: ((id: string) -> ())?,
-	-- Text pasted in: true takes it (the caller made a chip of it).
+	atoms: State<{ ComposerAtoms.AtomEntry }>?,
+	cargo_chip: ((item: cargo.Item) -> ComposerAtoms.ChipSpec?)?,
 	on_paste_text: ((text: string) -> boolean)?,
-	-- A paste with no text (a picture on the clipboard): the caller's to
-	-- read, true taking it. Files copied in a file manager go to `on_files`.
 	on_paste_image: (() -> boolean)?,
-	-- Files dropped on the pill.
 	on_files: ((files: { any }) -> ())?,
-	-- Files are being dragged over it (the caller's, for a state of its
-	-- own; otherwise the pill's own sense of it).
 	dropping: State<boolean>?,
 
-	-- The trays behind it (ds/composer_dock's).
 	queue: State<{ dock.Queued }>?,
 	can_steer: (boolean | () -> boolean)?,
+	turn_running: (() -> boolean)?,
 	on_queue_send: ((id: string) -> ())?,
 	on_queue_edit: ((id: string) -> ())?,
 	on_queue_remove: ((id: string) -> ())?,
@@ -231,21 +139,14 @@ export type Props = {
 	on_stop_task: ((id: string) -> ())?,
 	on_stop_all: (() -> ())?,
 	on_open_task: ((id: string) -> ())?,
+	on_answer_task: ((task: string, answer: string) -> ())?,
 	tray: State<dock.Tray?>?,
-	-- What to know about the chat (ds/composer_dock's alerts): each in its
-	-- tone's colours, its action, and letting one go.
 	alerts: State<{ dock.Alert }>?,
 	on_alert_action: ((id: string) -> ())?,
 	on_dismiss_alert: ((id: string) -> ())?,
-	-- Another pill over its middle ("Scroll to end"): its width while it
-	-- shows, so the folded trays' pill moves aside for it.
 	aside: (() -> number?)?,
-	-- The trays' pill's width while it shows (for "Scroll to end" to make
-	-- room in turn).
 	on_pill_width: ((w: number?) -> ())?,
 
-	-- What the agent asks: a question (its chosen options kept by the
-	-- caller), or an approval.
 	question: State<ask.Question?>?,
 	chosen: State<{ [string]: boolean }>?,
 	on_pick: ((value: string) -> ())?,
@@ -255,106 +156,50 @@ export type Props = {
 	approval: State<ask.Approval?>?,
 	on_approve: ((scope: "once" | "always") -> ())?,
 	on_deny: (() -> ())?,
-	-- Whether an approval can be given for good ("Always allow"); by
-	-- default, yes. An agent that only asks each time hides it.
 	can_always: (boolean | () -> boolean)?,
 
-	-- The line above it, what its action does, and putting it away.
 	notice: State<Notice?>?,
 	on_notice_action: (() -> ())?,
 	on_dismiss_notice: (() -> ())?,
-	-- Dictating: the track over the controls; the mic starts and stops it,
-	-- Escape or the × cancels.
 	dictating: State<boolean>?,
 	on_dictate: (() -> ())?,
 	on_cancel_dictation: (() -> ())?,
-	-- Dictation for real (screens/chat/dictation's `bind`): its microphone,
-	-- the editor's events it follows, and Send waiting for its words. With
-	-- its `levels` and `phase`, the track's waveform follows the microphone
-	-- (ds/voice_wave); without, it moves from the time alone.
 	dictation: any?,
-	-- Nothing can be written (a chat archived, an agent gone): dimmed, the
-	-- notice saying why.
 	disabled: (boolean | () -> boolean)?,
-	-- What `@`, `/` and `$` offer.
 	mentions: any?,
-	-- Short of room (the caller knows; else the pill's own width says).
 	narrow: (() -> boolean)?,
-	-- Bumped, it takes the keys, the caret at the draft's end (a shortcut
-	-- that goes to the composer).
 	focus: State<number>?,
-	-- Its controls' row's id (the window's one composer's, for selectors).
 	toolbar_id: string?,
-	-- False: files over it show no overlay on the pill (the caller draws
-	-- one over a wider area).
 	drop_overlay: boolean?,
-	-- Bumped, the model picker opens (a shortcut to it).
 	open_model: State<number>?,
-	-- Set to whether the model picker is open.
 	model_open: State<boolean>?,
-	-- Which of `@`, `/`, `$` open their list (an agent's completion
-	-- settings), and what an empty list says, by trigger.
 	mention_enabled: ((trigger: string) -> boolean)?,
-	-- A mention's row taken (after its token lands in the draft): its item
-	-- and trigger (a command's or skill's reference, remembered for the
-	-- send).
 	on_mention: ((item: any, trigger: string, token: string) -> ())?,
 	mention_empty: { [string]: string }?,
-	-- Whose draft it shows (a composer that moves between chats: the
-	-- chat), so a mention list put away is that draft's alone.
 	draft_key: (() -> any)?,
-	-- A trigger whose list is a launcher, by trigger: its sections, in order
-	-- (ds/composer_mentions `sections`).
 	mention_sections: { [string]: { { id: string, label: any } } }?,
 }
 
--- How wide where-it-works stays before the access mode folds: its project's
--- name (to PROJECT_MAX) and BRANCH_KEEP of the branch's, with the chip's
--- own room (its padding, the glyph, the gaps, the chevron); until
--- the name is measured, BRANCH_MIN. And the footer's side padding and gap
--- (snug, space.1).
 local BRANCH_MIN = 156
 local BRANCH_KEEP, PLACE_CHROME = 72, 50
--- The project's name in that chip: at least this much of it stays, and it
--- grows to at most this. The branch's at most, and the sliver of it that
--- stays (fading) once the access mode has folded: the branch gives way
--- first, to that, then the name to its least, then the chip folds to its
--- glyph. (Never a bare "›" with nothing after it.)
 local PROJECT_MIN, PROJECT_MAX, BRANCH_MAX, BRANCH_FLOOR = 44, 140, 180, 36
--- The device's name before them: how wide at most, kept before the access
--- mode folds, and least.
 local DEVICE_MAX, DEVICE_KEEP, DEVICE_MIN = 120, 72, 36
--- What a chevron between two of them takes, with its gap.
 local PLACE_CHEVRON = 14
--- The footer's chips: one height, one corner (the menus' row corner),
--- each lead (a glyph's 12) 6 in all round, and as far from its words.
 local CHIP_H, CHIP_RADIUS = 24, "$radius.lg"
--- Its words lifted a point, as the footer's other chips' are (ds/dropdown's
--- chip): centred by their capitals, lowercase reads low beside a glyph. (A
--- margin under them of twice that: their box stays centred, a point up.)
 local LIFT = "$zeron.space.hair"
 type Folded = { level: number, access_at: { [string]: number }, where_icon: number?, model_at: { [string]: number }? }
 local FOOTER_SIDES, FOOTER_GAP = 20, 4
--- With cargo or a question over the draft, the draft keeps the strip's
--- `below` over it (the theme's; read as the composer is built) rather than
--- the open text box's own top.
 local function head_gap(): number
 	local v = ui.theme.get("zeron.composer.chip.below")
 	return if type(v) == "number" then v else 12
 end
--- A pill narrower than this is short of room: the trays' rows fold their
--- thumbnails and actions.
 local NARROW = 480
--- Dictation's limit, and when its clock warns.
 local VOICE_LIMIT, VOICE_WARN = 60, 10
 
 local function read<T>(v: T | () -> T): T
 	return if type(v) == "function" then (v :: () -> T)() else v :: T
 end
 
--- A table some of whose fields are words: a copy of `t` with each of
--- `words` (field → key) its message's text now. Made where it's read (a
--- list given as a function, read as it's shown), it follows the locale.
 local function worded(t: { [string]: any }, words: { [string]: string }): any
 	local out = table.clone(t)
 	for field, key in words do
@@ -363,13 +208,6 @@ local function worded(t: { [string]: any }, words: { [string]: string }): any
 	return out
 end
 
--- The access modes, as Zeron offers them; their icons (Central Icons,
--- centralicons.com, round outlined, radius 2, stroke 1.5) say what each
--- does: it waits for you (a raised hand), edits go through (a pencil with
--- sparkles), the agent's reviewer vets each action (a shield), nothing is
--- held back (an open padlock). Auto only where the agent has one (`auto`),
--- or while it's the mode chosen. (Made as they're read, in the locale's
--- words.)
 local function ACCESS(auto: boolean, chosen: string?): { Dropdown.Item }
 	local items = {
 		worded({ value = "supervised", icon = "access-supervised" }, {
@@ -394,9 +232,6 @@ local function ACCESS(auto: boolean, chosen: string?): { Dropdown.Item }
 	return items
 end
 
--- Plan mode's row at the access panel's foot: an item's shape, its icon on
--- its title's line, its switch (centred) where the check would be. The row
--- (or the switch) flips it.
 local function plan_row(plan: State<boolean>): Node
 	local row: ContainerProps = {
 		on_click = function()
@@ -428,12 +263,8 @@ local function plan_row(plan: State<boolean>): Node
 	return ui.row(row)
 end
 
--- A choice in a nested menu: an item of a dropdown (its name and icon, a
--- line under its name saying what it is, a muted tag, a warning that it is
--- out of reach).
 type Choice = Dropdown.Item
 
--- The checkouts, as Zeron offers them (made as they're read).
 local function CHECKOUTS(): { Choice }
 	return {
 	worded({ value = "local", icon = "folder" }, {
@@ -447,23 +278,27 @@ local function CHECKOUTS(): { Choice }
 	}
 end
 
--- A menu row, the menus' own: compact, full width, washed under the
--- pointer.
+local function REACHES(): { Choice }
+	return {
+	worded({ value = "devices", icon = "monitor" }, {
+		label = "ds.composer.reach.devices",
+		description = "ds.composer.reach.devices_hint",
+	}),
+	worded({ value = "isolated", icon = "shield-check" }, {
+		label = "ds.composer.reach.isolated",
+		description = "ds.composer.reach.isolated_hint",
+	}),
+	}
+end
+
 local function menu_row(props: ContainerProps): Node
 	local row = table.clone(props)
 	Menu.look(row)
 	return ui.row(row)
 end
 
--- A row's glyph, in an item tile's box: the menus'.
 local glyph = Menu.glyph
 
--- A row of the panel's head that opens its choices beside the panel: a
--- dropdown (its search, keys and list) whose trigger is the row, showing
--- the choice made (its icon, its name, a warning, a chevron). A press
--- anywhere else in the panel closes it, as zgx closes any popover on a
--- press outside it.
--- A list, however it was given (a list, or a state or function of one).
 local function list_of(given: any): any
 	if type(given) == "function" then
 		local call: () -> any = given
@@ -475,110 +310,110 @@ local function list_of(given: any): any
 	return given or {}
 end
 
+local function choice_mark(current: () -> Choice, ink: string?): Node
+	return ui.presence(function(): string
+		local c = current()
+		return if c.hue or c.src or c.emoji then "tile" else "icon"
+	end, function(kind: string): Node
+		if kind == "tile" then
+			return Tile {
+				label = function(): string?
+					return current().label
+				end,
+				hue = function(): string?
+					return current().hue
+				end,
+				src = function(): string?
+					return current().src
+				end,
+				emoji = function(): string?
+					return current().emoji
+				end,
+				project = function(): string?
+					return (current() :: any).project
+				end,
+				size = 18,
+			}
+		end
+		return glyph(function(): Icon.Name
+			return current().icon or "monitor"
+		end, ink)
+	end)
+end
+
+local function fixed_row(label: Message, current: () -> Choice): Node
+	return ui.menu_item(Menu.look {
+		label = label,
+		disabled = true,
+		cursor = "default",
+		hover = {},
+		active = {},
+		choice_mark(current, "$text.disabled"),
+		FadeText {
+			function()
+				return current().label
+			end,
+			text_size = "$font.size.md",
+			color = "$text.disabled",
+			grow = 1,
+		},
+	})
+end
+
 local function submenu(
-	siblings: { State<boolean> },
+	corridor: Menu.Corridor,
 	label: Message,
 	value: State<string?>,
 	choices: { Choice } | () -> { Choice },
-	fallback: number,
-	-- (A string: Dropdown names its field by it only so.)
+	fallback: number | () -> number,
 	search: string?,
 	actions: { Dropdown.Action }?,
-	-- Choices named by the row but not listed (one an action picks).
-	unlisted: ({ Choice } | () -> { Choice })?
+	unlisted: ({ Choice } | () -> { Choice })?,
+	on_choose: ((v: string) -> ())?
 ): Node
-	local function current(): Choice
+	local current_state = ui.computed(function(): Choice
 		local v = value:get()
 		local listed = list_of(choices) :: { Choice }
-		for _, list in { listed, list_of(unlisted) :: { Choice } } do
-			for _, c in list do
+		for _, c in listed do
+			if c.value == v then
+				return c
+			end
+		end
+		if unlisted then
+			for _, c in list_of(unlisted) :: { Choice } do
 				if c.value == v then
 					return c
 				end
 			end
 		end
-		-- (None yet, as a list still coming: a blank row.)
-		return listed[fallback] or listed[1] or { value = "", label = "" }
-	end
-	local own: State<boolean>? = nil
-	local function close_siblings()
-		for _, open in siblings do
-			if open ~= own then
-				open:set(false)
-			end
-		end
+		local at: number = if type(fallback) == "function" then fallback() else fallback
+		return listed[at] or listed[1] or { value = "", label = "" }
+	end)
+	local function current(): Choice
+		return current_state:get()
 	end
 	return Dropdown {
-		on_open = close_siblings,
+		corridor = corridor,
+		on_choose = on_choose,
 		value = value,
 		items = choices,
 		actions = actions,
-		-- (Dropdown hands its label on, as the trigger's name.)
 		label = label :: any,
 		search = search or false,
 		width = 260,
 		submenu = true,
-		-- Close beside the panel, as a submenu sits: 2 from its edge (the
-		-- row it opens from sits 5 inside it, its inset and border).
 		placement = { side = "right", align = "start", offset = 7 },
 		trigger = function(menu: Dropdown.Menu): Node
-			own = menu.open
-			table.insert(siblings, menu.open)
 			return ui.menu_item(Menu.look {
 				label = label,
 				bg = function()
 					return if menu.open:get() then "$hover" else "#00000000"
 				end,
-				-- A press opens it, as hovering does; one already open stays
-				-- open (a hover opened it just before), as a system menu's row.
-				on_click = function()
-					close_siblings()
-					if not menu.open:peek() then
-						menu.toggle()
-					end
-				end,
-				on_hover = function(inside: boolean)
-					if menu.on_hover then
-						menu.on_hover(inside)
-					end
-					if inside then
-						close_siblings()
-						if not menu.open:peek() then
-							menu.toggle()
-						end
-					end
-				end,
-				-- The choice's own tile (a project's hue or artwork), else its
-				-- icon: one or the other, following the choice.
-				ui.presence(function(): string
-					local c = current()
-					return if c.hue or c.src or c.emoji then "tile" else "icon"
-				end, function(kind: string): Node
-					if kind == "tile" then
-						return Tile {
-							label = function(): string?
-								return current().label
-							end,
-							hue = function(): string?
-								return current().hue
-							end,
-							src = function(): string?
-								return current().src
-							end,
-							emoji = function(): string?
-								return current().emoji
-							end,
-							-- (A project's choice: its tile `.project-icon`.)
-							project = function(): string?
-								return (current() :: any).project
-							end,
-							size = 18,
-						}
-					end
-					return glyph(function(): Icon.Name
-						return current().icon or "monitor"
-					end)
-				end),
+				on_mount = menu.on_mount,
+				on_click = menu.on_click,
+				on_hover = menu.on_hover,
+				on_pointer_move = menu.on_pointer_move,
+				choice_mark(current),
 				FadeText {
 					function()
 						return current().label
@@ -601,9 +436,6 @@ local function submenu(
 	}
 end
 
--- The project a chat works in (or none), and the projects offered.
--- `warn` and `disabled` (with `description` saying why): one out of reach
--- (a project no longer where it was).
 export type Project = {
 	value: string,
 	label: string,
@@ -613,14 +445,10 @@ export type Project = {
 	warn: boolean?,
 	disabled: boolean?,
 	description: string?,
-	-- A folder with no git: it can't make a worktree.
 	plain: boolean?,
 }
--- What working in no project is, among the projects.
 local NO_PROJECT = "none"
 
--- Whether the device chosen is Cloud (a device row marked `cloud`): a
--- machine of its own, so no checkout to choose.
 local function on_cloud(device: State<string?>?, devices: any): boolean
 	if not device or not devices then
 		return false
@@ -634,24 +462,22 @@ local function on_cloud(device: State<string?>?, devices: any): boolean
 	return false
 end
 
--- The head of where-it-works's panel: "Work in", then the device it runs
--- on, the project there and the checkout, each a row opening its choices
--- beside the panel (the project's with "New project" under them).
 local function work_in(
+	corridor: Menu.Corridor,
 	project: State<string?>?,
 	projects: ({ Project } | State<{ Project }> | () -> { Project })?,
 	on_new_project: (() -> ())?,
 	checkout: State<string?>?,
 	device: State<string?>?,
-	devices: ({ Device } | State<{ Device }> | () -> { Device })?
+	devices: ({ Device } | State<{ Device }> | () -> { Device })?,
+	reach: State<string?>?,
+	reach_default: (() -> string?)?
 ): Node
-	local siblings: { State<boolean> } = {}
 	local rows: { Node } = {
 		Menu.Heading { locale.t("ds.composer.work_in") },
 	}
 	if device and devices then
-		-- Following the devices as they come and go; with none, no row.
-		local function choices(): { Choice }
+		local choices_state = ui.computed(function(): { Choice }
 			local out: { Choice } = {}
 			for _, d in list_of(devices) :: { Device } do
 				local icon: Icon.Name = if d.cloud then "cloud" else "monitor"
@@ -666,17 +492,19 @@ local function work_in(
 				})
 			end
 			return out
+		end)
+		local function choices(): { Choice }
+			return choices_state:get()
 		end
 		table.insert(
 			rows,
 			ui.show(function(): boolean
-				return #choices() > 0
-			end, submenu(siblings, locale.t("ds.composer.device.label"), device, choices, 1, locale.s("ds.composer.device.search")))
+				return #(list_of(devices) :: { Device }) > 0
+			end, submenu(corridor, locale.t("ds.composer.device.label"), device, choices, 1, locale.s("ds.composer.device.search")))
 		)
 	end
 	if project and projects then
-		-- Following the projects as they come and go.
-		local function choices(): { Choice }
+		local choices_state = ui.computed(function(): { Choice }
 			local out: { Choice } = {}
 			for _, p in list_of(projects) :: { Project } do
 				local icon: Icon.Name? = if p.hue or p.src or p.emoji then nil else "folder"
@@ -693,13 +521,14 @@ local function work_in(
 				})
 			end
 			return out
+		end)
+		local function choices(): { Choice }
+			return choices_state:get()
 		end
-		-- Under the projects, together: working in none, and making one. (Not
-		-- none on Cloud: its machine clones a project's repository.)
 		local p = project
 		table.insert(
 			rows,
-			submenu(siblings, locale.t("ds.composer.project.label"), project, choices, 1, locale.s("ds.composer.project.search"), {
+			submenu(corridor, locale.t("ds.composer.project.label"), project, choices, 1, locale.s("ds.composer.project.search"), {
 				worded({
 					icon = "close",
 					on_click = function()
@@ -716,7 +545,6 @@ local function work_in(
 		)
 	end
 	if checkout then
-		-- Whether the project chosen is a folder with no git.
 		local function plain(): boolean
 			if not project or not projects then
 				return false
@@ -729,23 +557,73 @@ local function work_in(
 			end
 			return false
 		end
-		-- A checkout is a project's: with none, no row; nor in a folder with
-		-- no git, with only itself to work in; nor on Cloud, whose machine
-		-- checks the repository out on its own.
 		table.insert(
 			rows,
 			ui.show(function(): boolean
 				return (project == nil or project:get() ~= NO_PROJECT) and not plain() and not on_cloud(device, devices)
-			end, submenu(siblings, locale.t("ds.composer.checkout.label"), checkout, CHECKOUTS, 2))
+			end, submenu(corridor, locale.t("ds.composer.checkout.label"), checkout, CHECKOUTS, 2))
 		)
 	end
-	return ui.column { w_full = true, table.unpack(rows) }
+	if reach and reach_default then
+		table.insert(
+			rows,
+			ui.show(function(): boolean
+				return on_cloud(device, devices) and reach_default() ~= nil
+			end, submenu(corridor, locale.t("ds.composer.reach.label"), reach, REACHES, function(): number
+				return if reach_default() == "isolated" then 2 else 1
+			end))
+		)
+	end
+	return ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
 end
 
--- The ring, in a chip-high box of its own, washed under the pointer as the
--- chips beside it are. Given what the context holds, it opens the card
--- above (below, with the menus below) as the pointer rests on it or the
--- keys reach it.
+local function fixed_work_in(corridor: Menu.Corridor, fixed: () -> Fixed?, on_reach: ((reach: string) -> ())?): Node
+	local f_state = ui.computed(function(): Fixed
+		return fixed() or { worktree = false }
+	end)
+	local function f(): Fixed
+		return f_state:get()
+	end
+	local rows: { Node } = {
+		Menu.Heading { locale.t("ds.composer.work_in") },
+		ui.show(function(): boolean
+			return f().device ~= nil
+		end, fixed_row(locale.t("ds.composer.device.label"), function(): Choice
+			local it = f()
+			return { value = it.device or "", label = it.device or "", icon = if it.cloud then "cloud" else "monitor" }
+		end)),
+		fixed_row(locale.t("ds.composer.project.label"), function(): Choice
+			local it = f()
+			if it.project then
+				return { value = it.project, label = it.project, hue = it.hue, src = it.src, emoji = it.emoji }
+			end
+			return worded({ value = NO_PROJECT, icon = "folder" }, { label = "ds.composer.project.none" })
+		end),
+		ui.show(function(): boolean
+			local it = f()
+			return it.project ~= nil and not it.cloud
+		end, fixed_row(locale.t("ds.composer.checkout.label"), function(): Choice
+			return CHECKOUTS()[if f().worktree then 2 else 1]
+		end)),
+	}
+	if on_reach then
+		local reach = ui.use_state(nil :: string?)
+		ui.effect(function()
+			local now = f().reach
+			if reach:peek() ~= now then
+				reach:set(now)
+			end
+		end)
+		table.insert(
+			rows,
+			ui.show(function(): boolean
+				return f().cloud == true and f().reach ~= nil
+			end, submenu(corridor, locale.t("ds.composer.reach.label"), reach, REACHES, 1, nil, nil, nil, on_reach))
+		)
+	end
+	return ui.column { w_full = true, gap = "$zeron.list.gap", table.unpack(rows) }
+end
+
 local function ring(used: number | () -> number, usage: (() -> Usage?)?, side: () -> string): Node
 	local function fraction(): number
 		if usage then
@@ -772,31 +650,16 @@ local function ring(used: number | () -> number, usage: (() -> Usage?)?, side: (
 	if not usage then
 		return build(nil)
 	end
-	-- (A placement is read as it's built: one following the composer is
-	-- built again as it changes sides.)
 	return ui.presence(side, build)
 end
 
--- Where it works, as a line: where it runs (a worktree's glyph, Cloud's,
--- or a folder: a local checkout's, or no project's), the project's name ›
--- the branch. No project: the folder and "No project". The branch gives
--- way first as room runs short, to a sliver, then the name, to
--- PROJECT_MIN; folded, the glyph alone. Its ink is the chip's own (the
--- chevron a step quieter), so the chip's hover lifts all of it.
 type Place = {
-	-- The device it runs on, by name (nil: none to say).
 	device: (() -> string?)?,
-	-- The project (nil: none named), and whether it works in one at all.
 	project: () -> Project?,
 	in_project: () -> boolean,
 	branch: () -> string,
-	-- Where it runs off the branch: "worktree", "cloud", or nil (a local
-	-- checkout).
 	glyph: () -> Icon.Name?,
 	folded: () -> boolean,
-	-- Told the name's own width as it's laid out (the footer's fold reads it).
-	-- What the line takes of the name and the branch: their own widths, or 0
-	-- for one it doesn't show.
 	on_measures: ((name: number, branch: number, device: number) -> ())?,
 }
 local function place_line(p: Place): { Child }
@@ -810,8 +673,6 @@ local function place_line(p: Place): { Child }
 	local function unfolded(): boolean
 		return not p.folded()
 	end
-	-- The name's and the branch's own widths, measured unseen: each keeps
-	-- its least of itself, or all of a shorter one (never padded out).
 	local natural, branch_natural, device_natural = ui.ref(), ui.ref(), ui.ref()
 	local function device_name(): string
 		return if p.device then p.device() or "" else ""
@@ -835,14 +696,13 @@ local function place_line(p: Place): { Child }
 			end
 		end)
 	end
-	-- What leads: where it runs (a worktree's glyph, Cloud's, or a folder:
-	-- a local checkout's, or no project's).
 	local function lead(): string
 		return if p.in_project() then p.glyph() or "folder" else "folder"
 	end
 	return {
 		ui.text {
 			name,
+			literal = true,
 			ref = natural,
 			absolute = true,
 			left = 0,
@@ -853,6 +713,7 @@ local function place_line(p: Place): { Child }
 		},
 		ui.text {
 			p.branch,
+			literal = true,
 			ref = branch_natural,
 			absolute = true,
 			left = 0,
@@ -863,6 +724,7 @@ local function place_line(p: Place): { Child }
 		},
 		ui.text {
 			device_name,
+			literal = true,
 			ref = device_natural,
 			absolute = true,
 			left = 0,
@@ -872,7 +734,6 @@ local function place_line(p: Place): { Child }
 			aria_hidden = true,
 		},
 		ui.presence(lead, function(kind: string): Node
-			-- (Its kind named, for tests: "place-lead-worktree".)
 			return ui.div { class = `place-lead-{kind}`, Icon { name = kind :: Icon.Name, size = 12 } }
 		end, { shrink = 0, w = 12, h = 12, items = "center", justify = "center", id = "composer-place-lead" }),
 		ui.show(function(): boolean
@@ -918,8 +779,6 @@ local function place_line(p: Place): { Child }
 			return unfolded() and p.in_project()
 		end, ui.row {
 			shrink = 1000,
-			-- (Its chevron, its glyph and the branch's sliver: under that it
-			-- doesn't go, the name giving way instead.)
 			min_w = function(): number
 				return (if has_project() then 14 else 0) + branch_min()
 			end :: any,
@@ -930,7 +789,6 @@ local function place_line(p: Place): { Child }
 				shrink = 0,
 				color = "$text.disabled",
 				aria_hidden = true,
-				-- (A heavier stroke: at 10 pt the plain one read as a typed "›".)
 				Icon { name = "alt-arrow-right-bold", size = 10 },
 			}),
 			FadeText {
@@ -947,9 +805,6 @@ local function place_line(p: Place): { Child }
 	}
 end
 
--- The voice, while dictating with no levels to follow (the gallery, fixtures:
--- ds/voice_wave draws the microphone): bars across the track, each breathing on
--- its own, from the time alone (no script per frame). params[0]: the ink.
 local VOICE = ui.shader([[
 fn fill(input: FillInput) -> vec4<f32> {
  let ink = input.params[0];
@@ -969,13 +824,9 @@ fn fill(input: FillInput) -> vec4<f32> {
 }
 ]], { fps = 30 })
 
--- Composers' lightbox groups, each its own.
 local lightboxes = 0
 
 return ui.component(function(props: Props): Node
-	-- On the tray, the step under the pill and above the tray's foot (one
-	-- token: the footer's margins and the tray's height both read it), and
-	-- how far the tray tucks up behind the pill, its top hidden there.
 	local TRAY_GAP, TRAY_TUCK = "zeron.space.tight", 40
 	local function tray_gap(): number
 		local _ = ui.theme.current:get()
@@ -993,10 +844,6 @@ return ui.component(function(props: Props): Node
 	local field = if spoken then spoken.editor else ui.ref()
 	local pill = ui.ref()
 
-	-- What it is laid out from, as layout last measured it (0: not yet):
-	-- written as each node is laid out (`on_resize`), so what reads them
-	-- follows, and kept under `keep` so a composer made again starts from
-	-- them rather than from nothing.
 	local function kept<T>(key: string, initial: T): State<T>
 		return if props.keep then ui.state(`composer:{props.keep}:{key}`, initial) else ui.use_state(initial)
 	end
@@ -1006,19 +853,15 @@ return ui.component(function(props: Props): Node
 		keep = props.keep,
 		editor = field,
 		width = function(peek: boolean?): number
-			-- The surface's content box excludes its two hairlines. Both
-			-- expanded text insets come out of that, never the eased field.
 			return Layout.measurement(if peek then pill_w:peek() else pill_w:get()).width
 		end,
-		-- Past the cap a draft is measured no more: its size changes nothing
-		-- (Layout.estimate). The type's line height changed (tracked), it is
-		-- measured again.
-		estimate = function(text: string, line_height: number): Layout.Sample?
+		estimate = function(line_height: number): Layout.Sample?
 			local line = ui.theme.get("zeron.composer.line")
 			if type(line) == "number" and math.abs(line - line_height) > 0.01 then
 				return nil
 			end
-			return Layout.estimate(text, line_height)
+			local capped = Layout.capped_lines(line_height)
+			return Layout.estimate_lines(1 + #value:find("\n", { limit = capped - 1 }), line_height)
 		end,
 	}
 	local head_h_seen = kept("head_h", 0)
@@ -1031,7 +874,6 @@ return ui.component(function(props: Props): Node
 	local name_w = kept("name_w", 0)
 	local branch_w = kept("branch_w", 0)
 	local device_w = kept("device_w", 0)
-	-- (The line has said what it takes: until then, BRANCH_MIN.)
 	local place_known = kept("place_known", false)
 	local folded = kept("fold", { level = 0, access_at = {} } :: Folded)
 	local function measure(into: State<number>, axis: "w" | "h"): (size: Size, _el: Element) -> ()
@@ -1059,14 +901,11 @@ return ui.component(function(props: Props): Node
 	end
 
 	local function has_text(): boolean
-		return string.find(value:get(), "%S") ~= nil
+		return Draft.has_text(value)
 	end
 	local function disabled(): boolean
 		return read(props.disabled) == true
 	end
-	-- Auto is chosen on an agent without it ("Auto unavailable"): nothing is
-	-- sent until another mode or agent is picked (the engine would refuse
-	-- the run).
 	local function access_blocked(): boolean
 		return props.access ~= nil
 			and props.access_auto ~= nil
@@ -1099,7 +938,6 @@ return ui.component(function(props: Props): Node
 		end
 		return n
 	end
-	-- A question can go on once something is picked or typed.
 	local function can_answer(): boolean
 		return picked() > 0 or has_text()
 	end
@@ -1148,10 +986,10 @@ return ui.component(function(props: Props): Node
 		return running ~= nil and running:get() and not has_text() and not has_cargo() and not asking() and not dictating()
 	end
 
-	-- Mentions at the caret.
 	local m = mentions.use {
 		field = field,
 		value = value,
+		atoms = props.atoms,
 		sources = props.mentions or {},
 		enabled = props.mention_enabled,
 		empty = props.mention_empty,
@@ -1162,7 +1000,17 @@ return ui.component(function(props: Props): Node
 			return (pill_w:get() or 0) > 0
 		end,
 	}
-	-- Asked to: the keys, the caret at the end.
+	if props.atoms then
+		local atoms_state = props.atoms
+		ComposerAtoms.bind_editor(atoms_state, field)
+		ui.effect(function()
+			local _ = ui.theme.current:get()
+			local cur = ComposerAtoms.live(atoms_state)
+			if #cur > 0 then
+				atoms_state:set(ComposerAtoms.restyle(cur))
+			end
+		end)
+	end
 	if props.focus then
 		local focus = props.focus
 		ui.effect(function()
@@ -1178,20 +1026,16 @@ return ui.component(function(props: Props): Node
 		end)
 	end
 
-	-- Short of room: the caller's word, else the pill's width.
 	local narrow = props.narrow or function(): boolean
 		local w = pill_w:get()
 		return (if w > 0 then w else 1000) < NARROW
 	end
 
-	-- A pure calculation owns all target geometry. The effect commits the
-	-- explicit text-hysteresis state; rendering/computeds mutate no history.
 	local previous_text_expanded = ui.use_state(read(props.expanded) == true)
 	local function layout_input(): Layout.Input
 		local _ = ui.theme.current:get()
 		return {
 			width = pill_w:get(),
-			-- Retain the last complete sample while a request is stale.
 			sample = metrics.sample:get(),
 			trailing_width = trailing_seen:get(),
 			control_corner = control.nest("$zeron.composer.radius", Layout.BORDER),
@@ -1201,7 +1045,7 @@ return ui.component(function(props: Props): Node
 			cargo = has_cargo(),
 			asking = asking(),
 			dictating = dictating(),
-			multiline = string.find(value:get(), "\n") ~= nil,
+			multiline = Draft.multiline(value),
 		}
 	end
 	local target_geometry = ui.use_state(Layout.calculate(layout_input(), previous_text_expanded:peek()))
@@ -1209,13 +1053,16 @@ return ui.component(function(props: Props): Node
 		local next = Layout.calculate(layout_input(), previous_text_expanded:peek())
 		ui.batch(function()
 			previous_text_expanded:set(next.next_text_expanded)
-			-- Only a target laid out differently: a pane resized changes the
-			-- widths layout applies itself, and a new target at each of its
-			-- frames woke the motion, its frame and every binding of it.
 			if not Layout.same_target(target_geometry:peek(), next) then
 				target_geometry:set(next)
 			end
 		end)
+	end)
+	ui.effect(function()
+		local w = pill.width
+		if w ~= nil and math.abs(pill_w:peek() - w) >= 0.5 then
+			pill_w:set(w)
+		end
 	end)
 	local settlement = ui.computed(function()
 		local metrics_now = metrics.result:get()
@@ -1226,25 +1073,36 @@ return ui.component(function(props: Props): Node
 	end)
 	local transition = ComposerMotion.use(target_geometry, props.snap, settlement)
 	local frame_geometry = transition.frame
-	-- Width is applied by layout, not a view binding. Project the presented
-	-- snapshot once so width/measurement metadata alone cannot wake every
-	-- height, inset and control binding in each split composer.
+	local editor_height = ui.computed(function(): number
+		return ComposerMotion.editor_height(
+			frame_geometry:get(),
+			transition.destination:get(),
+			metrics.pending:get(),
+			pill_w:peek()
+		)
+	end)
+	local editor_width = ui.computed(function(): Length
+		local g = frame_geometry:get()
+		local dest = transition.destination:get()
+		local live = if math.abs(g.text.left - dest.text.left) > 0.01
+			or math.abs(g.text.right - dest.text.right) > 0.01
+			then pill_w:get()
+			else nil
+		return ComposerMotion.editor_width(g, dest, live) or "100%"
+	end)
 	local view_geometry = ui.computed(function(): ViewGeometry
 		local g = frame_geometry:get()
+		local clip_h = ComposerMotion.clip_height(g, transition.destination:get())
 		return { height = g.height, header_height = g.header_height,
-			text = { left = g.text.left, right = g.text.right, top = g.text.top, height = g.text.height },
+			text = { left = g.text.left, right = g.text.right, top = g.text.top, height = clip_h },
 			controls = g.controls, tray_inset = g.tray_inset }
 	end)
-	-- Every binding reads the same frame snapshot; none starts an animation.
 	local function presented(select: (ViewGeometry) -> number): () -> number
 		return function(): number
 			return select(view_geometry:get())
 		end
 	end
 
-	-- +, as a secondary button: a fill of its own, so it reads as a control
-	-- beside the draft (the microphone stays ghost). Dictating, it is the
-	-- way out.
 	local attach = ui.show(dictating, Button {
 		tone = "secondary",
 		shape = "pill",
@@ -1263,36 +1121,11 @@ return ui.component(function(props: Props): Node
 		on_click = props.on_attach,
 		Icon { name = "plus", size = 18 },
 	})
-	-- Up from the footer: the composer sits at the window's foot, so the
-	-- menu opens (and opens out, browsing) upward from a still bottom edge,
-	-- never flipping across the chip as it grows. With room below
-	-- (`menus_below`), down from it, its top edge still. (A placement is read
-	-- as the picker is built: one following the composer is built again as
-	-- it changes sides, its chip the same either way.)
 	local function side(): string
 		local below = props.menus_below
 		local on = if type(below) == "function" then below() else below == true
 		return if on then "bottom" else "top"
 	end
-	-- The footer folds a step at a time as it runs short of room, the
-	-- fullest that fits: 0, all of it; 1, the model without its effort; 2,
-	-- the access mode without "Plan" too; 3, the access mode's icon alone; 4,
-	-- where it works as its icon too; 5, the model's icon alone. Until 4 where
-	-- it works keeps the project's name and BRANCH_KEEP of the branch's
-	-- (`where_min`, fading past it).
-	--
-	-- Its measures: the footer's width, the right group's, and each chip's.
-	-- A chip's width at each of its folds is kept from when it was last at
-	-- that fold; a fold not yet measured is tried, and measured.
-	--
-	-- Kept (`folded`), so one made again (a reload) starts at the fold it
-	-- was at, its measures known, rather than unfolded until its chips are
-	-- measured again.
-	-- What where-it-works keeps before the access mode folds: the project's
-	-- name (to its most) and some of the branch (none without a project).
-	-- Folded to the access mode's icon (2), it may go further: the branch
-	-- to its sliver, the name to its least.
-	-- What a footer's fold makes of the chips on the left, and of the model.
 	local function left_fold(lv: number): number
 		return math.clamp(lv - 1, 0, 3)
 	end
@@ -1319,21 +1152,17 @@ return ui.component(function(props: Props): Node
 	for k, v in was.model_at or {} do
 		model_at[tonumber(k) :: number] = v
 	end
-	-- (What the model's chip says: another pick, its other folds measure again.)
 	local model_says: string? = nil
 	local level = was.level
-	-- Bumped a frame after trying a fold not yet measured: its chip may lay
-	-- out no wider or narrower (the access mode without "Plan" when plan
-	-- mode is off), so no measure changes to look again by.
 	local tried = ui.use_state(0)
-	-- (Asked by the fold, started by the effect after it: a timer made in a
-	-- computed lasts only until its next run.)
 	local retry = false
+	local burst_steps = 0
+	local burst_f = 0
+	local reset_pending = false
 	local fold = ui.computed(function(): number
 		tried:get()
 		local f, r, m = footer_w:get(), right_w:get(), model_w:get()
-		-- (Not laid out yet: as it was.)
-		if f <= 0 or r <= 0 or m <= 0 then
+		if f <= 0 or r <= 0 or m <= 0 or r < m - 0.5 then
 			return level
 		end
 		local a = if props.access then access_w:get() else 0
@@ -1349,16 +1178,12 @@ return ui.component(function(props: Props): Node
 			model_says = says
 		end
 		access_at[math.min(left_fold(level), 2)] = a
-		-- (Its widest: with no room at all it's squeezed under the icon's width.)
 		if left_fold(level) >= 3 then
 			where_icon = math.max(where_icon or 0, w)
 		end
 		model_at[model_fold(level)] = m
-		-- The footer's room: less its sides, what's on the right but the model,
-		-- and the gaps.
 		local chips = (if props.branch then 1 else 0) + (if props.access then 1 else 0)
-		local room = f - FOOTER_SIDES - FOOTER_GAP * math.max(chips, 1) - (r - m)
-		-- What fold `lv` takes; nil, not yet measured.
+		local room = f - FOOTER_SIDES - FOOTER_GAP * math.max(chips, 1) - math.max(0, r - m)
 		local function needs(lv: number): number?
 			local left = left_fold(lv)
 			local access_w = access_at[math.min(left, 2)]
@@ -1369,14 +1194,22 @@ return ui.component(function(props: Props): Node
 			end
 			return access_w + where_w + chip_w
 		end
-		-- Unfolding needs a little more than folding took, so a width at
-		-- the edge cannot flicker.
 		local next = 5
 		for lv = 0, 4 do
 			local need = needs(lv)
 			if need == nil or need + (if lv < level then 8 else 0) <= room then
 				next = lv
 				break
+			end
+		end
+		if math.abs(f - burst_f) > 1 then
+			burst_steps = 0
+			burst_f = f
+		end
+		if next ~= level then
+			burst_steps += 1
+			if burst_steps >= 4 and next < level then
+				next = level
 			end
 		end
 		if next ~= level and needs(next) == nil then
@@ -1387,11 +1220,56 @@ return ui.component(function(props: Props): Node
 	end)
 	ui.effect(function()
 		local now = fold:get()
+		if burst_steps > 0 and not reset_pending then
+			reset_pending = true
+			ui.after(0, function()
+				burst_steps = 0
+				reset_pending = false
+			end)
+		end
 		if retry then
 			retry = false
 			ui.after(16, function()
 				tried:set(tried:peek() + 1)
 			end)
+		end
+		local prev = folded:peek()
+		local same = prev.level == now and prev.where_icon == where_icon
+		if same then
+			for k, v in access_at do
+				if prev.access_at[tostring(k)] ~= v then
+					same = false
+					break
+				end
+			end
+		end
+		if same then
+			for k in prev.access_at do
+				if access_at[tonumber(k) :: number] == nil then
+					same = false
+					break
+				end
+			end
+		end
+		if same then
+			local pm = prev.model_at or {}
+			for k, v in model_at do
+				if pm[tostring(k)] ~= v then
+					same = false
+					break
+				end
+			end
+			if same then
+				for k in pm do
+					if model_at[tonumber(k) :: number] == nil then
+						same = false
+						break
+					end
+				end
+			end
+		end
+		if same then
+			return
 		end
 		local at: { [string]: number } = {}
 		for k, v in access_at do
@@ -1428,8 +1306,6 @@ return ui.component(function(props: Props): Node
 		}
 	end)
 
-	-- The access mode: its icon and name; with plan mode on, "Plan" after it
-	-- and the icon in the accent (all that tells of it, folded).
 	local access: Node? = nil
 	if props.access then
 		local plan = props.plan
@@ -1494,9 +1370,6 @@ return ui.component(function(props: Props): Node
 			Icon { name = "arrow-up", size = 14 },
 		}
 	end
-	-- Held by an unavailable Auto, it says why when rested on. (A tooltip is
-	-- set once, not followed, and a disabled button hears no pointer: the
-	-- held one is a button of its own under a box that carries the words.)
 	local send_button = ui.show(
 		access_blocked,
 		ui.div {
@@ -1521,9 +1394,6 @@ return ui.component(function(props: Props): Node
 		on_click = props.on_stop,
 		ui.div { w = 10, h = 10, rounded = ui.raw(3, "the stop glyph's corner"), bg = "$zeron.primary.text" },
 	}
-	-- A question's way through: Back (from the second page), then Submit
-	-- (or Next, with pages to come), dimmed until something is picked or
-	-- typed. An approval's: Deny, Always allow, Allow.
 	local function ask_controls(): Node
 		return ui.row {
 			gap = "$space.2",
@@ -1555,9 +1425,6 @@ return ui.component(function(props: Props): Node
 			ui.show(function()
 				return approval() ~= nil
 			end, ui.row {
-				-- What an agent may do is the person's to say: no plugin
-				-- reaches these.
-				hook = false,
 				gap = "$space.2",
 				items = "center",
 				Button { locale.t("ds.composer.deny"), size = "sm", tone = "ghost", on_click = props.on_deny },
@@ -1594,7 +1461,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- Dictation's clock: seconds since it began; warning in its last ten.
 	local voice_seconds = ui.use_state(0)
 	if props.dictating then
 		local since = 0
@@ -1619,17 +1485,10 @@ return ui.component(function(props: Props): Node
 		local s = voice_seconds:get()
 		return `{s // 60}:{string.format("%02d", s % 60)}`
 	end
-	-- The track, unrolling from the microphone over the controls (and, on
-	-- one line, the draft): the room it has is from the attach's right edge
-	-- to the microphone's left; it is revealed from the right.
-	-- The track is there only while dictating (its dot's pulse and its
-	-- voice would otherwise ask for frames forever, unseen): it comes in
-	-- from the microphone's side and leaves the same way.
 	local function voice_track(): Node
 		local track_w = ui.ref()
 		return ui.div {
 			absolute = true,
-			-- (Insets take points: the control, the sides, and a breath.)
 			left = presented(function(g) return g.controls.voice.left end),
 			right = presented(function(g) return g.controls.voice.right end),
 			bottom = presented(function(g) return g.controls.voice.bottom end),
@@ -1668,11 +1527,7 @@ return ui.component(function(props: Props): Node
 						h = 16,
 						min_w = 24,
 						bg_shader = VOICE,
-						-- (The engine steps its time: without it, it holds its first frame.)
 						shader_clock = true,
-						-- (Its ink as a colour, not a token: a clocked shader's parameters
-						-- drop theme tokens, zgx 4809bcce. Its presence's key holds the
-						-- theme, so the bar is made again as that changes.)
 						shader_params = { ui.theme.get("zeron.composer.voice.ink"), { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
 					},
 					ui.text {
@@ -1693,12 +1548,74 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- Files over the pill: its own sense of it, or the caller's.
 	local dropping = props.dropping or ui.use_state(false)
 
-	-- What sits over the draft: the agent's ask, or the cargo strip.
+	local cargo_lightbox = props.cargo ~= nil and not props.on_open_cargo
+	local cargo_strip: Node? = nil
+	if props.cargo then
+		local items = props.cargo :: State<{ cargo.Item }>
+		local group: string? = nil
+		local open_image: ((string) -> ())? = nil
+		if cargo_lightbox then
+			lightboxes += 1
+			local g = `composer{lightboxes}`
+			group = g
+			open_image = function(id: string)
+				local images: { Lightbox.Item } = {}
+				local at = nil
+				for _, c in items:peek() do
+					if (c.kind == "image" or c.kind == "appshot") and c.src and c.src ~= "" then
+						table.insert(images, { src = c.src, name = c.name, path = (c :: any).path, key = c.id })
+						if c.id == id then
+							at = #images
+						end
+					end
+				end
+				if at then
+					Lightbox.open(images, at, g)
+				end
+			end
+		end
+		cargo_strip = ui.show(
+			function(): boolean
+				return not asking()
+			end,
+			cargo.Strip {
+				items = items,
+				on_remove = props.on_remove_cargo,
+				on_retry = props.on_retry_cargo,
+				on_open = props.on_open_cargo or open_image,
+				drag_item = if props.atoms and props.cargo_chip
+					then function(item: cargo.Item): any?
+						local spec = (props.cargo_chip :: (cargo.Item) -> ComposerAtoms.ChipSpec?)(item)
+						if not spec then
+							return nil
+						end
+						return { kind = "cargo_chip", spec = spec }
+					end
+					else nil,
+				drag_preview = if props.atoms and props.cargo_chip
+					then function(payload: any): Node
+						return ComposerAtoms.chip_preview(if type(payload) == "table" and payload.spec then payload.spec.data else nil)
+					end
+					else nil,
+				source = if group
+					then function(item: cargo.Item): { [string]: any }?
+						local radius = ui.theme.get("zeron.composer.chip.radius")
+						return Lightbox.source(group, item.id, if type(radius) == "number" then radius else 0)
+					end
+					else nil,
+			}
+		)
+	end
+
 	local head: Node = ui.column {
-		on_resize = measure(head_h_seen, "h"),
+		on_resize = function(size: Size)
+			local v = if has_cargo() or asking() then size.h else 0
+			if math.abs(head_h_seen:peek() - v) >= 0.5 then
+				head_h_seen:set(v)
+			end
+		end,
 		absolute = true,
 		left = 0,
 		right = 0,
@@ -1707,12 +1624,9 @@ return ui.component(function(props: Props): Node
 		ui.presence(function(): string?
 			local q = question()
 			if q then
-				-- A new question (or its next page) is built afresh.
 				return `question:{q.text}:{q.page or 1}:{if q.multi then 1 else 0}`
 			elseif approval() then
 				return "approval"
-			elseif has_cargo() then
-				return "cargo"
 			end
 			return nil
 		end, function(key: string): Node
@@ -1728,52 +1642,14 @@ return ui.component(function(props: Props): Node
 						return (q.page or 1) <= 1 and not can_answer()
 					end,
 				}
-			elseif kind == "approval" then
-				return ask.Approval { approval = approval() :: ask.Approval }
 			end
-			-- An image chip opens its picture in the lightbox (unless the
-			-- caller opens chips itself), growing from the chip; ← → go
-			-- through the chips' pictures.
-			lightboxes += 1
-			local group = `composer{lightboxes}`
-			local items = props.cargo :: State<{ cargo.Item }>
-			local function open_image(id: string)
-				local images: { Lightbox.Item } = {}
-				local at = nil
-				for _, c in items:peek() do
-					if (c.kind == "image" or c.kind == "appshot") and c.src and c.src ~= "" then
-						table.insert(images, { src = c.src, name = c.name, path = (c :: any).path, key = c.id })
-						if c.id == id then
-							at = #images
-						end
-					end
-				end
-				if at then
-					Lightbox.open(images, at, group)
-				end
-			end
-			return ui.column {
-				w_full = true,
-				cargo.Strip {
-					items = items,
-					on_remove = props.on_remove_cargo,
-					on_retry = props.on_retry_cargo,
-					on_open = props.on_open_cargo or open_image,
-					source = function(item: cargo.Item): { [string]: any }?
-						if props.on_open_cargo then
-							return nil
-						end
-						local radius = ui.theme.get("zeron.composer.chip.radius")
-						return Lightbox.source(group, item.id, if type(radius) == "number" then radius else 0)
-					end,
-				},
-				Lightbox.Host(),
-			}
+			return ask.Approval { approval = approval() :: ask.Approval }
 		end, {
 			w_full = true,
 			enter = { opacity = { 0, 1 }, duration = 200, ease = "outCubic" },
 			exit = { opacity = 0, duration = 120 },
 		}),
+		cargo_strip,
 	}
 
 	local function placeholder(): string
@@ -1782,7 +1658,6 @@ return ui.component(function(props: Props): Node
 		elseif approval() then
 			return locale.s("ds.composer.placeholder.instead")
 		end
-		-- (A message follows the language: read here, as it's drawn.)
 		local own = props.placeholder :: any
 		if own == nil then
 			return locale.s("ds.composer.placeholder.default")
@@ -1790,15 +1665,72 @@ return ui.component(function(props: Props): Node
 		return if type(own) == "string" then own else own:get()
 	end
 
-	-- A press on the composer's blank room (the pill's padding, its controls'
-	-- rows between them, under the draft): the draft takes the keys, its
-	-- caret at its end.
 	local function to_draft()
 		local el = field:peek()
 		if el then
 			el:focus()
 			local n = #value:peek()
 			el:set_selection_bytes(n, n)
+		end
+	end
+
+	local hovered_atom: any = nil
+	local drag_restore_sel: { number }? = nil
+	local drop_restore_sel: { number }? = nil
+	local function accepts_chip_drop(payload: any): boolean
+		return props.atoms ~= nil
+			and type(payload) == "table"
+			and (payload.kind == "composer_atom" or payload.kind == "cargo_chip")
+	end
+	local function on_chip_drag_over(_payload: any, p: any)
+		local el = field:peek()
+		if not el then
+			return
+		end
+		if drop_restore_sel == nil then
+			local a, b = el:selection_bytes()
+			if a ~= nil and b ~= nil then
+				drop_restore_sel = { a, b }
+			end
+		end
+		local at = ui.editor.offset_at(el, p.x, p.y)
+		if at ~= nil then
+			local atoms_state = props.atoms
+			if atoms_state then
+				at = ComposerAtoms.snap_byte(value:peek(), atoms_state:peek(), at)
+			end
+			el:focus()
+			el:set_selection_bytes(at, at)
+		end
+	end
+	local function on_chip_drag_leave()
+		local sel = drop_restore_sel
+		drop_restore_sel = nil
+		local el = field:peek()
+		if sel and el then
+			el:set_selection_bytes(sel[1], sel[2])
+		end
+	end
+	local function on_chip_drop(payload: any, p: any)
+		drop_restore_sel = nil
+		drag_restore_sel = nil
+		local atoms_state = props.atoms
+		if not atoms_state or type(payload) ~= "table" then
+			return
+		end
+		local el = field:peek()
+		local at = if el and p then ui.editor.offset_at(el, p.x, p.y) else nil
+		if at == nil then
+			at = #value:peek()
+		end
+		if payload.kind == "composer_atom" and type(payload.id) == "string" then
+			ComposerAtoms.move_atom(el, value, atoms_state, payload.id, at)
+		elseif payload.kind == "cargo_chip" and type(payload.spec) == "table" then
+			local after = ComposerAtoms.insert_at(el, value, atoms_state, at, at, payload.spec, true)
+			if el then
+				el:focus()
+				el:set_selection_bytes(after, after)
+			end
 		end
 	end
 
@@ -1809,15 +1741,9 @@ return ui.component(function(props: Props): Node
 		w_full = true,
 		h = presented(function(g) return g.height end),
 		overflow = "hidden",
-		-- (Its glass, edge and shadow are the frame's, round it and the deck
-		-- over it: one surface. Its own corner only clips what's in it, and
-		-- its edge, clear, keeps the room the frame's takes, so everything in
-		-- it sits where it always has.)
 		rounded = "$zeron.composer.radius",
 		border = Layout.BORDER,
 		border_color = "#00000000",
-		-- (Neither `on_files` nor its overlay: files are what's around it to
-		-- take, the drop going on up to it.)
 		on_file_hover = if props.on_files or props.drop_overlay ~= false
 			then function(inside: boolean)
 				dropping:set(inside)
@@ -1831,10 +1757,10 @@ return ui.component(function(props: Props): Node
 				end
 			end
 			else nil,
-		-- A press anywhere but a control goes to the draft (its caret at
-		-- its end). (Under the pill's controls and draft, which take their
-		-- own; `focus_on_press = false`, so zgx doesn't move focus off it
-		-- to what's under the press after.)
+		drop_when = if props.atoms then accepts_chip_drop else nil,
+		on_drag_over = if props.atoms then on_chip_drag_over else nil,
+		on_drag_leave = if props.atoms then on_chip_drag_leave else nil,
+		on_drop = if props.atoms then on_chip_drop else nil,
 		ui.div {
 			absolute = true,
 			left = 0,
@@ -1845,30 +1771,95 @@ return ui.component(function(props: Props): Node
 			focus_on_press = false,
 			on_press = to_draft,
 		},
-		-- Measure the natural header inside a separate presented clip. The
-		-- clip's animated height must never feed the header measurement.
 		ui.div {
 			absolute = true, left = 0, right = 0, top = 0,
 			h = presented(function(g) return g.header_height end),
 			overflow = "hidden",
 			head,
 		},
-		-- The draft.
 		ui.div {
 			absolute = true,
 			left = presented(function(g) return g.text.left end),
 			right = presented(function(g) return g.text.right end),
 			top = presented(function(g) return g.text.top end),
 			h = presented(function(g) return g.text.height end),
+			overflow = "hidden",
 			ui.textarea(EditorMenu.on({
 				ref = field,
 				value = value,
+				atoms = props.atoms,
+				atom_style = if props.atoms
+					then { bg = "$zeron.chip.bg", color = "$text.primary", padding = { 2, 7, 2.4 }, radius = 5 }
+					else nil,
+				on_atom_hover = if props.atoms
+					then function(atom: any)
+						hovered_atom = atom
+					end
+					else nil,
+				on_atom_press = if props.atoms
+					then function(atom: any)
+						if atom then
+							hovered_atom = atom
+						end
+						return true
+					end
+					else nil,
+				on_drag = if props.atoms
+					then function()
+						if not hovered_atom then
+							return nil
+						end
+						local el = field:peek()
+						if el then
+							local a, b = el:selection_bytes()
+							if a ~= nil and b ~= nil then
+								drag_restore_sel = { a, b }
+							end
+						end
+						return {
+							kind = "composer_atom",
+							id = hovered_atom.id,
+							data = hovered_atom.data,
+							style = hovered_atom.style,
+						}
+					end
+					else nil,
+				drag_preview = if props.atoms
+					then function(payload: any): Node
+						return ComposerAtoms.chip_preview(if type(payload) == "table" then payload.data else nil)
+					end
+					else nil,
+				drag_preview_anchor = if props.atoms then { 0.5, 0.5 } else nil,
+				drag_preview_offset = if props.atoms then { 0, -4 } else nil,
+				on_drag_end = if props.atoms
+					then function(_payload: any, accepted: boolean?)
+						local sel = drag_restore_sel
+						drag_restore_sel = nil
+						if not accepted and sel then
+							local el = field:peek()
+							if el then
+								el:set_selection_bytes(sel[1], sel[2])
+							end
+						end
+					end
+					else nil,
+				drop_when = if props.atoms then accepts_chip_drop else nil,
+				on_drag_over = if props.atoms then on_chip_drag_over else nil,
+				on_drag_leave = if props.atoms then on_chip_drag_leave else nil,
+				on_drop = if props.atoms then on_chip_drop else nil,
 				label = locale.t("ds.composer.message"),
 				placeholder = placeholder,
 				placeholder_color = "$text.tertiary",
 				read_only = disabled,
-				w_full = true,
-				h_full = true,
+				absolute = true,
+				left = 0,
+				top = 0,
+				w = function(): Length
+					return editor_width:get()
+				end,
+				h = function(): number
+					return editor_height:get()
+				end,
 				px = 0,
 				py = 0,
 				border = 0,
@@ -1879,12 +1870,8 @@ return ui.component(function(props: Props): Node
 				text_size = "$zeron.composer.text",
 				line_height = "$zeron.composer.line",
 				color = "$text.primary",
-				-- The caret: the accent, two points wide, as Zeron's.
 				caret_color = "$zeron.composer.caret",
 				caret_width = ui.theme.get("zeron.composer.caret_width"),
-				-- Markdown as it is typed: its markers greyed, bold, italic
-				-- and struck text in their faces, code washed; and a wash
-				-- behind each file, command or skill mentioned.
 				highlight = mentions.highlight,
 				active_descendant = m.descendant,
 				on_caret = if spoken
@@ -1908,7 +1895,6 @@ return ui.component(function(props: Props): Node
 				end,
 				on_key_up = if spoken then spoken.on_key_up else nil,
 				on_paste = function(e)
-					-- (Files first: a copied file puts its name in `text` too.)
 					if e.files and #e.files > 0 and props.on_files then
 						props.on_files(e.files)
 						return true
@@ -1921,11 +1907,10 @@ return ui.component(function(props: Props): Node
 					end
 					return false
 				end,
-				-- Enter sends; Shift+Enter breaks the line, continuing a
-				-- list (or undoing an empty item). The mentions' keys come
-				-- first, then a question's (1 to 9 pick, Escape goes back
-				-- or closes), then ⌘Enter sending the newest queued row.
 				on_key = function(e)
+					if spoken and spoken.on_key and spoken.on_key(e) then
+						return true
+					end
 					if dictating() and e.key == "Escape" then
 						if props.on_cancel_dictation then
 							props.on_cancel_dictation()
@@ -1954,10 +1939,6 @@ return ui.component(function(props: Props): Node
 							return true
 						end
 					end
-					-- A bare Escape: the caller's first (stopping the agent, where
-					-- settings say Escape does); else the keyboard goes back to
-					-- the window, whose bare letters (the panel's B, F, T…, I
-					-- to come back) work again, as vim's normal mode.
 					if e.key == "Escape" and not e.shift and not e.cmd and not e.alt then
 						if props.on_escape and props.on_escape() then
 							return true
@@ -1969,7 +1950,6 @@ return ui.component(function(props: Props): Node
 						end
 						return false
 					end
-					-- (⌘↩ under "mod_enter"; plain ↩ there breaks the line.)
 					local enter_breaks = props.send_with ~= nil and props.send_with() == "mod_enter" and not e.cmd
 					if e.key == "Enter" and not e.shift and not enter_breaks then
 						if e.cmd and not has_text() and not has_cargo() and props.queue and props.on_queue_send then
@@ -2005,7 +1985,6 @@ return ui.component(function(props: Props): Node
 				end,
 			}, { takes_paste = props.on_paste_image ~= nil or props.on_files ~= nil })),
 		},
-		-- The controls, on the pill's foot.
 		ui.div {
 			absolute = true,
 			left = presented(function(g) return g.controls.leading.left end),
@@ -2019,7 +1998,6 @@ return ui.component(function(props: Props): Node
 			on_resize = measure(trailing_seen, "w"),
 			absolute = true,
 			right = presented(function(g) return g.controls.trailing.right end),
-			-- (Its row is 32: the control centred in it.)
 			bottom = presented(function(g) return g.controls.trailing.bottom end),
 			h = presented(function(g) return g.controls.trailing.height end),
 			items = "center",
@@ -2037,10 +2015,6 @@ return ui.component(function(props: Props): Node
 				end, send_button),
 			}),
 		},
-		-- Files over it: the pill says what a drop does, over everything, as
-		-- Zeron's drop overlay does (shell.rs `attachment_drop_overlay`): the
-		-- scrim, the words in the text's ink, there while files are over it.
-		-- (Not when the caller covers more than the pill with its own.)
 		if props.drop_overlay ~= false
 			then DropOverlay {
 				shown = function(): boolean
@@ -2051,41 +2025,40 @@ return ui.component(function(props: Props): Node
 	}
 
 	local footer: Node? = nil
-	-- (Whether the footer sits on its tray: set as it's made, read by the
-	-- tray behind the pill.)
 	local footer_on_tray: (() -> boolean)? = nil
 	do
 		local left: { Child } = {}
 		local over_art = props.over_art
-		-- Over art, the footer sits on a tray (the pill's glass under it).
 		local function on_tray(): boolean
 			return over_art ~= nil and over_art()
 		end
 		footer_on_tray = on_tray
-		-- The access mode first, then where it works.
 		if access then
-			-- (Out of plugins' reach: it says what the agent may do unasked.)
-			table.insert(left, ui.div { on_resize = measure(access_w, "w"), shrink = 0, hook = false, access })
+			table.insert(left, ui.div { on_resize = measure(access_w, "w"), shrink = 0, access })
 		end
 		if props.branch then
 			local checkout = props.checkout
-			-- Built for each chip it heads (a node lives in one place).
+			local picker_corridor = if checkout or props.device or props.project then Menu.corridor() else nil
 			local function head_node(): Node?
-				return if checkout or props.device or props.project
-					then work_in(props.project, props.projects :: any, props.on_new_project, checkout, props.device, props.devices :: any)
+				return if picker_corridor
+					then work_in(
+						picker_corridor,
+						props.project,
+						props.projects :: any,
+						props.on_new_project,
+						checkout,
+						props.device,
+						props.devices :: any,
+						props.reach,
+						props.reach_default
+					)
 					else nil
 			end
-			-- In a project, its refs: the branch chip, its search and its
-			-- branches. With none, no refs to pick: the chip says so (a folder,
-			-- "No project"), and opens on where to work alone. One dropdown
-			-- either way, so its panel stays open as the project changes.
 			local project = props.project
 			local function in_project(): boolean
 				return project == nil or project:get() ~= NO_PROJECT
 			end
-			-- The project chosen, as the projects list it (nil: none, or
-			-- none named: a caller with no projects).
-			local function chosen_project(): Project?
+			local chosen_project_state = ui.computed(function(): Project?
 				if not project or not props.projects or not in_project() then
 					return nil
 				end
@@ -2096,11 +2069,12 @@ return ui.component(function(props: Props): Node
 					end
 				end
 				return nil
+			end)
+			local function chosen_project(): Project?
+				return chosen_project_state:get()
 			end
-			-- The branch's name as its row has it, else as it is (its list
-			-- still coming), else "No ref".
 			local branch_state = props.branch :: State<string?>
-			local function branch_name(): string
+			local branch_name_state = ui.computed(function(): string
 				local v = branch_state:get()
 				for _, item in list_of(props.branches) :: { Dropdown.Item } do
 					if item.value == v then
@@ -2108,9 +2082,10 @@ return ui.component(function(props: Props): Node
 					end
 				end
 				return v or locale.s("ds.composer.branch.no_ref")
+			end)
+			local function branch_name(): string
+				return branch_name_state:get()
 			end
-			-- Where it runs off the branch: Cloud's machine, a worktree, or
-			-- (nil) the project's own checkout.
 			local function runs_in(): Icon.Name?
 				if on_cloud(props.device, props.devices) then
 					return "cloud"
@@ -2124,8 +2099,7 @@ return ui.component(function(props: Props): Node
 			local function folded(): boolean
 				return left_fold(fold:get()) >= 3
 			end
-			-- The device chosen, by name, leading the chip.
-			local function chosen_device(): string?
+			local chosen_device_state = ui.computed(function(): string?
 				if not props.device or not props.devices then
 					return nil
 				end
@@ -2136,91 +2110,107 @@ return ui.component(function(props: Props): Node
 					end
 				end
 				return nil
+			end)
+			local function chosen_device(): string?
+				return chosen_device_state:get()
 			end
-			local picker = Dropdown {
-				value = props.branch,
-				label = locale.t("ds.composer.branch.label") :: any,
-				-- (A string: Dropdown names its field by it only so.)
-				search = locale.s("ds.composer.branch.search"),
-				items = (props.branches or {}) :: any,
-				empty = props.branches_empty,
-				list_when = in_project,
-				width = 280,
-				head = head_node(),
-				-- The chip: [tile] project › [glyph] branch, washed under the
-				-- pointer and while its panel is open, as a chip is.
-				trigger = function(menu: Dropdown.Menu): Node
-					return ui.button {
-						label = locale.t("ds.composer.branch.label"),
-						h = CHIP_H,
-						px = "$zeron.space.tight",
-						gap = "$zeron.space.tight",
-						items = "center",
-						min_w = 0,
-						rounded = CHIP_RADIUS,
-						text_size = "$font.size.sm",
-						weight = "$font.weight.medium",
-						bg = function(): string
-							return if menu.open:get() then "$hover" else "#00000000"
-						end,
-						color = "$text.tertiary",
-						hover = { bg = "$hover", color = "$text.secondary" },
-						active = { bg = "$pressed", color = "$text.secondary" },
-						on_click = menu.toggle,
-						table.unpack(place_line {
-							device = chosen_device,
-							project = chosen_project,
-							in_project = in_project,
-							branch = branch_name,
-							glyph = runs_in,
-							folded = folded,
-							on_measures = place_measures,
-						}),
-					}
-				end,
-			}
-			-- An existing chat's: where it works, said, opening nothing.
-			local fixed = props.branch_fixed
-			local static: Node? = if fixed
-				then ui.row {
+			local function chip(menu: Dropdown.Menu, label: Message | () -> string, place: Place): Node
+				return ui.button {
+					label = label :: any,
 					h = CHIP_H,
 					px = "$zeron.space.tight",
 					gap = "$zeron.space.tight",
 					items = "center",
 					min_w = 0,
+					rounded = CHIP_RADIUS,
 					text_size = "$font.size.sm",
 					weight = "$font.weight.medium",
-					color = "$text.tertiary",
-					label = function(): string
-						local f = fixed()
-						return locale.s("ds.composer.branch.fixed", { name = if f and f.name then f.name else "" })
+					bg = function(): string
+						return if menu.open:get() then "$hover" else "#00000000"
 					end,
-					table.unpack(place_line {
-						device = function(): string?
-							local f = fixed()
-							return if f then f.device else nil
-						end,
-						project = function(): Project?
-							local f = fixed()
-							if f and f.project then
-								return { value = f.project, label = f.project, hue = f.hue, src = f.src, emoji = f.emoji }
-							end
-							return nil
-						end,
-						in_project = function(): boolean
-							return true
-						end,
-						branch = function(): string
-							local f = fixed()
-							return if f and f.name then f.name else locale.s("ds.composer.branch.no_ref")
-						end,
-						glyph = function(): Icon.Name?
-							local f = fixed()
-							return if f and f.worktree then "worktree" else nil
-						end,
+					color = "$text.tertiary",
+					hover = { bg = "$hover", color = "$text.secondary" },
+					active = { bg = "$pressed", color = "$text.secondary" },
+					on_click = menu.toggle,
+					table.unpack(place_line(place)),
+				}
+			end
+			local picker = Dropdown {
+				value = props.branch,
+				label = locale.t("ds.composer.branch.label") :: any,
+				search = locale.s("ds.composer.branch.search"),
+				items = (props.branches or {}) :: any,
+				empty = props.branches_empty,
+				list_when = in_project,
+				width = 280,
+				corridor = picker_corridor,
+				head = head_node(),
+				trigger = function(menu: Dropdown.Menu): Node
+					return chip(menu, locale.t("ds.composer.branch.label"), {
+						device = chosen_device,
+						project = chosen_project,
+						in_project = in_project,
+						branch = branch_name,
+						glyph = runs_in,
 						folded = folded,
 						on_measures = place_measures,
-					}),
+					})
+				end,
+			}
+			local fixed_raw = props.branch_fixed
+			local fixed_state = if fixed_raw then ui.computed(fixed_raw) else nil
+			local fixed: (() -> Fixed?)? = if fixed_state
+				then function(): Fixed?
+					return fixed_state:get()
+				end
+				else nil
+			local static_corridor = if fixed then Menu.corridor() else nil
+			local static: Node? = if fixed and static_corridor
+				then Dropdown {
+					value = ui.use_state(nil :: string?),
+					label = locale.t("ds.composer.branch.label") :: any,
+					items = {},
+					search = false,
+					list_when = function(): boolean
+						return false
+					end,
+					width = 280,
+					corridor = static_corridor,
+					head = fixed_work_in(static_corridor, fixed, props.on_reach),
+					trigger = function(menu: Dropdown.Menu): Node
+						return chip(menu, function(): string
+							local f = fixed()
+							return locale.s("ds.composer.branch.fixed", { name = if f and f.name then f.name else "" })
+						end, {
+							device = function(): string?
+								local f = fixed()
+								return if f then f.device else nil
+							end,
+							project = function(): Project?
+								local f = fixed()
+								if f and f.project then
+									return { value = f.project, label = f.project, hue = f.hue, src = f.src, emoji = f.emoji }
+								end
+								return nil
+							end,
+							in_project = function(): boolean
+								return true
+							end,
+							branch = function(): string
+								local f = fixed()
+								return if f and f.name then f.name else locale.s("ds.composer.branch.no_ref")
+							end,
+							glyph = function(): Icon.Name?
+								local f = fixed()
+								if f and f.cloud then
+									return "cloud"
+								end
+								return if f and f.worktree then "worktree" else nil
+							end,
+							folded = folded,
+							on_measures = place_measures,
+						})
+					end,
 				}
 				else nil
 			table.insert(
@@ -2241,10 +2231,6 @@ return ui.component(function(props: Props): Node
 			on_resize = measure(footer_w, "w"),
 			relative = true,
 			h = 24,
-			-- On the tray: a tight step under the pill and above the tray's
-			-- foot (the pill's full control inset read too airy there), and
-			-- the pill's controls' inset from its sides, lined up with + and
-			-- Send.
 			mt = function(): any
 				return if on_tray() then `${TRAY_GAP}` else "$space.2"
 			end :: any,
@@ -2256,8 +2242,6 @@ return ui.component(function(props: Props): Node
 			end :: any,
 			items = "center",
 			gap = "$space.1",
-			-- Its blank room, between and beside its controls: the draft's,
-			-- as the pill's is.
 			ui.div {
 				absolute = true,
 				left = 0,
@@ -2267,12 +2251,8 @@ return ui.component(function(props: Props): Node
 				focus_on_press = false,
 				on_press = to_draft,
 			},
-			-- Clipped: past every fold, it gives way under the right group
-			-- rather than running beneath it.
 			ui.row {
 				hook = "chat.composer.toolbar.start",
-				-- (Its blank room passes the press on, to the draft's;
-				-- its controls take their own.)
 				pointer_events = "none",
 				gap = "$space.1",
 				items = "center",
@@ -2299,13 +2279,8 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- The trays, behind the pill.
 	local trays: Node? = nil
-	-- (Folded, what waits is a pill floating over the conversation.)
 	local tray_pill: Node? = nil
-	-- The notice (not connected, a send that failed, a draft restored) is
-	-- an alert of the deck's, first, in its tone; it goes only as what it
-	-- says is over, unless it says it may be let go.
 	local NOTICE = "\0notice"
 	local alerts: any = props.alerts
 	if props.notice then
@@ -2337,6 +2312,7 @@ return ui.component(function(props: Props): Node
 		trays, tray_pill = dock.parts {
 			queue = props.queue,
 			can_steer = props.can_steer,
+			turn_running = props.turn_running,
 			on_queue_send = props.on_queue_send,
 			on_queue_edit = props.on_queue_edit,
 			on_queue_remove = props.on_queue_remove,
@@ -2352,6 +2328,7 @@ return ui.component(function(props: Props): Node
 			on_stop_task = props.on_stop_task,
 			on_stop_all = props.on_stop_all,
 			on_open_task = props.on_open_task,
+			on_answer_task = props.on_answer_task,
 			open = props.tray,
 			narrow = narrow,
 			aside = props.aside,
@@ -2378,8 +2355,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- The pill (the mentions' popover anchored on it: its panel opens at
-	-- the caret inside), its trays behind, the footer under.
 	local footer_size, deck_size, outer_size = ui.ref(), ui.ref(), ui.ref()
 	local body = ui.column {
 		w_full = true,
@@ -2387,13 +2362,6 @@ return ui.component(function(props: Props): Node
 		opacity = function(): number
 			return if disabled() then (ui.theme.get("zeron.disabled") :: number?) or 0.4 else 1
 		end,
-		-- The tray (over a wallpaper): the pill's glass continued under the
-		-- footer, tucked behind the pill (its top hidden under it, its sides
-		-- the pill's), so the chips sit on the composer's surface rather than
-		-- on the art. They sit as far in from its sides as the pill's own
-		-- controls sit in it, a tight step (TRAY_GAP) below the
-		-- pill and above its foot; its height is theirs (tray_h), its corner
-		-- the trays'.
 		ui.presence(function(): string?
 			return if footer_on_tray and footer_on_tray() then "tray" else nil
 		end, function(): Node
@@ -2405,10 +2373,6 @@ return ui.component(function(props: Props): Node
 				bottom = 0,
 				h = tray_h,
 				pointer_events = "none",
-				-- Its corner at its foot only, its top square, and no edge of
-				-- its own anywhere: it is the pill's glass continued (the pill
-				-- keeps its edge). A rounded top, or a hairline, showed a second
-				-- curve against the pill's own.
 				rounded = "$zeron.composer.tray.radius",
 				rounded_tl = 0,
 				rounded_tr = 0,
@@ -2429,16 +2393,10 @@ return ui.component(function(props: Props): Node
 			enter = { opacity = { 0, 1 }, duration = 220, ease = "out(3)" },
 			exit = { opacity = 0, duration = 160 },
 		}),
-		-- The frame: the pill's glass, edge and shadow, round the deck (what
-		-- waits on the agent, the composer's own top) and the pill, so the two
-		-- read as one surface growing upward.
 		ui.column {
 			w_full = true,
 			shrink = 0,
 			relative = true,
-			-- (The glass is a layer behind what's in it, not this column's own:
-			-- a backdrop blur on the column took in its children too, blurring
-			-- the draft and its controls.)
 			ui.div {
 				absolute = true,
 				left = 0,
@@ -2463,9 +2421,6 @@ return ui.component(function(props: Props): Node
 			ui.popover(m.popover(surface)),
 		},
 		ui.column { ref = footer_size, w_full = true, shrink = 0, footer },
-		-- Folded, what waits on the agent: a pill floating just over the
-		-- composer's middle, out of the layout (the conversation shows under
-		-- it, as under "Scroll to end", which it moves aside for).
 		if tray_pill
 			then ui.row {
 				absolute = true,
@@ -2482,12 +2437,9 @@ return ui.component(function(props: Props): Node
 
 	if props.on_sizes then
 		local on_sizes = props.on_sizes
-		-- Each its own computed, so what changes and leaves it the same (the
-		-- pill's width, a keystroke, a new metrics revision) wakes nothing.
 		local rest = ui.computed(function(): number
 			local _ = ui.theme.current:get()
 			return Layout.calculate({
-				-- (Its height is the same at any width: it is never measured.)
 				width = pill_w:peek(), sample = nil, trailing_width = trailing_seen:get(),
 				control_corner = control.nest("$zeron.composer.radius", Layout.BORDER),
 				header_height = 0, header_gap = 0, expanded = read(props.expanded) == true,
@@ -2526,5 +2478,6 @@ return ui.component(function(props: Props): Node
 		w_full = true,
 		gap = 0,
 		body,
+		if cargo_lightbox then Lightbox.Host() else nil,
 	}
 end)

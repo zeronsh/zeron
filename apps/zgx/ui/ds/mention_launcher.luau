@@ -1,12 +1,3 @@
--- The `@` list as a launcher (ds/composer_mentions draws it for a trigger
--- given sections): what's typed on top with how many match; the scopes
--- under it (All, then each section), Tab and Shift+Tab switching tab;
--- the rows in their sections, each under a small heading in All: one line
--- each, a menu row's, its icon in a small tile, its name (the part typed
--- in bold), where it is at its end in the muted ink (a file's folder, a
--- chat's project, what an attachment is), and ↵ on the lit one; a legend
--- of the keys at its foot. The menus' glass panel, their row and type.
-
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local Menu = require("@self/menu")
@@ -16,19 +7,41 @@ local locale = require("@self/locale")
 
 local M = {}
 
--- How many rows show before it scrolls, how long a row's place may be
--- before it's cut from its start. Its geometry is the theme's
--- (`zeron.menu.launcher`, ds/tokens): its width, its least, a tab's height, the
--- time's column and the ↵ key's slot, the same on every row (what's at a
--- row's end lines up down the list, and lighting a row moves nothing).
 local ROWS, PLACE = 8, 34
+local EMPTY_LIST: { any } = {}
+local EMPTY_MAP: { [string]: number } = {}
+
+local function utf8_floor(s: string, k: number): number
+	local len = #s
+	if k <= 0 then
+		return 0
+	end
+	if k >= len then
+		return len
+	end
+	while k > 0 and bit32.band(string.byte(s, k + 1), 0xC0) == 0x80 do
+		k -= 1
+	end
+	return k
+end
+
+local function utf8_ceil(s: string, k: number): number
+	local len = #s
+	if k <= 0 then
+		return 0
+	end
+	if k >= len then
+		return len
+	end
+	while k < len and bit32.band(string.byte(s, k + 1), 0xC0) == 0x80 do
+		k += 1
+	end
+	return k
+end
 local function row_h(): number
 	return (ui.theme.get("zeron.menu.row") :: number?) or 28
 end
 
--- The panel's width in this window: its own, narrowing with a small window
--- to its least (a margin of the page's gutter each side). A host that
--- feeds no window size (a headless test) gets its own.
 function M.width(): number
 	local own = (ui.theme.get("zeron.menu.launcher.width") :: number?) or 440
 	local least = (ui.theme.get("zeron.menu.launcher.min_width") :: number?) or 320
@@ -48,8 +61,6 @@ end
 export type Section = { id: string, label: any }
 export type Entry = { item: any, i: number }
 
--- The list's lines: the rows, and in All (`all`) a heading over each
--- section's, by its id (a message can't be held in a state).
 local function arrange(items: { any }, all: boolean): { any }
 	local out = {}
 	local last: string? = nil
@@ -62,7 +73,6 @@ local function arrange(items: { any }, all: boolean): { any }
 	end
 	return out
 end
--- Their shapes, as ds/menu's `list_height` takes them.
 local function shape(entries: { any }): { string }
 	local lines = {}
 	for _, entry in entries do
@@ -71,9 +81,10 @@ local function shape(entries: { any }): { string }
 	return lines
 end
 
--- Brings row `i` of `items` into the list's view (its `offset`), as the
--- keys light it (ds/menu `reveal`).
 function M.reveal(offset: State<number>, items: { any }, all: boolean, i: number)
+	if type(items) ~= "table" then
+		return
+	end
 	local entries = arrange(items, all)
 	for n, entry in entries do
 		if entry.i == i then
@@ -84,52 +95,51 @@ function M.reveal(offset: State<number>, items: { any }, all: boolean, i: number
 end
 
 export type Props = {
-	-- The token at the caret (its trigger and query).
 	token: any,
-	-- The rows in their order (a section's together, sections in order).
 	shown: any,
 	active: State<number>,
-	-- Where its list is scrolled (`M.reveal` keeps the lit row in it).
 	offset: State<number>?,
-	-- "all", or a section's id.
 	scope: State<string>,
 	sections: { Section },
-	-- How many match, by scope ("all" too).
 	counts: () -> { [string]: number },
 	loading: () -> boolean,
-	-- What an empty scope says.
 	empty: (scope: string, query: string) -> string,
 	choose: (item: any) -> (),
 }
 
--- `label`'s text from `from` to `to` as spans, the part in `s`..`e` (what
--- matched) in bold.
 local function spans(label: string, from: number, to: number, s: number?, e: number?): { Node }
 	local out: { Node } = {}
+	local b_from = utf8_floor(label, from - 1)
+	local b_to = utf8_ceil(label, to)
+	if b_from >= b_to then
+		return out
+	end
 	local function add(a: number, b: number, bold: boolean)
-		if a > b then
+		if a >= b then
 			return
 		end
 		table.insert(out, ui.span {
-			string.sub(label, a, b),
+			string.sub(label, a + 1, b),
 			literal = true,
-			-- (A theme token, which a span takes: zgx's definitions allow a
-			-- span's weight numbers only.)
 			weight = if bold then "$font.weight.semibold" :: any else nil,
 		})
 	end
 	if not s or not e or e < from or s > to then
-		add(from, to, false)
+		add(b_from, b_to, false)
 		return out
 	end
-	add(from, math.max(from, s) - 1, false)
-	add(math.max(from, s), math.min(to, e), true)
-	add(math.min(to, e) + 1, to, false)
+	local ms = math.max(b_from, utf8_floor(label, s - 1))
+	local me = math.min(b_to, utf8_ceil(label, e))
+	if ms >= me then
+		add(b_from, b_to, false)
+		return out
+	end
+	add(b_from, ms, false)
+	add(ms, me, true)
+	add(me, b_to, false)
 	return out
 end
 
--- A name's extension (`.png`), kept whole as the rest of a long name is cut:
--- a file's or an attachment's, not a chat's title.
 local function extension(label: string): number?
 	local at = string.match(label, "^.+()%.[%w_%-]+$")
 	if at and #label - at < 12 then
@@ -138,16 +148,14 @@ local function extension(label: string): number?
 	return nil
 end
 
--- `label` with the part that matches `query` in bold (its first match,
--- whatever its case). Too long, it's cut with an ellipsis, a file's before
--- its extension (`Screenshot 2026-…png`), never clipped.
 local function title(label: string, query: string, keep_ext: boolean): Node
+	local text = if type(label) == "string" then label else ""
 	local s, e = nil, nil
 	if query ~= "" then
-		s, e = string.find(string.lower(label), string.lower(query), 1, true)
+		s, e = string.find(string.lower(text), string.lower(query), 1, true)
 	end
 	local look = { text_size = "$font.size.md", color = "$text.primary" }
-	local at = if keep_ext then extension(label) else nil
+	local at = if keep_ext then extension(text) else nil
 	local function rich(from: number, to: number, cut: boolean): Node
 		local r: { [any]: any } = { text_size = look.text_size, color = look.color }
 		if cut then
@@ -157,25 +165,23 @@ local function title(label: string, query: string, keep_ext: boolean): Node
 		else
 			r.shrink = 0
 		end
-		for _, n in spans(label, from, to, s, e) do
+		for _, n in spans(text, from, to, s, e) do
 			table.insert(r, n)
 		end
 		return ui.rich(r)
 	end
 	if not at then
-		return rich(1, #label, true)
+		return rich(1, #text, true)
 	end
 	return ui.row {
 		shrink = 1,
 		min_w = 0,
 		items = "baseline",
 		rich(1, at - 1, true),
-		rich(at, #label, false),
+		rich(at, #text, false),
 	}
 end
 
--- Where a row's item is, cut from its start when long (`…/chat/screens`):
--- its end is what tells two apart.
 local function place(text: string): string
 	local n = utf8.len(text) or #text
 	if n <= PLACE then
@@ -185,10 +191,7 @@ local function place(text: string): string
 	return "…" .. string.sub(text, from)
 end
 
--- A row's tile: its file's icon, or its own glyph, on a quiet well (a menu
--- row's glyph box, the icon two points in).
 local function tile(item: any): Node
-	-- A chat in a project: its project's tile, as the sidebar draws it.
 	local t = item.tile
 	if t then
 		return Tile { label = t.label, hue = t.hue, src = t.src, emoji = t.emoji, project = t.project, size = 18 }
@@ -224,17 +227,9 @@ function M.Panel(props: Props): Node
 	local function count_text(n: number): string
 		return locale.s(if n == 1 then "ds.mention_launcher.result" else "ds.mention_launcher.results", { n = n })
 	end
-	-- Each band (the top, the scopes, the list, the keys) is inset from the
-	-- panel's edge as a menu's group is, its lines a row's: every band's text
-	-- starts where the rows' tiles do and ends where their ↵ does, and each
-	-- rule has the inset over it and under it.
 	local function band(child: Node): Node
 		return ui.column { w_full = true, shrink = 0, p = "$space.1", child }
 	end
-	-- The top: the trigger in the tiles' column, what's typed on the names'
-	-- line (or what to type, quiet, while nothing is), how many match in the
-	-- scope chosen at the end, each centred on the band's middle (each text
-	-- a line of its own size high, so its box sits on its glyphs).
 	local head = band(ui.row {
 		h = "$zeron.menu.row",
 		w_full = true,
@@ -245,7 +240,7 @@ function M.Panel(props: Props): Node
 			w = "$zeron.menu.glyph.box",
 			shrink = 0,
 			justify = "center",
-			ui.text { trigger, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.tertiary" },
+			ui.text { trigger, literal = true, text_size = "$font.size.md", line_height = "$font.line.md", color = "$text.tertiary" },
 		},
 		ui.row {
 			grow = 1,
@@ -260,6 +255,7 @@ function M.Panel(props: Props): Node
 					return query() ~= ""
 				end, ui.text {
 					query,
+					literal = true,
 					min_w = 0,
 					truncate = true,
 					text_size = "$font.size.md",
@@ -276,7 +272,8 @@ function M.Panel(props: Props): Node
 			},
 			ui.text {
 				function(): string
-					return count_text(props.counts()[props.scope:get()] or 0)
+					local counts = props.counts() or EMPTY_MAP
+					return count_text(counts[props.scope:get()] or 0)
 				end,
 				shrink = 0,
 				tabular = true,
@@ -286,8 +283,6 @@ function M.Panel(props: Props): Node
 			},
 		},
 	})
-	-- The scopes: All, then each section; the one chosen in the menus'
-	-- selected wash (the palette's scopes'), a row's corner.
 	local scope_list: { Section } = { { id = "all", label = locale.t("ds.mention_launcher.all") } }
 	for _, s in props.sections do
 		table.insert(scope_list, s)
@@ -328,6 +323,7 @@ function M.Panel(props: Props): Node
 					items = "center",
 					ui.text {
 						s.label,
+						literal = true,
 						text_size = "$font.size.sm",
 						line_height = "$font.line.sm",
 						weight = "$font.weight.medium",
@@ -337,7 +333,8 @@ function M.Panel(props: Props): Node
 					},
 					ui.text {
 						function(): string
-							return tostring(props.counts()[s.id] or 0)
+							local counts = props.counts() or EMPTY_MAP
+							return tostring(counts[s.id] or 0)
 						end,
 						tabular = true,
 						text_size = "$font.size.xs",
@@ -348,24 +345,17 @@ function M.Panel(props: Props): Node
 			}
 		)
 	end
-	-- The rows, and in All a heading over each section's.
 	local labels: { [string]: any } = {}
 	for _, s in props.sections do
 		labels[s.id] = s.label
 	end
 	local placed = ui.computed(function(): { any }
-		return arrange(props.shown:get(), props.scope:get() == "all")
+		return arrange(props.shown:get() or EMPTY_LIST, props.scope:get() == "all")
 	end)
 	local function row(item: any, i: number): Node
 		local function lit(): boolean
 			return props.active:get() == i
 		end
-		-- Where it is and when it last moved: one group at the row's end;
-		-- the time in a column of its own where there is one (a chat's), so
-		-- the places over and under line up.
-		-- The lit row's text, cut short of ↵ by a short gap and faded over
-		-- the space scale's 16 before that (`fade_x`, as FadeText fades): its
-		-- content keeps the row's whole width, so nothing in it moves.
 		local line = ui.ref()
 		local function key_room(): number
 			local key = (ui.theme.get("zeron.menu.launcher.key") :: number?) or 18
@@ -377,7 +367,7 @@ function M.Panel(props: Props): Node
 			return if w and w > 0 then w else nil
 		end
 		local meta: { [any]: any } = { shrink = 100, min_w = 0, gap = "$space.2", items = "baseline", justify = "end" }
-		if item.detail then
+		if type(item.detail) == "string" and item.detail ~= "" then
 			table.insert(meta, ui.text {
 				place(item.detail),
 				literal = true,
@@ -423,8 +413,6 @@ function M.Panel(props: Props): Node
 				props.choose(item)
 			end,
 			tile(item),
-			-- Its name and where it is, on one baseline, to the row's end; on
-			-- the lit row ↵ over their end, which fades out under it.
 			ui.row {
 				grow = 1,
 				min_w = 0,
@@ -450,8 +438,8 @@ function M.Panel(props: Props): Node
 							min_w = 0,
 							gap = "$space.2",
 							items = "baseline",
-							ui.row { grow = 1, min_w = 0, title(item.label, query(), item.section ~= "chats") },
-							if item.detail or item.side then ui.row(meta) else nil,
+							ui.row { grow = 1, min_w = 0, title(item.label or "", query(), item.section ~= "chats") },
+							if (type(item.detail) == "string" and item.detail ~= "") or item.side then ui.row(meta) else nil,
 						},
 					},
 				},
@@ -467,8 +455,6 @@ function M.Panel(props: Props): Node
 			},
 		}
 	end
-	-- (Keyed by place, as the list's other rows are: a row outlives a
-	-- re-filter with the index it was built at otherwise.)
 	local rows = ui.each(placed, function(entry: any): Node
 		if entry.heading then
 			return Menu.Heading { labels[entry.heading] or "", first = entry.first }
@@ -481,7 +467,7 @@ function M.Panel(props: Props): Node
 		gap = "$zeron.list.gap",
 	})
 	local function list_cap(): number
-		return Menu.list_height(shape(placed:get()), ROWS, row_h())
+		return Menu.list_height(shape(placed:get() or EMPTY_LIST), ROWS, row_h())
 	end
 	local function legend(keys: Node, what: string): Node
 		return ui.row {
@@ -489,7 +475,7 @@ function M.Panel(props: Props): Node
 			items = "center",
 			shrink = 0,
 			keys,
-			ui.text { what, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
+			ui.text { what, literal = true, text_size = "$font.size.xs", line_height = "$font.line.xs", color = "$text.tertiary" },
 		}
 	end
 	local foot = band(ui.row {
@@ -502,7 +488,6 @@ function M.Panel(props: Props): Node
 		legend(Kbd { keys = "enter" }, locale.s("ds.mention_launcher.insert")),
 		legend(Kbd { keys = "tab" }, locale.s("ds.mention_launcher.switch_tab")),
 	})
-	-- What a scope with nothing in it (or nothing yet) says, a row's line.
 	local function note(words: any, id: string?): Node
 		return ui.row {
 			id = id,
@@ -510,13 +495,11 @@ function M.Panel(props: Props): Node
 			w_full = true,
 			px = "$space.2",
 			items = "center",
-			ui.text { words, text_size = "$font.size.sm", color = "$text.tertiary" },
+			ui.text { words, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" },
 		}
 	end
 	return ui.column {
 		id = "mention-launcher",
-		-- (A press in it, a row's, a tab's or its blank room's, leaves the
-		-- draft the keys: the list hangs from it.)
 		focus_on_press = false,
 		w_full = true,
 		gap = 0,
@@ -528,7 +511,7 @@ function M.Panel(props: Props): Node
 			before = {
 				ui.show(props.loading, note(locale.t("ds.mention_launcher.loading"))),
 				ui.show(function(): boolean
-					return not props.loading() and #props.shown:get() == 0
+					return not props.loading() and #(props.shown:get() or EMPTY_LIST) == 0
 				end, note(function(): string
 					return props.empty(props.scope:get(), query())
 				end, "mention-empty")),

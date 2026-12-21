@@ -52,7 +52,6 @@ def download_package(directory, target):
     name = f'codex-package-{app_target}.tar.gz'
     archive = directory / name
     url = f'https://github.com/openai/codex/releases/download/rust-v{VERSION}/{name}'
-    # Only the build machine downloads this fixed, checksum-pinned release.
     with urllib.request.urlopen(url, timeout=120) as response, archive.open('wb') as output:
         shutil.copyfileobj(response, output)
     if checksum(archive) != digest:
@@ -67,8 +66,6 @@ def download_package(directory, target):
 def install(package, destination, target=None):
     target = target or host_target()
     app_target, _ = PACKAGES[target]
-    # The helper only initializes from a `codex-resources/voice` directory; it
-    # exits with code 23 on initializeRuntime anywhere else.
     if (destination.parent.name, destination.name) != ('codex-resources', 'voice'):
         raise ValueError('destination must end in codex-resources/voice')
     metadata = json.loads((package / 'codex-package.json').read_text())
@@ -82,7 +79,6 @@ def install(package, destination, target=None):
         path = package / relative_path(relative)
         if checksum(path) != digest:
             raise ValueError('voice package checksum mismatch')
-    # Reject untracked runtime files and symlinks before signing/copying code.
     for path in source.rglob('*'):
         if path.is_symlink():
             raise ValueError('voice runtime symlinks are unsupported')
@@ -97,9 +93,6 @@ def install(package, destination, target=None):
         stage = Path(temporary) / 'voice'
         shutil.copytree(source, stage)
         shutil.copyfile(Path(__file__).resolve().parents[1] / "dist/voice/Codex-LICENSE.txt", stage / "licenses/Codex-LICENSE.txt")
-        # Ship the runtime byte-for-byte: upstream already signs the helper and
-        # every library with OpenAI's Developer ID, hardened runtime and a
-        # secure timestamp, so re-signing would only downgrade them.
         runtime = json.loads((stage / 'runtime.json').read_text())
         if (runtime['target'], runtime['sourceCommit']) != (target, BUILD):
             raise ValueError('incompatible native runtime')

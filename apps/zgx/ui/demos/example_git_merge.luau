@@ -1,10 +1,3 @@
--- The git journey, last page: merging. Whether the pull request can go in
--- and why not yet, its checks folded to a line under that, how it goes in
--- (squash, a merge commit, rebase), what happens to the branch, and the
--- one button. Then blocked, in conflict, merging, merged, and the merge
--- that failed. At a side pane's width the header stacks and the button
--- fills the line. The pieces are in git_parts.luau.
-
 local ds = require("@ds")
 local git = require("@demos/git_parts")
 local Radio = require("@ds/radio")
@@ -19,7 +12,6 @@ local METHODS: { Radio.Option } = {
 	{ value = "rebase", label = "Rebase and merge", description = "The commits replayed onto main, one by one." },
 }
 
--- The checks as they stand: all passed, or, blocked, Tests failed.
 local function checks_for(state: string): { git.Check }
 	if state == "blocked" then
 		return {
@@ -40,8 +32,6 @@ return {
 	title = "Merge",
 	about = "The git journey, 4 of 4: merging. Whether the pull request can go in and what's still in the way, its checks folded to a line, how it goes in, what becomes of the branch, and the one button. Then blocked by its review and checks, in conflict with main, merging, merged, and the merge that failed; at the window's width and a side pane's.",
 	demo = function()
-		-- What stands between the request and main, as a list; none, and it
-		-- is ready.
 		local function standing(state: string, narrow: boolean): Node
 			if state == "ready" or state == "merging" then
 				return ds.Settings.Row {
@@ -54,7 +44,6 @@ return {
 					label = "Conflicts with main",
 					description = "ui/ds/tokens.luau and ui/ds/sidebar.luau changed on main too. Resolve them on the branch, then merge.",
 					lead = git.glyph("danger-triangle", "danger"),
-					-- Narrow, the way to resolve under the words, not beside them.
 					control = if narrow then nil else ds.Button { "Resolve in Zeron", tone = "secondary", size = "sm" },
 					badge = nil,
 				}

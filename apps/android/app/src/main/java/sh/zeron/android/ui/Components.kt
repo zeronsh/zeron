@@ -37,17 +37,12 @@ import uniffi.zeron_core.ChatIndicator
 import uniffi.zeron_core.SessionRow
 import uniffi.zeron_core.projectColorIndex
 
-/**
- * Grouped-list corners (Android 16 settings style): the group's outer
- * corners are large, the seams between items small.
- */
 fun segmentShape(index: Int, count: Int, outer: Dp = 24.dp, inner: Dp = 6.dp): Shape {
     val top = if (index == 0) outer else inner
     val bottom = if (index == count - 1) outer else inner
     return RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)
 }
 
-/** A section title above a group. */
 @Composable
 fun SectionHeader(text: String, modifier: Modifier = Modifier, trailing: @Composable (() -> Unit)? = null) {
     Box(modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 20.dp, bottom = 8.dp)) {
@@ -61,9 +56,6 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier, trailing: @Compos
     }
 }
 
-/**
- * A group of items with segmented corners and 2dp seams.
- */
 @Composable
 fun SegmentedGroup(
     count: Int,
@@ -78,12 +70,10 @@ fun SegmentedGroup(
     }
 }
 
-/** Project monogram tile, toned by the core's stable project color. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ProjectTile(name: String?, colorIndex: Int, size: Dp = 40.dp, modifier: Modifier = Modifier) {
     val tone = ProjectColors.color(colorIndex, LocalDarkTheme.current)
-    // Expressive shapes: projects are "cookies", projectless sessions a circle.
     val shape = when {
         name == null -> CircleShape
         size < 28.dp -> RoundedCornerShape(size * 0.28f)
@@ -122,7 +112,6 @@ fun successColor(): Color = if (LocalDarkTheme.current) Color(0xFF34D399) else C
 @Composable
 fun warningColor(): Color = if (LocalDarkTheme.current) Color(0xFFFACC15) else Color(0xFFA16207)
 
-/** Live status at the trailing edge of a session row (desktop wording). */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun StatusLabel(row: SessionRow) {
@@ -138,11 +127,8 @@ fun StatusLabel(row: SessionRow) {
             Text(text, style = MaterialTheme.typography.labelLarge, color = color)
         }
     }
-    // A send that never reached the host outranks the live state; a finished
-    // run reads Done only until it's been seen.
     if (row.sendState == uniffi.zeron_core.SendState.FAILED) return label("Failed", MaterialTheme.colorScheme.error, dot = true)
     when (row.indicator) {
-        // (Waiting on background work is drawn as Working, as on desktop and iOS.)
         ChatIndicator.WORKING, ChatIndicator.WAITING -> LoadingIndicator(Modifier.size(26.dp))
         ChatIndicator.AWAITING_INPUT -> label("Input", MaterialTheme.colorScheme.primary, dot = true)
         ChatIndicator.ERRORED -> label("Failed", MaterialTheme.colorScheme.error, dot = true)
@@ -156,7 +142,6 @@ fun StatusLabel(row: SessionRow) {
     }
 }
 
-/** The composer's surface: bright in light (like a sheet of paper), raised in dark. */
 @Composable
 fun composerContainer(): Color =
     if (LocalDarkTheme.current) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainerLowest
@@ -165,7 +150,6 @@ fun composerContainer(): Color =
 fun chipContainer(): Color =
     if (LocalDarkTheme.current) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainer
 
-/** Segmented list shapes, with a lone item rounded like a whole group. */
 @Composable
 fun segmentedShapes(index: Int, count: Int): androidx.compose.material3.ListItemShapes =
     if (count == 1) {
@@ -174,7 +158,6 @@ fun segmentedShapes(index: Int, count: Int): androidx.compose.material3.ListItem
         androidx.compose.material3.ListItemDefaults.segmentedShapes(index, count)
     }
 
-/** Inside a full-screen dialog: status and navigation bar icons that read on the page (dark on light). */
 @Composable
 fun DialogSystemBars(lightIcons: Boolean = LocalDarkTheme.current) {
     val view = androidx.compose.ui.platform.LocalView.current

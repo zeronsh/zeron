@@ -1,14 +1,5 @@
--- A member's card from a seed (ds/card_seed): the hash and the pick, held
--- to the backend's vectors (docs/card-vectors.json in the card-usernames
--- worktree, made by an independent Python implementation and matched by
--- edge/src/card.ts), copied in below as they are; every client must
--- reproduce them. Run with `zgx test ui`. The ids are made up.
-
 local seed = require("@ds/card_seed")
 
--- The backend's vectors, as docs/card-vectors.json has them: 9 hashes
--- and 22 cards (`scene` from 0 into the scenes ordered by number;
--- `holo` from 0 into `holos`).
 local HOLOS = { "aurora", "reverse", "secret", "starlight", "glyph" }
 local HASHES = {
 	{ input = "", hash = 2872998923 },
@@ -71,15 +62,12 @@ test("the hash is FNV-1a over UTF-8 bytes, then fmix32, modulo 2^32", function()
 	expect(seed.hash("a")).to_be(444641715)
 	expect(seed.hash("foobar")).to_be(202221276)
 	expect(seed.hash("mara")).to_be(787710844)
-	-- Bytes, not code points: "ü" is two of them.
 	expect(seed.hash("ü")).to_be(3244136902)
 	expect(seed.hash("user_mara")).to_be(1556820978)
 end)
 
 test("the same seed makes the same card, and a different count a different scene", function()
 	expect(seed.pick("user_mara", 20)).to_equal(seed.pick("user_mara", 20))
-	-- Among 10 scenes, mara's hash lands elsewhere: the count is the
-	-- member's, stored, so their card never moves as scenes are added.
 	expect(seed.pick("mara", 10).scene).to_be(679750921 % 10)
 	expect(seed.pick("mara", 20).scene).to_be(1)
 	expect(seed.pick("mara", 20).holo).to_be("starlight")

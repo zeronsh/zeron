@@ -1,5 +1,3 @@
-//! Bounded WebSocket pump for document sync and device relay sessions.
-
 use futures::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -18,9 +16,6 @@ pub use progress::{Connection, Progress, ProgressIo};
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const SILENCE_LEASE: Duration = Duration::from_secs(45);
 
-// Control frames can pass between fragments even before the peer has the
-// complete application message. This exposes a slowly draining TCP buffer
-// through returning pongs without changing the application protocol.
 const FRAGMENT_BYTES: usize = 4096;
 
 async fn send_message<S>(sink: &mut S, message: WsMessage) -> Result<(), S::Error>
@@ -67,12 +62,6 @@ pub(crate) async fn pump<S, T>(
     .await;
 }
 
-/// Drive a session's ordered frames with independent reads and writes.
-///
-/// `lease` bounds byte inactivity during reads/writes and each delivery to the
-/// consumer. Expiry closes the entire session: callers must recover using
-/// their protocol's cursor or fail pending RPCs, never resume a partial send.
-/// Dropping this future or the inbound receiver releases both socket halves.
 pub async fn pump_with_timing<S, T>(
     ws: Connection<S>,
     mut out_rx: mpsc::Receiver<T>,
@@ -86,29 +75,17 @@ pub async fn pump_with_timing<S, T>(
 {
     let progress = ws.progress;
     let (mut sink, mut stream) = ws.socket.split();
-    // Each direction owns its await points. A full TCP send buffer must not
-    // stop reads or silence detection; a full actor inbox must not stop the
-    // writer's deadline. Neither future is detached from this session.
     let writer = async {
-        let mut ping = tokio::time::interval(ping_interval);
-        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ping.tick().await;
+        let mut ping = crate::wake::beat_interval(ping_interval);
         loop {
             let frame = tokio::select! {
                 frame = out_rx.recv() => match frame {
                     Some(value) => encode(value),
-                    // Tear down immediately: a close handshake can itself
-                    // block on the failed uplink we are trying to release.
                     None => return,
                 },
                 _ = ping.tick() => WsMessage::Text("ping".into()),
             };
-            // Byte progress during a blocked send extends the read grace:
-            // the peer cannot answer a frame it has not finished receiving.
             let _writing = progress.writing();
-            // Never resume a canceled send on this socket: it may have
-            // written only part of a frame. The actor replays unacked data
-            // on a fresh connection using its existing deduplication IDs.
             if !matches!(
                 progress
                     .while_progressing(lease, true, send_message(&mut sink, frame))
@@ -138,8 +115,6 @@ pub async fn pump_with_timing<S, T>(
                 }
             };
             if let Some(value) = decode(frame) {
-                // Bound backpressure without dropping/reordering a live
-                // stream's rows. Disconnect makes the cursor replay them.
                 if !matches!(
                     tokio::time::timeout(lease, in_tx.send(value)).await,
                     Ok(Ok(()))
@@ -172,9 +147,6 @@ mod tests {
     }
 
     async fn harness() -> Harness {
-        // The byte pipe fills inside one frame, deterministically reproducing
-        // an uplink that stops accepting bytes. Real WebSocket framing, no OS
-        // buffer-size assumptions or unreachable public addresses.
         let (client, server) = tokio::io::duplex(64);
         let (client, progress) = ProgressIo::new(client);
         let client = Connection {
@@ -224,7 +196,6 @@ mod tests {
         let peer = tokio::spawn(async move { while h.server.next().await.is_some() {} });
         let sender = tokio::spawn(async move {
             loop {
-                // Models relay echo traffic as well as the pump's text ping.
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 if h.tx
                     .send(WsMessage::Binary(b"echo".to_vec()))

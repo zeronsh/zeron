@@ -18,7 +18,6 @@ const deviceCodeRoute = () =>
     interval: 5
   });
 
-/** Make the flow's next poll due now (instead of sleeping out GitHub's interval). */
 const rewindPoll = (userId: string, flowId: string) =>
   runInDurableObject(accountStub(env, userId, "github"), (_instance, state) => {
     state.storage.sql.exec("UPDATE github_flows SET next_poll_at = 0 WHERE flow_id = ?", flowId);
@@ -38,7 +37,6 @@ const form = (call: UpstreamCall) => Object.fromEntries(new URLSearchParams(call
 
 const INSTALLATIONS = "https://api.github.com/user/installations?per_page=100";
 
-/** The App is installed on `login` (installation 1) and mints `ghs_installation`. */
 const installedOn = (login: string) => ({
   [INSTALLATIONS]: () => json({ installations: [{ id: 1, account: { login }, suspended_at: null }] }),
   "https://api.github.com/app/installations/1/access_tokens": () =>
@@ -70,7 +68,6 @@ describe("github device flow", () => {
     expect(start).toMatchObject({ userCode: "WDJB-MJHT", verificationUri: "https://github.com/login/device", intervalSecs: 5 });
     expect(start.flowId).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(form(upstream.calls[0]!)).toEqual({ client_id: "Iv1.testclient" });
-    // The device code is sealed at rest like any credential.
     expect((await flowRow(userId, start.flowId))?.envelope).not.toContain(DEVICE_CODE);
 
     expect(value(await vault().githubDevicePoll(caller, start.flowId))).toEqual({ state: "pending" });
@@ -81,7 +78,6 @@ describe("github device flow", () => {
       grant_type: DEVICE_GRANT_TYPE
     });
 
-    // Polling faster than GitHub's interval is answered locally.
     expect(value(await vault().githubDevicePoll(caller, start.flowId))).toEqual({ state: "pending" });
     expect(upstream.count(GITHUB_TOKEN_URL)).toBe(1);
 
@@ -98,14 +94,11 @@ describe("github device flow", () => {
       account: "octocat",
       authorizedDevices: [device.deviceId]
     });
-    // The user token itself is never granted: a GitHub grant must name a
-    // repository and is an App installation token (github-app.workerd.test.ts).
     expect(await vault().grant(caller, await signedGrant(device, userId, "github"))).toMatchObject({
       ok: false,
       error: "bad_request"
     });
 
-    // The flow is spent.
     expect(await vault().githubDevicePoll(caller, start.flowId)).toMatchObject({ ok: false, error: "not_found" });
   });
 
@@ -142,8 +135,6 @@ describe("github device flow", () => {
     const start = value(await vault().githubDeviceStart(caller, [device.deviceId]));
     expect(value(await vault().githubDevicePoll(caller, start.flowId)).state).toBe("connected");
 
-    // 5 minutes left < the 10-minute refresh window: the installation lookup
-    // goes out with the refreshed token.
     const grant = value(await vault().grant(caller, await signedGrant(device, userId, "github", undefined, "octocat/app")));
     expect(grant).toMatchObject({ accessToken: "ghs_installation", generation: 2, account: "octocat" });
     const lookup = upstream.calls.find((call) => call.url === INSTALLATIONS)!;

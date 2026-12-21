@@ -1,19 +1,5 @@
--- Keys: the one way the design system shows them, wherever it does (a
--- palette row's shortcut, a footer's legend, a menu item's keys). Two
--- looks: `cap`, each key in a cap of its own (⌘ then N), a quiet wash of the
--- text's ink; and `plain`, the keys as one run of text, as a menu writes
--- them (⇧⌘C). Two sizes, and three tones: `quiet` beside a label of its
--- own, `normal` in a legend, `disabled` on what can't be done now.
---
--- `Kbd { keys = "cmd+shift+n" }` (as `ui.command`'s keys: on macOS the
--- modifiers as symbols in its order, ⌃⌥⇧⌘, then the key; elsewhere
--- Ctrl+Shift+N) or `Kbd { text = "esc" }` (shown as written, one cap).
--- `tone` may be a function (a menu item's, following whether it is
--- enabled).
-
 local locale = require("@self/locale")
 
--- The look of a cap (or of the plain run).
 local recipe = ui.variants {
 	base = {
 		items = "center",
@@ -36,7 +22,6 @@ local recipe = ui.variants {
 			disabled = { color = "$text.disabled" },
 		},
 	},
-	-- Plain, the keys are text among text: its weight, no least width.
 	compound = {
 		{ look = "plain", min_w = 0, weight = "$font.weight.regular" },
 	},
@@ -54,8 +39,6 @@ export type Props = {
 	tone: (Tone | () -> Tone)?,
 }
 
--- macOS's symbols: the modifiers in its order, then named keys ("Space"
--- the one word, shown in the locale's words: `shown`).
 local MODS: { { string } } = { { "ctrl", "⌃" }, { "alt", "⌥" }, { "shift", "⇧" }, { "cmd", "⌘" } }
 local NAMED: { [string]: string } = {
 	enter = "↵",
@@ -74,12 +57,8 @@ local NAMED: { [string]: string } = {
 	right = "→",
 	arrowright = "→",
 }
--- Whether keys are written macOS's way here (the platform's own label for
--- ⌘A says).
 local mac = string.find(ui.shortcut_text("cmd+a"), "⌘", 1, true) ~= nil
 
--- The keys, one string each: on macOS the held modifiers in its order,
--- then the key; elsewhere as the platform writes them, split at "+".
 local function split(spec: string): { string }
 	if not mac then
 		local out: { string } = {}
@@ -114,8 +93,6 @@ local function split(spec: string): { string }
 	return out
 end
 
--- How each symbol is said, so a shortcut reads as one phrase ("Command
--- Shift C"), not a symbol at a time (each its message's key).
 local SPOKEN: { [string]: string } = {
 	["⌘"] = "ds.kbd.spoken.command",
 	["⇧"] = "ds.kbd.spoken.shift",
@@ -141,7 +118,6 @@ local function spoken(parts: { string }): string
 	return table.concat(words, " ")
 end
 
--- A key as it's drawn: "Space" in the locale's words, the rest as written.
 local function shown(part: string): string
 	return if part == "Space" then locale.s("ds.kbd.space") else part
 end
@@ -150,7 +126,6 @@ return function(props: Props): Node
 	local look = props.look or "cap"
 	local parts = if props.text then { props.text } else split(props.keys or "")
 	local style = { look = look, size = props.size or "sm", tone = props.tone or "normal" } :: any
-	-- (One label for assistive technology; the caps themselves hidden.)
 	local function said(): string
 		return spoken(parts)
 	end

@@ -1,11 +1,6 @@
 #if DEBUG
 import UIKit
 
-/// `-e2e-terminal`: a live terminal probe against a real host (the dev
-/// stack). Creates a project-less chat on the first online host, opens a
-/// terminal on it, then measures time to first output, when the terminal
-/// moves onto the direct link, and keystroke → echo latency on each path.
-/// Writes `Documents/e2e-terminal.json` and leaves the terminal on screen.
 @MainActor
 enum TerminalProbe {
     private static var log: [String: Any] = [:]
@@ -69,7 +64,6 @@ enum TerminalProbe {
         }
         note("terminal open (\(Int(Date().timeIntervalSince(opened) * 1000))ms)", since: start)
         router?.openSession(chatId)
-        // Put the terminal itself on screen, as a person would open it.
         Task {
             try? await Task.sleep(for: .milliseconds(700))
             sessionScreen(chatId)?.openTerminal()
@@ -89,9 +83,6 @@ enum TerminalProbe {
             }
         }
         _ = token
-        // Keystroke → echo: a run while the terminal is on the relay (it
-        // starts there unless the pair was already up), then a run once it
-        // rides the direct link.
         var samples: [(path: String, ms: Double)] = []
         func sample(_ count: Int) async {
             for i in 0..<count {
@@ -100,8 +91,6 @@ enum TerminalProbe {
                 let sent = CACurrentMediaTime()
                 tab.session.typeText(text: "Q", modifiers: KeyModifiers(ctrl: false, alt: false, shift: false))
                 for _ in 0..<3000 {
-                    // The predictor paints ahead in the frame, not the text:
-                    // this counts the host's own echo.
                     if tab.session.text(all: false).filter({ $0 == "Q" }).count > before {
                         samples.append((path, (CACurrentMediaTime() - sent) * 1000))
                         break

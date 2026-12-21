@@ -1,12 +1,3 @@
-//! A phone on the relay layer (docs/design/relay-mobile.md), through the real
-//! `Client` and real Loro docs against an in-process edge that speaks the relay
-//! frames. The test plays the host with the same `ChatClient` and `RelayHandle` an
-//! engine runs. These cover what a phone does; the room's own behaviour is proven
-//! against real workerd in `edge/test/workerd/chat-relay.workerd.test.ts`.
-//!
-//! Tests run one at a time: the OS network path and the registry's "this process
-//! runs the layer" flag are process-wide.
-
 mod support;
 
 use std::path::Path;
@@ -39,8 +30,6 @@ async fn eventually(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
-
-// ── the registry a host keeps ────────────────────────────────────────────────
 
 fn device_row(relay: bool) -> Device {
     let now = Utc::now();
@@ -94,8 +83,6 @@ struct Registry {
 }
 
 impl Registry {
-    /// `present`: the host beats presence. Otherwise its row says it exists, and
-    /// nothing says it's here.
     async fn start(edge: &MockEdge, chats: &[Chat], present: bool) -> Self {
         let doc = Arc::new(Mutex::new(RegistryDoc::new(HOST)));
         {
@@ -137,8 +124,6 @@ impl Registry {
         self.client.nudge();
     }
 }
-
-// ── the host's chat ──────────────────────────────────────────────────────────
 
 struct HostSink {
     doc: LoroDoc,
@@ -203,7 +188,6 @@ impl ChatTransport for NoHttp {
     }
 }
 
-/// A host relaying a chat: stores nothing, reads and confirms the queue.
 struct Host {
     doc: LoroDoc,
     relay: RelayHandle,
@@ -233,7 +217,6 @@ impl Host {
         Self { doc, relay, client, sent }
     }
 
-    /// One reply, relayed: down the room and not stored.
     fn say(&self, id: &str, text: &str) {
         SessionDoc::from_doc(self.doc.clone())
             .push_message(&message(id, MessageRole::Assistant, HOST, text))
@@ -245,8 +228,6 @@ impl Host {
         self.relay.local_update(bytes, true);
     }
 
-    /// This host's doc holds a message with this text, however it was written: a
-    /// run command, or a queue row when one was already on its way.
     fn received(&self, text: &str) -> bool {
         let session = SessionDoc::from_doc(self.doc.clone());
         let run = session.read_commands().unwrap_or_default().into_iter().any(|c| {
@@ -274,7 +255,6 @@ fn message(id: &str, role: MessageRole, device: &str, text: &str) -> SessionMess
     }
 }
 
-/// A chat's history, as a host holds it.
 fn history(texts: &[&str]) -> LoroDoc {
     let doc = LoroDoc::new();
     let session = SessionDoc::from_doc(doc.clone());
@@ -286,8 +266,6 @@ fn history(texts: &[&str]) -> LoroDoc {
     doc.commit();
     doc
 }
-
-// ── the phone ────────────────────────────────────────────────────────────────
 
 fn phone_at(edge: &str, dir: &Path, relay_layer: bool) -> Client {
     let mut config = ClientConfig::new(edge, dir);
@@ -327,7 +305,6 @@ async fn registered(client: &Client, chat: &str) {
     eventually("the chat's row", 10, || client.workspace().session(chat).is_some()).await;
 }
 
-/// The phone leaves as the OS would have it leave: flushed, sockets gone.
 fn leave(client: Client) {
     client.on_background();
     client.shutdown();
@@ -342,15 +319,6 @@ fn journal(dir: &Path, chat: &str) -> usize {
     DocsStore::open(dir).unwrap().pending_chat_inbox(chat).unwrap().0.len()
 }
 
-// ── a real edge without the layer ────────────────────────────────────────────
-
-/// A release ships ahead of any edge flag, so a phone with the layer on must work against
-/// an edge with it off, and against one from before the layer existed. Needs that edge:
-///
-/// ```sh
-/// (cd edge && npx wrangler dev --port 27653 --var AUTH_MODE:dev)
-/// ZERON_PLAIN_EDGE=http://127.0.0.1:27653 cargo test -p zeron-client --test relay -- --ignored
-/// ```
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a live edge without the layer: set ZERON_PLAIN_EDGE"]
 async fn a_phone_with_the_layer_works_on_an_edge_without_it() {
@@ -371,7 +339,6 @@ async fn a_phone_with_the_layer_works_on_an_edge_without_it() {
         }
     };
 
-    // A chat its row says is relayed, as a downgraded edge could leave it.
     let host = Arc::new(Mutex::new(RegistryDoc::new(HOST)));
     {
         let mut doc = host.lock().unwrap();
@@ -405,7 +372,6 @@ async fn a_phone_with_the_layer_works_on_an_edge_without_it() {
     session.set_view_attached(true);
     eventually("the room", 15, || session.composer().room.connected).await;
 
-    // The room has no queue, so it's a stored row, the same as ever.
     session.send(SendRequest::text("no layer on this edge")).unwrap();
     eventually("the outbox to let go", 15, || outbox(dir.path(), &chat) == 0).await;
     let state = stats().await.expect("the room's stats");
@@ -415,8 +381,6 @@ async fn a_phone_with_the_layer_works_on_an_edge_without_it() {
     registry.shutdown().await;
     leave(client);
 }
-
-// ── saying what it runs ──────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_phone_with_the_layer_says_so_and_one_without_sends_what_shipped_phones_send() {
@@ -458,8 +422,6 @@ async fn a_phone_with_the_layer_says_so_and_one_without_sends_what_shipped_phone
     leave(client);
 }
 
-// ── live frames, and what's kept of them ─────────────────────────────────────
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relayed_frames_reach_the_transcript_are_saved_and_leave_nothing_on_the_edge() {
     let _serial = SERIAL.lock().await;
@@ -480,12 +442,10 @@ async fn relayed_frames_reach_the_transcript_are_saved_and_leave_nothing_on_the_
     eventually("the second frame", 10, || shows(&session, "second token")).await;
     assert!(edge.rows(chat).is_empty(), "nothing is stored on the edge");
 
-    // Everything that came by relay is covered by a save, and the journal lets go.
     eventually("the journal to retire", 10, || journal(dir.path(), chat) == 0).await;
     host.leave().await;
     leave(client);
 
-    // No network, no host: all of it's here, and it says nothing's wrong.
     let offline = phone_at(DEAD_EDGE, dir.path(), true);
     offline.set_network_online(false);
     let session = offline.open_session(chat).unwrap();
@@ -508,7 +468,6 @@ async fn what_a_kill_left_in_the_journal_is_read_back_with_no_network_and_then_r
     leave(client);
     drop(registry);
 
-    // A frame imported and journaled, and iOS kills the app before any save.
     let frame = history(&["only ever relayed"]).export(ExportMode::all_updates()).unwrap();
     DocsStore::open(dir.path()).unwrap().journal_chat_inbox(chat, &frame).unwrap();
 
@@ -517,7 +476,6 @@ async fn what_a_kill_left_in_the_journal_is_read_back_with_no_network_and_then_r
     let session = offline.open_session(chat).unwrap();
     assert!(shows(&session, "only ever relayed"), "{:?}", texts(&session));
     assert_eq!(session.composer().transcript_load, TranscriptLoad::Ready);
-    // Kept until a save holds it, then let go.
     eventually("the save to cover it", 10, || journal(dir.path(), chat) == 0).await;
     offline.set_network_online(true);
     leave(offline);
@@ -526,8 +484,6 @@ async fn what_a_kill_left_in_the_journal_is_read_back_with_no_network_and_then_r
     assert!(shows(&session, "only ever relayed"), "the save has it now");
     leave(reopened);
 }
-
-// ── catch-up ─────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_joiner_loads_from_the_host_and_keeps_it_for_when_nobody_is_there() {
@@ -567,7 +523,6 @@ async fn a_dropped_socket_loses_nothing_of_what_went_by_meanwhile() {
     host.say("r1", "before");
     eventually("the first", 10, || shows(&session, "before")).await;
 
-    // A network switch: every socket drops, and nothing can rejoin yet.
     edge.refuse_chat_joins(true);
     edge.kick(chat);
     eventually("the drop", 10, || !session.composer().room.connected).await;
@@ -594,12 +549,10 @@ async fn a_new_network_path_checks_the_room_and_rejoins_a_room_it_lost() {
     let session = client.open_session(chat).unwrap();
     eventually("the room", 10, || session.composer().room.connected).await;
 
-    // A socket on the old path may be dead without saying so. It's asked, not trusted.
     let before = edge.probes(chat);
     client.network_path_changed();
     eventually("a probe on the new path", 5, || edge.probes(chat) > before).await;
 
-    // One already gone doesn't wait out its backoff.
     edge.refuse_chat_joins(true);
     edge.kick(chat);
     eventually("the drop", 10, || !session.composer().room.connected).await;
@@ -612,8 +565,6 @@ async fn a_new_network_path_checks_the_room_and_rejoins_a_room_it_lost() {
     leave(client);
 }
 
-/// Android can leave a backgrounded process running for hours, so nothing suspends its
-/// sockets for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_phone_at_rest_holds_no_socket_dials_nothing_and_catches_up_on_return() {
     let _serial = SERIAL.lock().await;
@@ -634,7 +585,6 @@ async fn a_phone_at_rest_holds_no_socket_dials_nothing_and_catches_up_on_return(
     client.on_background_idle();
     eventually("the room's socket to close", 5, || !session.composer().room.connected).await;
 
-    // Long enough for several rounds of the backoff a dropped socket would go through.
     let hellos = edge.hellos(chat).len();
     let pulls = edge.pulls(chat).len();
     host.say("r2", "said while it rested");
@@ -687,8 +637,6 @@ async fn a_send_left_behind_at_rest_waits_in_the_outbox_and_goes_on_return() {
     leave(client);
 }
 
-// ── sends ────────────────────────────────────────────────────────────────────
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_with_no_network_survives_relaunch_queues_and_reaches_a_host_that_was_away() {
     let _serial = SERIAL.lock().await;
@@ -704,7 +652,6 @@ async fn a_send_with_no_network_survives_relaunch_queues_and_reaches_a_host_that
     .await;
     leave(client);
 
-    // Airplane mode: the send lands in the outbox and on screen.
     let offline = phone_at(DEAD_EDGE, dir.path(), true);
     offline.set_network_online(false);
     let session = offline.open_session(chat).unwrap();
@@ -716,7 +663,6 @@ async fn a_send_with_no_network_survives_relaunch_queues_and_reaches_a_host_that
     let held = outbox(dir.path(), chat);
     assert!(held >= 1, "a relaunch still has it");
 
-    // Back online with the host still away: the room's queue takes it.
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
     let session = client.open_session(chat).unwrap();
@@ -726,13 +672,11 @@ async fn a_send_with_no_network_survives_relaunch_queues_and_reaches_a_host_that
     assert!(edge.rows(chat).is_empty(), "no stored row: {:?}", edge.rows(chat).len());
     assert!(edge.http_pushes(chat).is_empty(), "it never took the HTTPS path");
 
-    // The host returns: it reads the queue, saves it, and confirms it.
     registry.be_present();
     let host = Host::join(&edge, chat, LoroDoc::new()).await;
     eventually("the host to read the message", 15, || host.received("sent from the air")).await;
     eventually("the queue to empty", 10, || edge.queue_len(chat) == 0).await;
 
-    // And what it writes comes back.
     host.say("reply", "got it");
     eventually("the reply", 10, || shows(&session, "got it")).await;
     host.leave().await;
@@ -756,24 +700,21 @@ async fn a_chats_generation_decides_where_each_send_goes_and_none_is_lost() {
     let session = client.open_session(chat).unwrap();
     eventually("the room", 10, || session.composer().room.connected).await;
 
-    // Generation 2: a stored row.
     session.send(SendRequest::text("on stored rows")).unwrap();
     eventually("a stored row", 10, || !edge.rows(chat).is_empty()).await;
     let rows = edge.rows(chat).len();
 
-    // The host flips it: the next send goes to the queue.
     registry.write(|doc| {
         let mut row = doc.chat(chat).unwrap().unwrap();
         row.room_gen = Some(3);
         doc.upsert_chat(&row).unwrap();
     });
     eventually("the flip", 10, || client.workspace().session(chat).is_some_and(|r| r.room_gen == 3)).await;
-    tokio::time::sleep(Duration::from_millis(1200)).await; // a tick applies the route
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     session.send(SendRequest::text("on the queue")).unwrap();
     eventually("the host to get it", 10, || host.received("on the queue")).await;
     assert_eq!(edge.rows(chat).len(), rows, "the second send stored nothing");
 
-    // The host goes back to a build that can't read the queue: stored again.
     registry.write(|doc| doc.upsert_device(&device_row(false)).unwrap());
     eventually("the capability to go", 10, || {
         client.workspace().device(HOST).is_some_and(|d| {
@@ -785,7 +726,6 @@ async fn a_chats_generation_decides_where_each_send_goes_and_none_is_lost() {
     session.send(SendRequest::text("back on rows")).unwrap();
     eventually("a stored row again", 10, || edge.rows(chat).len() > rows).await;
 
-    // Back to generation 2: every send reached the host, whichever way it went.
     registry.write(|doc| {
         let mut row = doc.chat(chat).unwrap().unwrap();
         row.room_gen = Some(2);
@@ -823,8 +763,6 @@ async fn an_edge_with_the_flag_off_leaves_a_relayed_chat_on_stored_rows() {
     leave(client);
 }
 
-// ── checkpoints ──────────────────────────────────────────────────────────────
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sleeping_machines_checkpoint_loads_once_however_often_the_phone_comes_back() {
     let _serial = SERIAL.lock().await;
@@ -844,7 +782,6 @@ async fn a_sleeping_machines_checkpoint_loads_once_however_often_the_phone_comes
     let once = edge.checkpoint_downloads(chat);
     assert!(once >= 1);
 
-    // The socket drops and returns, again and again: nothing to download.
     for _ in 0..3 {
         edge.kick(chat);
         tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -853,7 +790,6 @@ async fn a_sleeping_machines_checkpoint_loads_once_however_often_the_phone_comes
     assert_eq!(edge.checkpoint_downloads(chat), once, "reconnects download nothing");
     leave(client);
 
-    // Nor does a relaunch, and it's there with no network at all.
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
     let session = client.open_session(chat).unwrap();
@@ -872,8 +808,6 @@ async fn a_row_no_checkpoint_can_fill_never_sets_off_the_download_loop() {
     let _serial = SERIAL.lock().await;
     let chat = "no-loop";
     let edge = MockEdge::start_relay().await;
-    // The room's checkpoint stops short. A stored row depends on ops only ever
-    // relayed, so no read of that checkpoint will ever help.
     let doc = history(&["in the checkpoint"]);
     edge.post_checkpoint(chat, doc.export(ExportMode::Snapshot).unwrap(), doc.oplog_vv().encode());
     SessionDoc::from_doc(doc.clone())
@@ -895,7 +829,6 @@ async fn a_row_no_checkpoint_can_fill_never_sets_off_the_download_loop() {
     let session = client.open_session(chat).unwrap();
     session.set_view_attached(true);
     eventually("the checkpoint", 15, || shows(&session, "in the checkpoint")).await;
-    // Long enough for a loop to show itself: each round is a redial and a download.
     tokio::time::sleep(Duration::from_secs(12)).await;
     let downloads = edge.checkpoint_downloads(chat);
     let hellos = edge.hellos(chat).len();
@@ -904,7 +837,6 @@ async fn a_row_no_checkpoint_can_fill_never_sets_off_the_download_loop() {
     assert!(session.composer().room.connected);
     assert!(!shows(&session, "stored after it"), "and it can't show what it can't apply");
 
-    // The host's return fills the gap and the parked row with it.
     let host_doc = doc.clone();
     let host = Host::join(&edge, chat, host_doc).await;
     eventually("the gap to fill", 20, || shows(&session, "only relayed") && shows(&session, "stored after it")).await;
@@ -920,7 +852,6 @@ async fn a_chat_off_screen_leaves_a_new_checkpoint_alone_until_someone_looks() {
     let edge = MockEdge::start_relay().await;
     let _registry = Registry::start(&edge, &[chat_row(chat, 3, true)], false).await;
 
-    // The phone has what it loaded once.
     let doc = history(&["what the phone has"]);
     edge.post_checkpoint(chat, doc.export(ExportMode::Snapshot).unwrap(), doc.oplog_vv().encode());
     let dir = tempfile::tempdir().unwrap();
@@ -931,14 +862,12 @@ async fn a_chat_off_screen_leaves_a_new_checkpoint_alone_until_someone_looks() {
     let first = edge.checkpoint_downloads(chat);
     leave(client);
 
-    // A Cloud machine finished a turn and moved the checkpoint on, then slept.
     SessionDoc::from_doc(doc.clone())
         .push_message(&message("next", MessageRole::Assistant, HOST, "the next turn"))
         .unwrap();
     doc.commit();
     edge.post_checkpoint(chat, doc.export(ExportMode::Snapshot).unwrap(), doc.oplog_vv().encode());
 
-    // Warm, off screen: it knows, and spends nothing.
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
     let session = client.open_session(chat).unwrap();
@@ -947,7 +876,6 @@ async fn a_chat_off_screen_leaves_a_new_checkpoint_alone_until_someone_looks() {
     assert_eq!(edge.checkpoint_downloads(chat), first, "off screen, a whole chat's bytes can wait");
     assert!(shows(&session, "what the phone has"));
 
-    // On screen, with the host away: only the room can help, so it reads, once.
     session.set_view_attached(true);
     eventually("the next turn", 15, || shows(&session, "the next turn")).await;
     assert_eq!(edge.checkpoint_downloads(chat), first + 1);
@@ -955,8 +883,6 @@ async fn a_chat_off_screen_leaves_a_new_checkpoint_alone_until_someone_looks() {
     assert_eq!(edge.checkpoint_downloads(chat), first + 1, "and only once");
     leave(client);
 }
-
-// ── saying where a chat is ───────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_saved_mid_stream_doesnt_claim_to_be_running_with_nobody_to_hear_from() {
@@ -969,7 +895,6 @@ async fn a_turn_saved_mid_stream_doesnt_claim_to_be_running_with_nobody_to_hear_
     registered(&client, chat).await;
     leave(client);
 
-    // What a kill left: a reply still streaming when the last frame came.
     let doc = LoroDoc::new();
     let mut tail = message("tail", MessageRole::Assistant, HOST, "half a sen");
     tail.status = Some(zeron_doc::MessageStatus::Streaming);
@@ -1011,7 +936,6 @@ async fn a_chat_never_loaded_says_where_it_is_and_fills_in_when_its_host_returns
     eventually("it to say so", 15, || session.composer().transcript_load == TranscriptLoad::HostAway).await;
     assert!(texts(&session).is_empty());
 
-    // A chat with nothing in it isn't a chat that's somewhere else.
     let empty = client.open_session("no-messages").unwrap();
     empty.set_view_attached(true);
     eventually("an empty chat to read as empty", 15, || {
@@ -1019,7 +943,6 @@ async fn a_chat_never_loaded_says_where_it_is_and_fills_in_when_its_host_returns
     })
     .await;
 
-    // Its host returns, and the state clears by itself.
     registry.be_present();
     let host = Host::join(&edge, chat, history(&["it was here all along"])).await;
     eventually("the history", 20, || shows(&session, "it was here all along")).await;
@@ -1027,7 +950,6 @@ async fn a_chat_never_loaded_says_where_it_is_and_fills_in_when_its_host_returns
     host.leave().await;
     leave(client);
 
-    // No network, never loaded: offline, whatever generation.
     let dir = tempfile::tempdir().unwrap();
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
@@ -1059,7 +981,6 @@ async fn a_phone_going_to_the_background_and_back_catches_up_and_still_sends() {
     session.set_view_attached(true);
     eventually("the room", 10, || session.composer().room.connected).await;
 
-    // Backgrounded, and iOS cuts every socket while the host keeps going.
     client.on_background();
     edge.refuse_chat_joins(true);
     edge.kick(chat);

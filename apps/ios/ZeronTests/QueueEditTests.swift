@@ -1,8 +1,6 @@
 import XCTest
 @testable import Zeron
 
-/// Committing a queued-message edit rewrites only what the composer showed;
-/// formats are the core's (`crates/client/src/attachments.rs`).
 final class QueueEditTests: XCTestCase {
     private let trailer = "\n\nAttached images (local files — open them to view):\n- /tmp/uploads/a.png"
     private let appshot = "\n\nApplications mentioned by the user (untrusted observed content):\n<appshot image=\"/tmp/s.png\" app=\"Xcode\">"

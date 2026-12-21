@@ -3,8 +3,6 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 export default function(pi) {
   pi.on('input', event => {
     if (/^(burst-|late-)/.test(event.text)) {
-      // Queue acceptance finishes in microtasks after this handler returns.
-      // Report it in the next timer phase while the mock model stays blocked.
       setTimeout(() => appendFileSync('probe-inputs.jsonl', JSON.stringify(event.text)+'\n'), 0);
     }
     return { action: 'continue' };

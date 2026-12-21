@@ -1,7 +1,5 @@
 import XCTest
 
-/// Agent visuals in the demo transcript: rendered by their Rust workers,
-/// driven through the touch targets laid over their controls.
 final class VisualFlowTests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
@@ -25,7 +23,6 @@ final class VisualFlowTests: XCTestCase {
         snapshot(app, "dashboard")
 
         toggle.tap()
-        // The script re-renders, the worker lays out again, the target updates.
         let on = NSPredicate(format: "value == 'On'")
         expectation(for: on, evaluatedWith: toggle)
         waitForExpectations(timeout: 5)
@@ -36,7 +33,6 @@ final class VisualFlowTests: XCTestCase {
             : app.descendants(matching: .any)["Smoothing window"].firstMatch
         XCTAssertTrue(slider.exists)
         XCTAssertEqual(slider.value as? String, "3")
-        // A touch on the track moves the thumb there (1…7 in steps of 1).
         slider.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.5)).tap()
         expectation(for: NSPredicate(format: "value == '6'"), evaluatedWith: slider)
         waitForExpectations(timeout: 5)

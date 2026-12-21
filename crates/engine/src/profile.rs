@@ -1,9 +1,3 @@
-//! Workspace profile identity and storage boundaries.
-//!
-//! Stores, journals, and uploads are profile-scoped. Repositories, worktrees,
-//! agent credentials, UI settings, and the device id remain device-scoped under
-//! the engine data directory.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +12,6 @@ const LOCAL_ORG_ID: &str = "local";
 const LEGACY_UPLOADS_DIR: &str = "uploads";
 const LEGACY_UPLOADS_OWNER_FILE: &str = "legacy-uploads-owner.json";
 
-/// A resolved, immutable identity and storage boundary for one engine runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineProfile {
     scope: WorkspaceScope,
@@ -30,7 +23,6 @@ pub struct EngineProfile {
 }
 
 impl EngineProfile {
-    /// Load or create the installation's stable local identity.
     pub fn local(data_dir: &Path) -> Result<Self, EngineError> {
         let profile_id = load_or_create_local_profile_id(data_dir)?;
         let store_root = data_dir.join("profiles").join("local");
@@ -44,12 +36,10 @@ impl EngineProfile {
         })
     }
 
-    /// Resolve an authenticated profile under its account-specific storage root.
     pub fn synced(data_dir: &Path, org_id: &str, user_id: &str) -> Self {
         Self::account_scoped(data_dir, org_id, user_id, WorkspaceScope::Synced)
     }
 
-    /// Resolve the explicit development profile under its account-specific storage root.
     pub fn development(data_dir: &Path, org_id: &str, user_id: &str) -> Self {
         Self::account_scoped(data_dir, org_id, user_id, WorkspaceScope::Development)
     }
@@ -93,13 +83,6 @@ impl EngineProfile {
         &self.user_id
     }
 
-    /// Claim the historical device-global uploads cache for one account.
-    ///
-    /// Legacy transcript entries persist absolute paths under `{data_dir}/uploads`,
-    /// so moving the directory would break them. The first account opened after
-    /// upgrade becomes its durable owner and may read it as a compatibility
-    /// fallback. New writes always use [`Self::uploads_root`], and other accounts
-    /// never receive the fallback root.
     pub(crate) fn claim_legacy_uploads_root(&self) -> Result<Option<PathBuf>, EngineError> {
         if self.scope == WorkspaceScope::Local {
             return Ok(None);
@@ -163,8 +146,6 @@ fn load_or_create_local_profile_id(data_dir: &Path) -> Result<String, EngineErro
         .map_err(|err| EngineError::Other(format!("serialize local profile: {err}")))?;
     bytes.push(b'\n');
 
-    // Publish a fully-written same-directory file without replacing a profile
-    // another process may have created concurrently.
     let temp_path = data_dir.join(format!(
         ".{LOCAL_PROFILE_FILE}.tmp-{}-{}",
         std::process::id(),
@@ -287,7 +268,6 @@ fn publish_legacy_uploads_owner(
     }
 }
 
-/// Filesystem-safe form of an org/user id used by the historical synced layout.
 fn sanitize_path_id(id: &str) -> String {
     id.chars()
         .map(|c| {

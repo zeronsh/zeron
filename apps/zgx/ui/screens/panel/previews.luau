@@ -1,29 +1,9 @@
 --!strict
--- The dev servers running for a session (the engine's previews: src/
--- previews.rs, the shared state `previews`), for whoever shows them: the
--- panel's home (its Ports) and a browser tab's address suggestions. The
--- host watches one chat at a time, so the watch is shared here: it's kept
--- while anyone uses it, the chat asked for last the one watched.
---
---   previews.use(chat)       watch `chat` while in use: gives back the
---                            release (call it as the user goes, an
---                            `ui.on_cleanup`)
---   previews.services(chat)  its services (tracked): { id, name, port, url,
---                            project, device, cwd, pid, started, process,
---                            command }
---   previews.looking(chat)   asked, no answer yet (tracked)
---   previews.trouble(chat)   why local previews can't open now (the
---                            engine's words, for a tooltip or the log;
---                            never shown as they are), else nil (tracked)
---   previews.hold(chat)      its services as a list shows them: settled,
---                            and kept a while once closed (`closed`); see
---                            `M.hold`
 
 local M = {}
 
 local shared = ui.shared("previews", nil :: any)
 
--- Who uses which chat now, in the order they asked (the last one wins).
 local users: { { chat: string, n: number } } = {}
 local watched: string? = nil
 
@@ -86,26 +66,12 @@ function M.trouble(chat: string?): string?
 	return nil
 end
 
--- How long a port stays open before it's listed (a test's server, open a
--- moment, never is), and how long one listed stays after it closes (a dev
--- server restarting doesn't blink out and back).
 M.SETTLE_MS = 5000
 M.GRACE_MS = 10000
--- (The hold's clock: its timer ticks this often while a port is settling
--- or closing, and only then.)
 local TICK_MS = 250
 
--- `chat`'s services as a list shows them (call it while building: it keeps
--- state): each once it's been open `SETTLE_MS`, and on for `GRACE_MS`
--- after it closes, `closed` set. What's open as the chat's first answer
--- comes, its process older than the settling, shows at once (it was open
--- before anyone looked). A port is its service on its port: a test
--- reopening its server on a new port each run is a new one each time.
--- Tracked: gives back { service..., closed: true? }, in the order each
--- first came.
 function M.hold(chat: () -> string?): () -> { any }
 	local shown = ui.use_state({} :: { any })
-	-- Something's settling or closing: the clock runs.
 	local busy = ui.use_state(false)
 	local clock = 0
 	local seq = 0
@@ -135,7 +101,6 @@ function M.hold(chat: () -> string?): () -> { any }
 			local sv = e.sv
 			table.insert(says, `{sv.id}:{sv.port}:{e.open}:{sv.name}:{sv.url}:{sv.device}:{sv.process}:{sv.command}`)
 		end
-		-- (Only what changes what it shows: the clock's ticks set nothing.)
 		local sig = table.concat(says, "\n")
 		if sig ~= said then
 			said = sig
@@ -146,8 +111,6 @@ function M.hold(chat: () -> string?): () -> { any }
 	ui.effect(function()
 		local p = of(chat())
 		if p == nil or p.ready ~= true then
-			-- (Nothing known of it now, another chat's or none: nothing held,
-			-- and its next answer is a first one again.)
 			table.clear(held)
 			seeded = false
 			publish()
@@ -175,7 +138,6 @@ function M.hold(chat: () -> string?): () -> { any }
 			else
 				e.sv = sv
 				if not e.open then
-					-- Back while closing: open, as it was.
 					e.open = true
 					e.due = nil
 				end
@@ -193,7 +155,6 @@ function M.hold(chat: () -> string?): () -> { any }
 		end
 		publish()
 	end)
-	-- Each port's time come: listed, or gone.
 	ui.effect(function()
 		if not busy:get() then
 			return

@@ -1,5 +1,3 @@
-//! Exclusive ownership of a Cursor store while its shim is alive. The OS
-//! releases the lock on crashes; recovery only runs after acquiring it.
 use crate::HarnessError;
 use sha2::{Digest, Sha256};
 use std::{
@@ -28,7 +26,6 @@ pub(super) fn state_root() -> PathBuf {
 impl Lease {
     pub(super) async fn acquire(root: &Path, resume: Option<&str>) -> Result<Self, HarnessError> {
         let store_dir = if let Some(id) = resume {
-            // Agent ids are filenames in the shim's marker index.
             if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
                 return Err(HarnessError::Protocol("Invalid Cursor session id".into()));
             }

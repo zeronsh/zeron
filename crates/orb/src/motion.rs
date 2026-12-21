@@ -1,4 +1,3 @@
-//! Continuous animation time and bounded, independent audio envelopes.
 use std::time::Instant;
 
 #[derive(Default)]
@@ -59,7 +58,6 @@ impl Envelope {
     }
 
     fn set(&mut self, peak: f32, now: Instant) -> bool {
-        // Ignore quiet background noise; compress peaks without exceeding 1.
         let peak = if peak.is_finite() {
             peak.clamp(0.0, 1.0)
         } else {
@@ -99,7 +97,6 @@ impl AudioResponse {
     pub fn speed(&self, now: Instant) -> f64 {
         let mic = self.microphone.value(now);
         let speaker = self.speaker.value(now);
-        // A bounded, continuous combination, even when both sides overlap.
         1.0 + f64::from((1.0 - (1.0 - mic) * (1.0 - speaker)).clamp(0.0, 1.0)) * 0.3
     }
 }

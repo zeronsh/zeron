@@ -1,32 +1,13 @@
-//! `zeron://` links the system hands the app, as Zeron.app opens them
-//! (crates/ui/src/lib.rs, state.rs `open_deep_link`), in the formats both
-//! apps share (crates/notify):
-//!   zeron://notification/<target>   a clicked banner (the engine posts them
-//!                                   with the app as `ZERON_APP`): a chat, or
-//!                                   agent updates (Settings → Providers)
-//!   zeron://open/chat/<id>?workspace=<locator>
-//!                                   a chat's link, opened only in the
-//!                                   workspace it came from
-//!
-//! What to open goes to the scripts as shared `app.link`,
-//! `{ seq, chat?, settings? }` (`seq` moving with each), which the shell's
-//! route follows (ui/screens/shell/route.luau). The beta registers for them
-//! (`sh.zeron.app`'s `zeron` scheme, src/main.rs); a launch with a link
-//! (`zeron <url>`) opens it too.
-
 use std::cell::{Cell, RefCell};
 
 use zgx_script::{ScriptHost, Shared, Value};
 
-/// Where a link goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Chat(String),
     Settings(&'static str),
 }
 
-/// What `url` asks for: the target and, for a conversation link, the
-/// workspace it belongs to. None for anything else.
 pub fn parse(url: &str) -> Option<(Target, Option<String>)> {
     if let Some(target) = zeron_notify::link_target(url) {
         return Some(if target == zeron_notify::AGENT_UPDATES_TARGET {
@@ -45,14 +26,11 @@ thread_local! {
     static LAST: RefCell<Value> = RefCell::new(Value::record([("seq", Value::from(0.0))]));
 }
 
-/// A window's `app.link`.
 pub fn install(host: &ScriptHost) {
     let last = LAST.with(|l| l.borrow().clone());
     WINDOWS.with(|w| w.borrow_mut().push(host.shared("app.link", last)));
 }
 
-/// Open `url`: a banner's target at once; a chat's link once the engine says
-/// which workspace is open, and only if it's the link's.
 pub fn open(url: &str) {
     let Some((target, workspace)) = parse(url) else {
         eprintln!("zeron-zgx: links: not a Zeron link: {url}");
@@ -71,12 +49,6 @@ pub fn open(url: &str) {
     });
 }
 
-/// Banner clicks, taken in this process. The engine posts Zeron's banners,
-/// but macOS hands a click to the app its bundle names (Zeron.app's
-/// interface, this process), never to the engine that posted it, so the
-/// engine's own route (`open -a … zeron://notification/…`) never runs. As
-/// Zeron.app's interface always has (crates/ui `notify::on_click`), the
-/// click is answered here: Zeron comes forward, on the banner's chat.
 pub fn take_banner_clicks() {
     zeron_notify::on_click(|target| {
         activate();
@@ -84,14 +56,10 @@ pub fn take_banner_clicks() {
     });
 }
 
-/// A clicked banner's target (a chat, or agent updates), opened as its
-/// `zeron://notification/` link is.
 fn clicked(target: &str) {
     open(&zeron_notify::link(target));
 }
 
-/// This app to the front: a banner was clicked. (Main thread: the click
-/// comes through the AppKit delegate.)
 #[cfg(target_os = "macos")]
 fn activate() {
     use objc::{class, msg_send, sel, sel_impl};
@@ -141,8 +109,6 @@ mod tests {
         })
     }
 
-    /// A banner clicked in this process (macOS hands the click to the app,
-    /// not the engine that posted it) opens its chat as its link would.
     #[test]
     fn a_clicked_banner_opens_its_chat() {
         clicked("chat-42");

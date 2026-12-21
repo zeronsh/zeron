@@ -20,19 +20,12 @@ import uniffi.zeron_core.TerminalSession
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * One terminal on a chat's host. The Rust session keeps the emulator and the
- * output stream alive while no screen shows it, so coming back is instant
- * and the session knows what's still running.
- */
 class TerminalTab(val chatId: String, val session: TerminalSession, ordinal: Int) : TerminalListener {
     private val main = Handler(Looper.getMainLooper())
     private val scheduled = AtomicBoolean(false)
     private val observers = CopyOnWriteArraySet<() -> Unit>()
 
-    /** Position among the chat's terminals ("zsh", "zsh 2", …). */
     var ordinal by mutableIntStateOf(ordinal)
-    /** The phase as last seen on main (drives the session's chips). */
     var phase by mutableStateOf<TerminalPhase>(TerminalPhase.Connecting)
         private set
     var title by mutableStateOf<String?>(null)
@@ -42,7 +35,6 @@ class TerminalTab(val chatId: String, val session: TerminalSession, ordinal: Int
 
     val ref: TerminalRef get() = session.info()
 
-    /** "zsh", or what the running program calls itself. */
     val name: String
         get() {
             title?.takeIf { it.isNotEmpty() }?.let { return it }
@@ -50,18 +42,15 @@ class TerminalTab(val chatId: String, val session: TerminalSession, ordinal: Int
             return if (ordinal > 1) "$shell $ordinal" else shell
         }
 
-    /** The folder it started in, home-abbreviated. */
     val folder: String get() = abbreviateHome(ref.cwd)
 
     val isLive: Boolean get() = phase !is TerminalPhase.Exited && phase !is TerminalPhase.Gone
 
-    /** Called on main after each coalesced change; returns the unsubscribe. */
     fun observe(handler: () -> Unit): () -> Unit {
         observers.add(handler)
         return { observers.remove(handler) }
     }
 
-    // TerminalListener: client threads. Bursts coalesce into one pull per loop turn.
     override fun changed() {
         if (!scheduled.compareAndSet(false, true)) return
         main.post {
@@ -93,16 +82,11 @@ fun abbreviateHome(cwd: String): String {
     return if (cwd == "/root") "~" else cwd
 }
 
-/**
- * Every chat's terminals. Their refs persist, so a relaunch reattaches to
- * shells still running on their hosts (their output replays).
- */
 class TerminalStore(context: Context, private val client: () -> CoreClient?) {
     private val prefs = context.getSharedPreferences("terminals", 0)
     private val tabs = HashMap<String, MutableList<TerminalTab>>()
     private val restored = HashSet<String>()
     private val _changes = MutableSharedFlow<String>(extraBufferCapacity = 64)
-    /** Chat ids whose terminals came, went, or changed phase. */
     val changes: SharedFlow<String> = _changes
     var dark = false
         set(value) {
@@ -115,7 +99,6 @@ class TerminalStore(context: Context, private val client: () -> CoreClient?) {
         return tabs[chatId].orEmpty().toList()
     }
 
-    /** Open a shell on the chat's host. */
     suspend fun open(chatId: String, cols: Int, rows: Int): TerminalTab {
         val client = client() ?: throw CoreException.Closed()
         restore(chatId)
@@ -128,13 +111,11 @@ class TerminalStore(context: Context, private val client: () -> CoreClient?) {
         return tab
     }
 
-    /** End the shell on its host and forget it. */
     fun close(tab: TerminalTab) {
         tab.session.end()
         forget(tab)
     }
 
-    /** Forget a tab whose shell already ended. */
     fun forget(tab: TerminalTab) {
         tab.session.detach()
         tabs[tab.chatId]?.remove(tab)
@@ -146,7 +127,6 @@ class TerminalStore(context: Context, private val client: () -> CoreClient?) {
         val tab = TerminalTab(chatId, session, ordinal)
         relay.target = tab
         tab.onPhaseChange = {
-            // A terminal its host forgot can't come back.
             if (tab.phase is TerminalPhase.Gone) forget(tab) else _changes.tryEmit(chatId)
         }
         session.setDark(dark)
@@ -194,7 +174,6 @@ class TerminalStore(context: Context, private val client: () -> CoreClient?) {
         prefs.edit().clear().apply()
     }
 
-    /** The session exists before its tab (the listener is a constructor argument): this forwards once it does. */
     private class ListenerRelay : TerminalListener {
         @Volatile var target: TerminalTab? = null
         override fun changed() { target?.changed() }

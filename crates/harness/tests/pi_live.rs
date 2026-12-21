@@ -1,4 +1,3 @@
-//! Real native Pi, isolated settings, and a local provider (no network/API spend).
 #![cfg(unix)]
 use futures::StreamExt;
 use std::{os::unix::fs::PermissionsExt, time::Duration};
@@ -94,12 +93,16 @@ async fn real_pi_mock_lifecycle() {
             auto_approve: true,
             access: Default::default(),
             plan: false,
+            code_mode: false,
+            zeron_mcp_only: false,
             resume: session.clone(),
             attachments: vec![],
             worktree: None,
             mcp: None,
             env: Default::default(),
             extra_mcp: Vec::new(),
+            system_instructions: None,
+            disable_native_subagents: false,
         };
         let previous_session = session.clone();
         let mut stream = harness.run(request, controls).await.unwrap();
@@ -176,9 +179,6 @@ async fn real_pi_mock_lifecycle() {
             assert_eq!(text, format!("MOCK:{prompt}"));
         }
     }
-    // Unsaved extension entries are not equivalent to an empty conversation, so
-    // the UUID is not recreated. Pi has no public RPC to restore them; the chat
-    // continues in a new session and says so instead of failing every message.
     let (_, steering) = mpsc::channel(1);
     let controls = RunControls {
         realtime: None,
@@ -199,12 +199,16 @@ async fn real_pi_mock_lifecycle() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: session.clone(),
         attachments: vec![],
         worktree: None,
         mcp: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let events: Vec<_> = tokio::time::timeout(
         Duration::from_secs(20),
@@ -276,12 +280,16 @@ async fn real_pi_steering_bursts_share_the_next_model_call() {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         mcp: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut stream = harness.run(request, controls).await.unwrap();
     let calls = cwd.join("probe-model-calls.jsonl");
@@ -313,8 +321,6 @@ async fn real_pi_steering_bursts_share_the_next_model_call() {
     let snapshot = wait_probe_lines(&calls, 2).await;
     assert_eq!(snapshot.len(), 2);
     assert_eq!(snapshot[1], serde_json::json!(burst));
-    // Anything arriving after the next call began belongs to the following
-    // step, rather than being claimed as part of the already-running call.
     let late = vec!["late-1", "late-2", "late-3"];
     for prompt in &late {
         tx.send(SteerMessage::text(*prompt)).await.unwrap();

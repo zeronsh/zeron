@@ -1,22 +1,3 @@
-//! Agent visuals as sandboxed Luau programs.
-//!
-//! An agent's `show_visual` call carries a Luau script. The script builds its
-//! data once and returns a view function; the view returns a tree of `ui.*`
-//! nodes (layout, text, stats, tables, charts, controls, canvases, 3D scenes).
-//! Zeron renders that tree with native elements, so a visual scrolls, clips,
-//! takes input, and sits on frosted glass exactly like the transcript around
-//! it, on every platform. Interactivity is Lua: controls call handlers that
-//! change the script's state, and Zeron renders the view again.
-//!
-//! The style rules are the API: colors are theme tokens, text sizes are steps
-//! on the transcript's type scale, the font is always the interface font, and
-//! layout nodes have no fills, borders, or shadows to reach for.
-//!
-//! Scripts run in a Luau sandbox with no I/O, a memory cap, and a time budget
-//! per call, so a runaway script fails with an error instead of freezing the
-//! app. `math.random` is seeded from the visual's id before every call, so a
-//! script's random data is the same on every render and every device.
-
 pub mod assets;
 mod draw;
 pub mod image;
@@ -46,12 +27,9 @@ pub use scene::{
 };
 pub use style::{Align, CHART_SERIES, Color, Justify, TOKEN_NAMES, TextSize, Token, Weight};
 
-/// Largest script `show_visual` accepts.
 pub const MAX_SCRIPT_BYTES: usize = 256 * 1024;
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
-/// Setup and view calls may take this long before they fail.
 const CALL_BUDGET: Duration = Duration::from_millis(250);
-/// A canvas or scene draw runs per frame while animating.
 const DRAW_BUDGET: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -74,11 +52,8 @@ impl From<mlua::Error> for VisualError {
     }
 }
 
-/// The innermost message of a Lua error, without mlua's wrapping.
 fn describe(error: &mlua::Error) -> String {
     match error {
-        // A Rust callback's error carries no position; take the script line
-        // that called it from the traceback.
         mlua::Error::CallbackError { cause, traceback } => {
             let message = describe(cause);
             match traceback
@@ -101,7 +76,6 @@ fn describe(error: &mlua::Error) -> String {
     }
 }
 
-/// Arguments a node passes to its handler.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HandlerArg {
     None,
@@ -111,15 +85,12 @@ pub enum HandlerArg {
     Point(f32, f32),
 }
 
-/// One run of a canvas's draw function.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasDrawing {
     pub commands: Vec<DrawCmd>,
-    /// The drawing read `g.pointer`, so it responds to where the pointer is.
     pub reads_pointer: bool,
 }
 
-/// One visual's live program.
 pub struct Visual {
     lua: Lua,
     view: Function,
@@ -134,8 +105,6 @@ pub struct Visual {
 const MAX_LOG_LINES: usize = 200;
 
 impl Visual {
-    /// Compile and run a script's setup. `seed` keeps its random numbers
-    /// stable (derive it from the visual's id).
     pub fn load(source: &str, seed: u64) -> Result<Self, VisualError> {
         if source.len() > MAX_SCRIPT_BYTES {
             return Err(VisualError::script(format!(
@@ -153,8 +122,6 @@ impl Visual {
         let ticks = Cell::new(0u32);
         let watched = deadline.clone();
         lua.set_interrupt(move |_| {
-            // Reading the clock on every safepoint is measurable; every 256th
-            // is plenty to stop a runaway loop within a few milliseconds.
             let tick = ticks.get().wrapping_add(1);
             ticks.set(tick);
             if tick.is_multiple_of(256)
@@ -252,7 +219,6 @@ impl Visual {
         })
     }
 
-    /// Give the script its asset files (textures, models).
     pub fn with_assets(mut self, assets: Assets) -> Self {
         self.assets = assets;
         self
@@ -274,8 +240,6 @@ impl Visual {
         Ok(result?)
     }
 
-    /// Run the view and parse its tree. Handler ids in the tree stay valid
-    /// until the next render.
     pub fn render(&mut self) -> Result<Node, VisualError> {
         let value = self.budgeted(CALL_BUDGET, || self.view.call::<Value>(()))?;
         let mut parser = node::Parser::new();
@@ -294,7 +258,6 @@ impl Visual {
             .ok_or_else(|| VisualError::script("stale handler"))
     }
 
-    /// Call an event handler. The caller renders again afterwards.
     pub fn call(&mut self, id: HandlerId, arg: HandlerArg) -> Result<(), VisualError> {
         let handler = self.handler(id)?.clone();
         self.budgeted(CALL_BUDGET, || match arg {
@@ -306,7 +269,6 @@ impl Visual {
         })
     }
 
-    /// Run a canvas's draw function at a size, in design pixels.
     pub fn draw_canvas(
         &mut self,
         id: HandlerId,
@@ -320,8 +282,6 @@ impl Visual {
             .commands)
     }
 
-    /// [`Visual::draw_canvas`], also reporting whether the drawing read the
-    /// pointer.
     pub fn draw_canvas_traced(
         &mut self,
         id: HandlerId,
@@ -344,7 +304,6 @@ impl Visual {
         })
     }
 
-    /// Run a scene's draw function.
     pub fn draw_scene(&mut self, id: HandlerId, time: f64) -> Result<Scene, VisualError> {
         let draw = self.handler(id)?.clone();
         let scene = self
@@ -354,13 +313,11 @@ impl Visual {
         Ok(scene.take::<Scene>()?)
     }
 
-    /// Lines the script printed, oldest first.
     pub fn logs(&self) -> Vec<String> {
         self.logs.borrow().clone()
     }
 }
 
-/// Round tick values covering `lo..=hi`, about `count` of them.
 pub fn nice_ticks(lo: f64, hi: f64, count: usize) -> Vec<f64> {
     let (lo, hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
     if !lo.is_finite() || !hi.is_finite() {
@@ -384,7 +341,6 @@ pub fn nice_ticks(lo: f64, hi: f64, count: usize) -> Vec<f64> {
         };
     let mut out = Vec::new();
     let mut v = (lo / step).ceil() * step;
-    // Snap away float noise (0.6000000000000001) at the step's precision.
     let digits = 10f64.powi((-step.log10().floor()).max(0.0) as i32);
     while v <= hi + step * 1e-9 && out.len() < 100 {
         out.push(((v / step).round() * step * digits).round() / digits);
@@ -393,7 +349,6 @@ pub fn nice_ticks(lo: f64, hi: f64, count: usize) -> Vec<f64> {
     out
 }
 
-/// What `show_visual` learned by running a script before showing it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
     pub nodes: usize,
@@ -401,15 +356,10 @@ pub struct Report {
     pub logs: Vec<String>,
 }
 
-/// Run a script the way the desktop will: setup, the first render, every
-/// canvas and scene draw, and then each tab, toggle, slider end, and button
-/// once with a render after each. The first failure comes back with where
-/// it happened, so the agent can fix the script before the reader sees it.
 pub fn check(source: &str, seed: u64) -> Result<Report, VisualError> {
     check_with_assets(source, seed, Assets::default())
 }
 
-/// [`check`] for a script shipped with asset files.
 pub fn check_with_assets(source: &str, seed: u64, assets: Assets) -> Result<Report, VisualError> {
     let mut visual = Visual::load(source, seed)?.with_assets(assets);
     let tree = visual.render()?;
@@ -419,7 +369,6 @@ pub fn check_with_assets(source: &str, seed: u64, assets: Assets) -> Result<Repo
     let mut interactions = Vec::new();
     collect_interactions(&tree, &mut interactions);
     for (describe, path, arg) in interactions.into_iter().take(24) {
-        // Ids are per render; find the control again in the current tree.
         let current = visual.render()?;
         let Some(id) = handler_at(&current, &path) else {
             continue;
@@ -521,7 +470,6 @@ fn exercise_draws(
     Ok(())
 }
 
-/// Child nodes in render order, including table cells.
 pub fn children(node: &Node) -> Box<dyn Iterator<Item = &Node> + '_> {
     match &node.kind {
         NodeKind::Stack(stack) => Box::new(stack.children.iter()),
@@ -610,7 +558,6 @@ fn handler_at(node: &Node, path: &[usize]) -> Option<HandlerId> {
     }
 }
 
-/// A stable seed from a visual's id.
 pub fn seed_for(id: &str) -> u64 {
     id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)

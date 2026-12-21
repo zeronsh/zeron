@@ -1,6 +1,3 @@
-//! Bounded, bidirectional streams over either a socket or an ordered DataChannel.
-//! Each stream has an independent receive window, so a stalled response does
-//! not stall other requests. END is a half-close; CANCEL aborts both directions.
 use std::{
     collections::HashMap,
     io,
@@ -36,16 +33,12 @@ pub type BoxIo = Box<dyn Io>;
 #[async_trait::async_trait]
 pub trait Connector: Send + Sync + 'static {
     async fn connect(&self, service: &str) -> anyhow::Result<BoxIo>;
-    /// [`Self::connect`] for a stream a known peer device opened. Services
-    /// scoped to one device (sign-in callbacks) check `peer`; the rest ignore it.
     async fn connect_from(&self, peer: Option<&str>, service: &str) -> anyhow::Result<BoxIo> {
         let _ = peer;
         self.connect(service).await
     }
 }
 
-/// A connector serving one authenticated peer: every open it handles is
-/// attributed to that device.
 pub struct PeerScoped {
     peer: String,
     inner: Arc<dyn Connector>,
@@ -196,7 +189,6 @@ impl Mux {
     pub fn is_closed(&self) -> bool {
         self.0.stop.is_cancelled()
     }
-    /// Streams open on this connection right now.
     pub fn stream_count(&self) -> usize {
         self.0.slots.lock().unwrap().len()
     }
@@ -273,8 +265,6 @@ impl Mux {
             };
             let graceful = tokio::select! { _ = cancel.cancelled() => false, result = async { tokio::try_join!(sending, receiving) } => result.is_ok() };
             mux.0.slots.lock().unwrap().remove(&id);
-            // Queue cancellation with backpressure; closing the connection also
-            // interrupts this send. No unbounded task/frame queue on stream drop.
             if !graceful {
                 let _ = mux.send(Frame::new(CANCEL, id, Vec::new())).await;
             }
@@ -337,7 +327,7 @@ impl Mux {
         let slot = self.0.slots.lock().unwrap().get(&frame.id).cloned();
         let Some(slot) = slot else {
             return Ok(());
-        }; // late frames after cancellation
+        };
         match frame.kind {
             READY => {
                 if let Some(ready) = slot.ready.lock().unwrap().take() {
@@ -362,8 +352,6 @@ impl Mux {
                 slot.credit.add_permits(count);
             }
             DATA | WS_DATA | END | WS_CLOSE => {
-                // The peer cannot queue more than its advertised window. Tiny
-                // frames are bounded too: abusive streams are cancelled.
                 if matches!(frame.kind, DATA | WS_DATA) {
                     anyhow::ensure!(
                         !frame.data.is_empty()
@@ -433,10 +421,16 @@ impl AsyncWrite for Stream {
     }
 }
 
-pub fn local(connector: Arc<dyn Connector>, stop: CancellationToken) -> Mux {
-    // An actual local socket keeps the framing/flow-control path identical to P2P.
+pub fn local(connector: Arc<dyn Connector>, stop: CancellationToken) -> io::Result<Mux> {
+    if stop.is_cancelled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "local preview stopped",
+        ));
+    }
+    let _handle = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
     #[cfg(unix)]
-    let (a, b) = tokio::net::UnixStream::pair().expect("local preview socket pair");
+    let (a, b) = tokio::net::UnixStream::pair()?;
     #[cfg(not(unix))]
     let (a, b) = tokio::io::duplex(WINDOW);
     let (ar, aw) = tokio::io::split(a);
@@ -453,5 +447,54 @@ pub fn local(connector: Arc<dyn Connector>, stop: CancellationToken) -> Mux {
         false,
         stop.child_token(),
     );
-    client
+    Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopConnector;
+    #[async_trait::async_trait]
+    impl Connector for NoopConnector {
+        async fn connect(&self, _service: &str) -> anyhow::Result<BoxIo> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    #[test]
+    fn local_returns_error_when_stop_is_already_cancelled() {
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let err = match local(Arc::new(NoopConnector), stop) {
+            Ok(_) => panic!("expected error for cancelled token"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn local_returns_error_without_panicking_outside_runtime() {
+        let stop = CancellationToken::new();
+        assert!(local(Arc::new(NoopConnector), stop).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_returns_error_without_panicking_while_runtime_is_shutting_down() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        drop(rt);
+        let _guard = handle.enter();
+        let stop = CancellationToken::new();
+        let err = match local(Arc::new(NoopConnector), stop) {
+            Ok(_) => panic!("expected error while runtime is shut down"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
 }

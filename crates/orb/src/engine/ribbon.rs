@@ -1,6 +1,3 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Ribbon / ring: undulating sash or face-on breathing ring.
-
 use crate::engine::{
     core::{Dot, Frame, make_proj, radius_scale, with_fib_dirs},
     profiles::{MAX_GHOST_N, MAX_LANES, MAX_SEGS, ModeOpts, count_usize},
@@ -42,7 +39,6 @@ pub fn draw_ribbon_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let vx = -uz * sta;
     let vy = cta;
     let vz = ux * sta;
-    // plane normal n = u × v
     let nx = uy * vz - uz * vy;
     let ny = uz * vx - ux * vz;
     let nz = ux * vy - uy * vx;

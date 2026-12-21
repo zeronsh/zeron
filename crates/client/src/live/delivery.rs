@@ -1,7 +1,3 @@
-//! The room outbox and host discovery are separate delivery obligations.
-//! Persist the wake until the edge accepts it AND all local rows are ACKed.
-//! Restart recovery opens these rooms without depending on viewport/preloads.
-
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,15 +23,12 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
                     active.remove(&chat);
                 }
             }
-            // What's waiting is on disk, and goes on the way back.
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = zeron_sync::wake::until_awake() => {}
             }
             let Some(inner) = weak.upgrade() else { return };
             let Some(live) = inner.live() else { return };
-            // Preserve the scan cursor while full: wrapping here would let
-            // the same first page reclaim every released slot.
             if active.len() < MAX_ACTIVE {
                 match live.store.pending_viewer_deliveries(&after, 64) {
                     Ok(page) => {
@@ -55,7 +48,6 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
                             tasks.spawn(async move {
                                 tokio::select! {
                                     _ = cancel.cancelled() => {},
-                                    // Yield stalled receipts to later destinations.
                                     _ = tokio::time::timeout(Duration::from_secs(12), deliver(inner, &chat)) => {},
                                 }
                                 chat
@@ -76,8 +68,6 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
 }
 
 async fn deliver(weak: std::sync::Weak<ClientInner>, chat: &str) {
-    // Hold the session (not the account) while delivering: a detached room
-    // must remain alive through its outgoing ACK, including queue-only writes.
     let _session = {
         let Some(inner) = weak.upgrade() else { return };
         let Ok(session) = inner.resume_delivery(chat) else {
@@ -100,8 +90,6 @@ async fn deliver(weak: std::sync::Weak<ClientInner>, chat: &str) {
             }
         };
         let rows_flushed = live.store.has_pending_chat_updates(chat).ok() == Some(false);
-        // No registry wait: hosts durably admit a wake before CreateChat
-        // arrives and default missing rows to chat2 (the born-chat race).
         let result = async {
             let token = inner.tokens.bearer().await?;
             let response = crate::auth::http()
@@ -112,10 +100,6 @@ async fn deliver(weak: std::sync::Weak<ClientInner>, chat: &str) {
                 .send()
                 .await
                 .map_err(|err| crate::ClientError::Network(err.to_string()))?;
-            // Another owner's device (403) or a chat id its room refuses
-            // (400): no retry can change that, so the wake is settled. The
-            // receipt still waits for the outgoing rows. Unclaimed (404:
-            // the host has not connected yet) and 5xx retry.
             if matches!(response.status().as_u16(), 400 | 403) {
                 tracing::warn!(%chat, status = response.status().as_u16(), "host wake refused; not retrying");
                 return Ok(());
@@ -132,8 +116,6 @@ async fn deliver(weak: std::sync::Weak<ClientInner>, chat: &str) {
         if result.is_ok() && rows_flushed {
             match live.store.has_pending_chat_updates(chat) {
                 Ok(false) => {
-                    // This wake was posted AFTER the outgoing row ACKs. A
-                    // wake sent before them can catch up to an empty room.
                     if let Some(version) = version {
                         if let Err(err) = live.store.complete_sync_job(chat, JOB, version) {
                             tracing::warn!(%err, %chat, "delivery receipt completion failed");

@@ -1,19 +1,12 @@
-//! A live voice caption: the tail of the current utterance, its streamed words
-//! veiled in exactly like transcript text, and the previous utterance fading
-//! out when the speaker turn changes.
 use crate::{ElemVeil, VeilSpan, slice_spans, veil_opacity};
 use std::time::Instant;
 
-/// The previous utterance fades out over this long when the turn changes.
 pub const CAPTION_EXIT_MS: f32 = 180.0;
 
-/// Text tail of `text` holding at most `max` characters, ellipsized in front.
 pub fn caption_tail(text: &str, max: usize) -> String {
     caption_window(text, max).0
 }
 
-/// The shown tail, the byte offset in `text` where it starts, and the length
-/// of the ellipsis in front of it.
 fn caption_window(text: &str, max: usize) -> (String, usize, usize) {
     let start = text.len() - text.trim_start().len();
     let end = text.trim_end().len().max(start);
@@ -36,18 +29,13 @@ fn caption_window(text: &str, max: usize) -> (String, usize, usize) {
     )
 }
 
-/// One frame of a caption.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptionFrame {
     pub text: String,
-    /// Veiled byte ranges of `text` and their opacity (0..1).
     pub spans: Vec<VeilSpan>,
-    /// The previous utterance while it fades out, and its opacity.
     pub previous: Option<(String, f32)>,
 }
 
-/// Veil state for one call's caption. Advance it with the current utterance
-/// on every frame while [`is_animating`](Self::is_animating).
 pub struct CaptionVeil {
     max_chars: usize,
     item: Option<String>,
@@ -67,11 +55,6 @@ impl CaptionVeil {
         }
     }
 
-    /// Advance to `text` of utterance `item` at `now`. A new item fades the
-    /// previous caption out and the new one in from empty; a final that
-    /// repeats its partials never re-animates. Reduced motion shows text
-    /// directly but keeps tracking it, so turning motion back on mid-call
-    /// does not re-fade what is already on screen.
     pub fn advance(
         &mut self,
         item: Option<&str>,
@@ -111,7 +94,6 @@ impl CaptionVeil {
         }
     }
 
-    /// Something is still fading (as of the last advance): keep repainting.
     pub fn is_animating(&self) -> bool {
         self.veil.is_fading() || self.outgoing.is_some()
     }
@@ -130,7 +112,6 @@ mod tests {
     fn caption_keeps_the_latest_words_of_a_long_utterance() {
         assert_eq!(caption_tail("  short  ", 10), "short");
         assert_eq!(caption_tail("one two three four five", 9), "…four five");
-        // Multibyte text is cut on character boundaries.
         assert_eq!(caption_tail("ñandú camión", 6), "…camión");
         assert_eq!(caption_tail("   ", 6), "");
     }
@@ -146,7 +127,6 @@ mod tests {
         assert_eq!(frame.spans.len(), 2);
         assert_eq!(frame.spans[1].0, 5..11);
         assert!(caption.is_animating());
-        // The final repeats the partials: nothing re-animates.
         let frame = caption.advance(Some("a"), "Hello there", at(t0, 900), false);
         assert!(frame.spans.is_empty());
         assert!(!caption.is_animating());
@@ -157,8 +137,6 @@ mod tests {
         let t0 = Instant::now();
         let mut caption = CaptionVeil::new(9);
         caption.advance(Some("a"), "one two three four", t0, false);
-        // Settle, then append: only the new word is veiled, at its position in
-        // the ellipsized tail rather than the full utterance.
         caption.advance(Some("a"), "one two three four", at(t0, 900), false);
         let frame = caption.advance(Some("a"), "one two three four five", at(t0, 1000), false);
         assert_eq!(frame.text, "…four five");
@@ -197,7 +175,6 @@ mod tests {
         let frame = caption.advance(Some("b"), "Hello", at(t0, 50), true);
         assert!(frame.spans.is_empty());
         assert!(frame.previous.is_none());
-        // Motion back on: the text already shown stays settled.
         let frame = caption.advance(Some("b"), "Hello", at(t0, 900), false);
         assert!(frame.spans.is_empty());
     }

@@ -1,10 +1,6 @@
 import ActivityKit
 import Foundation
 
-/// Mirrors the call into its Live Activity (`ZeronLiveActivity`): requested
-/// when a call starts (the app is in front then), updated as the orb changes
-/// state and ended with the call. The Dynamic Island only shows it once Zeron
-/// leaves the screen. Its mute and end buttons drive this controller's call.
 @MainActor
 final class VoiceActivityController {
     private weak var voice: RemoteVoiceController?
@@ -14,8 +10,6 @@ final class VoiceActivityController {
     private var sentAt = Date.distantPast
     private var pending: Task<Void, Never>?
 
-    /// Orb states flip with every sentence; the island needs at most one
-    /// update a second to keep up.
     private static let interval: TimeInterval = 1
 
     func attach(to voice: RemoteVoiceController) {
@@ -27,7 +21,6 @@ final class VoiceActivityController {
             case .end: voice?.stop()
             }
         }
-        // A call never outlives its process: anything still showing is stale.
         Task {
             for stale in Activity<VoiceActivityAttributes>.activities where stale.id != activity?.id {
                 await stale.end(nil, dismissalPolicy: .immediate)
@@ -46,7 +39,6 @@ final class VoiceActivityController {
         }
         pending?.cancel()
         let delay = Self.interval - Date().timeIntervalSince(sentAt)
-        // Mute, end and the call going live answer at once; orb flips settle.
         let urgent = state.muted != sent?.muted || state.since != sent?.since
         pending = Task { [weak self] in
             if !urgent, delay > 0 {

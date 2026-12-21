@@ -1,9 +1,3 @@
--- Reload Zeron (the app relaunched whole, src/relaunch.rs) and Reload
--- interface (its scripts evaluated again in place): each a command of the
--- shell's and a row of the palette, found by what someone would type, and
--- each asking the host. On the shell in ui/shell_fixture.luau, the host's
--- calls answered by ui/settings_stub.luau.
-
 local function calls(app: any): { string }
 	return (app:state("settings_stub_calls") :: any) or {}
 end
@@ -19,7 +13,6 @@ local function open(): any
 	return app
 end
 
--- `text` in the palette's field (in place of what was there), the palette opened first if it's closed.
 local function search(app: any, text: string)
 	if app:state("shell_palette_open") ~= true then
 		app:command("shell.palette")

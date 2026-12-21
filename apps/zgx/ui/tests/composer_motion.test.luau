@@ -11,7 +11,7 @@ local function geometry(height: number, header: number?, corner: number?)
 	}, false)
 end
 
-test("composer transition: width changes once after a full expanded line fits", function()
+test("composer transition: width changes once while horizontal insets glide smoothly", function()
 	local a, b = geometry(22), geometry(220)
 	local changes, last = 0, a.text.width
 	local previous = Motion.frame(a, b, 0)
@@ -20,10 +20,11 @@ test("composer transition: width changes once after a full expanded line fits", 
 		expect(g.text.width == a.text.width or g.text.width == b.text.width).to_be(true)
 		if g.text.width ~= last then
 			changes += 1
-			-- A discrete width change must not also jump the vertical field.
-			expect(math.abs(g.text.top - previous.text.top) < 1).to_be(true)
-			expect(math.abs(g.text.height - previous.text.height) < 5).to_be(true)
 		end
+		expect(math.abs(g.text.left - previous.text.left) < 2).to_be(true)
+		expect(math.abs(g.text.right - previous.text.right) < 2).to_be(true)
+		expect(math.abs(g.text.top - previous.text.top) < 1).to_be(true)
+		expect(math.abs(g.text.height - previous.text.height) < 5).to_be(true)
 		last = g.text.width
 		previous = g
 		expect(g.text.height >= 22).to_be(true)
@@ -37,17 +38,25 @@ test("composer transition: width changes once after a full expanded line fits", 
 	expect(Motion.frame(a, b, 1)).to_equal(b)
 end)
 
-test("composer transition: headers and rounder controls remain inside a valid frame", function()
+test("composer transition: headers and rounder controls remain inside a valid frame without overlapping text", function()
 	local a, b = geometry(22), geometry(500, 90, 45)
 	for _, pair in { { a, b }, { b, a } } do
+		local from, to = pair[1], pair[2]
+		local prev = Motion.frame(from, to, 0)
 		for i = 0, 100 do
-			local g = Motion.frame(pair[1], pair[2], i / 100)
+			local g = Motion.frame(from, to, i / 100)
 			expect(g.header_height <= g.text.top + 0.001).to_be(true)
 			expect(g.text.height >= 22).to_be(true)
 			expect(g.text.top + g.text.height <= g.height - 2 + 0.001).to_be(true)
-			if not g.expanded then
+			expect(math.abs(g.text.left - prev.text.left) < 2).to_be(true)
+			expect(math.abs(g.controls.leading.left - prev.controls.leading.left) < 2).to_be(true)
+			local inner_h = g.height - Layout.BORDER * 2
+			local leading_top = inner_h - g.controls.leading.bottom - g.controls.leading.height
+			local check_h = if to.expanded then Motion.clip_height(g, to) else to.text.height
+			if g.text.top + check_h > leading_top + 0.01 then
 				expect(g.controls.leading.left + 28 < g.text.left).to_be(true)
 			end
+			prev = g
 		end
 	end
 end)
@@ -71,4 +80,80 @@ test("composer transition: changes above the cap do not change the visual destin
 	expect(Motion.same_destination(a, constraints)).to_be(true)
 	expect(Motion.same_destination(a, geometry(100))).to_be(false)
 	expect(Motion.same_destination(a, geometry(500, 30))).to_be(false)
+end)
+
+test("composer transition: editor height holds room during growth and settles to the visible clip", function()
+	local compact = geometry(22)
+	local three = geometry(66)
+	local six = geometry(132)
+	local capped = geometry(500)
+
+	expect(Motion.editor_height(compact, compact, { unwrapped_width = 40, wrapped_height = 22, line_height = 22 })).to_be(22)
+	expect(Motion.editor_height(three, three, { unwrapped_width = 40, wrapped_height = 66, line_height = 22 })).to_be(66)
+	expect(Motion.editor_height(capped, capped, { unwrapped_width = 40, wrapped_height = 500, line_height = 22 })).to_be(240)
+
+	local growing = Motion.frame(three, six, 0.25)
+	expect(Motion.editor_height(growing, six, { unwrapped_width = 40, wrapped_height = 132, line_height = 22 })).to_be(132)
+
+	local shrinking = Motion.frame(six, three, 0.25)
+	expect(Motion.editor_height(shrinking, three, { unwrapped_width = 40, wrapped_height = 66, line_height = 22 })).to_be(shrinking.text.height)
+
+	expect(Motion.editor_height(three, three, { unwrapped_width = 40, wrapped_height = 110, line_height = 22 })).to_be(110)
+
+	local opening = Motion.frame(compact, six, 0.1)
+	expect(opening.expanded).to_be(false)
+	expect(Motion.editor_height(opening, six, { unwrapped_width = 600, wrapped_height = 132, line_height = 22 }) > six.text.height).to_be(true)
+	local opened = Motion.frame(compact, six, 0.9)
+	expect(opened.expanded).to_be(true)
+	expect(Motion.editor_height(opened, six, { unwrapped_width = 600, wrapped_height = 132, line_height = 22 })).to_be(six.text.height)
+
+	expect(Motion.editor_height(
+		compact,
+		compact,
+		{ unwrapped_width = 360, wrapped_height = 22, line_height = 22 },
+		480
+	) >= Layout.TEXT_MIN_VIEWPORT).to_be(true)
+
+	local opening_cap = Motion.frame(compact, capped, 0.1)
+	expect(Motion.editor_height(opening_cap, capped, { unwrapped_width = 600, wrapped_height = 500, line_height = 22 })).to_be(240)
+end)
+
+test("composer transition: clip height opens to the pill bottom during compact-width expansion", function()
+	local compact = geometry(22)
+	local two_lines = geometry(44)
+	local six = geometry(132)
+
+	expect(Motion.clip_height(compact, compact)).to_be(compact.text.height)
+	expect(Motion.clip_height(two_lines, two_lines)).to_be(two_lines.text.height)
+	expect(Motion.clip_height(six, six)).to_be(six.text.height)
+
+	local frame1 = Motion.frame(compact, two_lines, 0.2)
+	expect(frame1.expanded).to_be(false)
+	expect(frame1.text.height < 44).to_be(true)
+	expect(Motion.clip_height(frame1, two_lines) >= 44).to_be(true)
+	expect(Motion.clip_height(frame1, two_lines) <= two_lines.text.height).to_be(true)
+
+	local opened = Motion.frame(compact, two_lines, 0.9)
+	expect(opened.expanded).to_be(true)
+	expect(Motion.clip_height(opened, two_lines)).to_be(opened.text.height)
+end)
+
+test("composer transition: editor width holds destination width during inset glide and defers to layout settled", function()
+	local compact = geometry(22)
+	local two_lines = geometry(44)
+	local six = geometry(132)
+
+	expect(Motion.editor_width(compact, compact, 660)).to_be_nil()
+	expect(Motion.editor_width(two_lines, two_lines, 660)).to_be_nil()
+	expect(Motion.editor_width(Motion.frame(two_lines, six, 0.5), six, 660)).to_be_nil()
+
+	for _, p in { 0, 0.2, 0.5, 0.8 } do
+		local g = Motion.frame(compact, two_lines, p)
+		expect(Motion.editor_width(g, two_lines, 660)).to_be(two_lines.text.width)
+		expect(Motion.editor_width(g, two_lines, 500)).to_be(500 - Layout.BORDER * 2 - two_lines.text.left - two_lines.text.right)
+	end
+	expect(Motion.editor_width(Motion.frame(compact, two_lines, 1), two_lines, 660)).to_be_nil()
+
+	local shrinking = Motion.frame(two_lines, compact, 0.4)
+	expect(Motion.editor_width(shrinking, compact, 660)).to_be(compact.text.width)
 end)

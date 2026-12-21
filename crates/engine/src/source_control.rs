@@ -1,8 +1,3 @@
-//! Pure source-control remote and branch normalization.
-//!
-//! Process execution and provider calls intentionally live outside this layer so
-//! remote parsing and head selector construction remain deterministic and testable.
-
 #[path = "source_control_review_threads.rs"]
 mod review_threads;
 
@@ -17,6 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+use zeron_plugin_guard::commands::GhProcessGroup;
 use zeron_proto::{
     ChangeRequestListItem, ChangeRequestMergeability, ChangeRequestReviewDecision,
     ChangeRequestState, ChangeRequestSummary,
@@ -25,9 +21,7 @@ use zeron_proto::{
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GITHUB_TIMEOUT: Duration = Duration::from_secs(20);
 const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
-/// `ssh -G` only reads configuration; it never connects.
 const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
-/// `repository()` follows renames: the old name resolves to the current one.
 const GITHUB_REPOSITORY_QUERY: &str =
     "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { nameWithOwner } }";
 const GITHUB_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -54,8 +48,6 @@ fn remove_nulls(value: &mut serde_json::Value) {
     }
 }
 
-/// GitHub connection cursors are short opaque base64 tokens. Anything else is
-/// rejected before it reaches the provider.
 pub fn valid_page_cursor(cursor: &str) -> bool {
     (1..=256).contains(&cursor.len())
         && cursor
@@ -63,7 +55,6 @@ pub fn valid_page_cursor(cursor: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+/=_-:".contains(&b))
 }
 
-/// Strictly one repository; reject search qualifiers and unscoped requests.
 pub fn valid_pr_repository(repository: &str) -> bool {
     let parts: Vec<_> = repository.split('/').collect();
     parts.len() == 2
@@ -83,14 +74,11 @@ type PrFetch = futures::future::Shared<futures::future::BoxFuture<'static, PrRes
 #[derive(Default)]
 struct PrRequestCache {
     entries: Vec<(String, Instant, PrResult)>,
-    /// Reads awaiting GitHub, joined by identical requests. The id tells a
-    /// finishing read whether a write has replaced or dropped it meanwhile.
     in_flight: std::collections::HashMap<String, (u64, PrFetch)>,
     next_fetch: u64,
     rate_limited_at: Option<Instant>,
 }
 
-/// Repository identity extracted from a Git remote URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRemote {
     pub host: String,
@@ -98,7 +86,6 @@ pub struct GitRemote {
     pub repository: String,
 }
 
-/// Normalized branch context used to query a change request provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchHeadContext {
     pub local_branch: String,
@@ -112,7 +99,6 @@ pub struct BranchHeadContext {
     pub head_selectors: Vec<String>,
 }
 
-/// Git metadata needed by a provider to resolve a branch's change request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckoutSourceContext {
     pub checkout_root: PathBuf,
@@ -120,14 +106,12 @@ pub struct CheckoutSourceContext {
     pub default_branch: Option<String>,
 }
 
-/// A provider lookup paired with the exact Git context that produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChangeRequestResolution {
     pub source: CheckoutSourceContext,
     pub change_request: Option<ChangeRequestSummary>,
 }
 
-/// Safe, provider-facing failure classes. These variants never contain command output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ChangeRequestError {
     #[error("Git repository context is unavailable")]
@@ -148,7 +132,6 @@ pub enum ChangeRequestError {
     CommandFailed,
 }
 
-/// Provider boundary shared by the checkout badge and future source-control views.
 #[async_trait]
 pub trait ChangeRequestProvider: Send + Sync {
     fn provider(&self) -> &'static str;
@@ -159,7 +142,6 @@ pub trait ChangeRequestProvider: Send + Sync {
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError>;
 }
 
-/// Checkout inspection plus provider resolution, injectable for cache/service tests.
 #[async_trait]
 pub trait CheckoutChangeRequestLookup: Send + Sync {
     async fn inspect_checkout(
@@ -173,7 +155,6 @@ pub trait CheckoutChangeRequestLookup: Send + Sync {
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError>;
 }
 
-/// Host-side resolver. All subprocesses run on the device that owns `cwd`.
 #[derive(Clone)]
 pub struct ChangeRequestResolver {
     inspector: GitCheckoutInspector,
@@ -189,14 +170,9 @@ impl ChangeRequestResolver {
         }
     }
 
-    /// Resolve just the selected checkout's identity. Local only: no provider
-    /// lookup, repository enumeration, or remote transport. The slug is the
-    /// remote's as written, which may predate a repository rename; the board
-    /// adopts GitHub's canonical name once its first page loads.
     pub async fn repository_for_checkout(&self, cwd: &Path) -> Option<String> {
         let remote_url = match self.inspect_checkout(cwd).await {
             Ok(source) => source.branch.remote_url?,
-            // An unborn or detached checkout still has a useful origin.
             Err(_) => {
                 self.inspector
                     .git_optional(cwd, &["remote", "get-url", "origin"])
@@ -206,12 +182,6 @@ impl ChangeRequestResolver {
         self.github_slug(&remote_url).await
     }
 
-    /// Match a PR's repository against every fetch remote. A fork's origin
-    /// stays the board's default identity, while upstream is a valid handoff.
-    /// Remote URLs are read with local Git only; a remote is never contacted.
-    /// When no remote names the repository as written, `github` resolves each
-    /// remote's slug to GitHub's canonical name, so a checkout cloned before a
-    /// rename (`acme/old` → `acme/new`) still matches.
     pub async fn matching_repository_for_checkout(
         &self,
         cwd: &Path,
@@ -255,9 +225,6 @@ impl ChangeRequestResolver {
         None
     }
 
-    /// `owner/name` for a remote on github.com. An SSH remote may name a
-    /// host alias from `~/.ssh/config` (`git@github-work:acme/zeron.git`);
-    /// `ssh -G` resolves it locally without connecting.
     async fn github_slug(&self, remote_url: &str) -> Option<String> {
         let remote = parse_git_remote(remote_url)?;
         let slug = format!("{}/{}", remote.owner, remote.repository);
@@ -301,7 +268,6 @@ impl ChangeRequestResolver {
         })
     }
 
-    /// Inspect Git separately so callers can key caches before a provider request.
     pub async fn inspect_checkout(
         &self,
         cwd: &Path,
@@ -309,7 +275,6 @@ impl ChangeRequestResolver {
         self.inspector.inspect(cwd).await
     }
 
-    /// Resolve an already-inspected checkout without repeating Git subprocesses.
     pub async fn resolve_github_source(
         &self,
         source: &CheckoutSourceContext,
@@ -347,23 +312,15 @@ impl CheckoutChangeRequestLookup for ChangeRequestResolver {
     }
 }
 
-/// GitHub provider backed by the host's existing `gh` installation and auth.
 #[derive(Clone)]
 pub struct GitHubCli {
     runner: Arc<dyn ProcessRunner>,
     pr_cache: Arc<tokio::sync::Mutex<PrRequestCache>>,
-    /// The board's on-disk first pages. `None` keeps everything in memory
-    /// (tests, and engines without a data directory).
     store: Option<crate::change_request_store::ChangeRequestStore>,
-    /// The active `gh` account and when it was read, keying the store.
     account: Arc<tokio::sync::Mutex<Option<(Instant, Option<String>)>>>,
 }
 
 impl GitHubCli {
-    /// Shared across RPC clients on this engine. Simultaneous identical reads
-    /// share one provider call; distinct reads run side by side. The read runs
-    /// detached, so it completes and is cached even when every caller has gone
-    /// away. Never retry here.
     async fn cached_pr_request<F>(&self, key: String, refresh: bool, fetch: F) -> PrResult
     where
         F: std::future::Future<Output = PrResult> + Send + 'static,
@@ -374,7 +331,6 @@ impl GitHubCli {
             let entry = cache.entries.remove(index);
             let ttl = match &entry.2 {
                 Err(ChangeRequestError::RateLimited) => Duration::from_secs(15 * 60),
-                // An explicit retry always reaches GitHub again.
                 Err(_) if refresh => Duration::ZERO,
                 Err(_) => Duration::from_secs(60),
                 Ok(_) if refresh => Duration::from_secs(15),
@@ -466,8 +422,6 @@ impl GitHubCli {
             }
         }
         let github = self.clone();
-        // A board that observed a new revision must never join an older
-        // in-flight read or reuse its five-minute (or refresh) cache entry.
         let key = format!(
             "{diff}:{url}:{}:{}",
             head.unwrap_or_default(),
@@ -485,7 +439,6 @@ impl GitHubCli {
         .await
     }
 
-    /// Explicit user submission only. Never retry a write after an ambiguous failure.
     pub async fn post_comment(
         &self,
         url: &str,
@@ -504,8 +457,6 @@ impl GitHubCli {
         let output = self
             .runner
             .run(ProcessRequest {
-                // The body travels on stdin: a long comment would not fit a
-                // Windows command line.
                 args: vec![
                     "api".into(),
                     "--method".into(),
@@ -525,8 +476,6 @@ impl GitHubCli {
         if !output.success {
             return Err(classify_github_failure(&output.stderr));
         }
-        // Evict after the server accepted the write, even if its reply cannot
-        // be decoded. A read already in flight may predate it: keep it out too.
         self.evict_detail(&url).await;
         if output.stdout_truncated {
             return Err(ChangeRequestError::Decode);
@@ -536,7 +485,6 @@ impl GitHubCli {
         rest_comment(&value)
     }
 
-    /// The pull request's detail no longer as cached (a write changed it).
     async fn evict_detail(&self, url: &str) {
         let key = format!("false:{url}:");
         let mut cache = self.pr_cache.lock().await;
@@ -544,9 +492,6 @@ impl GitHubCli {
         cache.in_flight.retain(|entry, _| !entry.starts_with(&key));
     }
 
-    /// A comment on one line of a pull request's changes, starting a review
-    /// thread there (GitHub's `POST pulls/{n}/comments`). Explicit user
-    /// submission only; never retried after an ambiguous failure.
     pub async fn post_review_comment(
         &self,
         url: &str,
@@ -590,8 +535,6 @@ impl GitHubCli {
         rest_comment(&value)
     }
 
-    /// A reply in a review thread (GitHub's
-    /// `addPullRequestReviewThreadReply`, by the thread's id).
     pub async fn reply_to_thread(
         &self,
         url: &str,
@@ -622,9 +565,6 @@ impl GitHubCli {
         })
     }
 
-    /// A review thread resolved, or opened again (GitHub's
-    /// `resolveReviewThread` / `unresolveReviewThread`): whether it's
-    /// resolved now.
     pub async fn set_thread_resolved(&self, url: &str, thread: &str, resolved: bool) -> Result<bool, ChangeRequestError> {
         let url = validated_pull_request_url(url)?;
         if !valid_node_id(thread) {
@@ -641,7 +581,6 @@ impl GitHubCli {
         value?["data"][mutation]["thread"]["isResolved"].as_bool().ok_or(ChangeRequestError::Decode)
     }
 
-    /// One GraphQL write, its body on stdin.
     async fn graphql_write(&self, query: &str, variables: serde_json::Value) -> PrResult {
         let output = self
             .runner
@@ -695,7 +634,6 @@ impl GitHubCli {
         ))
     }
 
-    /// Fetch one PR without requiring a local checkout or executing shell text.
     async fn fetch_detail(
         &self,
         url: &str,
@@ -733,7 +671,6 @@ impl GitHubCli {
         } else {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&output.stdout).map_err(|_| ChangeRequestError::Decode)?;
-            // GitHub uses null for absent check/review data; the wire model uses defaults.
             let checks_reported = value.get("statusCheckRollup").is_some();
             remove_nulls(&mut value);
             let mut detail: zeron_proto::ChangeRequestDetail =
@@ -746,8 +683,6 @@ impl GitHubCli {
             if zeron_proto::change_request_assessment::valid_head_oid(&detail.head_ref_oid)
                 && let Ok(metadata) = self.fetch_pr_metadata(&detail.url, &url).await
             {
-                // Who "you" are, so every comment of yours reads as yours,
-                // reviews included, before you've commented here.
                 detail.viewer_login = metadata.viewer_login.clone();
                 let checks = metadata.checks();
                 let (head, ci, authored, requested) = metadata.into_fields();
@@ -761,8 +696,6 @@ impl GitHubCli {
                     detail.viewer_did_author = authored;
                     detail.viewer_review_requested = requested;
                 } else {
-                    // Detail/check names belong to an older head: do not attest
-                    // to them after the branch moved during the two reads.
                     detail.ci = Default::default();
                     detail.status_check_rollup.clear();
                 }
@@ -826,9 +759,6 @@ impl GitHubCli {
         Ok(metadata)
     }
 
-    /// GitHub's current `owner/name` for `repository`, following renames.
-    /// `None` when GitHub can't resolve it (missing, private to another
-    /// account, offline). Shares the board's cache and rate-limit pause.
     pub async fn canonical_repository(&self, repository: &str) -> Option<String> {
         if !valid_pr_repository(repository) {
             return None;
@@ -890,7 +820,6 @@ impl GitHubCli {
         }
     }
 
-    /// Keep the board's first pages in `data_dir`, so it opens at once.
     pub(crate) fn with_store(mut self, data_dir: &Path) -> Self {
         self.store = Some(crate::change_request_store::ChangeRequestStore::new(
             data_dir,
@@ -898,10 +827,6 @@ impl GitHubCli {
         self
     }
 
-    /// The active github.com account, read from `gh`'s local config (no
-    /// network). Re-read every 30 seconds so `gh auth switch` takes effect.
-    /// `None` when it can't be told — including a token in the environment,
-    /// which may belong to another account — and then nothing is stored.
     async fn store_account(&self) -> Option<String> {
         if ["GH_TOKEN", "GITHUB_TOKEN"]
             .iter()
@@ -944,11 +869,6 @@ impl GitHubCli {
         login
     }
 
-    /// One page of open pull requests, 50 at a time, newest updates first.
-    ///
-    /// `cached` asks for the first page's on-disk copy, whatever its age, so
-    /// the board can show it at once and refresh behind it; without one it
-    /// reads GitHub as usual. Every first page read from GitHub is stored.
     pub async fn list_page(
         &self,
         repository: &str,
@@ -1019,9 +939,6 @@ impl GitHubCli {
             && let Some(canonical) = canonical
             && !canonical.eq_ignore_ascii_case(repository)
         {
-            // Search does not follow repository renames, although repository()
-            // does. Follow only that verified canonical name, at most once.
-            // Clients adopt the canonical name, so later pages query it directly.
             return self
                 .fetch_scoped_search(&canonical, filter, None)
                 .await
@@ -1071,9 +988,6 @@ impl GitHubCli {
         let response = (!output.stdout_truncated)
             .then(|| serde_json::from_slice::<GhSearchResponse>(&output.stdout).ok())
             .flatten();
-        // `gh` exits non-zero whenever the response carries `errors`, including
-        // the one that accompanies results the viewer cannot read. Those pages
-        // are still usable once the repository itself resolved.
         let response = match response {
             Some(response) if output.success || response.data.repository.is_some() => response,
             _ if !output.success => return Err(classify_github_failure(&output.stderr)),
@@ -1108,8 +1022,6 @@ impl GitHubCli {
                 item.viewer_review_requested = Some(true);
             }
         }
-        // GitHub can return the canonical name of a renamed repository.
-        // Scope is enforced by the query, not by matching an old remote name.
         items.truncate(50);
         items.sort_by(|left, right| {
             right
@@ -1169,9 +1081,6 @@ impl GitHubCli {
         serde_json::from_slice(&output.stdout).map_err(|_| ChangeRequestError::Decode)
     }
 
-    /// Where an open pull request's review and checks stand (`gh pr view
-    /// --json reviewDecision,reviewRequests,statusCheckRollup`), and whether
-    /// a review is requested of the signed-in account. `None` on any failure.
     async fn signals_for(&self, source: &CheckoutSourceContext, url: &str) -> Option<zeron_proto::ChangeRequestSignals> {
         let request = ProcessRequest {
             program: "gh".into(),
@@ -1197,14 +1106,6 @@ impl GitHubCli {
         Some(signals_from(&value, viewer.as_deref()))
     }
 
-    /// Resolve the remote's default branch through the provider API.
-    ///
-    /// This deliberately never uses Git remote transport (`git ls-remote`)
-    /// against the watched checkout, which would honor repository-controlled
-    /// transport and credential configuration. `gh` queries the
-    /// already-sanitized host/owner/repository identity with its own
-    /// credentials. Failures degrade to "unknown", matching the pre-existing
-    /// behavior when a default branch cannot be determined.
     async fn default_branch(&self, source: &CheckoutSourceContext) -> Option<String> {
         let host = source.branch.host.as_deref()?;
         let owner = source.branch.owner.as_deref()?;
@@ -1235,7 +1136,6 @@ impl GitHubCli {
     }
 }
 
-/// Board requests run against GitHub.com without a checkout or interactive prompts.
 fn github_request() -> ProcessRequest {
     ProcessRequest {
         program: "gh".into(),
@@ -1295,8 +1195,6 @@ impl ChangeRequestProvider for GitHubCli {
                 default_branch.as_deref(),
                 candidates,
             )?;
-            // An open one's review and checks, asked of that one alone (the
-            // list stays light); missing them never fails the watch.
             if let Some(summary) = found.as_mut()
                 && summary.state == zeron_proto::ChangeRequestState::Open
             {
@@ -1309,7 +1207,6 @@ impl ChangeRequestProvider for GitHubCli {
 }
 
 impl BranchHeadContext {
-    /// Build provider head selectors from already-inspected Git branch metadata.
     pub fn resolve(
         local_branch: impl Into<String>,
         upstream_ref: Option<&str>,
@@ -1328,9 +1225,6 @@ impl BranchHeadContext {
             .and_then(|upstream| branch_from_upstream(upstream, remote_name.as_deref()));
         let head_branch = upstream_branch.unwrap_or(&local_branch).to_owned();
 
-        // Branch names only: `gh pr list --head` doesn't take `owner:branch`
-        // (it matched nothing, and cost a `gh` run on every lookup). The
-        // head's owner is checked on what comes back.
         let mut head_selectors = Vec::new();
         if upstream_ref.is_some() {
             push_unique(&mut head_selectors, head_branch.clone());
@@ -1355,10 +1249,6 @@ impl BranchHeadContext {
     }
 }
 
-/// Parse the SSH scp-like, SSH URL, and HTTP(S) forms commonly used by GitHub.
-///
-/// The host is intentionally not restricted to `github.com`: GitHub Enterprise
-/// installations use arbitrary hostnames and are resolved later by the provider.
 pub fn parse_git_remote(remote_url: &str) -> Option<GitRemote> {
     let remote_url = remote_url.trim();
     if remote_url.is_empty() || remote_url.chars().any(char::is_whitespace) {
@@ -1401,8 +1291,6 @@ pub fn parse_git_remote(remote_url: &str) -> Option<GitRemote> {
     })
 }
 
-/// The scp-like (`git@host:owner/repo`) and `ssh://` forms, whose host may
-/// be an `~/.ssh/config` alias. HTTP(S) hosts are always literal.
 fn is_ssh_remote(remote_url: &str) -> bool {
     match remote_url.trim().split_once("://") {
         Some((scheme, _)) => scheme.eq_ignore_ascii_case("ssh"),
@@ -1410,8 +1298,6 @@ fn is_ssh_remote(remote_url: &str) -> bool {
     }
 }
 
-/// A host alias safe to hand to `ssh -G` as its destination argument: never
-/// an option, a user, or a port.
 fn valid_ssh_alias(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
@@ -1421,7 +1307,6 @@ fn valid_ssh_alias(host: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
-/// The `hostname` line of `ssh -G` output: the host an alias connects to.
 fn ssh_config_hostname(config: &str) -> Option<&str> {
     config.lines().find_map(|line| {
         let (key, value) = line.trim().split_once(char::is_whitespace)?;
@@ -1526,10 +1411,6 @@ impl GitCheckoutInspector {
                 .lines()
                 .filter(|remote| !remote.is_empty())
                 .collect();
-            // `origin` is Git's conventional default destination when no
-            // branch/upstream or push-default configuration is present. It is
-            // still the useful PR source for a local branch in a fork +
-            // upstream checkout.
             remote_name = remotes
                 .iter()
                 .find(|remote| **remote == "origin")
@@ -1537,9 +1418,6 @@ impl GitCheckoutInspector {
                 .or_else(|| (remotes.len() == 1).then(|| remotes[0].to_owned()));
         }
 
-        // A push URL that isn't a remote (a fork's
-        // `DISABLED--push-to-your-fork-origin-instead`) falls back to the
-        // fetch URL, which still identifies the repository.
         let remote_url = if let Some(remote) = remote_name.as_deref() {
             self.git_optional(&checkout_root, &["remote", "get-url", "--push", remote])
                 .await
@@ -1564,13 +1442,6 @@ impl GitCheckoutInspector {
             remote_name.as_deref(),
             remote_url.as_deref(),
         );
-        // The default branch is read from local refs only. `refs/remotes/
-        // <remote>/HEAD` is a fetch-time cache and may be absent; the provider
-        // resolves the remote's default branch itself when needed. Never fall
-        // back to `git ls-remote` here: it executes repository-controlled
-        // transport and credential configuration (for example
-        // `core.sshCommand`), which would let any watched checkout run
-        // arbitrary commands on the host.
         let default_branch = if let Some(remote) = branch.remote_name.as_deref() {
             let remote_head = format!("refs/remotes/{remote}/HEAD");
             self.git_optional(
@@ -1680,11 +1551,9 @@ struct GhPrMetadata {
     viewer_latest_review_request: Option<GhReviewRequestId>,
     #[serde(default)]
     review_requests: Option<GhReviewRequests>,
-    // Missing and explicit null have different meanings (unavailable vs no checks).
     #[serde(default)]
     #[serde(deserialize_with = "present_nullable")]
     status_check_rollup: Option<Option<GhCiRollup>>,
-    /// The signed-in account, read beside the pull request (`viewer`).
     #[serde(skip)]
     viewer_login: Option<String>,
 }
@@ -1698,7 +1567,6 @@ impl GhPrMetadata {
                     .iter()
                     .filter(|node| !node.is_null())
                     .map(|node| {
-                        // CheckRun and legacy StatusContext have different nullable fields.
                         let text =
                             |field: &str| node[field].as_str().unwrap_or_default().to_owned();
                         zeron_proto::ChangeRequestCheck {
@@ -1754,8 +1622,6 @@ impl GhPrMetadata {
                 {
                     state = CiState::Skipped;
                 }
-                // Aggregate success must never hide failed/cancelled jobs, even if
-                // GitHub does not consider them required for merging.
                 if rollup
                     .contexts
                     .check_run_counts_by_state
@@ -1886,8 +1752,6 @@ struct GhSearchData {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhSearchConnection {
-    /// GitHub returns `null` for results the viewer cannot read (for
-    /// example SAML-restricted repositories); those are skipped.
     nodes: Vec<Option<GhSearchPullRequest>>,
     #[serde(default)]
     issue_count: Option<u64>,
@@ -1967,9 +1831,6 @@ struct GhRepositoryOwner {
     login: String,
 }
 
-/// The default branch only matters to suppress historical terminal pull
-/// requests on the default branch itself; skip the extra provider request
-/// unless a terminal candidate could actually be suppressed.
 fn needs_default_branch(source: &CheckoutSourceContext, candidates: &[GhPullRequest]) -> bool {
     candidates.iter().any(|candidate| {
         candidate.head_ref_name == source.branch.head_branch
@@ -2017,9 +1878,6 @@ fn select_pull_request(
         .transpose()
 }
 
-/// An open pull request's signals from `gh pr view`'s JSON: its review
-/// decision, whether `viewer` (the signed-in login) is among the requested
-/// reviewers, and its checks' rollup.
 pub(crate) fn signals_from(value: &serde_json::Value, viewer: Option<&str>) -> zeron_proto::ChangeRequestSignals {
     use zeron_proto::ChangeRequestReviewDecision as Decision;
     let review_decision = match value["reviewDecision"].as_str().unwrap_or_default() {
@@ -2132,9 +1990,6 @@ fn to_list_item(
     })
 }
 
-/// Where a line comment goes: a file of the pull request, a line of it on
-/// one side of the diff (`RIGHT`, the new; `LEFT`, the old), at the commit
-/// the diff shows.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewLine {
@@ -2157,17 +2012,14 @@ impl ReviewLine {
     }
 }
 
-/// A comment's words: something, at most 60,000 bytes.
 pub fn valid_comment_body(body: &str) -> bool {
     !body.trim().is_empty() && body.len() <= 60_000
 }
 
-/// A GitHub node id (a review thread's).
 pub fn valid_node_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 200 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'=')
 }
 
-/// A comment as GitHub's REST API returns one.
 fn rest_comment(value: &serde_json::Value) -> Result<zeron_proto::ChangeRequestComment, ChangeRequestError> {
     Ok(zeron_proto::ChangeRequestComment {
         id: value["node_id"].as_str().unwrap_or_default().into(),
@@ -2239,7 +2091,6 @@ fn classify_run_error(error: ProcessRunError) -> ChangeRequestError {
 struct ProcessRequest {
     program: String,
     args: Vec<String>,
-    /// Written to the child's standard input, which is then closed.
     stdin: Option<Vec<u8>>,
     cwd: Option<PathBuf>,
     env: Vec<(String, String)>,
@@ -2269,6 +2120,18 @@ trait ProcessRunner: Send + Sync {
 
 struct SystemProcessRunner;
 
+pub(crate) fn spawn_source_control_command(
+    mut command: tokio::process::Command,
+) -> io::Result<(tokio::process::Child, Option<GhProcessGroup>)> {
+    let gh = command.as_std().get_program() == "gh";
+    if gh {
+        GhProcessGroup::configure(command.as_std_mut());
+    }
+    let child = command.spawn()?;
+    let group = gh.then(|| GhProcessGroup::started(child.id().expect("new gh process has a PID")));
+    Ok((child, group))
+}
+
 #[async_trait]
 impl ProcessRunner for SystemProcessRunner {
     async fn run(&self, request: ProcessRequest) -> Result<ProcessOutput, ProcessRunError> {
@@ -2295,13 +2158,7 @@ impl ProcessRunner for SystemProcessRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // `spawn` blocks its thread, and on Windows the standard library runs
-        // every process creation in the engine behind one lock. On a runtime
-        // worker, one slow `CreateProcessW` (often over half a second) parks
-        // every other worker queued behind it, and the engine stops answering
-        // anything. On the blocking pool only these launches wait. If this
-        // call is dropped first, the finished spawn's child drops and is killed.
-        let mut child = tokio::task::spawn_blocking(move || command.spawn())
+        let (mut child, group) = tokio::task::spawn_blocking(move || spawn_source_control_command(command))
             .await
             .map_err(|_| ProcessRunError::Spawn(io::ErrorKind::Other))?
             .map_err(|error| ProcessRunError::Spawn(error.kind()))?;
@@ -2310,12 +2167,14 @@ impl ProcessRunner for SystemProcessRunner {
         let input = child.stdin.take().zip(request.stdin);
         let completed = tokio::time::timeout(request.timeout, async {
             tokio::try_join!(
-                child.wait(),
+                async {
+                    let status = child.wait().await;
+                    drop(group);
+                    status
+                },
                 read_capped(stdout, request.output_limit),
                 read_capped(stderr, request.output_limit),
                 async {
-                    // A child that exits without reading reports through its
-                    // status; a broken pipe here is not the failure.
                     if let Some((mut pipe, bytes)) = input {
                         let _ = pipe.write_all(&bytes).await;
                     }
@@ -2398,7 +2257,6 @@ mod tests {
     impl ProcessRunner for FakeProcessRunner {
         async fn run(&self, request: ProcessRequest) -> Result<ProcessOutput, ProcessRunError> {
             self.requests.lock().unwrap().push(request);
-            // Let competing callers reach the in-flight cache before completion.
             tokio::task::yield_now().await;
             self.responses
                 .lock()
@@ -2555,8 +2413,6 @@ mod tests {
         })
     }
 
-    /// Real engine dispatch, wire envelopes and GitHub decoding; only subprocess
-    /// execution is scripted. Repository discovery still runs real local Git.
     #[tokio::test]
     async fn pull_request_workflow_crosses_engine_transport_and_github() {
         use serde_json::json;
@@ -2642,7 +2498,6 @@ mod tests {
             )
         };
         let runner = FakeProcessRunner::with_responses([
-            // Matching a renamed repository resolves origin, then upstream.
             renamed("acme/renamed"),
             renamed("acme/upstream"),
             command_success(serde_json::to_vec(&page(123, Some("Y3Vyc29yOjE="))).unwrap()),
@@ -2675,7 +2530,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(repository.as_deref(), Some("acme/zeron"));
-        // A directory that is no chat or project checkout is refused.
         let outside = dir.path().join("elsewhere");
         std::fs::create_dir(&outside).unwrap();
         run_git(&outside, &["init", "--quiet"]);
@@ -2688,8 +2542,6 @@ mod tests {
                 .await
                 .is_err()
         );
-        // Repository grouping cannot identify a fork's GitHub slug. The
-        // selected branch's remote must win over an unrelated origin.
         run_git(
             &checkout,
             &[
@@ -2699,11 +2551,6 @@ mod tests {
                 "https://github.com/acme/upstream.git",
             ],
         );
-        // Handoffs may use an upstream checkout even when origin is a fork.
-        // Default board discovery must continue to select origin.
-        // A remote written before a rename matches the repository's current
-        // name through GitHub; the lookup is cached, so a miss afterwards
-        // only resolves the remotes it hasn't seen.
         for (wanted, expected) in [
             ("ACME/UPSTREAM", Some("acme/upstream")),
             ("acme/zeron", Some("acme/zeron")),
@@ -2888,7 +2735,6 @@ mod tests {
             15,
             "invalid input never reaches gh and writes are not retried"
         );
-        // The first two resolve the checkout's remotes to canonical names.
         for (request, name) in requests[..2].iter().zip(["name=zeron", "name=upstream"]) {
             assert!(request.args.contains(&"owner=acme".into()));
             assert!(request.args.contains(&name.into()), "{:?}", request.args);
@@ -3029,7 +2875,6 @@ mod tests {
         let request = &runner.requests()[0];
         assert_eq!(request.program, "ssh");
         assert_eq!(request.args, ["-G", "github-work"]);
-        // Literal github.com and HTTPS hosts never consult ssh.
         assert_eq!(
             resolver
                 .github_slug("https://github.com/acme/zeron")
@@ -3397,7 +3242,6 @@ mod tests {
         Result<Option<ChangeRequestSummary>, ChangeRequestError>,
         Arc<FakeProcessRunner>,
     ) {
-        // (An open one's signals are asked after: unanswered here.)
         let runner = FakeProcessRunner::with_responses([response, command_failure("no signals")]);
         let github = GitHubCli::with_runner(runner.clone());
         let result = github.find_for_branch(source).await;
@@ -3424,7 +3268,6 @@ mod tests {
         assert_eq!(summary.signals, None, "signals unanswered: none, and the watch goes on");
         let requests = runner.requests();
         assert_eq!(requests.len(), 2);
-        // Then the open one's review and checks, alone.
         assert_eq!(requests[1].cwd.as_deref(), Some(Path::new("/checkout")));
         assert_eq!(
             requests[1].args,
@@ -3559,14 +3402,12 @@ mod tests {
         ]);
         let github = GitHubCli::with_runner(runner.clone()).with_store(dir.path());
         let filter = zeron_proto::ChangeRequestFilter::All;
-        // Nothing stored yet: a cached read goes to GitHub and stores it.
         let first = github
             .list_page("acme/zeron", filter, None, false, true)
             .await
             .unwrap();
         assert_eq!(first.items[0].title, "first");
         assert!(first.fetched_at.is_some());
-        // A fresh engine (a relaunch) serves the stored page without GitHub.
         let relaunched = GitHubCli::with_runner(runner.clone()).with_store(dir.path());
         *relaunched.account.lock().await = Some((Instant::now(), Some("me".into())));
         let stored = relaunched
@@ -3574,12 +3415,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored.items[0].title, "first");
-        // The store keeps fetch times to the millisecond.
         assert_eq!(
             stored.fetched_at.map(|at| at.timestamp_millis()),
             first.fetched_at.map(|at| at.timestamp_millis())
         );
-        // Refresh always reaches GitHub and replaces the stored page.
         let refreshed = relaunched
             .list_page("acme/zeron", filter, None, true, false)
             .await
@@ -3596,7 +3435,6 @@ mod tests {
             requests[0].args,
             ["config", "get", "user", "-h", "github.com"]
         );
-        // Another account never sees it.
         assert!(
             relaunched
                 .store
@@ -3719,7 +3557,6 @@ mod tests {
         assert_eq!(runner.requests().len(), 3);
     }
 
-    /// Answers only once `parties` requests are running at the same time.
     struct GatedProcessRunner {
         gate: tokio::sync::Barrier,
         runs: std::sync::atomic::AtomicUsize,
@@ -3780,7 +3617,6 @@ mod tests {
         }
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
-        // GitHub answers once nobody is waiting any more.
         runner.gate.wait().await;
         let diff = tokio::time::timeout(Duration::from_secs(5), github.diff(url, true))
             .await
@@ -4183,8 +4019,6 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         assert_eq!(pull_request.state, ChangeRequestState::Open);
         assert_eq!(pull_request.head_ref, "feature/status");
 
-        // A worktree created in a user-chosen folder must still resolve its
-        // repository, branch and PR through the same host-side badge path.
         run_git(
             &checkout,
             &[
@@ -4253,8 +4087,6 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         );
         let refs = repos.refs(&checkout).await.unwrap();
         for path in [&worktree.path, &default_worktree.path] {
-            // Git reports slash-separated paths on Windows, while settings
-            // retain canonical Win32 prefixes. Compare the actual directory.
             assert!(
                 refs.iter().any(|entry| entry
                     .worktree_path
@@ -4309,8 +4141,6 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         );
     }
 
-    /// A common fork setup disables pushes to upstream with a placeholder
-    /// push URL; the remote is still identified by its fetch URL.
     #[tokio::test]
     async fn git_inspector_ignores_a_disabled_push_url() {
         let temp = tempfile::tempdir().expect("fixture tempdir");
@@ -4374,9 +4204,6 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
             &checkout,
             &["remote", "add", "origin", "git@github.com:acme/zeron.git"],
         );
-        // A repository-controlled transport command: any Git subcommand that
-        // touches the remote (such as the former `ls-remote` default-branch
-        // fallback) would execute it and create the marker.
         let marker = temp.path().join("transport-ran");
         #[cfg(unix)]
         let transport_command = format!("sh -c 'touch {}; exit 1'", marker.display());
@@ -4493,8 +4320,6 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
 
     #[tokio::test]
     async fn a_branch_without_a_pull_request_costs_one_gh_run() {
-        // (It cost two: an `owner:branch` selector `gh` can't match, then the
-        // branch's own name.)
         let source = source("feature/status", "acme", Some("main"));
         let runner = FakeProcessRunner::with_responses([command_success(b"[]".to_vec())]);
         let github = GitHubCli::with_runner(runner.clone());
@@ -4587,6 +4412,67 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
         let error = result.unwrap_err();
         assert_eq!(error, ChangeRequestError::CommandFailed);
         assert!(!error.to_string().contains("sensitive details"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn gh_keychain_helper_cannot_outlive_the_request() {
+        for mode in ["success", "exit", "timeout", "cancel"] {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = dir.path().join("gh");
+            std::fs::write(
+                &gh,
+                r#"#!/bin/sh
+    /bin/sleep 10 </dev/null >/dev/null 2>&1 &
+    echo $! > helper.pid
+    if [ "$1" = success ]; then exit 0; fi
+    if [ "$1" = exit ]; then exit 4; fi
+    wait
+    "#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut request = github_request();
+            request.cwd = Some(dir.path().to_owned());
+            request
+                .env
+                .push(("PATH".into(), dir.path().display().to_string()));
+            request.args.push(mode.into());
+            if mode == "timeout" {
+                request.timeout = Duration::from_secs(1);
+            }
+            let task = tokio::spawn(async move { SystemProcessRunner.run(request).await });
+            let pid_file = dir.path().join("helper.pid");
+            let pid: i32 = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(&pid_file)
+                        .ok()
+                        .and_then(|text| text.trim().parse().ok())
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("gh launched its helper");
+            match mode {
+                "success" => assert!(task.await.unwrap().unwrap().success),
+                "exit" => assert!(!task.await.unwrap().unwrap().success),
+                "timeout" => assert_eq!(task.await.unwrap(), Err(ProcessRunError::Timeout)),
+                _ => {
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                }
+            }
+            let gone = tokio::time::timeout(Duration::from_secs(2), async {
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(gone.is_ok(), "gh helper survived {mode}");
+        }
     }
 
     #[tokio::test]
@@ -4835,12 +4721,6 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
     }
 }
 
-// What the pull request badges cost a device: real `git` and `gh`, through
-// the engine's shared watch cache, for chats in real checkouts, with rows
-// coming and going as a list scrolls. Run by hand:
-// `MEASURE_CHATS=/path[@branch],… MEASURE_SECS=300 cargo test -p zeron-engine --lib
-//  measure_pull_request_watches -- --ignored --nocapture`
-// (Unix only: it reads child CPU time with getrusage.)
 #[cfg(all(test, unix))]
 mod measure {
     use super::*;
@@ -4899,8 +4779,6 @@ mod measure {
         let cpu0 = children_cpu();
         let started = std::time::Instant::now();
         let end = tokio::time::Instant::now() + Duration::from_secs(secs);
-        // Each chat watched twice (its sidebar row, the GitHub plugin's
-        // badge); the last third of the rows scroll out and back every 10 s.
         let churn_from = chats.len() * 2 / 3;
         let mut tasks = Vec::new();
         for (i, (cwd, branch)) in chats.iter().cloned().enumerate() {

@@ -1,13 +1,4 @@
--- Settings → Members: the organization you work in, everyone in it and
--- what they can do, found by name, and the invitations still open: the
--- gallery's Members (demos/example_members) and its invite dialog
--- (example_invite's chips), on the edge's organization (store.luau).
--- Admins rename it, change roles, remove people, invite, resend and revoke;
--- everyone else sees who's there.
---
--- The lists are keyed by membership and invitation id (`Settings.Each`),
--- so one leaving, arriving or changing role changes that row alone. Only
--- the list's own states swap: loading, failed, found, no one by that name.
+-- Settings → Members: the organization you work in, everyone in it and what they can do, found by name, and the invitations still open: the gallery's Members (dem
 
 local ds = require("@ds")
 local Menu = require("@ds/menu")
@@ -35,7 +26,6 @@ search.index(M.ID, ui.t("settings.members.title"), ui.t("settings.members.terms"
 })
 
 local query = ui.state("settings_members_query", "")
--- Whose removal is being asked (a membership id; "" none).
 local removing = ui.state("settings_members_removing", "")
 local removing_open = ui.state("settings_members_removing_open", false)
 local inviting = ui.state("settings_members_inviting", false)
@@ -45,7 +35,6 @@ local sending = ui.state("settings_members_sending", false)
 local org_name = ui.state("settings_org_name", "")
 local org_touched = ui.state("settings_org_touched", false)
 
--- (In the locale shown: read where they're drawn.)
 local function ROLES(): { any }
 	return {
 		{ value = "admin", label = ui.t("settings.members.admin"):get() },
@@ -56,7 +45,6 @@ local function role_label(role: string?): string
 	return if role == "admin" then ui.t("settings.members.admin"):get() elseif role == "member" or role == nil then ui.t("settings.members.member"):get() else role
 end
 
--- Those the search finds.
 local found = ui.computed(function(): { store.Member }
 	local q = string.lower(query:get())
 	local out = {}
@@ -77,8 +65,6 @@ local function member_name(m: store.Member): string
 	return m.name or m.email or ui.t("settings.members.someone"):get()
 end
 
--- A member's row: who, and (for an admin, about anyone else) their role
--- and the way out.
 local function member_row(_m: store.Member, _i: number, m: State<store.Member>): Node
 	local first = m:peek()
 	local id = first.id
@@ -106,12 +92,10 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 		label = function()
 			return member_name(m:get())
 		end,
-		-- (An address: blurred while addresses are hidden.)
 		description = function()
 			return m:get().email or ""
 		end,
 		private_description = true,
-		-- What they do, on a line of its own.
 		detail = function(): string?
 			return m:get().title
 		end,
@@ -119,7 +103,6 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 			seed = first.username or id,
 			size = 32,
 			label = member_name(first),
-			-- Their photo, as it changes.
 			src = function(): string
 				return store.photo_file(m:get().avatar)
 			end,
@@ -151,8 +134,6 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 					Menu.Group {
 						Menu.Row {
 							icon = "trash-bin-minimalistic",
-							-- (A string, read as the menu is made: Menu.Row names
-							-- itself only by one.)
 							label = locale.s("settings.members.remove_from_org"),
 							danger = true,
 							on_click = function()
@@ -176,8 +157,6 @@ local function member_row(_m: store.Member, _i: number, m: State<store.Member>):
 	}
 end
 
--- An open invitation: who, when, and the ways to send it again or take it
--- back.
 local function invitation_row(_i: store.Invitation, _n: number, inv: State<store.Invitation>): Node
 	local id = inv:peek().id
 	return ds.Settings.Row {
@@ -290,7 +269,6 @@ local function send_invites()
 			invite_error:set(store.says(word))
 			return
 		end
-		-- Those that didn't go stay, saying why; the rest are done.
 		local left: { string } = {}
 		for _, f in invited.failed do
 			table.insert(left, f.email)
@@ -371,7 +349,6 @@ local function dialogs(): Node
 	}
 end
 
--- Untouched, the name field follows the organization's.
 ui.effect(function()
 	local o = store.org:get()
 	local n = if o then o.name else ""
@@ -441,7 +418,6 @@ local function page_body(key: string): Node
 				ui.presence(list_kind, list_body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
 			}
 		),
-		-- (An admin's only: the open invitations.)
 		ui.show(
 			function()
 				return store.admin:get() and #store.invitations:get() > 0
@@ -512,7 +488,6 @@ function M.view(): Node
 				local o = store.org:get()
 				return if o then ui.t("settings.members.everyone_in", { org = o.name }):get() else ui.t("settings.members.everyone"):get()
 			end :: any,
-			-- The search beside the one action, over the list it filters.
 			trail = ui.row {
 				gap = "$space.2",
 				items = "center",

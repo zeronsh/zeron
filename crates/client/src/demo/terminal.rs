@@ -1,9 +1,3 @@
-//! The demo host's terminals: a scripted zsh that echoes what's typed, keeps
-//! a line editor (backspace, ^C, ^U, ^L, history on ↑/↓) and answers a few
-//! commands with realistic, colored output — streamed line by line like a
-//! real build. Output carries sequence numbers and a replay window, so the
-//! client's resume-after-drop path runs exactly as against an engine.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,18 +23,14 @@ struct Shell {
     line: String,
     history: Vec<String>,
     history_at: Option<usize>,
-    /// Bytes of an escape sequence still arriving.
     pending_escape: Vec<u8>,
     exited: bool,
-    /// While a write is processed, its echo gathers here and goes out as
-    /// one chunk (a PTY's read returns what's there, not a byte at a time).
     batch: Option<String>,
 }
 
 impl Shell {
     fn emit(&mut self, event: Value) {
         self.replay.push(event.clone());
-        // A bounded window, like the engine's.
         if self.replay.len() > 4000 {
             self.replay.drain(..1000);
         }
@@ -58,7 +48,6 @@ impl Shell {
         self.emit(event);
     }
 
-    /// Send what a write's processing echoed, as one chunk.
     fn flush(&mut self) {
         if let Some(text) = self.batch.take().filter(|t| !t.is_empty()) {
             self.output(&text);
@@ -73,7 +62,6 @@ impl Shell {
         self.emit(event);
     }
 
-    /// Replace the line being edited (history recall).
     fn set_line(&mut self, line: String) {
         let erase = "\x08 \x08".repeat(self.line.chars().count());
         self.output(&format!("{erase}{line}"));
@@ -155,7 +143,6 @@ impl DemoTerminals {
                 let b = input[i];
                 match b {
                     0x1b => {
-                        // Arrow keys (CSI or SS3); anything else is dropped.
                         if i + 2 >= input.len() {
                             s.pending_escape = input[i..].to_vec();
                             break;
@@ -218,7 +205,6 @@ impl DemoTerminals {
                     }
                     b if b < 0x20 => {}
                     _ => {
-                        // UTF-8: take the whole scalar.
                         let len = match b {
                             0xf0..=0xf7 => 4,
                             0xe0..=0xef => 3,
@@ -358,10 +344,8 @@ mod tests {
         assert!(text(&mut rx).contains("Last login"));
         terminals.write(&id, b"lx\x7fs").unwrap();
         assert_eq!(text(&mut rx), "lx\x08 \x08s");
-        // A viewer resuming after seq 1 gets only what came later.
         let mut late = terminals.subscribe(&id, 1).unwrap();
         assert!(!text(&mut late).contains("Last login"));
-        // History recall replaces the line.
         terminals.write(&id, b"\x1b[A").unwrap();
         assert!(text(&mut rx).ends_with("cargo test -p zeron-veil"));
     }

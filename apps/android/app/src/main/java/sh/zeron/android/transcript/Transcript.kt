@@ -65,27 +65,18 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.pow
 
-/** What the transcript asks of its host (links, images, text sheets). */
 class TranscriptActions(
     val openUrl: (String) -> Unit,
     val loadImage: suspend (String) -> androidx.compose.ui.graphics.ImageBitmap?,
     val showText: (title: String, text: String, mono: Boolean) -> Unit,
-    /** Open an attachment full size (a tapped image, or an image chip's upload). */
     val openImage: (String) -> Unit = {},
-    /** A subagent card was tapped: its transcript doc, title, and whether it still runs. */
     val openSubagent: (docId: String, title: String, running: Boolean) -> Unit = { _, _, _ -> },
-    /** An in-transcript button (`sign-in` on an error card). */
     val act: (String) -> Unit = {},
 )
 
 private const val OVERSCAN = 700f
 private const val BAND = 256f
 
-/**
- * Virtualized transcript. Only rows intersecting the viewport (plus overscan)
- * are composed; each paints its Rust display list on a canvas at the exact
- * Rust coordinates, so measurement and rendering can't disagree.
- */
 @Composable
 fun Transcript(state: TranscriptState, actions: TranscriptActions, modifier: Modifier = Modifier) {
     val density = LocalDensity.current
@@ -112,8 +103,6 @@ fun Transcript(state: TranscriptState, actions: TranscriptActions, modifier: Mod
         }
     }
 
-    // Follow spring: a critically damped approach to the tail, run only
-    // while there's distance to cover (idle transcripts don't tick).
     LaunchedEffect(state) {
         snapshotFlow { state.following && !state.dragging && abs(state.maxOffset - state.offset) > 0.5f }
             .distinctUntilChanged()
@@ -131,11 +120,8 @@ fun Transcript(state: TranscriptState, actions: TranscriptActions, modifier: Mod
                         break
                     }
                     state.offset += if (state.runwayActive) {
-                        // Runway glide: the desktop's frame-rate-independent ease-out
-                        // (15% of the remaining glide per 60 fps frame).
                         delta * (1f - 0.85f.pow(min(8f, dt * 60f)))
                     } else {
-                        // Critically damped: the tail settles into place.
                         delta * (1f - exp(-dt * 16f))
                     }
                 }
@@ -159,8 +145,6 @@ fun Transcript(state: TranscriptState, actions: TranscriptActions, modifier: Mod
         val frame = state.frame ?: return@BoxWithConstraints
         if (frame.styleCount().toInt() != state.fonts.count) state.fonts.update(frame.styles(), d)
 
-        // The realized band moves in coarse steps: scrolling within a band
-        // only re-places rows, it never recomposes.
         val band by remember(state) {
             derivedStateOf { floor((state.offset - OVERSCAN) / BAND) * BAND }
         }
@@ -185,7 +169,6 @@ fun Transcript(state: TranscriptState, actions: TranscriptActions, modifier: Mod
             },
         ) { measurables, constraints ->
             val w = constraints.maxWidth
-            // Mid-motion, rows interpolate from the previous frame's placement.
             val t = progress.value
             val from = if (t < 1f) motion?.from else null
             fun lerp(a: Float, b: Float) = a + (b - a) * t
@@ -218,9 +201,6 @@ private fun RowHost(
     val d = LocalDensity.current.density
     val fonts = state.fonts
 
-    // Streaming veil: each appended chunk fades in on its own clock, so a
-    // new token never restarts (or pops) the ones still fading. Chunks are
-    // recorded during composition — before the new text is ever drawn.
     val veil = remember(p.key) { Veil() }
     remember(model) { veil.grow(model); Unit }
     val clock = remember(p.key) { mutableLongStateOf(0L) }
@@ -231,7 +211,6 @@ private fun RowHost(
         clock.longValue = System.nanoTime()
     }
 
-    // Rows that arrive after the first frame fade in.
     val appear = remember(p.key) { Animatable(if (state.knownKeys.add(p.key) && state.settled) 0f else 1f) }
     LaunchedEffect(p.key) { if (appear.value < 1f) appear.animateTo(1f, tween(280)) }
 
@@ -243,7 +222,7 @@ private fun RowHost(
             .clipToBounds()
             .graphicsLayer { alpha = appear.value }
             .drawBehind {
-                clock.longValue // redraw on every veil frame
+                clock.longValue
                 drawIntoCanvas { c -> veil.draw(c.nativeCanvas, model, d, fonts, palette, System.nanoTime()) }
             }
             .pointerTaps(model, d, actions, onLongPress = {
@@ -273,7 +252,6 @@ private fun RowHost(
     }
 }
 
-/** Link taps (row coordinates) and the long-press menu. */
 private fun Modifier.pointerTaps(model: RowModel, d: Float, actions: TranscriptActions, onLongPress: (Offset) -> Unit) =
     pointerInput(model) {
         detectTapGestures(
@@ -316,12 +294,6 @@ private fun RowMenu(
     }
 }
 
-/**
- * Fade-in bookkeeping for one streaming row: each inserted chunk of text
- * (UTF-16 `[from, to)`) with its start time. Chunks come from a prefix +
- * suffix diff, not a prefix check: list rows carry their bullet after the
- * item text, so streamed words land *before* the row's tail.
- */
 private class Veil {
     private class Chunk(var from: Int, var to: Int, val started: Long)
 
@@ -345,7 +317,6 @@ private class Veil {
         var sfx = 0
         while (sfx < max - p && old[old.length - 1 - sfx] == new[new.length - 1 - sfx]) sfx++
         if (new.length - p - sfx != delta) {
-            // More than an insertion (the block was re-flowed): show it as is.
             chunks.clear()
             return
         }
@@ -371,7 +342,6 @@ private class Veil {
             return
         }
         model.draw(canvas, 0, d, fonts, palette, RowModel.Pass.Chrome)
-        // Settled text: everything between the fading chunks.
         var cursor = 0
         for (c in live) {
             if (c.from > cursor) model.draw(canvas, 0, d, fonts, palette, RowModel.Pass.Range(cursor, c.from))
@@ -380,7 +350,7 @@ private class Veil {
         model.draw(canvas, 0, d, fonts, palette, RowModel.Pass.Range(cursor, Int.MAX_VALUE))
         for (c in live) {
             val t = ((now - c.started).toFloat() / DURATION).coerceIn(0f, 1f)
-            val alpha = 1f - (1f - t) * (1f - t) // ease-out
+            val alpha = 1f - (1f - t) * (1f - t)
             val save = canvas.saveLayerAlpha(null, (alpha * 255).toInt())
             model.draw(canvas, 0, d, fonts, palette, RowModel.Pass.Range(c.from, c.to))
             canvas.restoreToCount(save)

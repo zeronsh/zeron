@@ -1,6 +1,3 @@
-//! `(style, text) → width` cache plus the measurement backends it fronts: rustybuzz shaping for
-//! text the face covers, the host [`crate::FallbackMeasurer`] for everything else.
-
 use std::collections::HashMap;
 use std::hash::Hasher;
 
@@ -16,18 +13,12 @@ use crate::prepare::Piece;
 
 const UNKNOWN: u32 = u32::MAX;
 
-/// Hit/miss counters and size of a [`WidthCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
-    /// Lookups answered from the cache.
     pub hits: u64,
-    /// Lookups that had to measure.
     pub misses: u64,
-    /// Calls made to the host fallback measurer.
     pub fallback_calls: u64,
-    /// Distinct `(style, text)` entries held.
     pub entries: usize,
-    /// Approximate heap bytes held by entries, key text and grapheme advances.
     pub bytes: usize,
 }
 
@@ -38,14 +29,8 @@ struct Entry {
     len: u32,
     style: u16,
     fallback: bool,
-    /// A fallback *run* (per-grapheme in-context advances from
-    /// [`crate::FallbackMeasurer::measure_run`]) rather than a piece.
     run: bool,
-    /// Final width in points, letter spacing included.
     width: f32,
-    /// Per-grapheme advances live at `units[units_off..units_off + units_len]` when
-    /// `units_len > 1`; `1` means "single grapheme, advance == width"; `UNKNOWN` means not yet
-    /// computed.
     units_off: u32,
     units_len: u32,
 }
@@ -58,7 +43,6 @@ struct Plan {
     plan: ShapePlan,
 }
 
-/// Growable buffers `prepare` reuses across calls on the same thread.
 #[derive(Default)]
 pub(crate) struct Scratch {
     pub breaks: Vec<(u32, bool)>,
@@ -68,12 +52,6 @@ pub(crate) struct Scratch {
     pub units: Vec<f32>,
 }
 
-/// Width cache keyed by `(StyleId, &str)`. Owned by one layout thread and passed to
-/// [`crate::prepare`]; hits hash the key and compare bytes, with no allocation.
-///
-/// Entries are only valid for the [`FontBook`] they were measured with; handing the cache a
-/// different book (or one whose fallback changed) clears it automatically. The cache grows
-/// without bound — call [`WidthCache::clear`] to drop it.
 pub struct WidthCache {
     book: u64,
     table: HashTable<u32>,
@@ -83,12 +61,8 @@ pub struct WidthCache {
     space: Vec<f32>,
     hyphen: Vec<f32>,
     plans: Vec<Plan>,
-    /// Pair context `(Δa, Δb)` between printable-ASCII graphemes, per style: `[(a - 0x20) * 96 + (b - 0x20)]`,
-    /// NaN until computed.
     kern_ascii: Vec<Option<Box<[PairContext]>>>,
-    /// Pair context between other single-char graphemes.
     kern_chars: HashMap<(u16, char, char), PairContext, FxBuildHasher>,
-    /// The fallback measurer declined [`crate::FallbackMeasurer::measure_run`]; don't ask again.
     pub(crate) runs_unsupported: bool,
     run_scratch: Vec<f32>,
     buffer: Option<UnicodeBuffer>,
@@ -131,13 +105,10 @@ fn sanitize(w: f32) -> f32 {
     if w.is_finite() && w > 0.0 { w } else { 0.0 }
 }
 
-/// Whether `text` needs the host measurer: some visible char has no glyph in the face, or the
-/// text requests emoji presentation.
 pub(crate) fn needs_fallback(face: &FaceData, text: &str) -> bool {
     text.chars().any(|c| char_needs_fallback(face, c))
 }
 
-/// Per-char part of [`needs_fallback`].
 #[inline]
 pub(crate) fn char_needs_fallback(face: &FaceData, c: char) -> bool {
     if (c as u32) < 0x80 {
@@ -161,7 +132,6 @@ pub(crate) fn grapheme_count(text: &str) -> usize {
 }
 
 impl WidthCache {
-    /// An empty cache.
     pub fn new() -> Self {
         Self {
             book: 0,
@@ -184,7 +154,6 @@ impl WidthCache {
         }
     }
 
-    /// Drops every entry (and shaping plans). Counters are reset too.
     pub fn clear(&mut self) {
         self.table.clear();
         self.entries.clear();
@@ -199,7 +168,6 @@ impl WidthCache {
         self.stats = CacheStats::default();
     }
 
-    /// Hit/miss counters and current size.
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             entries: self.entries.len(),
@@ -211,12 +179,10 @@ impl WidthCache {
         }
     }
 
-    /// Resets hit/miss/fallback counters, keeping entries.
     pub fn reset_stats(&mut self) {
         self.stats = CacheStats::default();
     }
 
-    /// Binds the cache to `book`, clearing it when it was filled against another book.
     pub(crate) fn bind(&mut self, book: &FontBook) {
         if self.book != book.id() {
             self.clear();
@@ -224,8 +190,6 @@ impl WidthCache {
         }
     }
 
-    /// Looks up (or measures) `text` in `style`, returning the entry index. With `want_units`
-    /// the entry's per-grapheme advances are guaranteed to be computed.
     pub(crate) fn lookup(
         &mut self,
         book: &FontBook,
@@ -259,8 +223,6 @@ impl WidthCache {
         self.entries[idx as usize].width
     }
 
-    /// Per-grapheme advances of a looked-up entry (computed via `want_units`). A single-grapheme
-    /// entry yields `[width]`.
     pub(crate) fn units(&self, idx: u32) -> UnitsRef<'_> {
         let e = &self.entries[idx as usize];
         debug_assert!(e.units_len != UNKNOWN);
@@ -271,7 +233,6 @@ impl WidthCache {
         }
     }
 
-    /// Width of one U+0020 in `style` (memoized; hanging whitespace hits this constantly).
     pub(crate) fn space_width(&mut self, book: &FontBook, style: StyleId) -> f32 {
         let i = style.0 as usize;
         if let Some(&w) = self.space.get(i)
@@ -288,7 +249,6 @@ impl WidthCache {
         w
     }
 
-    /// Width of the hyphen drawn when a soft hyphen is chosen as the break (U+002D).
     pub(crate) fn hyphen_width(&mut self, book: &FontBook, style: StyleId) -> f32 {
         let i = style.0 as usize;
         if let Some(&w) = self.hyphen.get(i)
@@ -305,10 +265,6 @@ impl WidthCache {
         w
     }
 
-    /// In-context advances of each grapheme of `run` (a maximal run of text the face can't
-    /// draw), without letter spacing, from the host's
-    /// [`crate::FallbackMeasurer::measure_run`]. `None` when there is no fallback measurer or it
-    /// doesn't measure runs (remembered), or its answer was malformed.
     pub(crate) fn run_advances(
         &mut self,
         book: &FontBook,
@@ -387,8 +343,6 @@ impl WidthCache {
             .then(|| &self.units[e.units_off as usize..(e.units_off + e.units_len) as usize])
     }
 
-    /// Whether `grapheme` in `style` is shaped with the style's face (as opposed to going to the
-    /// host fallback measurer, i.e. a different font).
     pub(crate) fn is_shaped(&self, book: &FontBook, style: StyleId, grapheme: &str) -> bool {
         if book.fallback().is_none() {
             return true;
@@ -400,13 +354,6 @@ impl WidthCache {
         !needs_fallback(face, grapheme)
     }
 
-    /// Advance changes from shaping two adjacent graphemes together rather than apart, split by
-    /// side: `(Δa, Δb)` in points, where `Δa = adv_in_pair(a) − shape(a)` and likewise for `b`
-    /// (glyphs are attributed to a side by their cluster). This is what a paragraph-level shaper
-    /// applies across a segment boundary: pair kerning lands on `a` (GPOS adjusts the first
-    /// glyph's advance); a ligature or contextual form spanning both (Geist's `->` arrow) puts
-    /// its whole advance on `a` and leaves `b` with `−shape(b)`. Both graphemes must be shaped
-    /// by the style's face (see [`WidthCache::is_shaped`]).
     pub(crate) fn pair_context(
         &mut self,
         book: &FontBook,
@@ -586,9 +533,6 @@ impl WidthCache {
             let face = book.face_data(sd.style.face);
             self.shape(sd, face, text, true).1
         } else {
-            // The host measured the piece as a whole; measure each grapheme through the same
-            // cache (covered ones get shaped, the rest go to the host) and scale so the advances
-            // sum exactly to the piece width.
             let bounds: Vec<(usize, usize)> = text
                 .grapheme_indices(true)
                 .map(|(i, g)| (i, i + g.len()))
@@ -622,9 +566,6 @@ impl WidthCache {
         }
     }
 
-    /// Shapes `text` with rustybuzz. Returns the raw advance in points (no letter spacing) and,
-    /// when `want_units`, pushes per-grapheme advances (letter spacing included) onto
-    /// `self.units` and returns their count.
     fn shape(
         &mut self,
         sd: &StyleData,
@@ -685,9 +626,6 @@ impl WidthCache {
         self.plans.len() - 1
     }
 
-    /// Distributes glyph advances onto extended grapheme clusters: a shaping cluster's advance
-    /// goes to the first grapheme starting inside it (the others in a ligature get zero), and a
-    /// cluster starting mid-grapheme folds into that grapheme. Sums exactly to the run.
     fn cluster_units(
         &mut self,
         text: &str,
@@ -740,16 +678,11 @@ impl WidthCache {
                 g += 1;
             }
             if g == first {
-                // Cluster begins inside a grapheme: fold it into that grapheme.
                 let into = first.saturating_sub(1).min(n.saturating_sub(1));
                 if n > 0 {
                     out[into] += adv;
                 }
             } else {
-                // A cluster spanning several graphemes (a ligature like `fi`) is one glyph:
-                // CoreText never breaks inside it, so its whole advance sits on its first
-                // grapheme and the rest are zero-advance units the line walker never splits
-                // before.
                 out[first] += adv;
             }
         }
@@ -762,17 +695,10 @@ impl WidthCache {
     }
 }
 
-/// How shaping two adjacent graphemes together differs from shaping them apart (see
-/// [`WidthCache::pair_context`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PairContext {
-    /// Advance change on the left grapheme (kerning; a ligature's whole advance), points.
     pub left: f32,
-    /// Advance change on the right grapheme (e.g. minus its advance when absorbed by a
-    /// ligature), points.
     pub right: f32,
-    /// Glyphs were substituted across the boundary (a ligature or contextual form): a line
-    /// starting here must be shaped anew, as CoreText does.
     pub substituted: bool,
 }
 
@@ -789,7 +715,6 @@ impl PairContext {
     };
 }
 
-/// Borrowed per-grapheme advances of a cache entry.
 pub(crate) enum UnitsRef<'a> {
     Single(f32),
     Many(&'a [f32]),

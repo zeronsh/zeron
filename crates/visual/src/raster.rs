@@ -1,37 +1,18 @@
-//! Software rendering for `ui.scene`: a depth-buffered rasterizer that turns a
-//! scene into one image the desktop paints.
-//!
-//! Sorting whole faces back to front (the painter's algorithm) cannot order a
-//! wall against the furniture beside it, and painting every face as its own
-//! vector path made orbiting slow. Here every sample keeps its depth, so
-//! surfaces hide each other exactly; faces crossing the near plane are clipped
-//! rather than dropped; curved solids shade smoothly; silhouettes and folds get
-//! a fine outline; and edges are supersampled once the camera rests. The image
-//! is straight-alpha BGRA, transparent wherever nothing was drawn, so a scene
-//! still sits on glass and uses the theme's colors.
-
 use crate::scene::{Camera, Scene, V3, View, add, dot, normalize, scale, sub};
 use crate::style::{Color, TextSize};
 
-/// How carefully to draw: `Draft` while the camera moves (one sample per
-/// pixel), `Final` once it rests (supersampled within a budget).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Quality {
     Draft,
     Final,
 }
 
-/// A rendered scene.
 #[derive(Debug, Clone, Default)]
 pub struct Raster {
-    /// Device pixels.
     pub width: u32,
     pub height: u32,
-    /// Straight-alpha BGRA, top row first.
     pub bgra: Vec<u8>,
-    /// Hover hints: canvas position (logical pixels), radius, text.
     pub hints: Vec<([f32; 2], f32, String)>,
-    /// Labels for the desktop to set as text over the image.
     pub labels: Vec<RasterLabel>,
 }
 
@@ -43,41 +24,30 @@ pub struct RasterLabel {
     pub size: TextSize,
 }
 
-/// Samples a `Final` render may use; past it, it draws one per pixel.
 const SAMPLE_BUDGET: f32 = 6_000_000.0;
-/// Where two neighbouring samples' depths differ by more than this fraction,
-/// a fold or silhouette is outlined.
 const EDGE_DEPTH: f32 = 0.02;
-/// How much an outline darkens the surface it crosses.
 const EDGE_SHADE: f32 = 0.78;
 
 #[derive(Clone, Copy)]
 struct Vertex {
-    /// View space.
     p: V3,
-    /// Lit color, straight sRGB with alpha.
     c: [f32; 4],
 }
 
-/// The sample grid: `k` samples per logical pixel.
 struct Grid {
     width: usize,
     height: usize,
     k: f32,
 }
 
-/// Rows `y0..y1` of the sample grid, rendered by one thread.
 struct Band<'a> {
     y0: usize,
     y1: usize,
     width: usize,
-    /// Premultiplied sRGB.
     color: &'a mut [[f32; 4]],
-    /// View-space depth of the nearest surface; infinity where empty.
     depth: &'a mut [f32],
 }
 
-/// A dot in sample space.
 struct Dot {
     x: f32,
     y: f32,
@@ -87,9 +57,6 @@ struct Dot {
 }
 
 impl Scene {
-    /// Draw the scene for a canvas `width` by `height` logical pixels at
-    /// `pixel_scale` device pixels each. `rgba` resolves a scene color to
-    /// straight sRGB components in 0..1. Rows render in parallel.
     pub fn render(
         &self,
         camera: Camera,
@@ -123,8 +90,6 @@ impl Scene {
             k: pixel_scale * ss as f32,
         };
 
-        // Everything in sample space first (cheap, single-threaded); the
-        // per-sample work after splits across cores.
         let mut opaque: Vec<[Sample; 3]> = Vec::new();
         let mut translucent: Vec<(f32, Vec<[Sample; 3]>)> = Vec::new();
         for face in &self.faces {
@@ -140,10 +105,8 @@ impl Scene {
                 opaque.extend(tris);
             }
         }
-        // See-through surfaces blend far to near over what they cover.
         translucent.sort_by(|a, b| b.0.total_cmp(&a.0));
         let translucent: Vec<[Sample; 3]> = translucent.into_iter().flat_map(|(_, t)| t).collect();
-        // Lines and points ride just in front of the surface they lie on.
         let bias = view.radius * 2e-3;
         let mut lines: Vec<[Sample; 3]> = Vec::new();
         for line in &self.lines {
@@ -175,14 +138,12 @@ impl Scene {
         }
         let mut color = vec![[0.0f32; 4]; grid.width * grid.height];
         let mut depth = vec![f32::INFINITY; grid.width * grid.height];
-        // Opaque surfaces, writing depth.
         for_bands(&grid, ss, &mut color, &mut depth, |band| {
             for tri in &opaque {
                 fill_triangle(band, *tri, true, 0.0);
             }
         });
         outline(&grid, ss, &mut color, &depth);
-        // Then everything that blends without hiding what is behind it.
         for_bands(&grid, ss, &mut color, &mut depth, |band| {
             for tri in &translucent {
                 fill_triangle(band, *tri, false, 0.0);
@@ -206,8 +167,6 @@ impl Scene {
 }
 
 impl Scene {
-    /// Hover hints and labels at their canvas positions, for the desktop to
-    /// draw as text over whichever renderer made the image.
     #[allow(clippy::type_complexity)]
     pub fn annotations(
         &self,
@@ -244,7 +203,6 @@ impl Scene {
     }
 }
 
-/// How many threads share a render.
 fn threads() -> usize {
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -252,9 +210,6 @@ fn threads() -> usize {
         .clamp(1, 16)
 }
 
-/// Run `work` on horizontal bands of the grid, one per thread. Bands start on
-/// whole output rows (`ss` sample rows), so supersampled pixels never straddle
-/// two bands.
 fn for_bands(
     grid: &Grid,
     ss: usize,
@@ -289,8 +244,6 @@ fn for_bands(
     });
 }
 
-/// A face as lit view-space vertices, clipped to the near plane; `None` when
-/// it is behind the camera or turned away.
 fn shade_face(
     face: &crate::scene::Face,
     view: &View,
@@ -305,10 +258,8 @@ fn shade_face(
     if !face.two_sided && toward_eye < 0.0 {
         return None;
     }
-    // The lit side of a two-sided surface is the one the camera sees.
     let flip = if toward_eye < 0.0 { -1.0 } else { 1.0 };
     let mut base = rgba(face.color);
-    // Without the GPU's refraction, glass is a see-through tint.
     base[3] *= 1.0 - 0.7 * face.material.glass;
     let glow = face.material.glow;
     let polygon: Vec<Vertex> = corners
@@ -329,8 +280,6 @@ fn shade_face(
     (clipped.len() >= 3).then_some(clipped)
 }
 
-/// A soft studio light: sky-to-ground ambient, a key light from the upper
-/// left, and a dim fill from the opposite side. Lit in linear light.
 fn lit(base: [f32; 4], normal: V3, key: V3, glow: f32) -> [f32; 4] {
     let n = normalize(normal);
     let sky = 0.5 + 0.5 * n[1];
@@ -361,7 +310,6 @@ fn to_srgb(c: f32) -> f32 {
     }
 }
 
-/// Sutherland–Hodgman against `z = near`: keep what is in front.
 fn clip_near(polygon: &[Vertex], near: f32) -> Vec<Vertex> {
     if polygon.iter().all(|v| v.p[2] >= near) {
         return polygon.to_vec();
@@ -394,7 +342,6 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
-/// A vertex in sample space: x, y, view depth, color.
 #[derive(Clone, Copy)]
 struct Sample {
     x: f32,
@@ -413,8 +360,6 @@ fn to_sample(grid: &Grid, view: &View, v: &Vertex) -> Sample {
     }
 }
 
-/// Rasterize one triangle into a band with perspective-correct depth and
-/// color. `opaque` writes depth and replaces color; otherwise it blends.
 fn fill_triangle(band: &mut Band, tri: [Sample; 3], opaque: bool, bias: f32) {
     let [a, b, c] = tri;
     let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
@@ -467,7 +412,6 @@ fn fill_triangle(band: &mut Band, tri: [Sample; 3], opaque: bool, bias: f32) {
     }
 }
 
-/// Straight color over a premultiplied sample.
 fn blend(under: &mut [f32; 4], over: [f32; 4]) {
     let a = over[3].clamp(0.0, 1.0);
     for ch in 0..3 {
@@ -476,8 +420,6 @@ fn blend(under: &mut [f32; 4], over: [f32; 4]) {
     under[3] = a + under[3] * (1.0 - a);
 }
 
-/// Darken samples on a silhouette or fold, where depth jumps between
-/// neighbours, so shapes read clearly whatever the lighting.
 fn outline(grid: &Grid, ss: usize, color: &mut [[f32; 4]], depth: &[f32]) {
     let (w, h) = (grid.width, grid.height);
     let rows = h / ss;
@@ -518,7 +460,6 @@ fn outline(grid: &Grid, ss: usize, color: &mut [[f32; 4]], depth: &[f32]) {
     });
 }
 
-/// A line `width` logical pixels wide, as two triangles in sample space.
 #[allow(clippy::too_many_arguments)]
 fn line_tris(
     grid: &Grid,
@@ -533,7 +474,6 @@ fn line_tris(
     if a[2] < view.near && b[2] < view.near {
         return;
     }
-    // Clip the part behind the near plane.
     if a[2] < view.near || b[2] < view.near {
         let t = (view.near - a[2]) / (b[2] - a[2]);
         let cut = add(a, scale(sub(b, a), t));
@@ -567,7 +507,6 @@ fn line_tris(
     out.push([quad[0], quad[2], quad[3]]);
 }
 
-/// A round dot, depth-tested at its center.
 fn draw_dot(band: &mut Band, dot: &Dot) {
     let min_y = (dot.y - dot.r).floor().max(band.y0 as f32) as usize;
     let max_y = ((dot.y + dot.r).ceil() as isize).min(band.y1 as isize - 1);
@@ -590,7 +529,6 @@ fn draw_dot(band: &mut Band, dot: &Dot) {
     }
 }
 
-/// Average each pixel's samples and hand back straight-alpha BGRA.
 fn resolve(grid: &Grid, color: &[[f32; 4]], width: usize, height: usize, ss: usize) -> Vec<u8> {
     let mut out = vec![0u8; width * height * 4];
     let n = (ss * ss) as f32;
@@ -658,8 +596,6 @@ mod tests {
         [p[2], p[1], p[0], p[3]]
     }
 
-    /// A small red square in front of a large blue one: whatever order the
-    /// faces come in, the near one covers the far one where they overlap.
     #[test]
     fn nearer_surfaces_hide_farther_ones_whatever_their_order() {
         for near_first in [true, false] {
@@ -702,7 +638,6 @@ mod tests {
                 corner[2] > 100 && corner[0] < 60,
                 "far blue shows around it: {corner:?}"
             );
-            // Nothing outside the geometry: transparent.
             assert_eq!(pixel(&raster, 1, 1)[3], 0);
         }
     }
@@ -710,7 +645,6 @@ mod tests {
     #[test]
     fn faces_crossing_the_camera_are_clipped_not_dropped() {
         let mut s = Scene::default();
-        // A long floor that runs from far away to behind the camera.
         let floor = [
             [-1., -1., -40.],
             [1., -1., -40.],
@@ -724,7 +658,6 @@ mod tests {
             true,
         )
         .unwrap();
-        // A marker the camera frames itself on, near the middle.
         s.face(
             &[[-0.2, 0., 0.], [0.2, 0., 0.], [0., 0.3, 0.]],
             Color::token(Token::Chart(1)),
@@ -755,7 +688,6 @@ mod tests {
         let fine = s.render(camera(), 100.0, 80.0, 2.0, Quality::Final, &colors);
         assert_eq!((draft.width, draft.height), (200, 160));
         assert_eq!((fine.width, fine.height), (200, 160));
-        // Supersampled edges have partial coverage; one sample cannot.
         let partial = |r: &Raster| r.bgra.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255);
         assert!(!partial(&draft));
         assert!(partial(&fine));
@@ -767,8 +699,6 @@ mod timing {
     use super::*;
     use crate::style::Token;
 
-    /// Not an assertion: prints how long a furnished room takes, so a change
-    /// that slows rendering shows up in `cargo test -- --nocapture timing`.
     #[test]
     fn timing_a_furnished_room() {
         let mut s = Scene::default();
@@ -791,7 +721,6 @@ mod timing {
             [[-4., 0., -3.], [-4., 0., 3.], [-4., 3., 3.], [-4., 3., -3.]],
             2,
         );
-        // Spheres stand in for plants and lamps: smooth, many faces.
         for k in 0..8 {
             let at = [-3.0 + k as f32 * 0.8, 0.6, 1.0];
             let (lon, lat) = (36, 18);

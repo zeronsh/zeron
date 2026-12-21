@@ -6,14 +6,10 @@ import type { Env } from "../../src/env";
 import { PLUGIN_KEY_PROOF_PREFIX } from "../../src/plugin-keys";
 import type { UserDirectory } from "../../src/user-directory";
 
-// The PR #1137 review's edge findings (R4/R13 keys, R16 deletion, R17
-// identity, R24 abuse), each pinned here. WorkOS is workos-fake.ts.
-
 const edgeEnv = { ...(env as unknown as Env), WORKOS_API_KEY: "sk_test" };
 const directory = () => env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("users1"));
 const newId = (prefix: string) => `${prefix}_${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
 
-/** An /auth/* route, as the Worker's own handler answers it. */
 const auth = async (method: string, path: string, bearer?: string, init: { json?: unknown; bytes?: Uint8Array; type?: string } = {}) => {
   const url = new URL(`https://edge.test${path}`);
   const headers: Record<string, string> = bearer ? { authorization: `Bearer ${bearer}` } : {};
@@ -31,12 +27,10 @@ const auth = async (method: string, path: string, bearer?: string, init: { json?
   try {
     parsed = JSON.parse(text) as Record<string, unknown>;
   } catch {
-    /* not JSON */
   }
   return { status: res.status, body: parsed, headers: res.headers };
 };
 
-/** Through the whole Worker (the bearer gate, then /plugin-keys). */
 const edge = (bearer: string | undefined, method: string, path: string, body?: unknown) =>
   SELF.fetch(`https://edge.test${path}`, {
     method,
@@ -58,7 +52,6 @@ const workosState = async () =>
     invitations: { organization_id: string }[];
   };
 
-/** A WorkOS user (in the directory too), optionally in an org. */
 const person = async (orgId?: string, role: "admin" | "member" = "member") => {
   const userId = newId("user");
   const email = `${newId("p")}@example.net`;
@@ -68,7 +61,6 @@ const person = async (orgId?: string, role: "admin" | "member" = "member") => {
   return { userId, email, membershipId: membership?.id };
 };
 
-/** Sign in interactively (a code exchange) and keep the step-up it earns. */
 const signIn = async (userId: string): Promise<string> => {
   const res = await auth("POST", "/auth/exchange", undefined, { json: { code: `code:${userId}` } });
   expect(res.status).toBe(200);
@@ -111,9 +103,7 @@ describe("R4/R13: binding a plugin key needs a fresh sign-in", () => {
     const ticket = await signIn(userId);
     const signer = await newSigner();
     expect((await register(userId, signer, ticket)).status).toBe(201);
-    // Retried (an answer lost): no ticket needed, nothing new bound.
     expect((await register(userId, signer)).status).toBe(201);
-    // The ticket is used up.
     const second = await register(userId, await newSigner(), ticket);
     expect(second.status).toBe(403);
   });
@@ -123,7 +113,6 @@ describe("R4/R13: binding a plugin key needs a fresh sign-in", () => {
     const { userId: other } = await person();
     const theirs = await signIn(other);
     expect((await register(userId, await newSigner(), theirs)).status).toBe(403);
-    // /auth/refresh never mints one.
     const refreshed = await auth("POST", "/auth/refresh", undefined, { json: { refreshToken: `rt:${userId}` } });
     expect(refreshed.status).toBe(200);
     expect(refreshed.body.stepUp).toBeUndefined();
@@ -203,7 +192,6 @@ describe("R17: a lookup says who, how sure, and what to compare", () => {
       const res = await edge(userId, "POST", "/username", { username: name });
       expect(res.status, name).toBe(403);
     }
-    // Ordinary names still go.
     const ok = `pine${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}`;
     expect((await edge(userId, "POST", "/username", { username: ok })).status).toBe(200);
   });
@@ -228,10 +216,8 @@ describe("R16: deleting the account needs a fresh sign-in", () => {
   });
 });
 
-// A 1×1 PNG: IHDR, IDAT, IEND, CRCs valid.
 const PNG = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="), (c) => c.charCodeAt(0));
 
-/** A PNG chunk with a valid CRC. */
 const chunk = async (type: string, data: Uint8Array): Promise<Uint8Array> => {
   const { crc32 } = await import("../../src/image-check");
   const out = new Uint8Array(12 + data.length);
@@ -266,7 +252,6 @@ describe("R24: images are checked, stripped, counted and go with the account", (
     expect((await auth("PUT", "/auth/me/images", userId, { bytes: badCrc })).status).toBe(400);
     const unknownCritical = join(PNG.subarray(0, 33), await chunk("ZZZZ", new Uint8Array([1])), PNG.subarray(33));
     expect((await auth("PUT", "/auth/me/images", userId, { bytes: unknownCritical })).status).toBe(400);
-    // A header that only starts like a PNG.
     expect((await auth("PUT", "/auth/me/images", userId, { bytes: PNG.subarray(0, 20) })).status).toBe(400);
   });
 
@@ -290,7 +275,6 @@ describe("R24: images are checked, stripped, counted and go with the account", (
     const { userId, email } = await person();
     const put = await auth("PUT", "/auth/me/images", userId, { bytes: PNG });
     expect(put.status).toBe(200);
-    // One put before images were tracked: found by its owner metadata.
     await env.BLOBS.put("avatars/0123456789abcdef0123456789abcdef", PNG, { customMetadata: { owner: userId, kind: "image" } });
     const ticket = await signIn(userId);
     expect((await auth("DELETE", "/auth/me", userId, { json: { confirm: email, stepUp: ticket } })).status).toBe(200);
@@ -375,12 +359,10 @@ describe("R24: invitations", () => {
     for (const old of ["hata.dev", "Zeron", "Acme‮gnp", "Pаypal"]) {
       const orgId = newId("org");
       const a = await person(orgId, "admin");
-      // Named in WorkOS before the edge checked names.
       await fetch(`https://api.workos.com/organizations/${orgId}`, { method: "PUT", body: JSON.stringify({ name: old }) });
       const res = await auth("POST", `/auth/orgs/${orgId}/invitations`, a.userId, { json: { emails: [`${newId("i")}@example.net`] } });
       expect(res.status, old).toBe(200);
       expect((await workosState()).invitations.some((i) => i.organization_id === orgId), old).toBe(true);
-      // A rename to such a name is refused.
       expect(await auth("PATCH", `/auth/orgs/${orgId}`, a.userId, { json: { name: old } }), old).toMatchObject({
         status: 400,
         body: { error: "invalid_name" }

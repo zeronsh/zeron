@@ -1,10 +1,3 @@
--- The panel's browser tab when a load fails: a page that never came says
--- so over where it would be, with Try again and Dismiss (Escape too), the
--- page under it shown once dismissed, until the next navigation; a page
--- that came and drew (Google's "unusual traffic" check, a 429 WebView2
--- calls a failed navigation) shows as it is, no failure over it. On the
--- panel in ui/panel_fixture.luau, its page stood in for.
-
 local FIELD = 'role:combobox "Address"'
 local FAILED = '"Couldn\'t load this page"'
 local DISMISS = 'role:button "Dismiss"'
@@ -35,7 +28,6 @@ local function calls(app: any): string
 	return app:state("test_web_calls") or ""
 end
 
--- To google.com/sorry, the page loaded (the field shows its address).
 local URL = "https://www.google.com/sorry/index"
 local function go(app: any): string
 	app:click("#outside")
@@ -50,20 +42,17 @@ local function go(app: any): string
 	return app:state("test_web_last_id")
 end
 
--- The page moving on, as the host tells it (`started`, `committed`).
 local function navigate(app: any, kind: string)
 	app:set_state("test_web_nav_kind", kind)
 	app:command("test.web_navigate")
 	app:frames(5)
 end
 
--- The load failing, as the host has it: the error on the page's state.
 local function fail(app: any, id: string, why: string)
 	app:set_state(`test_web_error_{id}`, why)
 	app:frames(10)
 end
 
--- The page under the overlay is the fixture's stand-in (`page <url>`).
 local function page_shown(app: any): boolean
 	return app:has("#stub-web")
 end
@@ -91,7 +80,6 @@ test("browser load error: Dismiss hides the failure and the page stays", functio
 	expect(app:has(RETRY)).to_be(false)
 	expect(page_shown(app)).to_be(true)
 	expect(app:has(`"page {URL}"`)).to_be(true)
-	-- Only this navigation's: the next one's failure shows again.
 	navigate(app, "started")
 	expect(app:wait(FAILED, { timeout_ms = 3000 })).to_be(true)
 end)
@@ -102,7 +90,6 @@ test("browser load error: Escape dismisses", function()
 	navigate(app, "started")
 	fail(app, id, "The page could not be loaded.")
 	expect(app:wait(FAILED, { timeout_ms = 3000 })).to_be(true)
-	-- (From the address field, nothing typed in it to take back.)
 	app:click(FIELD)
 	app:frames(2)
 	app:key("Escape")
@@ -117,7 +104,6 @@ test("browser load error: Escape from the failure's own buttons dismisses", func
 	navigate(app, "started")
 	fail(app, id, "The page could not be loaded.")
 	expect(app:wait(FAILED, { timeout_ms = 3000 })).to_be(true)
-	-- (Tab from the field: past the bar's ⋯ to Try again.)
 	app:click(FIELD)
 	app:frames(2)
 	for _ = 1, 4 do
@@ -149,17 +135,13 @@ end)
 test("browser load error: a page that came and drew, with an error status, shows no failure", function()
 	local app = panel()
 	local id = go(app)
-	-- WebView2: the server's own page (a 429) committed, then the
-	-- navigation reported failed, in the default words.
 	navigate(app, "started")
 	navigate(app, "committed")
 	fail(app, id, "The page could not be loaded.")
 	expect(app:has(FAILED)).to_be(false)
 	expect(app:has(RETRY)).to_be(false)
 	expect(page_shown(app)).to_be(true)
-	-- (And the page's controls are the page's: annotate isn't held off.)
 	expect(app:tree('role:checkbox "Annotate"')).never.to_contain("disabled")
-	-- A reload that never commits is a failure again.
 	navigate(app, "started")
 	expect(app:wait(FAILED, { timeout_ms = 3000 })).to_be(true)
 end)

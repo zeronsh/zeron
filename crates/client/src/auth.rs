@@ -1,16 +1,3 @@
-//! Edge auth — `/auth/exchange`, `/auth/orgs`, `/auth/refresh`
-//! (edge/src/auth-routes.ts), plus the per-client bearer provider.
-//!
-//! Two live modes, mirroring the engine:
-//! - WorkOS: paste-code exchange → access/refresh pair; a refresh scoped to an
-//!   organization adds the `org_id` claim the registry room requires.
-//! - Dev (`AUTH_MODE=dev` edge): the bearer IS `userId@orgId`.
-//!
-//! WorkOS refresh tokens are single-use: [`TokenProvider`] single-flights every
-//! refresh (a cold launch's N room dials used to race N refreshes with the
-//! same token — one won, the rest dialed with a dead token and sat in
-//! backoff), and reports the rotated pair to the platform.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -22,15 +9,11 @@ use crate::error::{ClientError, Result};
 use crate::events::{ClientEvent, EventPump};
 use crate::lock;
 
-/// Refresh this long before `exp` (legacy AppConfig: 60s early margin).
 pub const EARLY_REFRESH_SECS: i64 = 60;
 
-/// Production endpoints (edge/wrangler.jsonc). Mobile always talks to prod —
-/// a stale override once broke sign-in in the worst ghost way.
 pub const PRODUCTION_EDGE_URL: &str = "https://edge.zeron.sh";
 pub const WORKOS_CLIENT_ID: &str = "client_01KWD0EAKZKD50YCQJNYSRE4BY";
 pub const WORKOS_API_BASE: &str = "https://api.workos.com";
-/// OAuth redirect: `zeron://callback?code=…&state=…`.
 pub const CALLBACK_SCHEME: &str = "zeron";
 
 fn percent_encode(value: &str) -> String {
@@ -51,8 +34,6 @@ fn percent_decode(value: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            // Bytes, not `&str` slicing: `%` before a multi-byte char would
-            // split it (and panic).
             b'%' if i + 3 <= bytes.len() => match std::str::from_utf8(&bytes[i + 1..i + 3])
                 .ok()
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())
@@ -72,8 +53,6 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// WorkOS AuthKit authorization-code URL (the ASWebAuthenticationSession
-/// start URL). `state` is the caller's CSRF nonce.
 pub fn workos_authorize_url(state: &str) -> String {
     format!(
         "{WORKOS_API_BASE}/user_management/authorize?response_type=code&client_id={}&redirect_uri={}&provider=authkit&state={}",
@@ -83,7 +62,6 @@ pub fn workos_authorize_url(state: &str) -> String {
     )
 }
 
-/// The `code` + `state` of an OAuth callback URL, or the provider's error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthCallback {
     Code {
@@ -164,8 +142,6 @@ async fn check(response: reqwest::Response) -> Result<reqwest::Response> {
         return Ok(response);
     }
     let body = response.text().await.unwrap_or_default();
-    // Timeouts and rate limits are transient, not a rejected credential
-    // (an Auth error signs the user out).
     let transient = matches!(
         status,
         reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -181,7 +157,6 @@ fn net(err: reqwest::Error) -> ClientError {
     ClientError::Network(err.to_string())
 }
 
-/// WorkOS paste-code exchange.
 pub async fn exchange_code(edge_url: &str, code: &str) -> Result<AuthExchange> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -211,7 +186,6 @@ pub async fn exchange_code(edge_url: &str, code: &str) -> Result<AuthExchange> {
     .await
 }
 
-/// Organizations the (unscoped) access token's user belongs to.
 pub async fn list_orgs(edge_url: &str, access_token: &str) -> Result<Vec<AuthOrg>> {
     #[derive(Deserialize)]
     struct Reply {
@@ -232,8 +206,6 @@ pub async fn list_orgs(edge_url: &str, access_token: &str) -> Result<Vec<AuthOrg
     .await
 }
 
-/// Rotate the pair; `organization_id` re-scopes the access token to an org
-/// (the org picker's "select" step).
 pub async fn refresh(
     edge_url: &str,
     refresh_token: &str,
@@ -251,7 +223,6 @@ pub async fn refresh(
     .await
 }
 
-/// Decode a JWT's `exp` claim (seconds). `None` for anything unparseable.
 pub fn jwt_expiry(jwt: &str) -> Option<i64> {
     let mut segments = jwt.split('.');
     let (_, payload, _) = (segments.next()?, segments.next()?, segments.next()?);
@@ -260,8 +231,6 @@ pub fn jwt_expiry(jwt: &str) -> Option<i64> {
     claims.get("exp")?.as_f64().map(|exp| exp as i64)
 }
 
-/// Expired (or inside the early-refresh margin). Unparseable tokens read as
-/// NOT expired — the server is the arbiter.
 pub fn jwt_expired(jwt: &str, now_secs: i64) -> bool {
     jwt_expiry(jwt).is_some_and(|exp| now_secs > exp - EARLY_REFRESH_SECS)
 }
@@ -308,8 +277,6 @@ enum Mode {
     },
 }
 
-/// Per-client bearer source: dev bearer, or a WorkOS access token refreshed
-/// (single-flight) when inside the early-refresh margin.
 pub(crate) struct TokenProvider {
     mode: Mode,
     events: Arc<EventPump>,
@@ -346,7 +313,6 @@ impl TokenProvider {
         }
     }
 
-    /// Replace the pair (the platform re-signed-in or restored newer tokens).
     pub(crate) fn update_tokens(&self, next: AuthTokens) {
         if let Mode::WorkOs { tokens, .. } = &self.mode {
             *lock(tokens) = next;
@@ -354,9 +320,6 @@ impl TokenProvider {
         }
     }
 
-    /// Current bearer, refreshing first when the access token is (nearly)
-    /// expired. Network failures fall back to the stale token — the server
-    /// rejects and the caller's backoff retries through here.
     pub(crate) async fn bearer(&self) -> Result<String> {
         match &self.mode {
             Mode::Demo => Err(ClientError::Auth(
@@ -377,10 +340,6 @@ impl TokenProvider {
                 if self.expired.load(Ordering::Acquire) {
                     return Err(ClientError::Auth("session expired".into()));
                 }
-                // The refresh runs as its own task that stores the rotated
-                // pair itself: callers wrap this in timeouts, and dropping a
-                // refresh mid-flight (after the server rotated the refresh
-                // token) would strand us on a spent one — then sign-out.
                 let task = refresh_task(
                     edge_url.clone(),
                     org_id.clone(),
@@ -398,8 +357,6 @@ impl TokenProvider {
     }
 }
 
-/// Single-flight refresh (the gate is held for the whole exchange) that
-/// persists its own result.
 async fn refresh_task(
     edge_url: String,
     org_id: String,
@@ -409,7 +366,6 @@ async fn refresh_task(
     expired: Arc<AtomicBool>,
 ) -> Result<String> {
     let _gate = gate.lock_owned().await;
-    // Joined an in-flight refresh: it already rotated the pair.
     let current = lock(&tokens).clone();
     if !jwt_expired(&current.access_token, chrono::Utc::now().timestamp()) {
         return Ok(current.access_token);
@@ -472,7 +428,6 @@ mod tests {
         assert_eq!(parse_auth_callback("zeron://callback"), None);
     }
 
-    /// A raw HTTP/1.1 responder: counts requests, answers each with `reply`.
     async fn serve_http(
         status: u16,
         body: &'static str,
@@ -492,7 +447,6 @@ mod tests {
                     let mut buf = vec![0u8; 8192];
                     let _ = socket.read(&mut buf).await;
                     counter.fetch_add(1, Ordering::SeqCst);
-                    // Slow enough that concurrent callers overlap.
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     let response = format!(
                         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -514,7 +468,6 @@ mod tests {
     }
 
     fn expired_jwt() -> String {
-        // {"alg":"none"}.{"exp":1000}.sig — long expired.
         "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.c2ln".to_owned()
     }
 
@@ -546,7 +499,6 @@ mod tests {
         for call in futures::future::join_all(calls).await {
             assert_eq!(call.unwrap().unwrap(), "fresh-access");
         }
-        // The fresh token has no parseable exp → treated valid: one refresh.
         assert_eq!(hits.load(Ordering::SeqCst), 1, "single-flight refresh");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(lock(&events.0).iter().any(|e| matches!(
@@ -567,7 +519,6 @@ mod tests {
             .filter(|e| matches!(e, ClientEvent::AuthExpired { .. }))
             .count();
         assert_eq!(expired, 1);
-        // New tokens from the platform revive it.
         tokens.update_tokens(AuthTokens {
             access_token: "x.y.z".into(),
             refresh_token: "r9".into(),
@@ -588,7 +539,6 @@ mod tests {
 
     #[test]
     fn jwt_expiry_reads_the_exp_claim() {
-        // {"alg":"none"}.{"exp":1000}.sig
         let jwt = "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.c2ln";
         assert_eq!(jwt_expiry(jwt), Some(1000));
         assert!(jwt_expired(jwt, 1000 - EARLY_REFRESH_SECS + 1));

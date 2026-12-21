@@ -1,18 +1,9 @@
-//! Cell colors for the phone: the Zeron palettes, xterm's cube and ramp, and
-//! the desktop's contrast floor (`crates/ui/src/terminal/view.rs`
-//! `resolve_color` / `ensure_contrast`) so a program's own colors stay
-//! readable on the terminal's background.
-
 use zeron_term::emulator::CellColor;
 
-/// Text a program colored itself is lifted to at least this contrast
-/// (WCAG ratio) against what's behind it.
 pub const MIN_CONTRAST: f32 = 3.0;
 
-/// xterm 6×6×6 cube levels.
 const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
 
-/// Zeron Dark / Light ANSI 16 (crates/theme builtins).
 const ANSI_DARK: [u32; 16] = [
     0x242424, 0xf87171, 0x4ade80, 0xfacc15, 0x60a5fa, 0xc084fc, 0x22d3ee, 0xd4d4d8, 0x52525b,
     0xfca5a5, 0x86efac, 0xfde047, 0x93c5fd, 0xd8b4fe, 0x67e8f9, 0xfafafa,
@@ -22,14 +13,11 @@ const ANSI_LIGHT: [u32; 16] = [
     0xb91c1c, 0x15803d, 0x92400e, 0x1d4ed8, 0x7e22ce, 0x155e75, 0x18181b,
 ];
 
-/// The app's text and terminal background (Palette.text / the terminal well).
 pub const FG_DARK: u32 = 0xe8e8ea;
 pub const FG_LIGHT: u32 = 0x27272c;
 pub const BG_DARK: u32 = 0x090909;
 pub const BG_LIGHT: u32 = 0xfafafb;
 
-/// A cell color as 24-bit RGB; `None` = the default (foreground or
-/// background, the platform's own).
 pub fn rgb(color: CellColor, dark: bool) -> Option<u32> {
     Some(match color {
         CellColor::Foreground | CellColor::Background => return None,
@@ -40,13 +28,10 @@ pub fn rgb(color: CellColor, dark: bool) -> Option<u32> {
                 ANSI_LIGHT[ix as usize]
             }
         }
-        // The cube is the program's arithmetic: left alone.
         CellColor::Indexed(ix @ 16..=231) => {
             let n = ix as usize - 16;
             (CUBE[n / 36] as u32) << 16 | (CUBE[(n / 6) % 6] as u32) << 8 | CUBE[n % 6] as u32
         }
-        // The grayscale ramp means "dimmer": mirrored in light mode so its
-        // faint end stays the faint one.
         CellColor::Indexed(ix) => {
             let step = ix - 232;
             let step = if dark { step } else { 23 - step };
@@ -133,9 +118,6 @@ fn from_hsl(h: f32, s: f32, l: f32) -> u32 {
     channel(h + 1.0 / 3.0) << 16 | channel(h) << 8 | channel(h - 1.0 / 3.0)
 }
 
-/// `fg` moved in lightness just far enough from `bg` to reach `min`,
-/// keeping its hue (the desktop's `ensure_contrast`). Identical colors are
-/// deliberate (hidden text) and stay.
 pub fn ensure_contrast(fg: u32, bg: u32, min: f32) -> u32 {
     if fg == bg || contrast(fg, bg) >= min {
         return fg;
@@ -179,9 +161,7 @@ mod tests {
         let lifted = ensure_contrast(navy, BG_DARK, MIN_CONTRAST);
         assert!(contrast(lifted, BG_DARK) >= MIN_CONTRAST);
         assert_ne!(lifted, navy);
-        // Already readable: untouched.
         assert_eq!(ensure_contrast(0xf87171, BG_DARK, MIN_CONTRAST), 0xf87171);
-        // Hidden text stays hidden.
         assert_eq!(ensure_contrast(BG_DARK, BG_DARK, MIN_CONTRAST), BG_DARK);
     }
 }

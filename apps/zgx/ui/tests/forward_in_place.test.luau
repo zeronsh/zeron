@@ -1,10 +1,3 @@
--- Setup's way on keeps its words as its choices change: another choice
--- arriving (an invitation accepted, its organization joining) leaves the
--- words already there the same nodes, and the pill as wide as its widest.
--- (The stack was built again whenever any choice changed.) On the pill in
--- ui/forward_fixture.luau.
-
--- A node's identity and box, by its kind and text: `@id` and `w`.
 local function node(app: any, kind: string, label: string): (string?, number?)
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(` {kind} "{label}"`, 1, true) then

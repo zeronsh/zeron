@@ -1,12 +1,3 @@
--- Cloud in a new chat's Work in, whatever project is chosen: while Cloud is
--- on and can open some project, it's offered beside your computers, with No
--- project chosen or a project it can't open too. Picked, the projects are
--- those it can open, never none (a Cloud chat needs a repository): the one
--- chosen if Cloud can open it, else the one last used on Cloud, else the
--- first. A computer picked again brings its projects back as ever; Cloud
--- off, it's never offered. On ui/chat_fixture.luau (Atlas is acme/atlas on
--- GitHub; Notes has no repository), Cloud answered by ui/cloud_stub.luau.
-
 local function settle(app: any)
 	app:frames(30)
 end
@@ -51,7 +42,6 @@ local function pick_in(app: any, row: string, option: string)
 	settle(app)
 end
 
--- Work in no project (the project menu's action).
 local function no_project(app: any)
 	open_row(app, "Project")
 	app:click(`role:button "Don't work in a project"`)
@@ -84,7 +74,6 @@ test("picking Cloud with No project picks a project it can open, and lists only 
 	no_project(app)
 	pick_in(app, "Device", "Cloud")
 	expect(app:state("chat_device")).to_be("cloud")
-	-- (The first it can open.)
 	expect(app:state("chat_project")).to_be("atlas")
 	open_row(app, "Project")
 	expect(app:has('role:option ~"Atlas"')).to_be(true)
@@ -92,7 +81,6 @@ test("picking Cloud with No project picks a project it can open, and lists only 
 	expect(app:has('role:option ~"Notes"')).to_be(false)
 	expect(app:has('role:option ~"Borealis"')).to_be(false)
 	expect(showing(app, `role:button "Don't work in a project"`)).to_be(false)
-	-- Its row is just its name, with no line under it.
 	close(app)
 	open_row(app, "Device")
 	expect(app:has('role:option ~"Cloud"')).to_be(true)
@@ -105,7 +93,6 @@ test("picking a computer again brings its projects back, and Cloud keeps the pro
 	pick_in(app, "Device", "Cloud")
 	pick_in(app, "Project", "Site")
 	expect(app:state("chat_project")).to_be("site")
-	-- Back to this Mac: no project, as it was here.
 	pick_in(app, "Device", "MacBook Pro")
 	expect(app:state("chat_device")).to_be("mac")
 	expect(app:state("chat_project")).to_be("none")
@@ -113,7 +100,6 @@ test("picking a computer again brings its projects back, and Cloud keeps the pro
 	expect(app:has('role:option ~"Notes"')).to_be(true)
 	expect(showing(app, `role:button "Don't work in a project"`)).to_be(true)
 	close(app)
-	-- Cloud again: Site, the one last used there.
 	pick_in(app, "Device", "Cloud")
 	expect(app:state("chat_project")).to_be("site")
 end)

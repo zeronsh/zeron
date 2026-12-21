@@ -1,25 +1,10 @@
-//! Laptop-side Cloud + credential vault calls (docs/design/cloud-device.md,
-//! "Engine changes → Laptop side").
-//!
-//! A session run on Cloud (the checkout picker's Cloud, on a project whose
-//! GitHub repository Cloud reaches) gets its own *session device* in its own
-//! sandbox; the account's one logical Cloud device id has no engine and is
-//! what provider connections are authorized for. This module holds the edge
-//! client for the account, its sessions and the vault.
-//!
-//! Every edge call acts for the signed-in user with their own bearer — the
-//! RPCs that reach this module are IPC-only, never routed by `targetDeviceId`.
-//! A runtime that cannot use Cloud at all (local-only profile, development
-//! without an edge, signed out, no organization) answers the status calls with
-//! `available: false` and never touches the network.
-
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use zeron_proto::{
-    BillingLink, BillingStatus, CloudSession, CloudSessions, CloudStatus, CloudUsage,
+    BillingLink, BillingStatus, CloudReach, CloudSession, CloudSessions, CloudStatus, CloudUsage,
     GithubConnectProgress, GithubDeviceFlow, GithubRepo, HarnessId, VaultAccount,
     VaultAccountProfile, VaultProvider, VaultStatus,
 };
@@ -36,11 +21,8 @@ use crate::EngineError;
 use crate::agent_accounts::{AgentAccounts, CaptureSink};
 use crate::http_error::describe_http_error;
 
-/// Edge calls here are a few DO hops; the vault adds, for GitHub polls and
-/// repository listings, a github.com round trip or two.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Shown when a mutation is attempted on a runtime that can't use Cloud.
 pub(crate) const UNAVAILABLE: &str =
     "Cloud needs a signed-in Zeron account with sync on. Sign in from Settings → Account.";
 
@@ -56,8 +38,6 @@ fn http() -> reqwest::Client {
         .clone()
 }
 
-/// Lifecycle actions on one session's sandbox
-/// (`POST /cloud/{orgId}/sessions/{chatId}/{action}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionAction {
     Wake,
@@ -80,17 +60,10 @@ impl SessionAction {
     }
 }
 
-/// Starts the error of a wake the edge refused as too small for the machine's
-/// disk, so a client can tell it from any other failure across the RPC's
-/// plain-text errors. The edge's own sentence follows it.
 pub const DISK_TOO_SMALL: &str = "disk_too_small";
 
-/// Shown for anything forwarded to the logical Cloud device, which has no
-/// engine: work happens on a session's own device.
 pub const ACCOUNT_DEVICE_HAS_NO_ENGINE: &str = "Cloud itself isn't a machine — open a session";
 
-/// The edge client for one account + organization, or the "unavailable"
-/// stand-in. Cheap to clone.
 #[derive(Clone)]
 pub struct CloudClient {
     target: Option<Arc<Target>>,
@@ -103,11 +76,7 @@ struct Target {
     http: reqwest::Client,
 }
 
-/// Why a request produced no value.
 enum Failure {
-    /// A read the edge can't route (404 / 501 / 503 — an edge from before
-    /// Cloud, or one without its vault binding), or a 404 on a delete. Status
-    /// reads turn it into `available: false`; anything else shows the error.
     Missing(u16, EngineError),
     Error(EngineError),
 }
@@ -118,15 +87,24 @@ impl From<EngineError> for Failure {
     }
 }
 
+pub(crate) fn claude_base_url(claude: bool, input: Option<&str>) -> Result<Option<String>, EngineError> {
+    let Some(value) = input.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(None) };
+    let invalid = || EngineError::Other("Use an HTTPS base URL, or HTTP on localhost, without credentials, a query, or a fragment.".into());
+    let url = reqwest::Url::parse(value).map_err(|_| invalid())?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !claude || !url.has_host() || !(url.scheme() == "https" || (local && url.scheme() == "http"))
+        || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
+}
+
 impl CloudClient {
-    /// A runtime that can't use Cloud: status reads answer `available: false`
-    /// without a network call; mutations fail with a sign-in hint.
     pub fn unavailable() -> Self {
         Self { target: None }
     }
 
-    /// Calls `{edge_url}/cloud/{org_id}/…` and `{edge_url}/vault/{org_id}/…`
-    /// with `token`'s current bearer.
     pub fn new(
         edge_url: impl Into<String>,
         org_id: impl Into<String>,
@@ -165,9 +143,6 @@ impl CloudClient {
             .ok_or_else(|| EngineError::Other(UNAVAILABLE.into()))
     }
 
-    // ── Cloud device ────────────────────────────────────────────────────────
-
-    /// `GET /cloud/{orgId}`.
     pub async fn status(&self) -> Result<CloudStatus, EngineError> {
         let Some(target) = self.target.as_deref() else {
             return Ok(CloudStatus::default());
@@ -176,20 +151,13 @@ impl CloudClient {
             .call::<CloudStatus>(reqwest::Method::GET, &["cloud"], &[], None, "Cloud status")
             .await
         {
-            // The edge says whether this account is offered Cloud
-            // (`CLOUD_ACCESS`): never assumed from a 200.
             Ok(status) => Ok(status),
-            // 503 here is the edge failing for a moment (a status read always
-            // answers when Cloud is merely unconfigured): an error to retry,
-            // never "not offered", which would hide Cloud until restart.
             Err(Failure::Missing(503, error)) => Err(error),
             Err(Failure::Missing(..)) => Ok(CloudStatus::default()),
             Err(Failure::Error(error)) => Err(error),
         }
     }
 
-    /// `POST /cloud/{orgId}/enable` with `{}` — instant: mints and registers
-    /// the logical Cloud device (sandboxes come per session).
     pub async fn enable(&self) -> Result<CloudStatus, EngineError> {
         let Some(target) = self.target.as_deref() else {
             return Ok(CloudStatus::default());
@@ -206,7 +174,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `DELETE /cloud/{orgId}` — explicit, permanent.
     pub async fn delete(&self) -> Result<CloudStatus, EngineError> {
         let Some(target) = self.target.as_deref() else {
             return Ok(CloudStatus::default());
@@ -223,9 +190,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    // ── Cloud sessions ──────────────────────────────────────────────────────
-
-    /// `GET /cloud/{orgId}/sessions`.
     pub async fn sessions(&self) -> Result<CloudSessions, EngineError> {
         let Some(target) = self.target.as_deref() else {
             return Ok(CloudSessions::default());
@@ -249,14 +213,13 @@ impl CloudClient {
         }
     }
 
-    /// `POST /cloud/{orgId}/sessions` with `{chatId, spaceId, repo, branch?}` — idempotent
-    /// per chat; mints the session device and starts provisioning.
     pub async fn create_session(
         &self,
         chat_id: &str,
         space_id: &str,
         repo: &GithubRepo,
         branch: Option<&str>,
+        reach: Option<CloudReach>,
     ) -> Result<CloudSession, EngineError> {
         let mut body = serde_json::json!({
             "chatId": chat_id,
@@ -270,6 +233,9 @@ impl CloudClient {
         if let Some(branch) = branch {
             body["branch"] = serde_json::Value::String(branch.to_owned());
         }
+        if let Some(reach) = reach {
+            body["reach"] = reach.as_str().into();
+        }
         self.target()?
             .call::<CloudSession>(
                 reqwest::Method::POST,
@@ -282,7 +248,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `PUT /cloud/{orgId}/machine`: the size new sessions start on.
     pub async fn set_machine(&self, machine: &str) -> Result<CloudStatus, EngineError> {
         require_id(machine, "machine")?;
         self.target()?
@@ -297,7 +262,37 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /cloud/{orgId}/sessions/{chatId}/wake {machine?, wake?}`.
+    pub async fn set_reach(&self, reach: CloudReach) -> Result<CloudStatus, EngineError> {
+        self.target()?
+            .call::<CloudStatus>(
+                reqwest::Method::PUT,
+                &["cloud", "reach"],
+                &[],
+                Some(serde_json::json!({ "reach": reach })),
+                "Set what Cloud chats reach",
+            )
+            .await
+            .map_err(Failure::into_error)
+    }
+
+    pub async fn set_session_reach(
+        &self,
+        chat_id: &str,
+        reach: CloudReach,
+    ) -> Result<CloudSession, EngineError> {
+        require_id(chat_id, "chatId")?;
+        self.target()?
+            .call::<CloudSession>(
+                reqwest::Method::POST,
+                &["cloud", "sessions", chat_id, "reach"],
+                &[],
+                Some(serde_json::json!({ "reach": reach })),
+                "Change what this Cloud chat reaches",
+            )
+            .await
+            .map_err(Failure::into_error)
+    }
+
     pub async fn wake_session(
         &self,
         chat_id: &str,
@@ -325,8 +320,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /cloud/{orgId}/sessions/{chatId}/retry {machine?}`: a failed
-    /// lifecycle again, or a fresh machine once its data expired.
     pub async fn retry_session(
         &self,
         chat_id: &str,
@@ -352,7 +345,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /cloud/{orgId}/sessions/{chatId}/{wake|sleep}`.
     pub async fn session_action(
         &self,
         chat_id: &str,
@@ -371,15 +363,13 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /cloud/{orgId}/sessions` from a Cloud machine: a delegate of the
-    /// chat it runs (`parent_chat_id`), on a machine of its own, cloning the
-    /// parent's repository. The edge writes the delegate's chat row.
     pub async fn create_child_session(
         &self,
         chat_id: &str,
         parent_chat_id: &str,
         branch: Option<&str>,
         config: Option<&zeron_proto::ChatConfig>,
+        child_kind: Option<zeron_proto::ChildKind>,
     ) -> Result<CloudSession, EngineError> {
         require_id(chat_id, "chatId")?;
         require_id(parent_chat_id, "parentChatId")?;
@@ -390,6 +380,9 @@ impl CloudClient {
         if let Some(config) = config {
             body["config"] = serde_json::to_value(config)
                 .map_err(|e| EngineError::Other(format!("chat config: {e}")))?;
+        }
+        if let Some(child_kind) = child_kind {
+            body["childKind"] = serde_json::Value::String(child_kind.as_str().to_owned());
         }
         self.target()?
             .call::<CloudSession>(
@@ -403,8 +396,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `DELETE /cloud/{orgId}/sessions/{chatId}` — the sandbox and anything
-    /// uncommitted in it; the transcript stays.
     pub async fn delete_session(&self, chat_id: &str) -> Result<CloudSession, EngineError> {
         require_id(chat_id, "chatId")?;
         self.target()?
@@ -419,21 +410,9 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `GET /cloud/{orgId}/models`: the models Cloud's machines run, by agent
-    /// (`claude-code`, `codex`), kept on the edge by hand so a new one needs no
-    /// app release. Each model is as the edge wrote it; [`cloud_models`] reads
-    /// them leniently.
-    pub async fn models(
-        &self,
-    ) -> Result<std::collections::HashMap<String, Vec<serde_json::Value>>, EngineError> {
-        #[derive(Deserialize)]
-        struct Models {
-            #[serde(default)]
-            models: std::collections::HashMap<String, Vec<serde_json::Value>>,
-        }
-        let reply = self
-            .target()?
-            .call::<Models>(
+    pub async fn models(&self) -> Result<CloudModelLists, EngineError> {
+        self.target()?
+            .call::<CloudModelLists>(
                 reqwest::Method::GET,
                 &["cloud", "models"],
                 &[],
@@ -441,12 +420,48 @@ impl CloudClient {
                 "Read Cloud's models",
             )
             .await
-            .map_err(Failure::into_error)?;
-        Ok(reply.models)
+            .map_err(Failure::into_error)
     }
 
-    /// `GET /vault/{orgId}/github/repos[?q=]` — the vault calls GitHub with
-    /// the account's connection; the token never leaves it.
+    pub async fn reported_usage(
+        &self,
+    ) -> Result<std::collections::HashMap<String, ReportedUsage>, EngineError> {
+        #[derive(Deserialize)]
+        struct Reply {
+            #[serde(default)]
+            usage: std::collections::HashMap<String, ReportedUsage>,
+        }
+        self.target()?
+            .call::<Reply>(reqwest::Method::GET, &["cloud", "plan-usage"], &[], None, "Read Cloud's usage")
+            .await
+            .map(|reply| reply.usage)
+            .map_err(Failure::into_error)
+    }
+
+    pub async fn publish_account_models(
+        &self,
+        harness: zeron_proto::HarnessId,
+        models: &[zeron_proto::Model],
+        accounts: &str,
+    ) -> Result<(), EngineError> {
+        let body = serde_json::json!({
+            "harness": harness.as_str(),
+            "models": models,
+            "accounts": accounts,
+        });
+        self.target()?
+            .call::<serde_json::Value>(
+                reqwest::Method::POST,
+                &["cloud", "models"],
+                &[],
+                Some(body),
+                "Keep Cloud's models",
+            )
+            .await
+            .map(|_| ())
+            .map_err(Failure::into_error)
+    }
+
     pub async fn github_repos(&self, query: Option<&str>) -> Result<Vec<GithubRepo>, EngineError> {
         #[derive(Deserialize)]
         struct Repos {
@@ -478,8 +493,6 @@ impl CloudClient {
         }
     }
 
-    /// `GET /vault/{orgId}/github/branches?repo=owner/name`: branch names
-    /// through the user's GitHub connection (the vault calls GitHub).
     pub async fn github_branches(&self, repo: &str) -> Result<Vec<String>, EngineError> {
         #[derive(Deserialize)]
         struct Branches {
@@ -502,7 +515,6 @@ impl CloudClient {
         }
     }
 
-    /// `GET /cloud/{orgId}/usage[?from=YYYY-MM-DD&to=YYYY-MM-DD]`.
     pub async fn usage(
         &self,
         from: Option<&str>,
@@ -541,10 +553,6 @@ impl CloudClient {
         }
     }
 
-    // ── Billing ─────────────────────────────────────────────────────────────
-
-    /// `GET /cloud/{orgId}/billing`. Unavailable (signed out, no edge, an
-    /// edge without billing) reads as `available: false`.
     pub async fn billing_status(&self) -> Result<BillingStatus, EngineError> {
         let Some(target) = self.target.as_deref() else {
             return Ok(BillingStatus::default());
@@ -565,7 +573,6 @@ impl CloudClient {
         }
     }
 
-    /// `POST /cloud/{orgId}/billing/{checkout|portal}` → the Stripe page.
     pub async fn billing_link(
         &self,
         path: &[&str],
@@ -577,10 +584,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    // ── Credential vault ────────────────────────────────────────────────────
-
-    /// `GET /vault/{orgId}`. A vault binding that isn't deployed (404 / 501 /
-    /// 503) reads as `available: false`, like a signed-out runtime.
     pub async fn vault_status(&self) -> Result<VaultStatus, EngineError> {
         let Some(target) = self.target.as_deref() else {
             return Ok(VaultStatus::default());
@@ -595,20 +598,27 @@ impl CloudClient {
         }
     }
 
-    /// `PUT /vault/{orgId}/credentials/{provider}` with
-    /// `{material: {key}, authorizedDevices}` — the user's own API key.
     pub async fn put_api_key(
         &self,
         provider: VaultProvider,
         key: &str,
         authorized_devices: Vec<String>,
     ) -> Result<VaultStatus, EngineError> {
-        if !matches!(
-            provider,
-            VaultProvider::AnthropicKey | VaultProvider::OpenaiKey
-        ) {
+        self.put_api_key_at(provider, key, authorized_devices, None, None).await
+    }
+
+    async fn put_api_key_at(
+        &self,
+        provider: VaultProvider,
+        key: &str,
+        authorized_devices: Vec<String>,
+        base_url: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<VaultStatus, EngineError> {
+        let base_url = claude_base_url(provider == VaultProvider::AnthropicKey, base_url)?;
+        if !provider.is_api_key() {
             return Err(EngineError::Other(format!(
-                "{} is not an API-key provider (use anthropic-key or openai-key)",
+                "{} is not an API-key provider",
                 provider.as_str()
             )));
         }
@@ -621,16 +631,25 @@ impl CloudClient {
                 "That doesn't look like an API key (it contains spaces).".into(),
             ));
         }
-        self.put_credential(
+        let name = name.map(crate::agent_accounts::key_name).transpose()?.flatten();
+        if name.as_deref().is_some_and(|name| crate::agent_accounts::name_holds_key(name, key)) {
+            return Err(EngineError::Other("That looks like a key — give it a name instead.".into()));
+        }
+        self.put_credential_with(
             provider,
-            serde_json::json!({ "key": key }),
+            match base_url {
+                Some(url) => serde_json::json!({ "endpointKey": key, "baseUrl": url }),
+                None => serde_json::json!({ "key": key }),
+            },
             authorized_devices,
+            name.map(|name| VaultAccountProfile {
+                display_name: Some(name),
+                ..VaultAccountProfile::default()
+            }),
         )
         .await
     }
 
-    /// `PUT /vault/{orgId}/credentials/codex` with
-    /// `{material: {authJson}, authorizedDevices}` — a `codex login` result.
     pub async fn put_codex_auth(
         &self,
         auth_json: serde_json::Value,
@@ -644,9 +663,6 @@ impl CloudClient {
         .await
     }
 
-    /// `PUT /vault/{orgId}/credentials/claude` with
-    /// `{material: {claudeAiOauth}, authorizedDevices}` — a Claude sign-in
-    /// through Claude's own OAuth flow.
     pub async fn put_claude_auth(
         &self,
         claude_ai_oauth: serde_json::Value,
@@ -672,7 +688,7 @@ impl CloudClient {
             .await
     }
 
-    async fn put_credential_with(
+    pub(crate) async fn put_credential_with(
         &self,
         provider: VaultProvider,
         material: serde_json::Value,
@@ -699,7 +715,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `GET /vault/{orgId}/accounts/{provider}` — every stored login.
     pub async fn vault_accounts(
         &self,
         provider: VaultProvider,
@@ -717,8 +732,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /vault/{orgId}/accounts/{provider}/active {slot}` — the login
-    /// Cloud uses (`None`: none of this provider's).
     pub async fn vault_activate(
         &self,
         provider: VaultProvider,
@@ -737,7 +750,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `DELETE /vault/{orgId}/accounts/{provider}/{slot}`.
     pub async fn vault_forget(
         &self,
         provider: VaultProvider,
@@ -756,8 +768,26 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `GET /vault/{orgId}/accounts/{provider}/{slot}/usage` — the provider's
-    /// usage reply for one login, read by the vault.
+    pub async fn vault_rename(
+        &self,
+        provider: VaultProvider,
+        slot: &str,
+        name: &str,
+    ) -> Result<Vec<VaultAccount>, EngineError> {
+        let name = crate::agent_accounts::key_name(name)?;
+        self.target()?
+            .call::<AccountList>(
+                reqwest::Method::PATCH,
+                &["vault", "accounts", provider.as_str(), slot],
+                &[],
+                Some(serde_json::json!({ "displayName": name })),
+                "Rename the Cloud key",
+            )
+            .await
+            .map(|list| list.accounts)
+            .map_err(Failure::into_error)
+    }
+
     pub async fn vault_usage(
         &self,
         provider: VaultProvider,
@@ -780,21 +810,16 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `DELETE /vault/{orgId}/accounts/github/{slot}`: one GitHub login, the
-    /// others left as they are.
     async fn github_forget(&self, slot: &str) -> Result<Vec<VaultAccount>, EngineError> {
         require_id(slot, "account id")?;
         self.vault_forget(VaultProvider::Github, slot).await
     }
 
-    /// `POST /vault/{orgId}/accounts/github/active {slot}`: the login new
-    /// sessions try first.
     async fn github_activate(&self, slot: &str) -> Result<Vec<VaultAccount>, EngineError> {
         require_id(slot, "account id")?;
         self.vault_activate(VaultProvider::Github, Some(slot)).await
     }
 
-    /// `PATCH /vault/{orgId}/credentials/{provider}` with `{authorizedDevices}`.
     pub async fn authorize(
         &self,
         provider: VaultProvider,
@@ -813,7 +838,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `DELETE /vault/{orgId}/credentials/{provider}`.
     pub async fn disconnect(&self, provider: VaultProvider) -> Result<VaultStatus, EngineError> {
         self.target()?
             .call::<VaultStatus>(
@@ -828,7 +852,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /vault/{orgId}/devices/{deviceId}/revoke`.
     pub async fn revoke_device(&self, device_id: &str) -> Result<VaultStatus, EngineError> {
         if device_id.trim().is_empty() {
             return Err(EngineError::Other("deviceId is required".into()));
@@ -846,7 +869,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /vault/{orgId}/github/device` with `{authorizedDevices}`.
     pub async fn github_start(
         &self,
         authorized_devices: Vec<String>,
@@ -863,7 +885,6 @@ impl CloudClient {
             .map_err(Failure::into_error)
     }
 
-    /// `POST /vault/{orgId}/github/device/{flowId}`.
     pub async fn github_poll(&self, flow_id: &str) -> Result<GithubConnectProgress, EngineError> {
         if flow_id.trim().is_empty() {
             return Err(EngineError::Other("flowId is required".into()));
@@ -881,9 +902,6 @@ impl CloudClient {
     }
 }
 
-// ── RPC surface ─────────────────────────────────────────────────────────────
-
-/// The IPC-only methods this module answers (none are in `forwardable`).
 pub(crate) fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -896,6 +914,8 @@ pub(crate) fn handles(method: &str) -> bool {
             | methods::BILLING_PORTAL
             | methods::CLOUD_SESSIONS
             | methods::CLOUD_SET_MACHINE
+            | methods::CLOUD_SET_REACH
+            | methods::CLOUD_SESSION_SET_REACH
             | methods::CLOUD_SESSION_WAKE
             | methods::CLOUD_SESSION_SLEEP
             | methods::CLOUD_SESSION_RETRY
@@ -918,6 +938,18 @@ pub(crate) fn handles(method: &str) -> bool {
 #[derive(Deserialize)]
 struct MachineParams {
     machine: String,
+}
+
+#[derive(Deserialize)]
+struct ReachParams {
+    reach: CloudReach,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatReachParams {
+    chat_id: String,
+    reach: CloudReach,
 }
 
 #[derive(Deserialize)]
@@ -959,8 +991,12 @@ struct DevicesParams {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PutKeyParams {
+    base_url: Option<String>,
     provider: VaultProvider,
+    #[serde(alias = "endpointKey")]
     key: String,
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     authorized_devices: Vec<String>,
 }
@@ -997,8 +1033,6 @@ struct ChatParams {
     chat_id: String,
 }
 
-/// Ids interpolated into an edge path: the edge's own id charset, so a value
-/// can never add a path segment or query.
 fn require_id(value: &str, what: &str) -> Result<(), EngineError> {
     let ok = !value.is_empty()
         && value.len() <= 128
@@ -1012,7 +1046,6 @@ fn require_id(value: &str, what: &str) -> Result<(), EngineError> {
     }
 }
 
-/// `{}`-shaped params may arrive as `null` (the frame omits them).
 fn params<T: DeserializeOwned>(params: serde_json::Value) -> Result<T, RpcError> {
     parse_params(if params.is_null() {
         serde_json::json!({})
@@ -1025,13 +1058,18 @@ fn failed(error: EngineError) -> RpcError {
     RpcError::Failed(error.to_string())
 }
 
-/// Answer one Cloud / vault method for this runtime's user.
 pub(crate) async fn dispatch(
     cloud: CloudClient,
     accounts: &AgentAccounts,
     method: &str,
     raw: serde_json::Value,
 ) -> Result<RpcReply, RpcError> {
+    if matches!(
+        method,
+        methods::VAULT_PUT_API_KEY | methods::VAULT_DISCONNECT | methods::VAULT_CONNECT_CODEX | methods::VAULT_CONNECT_CLAUDE
+    ) {
+        crate::cloud_accounts::forget_active_accounts();
+    }
     match method {
         methods::CLOUD_STATUS => RpcReply::value(&cloud.status().await.map_err(failed)?),
         methods::CLOUD_ENABLE => RpcReply::value(&cloud.enable().await.map_err(failed)?),
@@ -1040,6 +1078,19 @@ pub(crate) async fn dispatch(
         methods::CLOUD_SET_MACHINE => {
             let p: MachineParams = params(raw)?;
             RpcReply::value(&cloud.set_machine(&p.machine).await.map_err(failed)?)
+        }
+        methods::CLOUD_SET_REACH => {
+            let p: ReachParams = params(raw)?;
+            RpcReply::value(&cloud.set_reach(p.reach).await.map_err(failed)?)
+        }
+        methods::CLOUD_SESSION_SET_REACH => {
+            let p: ChatReachParams = params(raw)?;
+            RpcReply::value(
+                &cloud
+                    .set_session_reach(&p.chat_id, p.reach)
+                    .await
+                    .map_err(failed)?,
+            )
         }
         methods::CLOUD_SESSION_WAKE => {
             let p: SizedChatParams = params(raw)?;
@@ -1115,20 +1166,18 @@ pub(crate) async fn dispatch(
         methods::VAULT_STATUS => RpcReply::value(&cloud.vault_status().await.map_err(failed)?),
         methods::VAULT_PUT_API_KEY => {
             let p: PutKeyParams = params(raw)?;
+            let devices = if p.authorized_devices.is_empty() {
+                let device = cloud.status().await.map_err(failed)?.device_id.ok_or_else(|| {
+                    RpcError::Failed("Turn Cloud on in Settings → Cloud first.".into())
+                })?;
+                vec![device]
+            } else {
+                p.authorized_devices
+            };
             let status = cloud
-                .put_api_key(p.provider, &p.key, p.authorized_devices)
+                .put_api_key_at(p.provider, &p.key, devices, p.base_url.as_deref(), p.name.as_deref())
                 .await
                 .map_err(failed)?;
-            // A new key is the account Cloud uses from now on — machines
-            // prefer an active subscription login, so clear that one.
-            let login = match p.provider {
-                VaultProvider::AnthropicKey => Some(VaultProvider::Claude),
-                VaultProvider::OpenaiKey => Some(VaultProvider::Codex),
-                _ => None,
-            };
-            if let Some(login) = login {
-                cloud.vault_activate(login, None).await.map_err(failed)?;
-            }
             RpcReply::value(&status)
         }
         methods::VAULT_AUTHORIZE => {
@@ -1180,7 +1229,6 @@ pub(crate) async fn dispatch(
         }
         methods::VAULT_CONNECT_CODEX | methods::VAULT_CONNECT_CLAUDE => {
             let p: DevicesParams = params(raw)?;
-            // Refuse before any browser opens: nowhere to upload to.
             if !cloud.is_available() {
                 return Err(RpcError::Failed(UNAVAILABLE.into()));
             }
@@ -1189,9 +1237,14 @@ pub(crate) async fn dispatch(
             } else {
                 HarnessId::ClaudeCode
             };
-            let capture = vault_upload_sink(cloud, harness, p.authorized_devices);
+            let vault = if harness == HarnessId::Codex {
+                VaultProvider::Codex
+            } else {
+                VaultProvider::Claude
+            };
+            let capture = vault_upload_sink(cloud, vault, p.authorized_devices);
             let start = accounts
-                .start_capture_login(harness, capture)
+                .start_capture_login(harness, None, capture)
                 .await
                 .map_err(failed)?;
             RpcReply::value(&start)
@@ -1200,31 +1253,64 @@ pub(crate) async fn dispatch(
     }
 }
 
-/// Where a capture-only sign-in on this device lands: the vault, as a login
-/// of `harness`'s subscription provider usable by `devices`.
 pub(crate) fn vault_upload_sink(
     cloud: CloudClient,
-    harness: HarnessId,
+    vault: VaultProvider,
     devices: Vec<String>,
 ) -> CaptureSink {
     Arc::new(move |captured| {
         let cloud = cloud.clone();
         let devices = devices.clone();
         Box::pin(async move {
-            let uploaded = if harness == HarnessId::Codex {
-                cloud.put_codex_auth(captured, devices).await
-            } else {
-                let (credential, profile) = split_capture(captured);
-                cloud.put_claude_auth(credential, devices, profile).await
+            let uploaded = match vault {
+                VaultProvider::Codex => cloud.put_codex_auth(captured, devices).await,
+                VaultProvider::Claude => {
+                    let (credential, profile) = split_capture(captured);
+                    cloud.put_claude_auth(credential, devices, profile).await
+                }
+                _ => {
+                    let upload = CapturedUpload::read(captured)
+                        .filter(|upload| upload.provider == vault)
+                        .ok_or_else(|| {
+                            format!("The {} sign-in returned nothing to keep.", vault.as_str())
+                        })?;
+                    cloud
+                        .put_credential_with(vault, upload.material, devices, upload.profile)
+                        .await
+                }
             };
             uploaded.map(drop).map_err(|e| e.to_string())
         })
     })
 }
 
-/// A captured sign-in: `{credential, profile}` (Claude's, with the identity
-/// its profile reported) or the bare credential (Codex's `auth.json`, whose
-/// id token names the account).
+struct CapturedUpload {
+    provider: VaultProvider,
+    material: serde_json::Value,
+    profile: Option<VaultAccountProfile>,
+}
+
+impl CapturedUpload {
+    fn read(captured: serde_json::Value) -> Option<Self> {
+        let serde_json::Value::Object(mut map) = captured else {
+            return None;
+        };
+        let provider = VaultProvider::parse(map.get("provider")?.as_str()?)?;
+        let material = map
+            .remove("material")
+            .filter(serde_json::Value::is_object)?;
+        let profile = map
+            .remove("profile")
+            .and_then(|p| serde_json::from_value::<VaultAccountProfile>(p).ok())
+            .filter(|p| *p != VaultAccountProfile::default());
+        Some(Self {
+            provider,
+            material,
+            profile,
+        })
+    }
+}
+
 pub(crate) fn split_capture(
     captured: serde_json::Value,
 ) -> (serde_json::Value, Option<VaultAccountProfile>) {
@@ -1249,7 +1335,6 @@ impl Failure {
 }
 
 impl Target {
-    /// `{edge}/{root}/{orgId}/{rest…}` — every segment percent-encoded.
     fn url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<reqwest::Url, EngineError> {
         let mut url = reqwest::Url::parse(&self.edge_url)
             .map_err(|e| EngineError::Other(format!("invalid edge url: {e}")))?;
@@ -1301,7 +1386,11 @@ impl Target {
             .http
             .request(method, url)
             .bearer_auth(token)
-            .header(CLOUD_STATES_HEADER, CLOUD_STATES_UNDERSTOOD);
+            .header(CLOUD_STATES_HEADER, CLOUD_STATES_UNDERSTOOD)
+            .header(
+                zeron_proto::VAULT_PROVIDERS_HEADER,
+                zeron_proto::vault_providers_understood(),
+            );
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -1319,9 +1408,6 @@ impl Target {
             ))
         })?;
         if !(200..300).contains(&status) {
-            // A status read the edge can't route (an edge from before Cloud,
-            // or one deployed without its vault binding) is "not offered
-            // here", not a failure to show.
             let error = edge_error(status, &bytes, what);
             if (is_read && matches!(status, 404 | 501 | 503)) || (is_delete && status == 404) {
                 return Err(Failure::Missing(status, error));
@@ -1333,9 +1419,46 @@ impl Target {
 }
 
 
-/// The edge's models, as this engine's catalog takes them: each read alone, so
-/// one this build can't read (a reasoning level it doesn't know, say) drops
-/// that level or that model, never the list.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CloudModelLists {
+    #[serde(default)]
+    pub models: std::collections::HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub catalogs: std::collections::HashMap<String, Vec<AccountCatalog>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportedUsage {
+    #[serde(default)]
+    pub windows: Vec<zeron_proto::AgentUsageWindow>,
+    #[serde(default)]
+    pub plan_label: Option<String>,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountCatalog {
+    pub accounts: String,
+    #[serde(default)]
+    pub models: Vec<serde_json::Value>,
+}
+
+impl CloudModelLists {
+    pub fn for_harness(&self, harness: &str, accounts: Option<&str>) -> Option<&[serde_json::Value]> {
+        let matched = accounts.and_then(|accounts| {
+            self.catalogs
+                .get(harness)?
+                .iter()
+                .find(|c| c.accounts == accounts && !c.models.is_empty())
+        });
+        match matched {
+            Some(catalog) => Some(&catalog.models),
+            None => self.models.get(harness).map(Vec::as_slice),
+        }
+    }
+}
+
 pub fn cloud_models(listed: &[serde_json::Value]) -> Vec<zeron_proto::Model> {
     listed
         .iter()
@@ -1358,7 +1481,6 @@ fn available_vault(status: VaultStatus) -> VaultStatus {
     }
 }
 
-/// A UTC day as the edge takes it: `YYYY-MM-DD`, a real date.
 fn is_day(day: &str) -> bool {
     day.len() == 10 && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok()
 }
@@ -1370,7 +1492,6 @@ fn token_error(error: TokenError) -> Failure {
     }))
 }
 
-/// The edge's `{error, message}` body.
 #[derive(Deserialize)]
 struct EdgeErrorBody {
     #[serde(default)]
@@ -1379,9 +1500,6 @@ struct EdgeErrorBody {
     message: Option<String>,
 }
 
-/// Turn an edge error reply into text a person can act on. The edge's own
-/// `message` is written for users and wins; the code and the status only fill
-/// in when it is missing.
 fn edge_error(status: u16, body: &[u8], what: &str) -> EngineError {
     let parsed = serde_json::from_slice::<EdgeErrorBody>(body).ok();
     let message = parsed
@@ -1412,8 +1530,6 @@ fn edge_error(status: u16, body: &[u8], what: &str) -> EngineError {
         (_, status) => format!("{what} failed ({status})."),
     });
     tracing::warn!(status, code = code.as_deref().unwrap_or(""), %what, "cloud: edge refused");
-    // The one refusal a client acts on rather than shows: kept in the text, as
-    // an RPC's error is only text.
     if code.as_deref().is_some_and(|c| c.contains("too_small")) {
         return EngineError::Other(format!("{DISK_TOO_SMALL}: {text}"));
     }
@@ -1433,12 +1549,12 @@ mod tests {
         target: String,
         authorization: Option<String>,
         cloud_states: Option<String>,
+        vault_providers: Option<String>,
         body: serde_json::Value,
     }
 
     type Route = fn(&str, &str, &serde_json::Value) -> (u16, serde_json::Value);
 
-    /// A tiny HTTP/1.1 edge: one request per connection, answered by `route`.
     struct MockEdge {
         url: String,
         requests: Arc<Mutex<Vec<Recorded>>>,
@@ -1476,6 +1592,7 @@ mod tests {
                         let mut length = 0usize;
                         let mut authorization = None;
                         let mut cloud_states = None;
+                        let mut vault_providers = None;
                         for line in lines {
                             if let Some((name, value)) = line.split_once(':') {
                                 let value = value.trim();
@@ -1485,6 +1602,10 @@ mod tests {
                                     authorization = Some(value.to_string());
                                 } else if name.eq_ignore_ascii_case(CLOUD_STATES_HEADER) {
                                     cloud_states = Some(value.to_string());
+                                } else if name
+                                    .eq_ignore_ascii_case(zeron_proto::VAULT_PROVIDERS_HEADER)
+                                {
+                                    vault_providers = Some(value.to_string());
                                 }
                             }
                         }
@@ -1505,6 +1626,7 @@ mod tests {
                             target,
                             authorization,
                             cloud_states,
+                            vault_providers,
                             body,
                         });
                         let reply = reply.to_string();
@@ -1560,12 +1682,10 @@ mod tests {
                 serde_json::json!({"state": "ready", "deviceId": "cloud-1", "lastActiveAt": 5,
                     "awakeSessions": 1, "maxAwakeSessions": 5, "available": true}),
             ),
-            // Not on the beta list: the edge answers, and says no.
             ("GET", "/cloud/org_off") => (
                 200,
                 serde_json::json!({"state": "off", "awakeSessions": 0, "maxAwakeSessions": 0, "available": false}),
             ),
-            // The edge failing for a moment.
             ("GET", "/cloud/org_down") => (
                 503,
                 serde_json::json!({"error": "unavailable", "message": "Cloud is temporarily unavailable; try again."}),
@@ -1584,6 +1704,7 @@ mod tests {
                 assert_eq!(body["branch"], "feature/x");
                 assert_eq!(body["repo"]["fullName"], "acme/app");
                 assert_eq!(body["repo"]["defaultBranch"], "main");
+                assert_eq!(body["reach"], "isolated");
                 (
                     200,
                     serde_json::json!({"chatId": "chat-2", "deviceId": "cloud-s2",
@@ -1662,7 +1783,6 @@ mod tests {
                 200,
                 serde_json::json!({"state": "connected", "account": "octocat"}),
             ),
-            // An edge without the vault binding / cloud routes.
             ("GET", "/vault/org_2") => (503, serde_json::json!({})),
             ("GET", "/cloud/org_2") => (404, serde_json::json!({})),
             _ => (
@@ -1670,6 +1790,27 @@ mod tests {
                 serde_json::json!({"error": "not_found", "message": "no route"}),
             ),
         }
+    }
+
+    #[test]
+    fn the_accounts_catalog_wins_over_the_newest() {
+        let lists: CloudModelLists = serde_json::from_value(serde_json::json!({
+            "models": { "grok": [{ "id": "grok-4.7" }] },
+            "catalogs": { "grok": [
+                { "accounts": "grok@paid", "models": [{ "id": "grok-4.7-build-fast" }], "at": 2 },
+                { "accounts": "grok@free", "models": [{ "id": "grok-4.7" }], "at": 1 }
+            ]}
+        }))
+        .unwrap();
+        let ids = |models: Option<&[serde_json::Value]>| {
+            models.map(|m| m.iter().map(|v| v["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(ids(lists.for_harness("grok", Some("grok@paid"))), Some(vec!["grok-4.7-build-fast".into()]));
+        assert_eq!(ids(lists.for_harness("grok", Some("grok@other"))), Some(vec!["grok-4.7".into()]), "unknown accounts: the newest");
+        assert_eq!(ids(lists.for_harness("grok", None)), Some(vec!["grok-4.7".into()]));
+        assert_eq!(lists.for_harness("pi", Some("codex@c1")), None);
+        let older: CloudModelLists = serde_json::from_value(serde_json::json!({ "models": { "pi": [{ "id": "a" }] } })).unwrap();
+        assert_eq!(ids(older.for_harness("pi", Some("codex@c1"))), Some(vec!["a".into()]));
     }
 
     #[test]
@@ -1682,7 +1823,6 @@ mod tests {
         let models = cloud_models(&listed);
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["opus", "sonnet"]);
-        // A level this build doesn't know goes; the model stays.
         assert_eq!(models[0].reasoning_levels.len(), 2);
     }
 
@@ -1719,13 +1859,13 @@ mod tests {
                     ..Default::default()
                 },
                 Some("feature/x"),
+                Some(CloudReach::Isolated),
             )
             .await
             .unwrap();
         assert_eq!(created.device_id, "cloud-s2");
         assert_eq!(created.state, CloudState::Provisioning);
 
-        // Edge `{error, message}` → the edge's own user-facing message.
         let busy = client
             .session_action("chat-1", SessionAction::Wake)
             .await
@@ -1734,8 +1874,6 @@ mod tests {
             busy.to_string(),
             "All 5 of your Cloud sessions that may run at once are busy."
         );
-        // Every call says which states this build can parse: without it the
-        // edge answers as it must to an engine that can't read them.
         assert!(
             edge.requests()
                 .iter()
@@ -1743,7 +1881,14 @@ mod tests {
             "{:?}",
             edge.requests()
         );
-        // The size picked rides the wake, and only then.
+        let understood = zeron_proto::vault_providers_understood();
+        assert!(
+            edge.requests()
+                .iter()
+                .all(|r| r.vault_providers.as_deref() == Some(understood.as_str())),
+            "{:?}",
+            edge.requests()
+        );
         let _ = client.wake_session("chat-1", Some("xlarge"), None).await;
         let _ = client.wake_session("chat-1", Some("large"), Some(false)).await;
         let _ = client.retry_session("chat-1", Some("large")).await;
@@ -1761,14 +1906,31 @@ mod tests {
         assert_eq!(sent[1].1, serde_json::json!({ "machine": "large" }));
         assert!(sent[0].0.ends_with("/machine"), "{}", sent[0].0);
         assert_eq!(sent[0].1, serde_json::json!({ "machine": "small" }));
-        // A malformed chat id never reaches the edge.
+        let _ = client.set_reach(CloudReach::Isolated).await;
+        let _ = client
+            .set_session_reach("chat-1", CloudReach::Devices)
+            .await;
+        let sent: Vec<(String, serde_json::Value)> = edge
+            .requests()
+            .into_iter()
+            .rev()
+            .take(2)
+            .map(|r| (r.target.clone(), r.body.clone()))
+            .collect();
+        assert!(sent[1].0.ends_with("/cloud/org_1/reach"), "{}", sent[1].0);
+        assert_eq!(sent[1].1, serde_json::json!({ "reach": "isolated" }));
+        assert!(
+            sent[0].0.ends_with("/sessions/chat-1/reach"),
+            "{}",
+            sent[0].0
+        );
+        assert_eq!(sent[0].1, serde_json::json!({ "reach": "devices" }));
         assert!(
             client
                 .session_action("chat/../x", SessionAction::Wake)
                 .await
                 .is_err()
         );
-        // No message → status-derived text, never a bare code.
         let failed = client
             .session_action("chat-1", SessionAction::Sleep)
             .await
@@ -1785,8 +1947,6 @@ mod tests {
         assert_eq!(deleted.state, CloudState::Off);
         assert!(deleted.available);
 
-        // Only our calls: a local dev-server scan (a running app's preview
-        // discovery) may probe this port too.
         let requests: Vec<_> = edge
             .requests()
             .into_iter()
@@ -1814,10 +1974,8 @@ mod tests {
     #[tokio::test]
     async fn cloud_status_is_the_edges_word_and_a_503_is_an_error_to_retry() {
         let edge = MockEdge::start(edge).await;
-        // Off the beta list: not offered, whatever the 200 says otherwise.
         let off = edge.client("org_off").status().await.unwrap();
         assert!(!off.available);
-        // Down for a moment: an error (retried), never "not offered".
         assert!(edge.client("org_down").status().await.is_err());
     }
 
@@ -1878,6 +2036,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saving_a_key_signs_no_agent_out() {
+        fn edge(method: &str, target: &str, _: &serde_json::Value) -> (u16, serde_json::Value) {
+            match method {
+                "PUT" if target.starts_with("/vault/org_1/credentials/") => (200, vault_view()),
+                _ => (404, serde_json::json!({"error": "not_found"})),
+            }
+        }
+        let edge = MockEdge::start(edge).await;
+        let client = edge.client("org_1");
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(crate::agent_accounts::AgentAccountsConfig::detect(
+            tmp.path(),
+        ));
+        for provider in ["openai-key", "anthropic-key", "xai-key", "gemini-key"] {
+            dispatch(
+                client.clone(),
+                &accounts,
+                zeron_rpc::methods::VAULT_PUT_API_KEY,
+                serde_json::json!({
+                    "provider": provider, "key": "sk-saved-key-1", "authorizedDevices": ["cloud-1"]
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let requests = edge.requests();
+        assert_eq!(requests.iter().filter(|r| r.method == "PUT").count(), 4);
+        assert!(
+            requests.iter().all(|r| !r.target.ends_with("/active")),
+            "{:?}",
+            requests.iter().map(|r| &r.target).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_keys_take_a_name_when_saved_and_after() {
+        fn routes(method: &str, target: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+            let key = |name: &serde_json::Value| {
+                serde_json::json!({"accounts": [{
+                    "slot": "s1", "status": "connected", "active": true, "kind": "api-key",
+                    "account": "…0001", "displayName": name, "authorizedDevices": ["cloud-1"],
+                    "createdAt": 1, "updatedAt": 1
+                }]})
+            };
+            match method {
+                "PUT" if target.starts_with("/vault/org_1/credentials/") => (200, vault_view()),
+                "PATCH" if target == "/vault/org_1/accounts/openrouter-key/s1" => (200, key(&body["displayName"])),
+                "GET" if target == "/vault/org_1/accounts/openrouter-key" => (200, key(&serde_json::json!("Personal"))),
+                "GET" if target.starts_with("/vault/org_1/accounts/") => (200, serde_json::json!({"accounts": []})),
+                _ => (404, serde_json::json!({"error": "not_found"})),
+            }
+        }
+        let edge = MockEdge::start(routes).await;
+        let client = edge.client("org_1");
+        let tmp = tempfile::tempdir().unwrap();
+        let accounts = AgentAccounts::new(crate::agent_accounts::AgentAccountsConfig::detect(tmp.path()));
+        let put = |name: &str| {
+            dispatch(
+                client.clone(),
+                &accounts,
+                zeron_rpc::methods::VAULT_PUT_API_KEY,
+                serde_json::json!({
+                    "provider": "openrouter-key", "key": "sk-or-v1-0001", "name": name,
+                    "authorizedDevices": ["cloud-1"]
+                }),
+            )
+        };
+        put("  Work  ").await.unwrap();
+        let sent = edge.requests().into_iter().rfind(|r| r.method == "PUT").unwrap();
+        assert_eq!(sent.body["profile"], serde_json::json!({ "displayName": "Work" }));
+        put("").await.unwrap();
+        let sent = edge.requests().into_iter().rfind(|r| r.method == "PUT").unwrap();
+        assert!(sent.body.get("profile").is_none(), "{}", sent.body);
+        let before = edge.requests().len();
+        assert!(put("sk-or-v1-0001").await.is_err(), "a key is not a name");
+        assert!(put(&"x".repeat(49)).await.is_err());
+        assert!(put("or-v1-0001").await.is_err(), "a name holding the key");
+        assert!(put("Backup or-v1-0001").await.is_err(), "a piece of the key in a name");
+        assert!(put("Backup=or-v1-0001").await.is_err(), "a piece of the key beside punctuation");
+        assert_eq!(edge.requests().len(), before, "a bad name never leaves the device");
+        put("Backup 0001").await.expect("the key's last four are a fine name");
+
+        let renamed = client.vault_rename(VaultProvider::OpenrouterKey, "s1", " Personal ").await.unwrap();
+        assert_eq!(renamed[0].display_name.as_deref(), Some("Personal"));
+        let cleared = client.vault_rename(VaultProvider::OpenrouterKey, "s1", "  ").await.unwrap();
+        assert_eq!(cleared[0].display_name, None);
+        let patches: Vec<_> = edge.requests().into_iter().filter(|r| r.method == "PATCH").map(|r| r.body).collect();
+        assert_eq!(
+            patches,
+            [serde_json::json!({ "displayName": "Personal" }), serde_json::json!({ "displayName": null })]
+        );
+
+        let snapshot = crate::cloud_accounts::dispatch(
+            client.clone(),
+            accounts.clone(),
+            zeron_rpc::methods::RENAME_AGENT_ACCOUNT,
+            serde_json::json!({ "harness": "pi", "accountId": "openrouter-key:s1", "name": "Personal" }),
+        )
+        .await
+        .unwrap();
+        let RpcReply::Value(snapshot) = snapshot else { panic!("a snapshot") };
+        let key = snapshot["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["harness"] == "pi" && a["id"] == "openrouter-key:s1")
+            .expect("the renamed key is on Pi's card");
+        assert_eq!(key["displayName"], "Personal");
+        for (harness, account) in [("pi", "codex:s1"), ("pi", "openrouter-key"), ("claude-code", "openrouter-key:s1")] {
+            let refused = crate::cloud_accounts::dispatch(
+                client.clone(),
+                accounts.clone(),
+                zeron_rpc::methods::RENAME_AGENT_ACCOUNT,
+                serde_json::json!({ "harness": harness, "accountId": account, "name": "x" }),
+            )
+            .await;
+            assert!(refused.is_err(), "{harness} {account}");
+        }
+
+        fn unlisted(method: &str, target: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+            match method {
+                "GET" => (500, serde_json::json!({"error": "unavailable"})),
+                _ => routes(method, target, body),
+            }
+        }
+        let down = MockEdge::start(unlisted).await;
+        let renamed = crate::cloud_accounts::dispatch(
+            down.client("org_1"),
+            accounts.clone(),
+            zeron_rpc::methods::RENAME_AGENT_ACCOUNT,
+            serde_json::json!({ "harness": "pi", "accountId": "openrouter-key:s1", "name": "Personal" }),
+        )
+        .await
+        .expect("the rename stands though the list didn't refresh");
+        let RpcReply::Value(renamed) = renamed else { panic!("a reply") };
+        assert_eq!(renamed, serde_json::json!({ "renamed": true }));
+    }
+
+    #[tokio::test]
     async fn vault_status_keys_and_github_against_the_edge() {
         let edge = MockEdge::start(edge).await;
         let client = edge.client("org_1");
@@ -1914,7 +2211,6 @@ mod tests {
             })
         );
 
-        // Validation happens before any network call.
         let before = edge.requests().len();
         for (provider, key) in [
             (VaultProvider::Codex, "sk-1"),
@@ -1929,7 +2225,6 @@ mod tests {
         }
         assert_eq!(edge.requests().len(), before);
 
-        // Error mapping: edge message, then code/status fallbacks.
         let rejected = client
             .put_api_key(VaultProvider::OpenaiKey, "sk-bad", vec![])
             .await
@@ -1991,7 +2286,6 @@ mod tests {
             .to_string();
         assert!(refused.starts_with("disk_too_small: "), "{refused}");
         assert!(refused.contains("118.3 GiB"), "{refused}");
-        // Any other refusal stays the edge's own sentence.
         let expired = client
             .wake_session("data-expired", None, None)
             .await
@@ -2002,12 +2296,10 @@ mod tests {
     #[tokio::test]
     async fn missing_routes_and_unavailable_runtimes_read_as_unavailable() {
         let edge = MockEdge::start(edge).await;
-        // Vault binding / cloud routes not deployed on this edge.
         let missing = edge.client("org_2");
         assert!(!missing.vault_status().await.unwrap().available);
         assert!(!missing.status().await.unwrap().available);
 
-        // No edge, signed out, no org: no network call at all.
         let calls = edge.requests().len();
         for client in [
             CloudClient::unavailable(),
@@ -2034,6 +2326,32 @@ mod tests {
             assert!(client.github_start(vec![]).await.is_err());
         }
         assert_eq!(edge.requests().len(), calls);
+    }
+
+    #[test]
+    fn a_captured_upload_names_its_provider_material_and_identity() {
+        let upload = CapturedUpload::read(serde_json::json!({
+            "provider": "grok",
+            "material": {"grokAuth": {"key": "k"}, "scope": "https://auth.x.ai::c"},
+            "profile": {"email": "ada@x.ai"},
+        }))
+        .unwrap();
+        assert_eq!(upload.provider, VaultProvider::Grok);
+        assert_eq!(upload.material["scope"], "https://auth.x.ai::c");
+        assert_eq!(upload.profile.unwrap().email.as_deref(), Some("ada@x.ai"));
+        let bare = CapturedUpload::read(serde_json::json!({
+            "provider": "devin", "material": {"devinCredentials": {}}, "profile": {},
+        }))
+        .unwrap();
+        assert!(bare.profile.is_none());
+        for junk in [
+            serde_json::json!({"provider": "nope", "material": {}}),
+            serde_json::json!({"provider": "devin", "material": "x"}),
+            serde_json::json!({"material": {}}),
+            serde_json::json!([]),
+        ] {
+            assert!(CapturedUpload::read(junk.clone()).is_none(), "{junk}");
+        }
     }
 
     #[test]

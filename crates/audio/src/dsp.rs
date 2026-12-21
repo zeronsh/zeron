@@ -1,5 +1,3 @@
-//! Stateful resampling and fixed framing outside real-time callbacks.
-/// Continuous linear resampler. One sample of lookahead, no chunk-edge reset.
 pub struct Resampler {
     step: f64,
     phase: f64,

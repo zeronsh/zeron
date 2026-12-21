@@ -1,8 +1,3 @@
--- Tables as a reply draws them, for ds/markdown's table tests and pictures:
--- the four shapes that matter, each in the reply's own column, in a page that
--- scrolls as a transcript does. `only_<name>` shows one alone; `width_<n>`
--- narrows the column; `theme_*`, `opaque` and `frosted` wear the others.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -11,7 +6,6 @@ local Markdown = require("@ds/markdown")
 local material = require("@ds/material")
 
 local TABLES: { [string]: string } = {
-	-- Two columns of prose, as in a reply weighing a change.
 	two = [[
 | Cost of #1520 | Does #1523 offset it? |
 | --- | --- |
@@ -19,8 +13,6 @@ local TABLES: { [string]: string } = {
 | The veil keeps a chunk list per paragraph until it finishes fading | No, but the list is short and goes when the reply settles |
 | A wider retained tree makes hit testing walk more nodes | Yes, the spatial index skips whole columns once #1523 lands |
 ]],
-	-- A 30-character label beside prose, as in a reply listing its chats: the
-	-- label's room is its words' own, the prose takes the rest.
 	running = [[
 | Chat | Doing |
 | --- | --- |
@@ -28,8 +20,6 @@ local TABLES: { [string]: string } = {
 | **e5f6a7b8**, nightly CI builds | The first full build on GitHub passed: Linux in 17m and Windows in 43m29s. It's rerunning to measure how fast a second build is once cached. |
 | **c9d0e1f2**, sidebar icon | Building it. |
 ]],
-	-- A 38-character label beside long prose with bold and code, as in a
-	-- reply giving where things stand (the table Wing couldn't scroll).
 	status = [[
 | Area | Status |
 |---|---|
@@ -39,14 +29,12 @@ local TABLES: { [string]: string } = {
 | **Scrolling** | Waiting on zgx CI: accessibility updates (#1931), zgx's built-in scroll bar (#1961), and the "scrolling stopped" timer (#1975). The Zeron side of each is ready on branches. The working-rings fix is merged. |
 | **The scroll-skip / overlapping-rows bug** | Not reproduced, and no cause yet. Tests are in place. If it happens again, send a screenshot and the chat name before navigating away. |
 ]],
-	-- Short labels and numbers beside a column of prose.
 	mixed = [[
 | Build | Size | Change | Notes |
 | --- | ---: | ---: | --- |
 | v0.2.115 | 41.2 MB | -3.1% | Dropped the second copy of the emoji table, which both the picker and the composer's mentions had been carrying |
 | v0.2.116 | 41.9 MB | +1.7% | Long transcripts split their messages so the engine socket doesn't drop |
 ]],
-	-- More columns than a reply's width can ever hold in words.
 	many = [[
 | Harness | Model | Region | Turns | Input tokens | Output tokens | Cached share | Median first token |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -55,15 +43,12 @@ local TABLES: { [string]: string } = {
 | opencode | sonnet-5-5 | eu-central-1 | 41 | 318,007 | 28,512 | 42% | 1.08 s |
 | muse | muse-spark | us-west-2 | 12 | 77,300 | 9,014 | 0% | 2.47 s |
 ]],
-	-- Words the source sets on their right, numbers or not.
 	said = [[
 | Plan | Note |
 | ---: | --- |
 | Free | Yours to keep |
 | Team of many | Billed by seat |
 ]],
-	-- A column of prose short of a wrap beside numbers: the table is
-	-- narrower than the reply until its prose column takes what's left.
 	loose = [[
 | Changes | Frames |
 | --- | --- |
@@ -71,16 +56,21 @@ local TABLES: { [string]: string } = {
 | sideways wheel and drift latch | 12 |
 | `~~` only | 1 |
 ]],
-	-- A cell whose code can't break anywhere.
 	code = [[
 | Setting | Where it's read |
 | --- | --- |
 | Scroll | `application.rs::ScrollResampler::push_wheel_with_a_very_long_name_that_cannot_wrap::and_goes_on_past_any_reply_width::as_generated_code_does` |
 | Theme | `ds/tokens.luau` |
 ]],
+	overflow_prose = [[
+| Change summary and scope | Pull request and review state | Outstanding checks before merge | Recommended next step now |
+| --- | --- | --- | --- |
+| **LAYOUT-1040** (Earlier cleanup) | `#12461` (`main`) — merged cleanly | Short note ending cleanly. | Approved by reviewer. |
+| **LAYOUT-1041** (Fix grid cache min-content reuse + add tests) | `#12462` (`main`) — already **APPROVED**, 44/44 green on `1519734` | 1. **Pre-merge verification pending:** the 14-day soak window opened Dec 1, but PR #12462 explicitly warns **do not merge before** re-checking telemetry (`@metric:layout_taffy_cache_min_content_hit` `env:staging` <= 4 frames/day, 0 outside known tables) and running `verify-table-heights.ts --apply` on staging (otherwise tall rows keep extra blank space and trip `table_row_overflow`). 2. 2-file conflict against `main` in `crates/zgx/src/scene_layout.rs` and `grid_tracks.rs`. | Not ready yet: soak check and height verification needed before a 2-file rebase. |
+| **LAYOUT-1042** (Follow-up) | `#12463` | Short note. | Merge it. |
+]],
 }
 
--- `ui.table` in a visual (ds/data_table), whose columns share the width.
 local DATA = {
 	{ "Keyed row reconciliation adds an allocation per row on every streamed token", "1,482" },
 	{ "The veil keeps a chunk list per paragraph", "96" },
@@ -158,6 +148,7 @@ return ui.column {
 			shown("code"),
 			shown("said"),
 			shown("loose"),
+			shown("overflow_prose"),
 			ui.show(function(): boolean
 				return only:get() == "all" or only:get() == "data"
 			end, ui.column {

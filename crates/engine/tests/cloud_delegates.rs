@@ -1,8 +1,3 @@
-//! A Cloud machine starts delegates of the chat it runs: `createChat { cloud }`
-//! from the machine asks the edge for a child session (no repository of its
-//! own — the edge uses the parent's) and waits for the edge-written row.
-//! Its own test binary: the machine's session is process-global.
-
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,7 +6,6 @@ use zeron_rpc::{memory_client, methods};
 
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
 
-/// The edge's delegate route, enough for the engine.
 async fn edge() -> (String, Requests) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -116,8 +110,6 @@ async fn a_cloud_machine_starts_delegates_of_its_own_chat() {
     .unwrap();
     let client = memory_client(core.rpc_service());
 
-    // The edge writes the delegate's row; here it arrives as registry sync
-    // would, a moment after the session starts.
     let workspace = core.workspace.clone();
     let landed = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -130,7 +122,7 @@ async fn a_cloud_machine_starts_delegates_of_its_own_chat() {
                 None,
                 Some("/home/user/app".into()),
                 Some("main".into()),
-                None,
+                Some(zeron_proto::ChildKind::Subagent),
             )
             .unwrap();
     });
@@ -138,7 +130,8 @@ async fn a_cloud_machine_starts_delegates_of_its_own_chat() {
         .call_as(
             methods::MUTATE,
             serde_json::json!({
-                "op": "createChat", "chatId": "child", "parentChatId": "main", "cloud": true,
+                "op": "createChat", "chatId": "child", "parentChatId": "main",
+                "childKind": "subagent", "cloud": true,
                 "config": { "harness": "codex", "sandbox": "workspace-write" },
             }),
         )
@@ -150,8 +143,8 @@ async fn a_cloud_machine_starts_delegates_of_its_own_chat() {
     let child = core.workspace.chat("child").unwrap().unwrap();
     assert_eq!(child.device_id, "cloud-child");
     assert_eq!(child.parent_chat_id.as_deref(), Some("main"));
+    assert_eq!(child.child_kind, Some(zeron_proto::ChildKind::Subagent));
 
-    // The request named the parent and the agent — never a repository.
     let (request, body) = seen
         .lock()
         .unwrap()
@@ -163,13 +156,13 @@ async fn a_cloud_machine_starts_delegates_of_its_own_chat() {
     let body: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["chatId"], "child");
     assert_eq!(body["parentChatId"], "main");
+    assert_eq!(body["childKind"], "subagent");
     assert_eq!(body["config"]["harness"], "codex");
     assert!(
         body.get("repo").is_none() && body.get("spaceId").is_none(),
         "{body}"
     );
 
-    // Only for the chat this machine runs.
     let refused = client
         .call_as::<serde_json::Value>(
             methods::MUTATE,

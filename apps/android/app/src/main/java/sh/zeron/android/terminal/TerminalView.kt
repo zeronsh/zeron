@@ -38,15 +38,12 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** Cell geometry for one font size (Geist Mono's advance, a roomy line), in pixels. */
 class TerminalMetrics(val sizeDp: Float, density: Float) {
     val regular = Fonts.paint(FaceRole.MONO, sizeDp * density, ligatures = false)
     val bold = Fonts.paint(FaceRole.MONO_SEMIBOLD, sizeDp * density, ligatures = false)
     val italic = Fonts.paint(FaceRole.MONO_ITALIC, sizeDp * density, ligatures = false)
-    /** The font's exact advance: runs start at `col × cellWidth`, so a rounded cell would drift every colored run. */
     val cellWidth: Float = regular.measureText("M")
     val lineHeight: Float
-    /** Baseline below a row's top. */
     val ascent: Float
     val xHeight: Float
 
@@ -61,13 +58,6 @@ class TerminalMetrics(val sizeDp: Float, density: Float) {
     }
 }
 
-/**
- * A terminal grid on screen (iOS `TerminalView`). The emulator lives in Rust
- * (`TerminalSession`); this paints its frames on a monospace grid and turns
- * touches and keys into input. Scrollback flings natively and glides by the
- * pixel (the core keeps the fraction of a row); a full-screen program gets
- * drags as its wheel and taps as clicks when it tracks the pointer.
- */
 @SuppressLint("ViewConstructor")
 class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
     private val session get() = tab.session
@@ -76,16 +66,12 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
 
     var frameModel: TerminalFrame? = null
         private set
-    /** Sticky modifiers from the key bar, applied to the next key. */
     var modifiers: () -> KeyModifiers = { NO_MODS }
     var consumeModifiers: () -> Unit = {}
-    /** Selected text to put in the chat's draft. */
     var onAddToMessage: ((String) -> Unit)? = null
     var onFocusChanged: ((Boolean) -> Unit)? = null
-    /** First frame with something painted (the screen's loader steps aside). */
     var onContent: (() -> Unit)? = null
 
-    /** Default foreground, cursor/selection accent (ARGB). */
     var foreground: Int = Color.BLACK
         set(value) { field = value; invalidate() }
     var accent: Int = Color.BLUE
@@ -123,8 +109,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         actionMode?.finish()
     }
 
-    // ── Frames ───────────────────────────────────────────────────────────
-
     private var hadContent = false
 
     private fun refresh() {
@@ -135,7 +119,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
             onContent?.invoke()
         }
         if (!touching && scroller.isFinished) {
-            // The core's position wins (typing follows the live bottom).
             back = if (frame.altScreen) 0f else (frame.displayOffset.toFloat() + frame.scrollFrac) * metrics.lineHeight
         }
         restartBlink()
@@ -143,8 +126,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
     }
 
     val hasContent: Boolean get() = hadContent
-
-    // ── Grid size ────────────────────────────────────────────────────────
 
     val grid: Pair<Int, Int>
         get() {
@@ -165,7 +146,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         scheduleResize()
     }
 
-    /** The host follows the view's size once it settles (the keyboard sliding in mustn't resize the PTY a dozen times). */
     private fun scheduleResize() {
         if (width < 40 || height < 40) return
         if (lastGrid == grid) return
@@ -173,9 +153,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         postDelayed(resizeWork, if (lastGrid == null) 0 else 80)
     }
 
-    // ── Scrollback ───────────────────────────────────────────────────────
-
-    /** How far back from the live bottom the grid shows, in pixels. */
     private var back = 0f
     private val scroller = OverScroller(context)
     private var touching = false
@@ -183,7 +160,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
     private val maxBack: Float
         get() = frameModel?.let { if (it.altScreen) 0f else it.history.toFloat() * metrics.lineHeight } ?: 0f
 
-    /** Programs that own the wheel: full-screen ones, or ones tracking the pointer. */
     private val programWheel: Boolean get() = frameModel?.let { it.altScreen || it.mouse } == true
 
     private fun scrollTo(px: Float) {
@@ -202,8 +178,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
 
     private var wheelRemainder = 0f
 
-    // ── Gestures ─────────────────────────────────────────────────────────
-
     private var selecting = false
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
@@ -219,7 +193,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
                 actionMode?.finish()
                 return true
             }
-            // A program tracking the pointer (htop, vim with the mouse on) gets the tap as a click.
             if (frameModel?.mouse == true) {
                 val (row, col) = cell(e.x, e.y)
                 session.click(row.toUShort(), col.toUShort())
@@ -231,7 +204,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             if (selecting || scaling) return true
             if (programWheel) {
-                // Rows as a fraction: the core owes the program whole ones.
                 val (row, col) = cell(e2.x, e2.y)
                 session.wheel(-dy / metrics.lineHeight, row.toUShort(), col.toUShort())
             } else {
@@ -320,10 +292,7 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         invalidate()
     }
 
-    // ── Selection menu ───────────────────────────────────────────────────
-
     private var actionMode: ActionMode? = null
-    /** 1 at the moment of a copy (a brighter selection wash). */
     private var selectionBoost = 0f
 
     private fun showSelectionMenu() {
@@ -372,7 +341,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         }, ActionMode.TYPE_FLOATING)
     }
 
-    /** The copy flash (the desktop's): the selection brightens, then lets go. */
     private fun flashSelection() {
         performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         selectionBoost = 1f
@@ -384,8 +352,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
     }
 
     private val clipboard get() = context.getSystemService(ClipboardManager::class.java)
-
-    // ── Keyboard ─────────────────────────────────────────────────────────
 
     private val imm get() = context.getSystemService(InputMethodManager::class.java)
 
@@ -410,7 +376,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
     override fun onCheckIsTextEditor() = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        // Plain text, no suggestions or autocorrect: a terminal wants exactly what was typed.
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_ACTION_NONE
         return object : BaseInputConnection(this, true) {
@@ -440,7 +405,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         }
     }
 
-    /** Typed text: newlines are Enter, everything else goes as typed. */
     fun insertText(text: String) {
         typed()
         val parts = text.split('\n')
@@ -462,7 +426,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         if (!text.isNullOrEmpty()) session.paste(text)
     }
 
-    /** Hardware keys (and the soft keyboard's Delete/Enter key events). */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val bar = modifiers()
         val mods = KeyModifiers(
@@ -494,7 +457,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
             consumeModifiers()
             return true
         }
-        // Ctrl/Alt combos fold to the character without them.
         val ch = event.getUnicodeChar(if (mods.ctrl || mods.alt) 0 else event.metaState)
         if (ch == 0 || event.isMetaPressed) return super.onKeyDown(keyCode, event)
         session.typeText(String(Character.toChars(ch)), mods.copy(shift = false))
@@ -502,13 +464,10 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         return true
     }
 
-    // ── Cursor blink ─────────────────────────────────────────────────────
-
     private var lastKey = 0L
     private var cursorOn = true
     private val animations get() = Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
 
-    /** The blink rests a while after the last key (an idle terminal schedules no frames). */
     private val blinking: Boolean
         get() = hasFocus() && frameModel?.cursorBlinks == true && animations && System.currentTimeMillis() - lastKey < BLINK_IDLE_MS
 
@@ -530,14 +489,11 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         restartBlink()
     }
 
-    /** Typing restarts the blink in its visible phase. */
     private fun restartBlink() {
         removeCallbacks(blink)
         cursorOn = true
         if (blinking) postDelayed(blink, 550)
     }
-
-    // ── Painting ─────────────────────────────────────────────────────────
 
     private val fill = Paint()
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -547,14 +503,12 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         val frame = frameModel ?: return
         val m = metrics
         val selection = withAlpha(accent, 0.28f + 0.3f * selectionBoost)
-        // A partial scroll: rows sit `dy` lower, the revealed row above them.
         val dy = frame.scrollFrac * m.lineHeight
         val rows = ArrayList<Pair<Int, TerminalLine>>(frame.lines.size + 1)
         frame.above?.let { rows.add(-1 to it) }
         frame.lines.forEachIndexed { i, line -> rows.add(i to line) }
         canvas.save()
         canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat())
-        // Backgrounds and the selection wash.
         for ((r, line) in rows) {
             val y = insetTop + r * m.lineHeight + dy
             for (run in line.runs) {
@@ -570,7 +524,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
                 }
             }
         }
-        // Text, with box drawing and blocks painted into their cells.
         for ((r, line) in rows) {
             val top = insetTop + r * m.lineHeight + dy
             val baseline = top + m.ascent
@@ -586,8 +539,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
                 if (ascii && !run.wide) {
                     canvas.drawText(run.text, x, baseline, paint)
                 } else {
-                    // Fallback glyphs (CJK, symbols, emoji) don't share the mono
-                    // advance: each sits on its own cell(s), centered.
                     var i = 0
                     val text = run.text
                     while (i < text.length) {
@@ -605,7 +556,6 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
                     }
                 }
                 paint.isUnderlineText = false
-                // Typed ahead of the host's echo: a faint underline owns that it's provisional.
                 if (run.predicted) {
                     fill.color = withAlpha(color, 0.45f)
                     val ux = insetLeft + run.col.toFloat() * m.cellWidth
@@ -651,13 +601,11 @@ class TerminalView(context: Context, val tab: TerminalTab) : View(context) {
         const val MAX_SIZE = 22f
         private const val BLINK_IDLE_MS = 15_000L
 
-        /** `0xRRGGBBAA` → ARGB. */
         fun argb(rgba: UInt): Int = ((rgba and 0xFFu) shl 24 or (rgba shr 8)).toInt()
 
         fun withAlpha(color: Int, alpha: Float): Int =
             (((color ushr 24) * alpha).roundToInt().coerceIn(0, 255) shl 24) or (color and 0xFFFFFF)
 
-        /** A rough grid before the view has a size (the shell opens at it, then follows). */
         fun guessGrid(widthPx: Int, heightPx: Int, density: Float): Pair<Int, Int> {
             val m = TerminalMetrics(DEFAULT_SIZE, density)
             val w = max(320 * density, widthPx.toFloat()) - 18 * density

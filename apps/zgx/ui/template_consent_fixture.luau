@@ -1,9 +1,3 @@
--- The template consent sheet, mounted on its own with packages made up here
--- (no engine in a test host): what tests/templates_consent.test.luau
--- drives. The host's `template_consent` is set here; its one action is
--- answered as the engine would (the package installed or dropped), and
--- `ui.command`s show another package, or who signed it once looked up.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -37,7 +31,6 @@ local PACKAGES: { [string]: any } = {
 		hash = "mystery-hash-1",
 		author = { kind = "unknown", reason = "Checking who made it…" },
 	},
-	-- A template in preview, to keep (an agent made it on this device).
 	sleek = {
 		keep = "sleek",
 		id = "sleek",

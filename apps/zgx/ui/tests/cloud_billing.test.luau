@@ -1,9 +1,3 @@
--- Settings → Cloud and → Billing: listed only while the account has Cloud;
--- Cloud's usage over a range, GitHub and the
--- repositories Cloud can open; Billing's credits, plans and packs, Stripe's
--- pages asked for, and a purchase landing while one is open. On the shell
--- in ui/shell_fixture.luau, the host's calls answered by ui/cloud_stub.luau.
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
 
@@ -50,7 +44,6 @@ test("Cloud and Billing are listed only while the account has Cloud", function()
 	local app = open(nil, false)
 	expect(app:has(`{NAV} >> role:tab "Cloud"`)).to_be(false)
 	expect(app:has(`{NAV} >> role:tab "Billing"`)).to_be(false)
-	-- (Nor found by the search.)
 	app:type(`{NAV} >> #settings-search`, "credits")
 	app:frames(10)
 	expect(app:has(`#settings-search-results >> "Extra credits"`)).to_be(false)
@@ -71,14 +64,11 @@ test("Cloud shows its usage, GitHub and the repositories it can open", function(
 	local app = open("Cloud")
 	expect(app:state("shell_route_path")).to_be("/settings/cloud")
 	expect(shows(app, PAGE, "Run agents on machines of their own")).to_be(true)
-	-- (No switch: Cloud is on for every account that has it.)
 	expect(app:has(`{PAGE} >> role:switch "Cloud"`)).to_be(false)
-	-- Usage over the last 30 days, asked as the page opened.
 	expect(asked_like(app, "cloud.usage:")).to_be(true)
 	expect(shows(app, PAGE, "1,505 credits used")).to_be(true)
 	expect(shows(app, PAGE, "44,095 credits left")).to_be(true)
 	expect(app:has(`{PAGE} >> role:img "Oct 17, 604 credits"`)).to_be(true)
-	-- GitHub connected, and the repositories, the private one said so.
 	expect(shows(app, PAGE, "octo-example")).to_be(true)
 	expect(shows(app, PAGE, "acme/atlas")).to_be(true)
 	expect(shows(app, PAGE, "Private")).to_be(true)
@@ -96,7 +86,6 @@ test("another range asks for its days", function()
 			table.insert(ranges, { from = from, to = to })
 		end
 	end
-	-- Thirty days, then seven, both to today.
 	expect(#ranges).to_be(2)
 	expect(ranges[1].to).to_be(ranges[2].to)
 	expect(ranges[2].from > ranges[1].from).to_be(true)
@@ -139,12 +128,10 @@ test("buying packs opens Stripe's page and the purchase lands", function()
 	expect(asked(app, "billing.buy:1")).to_be(true)
 	expect(shows(app, PAGE, "Finish in your browser")).to_be(true)
 	app:command("cloud_stub.purchase_lands")
-	-- (Read again every three seconds while the page is open.)
 	app:wait("#never-shown", { timeout_ms = 3400 })
 	app:frames(10)
 	expect(shows(app, PAGE, "Finish in your browser")).to_be(false)
 	expect(shows(app, PAGE, "56,099")).to_be(true)
-	-- Switching plan, on one already, goes through the portal.
 	app:click(`{PAGE} >> role:group "Pro plan" >> role:button "Switch"`)
 	app:frames(30)
 	expect(asked(app, "billing.portal")).to_be(true)
@@ -162,7 +149,6 @@ test("a billing read that fails says so, and tries again", function()
 	expect(shows(app, PAGE, "44,099")).to_be(true)
 end)
 
--- A node's box in the tree: x, y, w, h.
 local function box(app: any, sel: string): (number, number, number, number)
 	local line = string.match(app:tree(sel), "[^\n]+") or ""
 	local x, y, w, h = string.match(line, " (%-?[%d.]+),(%-?[%d.]+) ([%d.]+)x([%d.]+)")
@@ -177,8 +163,6 @@ test("the usage bars spread across the card, wide and narrow", function()
 		local cx, _, cw = box(app, `{PAGE} >> #setting-usage`)
 		local fx, _, fw = box(app, `{PAGE} >> role:img "Oct 1, 0 credits"`)
 		local lx, _, lw = box(app, `{PAGE} >> role:img "Oct 30, 0 credits"`)
-		-- The first day at the card's text inset, the last at its far one,
-		-- every day the same width.
 		expect(fx - cx < 24).to_be(true)
 		expect(cx + cw - (lx + lw) < 24).to_be(true)
 		expect(math.abs(fw - lw) < 0.6).to_be(true)

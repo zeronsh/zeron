@@ -1,7 +1,3 @@
-// Shared pieces of the three-engine staging rig (see up.sh): where its state
-// lives, the engines it runs, an IPC client, and the guards that keep it off
-// the production engine.
-
 import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
@@ -11,7 +7,6 @@ import { fileURLToPath } from "node:url";
 export const RIG_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO = resolve(RIG_DIR, "../../../..");
 
-/** All runtime state (data dirs, homes, PIDs, users, passwords). */
 export const STATE =
   process.env.ZERON_RIG_STATE || join(tmpdir(), "zeron-rig");
 
@@ -34,8 +29,6 @@ export const ENGINES = [
   { name: "B", port: 27893, user: "u2" },
 ].map((e) => {
   const root = join(STATE, e.name.toLowerCase());
-  // A port taken by someone else: ZERON_RIG_PORT_<NAME>=<n> moves the engine,
-  // and the choice is remembered in <root>/port until changed again.
   let port = e.port;
   const override = Number(process.env[`ZERON_RIG_PORT_${e.name}`]);
   if (override) port = override;
@@ -50,7 +43,6 @@ export const ENGINES = [
 const PRODUCTION_PORT = 27654;
 const PRODUCTION_DATA = [join(homedir(), ".comet-native"), join(homedir(), ".zeron")];
 
-/** Refuse anything that could be the production engine. */
 export function guard(port, data) {
   if (Number(port) === PRODUCTION_PORT) throw new Error(`port ${PRODUCTION_PORT} is the production engine's`);
   if (data) {
@@ -76,8 +68,6 @@ export function writePrivate(path, text) {
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// -- processes ---------------------------------------------------------------
-
 export function readPid(engine) {
   try {
     const pid = Number(readFileSync(engine.pidFile, "utf8").trim());
@@ -97,7 +87,6 @@ export function alive(pid) {
   }
 }
 
-/** The pid's command line, or "" once it's gone. */
 export function commandOf(pid) {
   try {
     return execFileSync("/bin/ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).trim();
@@ -106,14 +95,12 @@ export function commandOf(pid) {
   }
 }
 
-/** The tracked pid, if it is still the rig's engine. */
 export function ourPid(engine) {
   const pid = readPid(engine);
   if (!pid || !alive(pid)) return null;
   return commandOf(pid).includes("zeron-engine") ? pid : null;
 }
 
-/** PIDs listening on a TCP port (127.0.0.1 or any). */
 export function listeners(port) {
   try {
     return execFileSync("/usr/sbin/lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8" })
@@ -129,8 +116,6 @@ export function forgetPid(engine) {
   rmSync(engine.pidFile, { force: true });
 }
 
-// -- IPC ----------------------------------------------------------------------
-
 export function readToken(data) {
   try {
     const t = readFileSync(join(data, "ipc-token"), "utf8").trim();
@@ -140,10 +125,6 @@ export function readToken(data) {
   }
 }
 
-/**
- * One IPC connection: `{id, method, params}` out; `{id, ok}` / `{id, err}`
- * for calls, `{id, item}`* then `{id, done}` for streams (crates/rpc).
- */
 export class Ipc {
   static open(port, data, timeoutMs = 5000) {
     guard(port, data);
@@ -226,7 +207,6 @@ export class Ipc {
     });
   }
 
-  /** A stream: `onItem` per item; `onEnd(err|null)` once. Returns a cancel. */
   stream(method, params, onItem, onEnd = () => {}) {
     const id = this.send(method, params);
     this.pending.set(id, { kind: "stream", item: onItem, end: onEnd });
@@ -237,7 +217,6 @@ export class Ipc {
     };
   }
 
-  /** The first `n` items of a stream. */
   take(method, params = {}, n = 1, timeoutMs = 30000) {
     return new Promise((res, rej) => {
       const items = [];
@@ -259,7 +238,6 @@ function errText(err) {
   return typeof err === "string" ? err : JSON.stringify(err);
 }
 
-/** One call on a fresh connection. */
 export async function ipcCall(engine, method, params = {}, timeoutMs = 30000) {
   const ipc = await Ipc.open(engine.port, engine.data);
   try {
@@ -277,8 +255,6 @@ export async function ipcFirst(engine, method, params = {}, timeoutMs = 15000) {
     ipc.close();
   }
 }
-
-// -- playwright ---------------------------------------------------------------
 
 export async function loadPlaywright() {
   const root = join(homedir(), ".npm/_npx");

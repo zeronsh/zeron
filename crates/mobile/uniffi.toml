@@ -1,5 +1,3 @@
-# Kotlin-only renames (the Swift bindings are unaffected): Kotlin exceptions
-# already own `message`, and AutoCloseable already owns `close()`.
 [bindings.kotlin.rename]
 "TranscriptView.close" = "shutdown"
 "TerminalSession.close" = "end"

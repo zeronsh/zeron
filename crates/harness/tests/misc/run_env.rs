@@ -1,6 +1,3 @@
-//! `RunRequest::env` (host-resolved credentials on a Cloud device) reaches the
-//! agent process each native driver spawns.
-
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -11,8 +8,6 @@ use tokio::sync::{mpsc, oneshot};
 use zeron_harness::{CancellationToken, ClaudeHarness, CodexHarness, Harness, RunControls};
 use zeron_proto::{RunRequest, SandboxLevel, UserInputAnswer, UserInputQuestion};
 
-/// A stand-in agent CLI: records the env it was started with into its cwd
-/// (atomically, so the reader never sees a partial file) and exits.
 fn env_dumper(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("agent.sh");
@@ -39,6 +34,8 @@ fn request(cwd: &Path) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: Vec::new(),
         worktree: None,
@@ -51,6 +48,8 @@ fn request(cwd: &Path) -> RunRequest {
         .into_iter()
         .collect(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 

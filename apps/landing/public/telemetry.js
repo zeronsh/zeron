@@ -64,11 +64,11 @@
       if (event.defaultPrevented) return;
       let url;
       try { url = new URL(link.href); } catch { return; }
-      const release = url.pathname.match(/^\/releases\/zeron-(\d+\.\d+\.\d+)-(macos-arm64\.dmg|windows-x86_64\.zip|linux-(?:x86_64|aarch64)\.tar\.gz)$/);
+      const release = url.pathname.match(/^\/releases\/zeron-(latest|\d+\.\d+\.\d+)-(macos-arm64\.dmg|windows-x86_64(?:-setup\.exe|\.zip)|linux-(?:x86_64|aarch64)\.tar\.gz)$/);
       if (url.origin !== "https://zeron.sh" || !release) return;
       capture("download_clicked", {
         placement,
-        version: release[1],
+        version: release[1] === "latest" ? document.querySelector("[data-release-version]")?.textContent || "latest" : release[1],
         platform: release[2].split("-")[0],
         architecture: release[2].split("-")[1].split(".")[0],
       });

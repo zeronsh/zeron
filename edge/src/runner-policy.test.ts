@@ -17,8 +17,6 @@ const REFUSED: [string, string][] = [
   ["POST", "/cloud/o/enable"],
   ["DELETE", "/cloud/o"],
   ["GET", "/cloud/o/usage"],
-  // Sessions: only starting and managing delegates (below), never the list
-  // or a retry.
   ["GET", "/cloud/o/sessions"],
   ["POST", "/cloud/o/sessions/c1/retry"],
   ["GET", "/cloud/o/projects"],
@@ -33,21 +31,19 @@ const REFUSED: [string, string][] = [
   ["POST", "/vault/o/accounts/claude/active"],
   ["DELETE", "/vault/o/accounts/codex/a1"],
   ["GET", "/vault/o/accounts/codex/a1/usage"],
-  // Another device's room: never as its host, nor its sidecars.
+  ["PUT", "/vault/o/connections/mcp:linear"],
+  ["PATCH", "/vault/o/connections/mcp:linear"],
+  ["DELETE", "/vault/o/connections/mcp:linear"],
+  ["POST", "/vault/o/connections/mcp:linear/disconnect"],
+  ["GET", "/vault/o/connections/mcp:linear"],
+  ["POST", "/vault/o/connections"],
   ["GET", "/device/laptop-1/ws?role=host"],
   ["GET", "/device/laptop-1/ws?role=HOST"],
   ["GET", "/device/laptop-1/sidecar/repos"],
   ["POST", "/device/laptop-1/sidecar/repos"],
   ["POST", "/device/laptop-1/status"],
-  // A user's computer, even one hosting a delegate's chat: never a client
-  // link or a nudge (its RPC surface is terminals, files, the user's bearer).
-  ["GET", "/device/laptop-1/ws?role=client"],
-  ["GET", "/device/laptop-1/ws"],
-  ["POST", "/device/laptop-1/nudge"],
-  // Routes the policy doesn't name are refused.
   ["GET", "/preview/o/other"],
   ["GET", "/something-new/o"],
-  // Legacy whole-user loro rooms.
   ["GET", "/session/c1/ws"],
   ["GET", "/tail/c1"],
   ["GET", "/stats/c1"],
@@ -57,7 +53,6 @@ const REFUSED: [string, string][] = [
   ["POST", "/append/c1"],
   ["GET", "/workspace/o/ws"],
   ["GET", "/workspace/o/tail"],
-  // Registry internals.
   ["GET", "/registry/o/stats"],
   ["POST", "/registry/o/reset"],
   ["POST", "/registry/o/push-target"],
@@ -72,20 +67,25 @@ describe("runner policy", () => {
     }
   });
 
-  it("allows grants, its own device room, other devices' liveness, and row sync", () => {
+  it("allows grants, its own device room, other devices as a client, chats, and row sync", () => {
     for (const [method, path] of [
       ["POST", "/vault/o/grant"],
+      ["POST", "/vault/o/grants"],
+      ["GET", "/vault/o/connections"],
+      ["GET", "/vault/o/connections?kind=mcp"],
+      ["POST", "/vault/o/connections/grant"],
+      ["POST", "/vault/o/connections/grants"],
       ["GET", "/device/cloud-1/ws?role=host"],
       ["GET", "/device/cloud-1/ws?role=client"],
       ["POST", "/device/cloud-1/nudge"],
       ["POST", "/device/cloud-1/sidecar/repos"],
       ["GET", "/device/laptop-1/status"],
-      // A delegate's machine: a client link and the command nudge, gated per
-      // device by runner-access.ts (runnerDeviceGate).
+      ["GET", "/device/laptop-1/ws?role=client"],
+      ["GET", "/device/laptop-1/ws"],
+      ["POST", "/device/laptop-1/nudge"],
       ["GET", "/device/cloud-2/ws?role=client"],
       ["GET", "/device/cloud-2/ws"],
       ["POST", "/device/cloud-2/nudge"],
-      // Delegates' sessions, checked per session by the CloudAccount.
       ["POST", "/cloud/o/sessions"],
       ["DELETE", "/cloud/o/sessions/c2"],
       ["POST", "/cloud/o/sessions/c2/wake"],
@@ -93,12 +93,10 @@ describe("runner policy", () => {
       ["GET", "/registry/o/ws"],
       ["GET", "/registry/o/rows"],
       ["POST", "/registry/o/push"],
-      // Gated per chat by runner-access.ts, not by path.
       ["GET", "/chat2/c1/ws"],
       ["PUT", "/blob/c1/p1"],
       ["POST", "/runner/heartbeat"],
       ["PUT", "/attachments/a1"],
-      // As a publisher of its own services (preview-route pins the device).
       ["GET", "/preview/o/ws"]
     ]) {
       expect(refused(runner, method!, path!), `${method} ${path}`).toBe(false);

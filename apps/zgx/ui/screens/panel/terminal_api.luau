@@ -1,15 +1,4 @@
--- A terminal tab's host (src/terminal.rs) and zgx's terminal, behind one
--- module so tests can stand in for both (ui/panel_fixture.luau).
---
---   api.start(target)              a new terminal's bridge, which opens it at
---                                  its own size: { command, claim }
---   api.claimed(claim)             that terminal's id, once it's open
---   api.command(id, device)        the bridge's command line, for ui.term
---   api.status(id, device)         { busy, exited }
---   api.close(id, device)          the engine's terminal ended
---   api.write(id, device, text)    typed into it, as from the keyboard
---   api.term(key, options?)        zgx's session for `key` (ui.term)
---   api.view(props)                zgx's terminal view (ui.terminal)
+-- A terminal tab's host (src/terminal.rs) and zgx's terminal, behind one module so tests can stand in for both (ui/panel_fixture.luau).
 
 local M = {}
 

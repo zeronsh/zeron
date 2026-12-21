@@ -1,14 +1,3 @@
-//! A typed fork's transcript, read off disk while the CLI holds it back.
-//!
-//! The CLI replays a typed fork's transcript only once the fork is over. Where
-//! the transcript lives is documented: "`agent_transcript_path` is the
-//! subagent's own transcript stored in a nested `subagents/` folder"
-//! (https://code.claude.com/docs/en/hooks.md#subagentstop-input), here
-//! `<project>/<session>/subagents/agent-<task>.jsonl`. Live-verified 2.1.310:
-//! the file appears with the fork's start and grows as the fork works, while
-//! stdout is silent. The normalizer shows each record once
-//! (`Normalizer::fork_record`).
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,21 +6,13 @@ use tokio::time::Instant;
 
 use crate::jsonl_tail::TailReader;
 
-/// How often the transcript is read.
 const POLL: Duration = Duration::from_millis(250);
-/// How long the file may take to appear. It never does under
-/// `CLAUDE_CODE_SKIP_PROMPT_HISTORY`, `--no-session-persistence` or a
-/// wrapper's own config dir: the tab then fills from the replay.
 const LOCATE_FOR: Duration = Duration::from_secs(10);
 
 pub(super) struct ForkTail {
-    /// The fork's chip.
     pub chip: String,
-    /// `<config root>/projects`.
     projects: PathBuf,
-    /// `<session>/subagents/agent-<task>.jsonl`, under one of them.
     file: PathBuf,
-    /// The transcript, once found.
     reader: Option<TailReader>,
     give_up: Instant,
     next: Instant,
@@ -52,12 +33,10 @@ impl ForkTail {
         }
     }
 
-    /// When to read next; `None` once the file failed to appear in time.
     pub fn next_read(&self) -> Option<Instant> {
         (self.reader.is_some() || self.next <= self.give_up).then_some(self.next)
     }
 
-    /// The records written since the last read.
     pub fn read(&mut self) -> Vec<Value> {
         self.next = Instant::now() + POLL;
         if self.reader.is_none() {
@@ -75,10 +54,6 @@ impl ForkTail {
             .map_or_else(Vec::new, TailReader::read_new)
     }
 
-    /// The fork's file, looked for ONE level under `projects/` as Grok's
-    /// driver looks for a subagent's history: scanning dodges the CLI's cwd
-    /// encoding (long paths are hashed, `CLAUDE_CODE_PROJECT_DIR_NAME` names
-    /// the directory outright), and no other fork's file has this name.
     fn locate(&self) -> Option<PathBuf> {
         std::fs::read_dir(&self.projects)
             .ok()?
@@ -97,19 +72,15 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut tail = ForkTail::new(root.path(), ("chip", "s-1", "t1"));
         assert!(tail.read().is_empty(), "no history yet");
-        // A hashed long path or `CLAUDE_CODE_PROJECT_DIR_NAME`: not what the
-        // cwd would name.
         let project = root.path().join("projects/work");
         std::fs::create_dir_all(project.join("s-1/subagents")).unwrap();
         std::fs::write(project.join("s-1/subagents/agent-t1.jsonl"), "{\"n\":1}\n").unwrap();
         tokio::time::advance(POLL).await;
         assert_eq!(tail.next_read(), Some(Instant::now()));
         assert_eq!(tail.read(), [serde_json::json!({"n": 1})]);
-        // Found, it is read for as long as the fork runs.
         tokio::time::advance(LOCATE_FOR).await;
         assert!(tail.next_read().is_some());
 
-        // Another task's transcript never appears: given up at the deadline.
         let mut other = ForkTail::new(root.path(), ("chip", "s-1", "t2"));
         let start = Instant::now();
         for _ in 0..100 {

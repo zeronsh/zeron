@@ -1,9 +1,3 @@
--- A queued message's files in the composer (ui/chat_fixture.luau, the host
--- stubbed): editing it shows them as chips, saving names them again (by
--- their paths on the host, not sent up a second time), one taken off goes,
--- and the draft's own chips come back as the edit ends. A queued message
--- that doesn't go when it's steered says so.
-
 local function settle(app: any)
 	app:frames(30)
 end
@@ -18,7 +12,6 @@ local FILES = "files=/host/uploads/9e97a72f-shot.png@host,/host/uploads/ea958e1e
 local function editing(app: any): any
 	app:command("queue_with_files")
 	settle(app)
-	-- (The queue waits in the pill, folded, until opened.)
 	app:click('role:button "Open Queued"')
 	settle(app)
 	app:hover('role:listitem "1. Queued with files"')
@@ -52,7 +45,6 @@ test("a file taken off while editing goes, and the draft's own chips come back",
 	settle(app)
 	expect(app:has('role:button "Remove zgx.png"')).to_be(true)
 	editing(app)
-	-- (The draft's chip set aside meanwhile.)
 	expect(app:has('role:button "Remove zgx.png"')).to_be(false)
 	app:hover('#chat-composer >> ~"note.txt"')
 	app:frames(10)
@@ -76,7 +68,6 @@ test("a file added while editing goes with the message, sent up as new", functio
 	expect(app:has('role:button "Remove zgx.png"')).to_be(true)
 	app:click('role:button "Save to queue"')
 	settle(app)
-	-- (The new ones by their own paths, not marked as on the host yet.)
 	expect(app:state("calls")).to_contain(FILES)
 	expect(app:state("calls")).to_contain("assets/favicons/zgx.png")
 	expect(app:state("calls")).never.to_contain("assets/favicons/zgx.png@host")
@@ -113,14 +104,35 @@ test("a queued message that doesn't go when steered says so", function()
 	app:click('role:button "Steer"')
 	settle(app)
 	expect(app:state("calls")).to_contain("queue:s1:send:q1")
-	-- Said as an alert of the composer's deck, a tab beside the queue, and
-	-- the message still waits there.
 	expect(app:has('role:tab "Open Alerts"')).to_be(true)
 	app:click('role:tab "Open Alerts"')
 	settle(app)
 	expect(app:has('~"Your message didn\'t send"')).to_be(true)
 	expect(app:has('role:tab "Open Queued"')).to_be(true)
 	expect(app:error()).to_be(nil)
+end)
+
+test("an agent that reads only between turns offers Send now, not a Steer it would hold", function()
+	local app = mount("chat_fixture.luau")
+	app:resize(900, 700)
+	open(app, "s1")
+	app:command("start_reply")
+	app:command("queue_one")
+	settle(app)
+	local s = table.clone(app:state("chat.session") or {})
+	app:set_state("chat.session", (function()
+		s.steers = false
+		return s
+	end)())
+	settle(app)
+	app:click('role:button "Open Queued"')
+	settle(app)
+	app:hover('role:listitem "1. Queued words"')
+	settle(app)
+	expect(app:has('role:button "Steer"')).to_be(false)
+	app:click('role:button "Send now"')
+	settle(app)
+	expect(app:state("calls")).to_contain("queue:s1:send:q1")
 end)
 
 test("a message that doesn't go while a turn runs keeps its files on the draft", function()
@@ -136,7 +148,6 @@ test("a message that doesn't go while a turn runs keeps its files on the draft",
 	app:key("Enter")
 	settle(app)
 	expect(app:has('role:button "Open Alerts"') or app:has('role:tab "Open Alerts"')).to_be(true)
-	-- (Files alone: nothing else of it is left to send again.)
 	expect(app:has('role:button "Remove zgx.png"')).to_be(true)
 	expect(app:error()).to_be(nil)
 end)

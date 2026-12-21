@@ -1,6 +1,3 @@
-// Credential-free contract test against the actual pinned SDK's interceptor.
-// Instrument a disposable copy of the SDK bundle to capture its transport
-// options. No implementation is reimplemented and no real network is allowed.
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';

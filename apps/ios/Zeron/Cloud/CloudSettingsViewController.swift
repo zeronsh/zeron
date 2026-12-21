@@ -1,9 +1,6 @@
 import SafariServices
 import UIKit
 
-/// Settings → Cloud, as on the desktop: GitHub and the repositories Cloud
-/// sessions can open. Agents' accounts are under Providers; plans and credits
-/// under Billing.
 final class CloudSettingsViewController: UIViewController, UICollectionViewDelegate {
     private let app: AppModel
     private var collectionView: UICollectionView!

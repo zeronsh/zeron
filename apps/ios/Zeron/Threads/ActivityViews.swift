@@ -1,7 +1,5 @@
 import UIKit
 
-/// Sleep → Custom…: the system date picker (calendar and time), opening on
-/// tomorrow at 9, never earlier than a minute from now. Cancel, or Sleep.
 final class SleepPickerViewController: UIViewController {
     private let chatTitle: String?
     private let onSleep: (Date) -> Void
@@ -84,7 +82,6 @@ final class SleepPickerViewController: UIViewController {
         }
     }
 
-    /// What it'll do, in a sentence under the picker.
     private func updateSummary() {
         let when = picker.date.formatted(.dateTime.weekday(.wide).month(.abbreviated).day().hour().minute())
         let name = chatTitle.map { "“\($0)”" } ?? "This chat"
@@ -92,12 +89,6 @@ final class SleepPickerViewController: UIViewController {
     }
 }
 
-/// Settings → Activity: the Activity sidebar and how it behaves. The view
-/// itself (the Sessions "…" menu turns it on too), whether working chats
-/// fold into Working, what Sleep does, and how long a chat may sit idle
-/// before it's archived. Everything after the view's own switch applies
-/// only while it's on, so it's dimmed and out of reach while it's off. All
-/// of it is this phone's.
 final class ActivitySettingsViewController: UIViewController, UICollectionViewDelegate {
     private let app: AppModel
     private var collectionView: UICollectionView!
@@ -236,7 +227,6 @@ final class ActivitySettingsViewController: UIViewController, UICollectionViewDe
         return .customView(configuration: .init(customView: toggle, placement: .trailing()))
     }
 
-    /// A pop-up button: Never, After 1 Day, … (the system's menu picker).
     private func archiveButton(days: Int, enabled: Bool) -> UIButton {
         var config = UIButton.Configuration.plain()
         config.indicator = .popup

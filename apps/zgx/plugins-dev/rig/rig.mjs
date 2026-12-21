@@ -1,18 +1,4 @@
 #!/usr/bin/env node
-// The three-engine staging rig: `node rig.mjs up | down | status`.
-// up.sh / down.sh wrap it; lib.mjs holds the engines, ports and state dir.
-//
-//   A1  27891  test user U1, one device
-//   A2  27892  test user U1, a second device (own data dir, own device id)
-//   B   27893  test user U2
-//
-// Each engine has its own data dir and HOME (HOME, CLAUDE_CONFIG_DIR,
-// CODEX_HOME) under $ZERON_RIG_STATE, and signs in against staging as a
-// throwaway WorkOS test-env user, headlessly (playwright-core + system Chrome,
-// a fresh profile: never the user's Chrome, which signs in as the real user).
-// After sign-in the engine is restarted once, as zgx does
-// (apps/zgx/src/engine/manager.rs `needs_restart`), so it opens the synced
-// workspace instead of the local one it opened signed out.
 
 import { spawn } from "node:child_process";
 import { openSync, readFileSync, existsSync, writeFileSync } from "node:fs";
@@ -27,11 +13,7 @@ import {
 
 const log = (...a) => console.error("rig:", ...a);
 
-// -- engines ------------------------------------------------------------------
-
 function cleanEnv() {
-  // Never inherit the engine this runs under (ZERON_IPC_PORT=27654,
-  // ZERON_DATA_DIR, ZERON_APP, …).
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (!/^(ZERON|COMET)_/.test(k)) env[k] = v;
@@ -78,7 +60,6 @@ function tail(path, n = 15) {
   }
 }
 
-/** Until the engine answers EngineInfo (a fresh token each try). */
 async function waitReady(e, timeoutMs = 90000) {
   const until = Date.now() + timeoutMs;
   let last = "";
@@ -98,12 +79,11 @@ async function waitReady(e, timeoutMs = 90000) {
   throw new Error(`${e.name}: no EngineInfo on ${e.port} in ${timeoutMs} ms (${last})`);
 }
 
-/** Running and answering: the rig's tracked engine, else started. */
 async function ensureRunning(e) {
   const pid = ourPid(e);
   const held = listeners(e.port);
   if (pid && held.includes(pid)) return waitReady(e);
-  if (pid && !held.length) return waitReady(e); // still starting
+  if (pid && !held.length) return waitReady(e);
   if (held.length) {
     throw new Error(`port ${e.port} is held by pid ${held.join(",")} (${commandOf(held[0])}), which the rig didn't start; leaving it alone (ZERON_RIG_PORT_${e.name}=<port> ./up.sh moves ${e.name})`);
   }
@@ -139,13 +119,10 @@ async function stop(e) {
 
 async function restart(e) {
   await stop(e);
-  // The port and the data dir's instance lock let go with the process.
   for (let i = 0; i < 40 && listeners(e.port).length; i++) await sleep(250);
   start(e);
   return waitReady(e);
 }
-
-// -- test users (WorkOS test env) ----------------------------------------------
 
 const WORKOS_KEY_FILE = join(homedir(), ".config/zeron-staging/workos-api-key");
 
@@ -176,7 +153,6 @@ function readUsers() {
   }
 }
 
-/** The user exists, verified, with the password in its file (set each run). */
 async function ensureUser(id) {
   const u = USERS[id];
   ensureDir(join(STATE, "users"));
@@ -209,9 +185,6 @@ async function ensureUser(id) {
 const ensured = {};
 const userFor = (id) => (ensured[id] ??= ensureUser(id));
 
-// -- sign-in ---------------------------------------------------------------------
-
-/** The callback port is free, or held by `e` itself (its loopback stays bound). */
 async function freeCallbackPort(e) {
   for (const pid of listeners(STAGING.callbackPort)) {
     const owner = ENGINES.find((x) => ourPid(x) === pid);
@@ -219,8 +192,6 @@ async function freeCallbackPort(e) {
     if (!owner) {
       throw new Error(`callback port ${STAGING.callbackPort} is held by pid ${pid} (${commandOf(pid)}), not a rig engine; only one sign-in can run at a time`);
     }
-    // A rig engine that started a sign-in keeps the loopback bound for its
-    // life: restarting it lets go.
     log(`${owner.name} holds callback port ${STAGING.callbackPort}; restarting it to let go`);
     await restart(owner);
   }
@@ -229,7 +200,6 @@ async function freeCallbackPort(e) {
 async function driveBrowser(url, email, password, shots) {
   const { chromium } = await loadPlaywright();
   const browser = await chromium.launch({ executablePath: CHROME, headless: true });
-  // A fresh, throwaway profile: nothing of the user's Chrome.
   const context = await browser.newContext();
   const page = await context.newPage();
   const clean = (u) => u.replace(/(state|code)=[^&]*/g, "$1=…");
@@ -285,7 +255,6 @@ async function signIn(e) {
   }
 }
 
-/** An organization chosen: the one named for the user, created if none. */
 async function ensureOrg(e) {
   let s = await ipcFirst(e, "AuthStatus");
   if (s.state === "signedIn" && s.orgId) return s;
@@ -308,14 +277,11 @@ async function ensureOrg(e) {
   throw new Error(`${e.name}: no organization after choosing one: ${JSON.stringify(s)}`);
 }
 
-/** Signed in, in an org, on its synced workspace. */
 async function bringUp(e) {
   let info = await ensureRunning(e);
   let s = await ipcFirst(e, "AuthStatus");
   if (signedOut(s)) {
     if (info.workspaceScope !== "local") {
-      // A synced engine that lost its session exits by itself; one that
-      // didn't yet: start it over signed out.
       info = await restart(e);
     }
     await signIn(e);
@@ -323,12 +289,6 @@ async function bringUp(e) {
   s = await ensureOrg(e);
   info = await waitReady(e);
   if (info.workspaceScope === "local") {
-    // Engine race (Oct 31): on a synced start with no key file yet,
-    // Plugins::start's register_key and the auth watch's first pass both
-    // run load_or_create_key, make two keys, and the registration record
-    // can end up naming the key that lost the file write (registered=false
-    // until the next restart). Making the key now, before that start,
-    // sidesteps it. ZERON_RIG_KEY_RACE=1 skips this to reproduce it.
     if (process.env.ZERON_RIG_KEY_RACE !== "1") await ipcCall(e, "PluginSigningKey");
     log(`${e.name}: signed in on a local workspace; starting it again to sync`);
     info = await restart(e);
@@ -338,8 +298,6 @@ async function bringUp(e) {
   if (s.state !== "signedIn") throw new Error(`${e.name}: AuthStatus ${JSON.stringify(s)} after restart`);
   return { info, auth: s };
 }
-
-// -- report -------------------------------------------------------------------------
 
 function devicesOf(item) {
   const list = Array.isArray(item) ? item : item?.devices ?? [];
@@ -421,15 +379,12 @@ function checks(rows) {
   return results.every((c) => c.ok);
 }
 
-// -- commands -------------------------------------------------------------------------
-
 async function up() {
   ensureDir(STATE);
   for (const e of ENGINES) {
     const { info } = await bringUp(e);
     await nameDevice(e, info.deviceId).catch((err) => log(`${e.name}: renaming its device failed: ${err.message}`));
   }
-  // Peers show up once each has synced the other's device row.
   let rows;
   for (let i = 0; i < 30; i++) {
     rows = await Promise.all(ENGINES.map((e) => describe(e, { keyWaitMs: i === 0 ? 60000 : 0 })));
@@ -437,8 +392,6 @@ async function up() {
     if (A1.devices.some((d) => d.id === A2.deviceId) && A2.devices.some((d) => d.id === A1.deviceId)) break;
     await sleep(2000);
   }
-  // A key still unregistered after a minute: the engine registers on start,
-  // so one restart (see the race note in bringUp).
   const stuck = ENGINES.filter((e, i) => !rows[i].keyRegistered);
   if (stuck.length) {
     for (const e of stuck) {

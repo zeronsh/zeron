@@ -1,18 +1,3 @@
-// Compares a native capture of one of the gallery's cards (the fixtures in
-// tools/fixtures/gallery.json; zgx inspect snapshot of the gallery's pane,
-// cropped 60 points left and 40 above the card, 420 by 560) with the web
-// card in the same pose:
-//   node tools/compare-native.mjs --member graham --native region.png
-//     --layers before.txt [--layers-after after.txt] --cx 295 --cy 350
-//     --theme dark [--pose rest|x,y] [--lit 0|1] [--fit] --out dir --label L
-// The layer files hold the card's layer nodes as `zgx inspect tree` printed
-// them just before and after the snapshot (`@id img x,y 346x450`, back to
-// front): the drift of each layer is read from them (their mean), and with
-// `--fit` refined within ±0.75 points (the tree rounds to whole points, and
-// the layers move between the reads). Writes <label>-{region,card,column}.png
-// side-by-sides and prints the numbers as JSON: for the card and its
-// column, and for the art (the card's top 240 points) and the words (its
-// bottom 120) apart.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,7 +10,6 @@ import { startServer } from "./serve.mjs";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const lerp = (a, b, t) => a + (b - a) * t;
 
-// Each layer's drift in points, from where the gallery drew it.
 export function driftFrom(layersText, depths, cx, pose) {
   const lines = layersText.split("\n").map((l) => /img\s+(-?\d+),(-?\d+)\s+(\d+)x(\d+)/.exec(l)).filter(Boolean);
   const px = pose ? pose[0] : 0.5;
@@ -67,7 +51,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     if (o.fit && moving.length) {
       fit = [];
       let best = score(web.png);
-      // Coarse within ±2 points, then fine around the best.
       for (const i of moving) {
         let bestDelta = 0;
         for (const deltas of [[-2, -1.5, -1, 1, 1.5, 2], [-0.75, -0.5, -0.25, 0.25, 0.5, 0.75]]) {

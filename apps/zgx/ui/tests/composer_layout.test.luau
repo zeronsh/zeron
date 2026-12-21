@@ -144,20 +144,16 @@ test("composer geometry: calculation is deterministic and leaves inputs untouche
 	expect(a).to_equal(b)
 	expect(p.cargo).to_be(true)
 	expect(p.header_height).to_be(90)
-	-- Mutating a returned rectangle cannot change a later calculation.
 	a.text.top = -100
 	expect(Layout.calculate(p, false)).to_equal(b)
 end)
 
 test("composer geometry: a draft past the cap is estimated, and lays out as measured", function()
-	-- Fewer hard lines than fill the box: measured. One more newline each.
 	expect(Layout.estimate("", 22)).to_be(nil)
 	expect(Layout.estimate(string.rep("line\n", 9), 22)).to_be(nil)
 	local est = Layout.estimate(string.rep("line\n", 5000), 22) :: Layout.Sample
 	expect(est).never.to_be(nil)
-	-- The same estimate however long: a keystroke past the cap changes nothing.
 	expect(Layout.estimate(string.rep("line\n", 12), 22)).to_equal(est)
-	-- Laid out as the exact measure of the long draft would be: open, capped.
 	local estimated = Layout.calculate(input({ sample = est, multiline = true }), false)
 	local measured = Layout.calculate(input({
 		sample = { unwrapped_width = 900, wrapped_height = 5000 * 22, line_height = 22 },
@@ -165,15 +161,28 @@ test("composer geometry: a draft past the cap is estimated, and lays out as meas
 	}), false)
 	expect(estimated.height).to_be(measured.height)
 	expect(Layout.same_target(estimated, measured)).to_be(true)
-	-- A smaller line height needs more lines to reach the cap.
 	expect(Layout.estimate(string.rep("line\n", 12), 14)).to_be(nil)
 end)
 
 test("composer geometry: a target differs only where a view or the motion reads it", function()
 	local a = Layout.calculate(input(), false)
-	-- Wider: the widths layout applies itself, nothing bound.
 	expect(Layout.same_target(a, Layout.calculate(input({ width = 900 }), false))).to_be(true)
 	expect(Layout.same_target(a, Layout.calculate(input({ trailing_width = 100 }), false))).to_be(false)
 	expect(Layout.same_target(a, Layout.calculate(input({ expanded = true }), false))).to_be(false)
 	expect(Layout.same_target(a, Layout.calculate(input({ control_corner = 30 }), false))).to_be(false)
+end)
+
+test("composer geometry: compact text box fits taller line heights without clipping", function()
+	local tall = Layout.calculate(input({
+		sample = { unwrapped_width = 80, wrapped_height = 28, line_height = 28 },
+	}), false)
+	expect(tall.mode).to_be("compact")
+	expect(tall.text.height).to_be(28)
+	expect(tall.text.top).to_be(9.5)
+	expect(tall.text.top + tall.text.height <= tall.height - Layout.BORDER * 2).to_be(true)
+	local huge = Layout.calculate(input({
+		sample = { unwrapped_width = 80, wrapped_height = 60, line_height = 60 },
+	}), false)
+	expect(huge.text.height).to_be(47)
+	expect(huge.text.top).to_be(0)
 end)

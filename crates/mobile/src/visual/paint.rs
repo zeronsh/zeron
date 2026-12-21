@@ -1,19 +1,14 @@
-//! Vector paint for visuals: positioned text runs (measured here with the
-//! bundled faces, drawn by the platform with the same bytes) and shapes.
-
 use zeron_text::{OverflowWrap, PrepareOptions, Prepared, Span, WhiteSpace, WidthCache};
 use zeron_visual::{Align, TextSize};
 
 use super::{Rgba, VisualPaint, VisualRun, VisualShape};
 use crate::layout::style::{Family, Typography, Weight, baseline};
 
-/// Text measurement for one visual (its own faces and width cache).
 pub(crate) struct TextCtx<'a> {
     pub typo: &'a mut Typography,
     pub cache: &'a mut WidthCache,
 }
 
-/// One styled stretch of a paragraph.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Face {
     pub size: TextSize,
@@ -42,18 +37,14 @@ fn weight(w: zeron_visual::Weight) -> Weight {
     }
 }
 
-/// A prepared paragraph: wraps at any width without re-measuring.
 pub(crate) struct Para {
     pub p: Prepared,
-    /// Line height and baseline within it.
     pub lh: f32,
     pub base: f32,
     pub colors: Vec<Rgba>,
 }
 
 impl TextCtx<'_> {
-    /// Prepare `parts` as one paragraph; the line height is the largest
-    /// face's.
     pub fn para(&mut self, parts: &[(&str, Face, Rgba)]) -> Para {
         let mut text = String::new();
         let mut spans = Vec::new();
@@ -102,7 +93,6 @@ impl TextCtx<'_> {
         }
     }
 
-    /// One line of plain text.
     pub fn line(&mut self, text: &str, face: Face, color: Rgba) -> Para {
         self.para(&[(text, face, color)])
     }
@@ -113,13 +103,11 @@ impl TextCtx<'_> {
 }
 
 impl Para {
-    /// Its width unwrapped.
     pub fn natural(&self) -> f32 {
         self.p.max_content_width()
     }
 }
 
-/// Accumulates a layer of runs and shapes.
 #[derive(Default)]
 pub(crate) struct Paint {
     pub text: String,
@@ -128,7 +116,6 @@ pub(crate) struct Paint {
     pub shapes: Vec<VisualShape>,
 }
 
-/// Where a paint stood, so what was added since can be moved.
 #[derive(Clone, Copy)]
 pub(crate) struct Mark {
     runs: usize,
@@ -143,7 +130,6 @@ impl Paint {
         }
     }
 
-    /// Move what was added between two marks.
     pub fn shift_between(&mut self, from: Mark, to: Mark, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -219,7 +205,6 @@ impl Paint {
         });
     }
 
-    /// A filled dot (chart points).
     pub fn dot(&mut self, [cx, cy]: [f32; 2], radius: f32, color: Rgba) {
         self.rect(
             cx - radius,
@@ -231,8 +216,6 @@ impl Paint {
         );
     }
 
-    /// Wrap `para` at `width` from (x, y); returns its height. `truncate`
-    /// keeps the first line, ending in an ellipsis when more follows.
     #[allow(clippy::too_many_arguments)]
     pub fn para(
         &mut self,
@@ -251,7 +234,6 @@ impl Paint {
                 self.lines(para, &lines, x, y, width, align);
                 return para.lh;
             }
-            // Room for the ellipsis in the last span's face.
             let last_style = para.p.spans().last().map(|s| s.style);
             let ellipsis_width = last_style.map_or(0.0, |style| {
                 let p = zeron_text::prepare(
@@ -286,7 +268,6 @@ impl Paint {
         lines.len().max(1) as f32 * para.lh
     }
 
-    /// Draw laid-out lines; returns where the last one ended.
     fn lines(
         &mut self,
         para: &Para,
@@ -328,9 +309,6 @@ impl Paint {
         end
     }
 
-    /// One line anchored at `at`: `align` places it horizontally around x,
-    /// `vertical` places its line box below (Start), around (Center) or
-    /// above (End) y. Returns its width.
     #[allow(clippy::too_many_arguments)]
     pub fn label(
         &mut self,
@@ -369,7 +347,6 @@ impl Paint {
         start
     }
 
-    /// A copy for the platform (the layout keeps its own).
     pub fn snapshot(&self) -> VisualPaint {
         VisualPaint {
             text: self.text.clone(),

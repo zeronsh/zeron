@@ -1,47 +1,32 @@
-//! Image textures for scenes and shaders: decoded, mipmapped, and uploaded
-//! once per asset, then shared by every frame and every visual that uses
-//! the same bytes.
-
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
 
 use zeron_visual::TextureData;
 use zeron_visual::image::{Image, Pixels};
 
-/// What the cache may hold on the GPU before it drops the least recently
-/// used.
 const BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
-/// How a texture's 8-bit values are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Space {
-    /// Colors as images store them (sRGB), sampled as linear light.
     Color,
-    /// Values as stored, as Shadertoy samples them (bottom row first).
     Raw,
 }
 
-/// A texture ready to bind.
 #[derive(Clone)]
 pub(crate) struct Loaded {
     pub(crate) view: wgpu::TextureView,
     pub(crate) mips: u32,
 }
 
-/// The bytes' content and how they're read: the same image uploads once,
-/// whichever visual (or re-parse of one) brings it.
 type Key = (u64, usize, Space);
 
 struct Entry {
     key: Key,
     loaded: Result<Loaded, String>,
-    /// GPU bytes (failures count a little, so they're evicted too).
     size: usize,
     used: u64,
 }
 
-/// An `Arc` already hashed, while it lives: hashing once per allocation, not
-/// per frame.
 struct Alias {
     bytes: Weak<[u8]>,
     hash: u64,
@@ -73,8 +58,6 @@ fn content_hash(bytes: &[u8]) -> u64 {
 }
 
 impl Textures {
-    /// `data` on the GPU, decoding and uploading it on first use. Decoding
-    /// runs outside the lock, so a large image doesn't hold up other renders.
     pub(crate) fn get(
         &self,
         device: &wgpu::Device,
@@ -120,7 +103,6 @@ impl Textures {
         let state = &mut *guard;
         state.clock += 1;
         if let Some(entry) = state.entries.iter_mut().find(|e| e.key == key) {
-            // Another render uploaded it meanwhile.
             entry.used = state.clock;
             return entry.loaded.clone();
         }
@@ -146,7 +128,6 @@ impl Textures {
     }
 }
 
-/// An `f32` as IEEE half-precision bits (finite light values only).
 fn half(value: f32) -> u16 {
     let value = if value.is_finite() {
         value.clamp(0.0, 65504.0)
@@ -157,15 +138,12 @@ fn half(value: f32) -> u16 {
     let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let mantissa = bits & 0x7f_ffff;
     if exponent <= 0 {
-        // Too small for a normal half: flush to zero.
         0
     } else {
         ((exponent as u16) << 10) | (mantissa >> 13) as u16
     }
 }
 
-/// Every mip level of `image`, largest first, as the texture's bytes (one
-/// buffer), with the level count and format.
 fn levels(image: &Image) -> (Vec<u8>, u32, wgpu::TextureFormat) {
     let (mut w, mut h) = (image.width as usize, image.height as usize);
     let mut mips = 1;
@@ -197,7 +175,6 @@ fn levels(image: &Image) -> (Vec<u8>, u32, wgpu::TextureFormat) {
     }
 }
 
-/// Half the size, each texel the mean of the 2x2 it covers.
 fn downsample<T: Copy + Into<f32> + FromF32>(
     src: &[T],
     w: usize,
@@ -249,7 +226,6 @@ fn upload(
             image.width, image.height
         ));
     }
-    // Shadertoy samples images bottom row first, as its passes store rows.
     let flipped;
     let image = if space == Space::Raw {
         flipped = flip_rows(image);
@@ -293,7 +269,6 @@ fn upload(
     ))
 }
 
-/// The image upside down.
 fn flip_rows(image: &Image) -> Image {
     fn flip<T: Copy>(pixels: &[T], width: usize) -> Vec<T> {
         pixels
@@ -314,7 +289,6 @@ fn flip_rows(image: &Image) -> Image {
     }
 }
 
-/// A 1x1 texture of one color, for slots with nothing to sample.
 pub(crate) fn solid(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

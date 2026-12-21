@@ -1,9 +1,3 @@
-/** A request body read no further than a cap: what a route that refuses
- * large bodies reads with, so a refused one costs neither side its bytes. */
-
-/** A request's body, if it's at most `max` bytes (none: past it). A declared
- * length past it is refused before a byte is read; a body of no declared
- * length is read until it passes `max`, and no further. */
 export const readCapped = async (request: Request, max: number): Promise<Uint8Array | undefined> => {
   const declared = request.headers.get("content-length");
   if (declared !== null && Number(declared) > max) {

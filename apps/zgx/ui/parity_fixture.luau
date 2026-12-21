@@ -1,11 +1,3 @@
--- The chat page and a side chat's tab side by side, the same width, the
--- same conversation, for tests/chat_parity.test.luau: their transcripts and
--- composers should read the same (the send's runway, the last row's room
--- above the composer, the working row, the top inset, the jump-to-latest
--- pill). Each sits under a 38-point band: the chat page under the window's
--- title bar, the side chat under the panel's tab strip. No engine: a send
--- adds the prompt and a working reply to whichever it went to.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -17,7 +9,6 @@ local lanes = require("@app/screens/chat/lanes")
 local LaneTab = require("@app/screens/chat/lane_tab")
 local sessions = require("@account/sessions")
 
--- The width each stands in, and the band over each.
 local W = 640
 local BAND = 38
 
@@ -59,7 +50,6 @@ local function record(id: string): any
 	return r
 end
 
--- The chat page's session.
 local stub = store :: any
 stub.open = function(id: string?)
 	if id == "chat-1" and not (store.session:peek() and (store.session:peek() :: any).id == "chat-1") then
@@ -67,7 +57,6 @@ stub.open = function(id: string?)
 		store.session:set(record("chat-1"))
 	end
 end
--- The side chat's, as the host watches it beside the open one.
 local stub_lanes = lanes :: any
 stub_lanes.watch = function(slot: string, id: string?)
 	if id then
@@ -77,7 +66,6 @@ stub_lanes.watch = function(slot: string, id: string?)
 	end
 end
 
--- A send: the prompt, and a reply at work under it, where it went.
 local function settled(): any
 	return {
 		after = function(_self: any, ok: ((any) -> ())?)
@@ -89,14 +77,12 @@ local function settled(): any
 end
 stub.send = function(req: any): any
 	local list = if req.session == "chat-1" then store.messages else lanes.view("tab1").messages
-	-- (As the host: the sender's own prompt row kept, by its id.)
 	local now = table.clone(list:peek())
 	local n = #now
 	local here = false
 	for i, m in now do
 		if req.message_id and m.id == req.message_id then
 			here = true
-			-- (The host's copy: delivered.)
 			local delivered = table.clone(m)
 			delivered.waiting = nil
 			now[i] = delivered
@@ -129,7 +115,6 @@ return ui.row {
 	w_full = true,
 	h_full = true,
 	bg = "$zeron.window",
-	-- The chat page: its session, and the window's composer over it.
 	ui.overlay {
 		id = "parity-page",
 		w = W,
@@ -143,7 +128,6 @@ return ui.row {
 		},
 		chat.Composer(),
 	},
-	-- A side chat's tab, under the panel's strip.
 	ui.column {
 		id = "parity-lane",
 		w = W,

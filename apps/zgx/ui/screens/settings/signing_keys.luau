@@ -1,14 +1,4 @@
--- Settings → Account's signing keys: the keys your devices sign the plugins
--- and templates you make with (the engine's `PluginSigningKey`, through
--- src/settings.rs). A card of them, this Mac's first: the device's name, the
--- key's short fingerprint and the day it was added, and Revoke behind a
--- confirm. A revoked key stays, quietly, with the day it went. One added on
--- another device since this one last looked is "New" for the visit that
--- first shows it. None yet: the card says how one is made.
---
---   keys.section()     the section, for the Account page
---   keys.load(visit)   asks for them (`visit`: a visit's first, which lets
---                      the last visit's "New" go)
+-- Settings → Account's signing keys: the keys your devices sign the plugins and templates you make with (the engine's `PluginSigningKey`, through src/settings.rs)
 
 local host = require("@app/screens/settings/host")
 local ds = require("@ds")
@@ -24,20 +14,15 @@ export type Key = {
 	device_name: string?,
 	device_id: string?,
 	this_device: boolean?,
-	-- Seconds.
 	created_at: number?,
 	revoked_at: number?,
 }
 
 M.keys = ui.state("settings_signing_keys", {} :: { Key })
--- "loading" | "ready" | "failed"
 M.status = ui.state("settings_signing_keys_status", "loading")
--- Those to badge "New" this visit, by key.
 M.fresh = ui.state("settings_signing_keys_fresh", {} :: { [string]: boolean })
--- Those already shown as new once, kept across launches.
 local seen = ui.persist("account_seen_signing_keys", {} :: { [string]: boolean })
 
--- This Mac's first, then the live ones newest first, then the revoked.
 local function ordered(list: { Key }): { Key }
 	local out = table.clone(list)
 	local function rank(k: Key): number
@@ -52,7 +37,6 @@ local function ordered(list: { Key }): { Key }
 	return out
 end
 
--- Each load's answer counts only while it's the latest.
 local asked = 0
 function M.load(visit: boolean?)
 	if visit then
@@ -76,7 +60,6 @@ function M.load(visit: boolean?)
 			end
 		end
 		ui.batch(function()
-			-- (Still new from earlier this visit: kept until the next.)
 			for k in M.fresh:peek() do
 				fresh[k] = true
 			end
@@ -91,7 +74,6 @@ function M.load(visit: boolean?)
 	end)
 end
 
--- Revoking: the key asked about, until it's answered or let go.
 local asking = ui.state("settings_signing_key_revoke", "")
 local confirming = ui.state("settings_signing_key_confirm", false)
 local revoking = ui.state("settings_signing_key_revoking", false)
@@ -131,7 +113,6 @@ local function revoke()
 	end)
 end
 
--- A fingerprint's first four groups ("ab12 cd34 ef56 7890").
 local function short(fingerprint: string?): string
 	local groups = {}
 	for g in string.gmatch(fingerprint or "", "%S+") do
@@ -152,7 +133,6 @@ local function row(_k: Key, _i: number, now: State<Key>): Node
 	end
 	return ui.div {
 		w_full = true,
-		-- (Revoked: there, quietly.)
 		opacity = function(): number
 			return if revoked() then 0.55 else 1
 		end,

@@ -1,10 +1,5 @@
-//! Keep transport causes when HTTP errors cross string-based RPC/sync seams.
-
 use std::error::Error;
 
-/// reqwest's Display omits its source chain, including DNS/TLS/socket errors.
-/// Retain that chain and the destination origin, excluding URL credentials,
-/// paths and queries that may contain tokens or other private values.
 pub(crate) fn describe_http_error(error: reqwest::Error) -> String {
     zeron_sync::budget::shared().observe_error(&error);
     let origin = error.url().map(|url| url.origin().ascii_serialization());

@@ -1,12 +1,3 @@
--- Setup's ending. Signed in: the organization is ready, and what was set up
--- in a few lines (the organization and your place in it, who was invited
--- in this run, where its chats live), and the way into it. Without an
--- account: the chats stay on this Mac, and the way into Zeron. Not a
--- numbered step, so no dots. The gallery's All set is the design.
---
--- Not wired yet: the shell doesn't exist in this app, so the way in
--- finishes setup (the window closes; the shell opens here once it exists).
-
 local ds = require("@ds")
 local people_ds = require("@ds/people")
 local Onboarding = ds.Onboarding
@@ -15,7 +6,6 @@ local actions = require("./actions")
 
 export type Props = { on_back: () -> () }
 
--- A row's lead for a fact rather than a thing: the gallery's tick.
 local function tick(): Node
 	return ui.row {
 		w = 32,
@@ -30,8 +20,6 @@ local function tick(): Node
 	}
 end
 
--- "a", "a and b", "a, b and 3 more". (Read where it's drawn: it follows
--- the language.)
 local function who(list: { string }): string
 	if #list == 1 then
 		return list[1]

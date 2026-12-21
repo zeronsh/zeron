@@ -1,11 +1,3 @@
--- The gallery's Code editor page: a file in each of a few languages, and
--- one of 20,000 lines to feel its speed, in the editor; beside it the same
--- file read-only, as the Files pane shows one (edits on the left show on
--- the right as they are typed). ⌘F finds, ⌃G goes to a line, ⌘S saves. The
--- gutter folds the code and, under its +, starts a comment on a line; the
--- Rust and Luau files already have a note and a thread standing in them. A
--- page is { id, title, about, demo }.
-
 local ds = require("@ds")
 local CodeEditor = require("@ds/code_editor")
 local Segmented = require("@ds/segmented")
@@ -209,8 +201,6 @@ local JSON = [[
 }
 ]]
 
--- A Rust file of 20,000 lines: the stress case. Typing at its end, going to
--- its middle and finding across all of it should feel as a short file does.
 local function huge(lines: number): string
 	local body = {
 		"/// Computes item %d's weight, scaled.",
@@ -248,7 +238,6 @@ for _, s in SAMPLES do
 end
 
 local picked = ui.state("code_editor_sample", "luau")
--- Each file's text, kept as it is edited (the big one made on first view).
 local texts: { [string]: State<string> } = {}
 local function text_of(id: string): State<string>
 	if not texts[id] then
@@ -261,7 +250,6 @@ local wrap = ui.state("code_editor_wrap", false)
 local reveal = ui.state("code_editor_reveal", nil :: number?)
 local said = ui.state("code_editor_said", "")
 
--- What stands between each file's lines, and what is being written there.
 type Item = { key: string, line: number, kind: string, comments: { Comment.Comment }?, from: string?, body: string? }
 local ME: people.Who = { id = "mira", name = "Mira" }
 local ADA: people.Who = { id = "ada", name = "Ada" }
@@ -345,7 +333,6 @@ local function block_view(id: string, label: string): CodeEditor.BlockView
 				},
 			}
 		elseif b.kind == "thread" then
-			-- (A state's tables are frozen; a card keeps its props.)
 			local comments: { Comment.Comment } = {}
 			for _, comment in b.comments do
 				table.insert(comments, table.clone(comment))
@@ -388,7 +375,6 @@ local function options(): { Segmented.Option }
 	return out
 end
 
--- A titled pane: what it shows above it.
 local function pane(title: string, detail: Child, body: Node): Node
 	return ui.column {
 		grow = 1,

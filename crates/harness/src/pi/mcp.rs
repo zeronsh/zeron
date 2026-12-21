@@ -1,49 +1,64 @@
-//! Load the existing Zeron delegation tools into this Pi process only.
+use std::io::Write as _;
+use std::path::Path;
+
 use crate::{HarnessError, process::Command, scratch::ScratchDir};
 
-/// The bridge extension reads its server from this variable.
-const CONFIG_ENV: &str = "ZERON_PI_MCP";
+const CONFIG_FILE_SENTINEL: &str = "const CONFIG_FILE = null;";
 
-pub(super) fn configure(
-    cmd: &mut Command,
-    config: &zeron_proto::McpServer,
-) -> Result<ScratchDir, HarnessError> {
-    let scratch = ScratchDir::new("pi-mcp")?;
-    let extension = scratch.path().join("zeron-mcp.mjs");
-    std::fs::write(&extension, include_str!("mcp.mjs"))?;
-    cmd.arg("--extension").arg(extension).env(
-        CONFIG_ENV,
-        serde_json::to_string(config).expect("serializable MCP config"),
-    );
-    Ok(scratch)
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
 }
 
-/// [`configure`] for Zeron's own server plus the plugins' native servers
-/// ([`zeron_proto::RunRequest::extra_mcp`]). The bridge drives one server
-/// per extension, so each extra gets its own copy reading its own variable
-/// (`ZERON_PI_MCP_1`, …). `None` when there is no server at all.
+fn write_attachment(
+    scratch: &ScratchDir,
+    index: usize,
+    config: &zeron_proto::McpServer,
+) -> Result<std::path::PathBuf, HarnessError> {
+    let suffix = if index == 0 {
+        String::new()
+    } else {
+        format!("-{index}")
+    };
+    let config_path = scratch.path().join(format!("zeron-mcp{suffix}.json"));
+    let config_json = serde_json::to_vec(config).expect("serializable MCP config");
+    write_private_file(&config_path, &config_json)?;
+
+    let config_path_literal = serde_json::to_string(&config_path.to_string_lossy())
+        .expect("serializable config path");
+    let template = include_str!("mcp.mjs");
+    debug_assert!(template.contains(CONFIG_FILE_SENTINEL));
+    let source = template.replacen(
+        CONFIG_FILE_SENTINEL,
+        &format!("const CONFIG_FILE = {config_path_literal};"),
+        1,
+    );
+    let extension = scratch.path().join(format!("zeron-mcp{suffix}.mjs"));
+    write_private_file(&extension, source.as_bytes())?;
+    Ok(extension)
+}
+
 pub(super) fn configure_all(
     cmd: &mut Command,
     mcp: Option<&zeron_proto::McpServer>,
     extras: &[zeron_proto::McpServer],
 ) -> Result<Option<ScratchDir>, HarnessError> {
-    let mut servers = mcp.into_iter().chain(extras);
-    let Some(first) = servers.next() else {
+    let mut servers = mcp.into_iter().chain(extras).peekable();
+    if servers.peek().is_none() {
         return Ok(None);
-    };
-    let scratch = configure(cmd, first)?;
-    for (index, config) in servers.enumerate().map(|(i, c)| (i + 1, c)) {
-        let var = format!("{CONFIG_ENV}_{index}");
-        let source = include_str!("mcp.mjs").replace(
-            &format!("process.env.{CONFIG_ENV}"),
-            &format!("process.env.{var}"),
-        );
-        let extension = scratch.path().join(format!("zeron-mcp-{index}.mjs"));
-        std::fs::write(&extension, source)?;
-        cmd.arg("--extension").arg(extension).env(
-            var,
-            serde_json::to_string(config).expect("serializable MCP config"),
-        );
+    }
+    let scratch = ScratchDir::new("pi-mcp")?;
+    for (index, config) in servers.enumerate() {
+        let extension = write_attachment(&scratch, index, config)?;
+        cmd.arg("--extension").arg(extension);
     }
     Ok(Some(scratch))
 }
@@ -51,24 +66,35 @@ pub(super) fn configure_all(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
-    fn configure_all_loads_one_bridge_per_plugin_server() {
+    fn configure_all_loads_one_private_file_backed_bridge_per_server_without_env_leaks() {
         assert!(
-            include_str!("mcp.mjs").contains("process.env.ZERON_PI_MCP)"),
-            "the bridge reads its config from ZERON_PI_MCP"
+            include_str!("mcp.mjs").contains(CONFIG_FILE_SENTINEL),
+            "the bridge defines the private CONFIG_FILE sentinel"
+        );
+        assert!(
+            !include_str!("mcp.mjs").contains("ZERON_PI_MCP"),
+            "the bridge must never read credentials from Pi's shared process.env"
         );
         let zeron = zeron_proto::McpServer {
             name: "zeron".into(),
             command: "/opt/zeron/zeron".into(),
-            args: vec!["mcp".into()],
-            env: Default::default(),
+            args: vec!["mcp-proxy".into()],
+            env: [("ZERON_MCP_TOKEN".into(), "tok-zeron-secret".into())]
+                .into_iter()
+                .collect(),
+            http: None,
         };
         let extra = zeron_proto::McpServer {
-            name: "plugin-focus".into(),
-            command: "/data/plugins/.loaded/focus/0123/bin/server".into(),
-            args: vec![],
-            env: Default::default(),
+            name: "linear".into(),
+            command: "/opt/zeron/zeron".into(),
+            args: vec!["mcp-proxy".into()],
+            env: [("ZERON_MCP_TOKEN".into(), "tok-linear-secret".into())]
+                .into_iter()
+                .collect(),
+            http: None,
         };
         let mut cmd = Command::new("pi");
         let scratch = configure_all(&mut cmd, Some(&zeron), std::slice::from_ref(&extra))
@@ -80,23 +106,36 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args.iter().filter(|a| *a == "--extension").count(), 2);
-        let envs: std::collections::HashMap<String, String> = cmd
-            .as_std()
-            .get_envs()
-            .filter_map(|(k, v)| {
-                Some((
-                    k.to_string_lossy().into_owned(),
-                    v?.to_string_lossy().into_owned(),
-                ))
-            })
-            .collect();
-        let first: zeron_proto::McpServer = serde_json::from_str(&envs["ZERON_PI_MCP"]).unwrap();
+
+        for (k, v) in cmd.as_std().get_envs() {
+            let key = k.to_string_lossy();
+            let val = v.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            assert!(!key.contains("ZERON_PI_MCP"), "unexpected env var {key}");
+            assert!(!val.contains("tok-zeron-secret"), "token leaked into env {key}");
+            assert!(!val.contains("tok-linear-secret"), "token leaked into env {key}");
+        }
+
+        let cfg0_path = scratch.path().join("zeron-mcp.json");
+        let cfg1_path = scratch.path().join("zeron-mcp-1.json");
+        assert_eq!(std::fs::metadata(&cfg0_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&cfg1_path).unwrap().permissions().mode() & 0o777, 0o600);
+        let first: zeron_proto::McpServer =
+            serde_json::from_slice(&std::fs::read(&cfg0_path).unwrap()).unwrap();
         assert_eq!(first, zeron);
-        let second: zeron_proto::McpServer = serde_json::from_str(&envs["ZERON_PI_MCP_1"]).unwrap();
+        let second: zeron_proto::McpServer =
+            serde_json::from_slice(&std::fs::read(&cfg1_path).unwrap()).unwrap();
         assert_eq!(second, extra);
-        let copy = std::fs::read_to_string(scratch.path().join("zeron-mcp-1.mjs")).unwrap();
-        assert!(copy.contains("process.env.ZERON_PI_MCP_1)"));
-        assert!(!copy.contains("process.env.ZERON_PI_MCP)"));
+
+        let ext0 = std::fs::read_to_string(scratch.path().join("zeron-mcp.mjs")).unwrap();
+        let ext1 = std::fs::read_to_string(scratch.path().join("zeron-mcp-1.mjs")).unwrap();
+        assert!(ext0.contains("zeron-mcp.json"));
+        assert!(!ext0.contains("zeron-mcp-1.json"));
+        assert!(!ext0.contains("tok-zeron-secret"));
+        assert!(!ext0.contains("tok-linear-secret"));
+        assert!(ext1.contains("zeron-mcp-1.json"));
+        assert!(!ext1.contains("zeron-mcp.json"));
+        assert!(!ext1.contains("tok-zeron-secret"));
+        assert!(!ext1.contains("tok-linear-secret"));
 
         let mut bare = Command::new("pi");
         assert!(configure_all(&mut bare, None, &[]).unwrap().is_none());

@@ -1,7 +1,6 @@
 import PhotosUI
 import UIKit
 
-/// An image staged in the composer before sending.
 struct StagedImage: Identifiable, Equatable {
     let id: String
     let name: String
@@ -9,35 +8,20 @@ struct StagedImage: Identifiable, Equatable {
     let thumbnail: UIImage
 }
 
-/// How a message sent during a running turn is delivered.
 enum DeliveryMode: String {
-    /// Waits in the shared queue for the turn to end (default).
     case queue
-    /// Injected mid-turn when the harness supports it.
     case steer
-    /// Stops the turn, then sends.
     case interrupt
 }
 
-/// A context chip in the composer toolbar (model, effort, branch…).
 struct ComposerChip: Equatable {
     let id: String
     let title: String
     let symbol: String?
     var tint: UIColor? = nil
-    /// Brand mark / custom glyph (takes precedence over `symbol`).
     var icon: UIImage? = nil
 }
 
-/// The composer. One glass surface with two states that morph into each
-/// other (the same views re-anchor inside a spring animation):
-///
-/// - resting: a single-line capsule — [+]  Message…  [↑]
-/// - active (focused, or holding a draft/photos): a card — photos, full-width
-///   text, and a toolbar row inside the glass: [+] [model] [effort] [branch] … [Send]
-///
-/// The action button is one control that becomes Send, Queue/Steer (a labelled
-/// pill while an agent works) or Stop.
 final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate {
     enum Action: Equatable {
         case send
@@ -45,15 +29,9 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         case stop
     }
 
-    // Callbacks
-    /// What happened to a send, so the composer knows whether to clear.
     enum SendResult {
-        /// Taken: the composer clears.
         case sent
-        /// Not taken (e.g. couldn't start the session): text and images stay.
         case kept
-        /// Taken, and the handler already put the composer's next contents in
-        /// place (committing a queued edit restores the stashed draft).
         case replaced
     }
 
@@ -63,18 +41,14 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     var onChipTap: ((String, UIView) -> Void)?
     var onHeightChange: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
-    /// `@` file search (nil disables mentions).
     var mentionSearch: ((String) async -> [FileMatch])?
 
-    // State
     var running = false { didSet { if running != oldValue { refreshAction(animated: true) } } }
     var canSteer = false { didSet { refreshAction(animated: false) } }
     var preferredDelivery: DeliveryMode = .queue { didSet { refreshAction(animated: false) } }
     var placeholder = "Message" { didSet { placeholderLabel.text = placeholder } }
     var chips: [ComposerChip] = [] { didSet { if chips != oldValue { rebuildChips() } } }
-    /// Chips with a menu open it on tap (native, glassy, lazily loaded).
     var chipMenus: [String: () -> UIMenu?] = [:] { didSet { applyChipMenus() } }
-    /// Stay in the card state even when idle (new-session canvas).
     var chipsAlwaysVisible = false { didSet { updateMode(animated: false) } }
     var images: [StagedImage] = [] { didSet { rebuildThumbs(); refreshAction(animated: true); updateMode(animated: true) } }
 
@@ -111,13 +85,11 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
 
     private let font = Fonts.ui(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
     private var maxLines: Int {
-        // Resting capsule previews at most two lines of a draft.
         if !isCard { return 2 }
         return traitCollection.verticalSizeClass == .compact ? 3 : 8
     }
     private static let control: CGFloat = 34
     private static let compactHeight: CGFloat = 50
-    /// The bar's height at rest: one line, no attachments.
     static var restHeight: CGFloat { compactHeight }
 
     override init(frame: CGRect) {
@@ -131,7 +103,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         glass.translatesAutoresizingMaskIntoConstraints = false
         addSubview(glass)
         let content = glass.contentView
-        // Tapping anywhere on the surface focuses the input.
         let tap = UITapGestureRecognizer(target: self, action: #selector(focusFromTap))
         tap.cancelsTouchesInView = false
         tap.delegate = self
@@ -155,7 +126,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         attachButton.accessibilityLabel = "Attach"
         attachButton.accessibilityIdentifier = "composer-attach"
         attachButton.translatesAutoresizingMaskIntoConstraints = false
-        // Built on open so "Paste Image" reflects the pasteboard right now.
         attachButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
             done(self?.attachMenu?().children ?? [])
         }])
@@ -184,8 +154,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
 
         toolbar.translatesAutoresizingMaskIntoConstraints = false
         toolbar.clipsToBounds = true
-        // Beneath the controls: the row spans the card, and above them it
-        // would swallow taps on "+" (the action button is added later).
         content.insertSubview(toolbar, at: 0)
         chipScroll.showsHorizontalScrollIndicator = false
         chipScroll.translatesAutoresizingMaskIntoConstraints = false
@@ -249,7 +217,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
             chipStrip.trailingAnchor.constraint(equalTo: chipScroll.contentLayoutGuide.trailingAnchor),
             chipStrip.heightAnchor.constraint(equalTo: chipScroll.frameLayoutGuide.heightAnchor),
         ])
-        // Resting capsule: controls at the capsule's ends, text between them.
         compactConstraints = [
             attachButton.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 8),
             attachButton.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
@@ -258,7 +225,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
             textView.leadingAnchor.constraint(equalTo: attachButton.trailingAnchor, constant: 10),
             textView.trailingAnchor.constraint(equalTo: actionButton.leadingAnchor, constant: -8),
         ]
-        // Card: full-width text, controls in the toolbar row.
         cardConstraints = [
             attachButton.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 10),
             attachButton.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
@@ -275,8 +241,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         refreshAction(animated: false)
     }
 
-    /// Taps on controls (attach, chips, send) are theirs: focusing would
-    /// morph the capsule under the finger and cancel the control's menu.
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         var v = touch.view
         while let view = v, view !== glass {
@@ -290,8 +254,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         if !textView.isFirstResponder { textView.becomeFirstResponder() }
     }
 
-    /// Suggestions float above the bar, outside its bounds — so they live in
-    /// the screen's root view (ancestors would otherwise swallow their taps).
     override func didMoveToWindow() {
         super.didMoveToWindow()
         guard let root = findViewController()?.view, suggestions.superview !== root else { return }
@@ -303,10 +265,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         ])
     }
 
-    // MARK: Resting ↔ card
-
-    /// The card is for composing: focused, holding photos, or pinned open
-    /// (new-session canvas). An unfocused draft rests as the capsule.
     private var wantsCard: Bool {
         chipsAlwaysVisible || textView.isFirstResponder || !images.isEmpty
     }
@@ -334,8 +292,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         guard animated, window != nil, !UIAccessibility.isReduceMotionEnabled else { return change() }
         UIView.animate(withDuration: 0.42, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState], animations: change)
     }
-
-    // MARK: Mentions
 
     private func updateMentionQuery() {
         guard mentionSearch != nil else { return }
@@ -380,7 +336,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         textChanged()
     }
 
-    /// Accent the live `@tokens`; everything else is plain body text.
     private func styleMentions() {
         guard !mentions.tokens.isEmpty, textView.markedTextRange == nil else { return }
         let selected = textView.selectedRange
@@ -400,8 +355,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         textView.selectedRange = selected
         textView.typingAttributes = base
     }
-
-    // MARK: Focus & chips
 
     @discardableResult
     override func becomeFirstResponder() -> Bool { textView.becomeFirstResponder() }
@@ -432,16 +385,12 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
                 config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold))
             }
             config.imagePadding = chip.id == "pr" ? 5 : 6
-            // Tinted chips (the PR badge) use the desktop's tone wash: fill
-            // @ 0.08, ink @ 0.85.
             config.baseForegroundColor = chip.tint.map { $0.withAlphaComponent(0.85) } ?? Palette.text
             config.baseBackgroundColor = chip.tint.map { $0.withAlphaComponent(0.1) } ?? Palette.controlFill
             config.cornerStyle = .capsule
             config.contentInsets = NSDirectionalEdgeInsets(top: 7, leading: 11, bottom: 7, trailing: 11)
             config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attrs in
                 var a = attrs
-                // PR numbers stay mono like the list's PR badges; the checkout
-                // chip (branch / New worktree) reads as ordinary UI text.
                 let mono = chip.id == "pr"
                 a.font = Fonts.ui(mono ? .monoMedium : .sansMedium, mono ? 12.5 : 13.5)
                 return a
@@ -468,8 +417,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
             b.showsMenuAsPrimaryAction = b.menu != nil
         }
     }
-
-    // MARK: Attachments
 
     func addImages(_ new: [StagedImage]) {
         images.append(contentsOf: new.prefix(max(0, 8 - images.count)))
@@ -518,8 +465,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         onHeightChange?()
     }
 
-    // MARK: Text
-
     func textViewDidChange(_ textView: UITextView) {
         textChanged()
         styleMentions()
@@ -531,8 +476,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     }
 
     private func recomputeTextHeight() {
-        // At rest a draft is a preview: whole lines ending in "…", never a
-        // scrolled view whose next line bleeds into the bottom inset.
         let preview = !isCard
         let lines = preview ? maxLines : 0
         let breakMode: NSLineBreakMode = preview ? .byTruncatingTail : .byWordWrapping
@@ -571,8 +514,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         }
     }
 
-    // MARK: Action button
-
     private var hasContent: Bool {
         !textView.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty
     }
@@ -591,8 +532,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
             config.baseForegroundColor = enabled ? .white : Palette.tertiary
             config.contentInsets = .zero
         case .queue:
-            // Same look as Send (the long-press menu still offers steer /
-            // stop-and-send); only the accessibility label says "Queue".
             symbol = "arrow.up"
             config.baseBackgroundColor = Palette.accent
             config.baseForegroundColor = .white
@@ -622,7 +561,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         case .queue: actionButton.accessibilityLabel = steering ? "Steer" : "Queue message"
         case .stop: actionButton.accessibilityLabel = "Stop response"
         }
-        // Long-press offers the other delivery modes mid-turn.
         if action == .queue {
             var items: [UIMenuElement] = [
                 UIAction(title: "Queue for next turn", image: UIImage(systemName: "text.line.last.and.arrowtriangle.forward")) { [weak self] _ in self?.send(.queue) },
@@ -658,7 +596,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         let result = onSend?(body, staged, mode) ?? .sent
         guard result != .kept else { return }
         setSuggestionsVisible(false)
-        // `.replaced` put a draft back: its @file mentions must still resolve.
         guard result == .sent else { return }
         mentions.reset()
         textView.text = ""
@@ -666,7 +603,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         textChanged()
     }
 
-    // External keyboards: ⌘↩ sends.
     override var keyCommands: [UIKeyCommand]? {
         [UIKeyCommand(title: "Send", action: #selector(commandReturn), input: "\r", modifierFlags: .command)]
     }

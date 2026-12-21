@@ -1,4 +1,3 @@
-//! Pure geometry rules run in Luau, where the production calculation lives.
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
 #[test]
@@ -10,7 +9,7 @@ fn composer_geometry_rules_have_boundary_header_and_purity_coverage() {
         }
     })
     .expect("geometry tests load");
-    assert_eq!(report.outcomes.len(), 10, "all geometry cases must run");
+    assert_eq!(report.outcomes.len(), 11, "all geometry cases must run");
     assert_eq!(report.failed(), 0, "{report:?}");
 }
 

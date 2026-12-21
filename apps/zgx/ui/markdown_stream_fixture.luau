@@ -1,13 +1,6 @@
--- A reply streaming in, parsed as the transcript parses it (ds/markdown_find
--- with the reply's key), with nothing drawn: what tests/markdown_streaming
--- checks against the whole text's parse, and tests/streaming_cost.rs times
--- a chunk at a time. Each check leaves "ok" or what went wrong in
--- `check.result`.
-
 local Source = require("@ds/math_source")
 local MarkdownFind = require("@ds/markdown_find")
 
--- The same numbers on every run (a seed's own sequence, not the clock's).
 local function random(seed: number): (number) -> number
 	local state = seed
 	return function(n: number): number
@@ -27,7 +20,6 @@ local PIECES = {
 	"Word", "Zed", "é", "\t", "{", "}", "3",
 }
 
--- A random text of markdown's pieces.
 local function doc(rand: (number) -> number): string
 	local out = {}
 	for _ = 1, rand(70) + 5 do
@@ -36,12 +28,10 @@ local function doc(rand: (number) -> number): string
 	return table.concat(out)
 end
 
--- Where to cut `text` into chunks of 1 to `most` bytes.
 local function cuts(rand: (number) -> number, text: string, most: number): { number }
 	local at, out = 0, {}
 	while at < #text do
 		at = math.min(#text, at + rand(most))
-		-- (On a character's end: the host's text is whole characters.)
 		while at < #text and bit32.band(string.byte(text, at + 1), 0xC0) == 0x80 do
 			at += 1
 		end
@@ -71,10 +61,8 @@ local function alike(a: any, b: any): boolean
 end
 
 local result = ui.shared("check.result", "")
--- The seeds a check runs (a few at a time: a command has a time budget).
 local seeds = ui.shared("check.seeds", { 1, 50 })
 
--- The math read as a text grows against the math read whole.
 local function check_math(): string
 	local range = seeds:peek()
 	for seed = range[1], range[2] do
@@ -93,7 +81,6 @@ local function check_math(): string
 	return "ok"
 end
 
--- A block, written out (what a failed check shows).
 local function show(v: any): string
 	if type(v) ~= "table" then
 		return tostring(v)
@@ -106,16 +93,8 @@ local function show(v: any): string
 	return "{" .. table.concat(parts, ",") .. "}"
 end
 
--- How many texts ui.markdown's own parse as it grows (the whole text under
--- one key, as the transcript parsed before) left otherwise than the whole
--- text parsed afresh: not this parse's to match, so the rest of such a text
--- isn't checked.
 local own = ui.shared("check.own", 0)
 
--- The blocks parsed as a text grows against the text parsed whole (under a
--- key of its own each time, so its end shows as a streaming text's does,
--- open markers closed), and the math read as it grows against the math
--- read whole on the way.
 local function check_parse(): string
 	local fresh = 0
 	local range = seeds:peek()
@@ -148,8 +127,6 @@ local function check_parse(): string
 	return "ok"
 end
 
--- A long reply's settled blocks stay the same tables as more arrives: all
--- but the last at 1,200 bytes are still there, as they were, at the end.
 local function check_kept(): string
 	local text = string.rep("A paragraph about $5 and $x^2$, with `code`.\n\n$$\nx\n$$\n\n| a | b |\n|---|---|\n| $c$ | d |\n\n", 40)
 	local first: { MarkdownBlock } = {}
@@ -175,8 +152,6 @@ ui.command { id = "check_math", title = "Check the math read as it grows", run =
 ui.command { id = "check_parse", title = "Check the parse as it grows", run = function() result:set(check_parse()) end }
 ui.command { id = "check_kept", title = "Check settled blocks are kept", run = function() result:set(check_kept()) end }
 
--- The reply so far (`bench.text`, the host's to set), parsed as the
--- transcript parses it.
 local text = ui.shared("bench.text", "")
 ui.command {
 	id = "parse",

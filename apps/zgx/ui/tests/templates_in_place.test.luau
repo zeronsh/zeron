@@ -1,10 +1,3 @@
--- Settings → Templates follows the templates in place, as Plugins does: one
--- made, one in use, one breaking or out of date leave every row (and its
--- own) the same node; the tabs split what's installed from what's yours;
--- Use, New template and the ⋯ menu's Show folder, Duplicate and Delete ask
--- the host; Zeron's own can't be deleted. On the page in
--- ui/templates_fixture.luau.
-
 local function row(app: any, id: string): string?
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(`#template-{id} `, 1, true) then
@@ -25,8 +18,6 @@ local function open(): any
 	return app
 end
 
--- Opens a row's ⋯ menu and picks `item` (a menu takes no pick in its first
--- moments: time passes, not only frames).
 local function pick(app: any, name: string, item: string)
 	app:click(`role:button "More for {name}"`)
 	expect(app:wait(`role:menuitem "{item}"`, { timeout_ms = 15000 })).to_be(true)
@@ -124,7 +115,6 @@ test("the palette lists every template, the one in use checked, and picking one 
 	app:frames(30)
 	expect(app:has('role:option "Use template: Zeron"')).to_be(true)
 	expect(app:has('role:option "Use template: Airy"')).to_be(true)
-	-- A template's name finds it too.
 	app:key("cmd+a")
 	app:type('role:textbox "Search"', "Airy")
 	app:frames(30)
@@ -138,7 +128,6 @@ end)
 test("In use follows the name; Use's room holds, so a row's end holds still", function()
 	local app = open()
 	app:frames(20)
-	-- A node's x and width in a row, by what its line says.
 	local function box(id: string, what: string): (number, number)
 		for line in app:tree(`#template-{id}`):gmatch("[^\n]+") do
 			if line:find(what, 1, true) then
@@ -148,16 +137,13 @@ test("In use follows the name; Use's room holds, so a row's end holds still", fu
 		end
 		error(`no {what} in {id}'s row`)
 	end
-	-- "In use" sits just past the name, well left of the row's controls.
 	local name_x, name_w = box("zeron", 'text "Zeron"')
 	local in_x = box("zeron", 'text "In use"')
 	expect(in_x > name_x + name_w - 1).to_be(true)
 	expect(in_x < name_x + name_w + 40).to_be(true)
 	expect(app:tree("#template-airy"):find('text "In use"', 1, true) ~= nil).to_be(false)
-	-- The ⋯ in one place on every row.
 	local more_x = box("zeron", 'button "More for Zeron"')
 	expect(more_x).to_be((box("airy", 'button "More for Airy"')))
-	-- Using Airy moves the badge; the ends stay put.
 	app:click('#template-airy >> role:button "Use"')
 	app:frames(20)
 	expect(app:tree("#template-airy"):find('text "In use"', 1, true) ~= nil).to_be(true)
@@ -171,15 +157,12 @@ test("someone else's template says who signed it, and isn't yours", function()
 	app:frames(20)
 	local tree = app:tree()
 	expect(tree).to_contain("by @ada")
-	-- One Zeron can't vouch for: where it came from, and Unverified by its
-	-- version; never on a verified author's, yours or Zeron's own.
 	expect(tree).to_contain("From github.com/eve/mystery")
 	expect(app:has('#template-mystery >> "Unverified"')).to_be(true)
 	for _, id in { "ledger", "mine-again", "zeron", "airy" } do
 		expect(`{id} {tostring(app:has(`#template-{id} >> "Unverified"`))}`).to_be(`{id} false`)
 	end
 	expect(row(app, "ledger") ~= nil).to_be(true)
-	-- One you signed yourself, brought from another device, is yours.
 	app:click('role:tab "Yours"')
 	app:frames(20)
 	expect(row(app, "mine-again") ~= nil).to_be(true)
@@ -214,7 +197,6 @@ test("no New template for now; yours can be exported, Zeron's can't", function()
 	expect(app:wait('role:menuitem "Export…"', { timeout_ms = 15000 })).to_be(true)
 end)
 
--- Install's dialog, open.
 local function install_dialog(app: any)
 	app:click('role:button "Install"')
 	app:frames(20)
@@ -222,12 +204,10 @@ end
 
 test("Install takes a link or a file, as Plugins' does", function()
 	local app = open()
-	-- Checked where they came from as the page opens.
 	expect(calls(app)).to_contain("check")
 	install_dialog(app)
 	expect(app:tree()).to_contain("Install a template")
 	expect(app:has('role:button "Choose File"')).to_be(true)
-	-- Nothing typed: nothing asked, the dialog stays.
 	app:click('role:dialog >> role:button "Install"')
 	app:frames(10)
 	expect(calls(app)).never.to_contain("import:")
@@ -236,11 +216,9 @@ test("Install takes a link or a file, as Plugins' does", function()
 	app:click('role:dialog >> role:button "Install"')
 	app:frames(10)
 	expect(calls(app)).to_contain("import:ada/dusk")
-	-- On its way: the dialog stays, its Install working.
 	expect(app:state("templates_installing")).to_be(true)
 	expect(app:state("templates_install_busy")).to_be(true)
 	expect(app:has("#templates-choose-file")).to_be(true)
-	-- Yours: in, said so, the dialog gone.
 	app:command("installed_yours")
 	app:frames(20)
 	expect(app:state("templates_installing")).to_be(false)
@@ -264,7 +242,6 @@ test("someone else's from a link waits for Review; a failure keeps the dialog to
 	app:frames(10)
 	app:command("install_failed")
 	app:frames(20)
-	-- (Why, in a toast; the dialog kept, to try again.)
 	expect(app:state("templates_installing")).to_be(true)
 	expect(app:state("templates_install_busy")).to_be(false)
 	expect(app:has('role:dialog >> role:button "Install"')).to_be(true)

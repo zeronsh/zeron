@@ -16,12 +16,6 @@ import uniffi.zeron_core.VoiceMediaOperation
 import uniffi.zeron_core.VoiceMediaRequest
 import java.lang.ref.WeakReference
 
-/**
- * A single-generation platform bridge (iOS `NativeVoiceMedia`). The Rust call
- * owns this callback object; its back-reference is weak so releasing the call
- * always closes native audio. Requests arrive on core threads and run on the
- * main thread; each completes exactly once through [VoiceCall.completeMedia].
- */
 internal class VoiceMedia(
     context: Context,
     controller: VoiceController,
@@ -104,17 +98,14 @@ internal class VoiceMedia(
 
     private fun complete(id: ULong, failure: VoiceMediaFailure?, sdp: String? = null, microphone: Int = 0, speaker: Int = 0) {
         val call = call?.get() ?: return
-        // A late completion after the call was released simply misses.
         runCatching { call.completeMedia(id, failure, sdp, microphone.toUShort(), speaker.toUShort()) }
     }
 
-    /** UI mute never waits for the Rust control queue or the relay. */
     fun muteLocally(muted: Boolean) {
         if (closed || !activated) return
         runCatching { peer.setMuted(muted) }
     }
 
-    /** Proximity sensor state: the earpiece while the phone is at the ear. */
     fun setNearEar(near: Boolean) {
         if (!closed) peer.setNearEar(near)
     }

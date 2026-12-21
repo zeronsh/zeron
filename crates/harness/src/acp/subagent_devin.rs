@@ -1,19 +1,9 @@
-//! Devin subagent visualization over its ACP extension.
-//!
-//! Advertising `clientCapabilities._meta["cognition.ai/subagentSupport"]`
-//! unlocks three tags on ordinary `session/update` frames (verified against
-//! Devin CLI 3000.6.14): the parent's `run_subagent` tool call is followed by
-//! `subagent_started`; child traffic carries `subagent_context.parentAgentId`;
-//! and `subagent_completed` settles it. The stable child agent id is correlated
-//! back to the parent's spawn tool-call id so nested traffic never leaks into
-//! the parent transcript.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 use zeron_proto::{AgentEvent, DoneStatus};
 
-use super::normalize::map_update;
+use super::normalize::map_update_with_kinds;
 
 #[derive(Debug)]
 struct PendingSpawn {
@@ -24,14 +14,10 @@ struct PendingSpawn {
 #[derive(Default)]
 pub(crate) struct DevinTracker {
     pending: VecDeque<PendingSpawn>,
-    /// Devin child agent id -> the parent's run_subagent tool-call id.
     bound: HashMap<String, String>,
-    /// Child ids that emitted assistant text; completion summaries are
-    /// fallback text only and must not duplicate a streamed final answer.
     saw_text: HashSet<String>,
-    /// Completion can race the final child frames; never reopen a settled
-    /// transcript under the child id after its parent binding is gone.
     settled: HashSet<String>,
+    tool_kinds: HashMap<String, String>,
 }
 
 impl DevinTracker {
@@ -49,13 +35,8 @@ impl DevinTracker {
             let parent = index
                 .and_then(|i| self.pending.remove(i))
                 .map(|p| p.tool_call_id)
-                // A missing replayed spawn degrades to a stable synthetic
-                // owner. No chip of the chat carries that id, so the engine
-                // keeps the child's traffic in the run journal only.
                 .unwrap_or_else(|| agent_id.to_owned());
             self.bound.insert(agent_id.to_owned(), parent);
-            // This lifecycle update's toolCallId is the child agent id, not a
-            // real parent-chat tool call, so it must not render by itself.
             return Vec::new();
         }
 
@@ -106,7 +87,7 @@ impl DevinTracker {
         let child_id = meta(update, "cognition.ai/subagent_context")
             .and_then(|ctx| nonempty(ctx, "parentAgentId"));
         let Some(child_id) = child_id else {
-            return map_update(update);
+            return map_update_with_kinds(update, &mut self.tool_kinds);
         };
         if self.settled.contains(child_id) {
             return Vec::new();
@@ -116,7 +97,7 @@ impl DevinTracker {
             .get(child_id)
             .cloned()
             .unwrap_or_else(|| child_id.to_owned());
-        let events = map_update(update);
+        let events = map_update_with_kinds(update, &mut self.tool_kinds);
         if events
             .iter()
             .any(|event| matches!(event, AgentEvent::TextDelta { .. }))
@@ -129,8 +110,6 @@ impl DevinTracker {
             .collect()
     }
 
-    /// Settle children when their owning ACP process/run goes away before a
-    /// lifecycle completion arrives (interrupt, crash, or consumer close).
     pub(crate) fn finish_open(&mut self, status: DoneStatus) -> Vec<AgentEvent> {
         let open: Vec<(String, String)> = self
             .bound

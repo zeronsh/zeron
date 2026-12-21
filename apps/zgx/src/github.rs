@@ -1,35 +1,3 @@
-//! GitHub for Cloud agents, for the scripts: the account's GitHub
-//! connection (held by the engine's vault) and GitHub's device flow to make
-//! one, as the shipping app's Settings → Cloud runs them (crates/ui/src/
-//! settings/cloud.rs). Cloud agents work on machines of their own; GitHub
-//! is how they clone and push, so a connection counts once it's allowed on
-//! the account's Cloud. Cloud is part of every signed-in account: one not
-//! set up yet is set up here (`CloudEnable`, which starts no machine), as
-//! the shipping app does.
-//!
-//! What scripts see, `github`:
-//!   { phase = "checking" | "unavailable" | "idle" | "starting" | "waiting"
-//!            | "failed" | "connected",
-//!     code?, account?, repos = { "owner/name" }, failure?,
-//!     accounts = { { slot, login, avatar?, status = "connected"
-//!                    | "needs_reconnect" } },
-//!     already? }
-//! (`failure` is what went wrong, said for the screen: a code that expired,
-//! turned down, or GitHub out of reach. `accounts`: every login connected for
-//! Cloud, empty from an engine or vault from before several logins, which
-//! leaves `account` to name the one there is. `already`: the login just
-//! approved was connected before, so nothing was added.)
-//! and call:
-//!   github.load (an action)       where the account stands
-//!   github.connect (an action)    asks GitHub for a code, then waits for it
-//!                                 to be approved there
-//!   github.cancel (an action)     stops waiting
-//!   github.open (an action)       GitHub's page for entering the code
-//!   github.choose (an action)     GitHub's page for the repositories Cloud
-//!                                 can open
-//!   github.disconnect (an action) GitHub no longer used by Cloud
-//!   github.forget ({ slot })      one login disconnected, the others kept
-
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -53,7 +21,6 @@ enum Phase {
     Connected,
 }
 
-/// A GitHub login connected for Cloud.
 #[derive(Clone, Debug, PartialEq)]
 struct Account {
     slot: String,
@@ -63,7 +30,6 @@ struct Account {
     devices: Vec<String>,
 }
 
-/// The logins from `GithubAccounts`.
 fn accounts_from(answer: &Json) -> Vec<Account> {
     answer["accounts"]
         .as_array()
@@ -84,8 +50,6 @@ fn accounts_from(answer: &Json) -> Vec<Account> {
         .collect()
 }
 
-/// Whether GitHub works for Cloud: some login does. Without a list (an engine
-/// or vault from before several logins), the one connection the status names.
 fn usable(accounts: &[Account], connection: Option<&Json>, cloud: &str) -> bool {
     if accounts.is_empty() {
         return connection.is_some_and(|c| {
@@ -105,15 +69,11 @@ struct GitHub {
     verification: RefCell<Option<String>>,
     account: RefCell<Option<String>>,
     accounts: RefCell<Vec<Account>>,
-    /// The login just approved, when it was connected already.
     already: RefCell<Option<String>>,
     repos: RefCell<Vec<String>>,
     failure: RefCell<Option<String>>,
-    /// The logical Cloud device, once Cloud is on.
     cloud: RefCell<Option<String>>,
-    /// The vault's last answer.
     vault: RefCell<Json>,
-    /// Moves on every load, connect and cancel: an older one stops.
     generation: Cell<u64>,
 }
 
@@ -168,8 +128,6 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     });
 }
 
-/// One login disconnected, unless an unkept preview asks, or a connection is
-/// under way (it holds the state of this): whether it started.
 fn start_forget(g: Rc<GitHub>, slot: String) -> bool {
     if matches!(g.phase.get(), Phase::Starting | Phase::Waiting) || crate::plugins::preview::refuse_aloud("github.forget") {
         return false;
@@ -178,7 +136,6 @@ fn start_forget(g: Rc<GitHub>, slot: String) -> bool {
     true
 }
 
-/// GitHub disconnected, unless an unkept preview asks: whether it started.
 fn start_disconnect(g: Rc<GitHub>) -> bool {
     if crate::plugins::preview::refuse_aloud("github.disconnect") {
         return false;
@@ -279,7 +236,6 @@ impl GitHub {
         self.generation.get()
     }
 
-    /// Cloud's status (set up if it isn't yet), then the vault's GitHub.
     async fn load(self: Rc<Self>) {
         let generation = self.next_generation();
         if !matches!(self.phase.get(), Phase::Connected | Phase::Idle) {
@@ -330,8 +286,6 @@ impl GitHub {
         self.set(Phase::Unavailable);
     }
 
-    /// The vault's GitHub: connected for Cloud (its logins and repositories),
-    /// or not.
     async fn refresh_vault(&self, generation: u64) {
         let vault = match engine::get().call("VaultStatus", json!({})).await {
             Ok(vault) => vault,
@@ -352,8 +306,6 @@ impl GitHub {
             .and_then(|c| c.iter().find(|c| c["provider"].as_str() == Some("github")))
             .cloned();
         *self.vault.borrow_mut() = vault;
-        // (An engine or vault from before several logins doesn't answer: the
-        // connection in the status stands for its one.)
         let accounts = match engine::get().call("GithubAccounts", json!({})).await {
             Ok(answer) => accounts_from(&answer),
             Err(error) => {
@@ -377,8 +329,6 @@ impl GitHub {
         *self.account.borrow_mut() = connection.and_then(|c| c["account"].as_str().map(Into::into));
         *self.failure.borrow_mut() = None;
         self.set(Phase::Connected);
-        // The repositories it can see, newest push first (the vault calls
-        // GitHub).
         match engine::get().call("ListGithubRepos", json!({})).await {
             Ok(answer) if self.generation.get() == generation => {
                 let repos = answer["repos"]
@@ -393,8 +343,6 @@ impl GitHub {
         }
     }
 
-    /// The device flow: a code from GitHub, shown; GitHub asked after until
-    /// it's approved, turned down or expired.
     async fn connect(self: Rc<Self>) {
         let generation = self.next_generation();
         let Some(cloud) = self.cloud.borrow().clone() else {
@@ -405,7 +353,6 @@ impl GitHub {
         *self.code.borrow_mut() = None;
         *self.already.borrow_mut() = None;
         self.set(Phase::Starting);
-        // Every device already allowed keeps its access; Cloud is added.
         let mut devices: Vec<String> = self.vault.borrow()["connections"]
             .as_array()
             .and_then(|c| c.iter().find(|c| c["provider"].as_str() == Some("github")))
@@ -482,7 +429,6 @@ impl GitHub {
                     }
                     _ => failures = 0,
                 },
-                // Ride out a blip; give up when GitHub stays out of reach.
                 Err(error) => {
                     failures += 1;
                     if failures >= 3 {
@@ -497,8 +443,6 @@ impl GitHub {
         }
     }
 
-    /// One login disconnected; the others carry on. Its chats stay on it and
-    /// say so until it's connected again.
     async fn forget(self: Rc<Self>, slot: String) {
         let generation = self.next_generation();
         *self.already.borrow_mut() = None;
@@ -513,8 +457,6 @@ impl GitHub {
         }
     }
 
-    /// GitHub no longer used by Cloud: forgotten, unless other devices still
-    /// use it, which keep it.
     async fn disconnect(self: Rc<Self>) {
         let generation = self.next_generation();
         let cloud = self.cloud.borrow().clone().unwrap_or_default();
@@ -552,7 +494,6 @@ mod disconnect_tests {
     use super::*;
     use crate::plugins::preview;
 
-    /// An unkept preview can't disconnect GitHub; otherwise it goes ahead.
     #[test]
     fn a_preview_can_t_disconnect_github() {
         let g = GITHUB.with(Rc::clone);
@@ -590,7 +531,6 @@ mod disconnect_tests {
         assert!(usable(&[account(false, "cloud"), account(true, "cloud")], None, "cloud"));
         assert!(!usable(&[account(false, "cloud")], None, "cloud"));
         assert!(!usable(&[account(true, "laptop")], None, "cloud"));
-        // Without a list, the one connection the status names.
         let one = json!({ "status": "connected", "authorizedDevices": ["cloud"] });
         assert!(usable(&[], Some(&one), "cloud"));
         assert!(!usable(&[], Some(&one), "other"));

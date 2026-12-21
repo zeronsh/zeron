@@ -1,21 +1,14 @@
 import UIKit
 
-/// One terminal on a chat's host. The Rust session keeps the emulator and the
-/// output stream alive while no screen shows it, so coming back is instant
-/// and the session list knows what's still running.
 final class TerminalTab: TerminalListener, @unchecked Sendable {
     let chatId: String
     let session: TerminalSession
-    /// Position among the chat's terminals ("zsh", "zsh 2", …).
     var ordinal: Int
     private var observers: [UUID: () -> Void] = [:]
     private let lock = NSLock()
     private var scheduled = false
-    /// The phase as last seen on main (drives the session's chips).
     private(set) var phase: TerminalPhase = .connecting
     private(set) var title: String?
-    /// Riding a direct link to its host (else the relay). Not shown — the
-    /// route is plumbing — but the DEBUG terminal probe measures by it.
     private(set) var direct = false
     var onPhaseChange: (() -> Void)?
 
@@ -27,14 +20,12 @@ final class TerminalTab: TerminalListener, @unchecked Sendable {
 
     var ref: TerminalRef { session.info() }
 
-    /// "zsh", or what the running program calls itself.
     var name: String {
         if let title, !title.isEmpty { return title }
         let shell = ref.shell.isEmpty ? "Terminal" : ref.shell
         return ordinal > 1 ? "\(shell) \(ordinal)" : shell
     }
 
-    /// The folder it started in, home-abbreviated.
     var folder: String {
         let cwd = ref.cwd
         for home in ["/Users/", "/home/"] where cwd.hasPrefix(home) {
@@ -57,8 +48,6 @@ final class TerminalTab: TerminalListener, @unchecked Sendable {
         observers[id] = handler
         return Token { [weak self] in self?.observers[id] = nil }
     }
-
-    // MARK: TerminalListener (client threads)
 
     func changed() {
         lock.lock()
@@ -94,8 +83,6 @@ final class TerminalTab: TerminalListener, @unchecked Sendable {
     }
 }
 
-/// Every chat's terminals. Their refs persist, so a relaunch reattaches to
-/// shells still running on their hosts (their output replays).
 @MainActor
 final class TerminalStore {
     private weak var app: AppModel?
@@ -123,7 +110,6 @@ final class TerminalStore {
         return tabs[chatId] ?? []
     }
 
-    /// Open a shell on the chat's host.
     func open(chatId: String, cols: UInt16, rows: UInt16) async throws -> TerminalTab {
         guard let client = app?.client else { throw CoreError.Closed }
         restore(chatId)
@@ -136,13 +122,11 @@ final class TerminalStore {
         return tab
     }
 
-    /// End the shell on its host and forget it.
     func close(_ tab: TerminalTab) {
         tab.session.close()
         forget(tab)
     }
 
-    /// Forget a tab whose shell already ended.
     func forget(_ tab: TerminalTab) {
         tab.session.detach()
         tabs[tab.chatId]?.removeAll { $0 === tab }
@@ -155,7 +139,6 @@ final class TerminalStore {
         relay.target = tab
         tab.onPhaseChange = { [weak self, weak tab] in
             guard let self, let tab else { return }
-            // A terminal its host forgot can't come back.
             if case .gone = tab.phase { self.forget(tab) } else { self.notify(chatId) }
         }
         tab.session.setDark(dark: UITraitCollection.current.userInterfaceStyle == .dark)
@@ -185,7 +168,6 @@ final class TerminalStore {
         UserDefaults.standard.set(all, forKey: Self.key)
     }
 
-    /// Appearance changed: terminals resolve their palette again.
     func setDark(_ dark: Bool) {
         for tab in tabs.values.flatMap({ $0 }) { tab.session.setDark(dark: dark) }
     }
@@ -204,8 +186,6 @@ final class TerminalStore {
     }
 }
 
-/// The session is created before its tab (the listener is a constructor
-/// argument): this forwards to the tab once it exists.
 private final class ListenerRelay: TerminalListener, @unchecked Sendable {
     weak var target: TerminalTab?
     func changed() { target?.changed() }

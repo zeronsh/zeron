@@ -1,4 +1,3 @@
-//! Canonical file chips shared by the editor and harness delivery boundary.
 use std::ops::Range;
 pub const FILE_MENTION_SCHEME: &str = "zeron-file:";
 
@@ -72,7 +71,6 @@ pub fn local_path_is_safe(path: &str) -> bool {
             .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-/// Only decode canonical chip links, never escaped text or code examples.
 pub fn file_mention_links(text: &str) -> Vec<FileMentionLink> {
     if !text.contains(FILE_MENTION_SCHEME) {
         return Vec::new();
@@ -105,7 +103,6 @@ pub fn file_mention_links(text: &str) -> Vec<FileMentionLink> {
             }
             let canonical = local_file_link(path, is_dir);
             let source = &text[range.clone()];
-            // Keep old recognizable selections after escaping new labels.
             if canonical != source && canonical.replace("\\`", "`") != source {
                 return None;
             }
@@ -119,8 +116,6 @@ pub fn file_mention_links(text: &str) -> Vec<FileMentionLink> {
         .collect()
 }
 
-/// Replace our private URI with a provider-readable, workspace-relative link.
-/// The durable transcript retains the original chip; only outgoing text changes.
 pub fn file_mention_prompt(text: &str) -> String {
     let mut out = String::new();
     let mut at = 0;

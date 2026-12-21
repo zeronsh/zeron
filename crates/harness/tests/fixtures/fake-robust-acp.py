@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""ACP wire edge cases shared by adapter specifications."""
 import json
 import sys
 import signal

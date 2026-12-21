@@ -1,21 +1,11 @@
-//! Math list → positioned boxes, following TeX's Appendix G as MathML Core
-//! restates it for OpenType MATH fonts. Every size, gap and shift is a font
-//! constant scaled to the current style, so the same code serves any font.
-//!
-//! Coordinates are points with y down; a box's origin is its left baseline,
-//! its ink spans `-h ..= d` vertically.
-
 use crate::ast::{Align, Array, ArrayKind, Class, Dim, Node, Style};
 use crate::font::{Corner, MathFont, Stretched};
 use crate::unicode::{Variant, styled};
 use crate::{Error, ErrorKind, Item};
 
-/// TeX's `\nulldelimiterspace` (1.2pt at 10pt), in ems.
 const NULL_DELIMITER: f32 = 0.12;
-/// `\delimiterfactor` 901 and `\delimitershortfall` 5pt.
 const DELIMITER_FACTOR: f32 = 0.901;
 const DELIMITER_SHORTFALL: f32 = 0.5;
-/// `\big` … `\Bigg` total heights, in ems.
 const BIG_SIZES: [f32; 4] = [1.2, 1.8, 2.4, 3.0];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,28 +81,23 @@ impl St {
     }
 }
 
-/// A glyph of some font in the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct G {
     pub font: u8,
     pub id: u16,
 }
 
-/// A laid-out box.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LBox {
     pub w: f32,
     pub h: f32,
     pub d: f32,
-    /// Italic correction of a box that is a single glyph.
     pub italic: f32,
-    /// The glyph, when the box is exactly one.
     pub glyph: Option<G>,
     pub items: Vec<Item>,
 }
 
 impl LBox {
-    /// Moves `other`'s items into `self` at an offset (dimensions untouched).
     fn put(&mut self, other: LBox, dx: f32, dy: f32) {
         self.items.reserve(other.items.len());
         self.items
@@ -131,11 +116,8 @@ impl LBox {
 struct Atom {
     class: Class,
     b: LBox,
-    /// A plain character: TeX adds its italic correction to the width.
     char: bool,
-    /// Scripts attach as limits (above/below).
     limits: bool,
-    /// A large operator: subscripts tuck under its italic overhang.
     op: bool,
 }
 
@@ -161,9 +143,6 @@ pub(crate) struct Ctx<'f> {
     pub size: f32,
     pub max_items: usize,
     pub items: usize,
-    /// Everything laid out so far — atoms, items, cells, assembly parts,
-    /// including attempts that get discarded. Never reset, so it bounds time
-    /// where the item count alone can't.
     work: usize,
 }
 
@@ -189,7 +168,6 @@ impl<'f> Ctx<'f> {
             }
     }
 
-    /// Points per font unit of the primary font (whose constants drive layout).
     fn k(&self, st: St) -> f32 {
         self.font_size(st) / self.font.upem()
     }
@@ -198,7 +176,6 @@ impl<'f> Ctx<'f> {
         self.font.at(g.font)
     }
 
-    /// Points per font unit of the font `g` comes from.
     fn kg(&self, st: St, g: G) -> f32 {
         self.font_size(st) / self.face(g).upem()
     }
@@ -211,7 +188,6 @@ impl<'f> Ctx<'f> {
         self.work(n)
     }
 
-    /// Charges `n` units against the work budget (a few times `max_items`).
     fn work(&mut self, n: usize) -> R<()> {
         self.work = self.work.saturating_add(n);
         if self.work > self.max_items.saturating_mul(4) {
@@ -220,9 +196,6 @@ impl<'f> Ctx<'f> {
         Ok(())
     }
 
-    /// A filled rule; one over negative-width content (`\overline{\hspace{-5em}}`)
-    /// draws nothing, as in TeX, rather than leaving hosts to disagree on a
-    /// negative rectangle.
     fn rule(&mut self, x: f32, y: f32, width: f32, height: f32) -> R<Item> {
         self.count(1)?;
         Ok(Item::Rule {
@@ -265,7 +238,6 @@ impl<'f> Ctx<'f> {
         })
     }
 
-    /// The first font in the chain that has `ch`.
     fn find(&self, ch: char) -> Option<G> {
         self.font
             .chain()
@@ -273,7 +245,6 @@ impl<'f> Ctx<'f> {
             .find_map(|(i, f)| f.glyph(ch).map(|id| G { font: i as u8, id }))
     }
 
-    /// `ch` from the chain, else a look-alike, else an error.
     fn lookup(&self, ch: char, at: u32) -> R<G> {
         self.find(ch)
             .or_else(|| equivalents(ch).iter().find_map(|&alt| self.find(alt)))
@@ -283,8 +254,6 @@ impl<'f> Ctx<'f> {
             })
     }
 
-    /// A character in an alphabet: from any font in the chain that has the
-    /// styled letter, else the plain character.
     fn char_glyph(&self, ch: char, variant: Variant, at: u32) -> R<G> {
         let mapped = styled(ch, variant);
         match (mapped != ch).then(|| self.find(mapped)).flatten() {
@@ -293,7 +262,6 @@ impl<'f> Ctx<'f> {
         }
     }
 
-    /// `glyph` grown along an axis to `target` points.
     fn stretched(&mut self, glyph: G, target: f32, vertical: bool, st: St) -> R<LBox> {
         let k = self.kg(st, glyph);
         let face = self.face(glyph);
@@ -306,7 +274,6 @@ impl<'f> Ctx<'f> {
                 for p in &parts {
                     let m = face.metrics(p.glyph);
                     let (x, y) = if vertical {
-                        // Stack from the baseline up, each part's ink bottom at its offset.
                         b.w = b.w.max(m.advance * k);
                         (0.0, -(p.offset + m.depth) * k)
                     } else {
@@ -332,9 +299,6 @@ impl<'f> Ctx<'f> {
         }
     }
 
-    /// `ch` grown to `target` points by the first font in the chain that can
-    /// reach it (a font without size variants defers to its fallback), else
-    /// the largest any of them makes.
     fn stretch_char(&mut self, ch: char, target: f32, vertical: bool, st: St) -> R<LBox> {
         let extent = |b: &LBox| if vertical { b.h + b.d } else { b.w };
         let mut best: Option<LBox> = None;
@@ -348,7 +312,6 @@ impl<'f> Ctx<'f> {
         for font in fonts {
             let id = self.font.at(font).glyph(ch).unwrap_or_default();
             let b = self.stretched(G { font, id }, target, vertical, st)?;
-            // 1% slack: variants are measured in rounded font units.
             if extent(&b) >= target * 0.99 {
                 return Ok(b);
             }
@@ -365,7 +328,6 @@ impl<'f> Ctx<'f> {
         }
     }
 
-    /// A delimiter at least `target` tall, centered on the math axis.
     fn delimiter(&mut self, ch: Option<char>, target: f32, st: St) -> R<LBox> {
         let Some(ch) = ch else {
             return Ok(LBox {
@@ -380,7 +342,6 @@ impl<'f> Ctx<'f> {
         Ok(b)
     }
 
-    /// TeX's size for delimiters around content with height `h`, depth `d`.
     fn delimiter_target(&self, h: f32, d: f32, st: St) -> f32 {
         let axis = self.font.c.axis_height * self.k(st);
         let delta = (h - axis).max(d + axis);
@@ -391,16 +352,11 @@ impl<'f> Ctx<'f> {
         self.list_lead(nodes, st, false)
     }
 
-    /// Lays out a math list; `lead_ord` spaces the first atom as if an empty
-    /// Ord preceded it (the right half of an `aligned` pair starting with `=`).
     fn list_lead(&mut self, nodes: &[Node], st: St, lead_ord: bool) -> R<LBox> {
         let (pieces, _) = self.pieces(nodes, st, false)?;
         Ok(self.assemble(pieces, lead_ord))
     }
 
-    /// A list's atoms and kerns, not yet spaced. With `defer_middles`, each
-    /// `\middle` is an empty placeholder whose index (and delimiter and
-    /// style) is returned, to be sized once the rest of the body is known.
     #[allow(clippy::type_complexity)]
     fn pieces(
         &mut self,
@@ -431,9 +387,7 @@ impl<'f> Ctx<'f> {
         Ok((pieces, middles))
     }
 
-    /// Spaces and concatenates a list's pieces (TeX rules 5, 6 and 20).
     fn assemble(&mut self, mut pieces: Vec<Piece>, lead_ord: bool) -> LBox {
-        // Bin atoms with nothing to bind become Ord (TeX rules 5 and 6).
         let mut prev: Option<usize> = None;
         for i in 0..pieces.len() {
             let Piece::Atom(atom, _) = &pieces[i] else {
@@ -482,8 +436,6 @@ impl<'f> Ctx<'f> {
                     let b = atom.b;
                     out.h = out.h.max(b.h);
                     out.d = out.d.max(b.d);
-                    // TeX: a character's italic correction is part of its width
-                    // (scripts, laid out apart, place themselves against it).
                     let w = b.w + if atom.char { b.italic } else { 0.0 };
                     if single {
                         out.glyph = b.glyph;
@@ -580,7 +532,6 @@ impl<'f> Ctx<'f> {
             Node::LeftRight { left, right, body } => {
                 Atom::new(Class::Inner, self.left_right(*left, body, *right, st)?)
             }
-            // A `\middle` outside `\left…\right` keeps its natural size.
             Node::Middle(delim) => Atom::new(Class::Ord, self.delimiter(*delim, 0.0, st)?),
             Node::Big { delim, size, class } => {
                 let target = BIG_SIZES[(*size as usize).clamp(1, 4) - 1] * self.size;
@@ -645,7 +596,6 @@ impl<'f> Ctx<'f> {
                     Atom::new(Class::Ord, b)
                 }
             }
-            // Handled by `list`.
             Node::Style(_) | Node::Space(_) => Atom::new(Class::Ord, LBox::default()),
         })
     }
@@ -663,8 +613,6 @@ impl<'f> Ctx<'f> {
         let b = base.b;
         let sup = sup.map(|l| self.list(l, st.sup())).transpose()?;
         let sub = sub.map(|l| self.list(l, st.sub())).transpose()?;
-        // TeX rule 18a: a character base uses the standard shifts; a compound
-        // base pushes scripts out from its own top and bottom.
         let (sup_drop, sub_drop) = if base_is_char {
             (0.0, 0.0)
         } else {
@@ -739,7 +687,6 @@ impl<'f> Ctx<'f> {
         Ok(out)
     }
 
-    /// Scripts set above and below (display `\sum`, `\lim`, `\overset`, braces).
     fn limits(
         &mut self,
         b: LBox,
@@ -887,7 +834,6 @@ impl<'f> Ctx<'f> {
         let target = body.h + body.d + gap + t;
         let rad = self.stretch_char('√', target, true, st)?;
         let total = rad.h + rad.d;
-        // A taller sign than needed centers the body in the extra room.
         let gap = gap + ((total - target) / 2.0).max(0.0);
         let top = -(body.h + gap + t);
         let rad_dy = top + rad.h;
@@ -924,8 +870,6 @@ impl<'f> Ctx<'f> {
         right: Option<char>,
         st: St,
     ) -> R<LBox> {
-        // The body is laid out once: `\middle`s wait as placeholders until the
-        // rest of it sets their size, then everything is spaced together.
         let (mut pieces, middles) = self.pieces(body, st, true)?;
         let (h, d) = pieces
             .iter()
@@ -944,7 +888,6 @@ impl<'f> Ctx<'f> {
         self.fence(left, inner, right, target, st)
     }
 
-    /// `inner` between two delimiters sized to `target`.
     fn fence(
         &mut self,
         left: Option<char>,
@@ -971,7 +914,6 @@ impl<'f> Ctx<'f> {
     fn accent(&mut self, ch: char, wide: bool, body: &[Node], st: St) -> R<LBox> {
         let c = self.font.c;
         let k = self.k(st);
-        // Accented i and j drop their dots.
         let dotless;
         let body = match body {
             [
@@ -1001,10 +943,8 @@ impl<'f> Ctx<'f> {
         };
         let combining = matches!(ch, '\u{300}'..='\u{36F}' | '\u{20D0}'..='\u{20FF}');
         let shift = if combining {
-            // Combining marks are drawn to sit on x-height; taller bases lift them.
             (base.h - c.accent_base_height * k).max(0.0)
         } else {
-            // Arrows: ink bottom a small gap above the base.
             base.h + c.stretch_stack_gap_below_min * k + acc.d
         };
         let base_attach = base
@@ -1169,7 +1109,6 @@ impl<'f> Ctx<'f> {
         Ok(out)
     }
 
-    /// `\not`: a slash overlaid on the atom's center.
     fn negated(&mut self, mut b: LBox, st: St) -> R<LBox> {
         let glyph = self
             .find('\u{338}')
@@ -1219,13 +1158,9 @@ impl<'f> Ctx<'f> {
         let fenced = a.left.is_some() || a.right.is_some();
         let outer = match a.kind {
             ArrayKind::Array => 0.5 * em,
-            // TeX sets matrix entries flush against the brackets, leaning on
-            // Computer Modern's roomy side bearings; slimmer fonts' brackets
-            // crowd them without a little air.
             ArrayKind::Matrix | ArrayKind::Small if fenced => 0.1 * em,
             _ => 0.0,
         };
-        // Every row is at least a strut tall (`\arraystretch` × 1.2em baselines).
         let skip = 1.2 * stretch * self.font_size(cell_st);
         let (strut_h, strut_d) = (0.7 * skip, 0.3 * skip);
         let mut cells: Vec<Vec<LBox>> = Vec::with_capacity(a.rows.len());
@@ -1235,7 +1170,6 @@ impl<'f> Ctx<'f> {
             let mut boxes = Vec::with_capacity(row.len());
             let (mut h, mut d) = (strut_h, strut_d);
             for (j, cell) in row.iter().enumerate() {
-                // Empty cells (`&&&…`) emit nothing but still cost a layout.
                 self.work(1)?;
                 let lead = a.kind == ArrayKind::Aligned && j % 2 == 1;
                 let b = self.list_lead(cell, cell_st, lead)?;
@@ -1257,8 +1191,6 @@ impl<'f> Ctx<'f> {
             }
         }
         let total_w = x + outer;
-        // TeX's `\lineskip`: rows whose content overflows the struts that
-        // space them (scripts above and below) keep 1pt apart instead of touching.
         let overflows = |i: usize| {
             let (_, d) = heights[i];
             let (h, _) = heights.get(i + 1).copied().unwrap_or((strut_h, strut_d));
@@ -1300,11 +1232,8 @@ impl<'f> Ctx<'f> {
     }
 }
 
-/// TeX's inter-atom spacing in mu (Appendix G table); entries marked as
-/// non-script-only vanish in script styles.
 fn spacing(l: Class, r: Class, small: bool) -> f32 {
     use Class::*;
-    // 1 thin, 2 medium, 3 thick; negative: only in display/text style.
     let code: i8 = match (l, r) {
         (Ord, Op) | (Op, Ord) | (Op, Op) | (Close, Op) | (Inner, Op) => 1,
         (Ord, Bin) | (Op, Bin) | (Close, Bin) | (Inner, Bin) => -2,
@@ -1322,7 +1251,6 @@ fn spacing(l: Class, r: Class, small: bool) -> f32 {
     [0.0, 3.0, 4.0, 5.0][code.unsigned_abs() as usize]
 }
 
-/// Look-alikes for symbols some math fonts lack, tried after the whole chain.
 fn equivalents(ch: char) -> &'static [char] {
     match ch {
         '∖' => &['⧵', '\\'],

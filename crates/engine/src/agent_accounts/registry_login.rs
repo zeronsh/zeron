@@ -1,16 +1,3 @@
-//! Signing in to an agent added from the ACP registry, the same for every
-//! one: its own sign-in ([`zeron_harness::AcpHarness::sign_in_registry`]),
-//! run here on the device it's added to, its browser captured. The page it
-//! asks for is reported by the login's polls and opened by the app on the
-//! device the person is at; a `localhost` redirect from that browser reaches
-//! the agent through the login's callback route (the same tunnel Codex's and
-//! Claude's sign-ins take), registered once the page is known. A device code
-//! it prints is said with the page. A sign-in that stops for typed input
-//! ends saying so, with the command to run in a terminal on this device.
-//!
-//! Registry agents keep their logins themselves: there is no account of
-//! Zeron's to save, list or switch.
-
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +5,6 @@ use zeron_proto::{AgentLoginMode, AgentLoginStart, HarnessId, RegistryAgent};
 
 use super::{AgentAccounts, EngineError, LoginFlow, TaskLoginState, lock, new_id};
 
-/// What a terminal sign-in's failure says before its command.
 pub(crate) const TERMINAL_PREFIX: &str = "This sign-in asks for something only a terminal can answer. Run it there: ";
 
 impl AgentAccounts {
@@ -64,7 +50,6 @@ impl AgentAccounts {
         tracing::info!(agent = agent.registry_id(), login_id = %login_id, "registry agent sign-in started");
         let log_id = login_id.clone();
         let handle = tokio::spawn(async move {
-            // The page the browser was asked for, once it's asked.
             let watch_state = task_state.clone();
             let watch_file = url_file.clone();
             let watcher = tokio::spawn(async move {

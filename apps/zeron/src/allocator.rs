@@ -1,34 +1,25 @@
-//! The global allocator on macOS: mimalloc, with its memory labelled as heap.
-//!
-//! mimalloc v2 labels every region it maps with the VM tag in its `os_tag`
-//! option, 100 by default. On macOS tag 100 is `VM_MEMORY_IOACCELERATOR`
-//! (`mach/vm_statistics.h`), so `footprint`, `vmmap` and Activity Monitor
-//! showed the whole Rust heap as GPU memory ("IOAccelerator"). Tag 254 is in
-//! the range Apple leaves to applications (`VM_MEMORY_APPLICATION_SPECIFIC_1`
-//! ..`_16`, 240–255) and is mimalloc's own fallback, so the heap reads as
-//! "Memory Tag 254". It is set before the first allocation: regions keep the
-//! tag they were mapped with.
-
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The VM tag mimalloc maps the heap with.
 pub const HEAP_VM_TAG: std::ffi::c_long = 254;
+
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 
 static TAGGED: AtomicBool = AtomicBool::new(false);
 
-/// [`mimalloc::MiMalloc`], tagging its regions [`HEAP_VM_TAG`] from the first
-/// allocation on.
 pub struct Allocator;
 
 #[inline]
 fn tag_heap() {
     if !TAGGED.load(Ordering::Relaxed) {
-        // Only stores the option (no allocation); racing threads store the
-        // same value.
         unsafe { libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_os_tag, HEAP_VM_TAG) };
+        unsafe { libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
         TAGGED.store(true, Ordering::Relaxed);
     }
+}
+
+pub fn trim() {
+    unsafe { libmimalloc_sys::mi_collect(true) };
 }
 
 unsafe impl GlobalAlloc for Allocator {
@@ -51,7 +42,6 @@ unsafe impl GlobalAlloc for Allocator {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // Only memory already allocated (and so already tagged) gets here.
         unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
     }
 }
@@ -60,7 +50,13 @@ unsafe impl GlobalAlloc for Allocator {
 mod tests {
     use super::*;
 
-    /// `struct vm_region_extended_info` (`mach/vm_region.h`).
+    #[test]
+    fn freed_memory_is_handed_back_at_once() {
+        let held = vec![0u8; 1 << 20];
+        drop(held);
+        assert_eq!(unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PURGE_DELAY) }, 0);
+    }
+
     #[repr(C)]
     #[derive(Default)]
     struct RegionInfo {
@@ -80,7 +76,6 @@ mod tests {
     const VM_REGION_EXTENDED_INFO: i32 = 13;
 
     unsafe extern "C" {
-        /// What `mach_task_self()` reads (`mach/mach_init.h`).
         static mach_task_self_: libc::mach_port_t;
         fn mach_vm_region(
             task: libc::mach_port_t,
@@ -93,7 +88,6 @@ mod tests {
         ) -> i32;
     }
 
-    /// The VM tag of the region holding `ptr`, as `vmmap` reads it.
     fn vm_tag(ptr: *const u8) -> u32 {
         let mut address = ptr as u64;
         let mut size = 0u64;
@@ -119,8 +113,6 @@ mod tests {
         info.user_tag
     }
 
-    /// The heap never reads as GPU memory: small and large allocations alike
-    /// sit in regions tagged as heap, not `VM_MEMORY_IOACCELERATOR` (100).
     #[test]
     fn the_heap_is_tagged_as_heap_not_gpu_memory() {
         let small = Box::new([1u8; 64]);

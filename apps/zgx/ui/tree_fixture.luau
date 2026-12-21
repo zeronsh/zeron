@@ -1,8 +1,3 @@
--- A file tree on files made up here, for tests/file_tree_in_place.test.luau:
--- two nested folders long enough to stay at the top as the list scrolls
--- past them. Its scroll is `test_tree_offset`. Here, beside app.luau, as a
--- mounted script loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

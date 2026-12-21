@@ -1,8 +1,3 @@
-// Durability across DO eviction: seed rows + checkpoint, then (after the
-// caller redeploys the worker, evicting every DO) verify nothing reverted.
-// The s2 whale bug was exactly "acks Ok live, reverts on hibernation" — this
-// proves chat2 rows/checkpoint/meta survive a cold start from SQLite.
-// Usage: node persist-check.mjs <baseUrl> seed|verify <chatId>
 import { randomBytes, createHash } from "node:crypto";
 
 const [base, mode, chat] = process.argv.slice(2);
@@ -23,7 +18,6 @@ const dec = (data) => {
   return { type: b[0], header: JSON.parse(new TextDecoder().decode(b.subarray(5, 5 + len))), payload: b.subarray(5 + len) };
 };
 const http = (path, init = {}) => fetch(`${base}${path}`, { ...init, headers: { authorization: `Bearer ${user}`, ...(init.headers ?? {}) } });
-// Deterministic pseudo-random payloads so seed and verify agree byte-for-byte.
 const rowBytes = (i) => { const seed = createHash("sha256").update(`row-${i}`).digest(); const out = new Uint8Array(8192); for (let o = 0; o < out.length; o += 32) out.set(seed, o > out.length - 32 ? out.length - 32 : o); return out; };
 const ckptBytes = () => new Uint8Array(createHash("sha512").update("checkpoint").digest());
 const frontier = () => new Uint8Array(createHash("sha256").update("frontier").digest());
@@ -39,7 +33,6 @@ if (mode === "seed") {
   const deadline = Date.now() + 10000;
   while (inbox.filter((f) => f.type === FRAME.ack).length < 8 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
   if (inbox.filter((f) => f.type === FRAME.ack).length < 8) throw new Error("seed: missing acks");
-  // checkpoint covering rows 1..4 → floor 4, rows 5..8 remain
   const cp = await http(`/chat2/${chat}/checkpoint?seqCovered=4`, { method: "POST", headers: { "x-chat2-frontier": Buffer.from(frontier()).toString("base64") }, body: ckptBytes() });
   if (cp.status !== 200) throw new Error(`seed: checkpoint ${cp.status}`);
   await http(`/chat2/${chat}/tail`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ marker: "persist-tail" }) });
@@ -54,7 +47,6 @@ if (mode === "seed") {
   const cpOk = cp.status === 200 && Buffer.from(await cp.arrayBuffer()).equals(Buffer.from(ckptBytes()));
   const tail = await (await http(`/chat2/${chat}/tail`)).json();
   const tailOk = tail.marker === "persist-tail";
-  // rows 5..8 with intact bytes via a fresh reader socket
   const ws = new WebSocket(`${wsBase}/chat2/${chat}/ws?device=verifier&token=${user}`);
   ws.binaryType = "arraybuffer";
   const inbox = [];

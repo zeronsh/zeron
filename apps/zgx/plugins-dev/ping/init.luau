@@ -1,8 +1,3 @@
--- Ping: sends a ping to the same plugin on your other devices and shows
--- the round trip ("devices"; it must be installed and allowed there too),
--- from a button placed after the title bar's actions ("ui.add"). Each device
--- answers a ping with a pong carrying the ping's time back.
-
 local zeron = require("./zeron")("ping")
 
 local said = ui.state("said", "Ping")
@@ -23,7 +18,6 @@ end)
 local function ping()
 	said:set("Pinging…")
 	zeron.send("*", { kind = "ping", sent = ui.now() }):after(function(results: any)
-		-- No answer will come from devices it didn't reach: say so.
 		local reached = false
 		for _, outcome in results or {} do
 			if outcome == "delivered" then

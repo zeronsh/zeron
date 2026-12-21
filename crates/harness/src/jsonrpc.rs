@@ -1,19 +1,4 @@
-//! Minimal JSON-RPC 2.0 client over a child agent's stdio (newline-delimited
-//! frames, id-multiplexed), ported from codex.ts's `startAppServer`. Shared by
-//! the Codex app-server harness and the ACP harness — both protocols are
-//! newline-framed JSON-RPC 2.0 over stdio.
-//!
-//! - Responses are matched to callers by numeric id (a shared pending map the
-//!   reader task resolves directly, so requests can be awaited from anywhere —
-//!   including inside the session loop — without starving notifications).
-//! - Notifications and server→client requests (approvals) are pumped into an
-//!   [`Incoming`] channel the session loop drains.
-//! - Writes to a dead child's stdin (EPIPE) are tolerated and logged, matching
-//!   the TS harness's swallowed-EPIPE behavior — but they close the client:
-//!   every pending request fails at once instead of waiting for stdout EOF,
-//!   which a descendant holding the pipe open can delay indefinitely.
-
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,21 +9,24 @@ use tokio::sync::{mpsc, oneshot};
 use crate::HarnessError;
 use crate::process::{ChildStdin, ChildStdout};
 
-/// A non-response line from the app server, in stdout order.
 #[derive(Debug)]
 pub(crate) enum Incoming {
     Notification {
         method: String,
         params: Value,
     },
-    /// Server→client request (approvals); must be answered via
-    /// [`RpcClient::respond`] / [`RpcClient::respond_error`].
     Request {
         id: Value,
         method: String,
         params: Value,
     },
-    /// stdout EOF: the app server exited. All pending requests fail.
+    /// Delivered in FIFO order on the incoming notification channel at the exact
+    /// stdout position where a tracked RPC response arrived, carrying its outcome
+    /// so superseded prompts can be finalized in wire order.
+    ResponseBarrier {
+        id: i64,
+        outcome: Result<Value, String>,
+    },
     Eof,
 }
 
@@ -46,14 +34,9 @@ type StdoutObserver = Box<dyn Fn(&str) + Send>;
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
 
-/// How a request fails when the transport lost its answer: the app server
-/// exited first, or its stdin could not take the request (then with the
-/// write error after it). [`transport_lost`] recognizes both.
 const EXITED: &str = "app-server exited before responding";
 const STDIN_CLOSED: &str = "app-server stdin closed";
 
-/// The request never got an answer because the app server is gone, as
-/// opposed to an answer that refused it.
 pub(crate) fn transport_lost(error: &HarnessError) -> bool {
     let HarnessError::Protocol(message) = error else {
         return false;
@@ -63,7 +46,6 @@ pub(crate) fn transport_lost(error: &HarnessError) -> bool {
         .is_some_and(|(_, reason)| reason.starts_with(EXITED) || reason.starts_with(STDIN_CLOSED))
 }
 
-/// Where realtime voice notifications go instead of the session channel.
 struct VoiceRouter {
     sender: mpsc::Sender<Incoming>,
     overflow: Arc<AtomicBool>,
@@ -74,19 +56,15 @@ struct VoiceRouter {
 pub(crate) struct RpcClient {
     next_id: Arc<AtomicI64>,
     pending: Pending,
+    barriers: Arc<Mutex<HashSet<i64>>>,
     writer: mpsc::UnboundedSender<String>,
     closed: Arc<AtomicBool>,
     voice_router: Arc<Mutex<Option<VoiceRouter>>>,
-    /// Ends the writer task (and with it the child's stdin) once the lines
-    /// already queued are written, whichever clones are still alive.
-    /// Only Windows' teardown needs it.
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     close_stdin: Arc<tokio::sync::Notify>,
 }
 
 impl RpcClient {
-    /// Spawn the writer + reader tasks over the child's stdio; returns the
-    /// client and the incoming (notification/request) channel.
     pub fn new(stdin: ChildStdin, stdout: ChildStdout) -> (Self, mpsc::Receiver<Incoming>) {
         Self::with_stdout_observer(stdin, stdout, None)
     }
@@ -98,6 +76,7 @@ impl RpcClient {
     ) -> (Self, mpsc::Receiver<Incoming>) {
         let (writer_tx, writer_rx) = mpsc::unbounded_channel::<String>();
         let pending: Pending = Arc::default();
+        let barriers: Arc<Mutex<HashSet<i64>>> = Arc::default();
         let (incoming_tx, incoming_rx) = mpsc::channel(256);
         let closed = Arc::new(AtomicBool::new(false));
         let close_stdin = Arc::new(tokio::sync::Notify::new());
@@ -112,6 +91,7 @@ impl RpcClient {
         tokio::spawn(read_loop(
             stdout,
             Arc::clone(&pending),
+            Arc::clone(&barriers),
             incoming_tx,
             closed.clone(),
             observer,
@@ -121,6 +101,7 @@ impl RpcClient {
             Self {
                 next_id: Arc::new(AtomicI64::new(0)),
                 pending,
+                barriers,
                 writer: writer_tx,
                 closed,
                 voice_router,
@@ -130,9 +111,6 @@ impl RpcClient {
         )
     }
 
-    /// Route `thread/realtime/*` notifications (and `account/updated`) to a
-    /// voice channel so stdout never waits for playout. Overflow is terminal:
-    /// the flag is set and `abort_media` runs.
     pub fn subscribe_voice(
         &self,
         abort_media: impl Fn() + Send + Sync + 'static,
@@ -147,8 +125,6 @@ impl RpcClient {
         (rx, overflow)
     }
 
-    /// End the subscription identified by its `overflow` flag; a newer one is
-    /// left in place.
     pub fn unsubscribe_voice(&self, overflow: &Arc<AtomicBool>) {
         let mut router = self.voice_router.lock().expect("voice router");
         if router
@@ -163,66 +139,85 @@ impl RpcClient {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Call before [`crate::shutdown_child`] / [`crate::shutdown_agent`]:
-    /// Windows' teardown gives the child its grace to exit on stdin EOF, and
-    /// the writer task keeps stdin open while any clone of this client is
-    /// alive. Unix teardown signals the child instead; its order is unchanged.
     pub fn close_stdin_for_teardown(&self) {
         #[cfg(windows)]
         self.close_stdin();
     }
 
-    /// Close the child's stdin once the lines already queued are written.
     #[cfg(any(windows, test))]
     fn close_stdin(&self) {
         self.close_stdin.notify_one();
     }
 
-    /// Send a request and await its response (resolved by the reader task).
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, HarnessError> {
         self.request_now(method, params).await
     }
 
-    /// [`Self::request`], but the line is queued for writing before this
-    /// returns rather than on first poll — so a notification sent afterwards
-    /// (a steer's `session/cancel`) can never overtake it on the wire.
     pub fn request_now(
         &self,
         method: &str,
         params: Value,
     ) -> futures::future::BoxFuture<'static, Result<Value, HarnessError>> {
+        self.request_now_inner(method, params, false).1
+    }
+
+    pub fn request_now_with_barrier(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> (i64, futures::future::BoxFuture<'static, Result<Value, HarnessError>>) {
+        self.request_now_inner(method, params, true)
+    }
+
+    fn request_now_inner(
+        &self,
+        method: &str,
+        params: Value,
+        with_barrier: bool,
+    ) -> (i64, futures::future::BoxFuture<'static, Result<Value, HarnessError>>) {
         let method = method.to_owned();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().expect("pending lock");
-            // Check under the same lock as EOF cleanup: a request racing the
-            // reader exit must either be rejected here or cleared by it.
             if self.is_closed() {
-                return Box::pin(async move {
-                    Err(HarnessError::Protocol(format!("{method}: {EXITED}")))
-                });
+                return (
+                    id,
+                    Box::pin(async move {
+                        Err(HarnessError::Protocol(format!("{method}: {EXITED}")))
+                    }),
+                );
+            }
+            if with_barrier {
+                self.barriers.lock().expect("barriers lock").insert(id);
             }
             pending.insert(id, tx);
         }
         let line = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if self.writer.send(line.to_string()).is_err() {
             self.pending.lock().expect("pending lock").remove(&id);
-            return Box::pin(async move {
-                Err(HarnessError::Protocol(format!("{method}: {STDIN_CLOSED}")))
-            });
-        }
-        Box::pin(async move {
-            match rx.await {
-                Ok(Ok(result)) => Ok(result),
-                Ok(Err(message)) => Err(HarnessError::Protocol(format!("{method}: {message}"))),
-                // Sender dropped: the reader hit EOF and failed all pending.
-                Err(_) => Err(HarnessError::Protocol(format!("{method}: {EXITED}"))),
+            if with_barrier {
+                self.barriers.lock().expect("barriers lock").remove(&id);
             }
-        })
+            return (
+                id,
+                Box::pin(async move {
+                    Err(HarnessError::Protocol(format!("{method}: {STDIN_CLOSED}")))
+                }),
+            );
+        }
+        (
+            id,
+            Box::pin(async move {
+                match rx.await {
+                    Ok(Ok(result)) => Ok(result),
+                    Ok(Err(message)) => Err(HarnessError::Protocol(format!("{method}: {message}"))),
+                    Err(_) => Err(HarnessError::Protocol(format!("{method}: {EXITED}"))),
+                }
+            }),
+        )
     }
 
-    /// Fire a notification (no id, no response).
     pub fn notify(&self, method: &str, params: Option<Value>) {
         let line = match params {
             Some(params) => json!({ "jsonrpc": "2.0", "method": method, "params": params }),
@@ -231,13 +226,11 @@ impl RpcClient {
         let _ = self.writer.send(line.to_string());
     }
 
-    /// Answer a server→client request.
     pub fn respond(&self, id: &Value, result: Value) {
         let line = json!({ "jsonrpc": "2.0", "id": id, "result": result });
         let _ = self.writer.send(line.to_string());
     }
 
-    /// Reject a server→client request (e.g. unknown method).
     pub fn respond_error(&self, id: &Value, code: i64, message: &str) {
         let line = json!({
             "jsonrpc": "2.0",
@@ -248,10 +241,6 @@ impl RpcClient {
     }
 }
 
-/// Owns the child's stdin; a write failure (EPIPE after the child died) is
-/// tolerated and logged. Nothing written after it can be answered, so the
-/// client closes and every pending request fails now: a caller must not wait
-/// on stdout EOF, which a surviving descendant can hold off forever.
 async fn write_loop(
     mut stdin: ChildStdin,
     mut rx: mpsc::UnboundedReceiver<String>,
@@ -260,7 +249,6 @@ async fn write_loop(
     close: Arc<tokio::sync::Notify>,
 ) {
     loop {
-        // Queued lines first: a close only lands once they are written.
         let line = tokio::select! {
             biased;
             line = rx.recv() => line,
@@ -280,9 +268,6 @@ async fn write_loop(
     }
 }
 
-/// Close the client and reject every awaiting request with `reason`. Done
-/// under the pending lock so a request racing it is either rejected by
-/// [`RpcClient::request_now`]'s closed check or drained here.
 fn fail_pending(pending: &Pending, closed: &AtomicBool, reason: &str) {
     let mut pending = pending.lock().expect("pending lock");
     closed.store(true, Ordering::Release);
@@ -291,10 +276,6 @@ fn fail_pending(pending: &Pending, closed: &AtomicBool, reason: &str) {
     }
 }
 
-/// The id of a response, tolerantly. zeron always sends numeric ids, but
-/// JSON-RPC lets a server echo them re-encoded — a string `"5"` or float
-/// `5.0` still names request 5. Dropping such a response would strand its
-/// caller forever (the session would spin Working with no per-turn timeout).
 fn response_id(id: &Value) -> Option<i64> {
     if let Some(n) = id.as_i64() {
         return Some(n);
@@ -305,7 +286,6 @@ fn response_id(id: &Value) -> Option<i64> {
     id.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)
 }
 
-/// Preserve the agent's rejection reason as well as the generic RPC label.
 fn response_error(error: &Value) -> String {
     let Some(message) = error.get("message").and_then(Value::as_str) else {
         return error.to_string();
@@ -327,20 +307,16 @@ fn response_error(error: &Value) -> String {
     rendered
 }
 
-/// Parse stdout lines: responses resolve the pending map, everything else is
-/// forwarded in order. Non-JSON noise is skipped; on EOF all pending requests
-/// fail (their senders drop) and one final [`Incoming::Eof`] is delivered.
 async fn read_loop(
     stdout: ChildStdout,
     pending: Pending,
+    barriers: Arc<Mutex<HashSet<i64>>>,
     tx: mpsc::Sender<Incoming>,
     closed: Arc<AtomicBool>,
     observer: Option<StdoutObserver>,
     voice_router: Arc<Mutex<Option<VoiceRouter>>>,
 ) {
     let mut lines = crate::lossy_lines::lossy_lines(stdout);
-    // A read error ends the loop like EOF: either way the child's stdout is
-    // unusable, pending requests must fail, and the session loop must know.
     while let Ok(Some(line)) = lines.next_line().await {
         let line = line.trim();
         if let Some(url) =
@@ -364,13 +340,7 @@ async fn read_loop(
         let method = msg.get("method").and_then(Value::as_str);
         let id = msg.get("id");
         match (method, id) {
-            // Response: resolve the awaiting request.
             (None, Some(id)) => {
-                // A bare `{jsonrpc, id}` is a JS server answering a void
-                // method (`JSON.stringify` drops an undefined `result`);
-                // skipping it would strand the caller, so it resolves as a
-                // null result. A frame carrying anything else but neither
-                // `result` nor `error` is diagnostic noise, not a response.
                 let bare = msg
                     .as_object()
                     .is_some_and(|frame| frame.keys().all(|k| k == "jsonrpc" || k == "id"));
@@ -381,6 +351,7 @@ async fn read_loop(
                 let Some(sender) = pending.lock().expect("pending lock").remove(&id) else {
                     continue;
                 };
+                let emit_barrier = barriers.lock().expect("barriers lock").remove(&id);
                 let outcome = match msg.get("error") {
                     Some(err) => Err(response_error(err)),
                     None => Ok(msg
@@ -388,9 +359,16 @@ async fn read_loop(
                         .map(Value::take)
                         .unwrap_or(Value::Null)),
                 };
+                if emit_barrier {
+                    let _ = tx
+                        .send(Incoming::ResponseBarrier {
+                            id,
+                            outcome: outcome.clone(),
+                        })
+                        .await;
+                }
                 let _ = sender.send(outcome);
             }
-            // Server→client request (approvals).
             (Some(method), Some(id)) => {
                 let incoming = Incoming::Request {
                     id: id.clone(),
@@ -404,7 +382,6 @@ async fn read_loop(
                     return;
                 }
             }
-            // Notification.
             (Some(method), None) => {
                 let realtime = method.starts_with("thread/realtime/");
                 let account_updated = method == "account/updated";
@@ -417,7 +394,6 @@ async fn read_loop(
                 };
                 if let Some(router) = voice_router.lock().expect("voice router").as_ref() {
                     if account_updated {
-                        // An account change ends any call; the session still sees it below.
                         (router.abort_media)();
                         if let Incoming::Notification { method, params } = &incoming {
                             let copy = Incoming::Notification {
@@ -443,7 +419,6 @@ async fn read_loop(
             (None, None) => {}
         }
     }
-    // EOF/read error: fail every awaiting request, then signal the loop.
     closed.store(true, Ordering::Release);
     pending.lock().expect("pending lock").clear();
     if let Some(router) = voice_router.lock().expect("voice router").as_ref() {
@@ -462,6 +437,7 @@ mod tests {
         let client = RpcClient {
             next_id: Arc::new(AtomicI64::new(0)),
             pending: Arc::default(),
+            barriers: Arc::default(),
             writer,
             closed: Arc::new(AtomicBool::new(false)),
             voice_router: Arc::default(),
@@ -482,6 +458,7 @@ mod tests {
         let client = RpcClient {
             next_id: Arc::new(AtomicI64::new(0)),
             pending: Arc::default(),
+            barriers: Arc::default(),
             writer: mpsc::unbounded_channel().0,
             closed: Arc::new(AtomicBool::new(false)),
             voice_router: Arc::default(),
@@ -501,6 +478,7 @@ mod tests {
         let client = RpcClient {
             next_id: Arc::new(AtomicI64::new(0)),
             pending: Arc::default(),
+            barriers: Arc::default(),
             writer,
             closed: Arc::new(AtomicBool::new(true)),
             voice_router: Arc::default(),
@@ -517,7 +495,6 @@ mod tests {
         assert!(receiver.try_recv().is_err());
     }
 
-    /// A child speaking `script` over piped stdio, plus its client.
     #[cfg(unix)]
     fn scripted_child(
         script: &str,
@@ -551,8 +528,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_write_fails_pending_requests_while_stdout_stays_open() {
-        // The child closes stdin but keeps stdout open, like a crashed adapter
-        // whose descendant still holds the pipe.
         let (_child, client, _incoming) = scripted_child("exec 0<&-; sleep 5");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let result = tokio::time::timeout(
@@ -571,7 +546,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_lost_answer_reads_as_transport_lost() {
-        // EOF with the request outstanding.
         let (_child, client, _incoming) = scripted_child("read line");
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -581,7 +555,6 @@ mod tests {
         .expect("EOF fails the request")
         .unwrap_err();
         assert!(transport_lost(&error), "{error}");
-        // And once closed, a request is turned away the same way.
         let error = client.request("turn/start", json!({})).await.unwrap_err();
         assert!(transport_lost(&error), "{error}");
         for refused in [
@@ -596,7 +569,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn closing_stdin_writes_what_was_queued_then_sends_eof() {
-        // Echoes stdin back and exits on EOF, even with a clone still alive.
         let (mut child, client, mut incoming) = scripted_child("cat");
         let clone = client.clone();
         client.notify("one", None);

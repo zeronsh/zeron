@@ -1,12 +1,3 @@
-//! Chat wallpaper (the desktop's "new thread background",
-//! `ui/src/new_thread_background_effects.rs`): the artwork effects, ported
-//! pixel-for-pixel, plus a contrast guard the platforms use to cap the
-//! artwork's opacity so text over it stays readable.
-//!
-//! Pixels are straight RGBA8, row-major. Effects run once per (image, effect,
-//! appearance) off the UI thread; platforms cache the result.
-
-/// Artwork treatment (desktop `NewThreadBackgroundEffect`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum WallpaperEffect {
     None,
@@ -17,7 +8,6 @@ pub enum WallpaperEffect {
 }
 
 fn luma(r: u8, g: u8, b: u8) -> u8 {
-    // image-rs `to_luma8` (Rec. 709 weights), as the desktop samples it.
     ((2126 * r as u32 + 7152 * g as u32 + 722 * b as u32) / 10000) as u8
 }
 
@@ -39,8 +29,6 @@ impl Source<'_> {
     }
 }
 
-/// Apply `effect` to an RGBA image; `light` is the appearance it's drawn in
-/// (effects print on white paper in light mode, black in dark).
 #[uniffi::export]
 pub fn wallpaper_render(rgba: Vec<u8>, width: u32, height: u32, effect: WallpaperEffect, light: bool) -> Vec<u8> {
     if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
@@ -76,7 +64,6 @@ fn scanlines(s: &Source, light: bool) -> Vec<u8> {
 }
 
 fn ascii(s: &Source, light: bool) -> Vec<u8> {
-    // Five-column bitmap glyphs, one column/row of spacing (desktop table).
     const GLYPHS: [[u8; 7]; 10] = [
         [0, 0, 0, 0, 0, 0, 0],
         [0, 0, 0, 0, 0, 4, 0],
@@ -157,8 +144,6 @@ fn dither(s: &Source) -> Vec<u8> {
     out
 }
 
-// MARK: - Contrast guard
-
 fn linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -174,11 +159,6 @@ fn contrast(a: f32, b: f32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// The highest opacity the artwork may be drawn at over `background_rgb` so
-/// `text_rgb` keeps `min_contrast` (WCAG) against the *worst* part of the top
-/// `region` (0–1, fraction of the image height where text sits): the bright
-/// tail when text is light, the dark tail when text is dark. Clamped to
-/// [0, `max_opacity`].
 #[uniffi::export]
 pub fn wallpaper_safe_opacity(
     rgba: Vec<u8>,
@@ -194,7 +174,6 @@ pub fn wallpaper_safe_opacity(
         return 0.0;
     }
     let rows = ((height as f32 * region.clamp(0.05, 1.0)).ceil() as u32).min(height);
-    // (luminance, rgb) of every other pixel: plenty for a percentile.
     let mut samples: Vec<(f32, u32)> = Vec::with_capacity((width * rows) as usize / 4 + 1);
     for y in (0..rows).step_by(2) {
         for x in (0..width).step_by(2) {
@@ -208,12 +187,9 @@ pub fn wallpaper_safe_opacity(
     }
     samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let text = rel_luminance(text_rgb);
-    // Light text is threatened by the image's brightest areas, dark text by
-    // its darkest: take the 95th / 5th percentile pixel.
     let light_text = text > rel_luminance(background_rgb);
     let pct = |p: f32| samples[((samples.len() - 1) as f32 * p).round() as usize].1;
     let worst = if light_text { pct(0.95) } else { pct(0.05) };
-    // Composite like the screen does (gamma-encoded sRGB), then measure.
     let over = |alpha: f32| {
         let ch = |shift: u32| {
             let a = (worst >> shift & 0xFF) as f32;
@@ -258,14 +234,12 @@ mod tests {
     #[test]
     fn scanlines_match_desktop_gain() {
         let out = wallpaper_render(solid(3, 3, [200, 100, 50]), 3, 3, WallpaperEffect::Scanlines, false);
-        assert_eq!(&out[0..3], &[104, 52, 26]); // row 0: × 0.52
-        assert_eq!(&out[12..15], &[200, 100, 50]); // row 1 untouched
+        assert_eq!(&out[0..3], &[104, 52, 26]);
+        assert_eq!(&out[12..15], &[200, 100, 50]);
     }
 
     #[test]
     fn safe_opacity_keeps_text_readable() {
-        // Dark theme (light text on near-black): a white image must be faded
-        // hard; a black image can show fully.
         let text = 0xE8E8EA;
         let bg = 0x060606;
         let white = wallpaper_safe_opacity(solid(8, 8, [255, 255, 255]), 8, 8, text, bg, 1.0, 4.5, 1.0);
@@ -275,7 +249,6 @@ mod tests {
         assert!(contrast(rel_luminance(text), rel_luminance(over)) >= 4.5 - 0.05);
         let black = wallpaper_safe_opacity(solid(8, 8, [0, 0, 0]), 8, 8, text, bg, 1.0, 4.5, 1.0);
         assert!((black - 1.0).abs() < 1e-6);
-        // Light theme (dark text on white): a dark image is the threat.
         let dark = wallpaper_safe_opacity(solid(8, 8, [20, 20, 40]), 8, 8, 0x303035, 0xF3F3F5, 1.0, 4.5, 1.0);
         assert!(dark < 0.75, "{dark}");
         assert!(dark > 0.2, "{dark}");

@@ -1,4 +1,3 @@
-//! Host-local UUID -> native file lookup. Never rewrite Pi's conversation files.
 use crate::HarnessError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,8 +12,6 @@ pub(super) struct Store {
     agent: PathBuf,
     legacy: PathBuf,
 }
-/// Pi's settings directory: an explicit override, else `PI_CODING_AGENT_DIR`,
-/// else `~/.pi/agent`.
 pub(super) fn agent_dir(explicit: Option<PathBuf>) -> PathBuf {
     explicit.unwrap_or_else(|| {
         crate::model_context::root(
@@ -33,8 +30,6 @@ impl Store {
             legacy: home.join(".pi/pi-acp/session-map.json"),
         }
     }
-    /// Whether a steering mode is already set in the settings Pi loads for
-    /// `cwd` (global, then project).
     pub fn steering_mode_configured(&self, cwd: &Path) -> bool {
         [
             self.agent.join("settings.json"),
@@ -56,18 +51,7 @@ impl Store {
         self.write(id, &json!({"sessionId":id,"sessionFile":file}))
     }
     fn write(&self, id: &str, value: &Value) -> Result<(), HarnessError> {
-        std::fs::create_dir_all(&self.root)?;
-        let path = self.key(id);
-        if json_file(&path) == *value {
-            return Ok(());
-        }
-        let temp = self.root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
-        std::fs::write(&temp, serde_json::to_vec(value).unwrap())?;
-        let result = std::fs::rename(&temp, &path);
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        result.map_err(Into::into)
+        write_record(&self.root, &self.key(id), value)
     }
     pub fn mark_submitted(&self, id: &str) -> Result<(), HarnessError> {
         let mut record = json_file(&self.key(id));
@@ -97,9 +81,6 @@ impl Store {
                 let record = json_file(&self.key(id));
                 let state = &record["emptyState"];
                 let file = record["sessionFile"].as_str().map(Path::new);
-                // Only our own post-ACK empty-session proof permits recreation.
-                // Deleted history, custom extension entries, and uncertain crashed
-                // prompts must never become a fresh conversation silently.
                 if state.is_null()
                     || record["cwd"] != json!(canonical(cwd)?)
                     || !file.is_some_and(|p| {
@@ -151,54 +132,69 @@ impl Store {
                 roots.push(path);
             }
         }
-        for file in candidates {
-            if matches_id(&file, id) {
-                return Ok(canonical(&file)?);
-            }
+        find_session(candidates, roots, id)
+    }
+}
+pub(crate) fn write_record(root: &Path, path: &Path, value: &Value) -> Result<(), HarnessError> {
+    std::fs::create_dir_all(root)?;
+    if json_file(path) == *value {
+        return Ok(());
+    }
+    let temp = root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&temp, serde_json::to_vec(value).unwrap())?;
+    let result = std::fs::rename(&temp, path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(Into::into)
+}
+pub(crate) fn find_session(
+    candidates: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+    id: &str,
+) -> Result<PathBuf, HarnessError> {
+    for file in candidates {
+        if matches_id(&file, id) {
+            return Ok(canonical(&file)?);
         }
-        for root in roots {
-            // Pi stores session files under per-project directories. No symlink traversal.
-            let mut dirs = vec![(root, 0)];
-            let mut seen = 0;
-            while let Some((dir, depth)) = dirs.pop() {
-                let Ok(entries) = std::fs::read_dir(dir) else {
+    }
+    for root in roots {
+        let mut dirs = vec![(root, 0)];
+        let mut seen = 0;
+        while let Some((dir, depth)) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                seen += 1;
+                if seen > 20000 {
+                    return Err(HarnessError::Protocol(
+                        "session search exceeded 20000 entries".into(),
+                    ));
+                }
+                let Ok(kind) = entry.file_type() else {
                     continue;
                 };
-                for entry in entries.flatten() {
-                    seen += 1;
-                    if seen > 20000 {
-                        return Err(HarnessError::Protocol(
-                            "Pi session search exceeded 20000 entries".into(),
-                        ));
-                    }
-                    let Ok(kind) = entry.file_type() else {
-                        continue;
-                    };
-                    let path = entry.path();
-                    if kind.is_dir() && depth < 2 {
-                        dirs.push((path, depth + 1));
-                    } else if kind.is_file()
-                        && path.extension().is_some_and(|e| e == "jsonl")
-                        && matches_id(&path, id)
-                    {
-                        return Ok(canonical(&path)?);
-                    }
+                let path = entry.path();
+                if kind.is_dir() && depth < 2 {
+                    dirs.push((path, depth + 1));
+                } else if kind.is_file()
+                    && path.extension().is_some_and(|e| e == "jsonl")
+                    && matches_id(&path, id)
+                {
+                    return Ok(canonical(&path)?);
                 }
             }
         }
-        Err(HarnessError::Protocol(format!(
-            "native session file for {id} was not found"
-        )))
     }
+    Err(HarnessError::Protocol(format!(
+        "native session file for {id} was not found"
+    )))
 }
-/// `canonicalize`, minus the `\\?\` verbatim prefix it adds on Windows: the
-/// path goes to Pi as `--session`, and Node handles the verbatim form
-/// unreliably; a record compared against a plain spelling never matches it.
 fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     let path = path.canonicalize()?;
     Ok(if cfg!(windows) { plain(path) } else { path })
 }
-/// The plain drive or UNC form of a verbatim path.
 fn plain(path: PathBuf) -> PathBuf {
     if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
         return match rest.strip_prefix(r"UNC\") {
@@ -208,7 +204,7 @@ fn plain(path: PathBuf) -> PathBuf {
     }
     path
 }
-fn json_file(path: &Path) -> Value {
+pub(crate) fn json_file(path: &Path) -> Value {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -219,14 +215,19 @@ fn matches_id(path: &Path, id: &str) -> bool {
     let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
-    let mut line = String::new();
-    if BufReader::new(file.take(65536))
-        .read_line(&mut line)
-        .is_err()
-    {
-        return false;
+    let mut reader = BufReader::new(file.take(65536));
+    for _ in 0..2 {
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            return false;
+        }
+        match serde_json::from_str::<Value>(&line) {
+            Ok(v) if v["type"] == "title" => continue,
+            Ok(v) => return v["type"] == "session" && v["id"] == id,
+            Err(_) => return false,
+        }
     }
-    serde_json::from_str::<Value>(&line).is_ok_and(|v| v["type"] == "session" && v["id"] == id)
+    false
 }
 #[cfg(test)]
 mod tests {
@@ -319,8 +320,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session with spaces.jsonl");
         std::fs::write(&path, "{\"type\":\"session\",\"id\":\"old-id\"}\n").unwrap();
-        // Windows expands short names on canonicalization; the resolved path
-        // is its plain form, without the verbatim prefix (see `canonical`).
         let expected = canonical(&path).unwrap();
         let mut store = Store::new(Some(dir.path().join("index")), None);
         store.agent = dir.path().join("agent");

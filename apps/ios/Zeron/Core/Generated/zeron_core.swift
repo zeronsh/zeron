@@ -687,19 +687,11 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 
-/**
- * One call's caption. Advance it whenever the caption changes and on every
- * display frame while the last frame was `animating`.
- */
 public protocol CaptionFaderProtocol: AnyObject, Sendable {
     
     func frame(item: String?, text: String, reducedMotion: Bool)  -> CaptionFrame
     
 }
-/**
- * One call's caption. Advance it whenever the caption changes and on every
- * display frame while the last frame was `animating`.
- */
 open class CaptionFader: CaptionFaderProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -824,19 +816,11 @@ public func FfiConverterTypeCaptionFader_lower(_ value: CaptionFader) -> UInt64 
 
 
 
-/**
- * Receives coalesced change events (at most one burst per display frame).
- * Called on a client thread: hop to the main thread and pull there.
- */
 public protocol ClientListener: AnyObject, Sendable {
     
     func onEvent(event: ClientEvent) 
     
 }
-/**
- * Receives coalesced change events (at most one burst per display frame).
- * Called on a client thread: hop to the main thread and pull there.
- */
 open class ClientListenerImpl: ClientListener, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -1030,57 +1014,28 @@ public func FfiConverterTypeClientListener_lower(_ value: ClientListener) -> UIn
 
 
 
-/**
- * One signed-in account (or Demo mode). Create one per sign-in; call
- * `shutdown()` on sign-out.
- */
 public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func archiveSession(chatId: String) throws 
     
     func archivedSessions()  -> [SessionRow]
     
-    /**
-     * Move a session into a section (`None` = back to recent).
-     */
     func assignSection(chatId: String, sectionId: String?) throws 
     
-    /**
-     * Side chats / subagent chats of `parent_id`, recency order.
-     */
     func childSessions(parentId: String)  -> [SessionRow]
     
-    /**
-     * The view closed; the session stays warm until evicted.
-     */
     func closeSession(chatId: String) 
     
-    /**
-     * Cloud's model catalog for `harness`: the edge's list, else the last
-     * one read, else the static list.
-     */
     func cloudModels(harness: String) async  -> [ModelInfo]
     
     func connectivity()  -> Connectivity
     
-    /**
-     * Create (or find) the project for `path` on `device_id`. Returns its id.
-     */
     func createProject(deviceId: String, path: String, gitDetected: Bool) async throws  -> String
     
-    /**
-     * Returns the new section id.
-     */
     func createSection(name: String) throws  -> String
     
-    /**
-     * Mint a chat row (born on chat2). Returns the new chat id.
-     */
     func createSession(newSession: NewSession) throws  -> String
     
-    /**
-     * Create a worktree off `base`; returns its path.
-     */
     func createWorktree(deviceId: String, spaceId: String, repoPath: String, base: String) async throws  -> String
     
     func deleteProject(spaceId: String) throws 
@@ -1093,110 +1048,54 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func devices()  -> [DeviceView]
     
-    /**
-     * Devices that can run sessions (new-session / new-project pickers).
-     */
     func executionDevices()  -> [DeviceView]
     
-    /**
-     * Threads page: pinned, sections, recent.
-     */
     func frontPage()  -> FrontPage
     
     func isDemo()  -> Bool
     
-    /**
-     * Browse folders on a device (`None` = its home folder).
-     */
     func listFolders(deviceId: String, path: String?) async throws  -> FolderListing
     
-    /**
-     * Harness catalog of an execution device (static fallback when it's
-     * unreachable).
-     */
     func listHarnesses(deviceId: String) async  -> [HarnessInfo]
     
-    /**
-     * Model catalog for `harness` on `device_id` (normalized; static fallback).
-     */
     func listModels(deviceId: String, harness: String) async  -> [ModelInfo]
     
     func listRefs(deviceId: String, repoPath: String) async throws  -> [RepoRef]
     
     func markSeen(chatId: String) 
     
-    /**
-     * Reorder a pin between neighbours (`None` at either end).
-     */
     func movePin(chatId: String, after: String?, before: String?) throws 
     
-    /**
-     * The OS network path changed (another interface or route): direct
-     * connections re-pair now; terminals ride the relay meanwhile.
-     */
     func networkPathChanged() 
     
-    /**
-     * App is backgrounding: persist now; pause time-driven work.
-     */
     func onBackground() 
     
-    /**
-     * Still backgrounded after any delivery's had its time, where the OS doesn't
-     * suspend the process: every socket closes until `on_foreground`.
-     */
     func onBackgroundIdle() 
     
-    /**
-     * App returned to the foreground: resume, redial/probe rooms.
-     */
     func onForeground() 
     
-    /**
-     * Open (or return the open) session — instant from the local snapshot.
-     */
     func openSession(chatId: String) throws  -> SessionHandle
     
     func orgId()  -> String
     
     func pinSession(chatId: String) throws 
     
-    /**
-     * Pin between neighbours (`None` at either end).
-     */
     func pinSessionAt(chatId: String, after: String?, before: String?) throws 
     
-    /**
-     * Move a session into a section between its members (`None` at either
-     * end), as a drop into the section does.
-     */
     func placeSession(chatId: String, sectionId: String?, after: String?, before: String?) throws 
     
-    /**
-     * Warm the most relevant sessions (capped).
-     */
     func preloadSessions() 
     
     func project(spaceId: String)  -> ProjectView?
     
-    /**
-     * Active sessions without a project.
-     */
     func projectlessSessions()  -> [SessionRow]
     
     func projects()  -> [ProjectView]
     
     func pullRequests()  -> PullRequestGroups
     
-    /**
-     * Attachment bytes (LRU-cached): host paths and own `pending://` refs.
-     */
     func readAttachment(deviceId: String, path: String) async throws  -> Data
     
-    /**
-     * Ask for session notifications on this device (APNs token as hex,
-     * "production" | "sandbox", and which kinds).
-     */
     func registerPushTarget(token: String, environment: String, prefs: PushPrefs) async throws 
     
     func renameProject(spaceId: String, name: String?) throws 
@@ -1207,137 +1106,64 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func search(query: String, limit: UInt32)  -> [SearchHit]
     
-    /**
-     * Files matching `query` in the chat's (or project's) workspace, for
-     * composer `@` mentions.
-     */
     func searchFiles(deviceId: String, chatId: String?, spaceId: String?, query: String) async throws  -> [FileMatch]
     
-    /**
-     * An already-open session.
-     */
     func session(chatId: String)  -> SessionHandle?
     
     func sessionConfig(chatId: String)  -> ChatConfig?
     
-    /**
-     * Any chat row (archived and child chats included).
-     */
     func sessionRow(chatId: String)  -> SessionRow?
     
-    /**
-     * OS network path: `false` only for a definitive "unsatisfied".
-     */
     func setNetworkOnline(online: Bool) 
     
     func setSectionCollapsed(sectionId: String, collapsed: Bool) throws 
     
     func setSessionConfig(chatId: String, config: ChatConfig) throws 
     
-    /**
-     * Stop all background work (sign-out). Snapshots stay readable.
-     */
     func shutdown() 
     
-    /**
-     * Put a chat to sleep until `until_ms` (the Activity view's Asleep),
-     * or wake it now (`None`). Synced: every device shows it asleep.
-     */
     func sleepSession(chatId: String, untilMs: Int64?) throws 
     
-    /**
-     * Stop waiting on the background processes a chat's agent said it
-     * waits on (asked of its host). `false` when it no longer was.
-     */
     func stopWaiting(chatId: String) async throws  -> Bool
     
-    /**
-     * `git checkout <ref>` in `repo_path` on the device.
-     */
     func switchRef(deviceId: String, repoPath: String, refName: String) async throws 
     
-    /**
-     * Mid-session ref switch (worktree retarget or `git checkout`).
-     */
     func switchSessionRef(chatId: String, reference: RepoRef) async throws 
     
     func unarchiveSession(chatId: String) throws 
     
     func unpinSession(chatId: String) throws 
     
-    /**
-     * Stop session notifications to this device.
-     */
     func unregisterPushTarget() async throws 
     
-    /**
-     * The platform restored/re-signed a newer WorkOS pair.
-     */
     func updateTokens(tokens: AuthTokens) 
     
-    /**
-     * Chunked upload of one file; returns its durable path on the host.
-     */
     func uploadAttachment(deviceId: String, name: String, data: Data, progress: UploadProgress?) async throws  -> String
     
     func userId()  -> String
     
-    /**
-     * Start pairing with the computer hosting `chat_id` (a terminal is
-     * about to open there), so it starts on the direct link.
-     */
     func warmDirect(chatId: String) 
     
-    /**
-     * The whole derived workspace.
-     */
     func workspace()  -> WorkspaceSnapshot
     
-    /**
-     * Current workspace revision (cheap; compare before pulling).
-     */
     func workspaceRevision()  -> UInt64
     
-    /**
-     * A Stripe Checkout url: a plan (`kind = "subscription"`, `plan`) or
-     * extra credits (`kind = "credits"`, `packs`).
-     */
     func billingCheckout(kind: String, plan: String?, packs: UInt32?) async throws  -> String
     
-    /**
-     * The Stripe customer portal url.
-     */
     func billingPortal() async throws  -> String
     
     func billingStatus() async throws  -> BillingInfo
     
-    /**
-     * Set Cloud up for this account (it's part of every signed-in one).
-     */
     func cloudEnable() async throws  -> CloudInfo
     
-    /**
-     * Wake (or put to sleep) a session's machine; `chat_id` is the
-     * session's own chat.
-     */
     func cloudSessionAction(chatId: String, wake: Bool) async throws  -> CloudSessionInfo
     
     func cloudSessions() async throws  -> [CloudSessionInfo]
     
-    /**
-     * Cloud's status (an edge without Cloud reads as unavailable).
-     */
     func cloudStatus() async throws  -> CloudInfo
     
-    /**
-     * Make `repo` (`owner/name`) a project on Cloud alone; returns its id.
-     */
     func createCloudProject(repo: String) async throws  -> String
     
-    /**
-     * Start a session on its own Cloud machine in `space_id`; returns the
-     * chat id (send its first message as usual).
-     */
     func createCloudSession(spaceId: String, config: ChatConfig?, branch: String?, title: String?) async throws  -> String
     
     func githubBranches(repo: String) async throws  -> [String]
@@ -1346,120 +1172,53 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func githubConnectStart() async throws  -> GithubDeviceFlowInfo
     
-    /**
-     * The repositories Cloud reaches (empty when GitHub isn't connected).
-     */
     func githubRepos(query: String?) async throws  -> [GithubRepoInfo]
     
-    /**
-     * The auth sheet was dismissed.
-     */
     func providerLoginCancel(loginId: String) 
     
-    /**
-     * Wait for a started sign-in to land in Cloud's vault.
-     */
     func providerLoginFinish(loginId: String) async throws 
     
-    /**
-     * Sign in to `provider` (`claude` · `codex`) for Cloud. The browser is
-     * sent to `done_url` once the provider answers.
-     */
     func providerLoginStart(provider: String, doneUrl: String) async throws  -> ProviderLoginInfo
     
-    /**
-     * Every login Cloud keeps for `provider` (`claude` · `codex`).
-     */
     func vaultAccounts(provider: String) async throws  -> [CloudAccountInfo]
     
-    /**
-     * Make `slot` the login Cloud uses for `provider`.
-     */
     func vaultActivate(provider: String, slot: String) async throws  -> [CloudAccountInfo]
     
     func vaultForget(provider: String, slot: String) async throws  -> [CloudAccountInfo]
     
-    /**
-     * Store an API key (`anthropic-key` · `openai-key`) as the one Cloud uses.
-     */
     func vaultPutApiKey(provider: String, key: String) async throws 
     
     func vaultStatus() async throws  -> VaultInfo
     
-    /**
-     * A Cloud login's plan usage (windows, live plan), read by the vault.
-     */
     func vaultUsage(provider: String, slot: String) async throws  -> CloudUsageInfo
     
-    /**
-     * A fresh side chat under `parent_id` (its host, folder and agent).
-     * Returns its id.
-     */
     func createSideChat(parentId: String) throws  -> String
     
-    /**
-     * Fork `source_id` through its latest completed reply into a side chat
-     * (the source's host copies the conversation). Returns the fork's id.
-     */
     func forkSideChat(sourceId: String) async throws  -> String
     
-    /**
-     * Run `harness` on `account_id` from now on.
-     */
     func deviceActivateAccount(deviceId: String, harness: String, accountId: String) async throws  -> [DeviceAccountInfo]
     
-    /**
-     * The CLI logins on `device_id`, every agent's.
-     */
     func deviceAgentAccounts(deviceId: String) async throws  -> [DeviceAccountInfo]
     
-    /**
-     * Remove a saved login from `device_id`.
-     */
     func deviceForgetAccount(deviceId: String, harness: String, accountId: String) async throws  -> [DeviceAccountInfo]
     
     func deviceLoginCancel(deviceId: String, loginId: String) 
     
-    /**
-     * The code the sign-in page showed (Claude's paste fallback).
-     */
     func deviceLoginComplete(deviceId: String, loginId: String, code: String) async throws  -> [DeviceAccountInfo]
     
     func deviceLoginPoll(deviceId: String, loginId: String, doneUrl: String) async throws  -> DeviceLoginPollInfo
     
-    /**
-     * Start signing `harness` in on `device_id` (`provider`: a login
-     * option's, `None` for the default).
-     */
     func deviceLoginStart(deviceId: String, harness: String, provider: String?, doneUrl: String) async throws  -> DeviceLoginInfo
     
-    /**
-     * Offer `harness` on `device_id` or not; the device's fresh catalog.
-     */
     func setHarnessEnabled(deviceId: String, harness: String, enabled: Bool) async throws  -> [HarnessInfo]
     
-    /**
-     * Returns immediately. Callbacks are dispatched on the core runtime; the
-     * platform must hop to its media/UI executor and call complete_media.
-     */
     func startVoice(hostDeviceId: String, voice: String?, media: VoiceMediaListener, listener: VoiceSessionListener)  -> VoiceCall
     
-    /**
-     * Follow a terminal opened earlier (its output replays from the host's
-     * window; a terminal the host no longer has reports `Gone`).
-     */
     func attachTerminal(terminal: TerminalRef, cols: UInt16, rows: UInt16, listener: TerminalListener)  -> TerminalSession
     
-    /**
-     * Open a shell for `chat_id` on its host, sized `cols`×`rows`.
-     */
     func openTerminal(chatId: String, cols: UInt16, rows: UInt16, listener: TerminalListener) async throws  -> TerminalSession
     
 }
-/**
- * One signed-in account (or Demo mode). Create one per sign-in; call
- * `shutdown()` on sign-out.
- */
 open class CoreClient: CoreClientProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -1499,10 +1258,6 @@ open class CoreClient: CoreClientProtocol, @unchecked Sendable {
     public func uniffiCloneHandle() -> UInt64 {
         return try! rustCall { uniffi_zeron_mobile_fn_clone_coreclient(self.handle, $0) }
     }
-    /**
-     * Build and start. Never blocks on the network: live mode hydrates from
-     * `data_dir` and connects in the background; Demo seeds its dataset.
-     */
 public convenience init(config: CoreConfig, credentials: Credentials, listener: ClientListener)throws  {
     let handle =
         try rustCallWithError(FfiConverterTypeCoreError_lift) {
@@ -1546,9 +1301,6 @@ open func archivedSessions() -> [SessionRow]  {
 })
 }
     
-    /**
-     * Move a session into a section (`None` = back to recent).
-     */
 open func assignSection(chatId: String, sectionId: String?)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_assign_section(
@@ -1559,9 +1311,6 @@ open func assignSection(chatId: String, sectionId: String?)throws   {try rustCal
 }
 }
     
-    /**
-     * Side chats / subagent chats of `parent_id`, recency order.
-     */
 open func childSessions(parentId: String) -> [SessionRow]  {
     return try!  FfiConverterSequenceTypeSessionRow.lift(try! rustCall() {
         uniffiCallStatus in
@@ -1572,9 +1321,6 @@ open func childSessions(parentId: String) -> [SessionRow]  {
 })
 }
     
-    /**
-     * The view closed; the session stays warm until evicted.
-     */
 open func closeSession(chatId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_close_session(
@@ -1584,10 +1330,6 @@ open func closeSession(chatId: String)  {try! rustCall() {
 }
 }
     
-    /**
-     * Cloud's model catalog for `harness`: the edge's list, else the last
-     * one read, else the static list.
-     */
 open func cloudModels(harness: String)async  -> [ModelInfo]  {
     return
         try!  await uniffiRustCallAsync(
@@ -1614,9 +1356,6 @@ open func connectivity() -> Connectivity  {
 })
 }
     
-    /**
-     * Create (or find) the project for `path` on `device_id`. Returns its id.
-     */
 open func createProject(deviceId: String, path: String, gitDetected: Bool)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -1633,9 +1372,6 @@ open func createProject(deviceId: String, path: String, gitDetected: Bool)async 
         )
 }
     
-    /**
-     * Returns the new section id.
-     */
 open func createSection(name: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -1646,9 +1382,6 @@ open func createSection(name: String)throws  -> String  {
 })
 }
     
-    /**
-     * Mint a chat row (born on chat2). Returns the new chat id.
-     */
 open func createSession(newSession: NewSession)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -1659,9 +1392,6 @@ open func createSession(newSession: NewSession)throws  -> String  {
 })
 }
     
-    /**
-     * Create a worktree off `base`; returns its path.
-     */
 open func createWorktree(deviceId: String, spaceId: String, repoPath: String, base: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -1723,9 +1453,6 @@ open func devices() -> [DeviceView]  {
 })
 }
     
-    /**
-     * Devices that can run sessions (new-session / new-project pickers).
-     */
 open func executionDevices() -> [DeviceView]  {
     return try!  FfiConverterSequenceTypeDeviceView.lift(try! rustCall() {
         uniffiCallStatus in
@@ -1735,9 +1462,6 @@ open func executionDevices() -> [DeviceView]  {
 })
 }
     
-    /**
-     * Threads page: pinned, sections, recent.
-     */
 open func frontPage() -> FrontPage  {
     return try!  FfiConverterTypeFrontPage_lift(try! rustCall() {
         uniffiCallStatus in
@@ -1756,9 +1480,6 @@ open func isDemo() -> Bool  {
 })
 }
     
-    /**
-     * Browse folders on a device (`None` = its home folder).
-     */
 open func listFolders(deviceId: String, path: String?)async throws  -> FolderListing  {
     return
         try  await uniffiRustCallAsync(
@@ -1775,10 +1496,6 @@ open func listFolders(deviceId: String, path: String?)async throws  -> FolderLis
         )
 }
     
-    /**
-     * Harness catalog of an execution device (static fallback when it's
-     * unreachable).
-     */
 open func listHarnesses(deviceId: String)async  -> [HarnessInfo]  {
     return
         try!  await uniffiRustCallAsync(
@@ -1796,9 +1513,6 @@ open func listHarnesses(deviceId: String)async  -> [HarnessInfo]  {
         )
 }
     
-    /**
-     * Model catalog for `harness` on `device_id` (normalized; static fallback).
-     */
 open func listModels(deviceId: String, harness: String)async  -> [ModelInfo]  {
     return
         try!  await uniffiRustCallAsync(
@@ -1841,9 +1555,6 @@ open func markSeen(chatId: String)  {try! rustCall() {
 }
 }
     
-    /**
-     * Reorder a pin between neighbours (`None` at either end).
-     */
 open func movePin(chatId: String, after: String?, before: String?)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_move_pin(
@@ -1855,10 +1566,6 @@ open func movePin(chatId: String, after: String?, before: String?)throws   {try 
 }
 }
     
-    /**
-     * The OS network path changed (another interface or route): direct
-     * connections re-pair now; terminals ride the relay meanwhile.
-     */
 open func networkPathChanged()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_network_path_changed(
@@ -1867,9 +1574,6 @@ open func networkPathChanged()  {try! rustCall() {
 }
 }
     
-    /**
-     * App is backgrounding: persist now; pause time-driven work.
-     */
 open func onBackground()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_on_background(
@@ -1878,10 +1582,6 @@ open func onBackground()  {try! rustCall() {
 }
 }
     
-    /**
-     * Still backgrounded after any delivery's had its time, where the OS doesn't
-     * suspend the process: every socket closes until `on_foreground`.
-     */
 open func onBackgroundIdle()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_on_background_idle(
@@ -1890,9 +1590,6 @@ open func onBackgroundIdle()  {try! rustCall() {
 }
 }
     
-    /**
-     * App returned to the foreground: resume, redial/probe rooms.
-     */
 open func onForeground()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_on_foreground(
@@ -1901,9 +1598,6 @@ open func onForeground()  {try! rustCall() {
 }
 }
     
-    /**
-     * Open (or return the open) session — instant from the local snapshot.
-     */
 open func openSession(chatId: String)throws  -> SessionHandle  {
     return try  FfiConverterTypeSessionHandle_lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -1932,9 +1626,6 @@ open func pinSession(chatId: String)throws   {try rustCallWithError(FfiConverter
 }
 }
     
-    /**
-     * Pin between neighbours (`None` at either end).
-     */
 open func pinSessionAt(chatId: String, after: String?, before: String?)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_pin_session_at(
@@ -1946,10 +1637,6 @@ open func pinSessionAt(chatId: String, after: String?, before: String?)throws   
 }
 }
     
-    /**
-     * Move a session into a section between its members (`None` at either
-     * end), as a drop into the section does.
-     */
 open func placeSession(chatId: String, sectionId: String?, after: String?, before: String?)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_place_session(
@@ -1962,9 +1649,6 @@ open func placeSession(chatId: String, sectionId: String?, after: String?, befor
 }
 }
     
-    /**
-     * Warm the most relevant sessions (capped).
-     */
 open func preloadSessions()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_preload_sessions(
@@ -1983,9 +1667,6 @@ open func project(spaceId: String) -> ProjectView?  {
 })
 }
     
-    /**
-     * Active sessions without a project.
-     */
 open func projectlessSessions() -> [SessionRow]  {
     return try!  FfiConverterSequenceTypeSessionRow.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2013,9 +1694,6 @@ open func pullRequests() -> PullRequestGroups  {
 })
 }
     
-    /**
-     * Attachment bytes (LRU-cached): host paths and own `pending://` refs.
-     */
 open func readAttachment(deviceId: String, path: String)async throws  -> Data  {
     return
         try  await uniffiRustCallAsync(
@@ -2032,10 +1710,6 @@ open func readAttachment(deviceId: String, path: String)async throws  -> Data  {
         )
 }
     
-    /**
-     * Ask for session notifications on this device (APNs token as hex,
-     * "production" | "sandbox", and which kinds).
-     */
 open func registerPushTarget(token: String, environment: String, prefs: PushPrefs)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -2093,10 +1767,6 @@ open func search(query: String, limit: UInt32) -> [SearchHit]  {
 })
 }
     
-    /**
-     * Files matching `query` in the chat's (or project's) workspace, for
-     * composer `@` mentions.
-     */
 open func searchFiles(deviceId: String, chatId: String?, spaceId: String?, query: String)async throws  -> [FileMatch]  {
     return
         try  await uniffiRustCallAsync(
@@ -2113,9 +1783,6 @@ open func searchFiles(deviceId: String, chatId: String?, spaceId: String?, query
         )
 }
     
-    /**
-     * An already-open session.
-     */
 open func session(chatId: String) -> SessionHandle?  {
     return try!  FfiConverterOptionTypeSessionHandle.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2136,9 +1803,6 @@ open func sessionConfig(chatId: String) -> ChatConfig?  {
 })
 }
     
-    /**
-     * Any chat row (archived and child chats included).
-     */
 open func sessionRow(chatId: String) -> SessionRow?  {
     return try!  FfiConverterOptionTypeSessionRow.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2149,9 +1813,6 @@ open func sessionRow(chatId: String) -> SessionRow?  {
 })
 }
     
-    /**
-     * OS network path: `false` only for a definitive "unsatisfied".
-     */
 open func setNetworkOnline(online: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_set_network_online(
@@ -2181,9 +1842,6 @@ open func setSessionConfig(chatId: String, config: ChatConfig)throws   {try rust
 }
 }
     
-    /**
-     * Stop all background work (sign-out). Snapshots stay readable.
-     */
 open func shutdown()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_shutdown(
@@ -2192,10 +1850,6 @@ open func shutdown()  {try! rustCall() {
 }
 }
     
-    /**
-     * Put a chat to sleep until `until_ms` (the Activity view's Asleep),
-     * or wake it now (`None`). Synced: every device shows it asleep.
-     */
 open func sleepSession(chatId: String, untilMs: Int64?)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_sleep_session(
@@ -2206,10 +1860,6 @@ open func sleepSession(chatId: String, untilMs: Int64?)throws   {try rustCallWit
 }
 }
     
-    /**
-     * Stop waiting on the background processes a chat's agent said it
-     * waits on (asked of its host). `false` when it no longer was.
-     */
 open func stopWaiting(chatId: String)async throws  -> Bool  {
     return
         try  await uniffiRustCallAsync(
@@ -2226,9 +1876,6 @@ open func stopWaiting(chatId: String)async throws  -> Bool  {
         )
 }
     
-    /**
-     * `git checkout <ref>` in `repo_path` on the device.
-     */
 open func switchRef(deviceId: String, repoPath: String, refName: String)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -2245,9 +1892,6 @@ open func switchRef(deviceId: String, repoPath: String, refName: String)async th
         )
 }
     
-    /**
-     * Mid-session ref switch (worktree retarget or `git checkout`).
-     */
 open func switchSessionRef(chatId: String, reference: RepoRef)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -2282,9 +1926,6 @@ open func unpinSession(chatId: String)throws   {try rustCallWithError(FfiConvert
 }
 }
     
-    /**
-     * Stop session notifications to this device.
-     */
 open func unregisterPushTarget()async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -2301,9 +1942,6 @@ open func unregisterPushTarget()async throws   {
         )
 }
     
-    /**
-     * The platform restored/re-signed a newer WorkOS pair.
-     */
 open func updateTokens(tokens: AuthTokens)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_update_tokens(
@@ -2313,9 +1951,6 @@ open func updateTokens(tokens: AuthTokens)  {try! rustCall() {
 }
 }
     
-    /**
-     * Chunked upload of one file; returns its durable path on the host.
-     */
 open func uploadAttachment(deviceId: String, name: String, data: Data, progress: UploadProgress?)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2341,10 +1976,6 @@ open func userId() -> String  {
 })
 }
     
-    /**
-     * Start pairing with the computer hosting `chat_id` (a terminal is
-     * about to open there), so it starts on the direct link.
-     */
 open func warmDirect(chatId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_warm_direct(
@@ -2354,9 +1985,6 @@ open func warmDirect(chatId: String)  {try! rustCall() {
 }
 }
     
-    /**
-     * The whole derived workspace.
-     */
 open func workspace() -> WorkspaceSnapshot  {
     return try!  FfiConverterTypeWorkspaceSnapshot_lift(try! rustCall() {
         uniffiCallStatus in
@@ -2366,9 +1994,6 @@ open func workspace() -> WorkspaceSnapshot  {
 })
 }
     
-    /**
-     * Current workspace revision (cheap; compare before pulling).
-     */
 open func workspaceRevision() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -2378,10 +2003,6 @@ open func workspaceRevision() -> UInt64  {
 })
 }
     
-    /**
-     * A Stripe Checkout url: a plan (`kind = "subscription"`, `plan`) or
-     * extra credits (`kind = "credits"`, `packs`).
-     */
 open func billingCheckout(kind: String, plan: String?, packs: UInt32?)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2398,9 +2019,6 @@ open func billingCheckout(kind: String, plan: String?, packs: UInt32?)async thro
         )
 }
     
-    /**
-     * The Stripe customer portal url.
-     */
 open func billingPortal()async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2433,9 +2051,6 @@ open func billingStatus()async throws  -> BillingInfo  {
         )
 }
     
-    /**
-     * Set Cloud up for this account (it's part of every signed-in one).
-     */
 open func cloudEnable()async throws  -> CloudInfo  {
     return
         try  await uniffiRustCallAsync(
@@ -2452,10 +2067,6 @@ open func cloudEnable()async throws  -> CloudInfo  {
         )
 }
     
-    /**
-     * Wake (or put to sleep) a session's machine; `chat_id` is the
-     * session's own chat.
-     */
 open func cloudSessionAction(chatId: String, wake: Bool)async throws  -> CloudSessionInfo  {
     return
         try  await uniffiRustCallAsync(
@@ -2488,9 +2099,6 @@ open func cloudSessions()async throws  -> [CloudSessionInfo]  {
         )
 }
     
-    /**
-     * Cloud's status (an edge without Cloud reads as unavailable).
-     */
 open func cloudStatus()async throws  -> CloudInfo  {
     return
         try  await uniffiRustCallAsync(
@@ -2507,9 +2115,6 @@ open func cloudStatus()async throws  -> CloudInfo  {
         )
 }
     
-    /**
-     * Make `repo` (`owner/name`) a project on Cloud alone; returns its id.
-     */
 open func createCloudProject(repo: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2526,10 +2131,6 @@ open func createCloudProject(repo: String)async throws  -> String  {
         )
 }
     
-    /**
-     * Start a session on its own Cloud machine in `space_id`; returns the
-     * chat id (send its first message as usual).
-     */
 open func createCloudSession(spaceId: String, config: ChatConfig?, branch: String?, title: String?)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2594,9 +2195,6 @@ open func githubConnectStart()async throws  -> GithubDeviceFlowInfo  {
         )
 }
     
-    /**
-     * The repositories Cloud reaches (empty when GitHub isn't connected).
-     */
 open func githubRepos(query: String?)async throws  -> [GithubRepoInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2613,9 +2211,6 @@ open func githubRepos(query: String?)async throws  -> [GithubRepoInfo]  {
         )
 }
     
-    /**
-     * The auth sheet was dismissed.
-     */
 open func providerLoginCancel(loginId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_coreclient_provider_login_cancel(
@@ -2625,9 +2220,6 @@ open func providerLoginCancel(loginId: String)  {try! rustCall() {
 }
 }
     
-    /**
-     * Wait for a started sign-in to land in Cloud's vault.
-     */
 open func providerLoginFinish(loginId: String)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -2644,10 +2236,6 @@ open func providerLoginFinish(loginId: String)async throws   {
         )
 }
     
-    /**
-     * Sign in to `provider` (`claude` · `codex`) for Cloud. The browser is
-     * sent to `done_url` once the provider answers.
-     */
 open func providerLoginStart(provider: String, doneUrl: String)async throws  -> ProviderLoginInfo  {
     return
         try  await uniffiRustCallAsync(
@@ -2664,9 +2252,6 @@ open func providerLoginStart(provider: String, doneUrl: String)async throws  -> 
         )
 }
     
-    /**
-     * Every login Cloud keeps for `provider` (`claude` · `codex`).
-     */
 open func vaultAccounts(provider: String)async throws  -> [CloudAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2683,9 +2268,6 @@ open func vaultAccounts(provider: String)async throws  -> [CloudAccountInfo]  {
         )
 }
     
-    /**
-     * Make `slot` the login Cloud uses for `provider`.
-     */
 open func vaultActivate(provider: String, slot: String)async throws  -> [CloudAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2718,9 +2300,6 @@ open func vaultForget(provider: String, slot: String)async throws  -> [CloudAcco
         )
 }
     
-    /**
-     * Store an API key (`anthropic-key` · `openai-key`) as the one Cloud uses.
-     */
 open func vaultPutApiKey(provider: String, key: String)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -2753,9 +2332,6 @@ open func vaultStatus()async throws  -> VaultInfo  {
         )
 }
     
-    /**
-     * A Cloud login's plan usage (windows, live plan), read by the vault.
-     */
 open func vaultUsage(provider: String, slot: String)async throws  -> CloudUsageInfo  {
     return
         try  await uniffiRustCallAsync(
@@ -2772,10 +2348,6 @@ open func vaultUsage(provider: String, slot: String)async throws  -> CloudUsageI
         )
 }
     
-    /**
-     * A fresh side chat under `parent_id` (its host, folder and agent).
-     * Returns its id.
-     */
 open func createSideChat(parentId: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -2786,10 +2358,6 @@ open func createSideChat(parentId: String)throws  -> String  {
 })
 }
     
-    /**
-     * Fork `source_id` through its latest completed reply into a side chat
-     * (the source's host copies the conversation). Returns the fork's id.
-     */
 open func forkSideChat(sourceId: String)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
@@ -2806,9 +2374,6 @@ open func forkSideChat(sourceId: String)async throws  -> String  {
         )
 }
     
-    /**
-     * Run `harness` on `account_id` from now on.
-     */
 open func deviceActivateAccount(deviceId: String, harness: String, accountId: String)async throws  -> [DeviceAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2825,9 +2390,6 @@ open func deviceActivateAccount(deviceId: String, harness: String, accountId: St
         )
 }
     
-    /**
-     * The CLI logins on `device_id`, every agent's.
-     */
 open func deviceAgentAccounts(deviceId: String)async throws  -> [DeviceAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2844,9 +2406,6 @@ open func deviceAgentAccounts(deviceId: String)async throws  -> [DeviceAccountIn
         )
 }
     
-    /**
-     * Remove a saved login from `device_id`.
-     */
 open func deviceForgetAccount(deviceId: String, harness: String, accountId: String)async throws  -> [DeviceAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2873,9 +2432,6 @@ open func deviceLoginCancel(deviceId: String, loginId: String)  {try! rustCall()
 }
 }
     
-    /**
-     * The code the sign-in page showed (Claude's paste fallback).
-     */
 open func deviceLoginComplete(deviceId: String, loginId: String, code: String)async throws  -> [DeviceAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2908,10 +2464,6 @@ open func deviceLoginPoll(deviceId: String, loginId: String, doneUrl: String)asy
         )
 }
     
-    /**
-     * Start signing `harness` in on `device_id` (`provider`: a login
-     * option's, `None` for the default).
-     */
 open func deviceLoginStart(deviceId: String, harness: String, provider: String?, doneUrl: String)async throws  -> DeviceLoginInfo  {
     return
         try  await uniffiRustCallAsync(
@@ -2928,9 +2480,6 @@ open func deviceLoginStart(deviceId: String, harness: String, provider: String?,
         )
 }
     
-    /**
-     * Offer `harness` on `device_id` or not; the device's fresh catalog.
-     */
 open func setHarnessEnabled(deviceId: String, harness: String, enabled: Bool)async throws  -> [HarnessInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -2947,10 +2496,6 @@ open func setHarnessEnabled(deviceId: String, harness: String, enabled: Bool)asy
         )
 }
     
-    /**
-     * Returns immediately. Callbacks are dispatched on the core runtime; the
-     * platform must hop to its media/UI executor and call complete_media.
-     */
 open func startVoice(hostDeviceId: String, voice: String?, media: VoiceMediaListener, listener: VoiceSessionListener) -> VoiceCall  {
     return try!  FfiConverterTypeVoiceCall_lift(try! rustCall() {
         uniffiCallStatus in
@@ -2964,10 +2509,6 @@ open func startVoice(hostDeviceId: String, voice: String?, media: VoiceMediaList
 })
 }
     
-    /**
-     * Follow a terminal opened earlier (its output replays from the host's
-     * window; a terminal the host no longer has reports `Gone`).
-     */
 open func attachTerminal(terminal: TerminalRef, cols: UInt16, rows: UInt16, listener: TerminalListener) -> TerminalSession  {
     return try!  FfiConverterTypeTerminalSession_lift(try! rustCall() {
         uniffiCallStatus in
@@ -2981,9 +2522,6 @@ open func attachTerminal(terminal: TerminalRef, cols: UInt16, rows: UInt16, list
 })
 }
     
-    /**
-     * Open a shell for `chat_id` on its host, sized `cols`×`rows`.
-     */
 open func openTerminal(chatId: String, cols: UInt16, rows: UInt16, listener: TerminalListener)async throws  -> TerminalSession  {
     return
         try  await uniffiRustCallAsync(
@@ -3050,46 +2588,28 @@ public func FfiConverterTypeCoreClient_lower(_ value: CoreClient) -> UInt64 {
 
 
 
-/**
- * An immutable, fully measured transcript at one width.
- */
 public protocol LayoutFrameProtocol: AnyObject, Sendable {
     
     func buildMicros()  -> UInt64
     
     func display(index: UInt32)  -> RowDisplay?
     
-    /**
-     * Index of the row containing `y` (clamped).
-     */
     func indexAt(y: Float)  -> UInt32?
     
     func indexOf(key: UInt64)  -> UInt32?
     
-    /**
-     * Copyable text of the whole message owning `index` (context menus).
-     */
     func messageText(index: UInt32)  -> String?
     
     func placement(index: UInt32)  -> RowPlacement?
     
-    /**
-     * The whole transcript as markdown-ish plain text (Copy Transcript).
-     */
     func plainText()  -> String
     
-    /**
-     * Approximate heap held by prepared text across all rows (diagnostics).
-     */
     func preparedHeapBytes()  -> UInt64
     
     func revision()  -> UInt64
     
     func rowCount()  -> UInt32
     
-    /**
-     * Rows intersecting `[y0, y1)`.
-     */
     func rowsIn(y0: Float, y1: Float)  -> [RowPlacement]
     
     func styleCount()  -> UInt32
@@ -3101,9 +2621,6 @@ public protocol LayoutFrameProtocol: AnyObject, Sendable {
     func width()  -> Float
     
 }
-/**
- * An immutable, fully measured transcript at one width.
- */
 open class LayoutFrame: LayoutFrameProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -3176,9 +2693,6 @@ open func display(index: UInt32) -> RowDisplay?  {
 })
 }
     
-    /**
-     * Index of the row containing `y` (clamped).
-     */
 open func indexAt(y: Float) -> UInt32?  {
     return try!  FfiConverterOptionUInt32.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3199,9 +2713,6 @@ open func indexOf(key: UInt64) -> UInt32?  {
 })
 }
     
-    /**
-     * Copyable text of the whole message owning `index` (context menus).
-     */
 open func messageText(index: UInt32) -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3222,9 +2733,6 @@ open func placement(index: UInt32) -> RowPlacement?  {
 })
 }
     
-    /**
-     * The whole transcript as markdown-ish plain text (Copy Transcript).
-     */
 open func plainText() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3234,9 +2742,6 @@ open func plainText() -> String  {
 })
 }
     
-    /**
-     * Approximate heap held by prepared text across all rows (diagnostics).
-     */
 open func preparedHeapBytes() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3264,9 +2769,6 @@ open func rowCount() -> UInt32  {
 })
 }
     
-    /**
-     * Rows intersecting `[y0, y1)`.
-     */
 open func rowsIn(y0: Float, y1: Float) -> [RowPlacement]  {
     return try!  FfiConverterSequenceTypeRowPlacement.lift(try! rustCall() {
         uniffiCallStatus in
@@ -3364,17 +2866,11 @@ public func FfiConverterTypeLayoutFrame_lower(_ value: LayoutFrame) -> UInt64 {
 
 
 
-/**
- * Frame-ready notifications (called on the layout thread).
- */
 public protocol LayoutListener: AnyObject, Sendable {
     
     func frameReady(revision: UInt64) 
     
 }
-/**
- * Frame-ready notifications (called on the layout thread).
- */
 open class LayoutListenerImpl: LayoutListener, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -3568,30 +3064,15 @@ public func FfiConverterTypeLayoutListener_lower(_ value: LayoutListener) -> UIn
 
 
 
-/**
- * One animated orb. Calls are cheap and safe from any thread; drive
- * [`OrbRenderer::next_frame`] from the display link.
- */
 public protocol OrbRendererProtocol: AnyObject, Sendable {
     
-    /**
-     * Advance to now and return the frame to paint. Time only accumulates
-     * while `animating`; reduced motion shows the static representative frame.
-     */
     func nextFrame(animating: Bool, reducedMotion: Bool)  -> OrbFrame
     
-    /**
-     * Normalized 0…1 peaks; they speed the motion up, never the geometry.
-     */
     func setAudioLevels(microphone: Float, speaker: Float) 
     
     func setOrb(orb: VoiceOrb) 
     
 }
-/**
- * One animated orb. Calls are cheap and safe from any thread; drive
- * [`OrbRenderer::next_frame`] from the display link.
- */
 open class OrbRenderer: OrbRendererProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -3631,9 +3112,6 @@ open class OrbRenderer: OrbRendererProtocol, @unchecked Sendable {
     public func uniffiCloneHandle() -> UInt64 {
         return try! rustCall { uniffi_zeron_mobile_fn_clone_orbrenderer(self.handle, $0) }
     }
-    /**
-     * Crossfades state changes over 300 ms, like the desktop voice orbs.
-     */
 public convenience init(preset: OrbPreset, orb: VoiceOrb) {
     let handle =
         try! rustCall() {
@@ -3658,10 +3136,6 @@ public convenience init(preset: OrbPreset, orb: VoiceOrb) {
     
 
     
-    /**
-     * Advance to now and return the frame to paint. Time only accumulates
-     * while `animating`; reduced motion shows the static representative frame.
-     */
 open func nextFrame(animating: Bool, reducedMotion: Bool) -> OrbFrame  {
     return try!  FfiConverterTypeOrbFrame_lift(try! rustCall() {
         uniffiCallStatus in
@@ -3673,9 +3147,6 @@ open func nextFrame(animating: Bool, reducedMotion: Bool) -> OrbFrame  {
 })
 }
     
-    /**
-     * Normalized 0…1 peaks; they speed the motion up, never the geometry.
-     */
 open func setAudioLevels(microphone: Float, speaker: Float)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_orbrenderer_set_audio_levels(
@@ -3745,29 +3216,13 @@ public func FfiConverterTypeOrbRenderer_lower(_ value: OrbRenderer) -> UInt64 {
 
 
 
-/**
- * Measures text the bundled faces can't render (emoji, CJK…) with the
- * platform's own text engine — pretext's "browser as ground truth".
- * Self-describing (face, size, ligatures) because style ids are per-view.
- */
 public protocol PlatformMeasurer: AnyObject, Sendable {
     
     func measure(face: FaceRole, size: Float, ligatures: Bool, text: String)  -> Float
     
-    /**
-     * Lay `text` out as one run and return one advance per Unicode scalar
-     * (a cluster's width on its first scalar, zero on the rest), so fallback
-     * fonts and kerning chosen *in context* match what the engine draws.
-     * Empty = unsupported.
-     */
     func measureRun(face: FaceRole, size: Float, ligatures: Bool, text: String)  -> [Float]
     
 }
-/**
- * Measures text the bundled faces can't render (emoji, CJK…) with the
- * platform's own text engine — pretext's "browser as ground truth".
- * Self-describing (face, size, ligatures) because style ids are per-view.
- */
 open class PlatformMeasurerImpl: PlatformMeasurer, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -3834,12 +3289,6 @@ open func measure(face: FaceRole, size: Float, ligatures: Bool, text: String) ->
 })
 }
     
-    /**
-     * Lay `text` out as one run and return one advance per Unicode scalar
-     * (a cluster's width on its first scalar, zero on the rest), so fallback
-     * fonts and kerning chosen *in context* match what the engine draws.
-     * Empty = unsupported.
-     */
 open func measureRun(face: FaceRole, size: Float, ligatures: Bool, text: String) -> [Float]  {
     return try!  FfiConverterSequenceFloat.lift(try! rustCall() {
         uniffiCallStatus in
@@ -4020,15 +3469,8 @@ public func FfiConverterTypePlatformMeasurer_lower(_ value: PlatformMeasurer) ->
 
 
 
-/**
- * One open chat. Obtain via `CoreClient.open_session`.
- */
 public protocol SessionHandleProtocol: AnyObject, Sendable {
     
-    /**
-     * The subagents this session's agent spawned, in transcript order
-     * (pull after `SessionChanged`).
-     */
     func subagents()  -> [SubagentRow]
     
     func beginQueuedEdit(id: String, instanceId: String) async  -> QueueEditStart
@@ -4037,26 +3479,12 @@ public protocol SessionHandleProtocol: AnyObject, Sendable {
     
     func clearQueueError() 
     
-    /**
-     * Composer + status strip state (pull after `ComposerChanged`).
-     */
     func composer()  -> ComposerState
     
-    /**
-     * A row's primary action: steer text into the live turn (never
-     * interrupts); attachments send now.
-     */
     func deliverQueuedNow(id: String) async throws  -> Bool
     
-    /**
-     * Dismiss the restored-from-server note (for every chat on the machine,
-     * until it is rebuilt again).
-     */
     func dismissRestoredNote() 
     
-    /**
-     * Park a message on the shared queue directly. Returns the row id.
-     */
     func enqueue(text: String, attachments: [String], holdForTurnEnd: Bool) throws  -> String
     
     func finishQueuedEdit(lease: QueueEditLease, action: QueueEditAction, text: String?) async  -> QueueEditFinish
@@ -4065,62 +3493,31 @@ public protocol SessionHandleProtocol: AnyObject, Sendable {
     
     func markSeen() 
     
-    /**
-     * Plain text of one entry's text parts (copy / share).
-     */
     func messageText(entryId: String)  -> String?
     
-    /**
-     * Move a queue row to index `to` (clamped). False when it can't move.
-     */
     func moveQueued(id: String, to: UInt32) throws  -> Bool
     
-    /**
-     * Nudge a row one slot up (`-1`) or down (`+1`).
-     */
     func moveQueuedBy(id: String, delta: Int32) throws  -> Bool
     
-    /**
-     * Remove a queued row (applied locally after the host acks).
-     */
     func removeQueued(id: String) async throws  -> Bool
     
-    /**
-     * Remove a pending send that's `removable`: it never goes out. `false`
-     * when it already went.
-     */
     func removeSend(messageId: String) throws  -> Bool
     
     func renewQueuedEdit(lease: QueueEditLease) async  -> Bool
     
     func respondInput(requestId: String, answers: [UserInputAnswer]) throws 
     
-    /**
-     * "Not delivered — tap to retry".
-     */
     func retryDelivery() throws 
     
-    /**
-     * Send: a new turn when idle; while working, queue (or steer per `busy`).
-     */
     func send(request: SendRequest) throws  -> SendOutcome
     
-    /**
-     * Deliver a queued row now (interrupting the live turn if needed).
-     */
     func sendQueuedNow(id: String) async throws  -> Bool
     
-    /**
-     * A transcript view is on/off screen (marks seen on attach).
-     */
     func setViewAttached(attached: Bool) 
     
     func transcriptStatus()  -> TranscriptStatus
     
 }
-/**
- * One open chat. Obtain via `CoreClient.open_session`.
- */
 open class SessionHandle: SessionHandleProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -4174,10 +3571,6 @@ open class SessionHandle: SessionHandleProtocol, @unchecked Sendable {
     
 
     
-    /**
-     * The subagents this session's agent spawned, in transcript order
-     * (pull after `SessionChanged`).
-     */
 open func subagents() -> [SubagentRow]  {
     return try!  FfiConverterSequenceTypeSubagentRow.lift(try! rustCall() {
         uniffiCallStatus in
@@ -4221,9 +3614,6 @@ open func clearQueueError()  {try! rustCall() {
 }
 }
     
-    /**
-     * Composer + status strip state (pull after `ComposerChanged`).
-     */
 open func composer() -> ComposerState  {
     return try!  FfiConverterTypeComposerState_lift(try! rustCall() {
         uniffiCallStatus in
@@ -4233,10 +3623,6 @@ open func composer() -> ComposerState  {
 })
 }
     
-    /**
-     * A row's primary action: steer text into the live turn (never
-     * interrupts); attachments send now.
-     */
 open func deliverQueuedNow(id: String)async throws  -> Bool  {
     return
         try  await uniffiRustCallAsync(
@@ -4253,10 +3639,6 @@ open func deliverQueuedNow(id: String)async throws  -> Bool  {
         )
 }
     
-    /**
-     * Dismiss the restored-from-server note (for every chat on the machine,
-     * until it is rebuilt again).
-     */
 open func dismissRestoredNote()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_sessionhandle_dismiss_restored_note(
@@ -4265,9 +3647,6 @@ open func dismissRestoredNote()  {try! rustCall() {
 }
 }
     
-    /**
-     * Park a message on the shared queue directly. Returns the row id.
-     */
 open func enqueue(text: String, attachments: [String], holdForTurnEnd: Bool)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -4313,9 +3692,6 @@ open func markSeen()  {try! rustCall() {
 }
 }
     
-    /**
-     * Plain text of one entry's text parts (copy / share).
-     */
 open func messageText(entryId: String) -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -4326,9 +3702,6 @@ open func messageText(entryId: String) -> String?  {
 })
 }
     
-    /**
-     * Move a queue row to index `to` (clamped). False when it can't move.
-     */
 open func moveQueued(id: String, to: UInt32)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -4340,9 +3713,6 @@ open func moveQueued(id: String, to: UInt32)throws  -> Bool  {
 })
 }
     
-    /**
-     * Nudge a row one slot up (`-1`) or down (`+1`).
-     */
 open func moveQueuedBy(id: String, delta: Int32)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -4354,9 +3724,6 @@ open func moveQueuedBy(id: String, delta: Int32)throws  -> Bool  {
 })
 }
     
-    /**
-     * Remove a queued row (applied locally after the host acks).
-     */
 open func removeQueued(id: String)async throws  -> Bool  {
     return
         try  await uniffiRustCallAsync(
@@ -4373,10 +3740,6 @@ open func removeQueued(id: String)async throws  -> Bool  {
         )
 }
     
-    /**
-     * Remove a pending send that's `removable`: it never goes out. `false`
-     * when it already went.
-     */
 open func removeSend(messageId: String)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -4414,9 +3777,6 @@ open func respondInput(requestId: String, answers: [UserInputAnswer])throws   {t
 }
 }
     
-    /**
-     * "Not delivered — tap to retry".
-     */
 open func retryDelivery()throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_sessionhandle_retry_delivery(
@@ -4425,9 +3785,6 @@ open func retryDelivery()throws   {try rustCallWithError(FfiConverterTypeCoreErr
 }
 }
     
-    /**
-     * Send: a new turn when idle; while working, queue (or steer per `busy`).
-     */
 open func send(request: SendRequest)throws  -> SendOutcome  {
     return try  FfiConverterTypeSendOutcome_lift(try rustCallWithError(FfiConverterTypeCoreError_lift) {
         uniffiCallStatus in
@@ -4438,9 +3795,6 @@ open func send(request: SendRequest)throws  -> SendOutcome  {
 })
 }
     
-    /**
-     * Deliver a queued row now (interrupting the live turn if needed).
-     */
 open func sendQueuedNow(id: String)async throws  -> Bool  {
     return
         try  await uniffiRustCallAsync(
@@ -4457,9 +3811,6 @@ open func sendQueuedNow(id: String)async throws  -> Bool  {
         )
 }
     
-    /**
-     * A transcript view is on/off screen (marks seen on attach).
-     */
 open func setViewAttached(attached: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_sessionhandle_set_view_attached(
@@ -4528,24 +3879,13 @@ public func FfiConverterTypeSessionHandle_lower(_ value: SessionHandle) -> UInt6
 
 
 
-/**
- * Change notifications, on a client thread: hop to the main thread and
- * pull `frame()` there (bursts coalesce on the platform's run loop).
- */
 public protocol TerminalListener: AnyObject, Sendable {
     
     func changed() 
     
-    /**
-     * BEL rang (a light haptic).
-     */
     func bell() 
     
 }
-/**
- * Change notifications, on a client thread: hop to the main thread and
- * pull `frame()` there (bursts coalesce on the platform's run loop).
- */
 open class TerminalListenerImpl: TerminalListener, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -4607,9 +3947,6 @@ open func changed()  {try! rustCall() {
 }
 }
     
-    /**
-     * BEL rang (a light haptic).
-     */
 open func bell()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminallistener_bell(
@@ -4773,20 +4110,10 @@ public protocol TerminalSessionProtocol: AnyObject, Sendable {
     
     func clearSelection() 
     
-    /**
-     * A tap at a cell: a click for a program tracking the pointer (htop,
-     * vim with mouse on). Returns whether it took it.
-     */
     func click(row: UInt16, col: UInt16)  -> Bool
     
-    /**
-     * End the shell on the host.
-     */
     func close() 
     
-    /**
-     * Stop following (the shell keeps running on the host).
-     */
     func detach() 
     
     func extendSelection(row: UInt16, col: UInt16) 
@@ -4795,9 +4122,6 @@ public protocol TerminalSessionProtocol: AnyObject, Sendable {
     
     func info()  -> TerminalRef
     
-    /**
-     * Riding a direct link to the host right now.
-     */
     func isDirect()  -> Bool
     
     func paste(text: String) 
@@ -4806,58 +4130,26 @@ public protocol TerminalSessionProtocol: AnyObject, Sendable {
     
     func press(key: TerminalKey, modifiers: KeyModifiers) 
     
-    /**
-     * The view's grid changed size: the emulator reflows now, the host's
-     * PTY follows (its next output repaints at the new size).
-     */
     func resize(cols: UInt16, rows: UInt16) 
     
     func revision()  -> UInt64
     
-    /**
-     * Put the view `back` rows above the live bottom (fractional: the
-     * scrollback glides by the pixel). Clamped to the history.
-     */
     func scrollToPosition(back: Float) 
     
-    /**
-     * Start a selection at a cell (`word`: a long press takes the word).
-     */
     func select(row: UInt16, col: UInt16, word: Bool) 
     
     func selection()  -> TerminalSelection?
     
-    /**
-     * Colors resolve for this appearance from the next frame.
-     */
     func setDark(dark: Bool) 
     
-    /**
-     * The keyboard came up or went away: programs that asked are told.
-     */
     func setFocused(focused: Bool) 
     
-    /**
-     * Plain text on screen (`all`: the whole scrollback).
-     */
     func text(all: Bool)  -> String
     
-    /**
-     * What the running program calls itself (cheap: no frame).
-     */
     func title()  -> String?
     
-    /**
-     * Typed text (the software keyboard, a hardware key's character).
-     */
     func typeText(text: String, modifiers: KeyModifiers) 
     
-    /**
-     * Wheel movement in rows (positive = up) over cell `row`/`col`: pointer
-     * reports to a program tracking the pointer, arrow keys to a full-screen
-     * program that isn't (less, man), else nothing — the scrollback is the
-     * view's own (`scroll_to_position`). Returns whether a program took it.
-     */
     func wheel(rows: Float, row: UInt16, col: UInt16)  -> Bool
     
 }
@@ -4922,10 +4214,6 @@ open func clearSelection()  {try! rustCall() {
 }
 }
     
-    /**
-     * A tap at a cell: a click for a program tracking the pointer (htop,
-     * vim with mouse on). Returns whether it took it.
-     */
 open func click(row: UInt16, col: UInt16) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -4937,9 +4225,6 @@ open func click(row: UInt16, col: UInt16) -> Bool  {
 })
 }
     
-    /**
-     * End the shell on the host.
-     */
 open func close()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_close(
@@ -4948,9 +4233,6 @@ open func close()  {try! rustCall() {
 }
 }
     
-    /**
-     * Stop following (the shell keeps running on the host).
-     */
 open func detach()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_detach(
@@ -4987,9 +4269,6 @@ open func info() -> TerminalRef  {
 })
 }
     
-    /**
-     * Riding a direct link to the host right now.
-     */
 open func isDirect() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -5027,10 +4306,6 @@ open func press(key: TerminalKey, modifiers: KeyModifiers)  {try! rustCall() {
 }
 }
     
-    /**
-     * The view's grid changed size: the emulator reflows now, the host's
-     * PTY follows (its next output repaints at the new size).
-     */
 open func resize(cols: UInt16, rows: UInt16)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_resize(
@@ -5050,10 +4325,6 @@ open func revision() -> UInt64  {
 })
 }
     
-    /**
-     * Put the view `back` rows above the live bottom (fractional: the
-     * scrollback glides by the pixel). Clamped to the history.
-     */
 open func scrollToPosition(back: Float)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_scroll_to_position(
@@ -5063,9 +4334,6 @@ open func scrollToPosition(back: Float)  {try! rustCall() {
 }
 }
     
-    /**
-     * Start a selection at a cell (`word`: a long press takes the word).
-     */
 open func select(row: UInt16, col: UInt16, word: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_select(
@@ -5086,9 +4354,6 @@ open func selection() -> TerminalSelection?  {
 })
 }
     
-    /**
-     * Colors resolve for this appearance from the next frame.
-     */
 open func setDark(dark: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_set_dark(
@@ -5098,9 +4363,6 @@ open func setDark(dark: Bool)  {try! rustCall() {
 }
 }
     
-    /**
-     * The keyboard came up or went away: programs that asked are told.
-     */
 open func setFocused(focused: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_set_focused(
@@ -5110,9 +4372,6 @@ open func setFocused(focused: Bool)  {try! rustCall() {
 }
 }
     
-    /**
-     * Plain text on screen (`all`: the whole scrollback).
-     */
 open func text(all: Bool) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -5123,9 +4382,6 @@ open func text(all: Bool) -> String  {
 })
 }
     
-    /**
-     * What the running program calls itself (cheap: no frame).
-     */
 open func title() -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -5135,9 +4391,6 @@ open func title() -> String?  {
 })
 }
     
-    /**
-     * Typed text (the software keyboard, a hardware key's character).
-     */
 open func typeText(text: String, modifiers: KeyModifiers)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_terminalsession_type_text(
@@ -5148,12 +4401,6 @@ open func typeText(text: String, modifiers: KeyModifiers)  {try! rustCall() {
 }
 }
     
-    /**
-     * Wheel movement in rows (positive = up) over cell `row`/`col`: pointer
-     * reports to a program tracking the pointer, arrow keys to a full-screen
-     * program that isn't (less, man), else nothing — the scrollback is the
-     * view's own (`scroll_to_position`). Returns whether a program took it.
-     */
 open func wheel(rows: Float, row: UInt16, col: UInt16) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -5216,15 +4463,9 @@ public func FfiConverterTypeTerminalSession_lower(_ value: TerminalSession) -> U
 
 
 
-/**
- * Registered faces + fallback measurer, shared by every transcript.
- */
 public protocol TextSystemProtocol: AnyObject, Sendable {
     
 }
-/**
- * Registered faces + fallback measurer, shared by every transcript.
- */
 open class TextSystem: TextSystemProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -5338,69 +4579,33 @@ public func FfiConverterTypeTextSystem_lower(_ value: TextSystem) -> UInt64 {
 
 
 
-/**
- * One transcript's layout engine.
- */
 public protocol TranscriptViewProtocol: AnyObject, Sendable {
     
-    /**
-     * Follow a session's transcript: every snapshot (coalesced by the
-     * client) becomes a layout input. Returns false for an unknown chat.
-     */
     func attach(client: CoreClient, chatId: String)  -> Bool
     
-    /**
-     * Follow a subagent's transcript, read-only: `doc_id` (spawned in
-     * `chat_id` — a chat, or a parent subagent's doc). `frozen`: it finished
-     * (its uploaded copy first). Returns false when the chat is unknown.
-     */
     func attachSubagent(client: CoreClient, chatId: String, docId: String, frozen: Bool)  -> Bool
     
     func close() 
     
-    /**
-     * The latest published frame.
-     */
     func frame()  -> LayoutFrame
     
-    /**
-     * Feed markdown fixtures directly (demo screens, benchmarks, tests).
-     */
     func setDebugEntries(entries: [DebugEntry], working: Bool) 
     
-    /**
-     * Render formulas (in `face`, at `size_percent` of the text around
-     * them, clamped to 75–200), or show them as their TeX source.
-     */
     func setMath(enabled: Bool, face: MathFace, sizePercent: UInt16) 
     
     func setViewport(width: Float, textScale: Float) 
     
-    /**
-     * Where this transcript's visuals load their scripts from (the chat's
-     * host device), and the screen's pixel density for their frames.
-     */
     func setVisualSource(client: CoreClient, deviceId: String, pixelScale: Float) 
     
-    /**
-     * Expand/collapse a disclosure (tool group, long user message).
-     */
     func toggle(key: UInt64) 
     
-    /**
-     * Flip one tool row's inline detail (`open` = its state as painted).
-     */
     func toggleDetail(row: UInt64, detail: UInt64, `open`: Bool) 
     
-    /**
-     * The live visual behind a `WidgetKind::Visual` (by its visual id).
-     */
     func visual(id: String)  -> VisualSession?
     
+    func workspaceChanged() 
+    
 }
-/**
- * One transcript's layout engine.
- */
 open class TranscriptView: TranscriptViewProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -5464,10 +4669,6 @@ public convenience init(text: TextSystem, listener: LayoutListener) {
     
 
     
-    /**
-     * Follow a session's transcript: every snapshot (coalesced by the
-     * client) becomes a layout input. Returns false for an unknown chat.
-     */
 open func attach(client: CoreClient, chatId: String) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -5479,11 +4680,6 @@ open func attach(client: CoreClient, chatId: String) -> Bool  {
 })
 }
     
-    /**
-     * Follow a subagent's transcript, read-only: `doc_id` (spawned in
-     * `chat_id` — a chat, or a parent subagent's doc). `frozen`: it finished
-     * (its uploaded copy first). Returns false when the chat is unknown.
-     */
 open func attachSubagent(client: CoreClient, chatId: String, docId: String, frozen: Bool) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -5505,9 +4701,6 @@ open func close()  {try! rustCall() {
 }
 }
     
-    /**
-     * The latest published frame.
-     */
 open func frame() -> LayoutFrame  {
     return try!  FfiConverterTypeLayoutFrame_lift(try! rustCall() {
         uniffiCallStatus in
@@ -5517,9 +4710,6 @@ open func frame() -> LayoutFrame  {
 })
 }
     
-    /**
-     * Feed markdown fixtures directly (demo screens, benchmarks, tests).
-     */
 open func setDebugEntries(entries: [DebugEntry], working: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_transcriptview_set_debug_entries(
@@ -5530,10 +4720,6 @@ open func setDebugEntries(entries: [DebugEntry], working: Bool)  {try! rustCall(
 }
 }
     
-    /**
-     * Render formulas (in `face`, at `size_percent` of the text around
-     * them, clamped to 75–200), or show them as their TeX source.
-     */
 open func setMath(enabled: Bool, face: MathFace, sizePercent: UInt16)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_transcriptview_set_math(
@@ -5555,10 +4741,6 @@ open func setViewport(width: Float, textScale: Float)  {try! rustCall() {
 }
 }
     
-    /**
-     * Where this transcript's visuals load their scripts from (the chat's
-     * host device), and the screen's pixel density for their frames.
-     */
 open func setVisualSource(client: CoreClient, deviceId: String, pixelScale: Float)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_transcriptview_set_visual_source(
@@ -5570,9 +4752,6 @@ open func setVisualSource(client: CoreClient, deviceId: String, pixelScale: Floa
 }
 }
     
-    /**
-     * Expand/collapse a disclosure (tool group, long user message).
-     */
 open func toggle(key: UInt64)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_transcriptview_toggle(
@@ -5582,9 +4761,6 @@ open func toggle(key: UInt64)  {try! rustCall() {
 }
 }
     
-    /**
-     * Flip one tool row's inline detail (`open` = its state as painted).
-     */
 open func toggleDetail(row: UInt64, detail: UInt64, `open`: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_transcriptview_toggle_detail(
@@ -5596,9 +4772,6 @@ open func toggleDetail(row: UInt64, detail: UInt64, `open`: Bool)  {try! rustCal
 }
 }
     
-    /**
-     * The live visual behind a `WidgetKind::Visual` (by its visual id).
-     */
 open func visual(id: String) -> VisualSession?  {
     return try!  FfiConverterOptionTypeVisualSession.lift(try! rustCall() {
         uniffiCallStatus in
@@ -5607,6 +4780,14 @@ open func visual(id: String) -> VisualSession?  {
         FfiConverterString.lower(id),uniffiCallStatus
     )
 })
+}
+    
+open func workspaceChanged()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_transcriptview_workspace_changed(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
 }
     
 
@@ -5659,17 +4840,11 @@ public func FfiConverterTypeTranscriptView_lower(_ value: TranscriptView) -> UIn
 
 
 
-/**
- * Upload progress: fraction of the file's bytes the host has committed.
- */
 public protocol UploadProgress: AnyObject, Sendable {
     
     func onProgress(fraction: Double) 
     
 }
-/**
- * Upload progress: fraction of the file's bytes the host has committed.
- */
 open class UploadProgressImpl: UploadProgress, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -5863,9 +5038,6 @@ public func FfiConverterTypeUploadProgress_lower(_ value: UploadProgress) -> UIn
 
 
 
-/**
- * Where a visual's output goes (called on its worker thread).
- */
 public protocol VisualListener: AnyObject, Sendable {
     
     func display(display: VisualDisplay) 
@@ -5873,9 +5045,6 @@ public protocol VisualListener: AnyObject, Sendable {
     func frame(frame: SurfaceFrame) 
     
 }
-/**
- * Where a visual's output goes (called on its worker thread).
- */
 open class VisualListenerImpl: VisualListener, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -6102,44 +5271,23 @@ public func FfiConverterTypeVisualListener_lower(_ value: VisualListener) -> UIn
 
 
 
-/**
- * One visual: the handle the platform paints and touches through.
- */
 public protocol VisualSessionProtocol: AnyObject, Sendable {
     
-    /**
-     * Tap a button, tab, toggle or tappable stack.
-     */
     func activate(control: UInt64) 
     
-    /**
-     * Start delivering displays and frames (replacing any listener).
-     */
     func attach(listener: VisualListener, dark: Bool, reduceMotion: Bool) 
     
-    /**
-     * Stop delivering (offscreen); animation pauses.
-     */
     func detach() 
     
-    /**
-     * A touch on a surface, in its coordinates.
-     */
     func pointer(surface: UInt64, phase: PointerPhase, x: Float, y: Float) 
     
     func setAppearance(dark: Bool) 
     
-    /**
-     * Move a slider to `fraction` (0–1) of its track.
-     */
     func slide(control: UInt64, fraction: Float) 
     
     func title()  -> String
     
 }
-/**
- * One visual: the handle the platform paints and touches through.
- */
 open class VisualSession: VisualSessionProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -6193,9 +5341,6 @@ open class VisualSession: VisualSessionProtocol, @unchecked Sendable {
     
 
     
-    /**
-     * Tap a button, tab, toggle or tappable stack.
-     */
 open func activate(control: UInt64)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_visualsession_activate(
@@ -6205,9 +5350,6 @@ open func activate(control: UInt64)  {try! rustCall() {
 }
 }
     
-    /**
-     * Start delivering displays and frames (replacing any listener).
-     */
 open func attach(listener: VisualListener, dark: Bool, reduceMotion: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_visualsession_attach(
@@ -6219,9 +5361,6 @@ open func attach(listener: VisualListener, dark: Bool, reduceMotion: Bool)  {try
 }
 }
     
-    /**
-     * Stop delivering (offscreen); animation pauses.
-     */
 open func detach()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_visualsession_detach(
@@ -6230,9 +5369,6 @@ open func detach()  {try! rustCall() {
 }
 }
     
-    /**
-     * A touch on a surface, in its coordinates.
-     */
 open func pointer(surface: UInt64, phase: PointerPhase, x: Float, y: Float)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_visualsession_pointer(
@@ -6254,9 +5390,6 @@ open func setAppearance(dark: Bool)  {try! rustCall() {
 }
 }
     
-    /**
-     * Move a slider to `fraction` (0–1) of its track.
-     */
 open func slide(control: UInt64, fraction: Float)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_visualsession_slide(
@@ -6328,9 +5461,6 @@ public func FfiConverterTypeVisualSession_lower(_ value: VisualSession) -> UInt6
 
 public protocol VoiceCallProtocol: AnyObject, Sendable {
     
-    /**
-     * Late native callbacks simply miss the retired request. No resume is possible.
-     */
     func completeMedia(requestId: UInt64, failure: VoiceMediaFailure?, sdp: String?, microphone: UInt16, speaker: UInt16) 
     
     func setMuted(muted: Bool) 
@@ -6391,9 +5521,6 @@ open class VoiceCall: VoiceCallProtocol, @unchecked Sendable {
     
 
     
-    /**
-     * Late native callbacks simply miss the retired request. No resume is possible.
-     */
 open func completeMedia(requestId: UInt64, failure: VoiceMediaFailure?, sdp: String?, microphone: UInt16, speaker: UInt16)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_voicecall_complete_media(
@@ -6676,9 +5803,6 @@ public protocol VoiceSessionListener: AnyObject, Sendable {
     
     func onVoiceState(state: VoiceCallState) 
     
-    /**
-     * Terminal, exactly once. `None` is an orderly end.
-     */
     func onVoiceClosed(reason: VoiceEndReason?) 
     
 }
@@ -6744,9 +5868,6 @@ open func onVoiceState(state: VoiceCallState)  {try! rustCall() {
 }
 }
     
-    /**
-     * Terminal, exactly once. `None` is an orderly end.
-     */
 open func onVoiceClosed(reason: VoiceEndReason?)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_voicesessionlistener_on_voice_closed(
@@ -6909,53 +6030,18 @@ public func FfiConverterTypeVoiceSessionListener_lower(_ value: VoiceSessionList
 
 
 
-/**
- * How an agent signs in, from the rules every platform's Providers follows.
- */
 public struct AgentLoginRules: Equatable, Hashable {
-    /**
-     * The agent's display name ("Claude Code"); empty for one Zeron doesn't
-     * sign in to.
-     */
     public var name: String
-    /**
-     * The agent has accounts Zeron can sign in to at all.
-     */
     public var signsIn: Bool
-    /**
-     * Zeron switches between its accounts (not Hermes, not Antigravity).
-     */
     public var switches: Bool
-    /**
-     * It holds one login: once connected there is nothing to add.
-     */
     public var keepsOneLogin: Bool
     public var reportsUsage: Bool
-    /**
-     * A standing note for an agent whose accounts work differently.
-     */
     public var note: String?
     public var options: [LoginOptionInfo]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * The agent's display name ("Claude Code"); empty for one Zeron doesn't
-         * sign in to.
-         */name: String, 
-        /**
-         * The agent has accounts Zeron can sign in to at all.
-         */signsIn: Bool, 
-        /**
-         * Zeron switches between its accounts (not Hermes, not Antigravity).
-         */switches: Bool, 
-        /**
-         * It holds one login: once connected there is nothing to add.
-         */keepsOneLogin: Bool, reportsUsage: Bool, 
-        /**
-         * A standing note for an agent whose accounts work differently.
-         */note: String?, options: [LoginOptionInfo]) {
+    public init(name: String, signsIn: Bool, switches: Bool, keepsOneLogin: Bool, reportsUsage: Bool, note: String?, options: [LoginOptionInfo]) {
         self.name = name
         self.signsIn = signsIn
         self.switches = switches
@@ -7074,17 +6160,11 @@ public func FfiConverterTypeAppshotLabel_lower(_ value: AppshotLabel) -> RustBuf
 
 public struct AuthExchange: Equatable, Hashable {
     public var user: AuthUser
-    /**
-     * Unscoped pair: refresh with an organization id before use.
-     */
     public var tokens: AuthTokens
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(user: AuthUser, 
-        /**
-         * Unscoped pair: refresh with an organization id before use.
-         */tokens: AuthTokens) {
+    public init(user: AuthUser, tokens: AuthTokens) {
         self.user = user
         self.tokens = tokens
     }
@@ -7307,23 +6387,14 @@ public func FfiConverterTypeAuthUser_lower(_ value: AuthUser) -> RustBuffer {
 
 
 public struct BillingInfo: Equatable, Hashable {
-    /**
-     * Stripe is set up on this server.
-     */
     public var available: Bool
     public var plan: BillingPlanInfo?
-    /**
-     * `active` · `trialing` · `past_due` · …
-     */
     public var planStatus: String?
     public var periodEndMs: Int64?
     public var cancelAtPeriodEnd: Bool
     public var creditsTotal: Double
     public var creditsMonthly: Double
     public var creditsMonthlyTotal: Double
-    /**
-     * When this period's plan credits reset (epoch ms).
-     */
     public var creditsMonthlyEndsMs: Int64?
     public var creditsExtra: Double
     public var plans: [BillingPlanInfo]
@@ -7333,16 +6404,7 @@ public struct BillingInfo: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Stripe is set up on this server.
-         */available: Bool, plan: BillingPlanInfo?, 
-        /**
-         * `active` · `trialing` · `past_due` · …
-         */planStatus: String?, periodEndMs: Int64?, cancelAtPeriodEnd: Bool, creditsTotal: Double, creditsMonthly: Double, creditsMonthlyTotal: Double, 
-        /**
-         * When this period's plan credits reset (epoch ms).
-         */creditsMonthlyEndsMs: Int64?, creditsExtra: Double, plans: [BillingPlanInfo], packPriceCents: UInt32, packCredits: Double, hasCustomer: Bool) {
+    public init(available: Bool, plan: BillingPlanInfo?, planStatus: String?, periodEndMs: Int64?, cancelAtPeriodEnd: Bool, creditsTotal: Double, creditsMonthly: Double, creditsMonthlyTotal: Double, creditsMonthlyEndsMs: Int64?, creditsExtra: Double, plans: [BillingPlanInfo], packPriceCents: UInt32, packCredits: Double, hasCustomer: Bool) {
         self.available = available
         self.plan = plan
         self.planStatus = planStatus
@@ -7497,21 +6559,11 @@ public struct BoxPrim: Equatable, Hashable {
     public var style: BoxStyle
     public var color: ColorRole
     public var scroller: UInt32?
-    /**
-     * For a formula's fills (rules, decoration lines): the UTF-16 offset of
-     * its placeholder, so the streaming veil fades them with the formula's
-     * glyphs. `None`: painted with the row's settled boxes.
-     */
     public var start: UInt32?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(x: Float, y: Float, w: Float, h: Float, radius: Float, style: BoxStyle, color: ColorRole, scroller: UInt32?, 
-        /**
-         * For a formula's fills (rules, decoration lines): the UTF-16 offset of
-         * its placeholder, so the streaming veil fades them with the formula's
-         * glyphs. `None`: painted with the row's settled boxes.
-         */start: UInt32?) {
+    public init(x: Float, y: Float, w: Float, h: Float, radius: Float, style: BoxStyle, color: ColorRole, scroller: UInt32?, start: UInt32?) {
         self.x = x
         self.y = y
         self.w = w
@@ -7581,33 +6633,15 @@ public func FfiConverterTypeBoxPrim_lower(_ value: BoxPrim) -> RustBuffer {
 
 
 public struct CaptionFrame: Equatable, Hashable {
-    /**
-     * The tail of the utterance to show (ellipsized in front when long).
-     */
     public var text: String
     public var spans: [CaptionSpan]
-    /**
-     * The previous utterance while it fades out, and its opacity.
-     */
     public var previous: String?
     public var previousAlpha: Float
-    /**
-     * Something is still fading: ask for the next frame.
-     */
     public var animating: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * The tail of the utterance to show (ellipsized in front when long).
-         */text: String, spans: [CaptionSpan], 
-        /**
-         * The previous utterance while it fades out, and its opacity.
-         */previous: String?, previousAlpha: Float, 
-        /**
-         * Something is still fading: ask for the next frame.
-         */animating: Bool) {
+    public init(text: String, spans: [CaptionSpan], previous: String?, previousAlpha: Float, animating: Bool) {
         self.text = text
         self.spans = spans
         self.previous = previous
@@ -7664,9 +6698,6 @@ public func FfiConverterTypeCaptionFrame_lower(_ value: CaptionFrame) -> RustBuf
 }
 
 
-/**
- * A veiled UTF-16 range of the caption and its opacity (0..1).
- */
 public struct CaptionSpan: Equatable, Hashable {
     public var start: UInt32
     public var end: UInt32
@@ -7725,37 +6756,16 @@ public func FfiConverterTypeCaptionSpan_lower(_ value: CaptionSpan) -> RustBuffe
 }
 
 
-/**
- * A chat's run configuration. Ids are wire strings.
- */
 public struct ChatConfig: Equatable, Hashable {
-    /**
-     * `claude-code`, `codex`, …
-     */
     public var harness: String
     public var model: String?
-    /**
-     * `low` … `ultrathink`.
-     */
     public var reasoning: String?
-    /**
-     * Model option id → choice id (`contextWindow` → `1m`).
-     */
     public var modelOptions: [String: String]
     public var sandbox: SandboxLevel
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * `claude-code`, `codex`, …
-         */harness: String, model: String?, 
-        /**
-         * `low` … `ultrathink`.
-         */reasoning: String?, 
-        /**
-         * Model option id → choice id (`contextWindow` → `1m`).
-         */modelOptions: [String: String], sandbox: SandboxLevel) {
+    public init(harness: String, model: String?, reasoning: String?, modelOptions: [String: String], sandbox: SandboxLevel) {
         self.harness = harness
         self.model = model
         self.reasoning = reasoning
@@ -7812,15 +6822,9 @@ public func FfiConverterTypeChatConfig_lower(_ value: ChatConfig) -> RustBuffer 
 }
 
 
-/**
- * One login Cloud keeps for a provider.
- */
 public struct CloudAccountInfo: Equatable, Hashable {
     public var slot: String
     public var active: Bool
-    /**
-     * `oauth` (a subscription sign-in) or `key`.
-     */
     public var kind: String
     public var email: String?
     public var displayName: String?
@@ -7830,10 +6834,7 @@ public struct CloudAccountInfo: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(slot: String, active: Bool, 
-        /**
-         * `oauth` (a subscription sign-in) or `key`.
-         */kind: String, email: String?, displayName: String?, organization: String?, plan: String?, needsReconnect: Bool) {
+    public init(slot: String, active: Bool, kind: String, email: String?, displayName: String?, organization: String?, plan: String?, needsReconnect: Bool) {
         self.slot = slot
         self.active = active
         self.kind = kind
@@ -7900,18 +6901,9 @@ public func FfiConverterTypeCloudAccountInfo_lower(_ value: CloudAccountInfo) ->
 
 
 public struct CloudInfo: Equatable, Hashable {
-    /**
-     * This account can use Cloud (signed in, an edge with Cloud).
-     */
     public var available: Bool
-    /**
-     * `off` · `ready` · `deleting` · `error` …
-     */
     public var state: String
     public var deviceId: String?
-    /**
-     * Credits left (plan + extra − unmetered use).
-     */
     public var credits: Double?
     public var awakeSessions: UInt32
     public var maxAwakeSessions: UInt32
@@ -7919,16 +6911,7 @@ public struct CloudInfo: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * This account can use Cloud (signed in, an edge with Cloud).
-         */available: Bool, 
-        /**
-         * `off` · `ready` · `deleting` · `error` …
-         */state: String, deviceId: String?, 
-        /**
-         * Credits left (plan + extra − unmetered use).
-         */credits: Double?, awakeSessions: UInt32, maxAwakeSessions: UInt32, error: String?) {
+    public init(available: Bool, state: String, deviceId: String?, credits: Double?, awakeSessions: UInt32, maxAwakeSessions: UInt32, error: String?) {
         self.available = available
         self.state = state
         self.deviceId = deviceId
@@ -8057,22 +7040,13 @@ public func FfiConverterTypeCloudSessionInfo_lower(_ value: CloudSessionInfo) ->
 }
 
 
-/**
- * A Cloud login's plan usage.
- */
 public struct CloudUsageInfo: Equatable, Hashable {
     public var windows: [UsageWindowInfo]
-    /**
-     * The live plan ("ChatGPT Plus"), when the reply names it.
-     */
     public var plan: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(windows: [UsageWindowInfo], 
-        /**
-         * The live plan ("ChatGPT Plus"), when the reply names it.
-         */plan: String?) {
+    public init(windows: [UsageWindowInfo], plan: String?) {
         self.windows = windows
         self.plan = plan
     }
@@ -8120,84 +7094,27 @@ public func FfiConverterTypeCloudUsageInfo_lower(_ value: CloudUsageInfo) -> Rus
 }
 
 
-/**
- * Everything the composer and its status strip render.
- */
 public struct ComposerState: Equatable, Hashable {
     public var chatId: String
     public var revision: UInt64
     public var title: String
     public var host: HostInfo
     public var live: LiveStatus
-    /**
-     * The shared queue, delivery order.
-     */
     public var queue: [QueueItem]
-    /**
-     * This device's unadopted sends, oldest first.
-     */
     public var pendingSends: [PendingSend]
-    /**
-     * Headline state of the oldest pending send.
-     */
     public var sendState: SendState?
-    /**
-     * A send now would queue rather than deliver promptly.
-     */
     public var deliveryDegraded: Bool
     public var room: RoomState
-    /**
-     * Attachment escort progress (0..1).
-     */
     public var transferProgress: Double?
-    /**
-     * Answer this instead of typing.
-     */
     public var openInput: InputRequest?
-    /**
-     * Last queue action failure.
-     */
     public var queueError: String?
-    /**
-     * Scroll-to-own-send target.
-     */
     public var lastSubmittedMessageId: String?
     public var contextUsage: ContextUsage?
-    /**
-     * What to show in place of an empty transcript, if anything.
-     */
     public var transcriptLoad: TranscriptLoad
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(chatId: String, revision: UInt64, title: String, host: HostInfo, live: LiveStatus, 
-        /**
-         * The shared queue, delivery order.
-         */queue: [QueueItem], 
-        /**
-         * This device's unadopted sends, oldest first.
-         */pendingSends: [PendingSend], 
-        /**
-         * Headline state of the oldest pending send.
-         */sendState: SendState?, 
-        /**
-         * A send now would queue rather than deliver promptly.
-         */deliveryDegraded: Bool, room: RoomState, 
-        /**
-         * Attachment escort progress (0..1).
-         */transferProgress: Double?, 
-        /**
-         * Answer this instead of typing.
-         */openInput: InputRequest?, 
-        /**
-         * Last queue action failure.
-         */queueError: String?, 
-        /**
-         * Scroll-to-own-send target.
-         */lastSubmittedMessageId: String?, contextUsage: ContextUsage?, 
-        /**
-         * What to show in place of an empty transcript, if anything.
-         */transcriptLoad: TranscriptLoad) {
+    public init(chatId: String, revision: UInt64, title: String, host: HostInfo, live: LiveStatus, queue: [QueueItem], pendingSends: [PendingSend], sendState: SendState?, deliveryDegraded: Bool, room: RoomState, transferProgress: Double?, openInput: InputRequest?, queueError: String?, lastSubmittedMessageId: String?, contextUsage: ContextUsage?, transcriptLoad: TranscriptLoad) {
         self.chatId = chatId
         self.revision = revision
         self.title = title
@@ -8289,31 +7206,13 @@ public func FfiConverterTypeComposerState_lower(_ value: ComposerState) -> RustB
 
 public struct Connectivity: Equatable, Hashable {
     public var state: ConnectivityState
-    /**
-     * Epoch ms of the next scheduled redial (countdown), if any.
-     */
     public var retryAtMs: Int64?
-    /**
-     * The failure that started the current outage.
-     */
     public var lastFailure: String?
-    /**
-     * Open chats whose room is graced-degraded.
-     */
     public var degradedChats: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(state: ConnectivityState, 
-        /**
-         * Epoch ms of the next scheduled redial (countdown), if any.
-         */retryAtMs: Int64?, 
-        /**
-         * The failure that started the current outage.
-         */lastFailure: String?, 
-        /**
-         * Open chats whose room is graced-degraded.
-         */degradedChats: [String]) {
+    public init(state: ConnectivityState, retryAtMs: Int64?, lastFailure: String?, degradedChats: [String]) {
         self.state = state
         self.retryAtMs = retryAtMs
         self.lastFailure = lastFailure
@@ -8421,61 +7320,18 @@ public func FfiConverterTypeContextUsage_lower(_ value: ContextUsage) -> RustBuf
 }
 
 
-/**
- * Static per-install configuration.
- */
 public struct CoreConfig: Equatable, Hashable {
-    /**
-     * Edge base URL (`auth_production_edge_url()` for prod).
-     */
     public var edgeUrl: String
-    /**
-     * Writable directory for registry/doc snapshots and caches, scoped by
-     * the platform to the signed-in identity (sign-out wipes it).
-     */
     public var dataDir: String
-    /**
-     * Stable device id (`ios-xxxxxxxx`), stamped on every command/queue row.
-     */
     public var deviceId: String
-    /**
-     * Human name for presence/attribution ("Wing's iPhone").
-     */
     public var deviceName: String
-    /**
-     * `ios` / `android`.
-     */
     public var platform: String
     public var appVersion: String
-    /**
-     * Run the relay layer (docs/design/relay-mobile.md). Off, this device sends what
-     * a shipped phone does, and holds its account's chats on stored rows.
-     */
     public var relayLayer: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Edge base URL (`auth_production_edge_url()` for prod).
-         */edgeUrl: String, 
-        /**
-         * Writable directory for registry/doc snapshots and caches, scoped by
-         * the platform to the signed-in identity (sign-out wipes it).
-         */dataDir: String, 
-        /**
-         * Stable device id (`ios-xxxxxxxx`), stamped on every command/queue row.
-         */deviceId: String, 
-        /**
-         * Human name for presence/attribution ("Wing's iPhone").
-         */deviceName: String, 
-        /**
-         * `ios` / `android`.
-         */platform: String, appVersion: String, 
-        /**
-         * Run the relay layer (docs/design/relay-mobile.md). Off, this device sends what
-         * a shipped phone does, and holds its account's chats on stored rows.
-         */relayLayer: Bool = false) {
+    public init(edgeUrl: String, dataDir: String, deviceId: String, deviceName: String, platform: String, appVersion: String, relayLayer: Bool = false) {
         self.edgeUrl = edgeUrl
         self.dataDir = dataDir
         self.deviceId = deviceId
@@ -8538,9 +7394,6 @@ public func FfiConverterTypeCoreConfig_lower(_ value: CoreConfig) -> RustBuffer 
 }
 
 
-/**
- * A debug/demo transcript entry (markdown text), for fixtures and benches.
- */
 public struct DebugEntry: Equatable, Hashable {
     public var id: String
     public var user: Bool
@@ -8605,25 +7458,13 @@ public func FfiConverterTypeDebugEntry_lower(_ value: DebugEntry) -> RustBuffer 
 
 public struct DemoOptions: Equatable, Hashable {
     public var fixture: DemoFixture
-    /**
-     * Size of the flagship chat's (`chat-veil`) transcript.
-     */
     public var transcriptScale: TranscriptScale
     public var streamSpeed: StreamSpeed
-    /**
-     * Repeat the scripted reply 12× (long streaming stress).
-     */
     public var longReply: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(fixture: DemoFixture, 
-        /**
-         * Size of the flagship chat's (`chat-veil`) transcript.
-         */transcriptScale: TranscriptScale, streamSpeed: StreamSpeed, 
-        /**
-         * Repeat the scripted reply 12× (long streaming stress).
-         */longReply: Bool) {
+    public init(fixture: DemoFixture, transcriptScale: TranscriptScale, streamSpeed: StreamSpeed, longReply: Bool) {
         self.fixture = fixture
         self.transcriptScale = transcriptScale
         self.streamSpeed = streamSpeed
@@ -8679,53 +7520,21 @@ public func FfiConverterTypeDemoOptions_lower(_ value: DemoOptions) -> RustBuffe
 
 public struct DeviceAccountInfo: Equatable, Hashable {
     public var id: String
-    /**
-     * `claude-code` · `codex` · …
-     */
     public var harness: String
     public var email: String?
     public var displayName: String?
     public var planLabel: String?
     public var active: Bool
-    /**
-     * Can be switched to / removed (false for logins Zeron can't read).
-     */
     public var switchable: Bool
-    /**
-     * An API key rather than an account.
-     */
     public var apiKey: Bool
     public var organization: String?
-    /**
-     * The upstream login of an agent that keeps one per model provider
-     * (OpenCode's `openai`, …).
-     */
     public var provider: String?
     public var usage: [UsageWindowInfo]
-    /**
-     * Why usage couldn't be read ("Sign in again", "Rate limited …").
-     */
     public var usageError: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, 
-        /**
-         * `claude-code` · `codex` · …
-         */harness: String, email: String?, displayName: String?, planLabel: String?, active: Bool, 
-        /**
-         * Can be switched to / removed (false for logins Zeron can't read).
-         */switchable: Bool, 
-        /**
-         * An API key rather than an account.
-         */apiKey: Bool, organization: String?, 
-        /**
-         * The upstream login of an agent that keeps one per model provider
-         * (OpenCode's `openai`, …).
-         */provider: String?, usage: [UsageWindowInfo], 
-        /**
-         * Why usage couldn't be read ("Sign in again", "Rate limited …").
-         */usageError: String?) {
+    public init(id: String, harness: String, email: String?, displayName: String?, planLabel: String?, active: Bool, switchable: Bool, apiKey: Bool, organization: String?, provider: String?, usage: [UsageWindowInfo], usageError: String?) {
         self.id = id
         self.harness = harness
         self.email = email
@@ -8803,25 +7612,14 @@ public func FfiConverterTypeDeviceAccountInfo_lower(_ value: DeviceAccountInfo) 
 }
 
 
-/**
- * A computer's sign-in under way: open `url` in an auth sheet waiting for
- * the `done_url` scheme; poll until done — or, `paste_code`, take the code
- * the page shows back with `device_login_complete`.
- */
 public struct DeviceLoginInfo: Equatable, Hashable {
     public var loginId: String
-    /**
-     * Empty when the page is only known later (a poll carries it).
-     */
     public var url: String
     public var pasteCode: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(loginId: String, 
-        /**
-         * Empty when the page is only known later (a poll carries it).
-         */url: String, pasteCode: Bool) {
+    public init(loginId: String, url: String, pasteCode: Bool) {
         self.loginId = loginId
         self.url = url
         self.pasteCode = pasteCode
@@ -8873,25 +7671,13 @@ public func FfiConverterTypeDeviceLoginInfo_lower(_ value: DeviceLoginInfo) -> R
 
 
 public struct DeviceLoginPollInfo: Equatable, Hashable {
-    /**
-     * `pending` · `done` · `error`.
-     */
     public var status: String
     public var message: String?
-    /**
-     * A page first known now, to open.
-     */
     public var url: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * `pending` · `done` · `error`.
-         */status: String, message: String?, 
-        /**
-         * A page first known now, to open.
-         */url: String?) {
+    public init(status: String, message: String?, url: String?) {
         self.status = status
         self.message = message
         self.url = url
@@ -8950,19 +7736,13 @@ public struct DeviceView: Equatable, Hashable {
     public var lastSeenMs: Int64?
     public var version: String?
     public var capabilities: [String]
-    /**
-     * Can run sessions (desktop/server engines — not phones).
-     */
     public var isExecutionHost: Bool
     public var isSelf: Bool
     public var sessionCount: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, platform: String, online: Bool, lastSeenMs: Int64?, version: String?, capabilities: [String], 
-        /**
-         * Can run sessions (desktop/server engines — not phones).
-         */isExecutionHost: Bool, isSelf: Bool, sessionCount: UInt32) {
+    public init(id: String, name: String, platform: String, online: Bool, lastSeenMs: Int64?, version: String?, capabilities: [String], isExecutionHost: Bool, isSelf: Bool, sessionCount: UInt32) {
         self.id = id
         self.name = name
         self.platform = platform
@@ -9088,11 +7868,6 @@ public func FfiConverterTypeFaceData_lower(_ value: FaceData) -> RustBuffer {
 }
 
 
-/**
- * An overflow fade: runs whose baseline falls inside the rect's vertical
- * band are painted through an alpha ramp — the text itself fades, so it
- * works over any background.
- */
 public struct Fade: Equatable, Hashable {
     public var x: Float
     public var y: Float
@@ -9163,9 +7938,6 @@ public func FfiConverterTypeFade_lower(_ value: Fade) -> RustBuffer {
 }
 
 
-/**
- * A workspace file or folder for `@` mentions.
- */
 public struct FileMatch: Equatable, Hashable {
     public var path: String
     public var isDir: Bool
@@ -9336,10 +8108,6 @@ public func FfiConverterTypeFolderListing_lower(_ value: FolderListing) -> RustB
 }
 
 
-/**
- * Premultiplied BGRA8, top row first (CoreGraphics' native
- * `byteOrder32Little | premultipliedFirst`).
- */
 public struct FrameImage: Equatable, Hashable {
     public var width: UInt32
     public var height: UInt32
@@ -9398,35 +8166,14 @@ public func FfiConverterTypeFrameImage_lower(_ value: FrameImage) -> RustBuffer 
 }
 
 
-/**
- * The Threads page — the desktop sidebar order.
- */
 public struct FrontPage: Equatable, Hashable {
-    /**
-     * Shared manual pin order.
-     */
     public var pinned: [SessionRow]
-    /**
-     * User sections ("folders"), each in recency order.
-     */
     public var sections: [SectionView]
-    /**
-     * Everything else, by recency.
-     */
     public var recent: [SessionRow]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Shared manual pin order.
-         */pinned: [SessionRow], 
-        /**
-         * User sections ("folders"), each in recency order.
-         */sections: [SectionView], 
-        /**
-         * Everything else, by recency.
-         */recent: [SessionRow]) {
+    public init(pinned: [SessionRow], sections: [SectionView], recent: [SessionRow]) {
         self.pinned = pinned
         self.sections = sections
         self.recent = recent
@@ -9478,19 +8225,13 @@ public func FfiConverterTypeFrontPage_lower(_ value: FrontPage) -> RustBuffer {
 
 
 public struct GithubConnectInfo: Equatable, Hashable {
-    /**
-     * `pending` · `connected` · `failed`.
-     */
     public var state: String
     public var account: String?
     public var error: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * `pending` · `connected` · `failed`.
-         */state: String, account: String?, error: String?) {
+    public init(state: String, account: String?, error: String?) {
         self.state = state
         self.account = account
         self.error = error
@@ -9541,9 +8282,6 @@ public func FfiConverterTypeGithubConnectInfo_lower(_ value: GithubConnectInfo) 
 }
 
 
-/**
- * GitHub's device flow: show `user_code`, open `verification_uri`, poll.
- */
 public struct GithubDeviceFlowInfo: Equatable, Hashable {
     public var flowId: String
     public var userCode: String
@@ -9611,9 +8349,6 @@ public func FfiConverterTypeGithubDeviceFlowInfo_lower(_ value: GithubDeviceFlow
 
 
 public struct GithubRepoInfo: Equatable, Hashable {
-    /**
-     * `owner/name`.
-     */
     public var fullName: String
     public var defaultBranch: String
     public var `private`: Bool
@@ -9622,10 +8357,7 @@ public struct GithubRepoInfo: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * `owner/name`.
-         */fullName: String, defaultBranch: String, `private`: Bool, description: String?, pushedAtMs: Int64) {
+    public init(fullName: String, defaultBranch: String, `private`: Bool, description: String?, pushedAtMs: Int64) {
         self.fullName = fullName
         self.defaultBranch = defaultBranch
         self.`private` = `private`
@@ -9682,38 +8414,19 @@ public func FfiConverterTypeGithubRepoInfo_lower(_ value: GithubRepoInfo) -> Rus
 }
 
 
-/**
- * One glyph of a math formula: glyph id `glyph` of math font `font` (an
- * index for [`math_font_data`]) drawn at `size` with its origin at
- * (`x`, `y`). Rules (fraction bars, radicals) are plain [`BoxPrim`] fills.
- */
 public struct GlyphPrim: Equatable, Hashable {
     public var font: UInt8
     public var glyph: UInt16
     public var x: Float
-    /**
-     * Baseline.
-     */
     public var y: Float
     public var size: Float
     public var color: ColorRole
     public var scroller: UInt32?
-    /**
-     * UTF-16 offset in the row text of the formula's placeholder (U+FFFC),
-     * so the streaming veil splits glyphs where it splits runs.
-     */
     public var start: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(font: UInt8, glyph: UInt16, x: Float, 
-        /**
-         * Baseline.
-         */y: Float, size: Float, color: ColorRole, scroller: UInt32?, 
-        /**
-         * UTF-16 offset in the row text of the formula's placeholder (U+FFFC),
-         * so the streaming veil splits glyphs where it splits runs.
-         */start: UInt32) {
+    public init(font: UInt8, glyph: UInt16, x: Float, y: Float, size: Float, color: ColorRole, scroller: UInt32?, start: UInt32) {
         self.font = font
         self.glyph = glyph
         self.x = x
@@ -9783,34 +8496,16 @@ public struct HarnessInfo: Equatable, Hashable {
     public var id: String
     public var label: String
     public var supportsSteering: Bool?
-    /**
-     * `step-boundary` / `turn-boundary`.
-     */
     public var steeringMode: String?
     public var reasoningLevels: [String]
     public var installed: Bool
     public var enabled: Bool?
-    /**
-     * Installed and not disabled on the device.
-     */
     public var offered: Bool
-    /**
-     * Steers mid-turn (unknown until a live catalog).
-     */
     public var midTurnSteering: Bool?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, label: String, supportsSteering: Bool?, 
-        /**
-         * `step-boundary` / `turn-boundary`.
-         */steeringMode: String?, reasoningLevels: [String], installed: Bool, enabled: Bool?, 
-        /**
-         * Installed and not disabled on the device.
-         */offered: Bool, 
-        /**
-         * Steers mid-turn (unknown until a live catalog).
-         */midTurnSteering: Bool?) {
+    public init(id: String, label: String, supportsSteering: Bool?, steeringMode: String?, reasoningLevels: [String], installed: Bool, enabled: Bool?, offered: Bool, midTurnSteering: Bool?) {
         self.id = id
         self.label = label
         self.supportsSteering = supportsSteering
@@ -9885,31 +8580,13 @@ public struct HostCapabilities: Equatable, Hashable {
     public var queueAttachments: Bool
     public var cleanAttachmentText: Bool
     public var queueEditLease: Bool
-    /**
-     * Host ≥ 0.2.12: attachments ride `pending://` refs.
-     */
     public var queuedAttachments: Bool
-    /**
-     * The chat's harness steers mid-turn (unknown until a live catalog).
-     */
     public var midTurnSteering: Bool?
-    /**
-     * The host moves the chat to another provider between turns.
-     */
     public var providerSwitch: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(messageQueue: Bool, queueActions: Bool, queueAttachments: Bool, cleanAttachmentText: Bool, queueEditLease: Bool, 
-        /**
-         * Host ≥ 0.2.12: attachments ride `pending://` refs.
-         */queuedAttachments: Bool, 
-        /**
-         * The chat's harness steers mid-turn (unknown until a live catalog).
-         */midTurnSteering: Bool?, 
-        /**
-         * The host moves the chat to another provider between turns.
-         */providerSwitch: Bool) {
+    public init(messageQueue: Bool, queueActions: Bool, queueAttachments: Bool, cleanAttachmentText: Bool, queueEditLease: Bool, queuedAttachments: Bool, midTurnSteering: Bool?, providerSwitch: Bool) {
         self.messageQueue = messageQueue
         self.queueActions = queueActions
         self.queueAttachments = queueAttachments
@@ -10041,13 +8718,15 @@ public struct InputRequest: Equatable, Hashable {
     public var entryId: String
     public var requestId: String
     public var questions: [UserInputQuestion]
+    public var isApproval: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(entryId: String, requestId: String, questions: [UserInputQuestion]) {
+    public init(entryId: String, requestId: String, questions: [UserInputQuestion], isApproval: Bool) {
         self.entryId = entryId
         self.requestId = requestId
         self.questions = questions
+        self.isApproval = isApproval
     }
 
     
@@ -10068,7 +8747,8 @@ public struct FfiConverterTypeInputRequest: FfiConverterRustBuffer {
             try InputRequest(
                 entryId: FfiConverterString.read(from: &buf), 
                 requestId: FfiConverterString.read(from: &buf), 
-                questions: FfiConverterSequenceTypeUserInputQuestion.read(from: &buf)
+                questions: FfiConverterSequenceTypeUserInputQuestion.read(from: &buf), 
+                isApproval: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -10076,6 +8756,7 @@ public struct FfiConverterTypeInputRequest: FfiConverterRustBuffer {
         FfiConverterString.write(value.entryId, into: &buf)
         FfiConverterString.write(value.requestId, into: &buf)
         FfiConverterSequenceTypeUserInputQuestion.write(value.questions, into: &buf)
+        FfiConverterBool.write(value.isApproval, into: &buf)
     }
 }
 
@@ -10153,9 +8834,6 @@ public func FfiConverterTypeKeyModifiers_lower(_ value: KeyModifiers) -> RustBuf
 }
 
 
-/**
- * A tappable link region (one per fragment; multi-line links repeat).
- */
 public struct LinkHit: Equatable, Hashable {
     public var x: Float
     public var y: Float
@@ -10227,39 +8905,15 @@ public func FfiConverterTypeLinkHit_lower(_ value: LinkHit) -> RustBuffer {
 
 
 public struct LiveStatus: Equatable, Hashable {
-    /**
-     * Display status (an in-flight send reads Working).
-     */
     public var indicator: ChatIndicator
-    /**
-     * A turn is actually running on the host (sends queue/steer).
-     */
     public var turnRunning: Bool
     public var workingSinceMs: Int64?
-    /**
-     * The newest transcript entry is streaming.
-     */
     public var streaming: Bool
-    /**
-     * Stop is meaningful.
-     */
     public var canInterrupt: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Display status (an in-flight send reads Working).
-         */indicator: ChatIndicator, 
-        /**
-         * A turn is actually running on the host (sends queue/steer).
-         */turnRunning: Bool, workingSinceMs: Int64?, 
-        /**
-         * The newest transcript entry is streaming.
-         */streaming: Bool, 
-        /**
-         * Stop is meaningful.
-         */canInterrupt: Bool) {
+    public init(indicator: ChatIndicator, turnRunning: Bool, workingSinceMs: Int64?, streaming: Bool, canInterrupt: Bool) {
         self.indicator = indicator
         self.turnRunning = turnRunning
         self.workingSinceMs = workingSinceMs
@@ -10317,26 +8971,14 @@ public func FfiConverterTypeLiveStatus_lower(_ value: LiveStatus) -> RustBuffer 
 
 
 public struct LoginOptionInfo: Equatable, Hashable {
-    /**
-     * The engine's `provider` (`None`: the agent's only login).
-     */
     public var provider: String?
     public var label: String
-    /**
-     * The add row's title with no account yet, and with some.
-     */
     public var firstTitle: String
     public var moreTitle: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * The engine's `provider` (`None`: the agent's only login).
-         */provider: String?, label: String, 
-        /**
-         * The add row's title with no account yet, and with some.
-         */firstTitle: String, moreTitle: String) {
+    public init(provider: String?, label: String, firstTitle: String, moreTitle: String) {
         self.provider = provider
         self.label = label
         self.firstTitle = firstTitle
@@ -10394,25 +9036,13 @@ public struct ModelInfo: Equatable, Hashable {
     public var id: String
     public var label: String
     public var description: String?
-    /**
-     * Wire effort values; empty = no effort ladder.
-     */
     public var reasoningLevels: [String]
     public var options: [ModelOption]
-    /**
-     * The picker's default effort for this model.
-     */
     public var defaultReasoning: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, label: String, description: String?, 
-        /**
-         * Wire effort values; empty = no effort ladder.
-         */reasoningLevels: [String], options: [ModelOption], 
-        /**
-         * The picker's default effort for this model.
-         */defaultReasoning: String?) {
+    public init(id: String, label: String, description: String?, reasoningLevels: [String], options: [ModelOption], defaultReasoning: String?) {
         self.id = id
         self.label = label
         self.description = description
@@ -10591,25 +9221,13 @@ public func FfiConverterTypeModelOptionChoice_lower(_ value: ModelOptionChoice) 
 public struct NewSession: Equatable, Hashable {
     public var target: SessionTarget
     public var config: ChatConfig?
-    /**
-     * Branch stamped from the first frame (picked ref).
-     */
     public var branch: String?
-    /**
-     * Checkout override (an existing worktree's path).
-     */
     public var cwd: String?
     public var title: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(target: SessionTarget, config: ChatConfig?, 
-        /**
-         * Branch stamped from the first frame (picked ref).
-         */branch: String?, 
-        /**
-         * Checkout override (an existing worktree's path).
-         */cwd: String?, title: String?) {
+    public init(target: SessionTarget, config: ChatConfig?, branch: String?, cwd: String?, title: String?) {
         self.target = target
         self.config = config
         self.branch = branch
@@ -10667,19 +9285,13 @@ public func FfiConverterTypeNewSession_lower(_ value: NewSession) -> RustBuffer 
 
 
 public struct OrbFrame: Equatable, Hashable {
-    /**
-     * Edge length of the artwork box, in logical points.
-     */
     public var size: Float
     public var lines: [Float]
     public var dots: [Float]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Edge length of the artwork box, in logical points.
-         */size: Float, lines: [Float], dots: [Float]) {
+    public init(size: Float, lines: [Float], dots: [Float]) {
         self.size = size
         self.lines = lines
         self.dots = dots
@@ -10789,18 +9401,12 @@ public func FfiConverterTypeOutgoingAttachment_lower(_ value: OutgoingAttachment
 
 
 public struct ParsedUserMessage: Equatable, Hashable {
-    /**
-     * Visible prompt (trailer + Appshot context stripped).
-     */
     public var text: String
     public var images: [UserImage]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Visible prompt (trailer + Appshot context stripped).
-         */text: String, images: [UserImage]) {
+    public init(text: String, images: [UserImage]) {
         self.text = text
         self.images = images
     }
@@ -10849,38 +9455,18 @@ public func FfiConverterTypeParsedUserMessage_lower(_ value: ParsedUserMessage) 
 
 
 public struct PendingSend: Equatable, Hashable {
-    /**
-     * Client-minted id (the host's user entry reuses it).
-     */
     public var messageId: String
-    /**
-     * Raw content (attachment trailer included).
-     */
     public var text: String
     public var visibleText: String
     public var images: [String]
     public var kind: PendingKind
     public var sentAtMs: Int64
     public var state: SendState
-    /**
-     * Still on this device, failed or uploading: Remove applies
-     * (`SessionHandle::remove_send`), and it then never goes out.
-     */
     public var removable: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Client-minted id (the host's user entry reuses it).
-         */messageId: String, 
-        /**
-         * Raw content (attachment trailer included).
-         */text: String, visibleText: String, images: [String], kind: PendingKind, sentAtMs: Int64, state: SendState, 
-        /**
-         * Still on this device, failed or uploading: Remove applies
-         * (`SessionHandle::remove_send`), and it then never goes out.
-         */removable: Bool) {
+    public init(messageId: String, text: String, visibleText: String, images: [String], kind: PendingKind, sentAtMs: Int64, state: SendState, removable: Bool) {
         self.messageId = messageId
         self.text = text
         self.visibleText = visibleText
@@ -10949,17 +9535,11 @@ public func FfiConverterTypePendingSend_lower(_ value: PendingSend) -> RustBuffe
 public struct ProjectRef: Equatable, Hashable {
     public var id: String
     public var name: String
-    /**
-     * Stable palette slot (0..PROJECT_COLOR_COUNT).
-     */
     public var colorIndex: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, 
-        /**
-         * Stable palette slot (0..PROJECT_COLOR_COUNT).
-         */colorIndex: UInt32) {
+    public init(id: String, name: String, colorIndex: UInt32) {
         self.id = id
         self.name = name
         self.colorIndex = colorIndex
@@ -11018,55 +9598,19 @@ public struct ProjectView: Equatable, Hashable {
     public var deviceId: String
     public var deviceName: String?
     public var deviceOnline: Bool
-    /**
-     * Cloud: its own Cloud machine (sessions) or Cloud alone (projects).
-     */
     public var isCloud: Bool
-    /**
-     * `owner/name`, when the project has a GitHub repository.
-     */
     public var githubRepo: String?
     public var gitDetected: Bool
     public var createdAtMs: Int64
-    /**
-     * Shared by every checkout of one repository, on any device.
-     */
     public var groupKey: String
-    /**
-     * The repository group's name, shared like `color_index`.
-     */
     public var groupName: String
-    /**
-     * Most urgent indicator among its active sessions.
-     */
     public var indicator: ChatIndicator
     public var unseenCount: UInt32
-    /**
-     * Active sessions, recency order.
-     */
     public var sessions: [SessionRow]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, path: String, colorIndex: UInt32, deviceId: String, deviceName: String?, deviceOnline: Bool, 
-        /**
-         * Cloud: its own Cloud machine (sessions) or Cloud alone (projects).
-         */isCloud: Bool, 
-        /**
-         * `owner/name`, when the project has a GitHub repository.
-         */githubRepo: String?, gitDetected: Bool, createdAtMs: Int64, 
-        /**
-         * Shared by every checkout of one repository, on any device.
-         */groupKey: String, 
-        /**
-         * The repository group's name, shared like `color_index`.
-         */groupName: String, 
-        /**
-         * Most urgent indicator among its active sessions.
-         */indicator: ChatIndicator, unseenCount: UInt32, 
-        /**
-         * Active sessions, recency order.
-         */sessions: [SessionRow]) {
+    public init(id: String, name: String, path: String, colorIndex: UInt32, deviceId: String, deviceName: String?, deviceOnline: Bool, isCloud: Bool, githubRepo: String?, gitDetected: Bool, createdAtMs: Int64, groupKey: String, groupName: String, indicator: ChatIndicator, unseenCount: UInt32, sessions: [SessionRow]) {
         self.id = id
         self.name = name
         self.path = path
@@ -11156,11 +9700,6 @@ public func FfiConverterTypeProjectView_lower(_ value: ProjectView) -> RustBuffe
 }
 
 
-/**
- * A provider sign-in under way: open `url` in an auth sheet that waits for
- * the `done_url` scheme it was started with, then await
- * `provider_login_finish(login_id)`.
- */
 public struct ProviderLoginInfo: Equatable, Hashable {
     public var loginId: String
     public var url: String
@@ -11347,9 +9886,6 @@ public func FfiConverterTypePullRequestGroups_lower(_ value: PullRequestGroups) 
 }
 
 
-/**
- * Which session notifications this device wants.
- */
 public struct PushPrefs: Equatable, Hashable {
     public var done: Bool
     public var input: Bool
@@ -11411,19 +9947,13 @@ public func FfiConverterTypePushPrefs_lower(_ value: PushPrefs) -> RustBuffer {
 public struct QueueEditLease: Equatable, Hashable {
     public var rowId: String
     public var leaseId: String
-    /**
-     * Row text at lease time.
-     */
     public var text: String
     public var baseTextHash: String
     public var expiresAtMs: Int64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(rowId: String, leaseId: String, 
-        /**
-         * Row text at lease time.
-         */text: String, baseTextHash: String, expiresAtMs: Int64) {
+    public init(rowId: String, leaseId: String, text: String, baseTextHash: String, expiresAtMs: Int64) {
         self.rowId = rowId
         self.leaseId = leaseId
         self.text = text
@@ -11482,13 +10012,7 @@ public func FfiConverterTypeQueueEditLease_lower(_ value: QueueEditLease) -> Rus
 
 public struct QueueItem: Equatable, Hashable {
     public var id: String
-    /**
-     * Raw row text (what the host will send).
-     */
     public var text: String
-    /**
-     * User-visible text (trailer/Appshot context stripped).
-     */
     public var visibleText: String
     public var attachments: [String]
     public var holdForTurnEnd: Bool
@@ -11497,23 +10021,11 @@ public struct QueueItem: Equatable, Hashable {
     public var issuedAtMs: Int64
     public var editedAtMs: Int64?
     public var gate: QueueGate?
-    /**
-     * A Send-now / Remove is awaiting the host's acknowledgement.
-     */
     public var actionPending: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, 
-        /**
-         * Raw row text (what the host will send).
-         */text: String, 
-        /**
-         * User-visible text (trailer/Appshot context stripped).
-         */visibleText: String, attachments: [String], holdForTurnEnd: Bool, issuedBy: String, fromThisDevice: Bool, issuedAtMs: Int64, editedAtMs: Int64?, gate: QueueGate?, 
-        /**
-         * A Send-now / Remove is awaiting the host's acknowledgement.
-         */actionPending: Bool) {
+    public init(id: String, text: String, visibleText: String, attachments: [String], holdForTurnEnd: Bool, issuedBy: String, fromThisDevice: Bool, issuedAtMs: Int64, editedAtMs: Int64?, gate: QueueGate?, actionPending: Bool) {
         self.id = id
         self.text = text
         self.visibleText = visibleText
@@ -11590,24 +10102,12 @@ public func FfiConverterTypeQueueItem_lower(_ value: QueueItem) -> RustBuffer {
 
 public struct RepoRef: Equatable, Hashable {
     public var name: String
-    /**
-     * Checked out in the repo's main folder right now.
-     */
     public var current: Bool
-    /**
-     * Linked worktree this branch is checked out in, if any.
-     */
     public var worktreePath: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(name: String, 
-        /**
-         * Checked out in the repo's main folder right now.
-         */current: Bool, 
-        /**
-         * Linked worktree this branch is checked out in, if any.
-         */worktreePath: String?) {
+    public init(name: String, current: Bool, worktreePath: String?) {
         self.name = name
         self.current = current
         self.worktreePath = worktreePath
@@ -11658,9 +10158,6 @@ public func FfiConverterTypeRepoRef_lower(_ value: RepoRef) -> RustBuffer {
 }
 
 
-/**
- * sRGB, straight alpha, 0–1.
- */
 public struct Rgba: Equatable, Hashable {
     public var r: Float
     public var g: Float
@@ -11726,17 +10223,11 @@ public func FfiConverterTypeRgba_lower(_ value: Rgba) -> RustBuffer {
 public struct RoomState: Equatable, Hashable {
     public var connected: Bool
     public var retryAtMs: Int64?
-    /**
-     * Graced degradation for this chat.
-     */
     public var degraded: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(connected: Bool, retryAtMs: Int64?, 
-        /**
-         * Graced degradation for this chat.
-         */degraded: Bool) {
+    public init(connected: Bool, retryAtMs: Int64?, degraded: Bool) {
         self.connected = connected
         self.retryAtMs = retryAtMs
         self.degraded = degraded
@@ -11787,9 +10278,6 @@ public func FfiConverterTypeRoomState_lower(_ value: RoomState) -> RustBuffer {
 }
 
 
-/**
- * Everything needed to paint a row at its current width.
- */
 public struct RowDisplay: Equatable, Hashable {
     public var key: UInt64
     public var version: UInt64
@@ -11803,17 +10291,11 @@ public struct RowDisplay: Equatable, Hashable {
     public var scrollers: [Scroller]
     public var widgets: [Widget]
     public var fades: [Fade]
-    /**
-     * Plain text for copy / accessibility.
-     */
     public var copyText: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(key: UInt64, version: UInt64, width: Float, height: Float, text: String, runs: [TextRun], glyphs: [GlyphPrim], boxes: [BoxPrim], links: [LinkHit], scrollers: [Scroller], widgets: [Widget], fades: [Fade], 
-        /**
-         * Plain text for copy / accessibility.
-         */copyText: String) {
+    public init(key: UInt64, version: UInt64, width: Float, height: Float, text: String, runs: [TextRun], glyphs: [GlyphPrim], boxes: [BoxPrim], links: [LinkHit], scrollers: [Scroller], widgets: [Widget], fades: [Fade], copyText: String) {
         self.key = key
         self.version = version
         self.width = width
@@ -11894,15 +10376,9 @@ public func FfiConverterTypeRowDisplay_lower(_ value: RowDisplay) -> RustBuffer 
 }
 
 
-/**
- * A row's position in a frame.
- */
 public struct RowPlacement: Equatable, Hashable {
     public var index: UInt32
     public var key: UInt64
-    /**
-     * Changes whenever the row's painted content may change (not its width).
-     */
     public var version: UInt64
     public var y: Float
     public var height: Float
@@ -11910,10 +10386,7 @@ public struct RowPlacement: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(index: UInt32, key: UInt64, 
-        /**
-         * Changes whenever the row's painted content may change (not its width).
-         */version: UInt64, y: Float, height: Float, kind: RowKind) {
+    public init(index: UInt32, key: UInt64, version: UInt64, y: Float, height: Float, kind: RowKind) {
         self.index = index
         self.key = key
         self.version = version
@@ -11973,11 +10446,6 @@ public func FfiConverterTypeRowPlacement_lower(_ value: RowPlacement) -> RustBuf
 }
 
 
-/**
- * A horizontally scrolling viewport (code blocks, wide tables). Primitives
- * that reference it are positioned in its content coordinates, whose origin
- * is the viewport's top-left.
- */
 public struct Scroller: Equatable, Hashable {
     public var x: Float
     public var y: Float
@@ -12047,17 +10515,11 @@ public func FfiConverterTypeScroller_lower(_ value: Scroller) -> RustBuffer {
 public struct SearchHit: Equatable, Hashable {
     public var session: SessionRow
     public var score: UInt32
-    /**
-     * The strongest field that matched.
-     */
     public var field: SearchField
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(session: SessionRow, score: UInt32, 
-        /**
-         * The strongest field that matched.
-         */field: SearchField) {
+    public init(session: SessionRow, score: UInt32, field: SearchField) {
         self.session = session
         self.score = score
         self.field = field
@@ -12112,17 +10574,11 @@ public struct SectionView: Equatable, Hashable {
     public var id: String
     public var name: String
     public var collapsed: Bool
-    /**
-     * Recency order (pinned sessions excluded).
-     */
     public var sessions: [SessionRow]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, collapsed: Bool, 
-        /**
-         * Recency order (pinned sessions excluded).
-         */sessions: [SessionRow]) {
+    public init(id: String, name: String, collapsed: Bool, sessions: [SessionRow]) {
         self.id = id
         self.name = name
         self.collapsed = collapsed
@@ -12179,18 +10635,12 @@ public func FfiConverterTypeSectionView_lower(_ value: SectionView) -> RustBuffe
 public struct SendRequest: Equatable, Hashable {
     public var text: String
     public var attachments: [OutgoingAttachment]
-    /**
-     * Isolated host worktree for this run (new-session "New worktree").
-     */
     public var worktree: WorktreeSpec?
     public var busy: BusyPolicy
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(text: String, attachments: [OutgoingAttachment], 
-        /**
-         * Isolated host worktree for this run (new-session "New worktree").
-         */worktree: WorktreeSpec?, busy: BusyPolicy) {
+    public init(text: String, attachments: [OutgoingAttachment], worktree: WorktreeSpec?, busy: BusyPolicy) {
         self.text = text
         self.attachments = attachments
         self.worktree = worktree
@@ -12244,61 +10694,28 @@ public func FfiConverterTypeSendRequest_lower(_ value: SendRequest) -> RustBuffe
 }
 
 
-/**
- * One session row, as every list renders it.
- */
 public struct SessionRow: Equatable, Hashable {
     public var id: String
-    /**
-     * Content hash — equal ⇒ nothing to redraw.
-     */
     public var revision: UInt64
-    /**
-     * Display title ("New session" when untitled).
-     */
     public var title: String
     public var hasTitle: Bool
     public var preview: String?
-    /**
-     * `None` = projectless (host's home folder).
-     */
     public var project: ProjectRef?
     public var deviceId: String
     public var deviceName: String?
     public var deviceOnline: Bool
-    /**
-     * Cloud: its own Cloud machine (sessions) or Cloud alone (projects).
-     */
     public var isCloud: Bool
-    /**
-     * Wire harness id (`claude-code`).
-     */
     public var harness: String?
     public var harnessLabel: String?
     public var model: String?
     public var modelLabel: String?
-    /**
-     * Wire effort (`xhigh`).
-     */
     public var reasoning: String?
     public var branch: String?
     public var cwd: String?
-    /**
-     * Staleness-gated (45s) live status; an in-flight send reads Working.
-     */
     public var indicator: ChatIndicator
-    /**
-     * Host-reported status only (no local-send override).
-     */
     public var hostIndicator: ChatIndicator
-    /**
-     * Run start of the live turn while Working/AwaitingInput.
-     */
     public var workingSinceMs: Int64?
     public var lastActivityMs: Int64
-    /**
-     * `now` / `34m` / `4h` / `2d` at derive time.
-     */
     public var timeLabel: String
     public var createdAtMs: Int64
     public var unseen: Bool
@@ -12306,80 +10723,20 @@ public struct SessionRow: Equatable, Hashable {
     public var pinned: Bool
     public var sectionId: String?
     public var pullRequest: PullRequest?
-    /**
-     * Oldest unadopted send from this device (open sessions only).
-     */
     public var sendState: SendState?
     public var parentChatId: String?
-    /**
-     * 2 = chat2; 1 = legacy (not dialable).
-     */
+    public var delegated: Bool
+    public var waitingOn: [String]
+    public var waitingSinceMs: Int64?
+    public var childAsks: Bool
     public var roomGen: UInt32
-    /**
-     * Asleep until then (ms; the Activity view's Asleep). `None` when
-     * awake or woken.
-     */
     public var sleepUntilMs: Int64?
-    /**
-     * Woke from sleep then (ms) and not seen since.
-     */
     public var wokeAtMs: Int64?
-    /**
-     * Waiting on a background process its agent said it waits on: the
-     * person may stop waiting (`CoreClient::stop_waiting`).
-     */
     public var waitsOnProcess: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, 
-        /**
-         * Content hash — equal ⇒ nothing to redraw.
-         */revision: UInt64, 
-        /**
-         * Display title ("New session" when untitled).
-         */title: String, hasTitle: Bool, preview: String?, 
-        /**
-         * `None` = projectless (host's home folder).
-         */project: ProjectRef?, deviceId: String, deviceName: String?, deviceOnline: Bool, 
-        /**
-         * Cloud: its own Cloud machine (sessions) or Cloud alone (projects).
-         */isCloud: Bool, 
-        /**
-         * Wire harness id (`claude-code`).
-         */harness: String?, harnessLabel: String?, model: String?, modelLabel: String?, 
-        /**
-         * Wire effort (`xhigh`).
-         */reasoning: String?, branch: String?, cwd: String?, 
-        /**
-         * Staleness-gated (45s) live status; an in-flight send reads Working.
-         */indicator: ChatIndicator, 
-        /**
-         * Host-reported status only (no local-send override).
-         */hostIndicator: ChatIndicator, 
-        /**
-         * Run start of the live turn while Working/AwaitingInput.
-         */workingSinceMs: Int64?, lastActivityMs: Int64, 
-        /**
-         * `now` / `34m` / `4h` / `2d` at derive time.
-         */timeLabel: String, createdAtMs: Int64, unseen: Bool, archived: Bool, pinned: Bool, sectionId: String?, pullRequest: PullRequest?, 
-        /**
-         * Oldest unadopted send from this device (open sessions only).
-         */sendState: SendState?, parentChatId: String?, 
-        /**
-         * 2 = chat2; 1 = legacy (not dialable).
-         */roomGen: UInt32, 
-        /**
-         * Asleep until then (ms; the Activity view's Asleep). `None` when
-         * awake or woken.
-         */sleepUntilMs: Int64?, 
-        /**
-         * Woke from sleep then (ms) and not seen since.
-         */wokeAtMs: Int64?, 
-        /**
-         * Waiting on a background process its agent said it waits on: the
-         * person may stop waiting (`CoreClient::stop_waiting`).
-         */waitsOnProcess: Bool) {
+    public init(id: String, revision: UInt64, title: String, hasTitle: Bool, preview: String?, project: ProjectRef?, deviceId: String, deviceName: String?, deviceOnline: Bool, isCloud: Bool, harness: String?, harnessLabel: String?, model: String?, modelLabel: String?, reasoning: String?, branch: String?, cwd: String?, indicator: ChatIndicator, hostIndicator: ChatIndicator, workingSinceMs: Int64?, lastActivityMs: Int64, timeLabel: String, createdAtMs: Int64, unseen: Bool, archived: Bool, pinned: Bool, sectionId: String?, pullRequest: PullRequest?, sendState: SendState?, parentChatId: String?, delegated: Bool, waitingOn: [String], waitingSinceMs: Int64?, childAsks: Bool, roomGen: UInt32, sleepUntilMs: Int64?, wokeAtMs: Int64?, waitsOnProcess: Bool) {
         self.id = id
         self.revision = revision
         self.title = title
@@ -12410,6 +10767,10 @@ public struct SessionRow: Equatable, Hashable {
         self.pullRequest = pullRequest
         self.sendState = sendState
         self.parentChatId = parentChatId
+        self.delegated = delegated
+        self.waitingOn = waitingOn
+        self.waitingSinceMs = waitingSinceMs
+        self.childAsks = childAsks
         self.roomGen = roomGen
         self.sleepUntilMs = sleepUntilMs
         self.wokeAtMs = wokeAtMs
@@ -12462,6 +10823,10 @@ public struct FfiConverterTypeSessionRow: FfiConverterRustBuffer {
                 pullRequest: FfiConverterOptionTypePullRequest.read(from: &buf), 
                 sendState: FfiConverterOptionTypeSendState.read(from: &buf), 
                 parentChatId: FfiConverterOptionString.read(from: &buf), 
+                delegated: FfiConverterBool.read(from: &buf), 
+                waitingOn: FfiConverterSequenceString.read(from: &buf), 
+                waitingSinceMs: FfiConverterOptionInt64.read(from: &buf), 
+                childAsks: FfiConverterBool.read(from: &buf), 
                 roomGen: FfiConverterUInt32.read(from: &buf), 
                 sleepUntilMs: FfiConverterOptionInt64.read(from: &buf), 
                 wokeAtMs: FfiConverterOptionInt64.read(from: &buf), 
@@ -12500,6 +10865,10 @@ public struct FfiConverterTypeSessionRow: FfiConverterRustBuffer {
         FfiConverterOptionTypePullRequest.write(value.pullRequest, into: &buf)
         FfiConverterOptionTypeSendState.write(value.sendState, into: &buf)
         FfiConverterOptionString.write(value.parentChatId, into: &buf)
+        FfiConverterBool.write(value.delegated, into: &buf)
+        FfiConverterSequenceString.write(value.waitingOn, into: &buf)
+        FfiConverterOptionInt64.write(value.waitingSinceMs, into: &buf)
+        FfiConverterBool.write(value.childAsks, into: &buf)
         FfiConverterUInt32.write(value.roomGen, into: &buf)
         FfiConverterOptionInt64.write(value.sleepUntilMs, into: &buf)
         FfiConverterOptionInt64.write(value.wokeAtMs, into: &buf)
@@ -12523,9 +10892,6 @@ public func FfiConverterTypeSessionRow_lower(_ value: SessionRow) -> RustBuffer 
 }
 
 
-/**
- * A style the platform must be able to draw: `id` → (face, size).
- */
 public struct StyleDesc: Equatable, Hashable {
     public var id: UInt16
     public var face: FaceRole
@@ -12588,41 +10954,28 @@ public func FfiConverterTypeStyleDesc_lower(_ value: StyleDesc) -> RustBuffer {
 }
 
 
-/**
- * One subagent a session's agent spawned.
- */
 public struct SubagentRow: Equatable, Hashable {
-    /**
-     * The spawn's tool part id.
-     */
     public var id: String
-    /**
-     * The child's transcript doc (`None` until the host binds one).
-     */
+    public var chatId: String?
+    public var deviceName: String?
+    public var harness: String?
+    public var asks: Bool
     public var docId: String?
     public var title: String
     public var model: String?
     public var kind: String?
     public var state: SubagentState
-    /**
-     * Its latest output line while it works.
-     */
     public var tail: String?
     public var startedAtMs: Int64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * The spawn's tool part id.
-         */id: String, 
-        /**
-         * The child's transcript doc (`None` until the host binds one).
-         */docId: String?, title: String, model: String?, kind: String?, state: SubagentState, 
-        /**
-         * Its latest output line while it works.
-         */tail: String?, startedAtMs: Int64) {
+    public init(id: String, chatId: String?, deviceName: String?, harness: String?, asks: Bool, docId: String?, title: String, model: String?, kind: String?, state: SubagentState, tail: String?, startedAtMs: Int64) {
         self.id = id
+        self.chatId = chatId
+        self.deviceName = deviceName
+        self.harness = harness
+        self.asks = asks
         self.docId = docId
         self.title = title
         self.model = model
@@ -12649,6 +11002,10 @@ public struct FfiConverterTypeSubagentRow: FfiConverterRustBuffer {
         return
             try SubagentRow(
                 id: FfiConverterString.read(from: &buf), 
+                chatId: FfiConverterOptionString.read(from: &buf), 
+                deviceName: FfiConverterOptionString.read(from: &buf), 
+                harness: FfiConverterOptionString.read(from: &buf), 
+                asks: FfiConverterBool.read(from: &buf), 
                 docId: FfiConverterOptionString.read(from: &buf), 
                 title: FfiConverterString.read(from: &buf), 
                 model: FfiConverterOptionString.read(from: &buf), 
@@ -12661,6 +11018,10 @@ public struct FfiConverterTypeSubagentRow: FfiConverterRustBuffer {
 
     public static func write(_ value: SubagentRow, into buf: inout [UInt8]) {
         FfiConverterString.write(value.id, into: &buf)
+        FfiConverterOptionString.write(value.chatId, into: &buf)
+        FfiConverterOptionString.write(value.deviceName, into: &buf)
+        FfiConverterOptionString.write(value.harness, into: &buf)
+        FfiConverterBool.write(value.asks, into: &buf)
         FfiConverterOptionString.write(value.docId, into: &buf)
         FfiConverterString.write(value.title, into: &buf)
         FfiConverterOptionString.write(value.model, into: &buf)
@@ -12687,10 +11048,6 @@ public func FfiConverterTypeSubagentRow_lower(_ value: SubagentRow) -> RustBuffe
 }
 
 
-/**
- * A surface's latest picture: an image (scenes, shaders) under vector
- * paint (canvas drawings, charts, scene labels), in surface coordinates.
- */
 public struct SurfaceFrame: Equatable, Hashable {
     public var surface: UInt64
     public var image: FrameImage?
@@ -12816,65 +11173,21 @@ public struct TerminalFrame: Equatable, Hashable {
     public var cols: UInt16
     public var rows: UInt16
     public var lines: [TerminalLine]
-    /**
-     * The history row a partial scroll reveals above `lines`.
-     */
     public var above: TerminalLine?
-    /**
-     * How far past its line the view sits (0..1 of a row): rows paint this
-     * much lower, so scrollback glides instead of stepping.
-     */
     public var scrollFrac: Float
     public var cursor: TerminalCursor?
-    /**
-     * The program wants a blinking cursor.
-     */
     public var cursorBlinks: Bool
-    /**
-     * Lines scrolled back (0 = following the live bottom).
-     */
     public var displayOffset: UInt32
     public var history: UInt32
-    /**
-     * What the running program called itself (OSC title).
-     */
     public var title: String?
     public var altScreen: Bool
-    /**
-     * The program takes touches as pointer events.
-     */
     public var mouse: Bool
     public var phase: TerminalPhase
-    /**
-     * The terminal rides a direct link to its host (not the relay).
-     */
     public var direct: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, cols: UInt16, rows: UInt16, lines: [TerminalLine], 
-        /**
-         * The history row a partial scroll reveals above `lines`.
-         */above: TerminalLine?, 
-        /**
-         * How far past its line the view sits (0..1 of a row): rows paint this
-         * much lower, so scrollback glides instead of stepping.
-         */scrollFrac: Float, cursor: TerminalCursor?, 
-        /**
-         * The program wants a blinking cursor.
-         */cursorBlinks: Bool, 
-        /**
-         * Lines scrolled back (0 = following the live bottom).
-         */displayOffset: UInt32, history: UInt32, 
-        /**
-         * What the running program called itself (OSC title).
-         */title: String?, altScreen: Bool, 
-        /**
-         * The program takes touches as pointer events.
-         */mouse: Bool, phase: TerminalPhase, 
-        /**
-         * The terminal rides a direct link to its host (not the relay).
-         */direct: Bool) {
+    public init(revision: UInt64, cols: UInt16, rows: UInt16, lines: [TerminalLine], above: TerminalLine?, scrollFrac: Float, cursor: TerminalCursor?, cursorBlinks: Bool, displayOffset: UInt32, history: UInt32, title: String?, altScreen: Bool, mouse: Bool, phase: TerminalPhase, direct: Bool) {
         self.revision = revision
         self.cols = cols
         self.rows = rows
@@ -13011,25 +11324,16 @@ public func FfiConverterTypeTerminalLine_lower(_ value: TerminalLine) -> RustBuf
 }
 
 
-/**
- * Where a terminal runs: enough to reattach after a relaunch.
- */
 public struct TerminalRef: Equatable, Hashable {
     public var id: String
     public var deviceId: String
     public var cwd: String
     public var shell: String
-    /**
-     * The host answers terminal queries itself.
-     */
     public var hostReplies: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, deviceId: String, cwd: String, shell: String, 
-        /**
-         * The host answers terminal queries itself.
-         */hostReplies: Bool) {
+    public init(id: String, deviceId: String, cwd: String, shell: String, hostReplies: Bool) {
         self.id = id
         self.deviceId = deviceId
         self.cwd = cwd
@@ -13086,10 +11390,6 @@ public func FfiConverterTypeTerminalRef_lower(_ value: TerminalRef) -> RustBuffe
 }
 
 
-/**
- * One painted run. Colors are `0xRRGGBBAA`; 0 = the default (the
- * platform's foreground, or no background fill).
- */
 public struct TerminalRun: Equatable, Hashable {
     public var col: UInt16
     public var cells: UInt16
@@ -13101,17 +11401,11 @@ public struct TerminalRun: Equatable, Hashable {
     public var underline: Bool
     public var wide: Bool
     public var selected: Bool
-    /**
-     * Typed here, painted ahead of the host's echo.
-     */
     public var predicted: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(col: UInt16, cells: UInt16, text: String, fg: UInt32, bg: UInt32, bold: Bool, italic: Bool, underline: Bool, wide: Bool, selected: Bool, 
-        /**
-         * Typed here, painted ahead of the host's echo.
-         */predicted: Bool) {
+    public init(col: UInt16, cells: UInt16, text: String, fg: UInt32, bg: UInt32, bold: Bool, italic: Bool, underline: Bool, wide: Bool, selected: Bool, predicted: Bool) {
         self.col = col
         self.cells = cells
         self.text = text
@@ -13186,9 +11480,6 @@ public func FfiConverterTypeTerminalRun_lower(_ value: TerminalRun) -> RustBuffe
 }
 
 
-/**
- * The selection's viewport bounds, for placing the edit menu.
- */
 public struct TerminalSelection: Equatable, Hashable {
     public var text: String
     public var startRow: UInt16
@@ -13255,45 +11546,21 @@ public func FfiConverterTypeTerminalSelection_lower(_ value: TerminalSelection) 
 }
 
 
-/**
- * One positioned piece of text: `text[start..start+len]` (UTF-16) drawn with
- * `style` so its origin sits at (`x`, `baseline`).
- */
 public struct TextRun: Equatable, Hashable {
     public var start: UInt32
     public var len: UInt32
     public var x: Float
     public var baseline: Float
-    /**
-     * Rust-measured advance — painters may use it for selection/hit rects.
-     */
     public var width: Float
     public var style: UInt16
     public var color: ColorRole
     public var decoration: Decoration
-    /**
-     * Index into [`RowDisplay::scrollers`] when the run scrolls horizontally.
-     */
     public var scroller: UInt32?
-    /**
-     * Fade-in start in ms since the row's layout epoch (streaming veil);
-     * `None` = fully visible.
-     */
     public var revealMs: UInt32?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(start: UInt32, len: UInt32, x: Float, baseline: Float, 
-        /**
-         * Rust-measured advance — painters may use it for selection/hit rects.
-         */width: Float, style: UInt16, color: ColorRole, decoration: Decoration, 
-        /**
-         * Index into [`RowDisplay::scrollers`] when the run scrolls horizontally.
-         */scroller: UInt32?, 
-        /**
-         * Fade-in start in ms since the row's layout epoch (streaming veil);
-         * `None` = fully visible.
-         */revealMs: UInt32?) {
+    public init(start: UInt32, len: UInt32, x: Float, baseline: Float, width: Float, style: UInt16, color: ColorRole, decoration: Decoration, scroller: UInt32?, revealMs: UInt32?) {
         self.start = start
         self.len = len
         self.x = x
@@ -13365,52 +11632,20 @@ public func FfiConverterTypeTextRun_lower(_ value: TextRun) -> RustBuffer {
 }
 
 
-/**
- * Transcript-level facts the platform needs without the rows (loader vs
- * empty state, scroll-to-bottom affordances, the working pill).
- */
 public struct TranscriptStatus: Equatable, Hashable {
     public var revision: UInt64
-    /**
-     * Content present (false = show a loader, not an empty chat).
-     */
     public var hydrated: Bool
-    /**
-     * Host-written entries.
-     */
     public var entryCount: UInt32
     public var pendingCount: UInt32
     public var streaming: Bool
     public var working: Bool
     public var workingSinceMs: Int64?
-    /**
-     * Id of the newest entry (host or echo).
-     */
     public var lastEntryId: String?
-    /**
-     * The chat's Cloud machine rebuilt its chat store from the server copy
-     * at this Unix ms: show a quiet note ("This chat was restored from its
-     * server copy") until [`SessionHandle::dismiss_restored_note`].
-     */
     public var restoredAtMs: Int64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, 
-        /**
-         * Content present (false = show a loader, not an empty chat).
-         */hydrated: Bool, 
-        /**
-         * Host-written entries.
-         */entryCount: UInt32, pendingCount: UInt32, streaming: Bool, working: Bool, workingSinceMs: Int64?, 
-        /**
-         * Id of the newest entry (host or echo).
-         */lastEntryId: String?, 
-        /**
-         * The chat's Cloud machine rebuilt its chat store from the server copy
-         * at this Unix ms: show a quiet note ("This chat was restored from its
-         * server copy") until [`SessionHandle::dismiss_restored_note`].
-         */restoredAtMs: Int64?) {
+    public init(revision: UInt64, hydrated: Bool, entryCount: UInt32, pendingCount: UInt32, streaming: Bool, working: Bool, workingSinceMs: Int64?, lastEntryId: String?, restoredAtMs: Int64?) {
         self.revision = revision
         self.hydrated = hydrated
         self.entryCount = entryCount
@@ -13479,23 +11714,14 @@ public func FfiConverterTypeTranscriptStatus_lower(_ value: TranscriptStatus) ->
 }
 
 
-/**
- * One plan rate-limit window ("Session", "Week").
- */
 public struct UsageWindowInfo: Equatable, Hashable {
     public var label: String
-    /**
-     * 0.0…1.0 of the window used.
-     */
     public var usedFraction: Float
     public var resetsAtMs: Int64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(label: String, 
-        /**
-         * 0.0…1.0 of the window used.
-         */usedFraction: Float, resetsAtMs: Int64?) {
+    public init(label: String, usedFraction: Float, resetsAtMs: Int64?) {
         self.label = label
         self.usedFraction = usedFraction
         self.resetsAtMs = resetsAtMs
@@ -13547,19 +11773,13 @@ public func FfiConverterTypeUsageWindowInfo_lower(_ value: UsageWindowInfo) -> R
 
 
 public struct UserImage: Equatable, Hashable {
-    /**
-     * Host path (or `pending://` ref) — read via `read_attachment`.
-     */
     public var path: String
     public var name: String
     public var appshot: AppshotLabel?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Host path (or `pending://` ref) — read via `read_attachment`.
-         */path: String, name: String, appshot: AppshotLabel?) {
+    public init(path: String, name: String, appshot: AppshotLabel?) {
         self.path = path
         self.name = name
         self.appshot = appshot
@@ -13612,17 +11832,11 @@ public func FfiConverterTypeUserImage_lower(_ value: UserImage) -> RustBuffer {
 
 public struct UserInputAnswer: Equatable, Hashable {
     public var questionId: String
-    /**
-     * Picked option labels (or free text as a single label).
-     */
     public var labels: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(questionId: String, 
-        /**
-         * Picked option labels (or free text as a single label).
-         */labels: [String]) {
+    public init(questionId: String, labels: [String]) {
         self.questionId = questionId
         self.labels = labels
     }
@@ -13744,13 +11958,7 @@ public func FfiConverterTypeUserInputQuestion_lower(_ value: UserInputQuestion) 
 }
 
 
-/**
- * One provider the vault holds logins for.
- */
 public struct VaultConnectionInfo: Equatable, Hashable {
-    /**
-     * `claude` · `codex` · `github` · `anthropic-key` · `openai-key`.
-     */
     public var provider: String
     public var account: String?
     public var needsReconnect: Bool
@@ -13759,10 +11967,7 @@ public struct VaultConnectionInfo: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * `claude` · `codex` · `github` · `anthropic-key` · `openai-key`.
-         */provider: String, account: String?, needsReconnect: Bool, accounts: UInt32, hasActive: Bool) {
+    public init(provider: String, account: String?, needsReconnect: Bool, accounts: UInt32, hasActive: Bool) {
         self.provider = provider
         self.account = account
         self.needsReconnect = needsReconnect
@@ -13822,17 +12027,11 @@ public func FfiConverterTypeVaultConnectionInfo_lower(_ value: VaultConnectionIn
 public struct VaultInfo: Equatable, Hashable {
     public var available: Bool
     public var connections: [VaultConnectionInfo]
-    /**
-     * Where to install the Zeron GitHub App on more repositories.
-     */
     public var githubInstallUrl: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(available: Bool, connections: [VaultConnectionInfo], 
-        /**
-         * Where to install the Zeron GitHub App on more repositories.
-         */githubInstallUrl: String?) {
+    public init(available: Bool, connections: [VaultConnectionInfo], githubInstallUrl: String?) {
         self.available = available
         self.connections = connections
         self.githubInstallUrl = githubInstallUrl
@@ -13883,33 +12082,18 @@ public func FfiConverterTypeVaultInfo_lower(_ value: VaultInfo) -> RustBuffer {
 }
 
 
-/**
- * A touch target over painted control art.
- */
 public struct VisualControl: Equatable, Hashable {
-    /**
-     * Stable across renders.
-     */
     public var id: UInt64
     public var kind: ControlKind
     public var x: Float
     public var y: Float
     public var w: Float
     public var h: Float
-    /**
-     * Accessibility label.
-     */
     public var label: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Stable across renders.
-         */id: UInt64, kind: ControlKind, x: Float, y: Float, w: Float, h: Float, 
-        /**
-         * Accessibility label.
-         */label: String) {
+    public init(id: UInt64, kind: ControlKind, x: Float, y: Float, w: Float, h: Float, label: String) {
         self.id = id
         self.kind = kind
         self.x = x
@@ -13972,9 +12156,6 @@ public func FfiConverterTypeVisualControl_lower(_ value: VisualControl) -> RustB
 }
 
 
-/**
- * A visual laid out at one width.
- */
 public struct VisualDisplay: Equatable, Hashable {
     public var revision: UInt64
     public var width: Float
@@ -13983,17 +12164,11 @@ public struct VisualDisplay: Equatable, Hashable {
     public var paint: VisualPaint
     public var surfaces: [VisualSurface]
     public var controls: [VisualControl]
-    /**
-     * Style id → face and size, for every run so far.
-     */
     public var styles: [StyleDesc]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, width: Float, height: Float, dark: Bool, paint: VisualPaint, surfaces: [VisualSurface], controls: [VisualControl], 
-        /**
-         * Style id → face and size, for every run so far.
-         */styles: [StyleDesc]) {
+    public init(revision: UInt64, width: Float, height: Float, dark: Bool, paint: VisualPaint, surfaces: [VisualSurface], controls: [VisualControl], styles: [StyleDesc]) {
         self.revision = revision
         self.width = width
         self.height = height
@@ -14059,9 +12234,6 @@ public func FfiConverterTypeVisualDisplay_lower(_ value: VisualDisplay) -> RustB
 }
 
 
-/**
- * One layer of vector paint: shapes, then text over them.
- */
 public struct VisualPaint: Equatable, Hashable {
     public var text: String
     public var runs: [VisualRun]
@@ -14120,9 +12292,6 @@ public func FfiConverterTypeVisualPaint_lower(_ value: VisualPaint) -> RustBuffe
 }
 
 
-/**
- * `text[start..start+len]` (UTF-16) in `style`, its origin at (x, baseline).
- */
 public struct VisualRun: Equatable, Hashable {
     public var start: UInt32
     public var len: UInt32
@@ -14197,13 +12366,7 @@ public func FfiConverterTypeVisualRun_lower(_ value: VisualRun) -> RustBuffer {
 }
 
 
-/**
- * A region the worker redraws on its own (canvas, chart, scene, shader).
- */
 public struct VisualSurface: Equatable, Hashable {
-    /**
-     * Stable across renders: frames and touches address it.
-     */
     public var id: UInt64
     public var x: Float
     public var y: Float
@@ -14213,10 +12376,7 @@ public struct VisualSurface: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Stable across renders: frames and touches address it.
-         */id: UInt64, x: Float, y: Float, w: Float, h: Float, gesture: SurfaceGesture) {
+    public init(id: UInt64, x: Float, y: Float, w: Float, h: Float, gesture: SurfaceGesture) {
         self.id = id
         self.x = x
         self.y = y
@@ -14276,62 +12436,23 @@ public func FfiConverterTypeVisualSurface_lower(_ value: VisualSurface) -> RustB
 }
 
 
-/**
- * Everything a call screen shows. Ephemeral: never log or persist captions.
- */
 public struct VoiceCallState: Equatable, Hashable {
     public var phase: VoiceCallPhase
     public var orb: VoiceOrb
-    /**
-     * Full id of the host's orchestrator chat (its canonical transcript).
-     */
     public var chatId: String?
     public var work: VoiceCallWork
     public var muted: Bool
-    /**
-     * The assistant's voice is playing.
-     */
     public var speaking: Bool
     public var caption: String
-    /**
-     * Set once the caption is a final segment; live partials have none.
-     */
     public var captionSpeaker: VoiceSpeaker?
-    /**
-     * The utterance the caption belongs to: a change is a new speaker turn.
-     */
     public var captionItem: String?
-    /**
-     * Normalized 0…1 peaks (microphone is 0 while muted).
-     */
     public var microphone: Float
     public var speaker: Float
-    /**
-     * Styles the host offers, once it reports them.
-     */
     public var voices: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(phase: VoiceCallPhase, orb: VoiceOrb, 
-        /**
-         * Full id of the host's orchestrator chat (its canonical transcript).
-         */chatId: String?, work: VoiceCallWork, muted: Bool, 
-        /**
-         * The assistant's voice is playing.
-         */speaking: Bool, caption: String, 
-        /**
-         * Set once the caption is a final segment; live partials have none.
-         */captionSpeaker: VoiceSpeaker?, 
-        /**
-         * The utterance the caption belongs to: a change is a new speaker turn.
-         */captionItem: String?, 
-        /**
-         * Normalized 0…1 peaks (microphone is 0 while muted).
-         */microphone: Float, speaker: Float, 
-        /**
-         * Styles the host offers, once it reports them.
-         */voices: [String]) {
+    public init(phase: VoiceCallPhase, orb: VoiceOrb, chatId: String?, work: VoiceCallWork, muted: Bool, speaking: Bool, caption: String, captionSpeaker: VoiceSpeaker?, captionItem: String?, microphone: Float, speaker: Float, voices: [String]) {
         self.phase = phase
         self.orb = orb
         self.chatId = chatId
@@ -14549,28 +12670,13 @@ public func FfiConverterTypeWidget_lower(_ value: Widget) -> RustBuffer {
 }
 
 
-/**
- * Everything the workspace screens render.
- */
 public struct WorkspaceSnapshot: Equatable, Hashable {
     public var revision: UInt64
     public var computedAtMs: Int64
-    /**
-     * Pin/section edits allowed (sidebar prefs known).
-     */
     public var pinsReady: Bool
-    /**
-     * The registry reached this device at least once (or demo).
-     */
     public var synced: Bool
     public var front: FrontPage
-    /**
-     * Creation order.
-     */
     public var projects: [ProjectView]
-    /**
-     * Active sessions without a project.
-     */
     public var projectless: [SessionRow]
     public var pullRequests: PullRequestGroups
     public var archived: [SessionRow]
@@ -14578,19 +12684,7 @@ public struct WorkspaceSnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, computedAtMs: Int64, 
-        /**
-         * Pin/section edits allowed (sidebar prefs known).
-         */pinsReady: Bool, 
-        /**
-         * The registry reached this device at least once (or demo).
-         */synced: Bool, front: FrontPage, 
-        /**
-         * Creation order.
-         */projects: [ProjectView], 
-        /**
-         * Active sessions without a project.
-         */projectless: [SessionRow], pullRequests: PullRequestGroups, archived: [SessionRow], devices: [DeviceView]) {
+    public init(revision: UInt64, computedAtMs: Int64, pinsReady: Bool, synced: Bool, front: FrontPage, projects: [ProjectView], projectless: [SessionRow], pullRequests: PullRequestGroups, archived: [SessionRow], devices: [DeviceView]) {
         self.revision = revision
         self.computedAtMs = computedAtMs
         self.pinsReady = pinsReady
@@ -14663,25 +12757,13 @@ public func FfiConverterTypeWorkspaceSnapshot_lower(_ value: WorkspaceSnapshot) 
 
 
 public struct WorktreeSpec: Equatable, Hashable {
-    /**
-     * The repo to branch (the project's folder on the host).
-     */
     public var repoPath: String
-    /**
-     * Base ref for the fresh `zeron/<name>` branch.
-     */
     public var base: String
     public var spaceId: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * The repo to branch (the project's folder on the host).
-         */repoPath: String, 
-        /**
-         * Base ref for the fresh `zeron/<name>` branch.
-         */base: String, spaceId: String?) {
+    public init(repoPath: String, base: String, spaceId: String?) {
         self.repoPath = repoPath
         self.base = base
         self.spaceId = spaceId
@@ -14810,9 +12892,6 @@ public func FfiConverterTypeAuthCallback_lower(_ value: AuthCallback) -> RustBuf
 public enum BoxStyle: Equatable, Hashable {
     
     case fill
-    /**
-     * A hairline (1 device pixel) stroke on the rect's inside edge.
-     */
     case hairline
 
 
@@ -14878,13 +12957,7 @@ public func FfiConverterTypeBoxStyle_lower(_ value: BoxStyle) -> RustBuffer {
 
 public enum BusyPolicy: Equatable, Hashable {
     
-    /**
-     * Park it on the shared queue until the turn ends (default).
-     */
     case queue
-    /**
-     * Deliver mid-turn (steer).
-     */
     case steer
 
 
@@ -14952,15 +13025,8 @@ public enum ChatIndicator: Equatable, Hashable {
     
     case working
     case awaitingInput
-    /**
-     * Its turn ended, and the agent waits on background work that will
-     * wake it: under way, never "done". Drawn as Working.
-     */
     case waiting
     case errored
-    /**
-     * Finished but not seen yet on any device.
-     */
     case completed
     case idle
 
@@ -15048,39 +13114,19 @@ public func FfiConverterTypeChatIndicator_lower(_ value: ChatIndicator) -> RustB
 
 
 
-/**
- * Coalesced change notification. Pull the new state after receiving one;
- * delivered on a client thread — hop to the main thread and return fast.
- */
 
 public enum ClientEvent: Equatable, Hashable {
     
-    /**
-     * `workspace()` advanced.
-     */
     case workspaceChanged(revision: UInt64
     )
-    /**
-     * A session's transcript advanced (the layout engine consumes it in Rust;
-     * this is informational for the platform).
-     */
     case sessionChanged(chatId: String, revision: UInt64
     )
-    /**
-     * A session's `composer()` advanced.
-     */
     case composerChanged(chatId: String, revision: UInt64
     )
     case connectivityChanged(connectivity: Connectivity
     )
-    /**
-     * The WorkOS pair rotated — persist it now (the old refresh token is spent).
-     */
     case authRefreshed(tokens: AuthTokens
     )
-    /**
-     * The session can't be refreshed any more — sign out.
-     */
     case authExpired(reason: String
     )
 
@@ -15182,9 +13228,6 @@ public func FfiConverterTypeClientEvent_lower(_ value: ClientEvent) -> RustBuffe
 
 
 
-/**
- * Paint roles. The painter maps these to its palette (light/dark).
- */
 
 public enum ColorRole: Equatable, Hashable {
     
@@ -15221,47 +13264,20 @@ public enum ColorRole: Equatable, Hashable {
     case syntaxTag
     case syntaxAttribute
     case syntaxEscape
-    /**
-     * `text_faint`: detail bodies.
-     */
     case textFaint
-    /**
-     * `text` @ 0.85: file badge names, agent card details.
-     */
     case textSoft
-    /**
-     * `hairline(0.12)`: the activity rail.
-     */
     case toolRail
-    /**
-     * `ink(0.06)`: file badge fill.
-     */
     case toolBadge
-    /**
-     * File-icon well inside a badge.
-     */
     case toolWell
-    /**
-     * `ink(0.03)` / `hairline(0.07)` / `ink(0.08)`: subagent cards and tiles.
-     */
     case agentCard
     case agentCardBorder
     case agentTile
-    /**
-     * Diff rows: wash (0.055), accent bar (0.55), hunk header.
-     */
     case diffAddWash
     case diffDelWash
     case diffAddBar
     case diffDelBar
     case diffHunk
-    /**
-     * An error card's fill: a soft red wash.
-     */
     case dangerWash
-    /**
-     * An error card's text and icon: a lighter red that reads on the wash.
-     */
     case dangerSoft
 
 
@@ -15603,17 +13619,8 @@ public func FfiConverterTypeColorRole_lower(_ value: ColorRole) -> RustBuffer {
 
 public enum ConnectivityState: Equatable, Hashable {
     
-    /**
-     * Demo / no edge transports — hide the pill.
-     */
     case disabled
-    /**
-     * No network path (graced): sends are saved locally.
-     */
     case offline
-    /**
-     * The registry room is down (graced).
-     */
     case reconnecting
     case connected
 
@@ -15698,19 +13705,10 @@ public enum ControlKind: Equatable, Hashable {
     )
     case toggle(on: Bool
     )
-    /**
-     * The track runs from `track_x` for `track_w` points.
-     */
     case slider(value: Double, min: Double, max: Double, step: Double, fraction: Float, trackX: Float, trackW: Float, shown: String
     )
-    /**
-     * Opened by the platform.
-     */
     case link(url: String
     )
-    /**
-     * A tappable stack.
-     */
     case tap
 
 
@@ -15823,23 +13821,14 @@ enum CoreError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     )
     case InvalidArgument(message: String
     )
-    /**
-     * The host device could not be reached over the relay.
-     */
     case HostUnavailable(message: String
     )
     case Unsupported(message: String
     )
-    /**
-     * The host answered with an error (bad request, git failure, …).
-     */
     case HostError(message: String
     )
     case Network(message: String
     )
-    /**
-     * Credentials rejected. Irrecoverable cases also raise `AuthExpired`.
-     */
     case Auth(message: String
     )
     case Storage(message: String
@@ -15994,25 +13983,13 @@ public func FfiConverterTypeCoreError_lower(_ value: CoreError) -> RustBuffer {
 }
 
 
-/**
- * How the client authenticates against the edge.
- */
 
 public enum Credentials: Equatable, Hashable {
     
-    /**
-     * WorkOS session scoped to `org_id`.
-     */
     case workOs(userId: String, orgId: String, tokens: AuthTokens
     )
-    /**
-     * `AUTH_MODE=dev` edge: the bearer is `userId@orgId`.
-     */
     case dev(userId: String, orgId: String
     )
-    /**
-     * Fully offline dataset with a simulated host.
-     */
     case demo(options: DemoOptions
     )
 
@@ -16091,9 +14068,6 @@ public func FfiConverterTypeCredentials_lower(_ value: Credentials) -> RustBuffe
 
 
 
-/**
- * Text decorations, painted relative to the run's baseline.
- */
 
 public enum Decoration: Equatable, Hashable {
     
@@ -16170,17 +14144,8 @@ public func FfiConverterTypeDecoration_lower(_ value: Decoration) -> RustBuffer 
 
 public enum DemoFixture: Equatable, Hashable {
     
-    /**
-     * Devices, projects, pinned + sectioned sessions, PRs in every state.
-     */
     case standard
-    /**
-     * No projects and no sessions (empty states).
-     */
     case noProjects
-    /**
-     * Only this phone — no execution hosts.
-     */
     case iosOnly
 
 
@@ -16249,9 +14214,6 @@ public func FfiConverterTypeDemoFixture_lower(_ value: DemoFixture) -> RustBuffe
 
 
 
-/**
- * Faces the platform registers (same bytes it hands CoreText/Skia).
- */
 
 public enum FaceRole: Equatable, Hashable {
     
@@ -16388,21 +14350,10 @@ public func FfiConverterTypeFaceRole_lower(_ value: FaceRole) -> RustBuffer {
 
 
 
-/**
- * Which way overflowing text fades out.
- */
 
 public enum FadeEdge: Equatable, Hashable {
     
-    /**
-     * Text fades to transparent across the rect, left → right, and is
-     * clipped at its right edge (single lines wider than their slot).
-     */
     case trailing
-    /**
-     * Text fades to transparent across the rect, top → bottom (folded
-     * blocks whose last visible line continues).
-     */
     case bottom
 
 
@@ -16465,37 +14416,14 @@ public func FfiConverterTypeFadeEdge_lower(_ value: FadeEdge) -> RustBuffer {
 
 
 
-/**
- * The face formulas are laid out in (STIX Two for what it lacks). Every
- * face paints from the [`math_font_data`] table, so switching never
- * re-registers fonts.
- */
 
 public enum MathFace: Equatable, Hashable {
     
-    /**
-     * Fira Math: a sans that sits beside Geist.
-     */
     case fira
-    /**
-     * STIX Two Math: the Times-like TeX look.
-     */
     case stixTwo
-    /**
-     * New Computer Modern Math (Book): the classic LaTeX look.
-     */
     case computerModern
-    /**
-     * Libertinus Math: a warm book serif.
-     */
     case libertinus
-    /**
-     * TeX Gyre Pagella Math: Palatino.
-     */
     case pagella
-    /**
-     * Euler Math: Zapf's upright, hand-drawn math.
-     */
     case euler
 
 
@@ -16582,9 +14510,6 @@ public func FfiConverterTypeMathFace_lower(_ value: MathFace) -> RustBuffer {
 
 
 
-/**
- * The four tuned size presets (inline 20, avatar 64, large 96, hero 128).
- */
 
 public enum OrbPreset: Equatable, Hashable {
     
@@ -16887,21 +14812,9 @@ public func FfiConverterTypePullRequestState_lower(_ value: PullRequestState) ->
 
 public enum QueueEditAction: Equatable, Hashable {
     
-    /**
-     * Save the new text.
-     */
     case commit
-    /**
-     * Keep the old text, release the row.
-     */
     case cancel
-    /**
-     * Delete the row.
-     */
     case discard
-    /**
-     * Release without changing anything.
-     */
     case release
 
 
@@ -16980,14 +14893,8 @@ public func FfiConverterTypeQueueEditAction_lower(_ value: QueueEditAction) -> R
 public enum QueueEditFinish: Equatable, Hashable {
     
     case finished
-    /**
-     * The row changed under the lease.
-     */
     case conflict
     case missing
-    /**
-     * The lease was superseded or expired.
-     */
     case lost
     case unavailable
 
@@ -17074,17 +14981,8 @@ public enum QueueEditStart: Equatable, Hashable {
     
     case acquired(lease: QueueEditLease
     )
-    /**
-     * Another editor holds the row.
-     */
     case locked
-    /**
-     * The row left the queue.
-     */
     case missing
-    /**
-     * Host unreachable / capability missing.
-     */
     case unavailable
 
 
@@ -17164,14 +15062,8 @@ public func FfiConverterTypeQueueEditStart_lower(_ value: QueueEditStart) -> Rus
 
 public enum QueueGate: Equatable, Hashable {
     
-    /**
-     * Someone holds an edit lease; the row won't deliver until released.
-     */
     case editing(ownerDeviceId: String, expiresAtMs: Int64, mine: Bool
     )
-    /**
-     * A lease lapsed — a person must review before it sends.
-     */
     case reviewRequired(ownerDeviceId: String
     )
 
@@ -17241,9 +15133,6 @@ public func FfiConverterTypeQueueGate_lower(_ value: QueueGate) -> RustBuffer {
 
 
 
-/**
- * Row kinds the painter may style differently (e.g. context menus).
- */
 
 public enum RowKind: Equatable, Hashable {
     
@@ -17508,19 +15397,10 @@ public func FfiConverterTypeSearchField_lower(_ value: SearchField) -> RustBuffe
 
 public enum SendOutcome: Equatable, Hashable {
     
-    /**
-     * A new turn was requested; the echo's id is `message_id`.
-     */
     case started(messageId: String
     )
-    /**
-     * Delivered into the live turn.
-     */
     case steered(messageId: String
     )
-    /**
-     * Parked on the shared queue.
-     */
     case queued(queueId: String
     )
 
@@ -17600,13 +15480,7 @@ public func FfiConverterTypeSendOutcome_lower(_ value: SendOutcome) -> RustBuffe
 public enum SendState: Equatable, Hashable {
     
     case sending
-    /**
-     * Durable, waiting on a degraded path.
-     */
     case queued
-    /**
-     * "Not delivered — retry".
-     */
     case failed
 
 
@@ -17675,20 +15549,11 @@ public func FfiConverterTypeSendState_lower(_ value: SendState) -> RustBuffer {
 
 
 
-/**
- * Where a new session runs.
- */
 
 public enum SessionTarget: Equatable, Hashable {
     
-    /**
-     * In a project (host = its device, cwd = its folder or `cwd` override).
-     */
     case project(spaceId: String
     )
-    /**
-     * No project: the chosen host's home folder.
-     */
     case projectless(deviceId: String
     )
 
@@ -17759,13 +15624,7 @@ public func FfiConverterTypeSessionTarget_lower(_ value: SessionTarget) -> RustB
 
 public enum StreamSpeed: Equatable, Hashable {
     
-    /**
-     * Word by word at 30–140ms.
-     */
     case realistic
-    /**
-     * ~4ms per word (benchmarks).
-     */
     case fast
 
 
@@ -17901,28 +15760,12 @@ public func FfiConverterTypeSubagentState_lower(_ value: SubagentState) -> RustB
 
 
 
-/**
- * How a surface takes touches.
- */
 
 public enum SurfaceGesture: Equatable, Hashable {
     
-    /**
-     * Not interactive: drags scroll the transcript.
-     */
     case none
-    /**
-     * Taps only.
-     */
     case tap
-    /**
-     * Takes drags in any direction (orbits, pointer-driven drawings).
-     */
     case drag
-    /**
-     * Takes mostly-horizontal drags (scrubbing a chart); vertical ones
-     * scroll.
-     */
     case horizontalDrag
 
 
@@ -18077,9 +15920,6 @@ public func FfiConverterTypeTerminalCursorShape_lower(_ value: TerminalCursorSha
 
 
 
-/**
- * A named key (the keyboard's, the key bar's, or a hardware keyboard's).
- */
 
 public enum TerminalKey: Equatable, Hashable {
     
@@ -18097,9 +15937,6 @@ public enum TerminalKey: Equatable, Hashable {
     case pageDown
     case delete
     case insert
-    /**
-     * F1–F12.
-     */
     case function(number: UInt8
     )
 
@@ -18252,9 +16089,6 @@ public enum TerminalPhase: Equatable, Hashable {
     )
     case exited(code: Int32, signal: String?
     )
-    /**
-     * The host no longer has it.
-     */
     case gone
 
 
@@ -18340,33 +16174,13 @@ public func FfiConverterTypeTerminalPhase_lower(_ value: TerminalPhase) -> RustB
 
 
 
-/**
- * Why a transcript with nothing in it has nothing in it. Anything stored on this
- * device always shows, so this is only about a chat it has never loaded.
- */
 
 public enum TranscriptLoad: Equatable, Hashable {
     
-    /**
-     * Show the transcript: it has content, or the chat really is empty.
-     */
     case ready
-    /**
-     * "Syncing…"
-     */
     case syncing
-    /**
-     * "Reconnecting…"
-     */
     case reconnecting
-    /**
-     * "Offline — this chat loads when you're back online". No spinner.
-     */
     case offline
-    /**
-     * "This chat lives on another device — it loads when that device is back
-     * online". No spinner: nothing is lost, and nothing's happening here.
-     */
     case hostAway
 
 
@@ -18451,13 +16265,7 @@ public func FfiConverterTypeTranscriptLoad_lower(_ value: TranscriptLoad) -> Rus
 public enum TranscriptScale: Equatable, Hashable {
     
     case normal
-    /**
-     * 120 synthetic turns.
-     */
     case big
-    /**
-     * 600 synthetic turns.
-     */
     case huge
     case turns(count: UInt32
     )
@@ -18541,13 +16349,7 @@ public enum VisualShape: Equatable, Hashable {
     
     case rect(x: Float, y: Float, w: Float, h: Float, radius: Float, color: Rgba
     )
-    /**
-     * A polyline: `points` holds x, y pairs.
-     */
-    case path(points: [Float], closed: Bool, fill: Rgba?, stroke: Rgba?, lineWidth: Float, 
-        /**
-         * Dash and gap length.
-         */dash: Float?
+    case path(points: [Float], closed: Bool, fill: Rgba?, stroke: Rgba?, lineWidth: Float, dash: Float?
     )
 
 
@@ -18701,13 +16503,7 @@ public func FfiConverterTypeVoiceCallPhase_lower(_ value: VoiceCallPhase) -> Rus
 public enum VoiceCallWork: Equatable, Hashable {
     
     case idle
-    /**
-     * The orchestrator's Codex turn (or a delegation) is running.
-     */
     case working
-    /**
-     * Codex asked the user something; answer it in the transcript.
-     */
     case awaitingInput
 
 
@@ -18776,27 +16572,15 @@ public func FfiConverterTypeVoiceCallWork_lower(_ value: VoiceCallWork) -> RustB
 
 
 
-/**
- * Why a call ended without the user hanging up.
- */
 
 public enum VoiceEndReason: Equatable, Hashable {
     
     case microphoneDenied
     case audioUnavailable
-    /**
-     * Codex on the host must be signed in with ChatGPT.
-     */
     case signInRequired
     case usageUnavailable
-    /**
-     * The host already has a voice call.
-     */
     case busy
     case hostUnavailable
-    /**
-     * The host's Zeron is too old or has remote voice disabled.
-     */
     case hostIncompatible
     case connectionLost
 
@@ -18896,9 +16680,6 @@ public func FfiConverterTypeVoiceEndReason_lower(_ value: VoiceEndReason) -> Rus
 
 
 
-/**
- * Why a platform media operation failed.
- */
 
 public enum VoiceMediaFailure: Equatable, Hashable {
     
@@ -19059,15 +16840,9 @@ public func FfiConverterTypeVoiceMediaOperation_lower(_ value: VoiceMediaOperati
 
 
 
-/**
- * What the voice orb is showing, in call terms.
- */
 
 public enum VoiceOrb: Equatable, Hashable {
     
-    /**
-     * No call: the calm form of a muted orchestrator.
-     */
     case idle
     case connecting
     case listening
@@ -19232,9 +17007,6 @@ public func FfiConverterTypeVoiceSpeaker_lower(_ value: VoiceSpeaker) -> RustBuf
 
 
 
-/**
- * Artwork treatment (desktop `NewThreadBackgroundEffect`).
- */
 
 public enum WallpaperEffect: Equatable, Hashable {
     
@@ -19322,91 +17094,34 @@ public func FfiConverterTypeWallpaperEffect_lower(_ value: WallpaperEffect) -> R
 
 
 
-/**
- * Native affordances the painter renders itself (icons, images, spinners).
- */
 
 public enum WidgetKind: Equatable, Hashable {
     
-    /**
-     * Copy button for a code block; `payload` holds the code.
-     */
     case copyCode
-    /**
-     * Tool group / user message disclosure; toggles via `TranscriptView::toggle`.
-     */
     case disclosure(expanded: Bool
     )
-    /**
-     * Status glyph for a tool (running spinner / done check / failed cross).
-     */
     case toolStatus(running: Bool, failed: Bool
     )
-    /**
-     * A remote image to load into the rect (generated images, attachments).
-     */
     case image(reference: String
     )
-    /**
-     * Working indicator at the tail of a live turn. The painter ticks the
-     * elapsed label itself so time never forces a relayout.
-     */
     case working(sinceMs: Int64?, streaming: Bool
     )
-    /**
-     * A small activity spinner (running tools).
-     */
     case spinner
-    /**
-     * Tap target revealing the full text in `payload` (truncated tool lines).
-     */
     case detail(title: String
     )
-    /**
-     * A small SF-symbol-like icon by name.
-     */
     case icon(name: String, color: ColorRole
     )
-    /**
-     * A tool group's disclosure chevron (rotates between states).
-     */
     case chevron(expanded: Bool
     )
-    /**
-     * The activity rail of an expanded tool group, in the widget's
-     * coordinates: a 1pt trunk at `trunk_x` from each row's top down to a
-     * quadratic elbow (radius `bend`) at `row_mid` below the row top, then a
-     * branch to `branch_end`. The trunk continues through a row's full
-     * height (open details) into the next row.
-     */
     case toolRail(trunkX: Float, bend: Float, branchEnd: Float, rowMid: Float, tops: [Float], heights: [Float]
     )
-    /**
-     * Tap target toggling one tool row's inline detail.
-     */
     case toolToggle(detail: UInt64, `open`: Bool
     )
-    /**
-     * Shimmer sweep over the active group's title (text drawn by the canvas
-     * underneath; the painter re-draws those runs brighter through a moving
-     * gradient).
-     */
     case shimmer
-    /**
-     * An agent visual; `TranscriptView::visual(id)` is its live session.
-     */
     case visual(id: String
     )
-    /**
-     * A button the app acts on: `action` names what (`sign-in`), `label`
-     * is its title (an error card's "Log in").
-     */
     case action(action: String, label: String
     )
-    /**
-     * A subagent spawn's card: opens the child's transcript (`doc_id`;
-     * `None` while the host hasn't bound one yet).
-     */
     case subagent(docId: String?, title: String, running: Bool, failed: Bool
     )
 
@@ -21698,9 +19413,6 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
         print("uniffiFutureContinuationCallback invalid handle")
     }
 }
-/**
- * Version handshake: the Swift/Kotlin bindings must match the linked library.
- */
 public func coreVersion() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21708,9 +19420,6 @@ public func coreVersion() -> String  {
     )
 })
 }
-/**
- * OAuth callback scheme (`zeron`).
- */
 public func authCallbackScheme() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21718,9 +19427,6 @@ public func authCallbackScheme() -> String  {
     )
 })
 }
-/**
- * Exchange an authorization code for an (unscoped) token pair.
- */
 public func authExchangeCode(edgeUrl: String, code: String)async throws  -> AuthExchange  {
     return
         try  await uniffiRustCallAsync(
@@ -21735,9 +19441,6 @@ public func authExchangeCode(edgeUrl: String, code: String)async throws  -> Auth
             errorHandler: FfiConverterTypeCoreError_lift
         )
 }
-/**
- * Organizations the (unscoped) access token's user belongs to.
- */
 public func authListOrgs(edgeUrl: String, accessToken: String)async throws  -> [AuthOrg]  {
     return
         try  await uniffiRustCallAsync(
@@ -21752,9 +19455,6 @@ public func authListOrgs(edgeUrl: String, accessToken: String)async throws  -> [
             errorHandler: FfiConverterTypeCoreError_lift
         )
 }
-/**
- * Production edge base URL.
- */
 public func authProductionEdgeUrl() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21762,9 +19462,6 @@ public func authProductionEdgeUrl() -> String  {
     )
 })
 }
-/**
- * Rotate the pair; `organization_id` scopes the access token to an org.
- */
 public func authRefresh(edgeUrl: String, refreshToken: String, organizationId: String?)async throws  -> AuthTokens  {
     return
         try  await uniffiRustCallAsync(
@@ -21779,9 +19476,6 @@ public func authRefresh(edgeUrl: String, refreshToken: String, organizationId: S
             errorHandler: FfiConverterTypeCoreError_lift
         )
 }
-/**
- * Static harness catalog (the device-unreachable fallback).
- */
 public func fallbackHarnesses() -> [HarnessInfo]  {
     return try!  FfiConverterSequenceTypeHarnessInfo.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21789,9 +19483,6 @@ public func fallbackHarnesses() -> [HarnessInfo]  {
     )
 })
 }
-/**
- * Curated models for a harness (first = default).
- */
 public func fallbackModels(harness: String) -> [ModelInfo]  {
     return try!  FfiConverterSequenceTypeModelInfo.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21808,9 +19499,6 @@ public func harnessLabel(harness: String) -> String  {
     )
 })
 }
-/**
- * A JWT's `exp` claim (epoch seconds).
- */
 public func jwtExpiry(jwt: String) -> Int64?  {
     return try!  FfiConverterOptionInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21819,9 +19507,6 @@ public func jwtExpiry(jwt: String) -> Int64?  {
     )
 })
 }
-/**
- * Largest attachment the composer may pick (bytes).
- */
 public func maxAttachmentBytes() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21838,9 +19523,6 @@ public func modelLabel(harness: String, model: String) -> String  {
     )
 })
 }
-/**
- * `code`/`state` (or the provider error) of a `zeron://callback?…` URL.
- */
 public func parseAuthCallback(url: String) -> AuthCallback?  {
     return try!  FfiConverterOptionTypeAuthCallback.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21849,9 +19531,6 @@ public func parseAuthCallback(url: String) -> AuthCallback?  {
     )
 })
 }
-/**
- * Split a user prompt into visible text + attachment refs.
- */
 public func parseUserMessage(content: String) -> ParsedUserMessage  {
     return try!  FfiConverterTypeParsedUserMessage_lift(try! rustCall() {
         uniffiCallStatus in
@@ -21860,9 +19539,6 @@ public func parseUserMessage(content: String) -> ParsedUserMessage  {
     )
 })
 }
-/**
- * Size of the project palette `project_color_index` indexes.
- */
 public func projectColorCount() -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21870,9 +19546,6 @@ public func projectColorCount() -> UInt32  {
     )
 })
 }
-/**
- * Stable palette slot for a project path (`"home"` without a project).
- */
 public func projectColorIndex(spacePath: String) -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21889,9 +19562,6 @@ public func reasoningLabel(level: String) -> String  {
     )
 })
 }
-/**
- * `now` / `34m` / `4h` / `2d`.
- */
 public func relativeTimeLabel(atMs: Int64, nowMs: Int64) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21901,9 +19571,6 @@ public func relativeTimeLabel(atMs: Int64, nowMs: Int64) -> String  {
     )
 })
 }
-/**
- * WorkOS AuthKit authorize URL (start of the web-auth session).
- */
 public func workosAuthorizeUrl(state: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21912,9 +19579,6 @@ public func workosAuthorizeUrl(state: String) -> String  {
     )
 })
 }
-/**
- * [`AgentLoginRules`] for `harness` (`claude-code`, `codex`, …).
- */
 public func agentLoginRules(harness: String) -> AgentLoginRules  {
     return try!  FfiConverterTypeAgentLoginRules_lift(try! rustCall() {
         uniffiCallStatus in
@@ -21923,9 +19587,6 @@ public func agentLoginRules(harness: String) -> AgentLoginRules  {
     )
 })
 }
-/**
- * The canonical mention link the host understands (`[name](zeron-file:path)`).
- */
 public func fileMentionLink(path: String, isDir: Bool) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21935,9 +19596,6 @@ public func fileMentionLink(path: String, isDir: Bool) -> String  {
     )
 })
 }
-/**
- * Codex voice styles to offer before a host reports its own.
- */
 public func defaultVoiceStyles() -> [String]  {
     return try!  FfiConverterSequenceString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21945,9 +19603,6 @@ public func defaultVoiceStyles() -> [String]  {
     )
 })
 }
-/**
- * Hosts advertising this capability accept client-media voice calls.
- */
 public func voiceHostCapability() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21955,11 +19610,6 @@ public func voiceHostCapability() -> String  {
     )
 })
 }
-/**
- * Rust's line breaks for `text` in one face/size at `width`, as UTF-16
- * offsets of each line start — the accuracy harness compares these with
- * CoreText's own framesetter (platform engine as ground truth).
- */
 public func debugLineStarts(textSystem: TextSystem, face: FaceRole, size: Float, width: Float, text: String) -> [UInt32]  {
     return try!  FfiConverterSequenceUInt32.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21972,9 +19622,6 @@ public func debugLineStarts(textSystem: TextSystem, face: FaceRole, size: Float,
     )
 })
 }
-/**
- * Rich markdown exercising every block type (lab screen, benches, tests).
- */
 public func layoutFixtureMarkdown() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21982,12 +19629,6 @@ public func layoutFixtureMarkdown() -> String  {
     )
 })
 }
-/**
- * The bytes of math font `index` — one per [`MathFace`], in its declaration
- * order (0 = Fira Math, 1 = STIX Two Math, …), the same table whichever face
- * lays formulas out; empty past the end. Glyph ids in [`GlyphPrim`] index
- * these exact files. Hosts load an index when a glyph first names it.
- */
 public func mathFontData(index: UInt8) -> Data  {
     return try!  FfiConverterData.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21996,10 +19637,6 @@ public func mathFontData(index: UInt8) -> Data  {
     )
 })
 }
-/**
- * Apply `effect` to an RGBA image; `light` is the appearance it's drawn in
- * (effects print on white paper in light mode, black in dark).
- */
 public func wallpaperRender(rgba: Data, width: UInt32, height: UInt32, effect: WallpaperEffect, light: Bool) -> Data  {
     return try!  FfiConverterData.lift(try! rustCall() {
         uniffiCallStatus in
@@ -22012,13 +19649,6 @@ public func wallpaperRender(rgba: Data, width: UInt32, height: UInt32, effect: W
     )
 })
 }
-/**
- * The highest opacity the artwork may be drawn at over `background_rgb` so
- * `text_rgb` keeps `min_contrast` (WCAG) against the *worst* part of the top
- * `region` (0–1, fraction of the image height where text sits): the bright
- * tail when text is light, the dark tail when text is dark. Clamped to
- * [0, `max_opacity`].
- */
 public func wallpaperSafeOpacity(rgba: Data, width: UInt32, height: UInt32, textRgb: UInt32, backgroundRgb: UInt32, region: Float, minContrast: Float, maxOpacity: Float) -> Float  {
     return try!  FfiConverterFloat.lift(try! rustCall() {
         uniffiCallStatus in
@@ -22050,88 +19680,88 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_core_version() != 46096) {
+    if (uniffi_zeron_mobile_checksum_func_core_version() != 3829) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_auth_callback_scheme() != 8202) {
+    if (uniffi_zeron_mobile_checksum_func_auth_callback_scheme() != 22715) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_auth_exchange_code() != 47073) {
+    if (uniffi_zeron_mobile_checksum_func_auth_exchange_code() != 33936) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_auth_list_orgs() != 21299) {
+    if (uniffi_zeron_mobile_checksum_func_auth_list_orgs() != 49579) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_auth_production_edge_url() != 61532) {
+    if (uniffi_zeron_mobile_checksum_func_auth_production_edge_url() != 39974) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_auth_refresh() != 53630) {
+    if (uniffi_zeron_mobile_checksum_func_auth_refresh() != 22671) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_fallback_harnesses() != 7289) {
+    if (uniffi_zeron_mobile_checksum_func_fallback_harnesses() != 5404) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_fallback_models() != 37563) {
+    if (uniffi_zeron_mobile_checksum_func_fallback_models() != 64474) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_harness_label() != 26297) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_jwt_expiry() != 29460) {
+    if (uniffi_zeron_mobile_checksum_func_jwt_expiry() != 47325) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_max_attachment_bytes() != 43171) {
+    if (uniffi_zeron_mobile_checksum_func_max_attachment_bytes() != 22420) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_model_label() != 26905) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_parse_auth_callback() != 22318) {
+    if (uniffi_zeron_mobile_checksum_func_parse_auth_callback() != 21432) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_parse_user_message() != 19553) {
+    if (uniffi_zeron_mobile_checksum_func_parse_user_message() != 11906) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_project_color_count() != 30925) {
+    if (uniffi_zeron_mobile_checksum_func_project_color_count() != 39876) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_project_color_index() != 14874) {
+    if (uniffi_zeron_mobile_checksum_func_project_color_index() != 62029) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_reasoning_label() != 22513) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_relative_time_label() != 32740) {
+    if (uniffi_zeron_mobile_checksum_func_relative_time_label() != 16847) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_workos_authorize_url() != 35994) {
+    if (uniffi_zeron_mobile_checksum_func_workos_authorize_url() != 62433) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_agent_login_rules() != 18451) {
+    if (uniffi_zeron_mobile_checksum_func_agent_login_rules() != 61529) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_file_mention_link() != 14340) {
+    if (uniffi_zeron_mobile_checksum_func_file_mention_link() != 63693) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_default_voice_styles() != 30650) {
+    if (uniffi_zeron_mobile_checksum_func_default_voice_styles() != 12345) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_voice_host_capability() != 32424) {
+    if (uniffi_zeron_mobile_checksum_func_voice_host_capability() != 314) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_debug_line_starts() != 43822) {
+    if (uniffi_zeron_mobile_checksum_func_debug_line_starts() != 18568) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_layout_fixture_markdown() != 37734) {
+    if (uniffi_zeron_mobile_checksum_func_layout_fixture_markdown() != 43451) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_math_font_data() != 16862) {
+    if (uniffi_zeron_mobile_checksum_func_math_font_data() != 25253) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_wallpaper_render() != 28318) {
+    if (uniffi_zeron_mobile_checksum_func_wallpaper_render() != 14285) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_wallpaper_safe_opacity() != 57056) {
+    if (uniffi_zeron_mobile_checksum_func_wallpaper_safe_opacity() != 62169) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_captionfader_frame() != 19899) {
@@ -22146,31 +19776,31 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_archived_sessions() != 33517) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_assign_section() != 63363) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_assign_section() != 41447) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_child_sessions() != 10159) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_child_sessions() != 54582) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_close_session() != 11270) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_close_session() != 9575) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_models() != 32016) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_models() != 19049) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_connectivity() != 51284) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_project() != 59427) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_create_project() != 31138) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_section() != 53295) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_create_section() != 52059) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_session() != 13340) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_create_session() != 60865) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_worktree() != 42932) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_create_worktree() != 38998) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_delete_project() != 3844) {
@@ -22188,22 +19818,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_devices() != 57985) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_execution_devices() != 15578) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_execution_devices() != 3628) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_front_page() != 3792) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_front_page() != 39027) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_is_demo() != 28119) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_list_folders() != 2324) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_list_folders() != 12813) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_list_harnesses() != 2345) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_list_harnesses() != 38823) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_list_models() != 23103) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_list_models() != 64535) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_list_refs() != 27606) {
@@ -22212,22 +19842,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_mark_seen() != 64234) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_move_pin() != 26081) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_move_pin() != 32290) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_network_path_changed() != 38164) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_network_path_changed() != 29597) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_on_background() != 34188) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_on_background() != 13337) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_on_background_idle() != 33519) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_on_background_idle() != 45240) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_on_foreground() != 37345) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_on_foreground() != 4753) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_open_session() != 32134) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_open_session() != 63393) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_org_id() != 50248) {
@@ -22236,19 +19866,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_pin_session() != 14361) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_pin_session_at() != 16727) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_pin_session_at() != 35911) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_place_session() != 55306) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_place_session() != 5300) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_preload_sessions() != 4026) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_preload_sessions() != 56541) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_project() != 50153) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_projectless_sessions() != 26434) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_projectless_sessions() != 44851) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_projects() != 15952) {
@@ -22257,10 +19887,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_pull_requests() != 6395) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_read_attachment() != 50982) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_read_attachment() != 26476) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_register_push_target() != 33942) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_register_push_target() != 9960) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_rename_project() != 6571) {
@@ -22275,19 +19905,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_search() != 33140) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_search_files() != 31096) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_search_files() != 56784) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_session() != 12772) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_session() != 30777) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_session_config() != 4276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_session_row() != 10938) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_session_row() != 59326) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_set_network_online() != 33835) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_set_network_online() != 46525) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_set_section_collapsed() != 55017) {
@@ -22296,19 +19926,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_set_session_config() != 56055) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_shutdown() != 4352) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_shutdown() != 26747) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_sleep_session() != 47154) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_sleep_session() != 54922) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_stop_waiting() != 28732) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_stop_waiting() != 12584) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_switch_ref() != 45706) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_switch_ref() != 38339) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_switch_session_ref() != 42409) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_switch_session_ref() != 34201) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_unarchive_session() != 9932) {
@@ -22317,52 +19947,52 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_unpin_session() != 9102) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_unregister_push_target() != 55720) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_unregister_push_target() != 23920) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_update_tokens() != 39229) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_update_tokens() != 3161) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_upload_attachment() != 21501) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_upload_attachment() != 24136) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_user_id() != 27711) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_warm_direct() != 53016) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_warm_direct() != 18043) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_workspace() != 42501) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_workspace() != 47224) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_workspace_revision() != 48105) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_workspace_revision() != 56357) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_billing_checkout() != 44997) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_billing_checkout() != 50228) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_billing_portal() != 46565) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_billing_portal() != 39313) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_billing_status() != 46884) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_enable() != 14325) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_enable() != 43237) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_session_action() != 15998) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_session_action() != 23921) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_sessions() != 26705) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_status() != 39260) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cloud_status() != 31325) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_cloud_project() != 24057) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_create_cloud_project() != 10315) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_cloud_session() != 22992) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_create_cloud_session() != 19231) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_github_branches() != 21291) {
@@ -22374,79 +20004,79 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_github_connect_start() != 57895) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_github_repos() != 61075) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_github_repos() != 56655) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_cancel() != 34870) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_cancel() != 46441) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_finish() != 22587) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_finish() != 118) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_start() != 44873) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_provider_login_start() != 37936) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_accounts() != 18199) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_accounts() != 19405) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_activate() != 50516) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_activate() != 9280) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_vault_forget() != 1028) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_put_api_key() != 28404) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_put_api_key() != 26229) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_vault_status() != 51383) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_usage() != 58618) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_vault_usage() != 12632) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_create_side_chat() != 48923) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_create_side_chat() != 51685) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat() != 15467) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat() != 15979) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_device_activate_account() != 7247) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_device_activate_account() != 12658) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_device_agent_accounts() != 45781) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_device_agent_accounts() != 49655) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_device_forget_account() != 47260) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_device_forget_account() != 63647) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_device_login_cancel() != 47230) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_device_login_complete() != 32418) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_device_login_complete() != 49141) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_device_login_poll() != 8555) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_device_login_start() != 47566) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_device_login_start() != 60209) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_set_harness_enabled() != 59215) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_set_harness_enabled() != 7212) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_start_voice() != 62086) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_start_voice() != 63715) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_attach_terminal() != 239) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_attach_terminal() != 11474) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_open_terminal() != 53658) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_open_terminal() != 62057) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_uploadprogress_on_progress() != 40458) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_subagents() != 16247) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_subagents() != 38218) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_begin_queued_edit() != 9014) {
@@ -22458,16 +20088,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_clear_queue_error() != 4521) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_composer() != 12678) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_composer() != 39437) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_deliver_queued_now() != 65003) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_deliver_queued_now() != 58251) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_dismiss_restored_note() != 26740) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_dismiss_restored_note() != 20077) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_enqueue() != 37832) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_enqueue() != 57529) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_finish_queued_edit() != 60901) {
@@ -22479,19 +20109,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_mark_seen() != 7987) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_message_text() != 60913) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_message_text() != 48957) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_move_queued() != 39105) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_move_queued() != 48846) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_move_queued_by() != 49631) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_move_queued_by() != 46268) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_remove_queued() != 25599) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_remove_queued() != 55718) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_remove_send() != 18915) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_remove_send() != 21164) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_renew_queued_edit() != 7655) {
@@ -22500,22 +20130,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_respond_input() != 8132) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_retry_delivery() != 40707) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_retry_delivery() != 3040) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_send() != 6874) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_send() != 45162) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_send_queued_now() != 62831) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_send_queued_now() != 29268) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_sessionhandle_set_view_attached() != 11843) {
+    if (uniffi_zeron_mobile_checksum_method_sessionhandle_set_view_attached() != 2411) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_transcript_status() != 12910) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_voicecall_complete_media() != 130) {
+    if (uniffi_zeron_mobile_checksum_method_voicecall_complete_media() != 27518) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_voicecall_set_muted() != 41942) {
@@ -22530,7 +20160,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_voicesessionlistener_on_voice_state() != 7593) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_voicesessionlistener_on_voice_closed() != 14100) {
+    if (uniffi_zeron_mobile_checksum_method_voicesessionlistener_on_voice_closed() != 1750) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_build_micros() != 17231) {
@@ -22539,22 +20169,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_layoutframe_display() != 61509) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_layoutframe_index_at() != 7764) {
+    if (uniffi_zeron_mobile_checksum_method_layoutframe_index_at() != 26606) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_index_of() != 52386) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_layoutframe_message_text() != 60311) {
+    if (uniffi_zeron_mobile_checksum_method_layoutframe_message_text() != 65342) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_placement() != 14501) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_layoutframe_plain_text() != 48003) {
+    if (uniffi_zeron_mobile_checksum_method_layoutframe_plain_text() != 55415) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_layoutframe_prepared_heap_bytes() != 13545) {
+    if (uniffi_zeron_mobile_checksum_method_layoutframe_prepared_heap_bytes() != 25018) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_revision() != 35752) {
@@ -22563,7 +20193,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_layoutframe_row_count() != 53856) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_layoutframe_rows_in() != 18475) {
+    if (uniffi_zeron_mobile_checksum_method_layoutframe_rows_in() != 46617) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_style_count() != 46371) {
@@ -22584,46 +20214,49 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_platformmeasurer_measure() != 59931) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_platformmeasurer_measure_run() != 60773) {
+    if (uniffi_zeron_mobile_checksum_method_platformmeasurer_measure_run() != 39147) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_attach() != 3138) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_attach() != 59614) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_attach_subagent() != 48195) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_attach_subagent() != 36472) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_transcriptview_close() != 21021) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_frame() != 19133) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_frame() != 49122) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_set_debug_entries() != 54762) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_set_debug_entries() != 8637) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_set_math() != 28799) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_set_math() != 24625) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_transcriptview_set_viewport() != 43528) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_set_visual_source() != 22890) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_set_visual_source() != 5858) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_toggle() != 51051) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_toggle() != 54827) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_toggle_detail() != 17098) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_toggle_detail() != 48675) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_transcriptview_visual() != 55147) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_visual() != 781) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_orbrenderer_next_frame() != 6064) {
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_workspace_changed() != 11168) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_orbrenderer_set_audio_levels() != 53067) {
+    if (uniffi_zeron_mobile_checksum_method_orbrenderer_next_frame() != 28818) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_orbrenderer_set_audio_levels() != 32212) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_orbrenderer_set_orb() != 18211) {
@@ -22632,19 +20265,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_terminallistener_changed() != 61898) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminallistener_bell() != 37692) {
+    if (uniffi_zeron_mobile_checksum_method_terminallistener_bell() != 15702) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_terminalsession_clear_selection() != 21594) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_click() != 11833) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_click() != 20120) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_close() != 29698) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_close() != 11283) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_detach() != 65237) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_detach() != 27774) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_terminalsession_extend_selection() != 45725) {
@@ -22656,7 +20289,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_terminalsession_info() != 8072) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_is_direct() != 18472) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_is_direct() != 57585) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_terminalsession_paste() != 28012) {
@@ -22668,37 +20301,37 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_terminalsession_press() != 56661) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_resize() != 699) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_resize() != 32039) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_terminalsession_revision() != 13209) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_scroll_to_position() != 4743) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_scroll_to_position() != 47159) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_select() != 8881) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_select() != 64002) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_terminalsession_selection() != 61503) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_set_dark() != 45170) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_set_dark() != 8127) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_set_focused() != 3922) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_set_focused() != 64284) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_text() != 16779) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_text() != 54070) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_title() != 3478) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_title() != 15452) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_type_text() != 34975) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_type_text() != 52630) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_terminalsession_wheel() != 32525) {
+    if (uniffi_zeron_mobile_checksum_method_terminalsession_wheel() != 25268) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_visuallistener_display() != 33821) {
@@ -22707,22 +20340,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_visuallistener_frame() != 6525) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_visualsession_activate() != 24011) {
+    if (uniffi_zeron_mobile_checksum_method_visualsession_activate() != 12632) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_visualsession_attach() != 52504) {
+    if (uniffi_zeron_mobile_checksum_method_visualsession_attach() != 28354) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_visualsession_detach() != 6554) {
+    if (uniffi_zeron_mobile_checksum_method_visualsession_detach() != 24599) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_visualsession_pointer() != 37846) {
+    if (uniffi_zeron_mobile_checksum_method_visualsession_pointer() != 28063) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_visualsession_set_appearance() != 2236) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_visualsession_slide() != 15641) {
+    if (uniffi_zeron_mobile_checksum_method_visualsession_slide() != 44625) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_visualsession_title() != 12743) {
@@ -22731,7 +20364,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_constructor_captionfader_new() != 15591) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_constructor_coreclient_new() != 27504) {
+    if (uniffi_zeron_mobile_checksum_constructor_coreclient_new() != 42322) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_constructor_textsystem_new() != 55727) {
@@ -22740,7 +20373,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_constructor_transcriptview_new() != 26914) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_constructor_orbrenderer_new() != 46989) {
+    if (uniffi_zeron_mobile_checksum_constructor_orbrenderer_new() != 18134) {
         return InitializationResult.apiChecksumMismatch
     }
 

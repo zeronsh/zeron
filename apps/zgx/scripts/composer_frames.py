@@ -66,8 +66,6 @@ def run(binary, output, damage_check):
             raise RuntimeError("window did not appear within 10 seconds")
         x("windowsize", window, 1200, 800)
         x("windowfocus", "--sync", window)
-        # Allow first presentation/font setup; all timings below are native
-        # input pacing for a recording, never product readiness deadlines.
         time.sleep(1)
         video = output / "frames.mkv"
         recording = launch(["ffmpeg", "-y", "-loglevel", "error", "-f", "x11grab",
@@ -102,8 +100,6 @@ def run(binary, output, damage_check):
         click("reduce motion", 380, .1)
         click("short snap", 43, .05)
         click("long snap", 195, .2)
-        # Move the pointer away before sampling CPU; caret blink and
-        # engine reconnects remain valid background work in this fixture.
         x("mousemove", 900, 400, "click", 1)
         time.sleep(.5)
 
@@ -119,9 +115,6 @@ def run(binary, output, damage_check):
         recording.wait(timeout=20)
         if recording.returncode:
             raise RuntimeError("capture failed; see capture.log")
-        # This fixed fixture region excludes toolbar/footer/buttons. A
-        # minimum > 50 cannot be satisfied by a caret alone. It detects whole
-        # text-region disappearance, not every local glyph/clip defect.
         decode = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-i", str(video),
                                    "-vf", "crop=540:360:50:390,format=gray", "-f", "rawvideo", "-"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)

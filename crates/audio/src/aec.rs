@@ -1,5 +1,3 @@
-//! WebRTC AEC3 at 48 kHz / 10 ms. Feed audio actually rendered by the
-//! hardware, including underrun silence; never use received network packets.
 use crate::AudioError;
 use webrtc_audio_processing::{
     Config, Processor,
@@ -32,7 +30,6 @@ impl EchoProcessor {
             .process_capture_frame([microphone.as_mut_slice()])
             .map_err(|_| AudioError::Frame)
     }
-    /// Device/session changes discard adaptive history as well as samples.
     pub fn reset(&mut self) -> Result<(), AudioError> {
         *self = Self::new()?;
         Ok(())

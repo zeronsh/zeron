@@ -59,14 +59,6 @@ import sh.zeron.android.ui.segmentedShapes
 import uniffi.zeron_core.DeviceView
 import uniffi.zeron_core.OrbPreset
 
-/**
- * Voice beside "New session" (iOS `VoiceAccessoryView`). Idle: a round
- * microphone button (tap to call, hold for host and style). Live: the call
- * strip — orb, call clock, mute and hang-up — that opens the stage. Renders
- * nothing while no host can take a call.
- *
- * [container]/[content] tint the idle button for the bar it sits in.
- */
 @Composable
 fun VoiceNewSessionAccessory(
     controller: VoiceController,
@@ -84,7 +76,6 @@ fun VoiceNewSessionAccessory(
     }
 }
 
-/** Whether voice controls should show at all (a host can run voice, or a call is up). */
 @Composable
 fun rememberVoiceVisible(controller: VoiceController): Boolean {
     val s by controller.snapshot.collectAsState()
@@ -92,10 +83,6 @@ fun rememberVoiceVisible(controller: VoiceController): Boolean {
     return s.live || controller.availableAmong(devices)
 }
 
-/**
- * The idle call button: tap calls the remembered (or only) host and opens
- * the stage, or offers the host picker; hold for host, style and settings.
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun VoiceStartButton(
@@ -139,7 +126,6 @@ fun VoiceStartButton(
     }
 }
 
-/** The live call as a strip: orb, "Codex" and the clock, mute and hang-up. Tap for the stage. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun VoiceCallStrip(controller: VoiceController, onOpenStage: () -> Unit, modifier: Modifier = Modifier, showTitle: Boolean = true) {
@@ -196,11 +182,6 @@ fun VoiceCallStrip(controller: VoiceController, onOpenStage: () -> Unit, modifie
     }
 }
 
-/**
- * Voice in a screen header (iOS `VoiceBarItem`), beside an open session: a
- * microphone to start (hold for host and style), the live orb while a call
- * runs (tap for the stage). Renders nothing while no host can take a call.
- */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun VoiceHeaderButton(
@@ -230,7 +211,6 @@ fun VoiceHeaderButton(
     }
 }
 
-/** Hold menu of a voice control: host and style for the next call, and settings. */
 @Composable
 fun VoiceMenu(controller: VoiceController, expanded: Boolean, onDismiss: () -> Unit, onOpenSettings: () -> Unit) {
     if (!expanded) return
@@ -256,10 +236,6 @@ fun VoiceMenu(controller: VoiceController, expanded: Boolean, onDismiss: () -> U
     ChoiceMenu(expanded, onDismiss, sections)
 }
 
-/**
- * "Talk to Codex on…": no host was remembered and more than one (or none) is
- * online. Picking one calls it and remembers it.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun VoiceHostPicker(controller: VoiceController, onDismiss: () -> Unit, onStarted: () -> Unit, onOpenSettings: () -> Unit) {
@@ -307,7 +283,6 @@ fun VoiceHostPicker(controller: VoiceController, onDismiss: () -> Unit, onStarte
     }
 }
 
-/** Laptop for macOS and Windows machines, a server otherwise (iOS `symbol(for:)`). */
 internal fun platformIcon(device: DeviceView): Int {
     val p = device.platform.lowercase()
     return when {
@@ -318,7 +293,6 @@ internal fun platformIcon(device: DeviceView): Int {
     }
 }
 
-/** `SystemClock.elapsedRealtime()`, ticking on the second (call clocks). */
 @Composable
 internal fun rememberSecondTicker() = produceState(SystemClock.elapsedRealtime()) {
     while (true) {

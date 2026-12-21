@@ -1,9 +1,5 @@
 import UIKit
 
-/// The keys a phone keyboard lacks, on glass above it: Esc, Tab, sticky Ctrl
-/// and Alt (tap for the next key, double-tap to lock), arrows that repeat
-/// while held, the shell's usual punctuation, paste, and putting the
-/// keyboard away.
 final class TerminalKeyBar: UIInputView {
     enum Action {
         case key(TerminalKey)
@@ -20,7 +16,6 @@ final class TerminalKeyBar: UIInputView {
 
     var modifiers: KeyModifiers { KeyModifiers(ctrl: ctrl != .off, alt: alt != .off, shift: false) }
 
-    /// A key went out: one-shot modifiers let go.
     func consume() {
         if ctrl == .once { ctrl = .off }
         if alt == .once { alt = .off }
@@ -85,7 +80,6 @@ final class TerminalKeyBar: UIInputView {
             stack.centerYAnchor.constraint(equalTo: scroller.frameLayoutGuide.centerYAnchor),
             stack.heightAnchor.constraint(equalToConstant: 38),
         ])
-        // Keys slide under a soft edge instead of being cut.
         fade.startPoint = CGPoint(x: 0, y: 0.5)
         fade.endPoint = CGPoint(x: 1, y: 0.5)
         fade.colors = [UIColor.clear.cgColor, UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
@@ -106,7 +100,6 @@ final class TerminalKeyBar: UIInputView {
         onAction?(action)
     }
 
-    /// Tap: for the next key. Tap again while armed: locked. Again: off.
     private func toggle(_ latch: ReferenceWritableKeyPath<TerminalKeyBar, Latch>) {
         UISelectionFeedbackGenerator().selectionChanged()
         self[keyPath: latch] = switch self[keyPath: latch] {
@@ -170,7 +163,6 @@ final class TerminalKeyBar: UIInputView {
         key(title: t, label: t) { [weak self] in self?.send(.text(t)) }
     }
 
-    /// Arrows: one step on tap, then repeat while held.
     private func repeating(symbol: String, label: String, _ k: TerminalKey) -> UIButton {
         let b = key(symbol: symbol, label: label) {}
         b.addAction(UIAction { [weak self] _ in

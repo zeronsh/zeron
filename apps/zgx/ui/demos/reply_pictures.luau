@@ -1,15 +1,9 @@
--- Gallery: a reply's pictures (ds/reply_picture), as a reply names them in
--- Markdown and as an agent shows them: alone, together on a tray, the odd
--- shapes, coming, and the quiet line for one that can't be shown.
-
 local Markdown = require("@ds/markdown")
 local Lightbox = require("@ds/lightbox")
 local ReplyPicture = require("@ds/reply_picture")
 local ReplyImages = require("@app/screens/chat/reply_images")
 local kit = require("@demos/kit")
 
--- Reads: the gallery's own files at once; `slow/…` never lands; anything
--- else isn't in the chat's folder.
 local pictures = ReplyImages.for_session(function(): any
 	return { id = "gallery-pictures", cwd = "/gallery" }
 end, function(_target: any, path: string): any

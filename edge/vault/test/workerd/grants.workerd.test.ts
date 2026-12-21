@@ -7,7 +7,6 @@ afterEach(() => vi.restoreAllMocks());
 
 const KEY = "sk-ant-api03-grant-test-key-0001";
 
-/** A user with one laptop authorized for an anthropic key. */
 const withKey = async () => {
   const ctx = await setup();
   value(
@@ -20,6 +19,18 @@ const withKey = async () => {
 };
 
 describe("grants", () => {
+  it("requires endpoint support before delivering a custom Claude key", async () => {
+    const { userId, caller, device } = await setup();
+    value(await vault().putCredential(caller, "anthropic-key", {
+      material: { endpointKey: KEY, baseUrl: "https://gateway.example/claude" },
+      authorizedDevices: [device.deviceId]
+    }));
+    expect(await vault().grant(caller, await signedGrant(device, userId, "anthropic-key"))).toMatchObject({ ok: false });
+    const request = await signedGrant(device, userId, "anthropic-key");
+    expect(value(await vault().grant(caller, { ...request, supportsClaudeBaseUrl: true }))).toMatchObject({
+      accessToken: KEY, settings: { baseUrl: "https://gateway.example/claude" }
+    });
+  });
   it("enrolled device with a valid signature gets a grant", async () => {
     const { userId, caller, device } = await withKey();
     const before = Date.now();
@@ -45,7 +56,6 @@ describe("grants", () => {
       sig: await imposter.grantSig(userId, "anthropic-key", ts)
     });
     expect(result).toMatchObject({ ok: false, error: "bad_signature", status: 401 });
-    // A signature for another provider (or user) does not transfer either.
     const other = await signedGrant(device, userId, "openai-key");
     const swapped = await vault().grant(caller, { ...other, provider: "anthropic-key" });
     expect(swapped).toMatchObject({ ok: false, error: "bad_signature" });
@@ -86,15 +96,12 @@ describe("grants", () => {
       error: "device_revoked",
       status: 403
     });
-    // An idempotent re-enroll with the SAME key must not undo the revoke…
     expect(
       await vault().enrollDevice(caller, { deviceId: device.deviceId, kind: "laptop", publicKey: device.publicKey })
     ).toMatchObject({ ok: false, error: "device_revoked" });
-    // …nor smuggle the revoked key back in under another id…
     expect(
       await vault().enrollDevice(caller, { deviceId: "fresh-id", kind: "laptop", publicKey: device.publicKey })
     ).toMatchObject({ ok: false, error: "device_revoked" });
-    // …but a freshly generated key may take the id over again.
     const rotated = await makeDevice(device.deviceId);
     value(await vault().enrollDevice(caller, { deviceId: device.deviceId, kind: "laptop", publicKey: rotated.publicKey }));
     value(await vault().grant(caller, await signedGrant(rotated, userId, "anthropic-key")));
@@ -164,7 +171,6 @@ describe("runner callers", () => {
     value(await vault().authorize(caller, "anthropic-key", [laptop.deviceId, cloud.deviceId]));
     const runner = runnerCaller(userId, cloud.deviceId);
 
-    // Even with the laptop's valid signature, a runner cannot draw its grant.
     const forLaptop = await signedGrant(laptop, userId, "anthropic-key");
     expect(await vault().grant(runner, forLaptop)).toMatchObject({ ok: false, error: "forbidden", status: 403 });
 
@@ -209,7 +215,6 @@ describe("kill switches", () => {
     ).toMatchObject({ ok: false, error: "disabled" });
     expect(await vault().githubDeviceStart(caller, [])).toMatchObject({ ok: false, error: "disabled" });
 
-    // Access-reducing calls stay available while disabled.
     const other = await makeDevice("other-laptop");
     expect(await vault().enrollDevice(caller, { deviceId: other.deviceId, kind: "laptop", publicKey: other.publicKey })).toMatchObject({
       ok: false,
@@ -217,7 +222,6 @@ describe("kill switches", () => {
     });
     value(await vault().disconnect(caller, "openai-key"));
 
-    // Another user is unaffected.
     const stranger = await withKey();
     value(await vault().grant(stranger.caller, await signedGrant(stranger.device, stranger.userId, "anthropic-key")));
 

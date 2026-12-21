@@ -1,14 +1,3 @@
-//! A live runtime is the agent's whole process — its background subagents and
-//! background shells included. Sending the next message, steering, "send
-//! now", switching models, or leaving a session parked must never tear it
-//! down behind the user's back (2026-09-29: "sometimes sending a message
-//! closes the existing claude session and re-opens it … it kills subagents
-//! and sub processes"). The user's Stop is the one deliberate teardown.
-//!
-//! The harness here models one persistent agent process per `run()`: every
-//! `run()` is a spawn, the `interrupt` token is its death, a turn stop ends
-//! only the turn, and the test decides when the "background task" finishes.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,28 +21,16 @@ const CHAT: &str = "chat-runtime-survival";
 struct Ledger {
     spawns: AtomicUsize,
     kills: AtomicUsize,
-    /// Every prompt the live process received, with its image count.
     prompts: Mutex<Vec<(String, usize)>>,
-    /// The latest runtime's turn control (the test flips its background work).
     turn: Mutex<Option<TurnControl>>,
-    /// The model each in-place reconfiguration switched the process to.
     reconfigured: Mutex<Vec<Option<String>>>,
-    /// The model each process was spawned with.
     spawned_models: Mutex<Vec<Option<String>>>,
-    /// Ends a turn whose prompt contains `wait`.
     release: tokio::sync::Notify,
 }
 
-/// One persistent agent process per `run()`. A prompt containing `hold`
-/// stays in flight until stopped; any other prompt completes at once. A
-/// steer containing `vanish` kills the process before it confirms the steer.
-/// A prompt containing `wait` runs until the test releases it.
 struct ProcessHarness {
     ledger: Arc<Ledger>,
-    /// Model changes apply to the live process (`set_model`-style).
     adopts_config: bool,
-    /// Takes input only between turns (Hermes, Antigravity): the engine
-    /// holds sends made mid-turn for the turn's end.
     turn_boundary: bool,
 }
 
@@ -155,7 +132,6 @@ impl Harness for ProcessHarness {
                         }
                     }
                     _ = controls.interrupt.cancelled() => {
-                        // The process dies, and its background work with it.
                         ledger.kills.fetch_add(1, Ordering::SeqCst);
                         let _ = send(done(DoneStatus::Interrupted)).await;
                         return;
@@ -244,10 +220,14 @@ fn request(prompt: &str) -> RunRequest {
         auto_approve: false,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: None,
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -287,8 +267,6 @@ async fn sends_with_images_or_respelled_options_join_the_live_runtime() {
         .unwrap();
     settle(&rig, 1).await;
 
-    // The phone spells the same option as a string, and the message carries
-    // an image: neither is a different runtime.
     let mut follow_up = request("what is in this screenshot?");
     follow_up.model_options =
         serde_json::Map::from_iter([("fastMode".into(), serde_json::json!("true"))]);
@@ -301,7 +279,6 @@ async fn sends_with_images_or_respelled_options_join_the_live_runtime() {
         .unwrap();
     settle(&rig, 2).await;
 
-    // Through the durable command plane too (the desktop/mobile send path).
     rig.core
         .doc_host
         .queue_command(
@@ -322,7 +299,6 @@ async fn sends_with_images_or_respelled_options_join_the_live_runtime() {
         "the image rode the mailbox"
     );
 
-    // A real configuration change still gets a fresh runtime.
     let mut other_model = request("switch models");
     other_model.model = Some("process-2".into());
     rig.core
@@ -335,9 +311,6 @@ async fn sends_with_images_or_respelled_options_join_the_live_runtime() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Switching models mid-chat on a driver that adopts configuration in place
-/// (Claude's `set_model`/`apply_flag_settings`, Codex's per-turn params)
-/// keeps the process — and every background subagent and shell it holds.
 #[tokio::test]
 async fn a_model_switch_is_adopted_by_the_live_runtime() {
     let rig = rig_with(true);
@@ -358,8 +331,6 @@ async fn a_model_switch_is_adopted_by_the_live_runtime() {
         .unwrap();
     settle(&rig, 2).await;
 
-    // The same model again is the (now reconfigured) same runtime: no
-    // second reconfiguration rides along.
     let mut again = request("still on the new model");
     again.model = Some("process-2".into());
     again.reasoning = Some(ReasoningLevel::Medium);
@@ -377,7 +348,6 @@ async fn a_model_switch_is_adopted_by_the_live_runtime() {
         vec![Some("process-2".to_string())]
     );
 
-    // A different directory still needs a different process.
     let mut elsewhere = request("over there");
     elsewhere.cwd = "/var".into();
     rig.core
@@ -390,9 +360,6 @@ async fn a_model_switch_is_adopted_by_the_live_runtime() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A message the runtime accepted but died before confirming is replayed as
-/// it was sent — its images and configuration included, under its own id —
-/// not as the chat's latest request with the images stripped.
 #[tokio::test]
 async fn a_message_orphaned_by_a_dying_runtime_replays_as_sent() {
     let rig = rig_with(true);
@@ -449,8 +416,6 @@ async fn a_message_orphaned_by_a_dying_runtime_replays_as_sent() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Every distinct completion ping the chat publishes, recorded until the
-/// returned handle is aborted.
 fn record_pings(rig: &Rig) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
     let pings = Arc::new(Mutex::new(Vec::<String>::new()));
     let sessions = rig.core.sessions.clone();
@@ -484,9 +449,6 @@ fn queued(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// A send to a turn-boundary agent mid-turn waits for the turn's end — and
-/// then runs as it was sent (its image, its model), with no "done" ping for
-/// the turn that hands over to it.
 #[tokio::test]
 async fn a_send_held_for_the_turn_end_runs_as_sent_without_a_ping() {
     let rig = rig_full(true, true);
@@ -561,9 +523,6 @@ async fn a_send_held_for_the_turn_end_runs_as_sent_without_a_ping() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A Stop cancels what was sent during the turn it stops: a send held for
-/// that turn's end never runs — not even after the user's next message
-/// thaws the queue.
 #[tokio::test]
 async fn stop_cancels_sends_held_for_the_stopped_turn() {
     let rig = rig_full(false, true);
@@ -641,9 +600,6 @@ async fn stop_cancels_sends_held_for_the_stopped_turn() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A message sent before a Stop whose dispatch only lands once the Stop
-/// has torn the runtime down (a loaded host, a slow agent) was cancelled by
-/// it: it must not start the stopped work again in a fresh runtime.
 #[tokio::test]
 async fn a_message_the_stop_cancelled_never_reaches_a_fresh_runtime() {
     let rig = rig();
@@ -657,12 +613,10 @@ async fn a_message_the_stop_cancelled_never_reaches_a_fresh_runtime() {
         "the agent to be running the turn",
     )
     .await;
-    // The Stop acts with the message still on its way …
     rig.core
         .sessions
         .cancel_sent_messages(CHAT, vec!["m-late".into()]);
     rig.core.sessions.interrupt(CHAT).await.unwrap();
-    // … and the message reaches dispatch only now.
     rig.core
         .sessions
         .dispatch(
@@ -680,7 +634,6 @@ async fn a_message_the_stop_cancelled_never_reaches_a_fresh_runtime() {
         "no fresh runtime"
     );
     assert_eq!(status(&rig.core), Some(SessionStatus::Idle));
-    // The user's next message still runs.
     rig.core
         .sessions
         .dispatch(
@@ -696,9 +649,6 @@ async fn a_message_the_stop_cancelled_never_reaches_a_fresh_runtime() {
     rig.core.sessions.shutdown().await;
 }
 
-/// "Send now" replaces the in-flight turn but keeps the runtime and its
-/// background work; the user's Stop is a hard boundary that tears all of it
-/// down, and the next message starts a fresh process.
 #[tokio::test]
 async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
     let rig = rig();
@@ -720,7 +670,6 @@ async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
     )
     .await;
 
-    // Send now: the turn ends in place.
     assert!(rig.core.sessions.stop_turn(CHAT).await.unwrap());
     assert_eq!(status(&rig.core), Some(SessionStatus::Idle));
     let doc = rig.core.doc_host.open(CHAT).unwrap();
@@ -753,7 +702,6 @@ async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
     assert_eq!(rig.ledger.spawns.load(Ordering::SeqCst), 1, "one process");
     assert!(turn.background_live());
 
-    // Stop (the Cancel command): the runtime and its work are gone.
     rig.core
         .doc_host
         .queue_command(CHAT, SessionCommandPayload::Interrupt {})
@@ -770,7 +718,6 @@ async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
     .await;
     assert!(!rig.core.sessions.live_run_steerable(CHAT));
 
-    // The next message starts a fresh process.
     rig.core
         .sessions
         .dispatch(CHAT, HarnessId::Mock, request("status?"), None)
@@ -781,9 +728,6 @@ async fn send_now_keeps_the_runtime_and_stop_tears_it_down() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Stop pressed right after Send: controls bypass the prompt drain, and the
-/// Stop used to run before the send had dispatched — it found no turn, did
-/// nothing, and the turn then ran in full.
 #[tokio::test]
 async fn a_stop_right_after_send_stops_that_turn() {
     let rig = rig();
@@ -815,9 +759,6 @@ async fn a_stop_right_after_send_stops_that_turn() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Send pressed right after Stop: it used to land in the mailbox of the
-/// runtime the Stop was tearing down, and an interrupted run re-dispatches
-/// nothing — the message showed as sent and never ran.
 #[tokio::test]
 async fn a_send_right_after_stop_runs_in_a_fresh_runtime() {
     let rig = rig();
@@ -867,8 +808,6 @@ async fn a_send_right_after_stop_runs_in_a_fresh_runtime() {
     rig.core.sessions.shutdown().await;
 }
 
-/// The raw race under the command plane: a routed send accepted into a
-/// runtime after its Stop began is re-dispatched, never dropped.
 #[tokio::test]
 async fn a_send_accepted_by_a_stopping_runtime_is_redispatched() {
     let rig = rig();
@@ -913,8 +852,6 @@ async fn a_send_accepted_by_a_stopping_runtime_is_redispatched() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A steer sent before Stop is cancelled with the turn: it must never run
-/// later in the fresh runtime as if it were the user's next message.
 #[tokio::test]
 async fn a_steer_sent_before_stop_is_cancelled_with_it() {
     let rig = rig();
@@ -960,8 +897,6 @@ async fn a_steer_sent_before_stop_is_cancelled_with_it() {
     rig.core.sessions.shutdown().await;
 }
 
-/// The idle reaper spares a parked runtime holding background work, so the
-/// user's Stop must reach it and end that work.
 #[tokio::test]
 async fn stop_ends_a_parked_runtime_holding_background_work() {
     let rig = rig();
@@ -976,7 +911,6 @@ async fn stop_ends_a_parked_runtime_holding_background_work() {
         .await
         .unwrap();
     settle(&rig, 1).await;
-    // A runtime parked with nothing running is left alone.
     rig.core
         .doc_host
         .queue_command(CHAT, SessionCommandPayload::Interrupt {})
@@ -1016,8 +950,6 @@ async fn the_idle_reaper_spares_a_runtime_holding_background_work() {
     let turn = rig.ledger.turn.lock().unwrap().clone().unwrap();
     turn.set_background(1);
 
-    // Far past the 30-minute idle window: the scout is still running. (The
-    // odd 20 minutes put its end mid-way through a deferred window.)
     tokio::time::sleep(Duration::from_secs(3 * 60 * 60 + 20 * 60)).await;
     assert!(
         rig.core.sessions.live_run_steerable(CHAT),
@@ -1025,9 +957,6 @@ async fn the_idle_reaper_spares_a_runtime_holding_background_work() {
     );
     assert_eq!(rig.ledger.kills.load(Ordering::SeqCst), 0);
 
-    // Once the background work is done, an idle runtime is released again —
-    // but not before a full idle window has passed since: the completion's
-    // wake turn starts a moment after the agent reports the work drained.
     turn.set_background(0);
     tokio::time::sleep(Duration::from_secs(29 * 60)).await;
     assert!(

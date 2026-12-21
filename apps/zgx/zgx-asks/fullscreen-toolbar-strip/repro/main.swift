@@ -1,6 +1,3 @@
-// zgx's Titlebar::Inset window setup (window_chrome.rs mac::content_under_titlebar + inset_buttons),
-// entered into full screen; lists and captures this process's own windows there.
-// Usage: fsrepro [fix]   (fix: the toolbar hidden while in full screen)
 import AppKit
 let fix = CommandLine.arguments.contains("fix")
 let out = CommandLine.arguments.last!

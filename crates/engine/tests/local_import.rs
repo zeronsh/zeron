@@ -1,7 +1,3 @@
-//! One-time local→synced profile import: correctness, chat2 lineage of
-//! imported docs, journal carry-over, idempotence, and the uploads read-root
-//! marker.
-
 use std::sync::Arc;
 
 use zeron_doc::{MessagePart, MessageRole, SessionDoc, SessionMessageEntry};
@@ -15,8 +11,6 @@ fn assemble(profile: EngineProfile) -> EngineCore {
         .expect("assemble profile")
 }
 
-/// Seed a local profile with a space, two chats (one with a doc + journal,
-/// one row-only), exactly as a local-first stretch leaves them on disk.
 async fn seed_local(data_dir: &std::path::Path) -> (String, String, String) {
     let local = assemble(EngineProfile::local(data_dir).expect("local profile"));
     let device = local.device_id.clone();
@@ -44,7 +38,6 @@ async fn seed_local(data_dir: &std::path::Path) -> (String, String, String) {
         .create_chat("chat-bare", Some("space-1"), None, None, None)
         .expect("create bare chat");
 
-    // A real transcript doc, saved the way the local runtime saves it.
     let doc = SessionDoc::init("chat-doc").expect("init doc");
     doc.push_message(&SessionMessageEntry {
         id: "m1".into(),
@@ -68,14 +61,17 @@ async fn seed_local(data_dir: &std::path::Path) -> (String, String, String) {
         .expect("save doc");
     drop(store);
 
-    // Journal + resume budget as a run leaves them.
     let journals = data_dir.join("profiles").join("local").join("journals");
     std::fs::create_dir_all(&journals).expect("journals dir");
-    let (journal, resume) = journal_paths(&journals, "chat-doc");
-    std::fs::write(&journal, "{\"seq\":1,\"event\":{}}\n").expect("journal");
-    std::fs::write(&resume, "1").expect("resume");
+    let files = journal_paths(&journals, "chat-doc").expect("journal paths");
+    std::fs::write(&files.events, "{\"seq\":1,\"event\":{}}\n").expect("journal");
+    std::fs::write(&files.resume, "1").expect("resume");
+    std::fs::write(
+        &files.tool_policy,
+        "{\"executionKey\":\"ek-1\",\"decision\":\"allowed\"}\n",
+    )
+    .expect("tool policy");
 
-    // A committed attachment under the local uploads root.
     let uploads = data_dir.join("profiles").join("local").join("uploads");
     std::fs::create_dir_all(&uploads).expect("uploads dir");
     std::fs::write(uploads.join("ab12cd34-shot.png"), b"png").expect("attachment");
@@ -135,7 +131,6 @@ async fn local_work_imports_into_synced_profile_once() {
     assert_eq!((imported_chats, imported_spaces), (2, 1));
     assert_eq!((skipped_chats, skipped_spaces), (0, 0));
 
-    // Rows landed with chat2 lineage and their content intact.
     let row = synced
         .workspace
         .chat(&chat_doc)
@@ -160,8 +155,6 @@ async fn local_work_imports_into_synced_profile_once() {
             .is_some()
     );
 
-    // Doc bytes present in the synced store in born-chat2 shape (cursor 0,
-    // epoch 2) — the shape DocHost pushes from VV zero on first room join.
     let store = zeron_sync::DocsStore::open(dir.path().join("orgs").join("org1").join("user1"))
         .expect("open synced store");
     let (bytes, cursor, epoch) = store
@@ -181,19 +174,42 @@ async fn local_work_imports_into_synced_profile_once() {
     );
     drop((store, source_store));
 
-    // Journal + resume budget carried over.
-    let (journal, resume) = journal_paths(
+    let imported_files = journal_paths(
         &dir.path()
             .join("orgs")
             .join("org1")
             .join("user1")
             .join("journals"),
         &chat_doc,
+    )
+    .expect("imported journal paths");
+    assert!(imported_files.events.is_file(), "journal copied");
+    assert!(imported_files.resume.is_file(), "resume budget copied");
+    assert!(
+        imported_files.tool_policy.is_file(),
+        "tool-output policy copied alongside journal"
     );
-    assert!(journal.is_file(), "journal copied");
-    assert!(resume.is_file(), "resume budget copied");
+    let imported_journal = zeron_engine::RunJournal::open(
+        dir.path()
+            .join("orgs")
+            .join("org1")
+            .join("user1")
+            .join("journals"),
+    )
+    .expect("open imported journal");
+    assert_eq!(
+        imported_journal
+            .tool_output_decision(&chat_doc, "ek-1")
+            .expect("read imported policy"),
+        Some(zeron_engine::run_journal::ToolOutputDecision::Allowed)
+    );
+    assert_eq!(
+        imported_journal
+            .tool_output_decision(&chat_bare, "ek-legacy")
+            .expect("read legacy policy"),
+        None
+    );
 
-    // Marker recorded, and it grants the local uploads root read-only.
     let granted = marker_grants_read_root(dir.path(), "org1", "user1")
         .expect("marker grants local uploads root");
     assert_eq!(
@@ -205,7 +221,6 @@ async fn local_work_imports_into_synced_profile_once() {
         "grants are per (org, user)"
     );
 
-    // Second run: structural idempotence — everything is skipped.
     let status = synced
         .local_import
         .as_ref()
@@ -242,8 +257,6 @@ async fn import_without_local_profile_is_a_clean_no_op() {
     synced.shutdown().await;
 }
 
-/// Read the summary WITHOUT asserting a clean run (the failure-injection tests
-/// need the errors).
 fn raw_summary(events: &[ImportEvent]) -> (usize, usize, Vec<String>) {
     match events.last().expect("summary event") {
         ImportEvent::Summary {
@@ -263,9 +276,6 @@ async fn per_item_failures_surface_in_the_summary_and_leave_the_row_retryable() 
 
     let synced = assemble(EngineProfile::synced(dir.path(), "org1", "user1"));
 
-    // Injected failure: the target journals DIRECTORY is replaced by a file,
-    // so the journal copy fails for the one chat that has a journal
-    // (chat-doc); the journal-less chat-bare is untouched.
     let target_journals = dir
         .path()
         .join("orgs")
@@ -285,8 +295,6 @@ async fn per_item_failures_surface_in_the_summary_and_leave_the_row_retryable() 
     );
     assert!(errors[0].contains(&chat_doc), "{errors:?}");
 
-    // The failed chat's ROW must not exist — structural idempotence makes the
-    // retry pick it up again instead of skipping a half-imported chat.
     assert!(
         synced
             .workspace
@@ -303,7 +311,6 @@ async fn per_item_failures_surface_in_the_summary_and_leave_the_row_retryable() 
             .is_some()
     );
 
-    // Retry after clearing the obstruction: only the failed chat imports.
     std::fs::remove_file(&target_journals).expect("clear obstruction");
     let events = run_import(&synced);
     let (imported, skipped, errors) = raw_summary(&events);
@@ -328,7 +335,6 @@ async fn corrupt_marker_is_moved_aside_not_clobbered() {
         "a corrupt OLD marker fails nothing: {errors:?}"
     );
 
-    // Evidence preserved, fresh marker valid, grant re-armed.
     assert!(
         dir.path().join("local-import.json.corrupt").is_file(),
         "corrupt bytes moved aside"
@@ -345,9 +351,6 @@ async fn marker_persistence_failure_is_an_import_error() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (..) = seed_local(dir.path()).await;
 
-    // The marker path itself is a directory: the atomic rename must fail and
-    // the failure must reach the summary — a grant that only lives in memory
-    // breaks imported attachments on the next restart.
     std::fs::create_dir_all(dir.path().join("local-import.json")).expect("plant marker dir");
 
     let synced = assemble(EngineProfile::synced(dir.path(), "org1", "user1"));
@@ -420,8 +423,6 @@ async fn marker_keeps_one_entry_per_account() {
     first.shutdown().await;
     drop(first);
 
-    // A second account on the same device imports too; its marker entry must
-    // not erase the first account's grant.
     let second = assemble(EngineProfile::synced(dir.path(), "org2", "user2"));
     run_import(&second);
     second.shutdown().await;
@@ -441,7 +442,6 @@ async fn later_local_work_imports_as_a_delta() {
     synced.shutdown().await;
     drop(synced);
 
-    // A later signed-out stretch creates one more local chat…
     let local = assemble(EngineProfile::local(dir.path()).expect("local profile"));
     local
         .workspace
@@ -450,7 +450,6 @@ async fn later_local_work_imports_as_a_delta() {
     local.shutdown().await;
     drop(local);
 
-    // …and signing back in imports exactly that delta.
     let synced = assemble(EngineProfile::synced(dir.path(), "org1", "user1"));
     let status = synced
         .local_import
@@ -464,5 +463,75 @@ async fn later_local_work_imports_as_a_delta() {
     let (imported_chats, _, skipped_chats, _) = summary(&events);
     assert_eq!(imported_chats, 1);
     assert_eq!(skipped_chats, 2);
+    synced.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_tool_policy_copy_never_publishes_partial_file_and_recovers_on_retry() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_device, chat_doc, _chat_bare) = seed_local(dir.path()).await;
+
+    let src_policy = dir
+        .path()
+        .join("profiles")
+        .join("local")
+        .join("journals")
+        .join(format!("{chat_doc}.tool-policy"));
+    let dst_journals = dir
+        .path()
+        .join("orgs")
+        .join("org1")
+        .join("user1")
+        .join("journals");
+    let dst_policy = dst_journals.join(format!("{chat_doc}.tool-policy"));
+    assert!(src_policy.is_file());
+
+    std::fs::set_permissions(&src_policy, std::fs::Permissions::from_mode(0o000))
+        .expect("revoke read permission on source policy");
+
+    let synced = assemble(EngineProfile::synced(dir.path(), "org1", "user1"));
+    let events = run_import(&synced);
+    let (_imported, _skipped, errors) = raw_summary(&events);
+    assert!(
+        errors.iter().any(|e| e.contains(&chat_doc)),
+        "policy copy failure must surface as an import error for {chat_doc}: {errors:?}"
+    );
+    assert!(
+        !dst_policy.exists(),
+        "failed policy copy must NEVER leave a partial file at final destination"
+    );
+    assert!(
+        synced.workspace.chat(&chat_doc).expect("chat lookup").is_none(),
+        "failed policy copy must leave the chat row unpublished and retryable"
+    );
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&dst_journals)
+        .expect("read dst_journals")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".imp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "failed atomic copy must clean up its temporary sibling file: {leftover_tmps:?}"
+    );
+
+    std::fs::set_permissions(&src_policy, std::fs::Permissions::from_mode(0o600))
+        .expect("restore read permission on source policy");
+    let retry = run_import(&synced);
+    let (retry_imported, _retry_skipped, retry_errors) = raw_summary(&retry);
+    assert!(retry_errors.is_empty(), "retry must succeed cleanly: {retry_errors:?}");
+    assert_eq!(retry_imported, 1);
+    assert!(dst_policy.is_file());
+    assert!(synced.workspace.chat(&chat_doc).expect("chat lookup").is_some());
+
+    let imported_journal = zeron_engine::RunJournal::open(&dst_journals).expect("open journal");
+    assert_eq!(
+        imported_journal
+            .tool_output_decision(&chat_doc, "ek-1")
+            .expect("read imported policy"),
+        Some(zeron_engine::run_journal::ToolOutputDecision::Allowed)
+    );
     synced.shutdown().await;
 }

@@ -1,29 +1,7 @@
-//! A path inside a plugin or template package (`ui/badge.luau`), before
-//! anything joins it to a folder on disk. Every package or manifest path
-//! that reaches the filesystem goes through [`join`]: whatever a package
-//! names stays inside the folder it's written to, on every system.
-//!
-//! What's refused, and why:
-//! - anything but plain parts (`/x`, `..`, `.`, `a//b`, `\`): it would leave
-//!   the folder, or mean something else on Windows;
-//! - `:` anywhere: `C:x` / `D:x.cmd` is drive-relative on Windows (it
-//!   escapes the folder), and `x:stream` is an NTFS stream;
-//! - Windows' reserved device names, with or without an extension (`CON`,
-//!   `NUL.txt`, `com1.luau`, `LPT¹`): writing one talks to a device;
-//! - a part ending in `.` or space: Windows drops those, so `a.` names `a`;
-//! - control characters and `<>"|?*` (never valid on Windows).
-//!
-//! [`fold`] is the other half: how a case-insensitive filesystem compares
-//! two paths, for checks that a path isn't a protected one (macOS and
-//! Windows would open `Screens/Plugins/page.luau`, or `ſcreens/…`, as
-//! `screens/plugins/page.luau`).
-
 use std::path::{Component, Path, PathBuf};
 
-/// The longest package path.
 pub const MAX_PATH: usize = 1024;
 
-/// Why `rel` can't be a package path, if it can't.
 pub fn problem(rel: &str) -> Option<String> {
     let refuse = |why: &str| Some(format!("\"{rel}\" can't be a file's path in a package: {why}"));
     if rel.is_empty() || rel.len() > MAX_PATH {
@@ -46,20 +24,16 @@ pub fn problem(rel: &str) -> Option<String> {
             return refuse("that name is a device on Windows");
         }
     }
-    // (Belt and braces: what the platform's own parser makes of it.)
     if !Path::new(rel).components().all(|c| matches!(c, Component::Normal(_))) {
         return refuse("its parts are names");
     }
     None
 }
 
-/// Whether `rel` is a package path (see the module's rules).
 pub fn is_safe(rel: &str) -> bool {
     problem(rel).is_none()
 }
 
-/// `rel` under `base`, if `rel` is a package path. The one way a package
-/// or manifest path becomes a path on disk.
 pub fn join(base: &Path, rel: &str) -> Result<PathBuf, String> {
     match problem(rel) {
         Some(problem) => Err(problem),
@@ -67,9 +41,6 @@ pub fn join(base: &Path, rel: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// Windows' device names: `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`,
-/// `LPT0`–`LPT9` (and their superscript-digit forms), `CONIN$`, `CONOUT$`,
-/// in any case, with anything after a dot, and with spaces before it.
 pub fn reserved_on_windows(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or_default().trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
@@ -84,12 +55,6 @@ pub fn reserved_on_windows(part: &str) -> bool {
         && (rest[0].is_ascii_digit() || matches!(rest[0], '¹' | '²' | '³'))
 }
 
-/// `rel` as a case-insensitive, normalising filesystem compares it: `\`
-/// as `/`, each character's uppercase then its lowercase (`ſ` → `s`,
-/// `K` (Kelvin) → `k`, `ı` → `i`), and each part without the dots and
-/// spaces Windows drops from its end. Two paths that fold the same can
-/// name the same file on macOS or Windows; compare folds for "is this the
-/// protected file".
 pub fn fold(rel: &str) -> String {
     let unified: String = rel
         .chars()
@@ -118,9 +83,6 @@ mod tests {
         }
     }
 
-    /// R9: a drive-relative path (`D:x.cmd`, `C:../…/Startup/x.cmd`) would
-    /// leave the staging folder on Windows; so would a device name or a
-    /// trailing dot. Every one is refused before any join.
     #[test]
     fn what_escapes_on_any_system_is_refused() {
         for bad in [
@@ -161,8 +123,6 @@ mod tests {
         assert!(!is_safe(&"a".repeat(MAX_PATH + 1)));
     }
 
-    /// R30: what a case-insensitive filesystem would take for the
-    /// protected file folds the same.
     #[test]
     fn folding_matches_what_macos_and_windows_open() {
         let protected = fold("screens/plugins/page.luau");

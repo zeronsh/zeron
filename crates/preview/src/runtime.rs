@@ -1,13 +1,3 @@
-//! The WebRTC runtime for direct links: webrtc's own tokio runtime, except
-//! that its UDP sockets may fragment.
-//!
-//! Its sockets go through quinn-udp, which forbids fragmentation (QUIC sizes
-//! its own packets). A full-size SCTP packet is 1228 bytes before DTLS and
-//! the IP/UDP headers — ~1293 on the wire — while a tunnel such as
-//! Tailscale's carries 1280. Once ICE picks a pair over such a link, every
-//! full packet fails to send (EMSGSIZE) and is retried forever: the ordered
-//! channel stalls behind it, and nothing on the link gets through. Letting
-//! the kernel fragment those packets restores what a plain UDP socket does.
 use std::{fmt, future::Future, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use webrtc::runtime::{
     AsyncInterval, AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, JoinHandle, Runtime,
@@ -39,8 +29,6 @@ impl Runtime for Fragmenting {
         self.0.spawn_reactor(reactor_pool_size, future)
     }
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        // Options belong to the socket, not the descriptor: a duplicate lets
-        // us undo quinn-udp's after it has set them.
         let duplicate = socket.try_clone()?;
         let wrapped = self.0.wrap_udp_socket(socket)?;
         allow_fragmentation(&duplicate);
@@ -81,8 +69,6 @@ impl Runtime for Fragmenting {
     }
 }
 
-/// Clear what quinn-udp set to forbid fragmentation. Best effort: an option
-/// a socket's family doesn't have just fails.
 #[cfg(unix)]
 fn allow_fragmentation(socket: &std::net::UdpSocket) {
     use std::os::fd::AsRawFd;
@@ -109,7 +95,6 @@ fn allow_fragmentation(socket: &std::net::UdpSocket) {
 
 #[cfg(unix)]
 fn set_option(fd: std::os::fd::RawFd, level: libc::c_int, name: libc::c_int, value: libc::c_int) {
-    // SAFETY: `fd` is an open socket for the call, and `value` outlives it.
     unsafe {
         libc::setsockopt(
             fd,
@@ -131,7 +116,6 @@ fn allow_fragmentation(socket: &std::net::UdpSocket) {
         (WinSock::IPPROTO_IPV6, WinSock::IPV6_DONTFRAG),
     ] {
         let off: u32 = 0;
-        // SAFETY: `socket` is open for the call, and `off` outlives it.
         unsafe {
             WinSock::setsockopt(
                 socket,
@@ -148,7 +132,6 @@ fn allow_fragmentation(socket: &std::net::UdpSocket) {
 mod tests {
     use super::*;
 
-    /// Whether the kernel would refuse to fragment this socket's datagrams.
     #[cfg(unix)]
     fn forbids_fragmentation(socket: &std::net::UdpSocket) -> bool {
         use std::os::fd::AsRawFd;
@@ -158,7 +141,6 @@ mod tests {
         let (name, forbidding) = (libc::IP_DONTFRAG, 1);
         let mut value: libc::c_int = -1;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        // SAFETY: `socket` is open, and `value`/`len` outlive the call.
         let rc = unsafe {
             libc::getsockopt(
                 socket.as_raw_fd(),
@@ -181,9 +163,7 @@ mod tests {
             let _wrapped = runtime.wrap_udp_socket(socket).unwrap();
             forbids_fragmentation(&duplicate)
         };
-        // The stock runtime forbids it — the stall this module exists for…
         assert!(wrap(&TokioRuntime));
-        // …and ours lets the kernel split an oversized packet instead.
         assert!(!wrap(runtime().as_ref()));
     }
 }

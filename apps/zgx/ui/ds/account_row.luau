@@ -1,12 +1,3 @@
--- You and settings, at a sidebar's foot (the settings window's, where the
--- main sidebar's own foot isn't): your avatar and name, your profile, shown
--- chosen while it's open; and beside you settings' own button, a toggle on
--- while they're open, a click again closing them. As the main sidebar's
--- foot draws them (ds/sidebar): a flat row, its wash, the same corner.
---
---   AccountRow { name = fn, id = fn, avatar = fn, on_user = fn, user_open = fn,
---                on_settings = fn, settings_open = fn }
-
 local Surface = require("@self/surface")
 local Avatar = require("@self/avatar")
 local ToggleButton = require("@self/toggle_button")
@@ -23,7 +14,6 @@ export type Props = {
 	settings_open: () -> boolean,
 }
 
--- A sidebar row's height (ds/sidebar's SLOT).
 local SLOT = 30
 
 return function(props: Props): Node
@@ -49,9 +39,6 @@ return function(props: Props): Node
 			border = 0,
 			items = "center",
 			direction = "row",
-			-- (Laid out as the main sidebar's foot, so nothing moves between
-			-- them: the avatar centred in a slot as tall as the row, the name
-			-- straight after it.)
 			ui.div {
 				w = SLOT,
 				h = SLOT,
@@ -83,7 +70,6 @@ return function(props: Props): Node
 		},
 		ToggleButton {
 			on = on,
-			-- (ToggleButton's label is its tooltip: a string.)
 			label = locale.s("ds.account_row.settings"),
 			icon = "settings",
 			tone = "quiet",

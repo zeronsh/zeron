@@ -1,15 +1,3 @@
-/**
- * An in-memory `SandboxProvider` (`SANDBOX_PROVIDER=fake`): for `wrangler
- * dev` against no real machines, and for provider-contract tests. State is
- * per isolate and per instance, so it is only coherent where one isolate
- * runs everything (local dev); it never provisions anything.
- *
- * Semantics mirror what a real provider must guarantee: create is
- * idempotent per key (a different request under the same key conflicts),
- * a fresh sandbox becomes ready on its first `get`, stop/resume pass through
- * `stopping`/`provisioning`, usage is metered only while ready (stopped time
- * never counts) and is gone after delete.
- */
 import {
   SandboxError,
   type CreateSandbox,
@@ -29,18 +17,14 @@ interface FakeMachine {
   env: Record<string, string>;
   createdAt: number;
   ttlSeconds: number | null;
-  /** The template it started from, if any. */
   from?: string;
-  /** Running stretches `[start, end)`; an open stretch has no end. */
   stretches: { start: number; end?: number }[];
   execs: string[];
   stoppedAt?: number;
-  /** Test hook: what its disk takes, refusing a smaller machine. */
   neededGiB?: number;
   dataExpired?: boolean;
 }
 
-/** What each size's disk holds, as a real provider would refuse a resume. */
 const HOLDS: Record<string, number> = { small: 51, default: 51, large: 111.8, xlarge: 251 };
 
 const SECONDS_PER_DOLLAR = 100_000;
@@ -61,24 +45,18 @@ export class FakeProvider implements SandboxProvider {
     return machine;
   }
 
-  /** Test hook: what ran on a sandbox. */
   execsOf(id: string): readonly string[] {
     return this.machines.get(id)?.execs ?? [];
   }
 
-  /** Test hook: its disk now takes this much. */
   setNeededGiB(id: string, neededGiB: number): void {
     this.find(id).neededGiB = neededGiB;
   }
 
-  /** Test hook: its stopped disk was deleted. */
   expireData(id: string): void {
     this.find(id).dataExpired = true;
   }
 
-  /** Dev hook (`GET /dev/cloud/fake-sandboxes`): every machine with the env
-   * it was created with, so a local e2e can start a real runner engine with
-   * the enrollment a real sandbox would have received. */
   snapshot(): { id: string; state: SandboxState; env: Record<string, string>; from?: string; execs: readonly string[] }[] {
     return [...this.machines.values()].map(({ id, state, env, from, execs }) => ({
       id,

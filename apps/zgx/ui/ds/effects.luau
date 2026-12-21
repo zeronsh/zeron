@@ -1,48 +1,9 @@
--- A new chat's wallpaper effects: each a layer shader over the whole
--- picture as it's composited, so the art in it (a picture, or what a
--- plugin draws) takes one pass, not one a layer.
---
--- `ui.div { layer_shader = effects.shader("dither"), layer_params = effects.params { … }, … }`
---
--- Each works in linear light on the picture's own grid (the picture fitted
--- to 2048 a side, as Zeron's proxy of it, so the cells hold to the picture
--- and grow and shrink with it). Halftone and scanlines print each cell
--- with ink on paper so that, seen from a step back, the cell is the
--- picture's own colour there:
---
--- 1. the picture recedes into the paper by one small offset (`RECEDE`);
--- 2. a cell's ink covers a share of it from `FLOOR` to `MOST`, by how far
---    its colour stands from the paper (`fx_share`);
--- 3. the ink lies on the line from the paper through that colour, further
---    out (no more than `PUSH`), and the gaps between make up the rest, so
---    the cell's mean is the colour's exactly (`fx_split`).
---
--- Dither quantizes each cell to two shades of its own colour; ASCII lays
--- glyphs over the picture. The paper follows the scheme (near black in the
--- dark, warm white in the light). Edges are worked out over the window's
--- pixel, and every effect fades the art from its top to nothing at its foot.
-
 local M = {}
 
--- The longer side of the picture's grid (Zeron's proxy of the picture).
 M.GRID_MAX = 2048
 
--- The paper, by scheme (sRGB): near black, warm white. Fixed, not the
--- card's fill: a theme's grey card under the ink flattened the dark (the
--- texture a fifth to a half fainter), and every theme draws the same.
 M.PAPER = { dark = { 0.043, 0.039, 0.055 }, light = { 0.969, 0.961, 0.945 } }
--- How much of a cell the ink covers, from the paper's own colour to the
--- edge of the colours: never less than `FLOOR` (the dark of a picture
--- keeps a quiet texture, not a few bright specks), never more than `MOST`
--- (the ink stays a mark on the paper, the paper taking the rest of the
--- colour where it's bright).
 M.FLOOR, M.MOST = 0.12, 0.62
--- By scheme: how far past the colour the ink may go from the paper (2.2:
--- more than twice as far), so it reads at a step back yet stays the
--- picture's colour, deeper, not a printer's primary; and how far every
--- effect lets the picture recede into the paper (in sRGB: the room its
--- ink needs over the brightest of a picture in the dark, the darkest in
--- the light): one offset, the same for all.
 M.PUSH = { dark = 2.2, light = 1.7 }
 M.RECEDE = { dark = 0.07, light = 0.08 }
 
@@ -138,15 +99,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 	M.PAPER.light[3]
 )
 
--- Dither: every cell of 2.5 of the picture's pixels quantized to one of
--- two shades of its own colour, a lighter and a darker, by Bayer's 8 by 8
--- screen. The lighter's share of the cells is the cell's lightness, pulled
--- towards half (so a sky's mid tones and a shadow's both take the weave),
--- and the two shades are `FX_CONTRAST` of as far apart as that share
--- leaves room for (neither past black or white), so the cell's mean is its
--- colour (in sRGB). A gamma `FX_CURVE` before quantizing sets its
--- brightness against None's. The window's pixel takes each cell it covers
--- by how much of it falls there.
 local DITHER = [[
 const FX_UNIT:f32=2.5;
 const FX_CONTRAST:f32=.55;
@@ -178,24 +130,15 @@ fn fx_effect(input:LayerInput,g:vec3<f32>,q:vec2<f32>,fp:f32)->vec3<f32> {
 }
 ]]
 
--- ASCII: glyphs of the 5 by 7 font in cells of 6 by 8 font pixels, each
--- `FX_PX` points (snapped to the device's pixels), anchored to the art's box (still as a sidebar or panel
--- moves). A cell's glyph, of ` .:-=+*#@` (Zeron's ramp less `%`, whose
--- diagonal hatches), rises with the brightness at its centre (in the
--- light, its darkness); cells under the density's threshold hold none.
--- The glyph takes the cell's colour halfway to its full value, lifted a
--- little towards white (in the light, black); between the strokes, the
--- paper with the picture dimmed through it. The art lies over the picture
--- at `FX_K`. All in sRGB.
 local RAMP = {
-	{ 0, 0, 0, 0, 0, 4, 0 }, -- "."
-	{ 0, 4, 0, 0, 4, 0, 0 }, -- ":"
-	{ 0, 0, 0, 14, 0, 0, 0 }, -- "-"
-	{ 0, 0, 14, 0, 14, 0, 0 }, -- "="
-	{ 0, 4, 4, 31, 4, 4, 0 }, -- "+"
-	{ 0, 21, 14, 31, 14, 21, 0 }, -- "*"
-	{ 10, 10, 31, 10, 31, 10, 10 }, -- "#"
-	{ 14, 17, 23, 21, 23, 16, 14 }, -- "@"
+	{ 0, 0, 0, 0, 0, 4, 0 },
+	{ 0, 4, 0, 0, 4, 0, 0 },
+	{ 0, 0, 0, 14, 0, 0, 0 },
+	{ 0, 0, 14, 0, 14, 0, 0 },
+	{ 0, 4, 4, 31, 4, 4, 0 },
+	{ 0, 21, 14, 31, 14, 21, 0 },
+	{ 10, 10, 31, 10, 31, 10, 10 },
+	{ 14, 17, 23, 21, 23, 16, 14 },
 }
 local function ascii(): string
 	local rows = { "0u", "0u", "0u", "0u", "0u", "0u", "0u" }
@@ -249,9 +192,6 @@ fn fx_effect(input:LayerInput,g:vec3<f32>,q:vec2<f32>,fp:f32)->vec3<f32> {
 ]]
 end
 
--- Halftone: a rounded square in each cell of a screen 7 of the picture's
--- pixels apart, as the cells of Zeron's mark, its area what the colour
--- there takes.
 local HALFTONE = [[
 const FX_PITCH:f32=7.;
 // How far `x` (in cells, from the dot's centre) is outside a rounded
@@ -279,9 +219,6 @@ fn fx_effect(input:LayerInput,g:vec3<f32>,q:vec2<f32>,fp:f32)->vec3<f32> {
 }
 ]]
 
--- Scanlines: a CRT's rows, 4 of the picture's pixels apart, 55% of each
--- lit, soft at its edges, the dark between lifting where the picture is
--- bright.
 local SCANLINES = [[
 const FX_PERIOD:f32=4.;
 const FX_BAND:f32=.55;
@@ -305,14 +242,10 @@ fn fx_effect(input:LayerInput,g:vec3<f32>,q:vec2<f32>,fp:f32)->vec3<f32> {return
 
 local SOURCES = { dither = DITHER, ascii = ascii(), halftone = HALFTONE, scanlines = SCANLINES } :: { [string]: string }
 
--- Every effect's layer shader, made as this loads: zgx compiles a shader
--- in the background (70 to 360 ms each), so one made as it's first used
--- left the plain picture up, the effect popping in over it a moment later.
 local made: { [string]: any } = { none = ui.layer_shader(COMMON .. NONE) }
 for name, source in SOURCES do
 	made[name] = ui.layer_shader(COMMON .. source)
 end
--- The layer shader for an effect ("dither"; anything else draws none).
 function M.shader(name: string): any
 	return made[name] or made.none
 end
@@ -326,8 +259,6 @@ export type Params = {
 	picture: Grid?,
 }
 
--- The picture's grid: its pixels as Zeron's proxy of it has them (the
--- picture fitted to 2048 a side, made larger as well as smaller).
 function M.grid(p: Grid?): (number, number)
 	if not p or p.w <= 0 or p.h <= 0 then
 		return 0, 0
@@ -336,8 +267,6 @@ function M.grid(p: Grid?): (number, number)
 	return math.max(1, math.round(p.w * k)), math.max(1, math.round(p.h * k))
 end
 
--- The layer's parameters (`layer_params`): `layerParam0` the strength, 1
--- the density, 3 faded, to set in place.
 function M.params(o: Params): { any }
 	local p = o.picture
 	local gw, gh = M.grid(p)

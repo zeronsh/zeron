@@ -1,19 +1,3 @@
-//! The sidebar's words keep the scheme's ink as the scheme switches (Light,
-//! Dark, Light, System, Dark, Light), in every state a row takes: a session
-//! at rest and one under the pointer in `text.secondary`; working, asking,
-//! done (unseen) and selected in `text.primary`; times and the "Projects"
-//! heading in `text.tertiary`; a group's header in `text.primary`. Before zgx
-//! d81d2c33 (#1439) a style re-run that saw nothing of its own change kept a
-//! text's colour from the first switch: a light theme after a dark one left
-//! the rows at rest in the dark scheme's ink (white on the light sidebar),
-//! as the app showed it.
-//!
-//! Read off the scene, where zgx paints it (the Lua test kit can't see
-//! colours): every shown text node in the sidebar with a row's words,
-//! against the window's token, on the shell's own fixture
-//! (ui/shell_fixture.luau). (A row under the pointer shows its action in
-//! its corner, not its time: the times read are the others'.)
-
 use std::path::PathBuf;
 
 use zgx::scene::{Color, NodeKind};
@@ -26,8 +10,6 @@ fn ui_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
 }
 
-/// The colour of every shown text node in the sidebar reading exactly
-/// `words` (not the hover card a row under the pointer opens).
 fn inks(app: &mut TestApp, words: &str) -> Vec<Color> {
     let sidebar = app
         .find("sidebar")
@@ -47,8 +29,6 @@ fn inks(app: &mut TestApp, words: &str) -> Vec<Color> {
     out
 }
 
-/// The scheme picked as setup and Settings pick it (screens/onboarding
-/// actions `apply_scheme`): a theme, or the system's, here dark.
 fn scheme(app: &mut TestApp, which: &str) {
     let themes = app.ui.theme().clone();
     match which {
@@ -76,15 +56,11 @@ fn sidebar_rows_wear_each_schemes_ink_in_every_state() {
     app.ui.scene.borrow_mut().resize(1200., 800.);
     app.frames(60);
     assert_eq!(app.error(), None, "the shell failed to load");
-    // Selected: "Tidy the tests" picked. Under the pointer: "Answer the
-    // review". At rest: "Write the docs". Working: "Fix the build" (done,
-    // unseen, from the fourth switch on). Asking: "Ship the release".
     app.click("\"Tidy the tests\"");
     app.frames(30);
     app.hover("\"Answer the review\"");
     app.frames(30);
     let mut fix_the_build = "working";
-    // Every miss, each switch's and state's, said at the end.
     let mut wrong: Vec<String> = vec![];
     for (i, which) in ["Light", "Dark", "Light", "System", "Dark", "Light"]
         .into_iter()

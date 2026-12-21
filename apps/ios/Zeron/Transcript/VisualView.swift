@@ -1,11 +1,6 @@
 import CoreText
 import UIKit
 
-/// An agent visual in the transcript. Its Rust worker (`VisualSession`) runs
-/// the script, lays it out, draws its canvases and charts and renders its
-/// scenes and shaders; this view only shows what arrives and forwards
-/// touches. Paint is rasterized on the worker's thread, so the main thread
-/// just swaps layer contents.
 final class VisualView: UIView {
     let session: VisualSession
     var openURL: ((URL) -> Void)?
@@ -49,20 +44,15 @@ final class VisualView: UIView {
         observers.forEach(NotificationCenter.default.removeObserver)
     }
 
-    /// Whether the row showing this view is on screen (pooled rows stay in
-    /// the window, hidden).
     var active = true {
         didSet { if active != oldValue { updateAttachment() } }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        // Rows re-add their widgets on every configure: settle on the next
-        // turn of the run loop, so a move between rows doesn't detach.
         DispatchQueue.main.async { [weak self] in self?.updateAttachment() }
     }
 
-    /// Frames flow only while the visual can be seen.
     private func updateAttachment() {
         let wanted = window != nil && active && foreground
         guard wanted != attached else { return }
@@ -81,7 +71,6 @@ final class VisualView: UIView {
         }
     }
 
-    /// A new layout: the static paint, surface frames and touch targets.
     fileprivate func apply(_ d: VisualDisplay, image: CGImage?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -123,8 +112,6 @@ final class VisualView: UIView {
             view.removeFromSuperview()
             controls[id] = nil
         }
-        // Later controls above earlier ones, as laid out (a tappable stack
-        // under the controls inside it).
         for c in d.controls {
             if let view = controls[c.id] { bringSubviewToFront(view) }
         }
@@ -144,8 +131,6 @@ final class VisualView: UIView {
     }
 }
 
-/// Receives the worker's output on its thread, rasterizes it there, and
-/// hands the main thread only the latest of each.
 private final class VisualSink: VisualListener, @unchecked Sendable {
     weak var view: VisualView?
     private let scale: CGFloat
@@ -187,7 +172,6 @@ private final class VisualSink: VisualListener, @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Called with the lock held.
     private func schedule() {
         guard !scheduled else { return }
         scheduled = true
@@ -206,8 +190,6 @@ private final class VisualSink: VisualListener, @unchecked Sendable {
     }
 }
 
-/// Draws Rust-placed shapes and runs. Pure CoreGraphics: safe off the main
-/// thread.
 enum VisualPainter {
     static func color(_ c: Rgba) -> CGColor {
         CGColor(srgbRed: CGFloat(c.r), green: CGFloat(c.g), blue: CGFloat(c.b), alpha: CGFloat(c.a))
@@ -216,7 +198,6 @@ enum VisualPainter {
     private static let space = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    /// A worker frame (premultiplied BGRA) as an image, without copying.
     static func image(_ frame: FrameImage) -> CGImage? {
         guard frame.width > 0, frame.height > 0,
               let provider = CGDataProvider(data: frame.bgra as CFData)
@@ -234,7 +215,6 @@ enum VisualPainter {
         guard width > 0, height > 0,
               let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: bitmap)
         else { return nil }
-        // Top-left origin in points, like the display list.
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: scale, y: -scale)
         draw(paint, in: ctx, fonts: fonts)
@@ -302,8 +282,6 @@ enum VisualPainter {
     }
 }
 
-/// A canvas, chart, scene or shader: the worker's image under its vector
-/// paint, taking touches the way the surface asks.
 private final class VisualSurfaceView: UIView, UIGestureRecognizerDelegate {
     let id: UInt64
     private weak var session: VisualSession?
@@ -353,7 +331,6 @@ private final class VisualSurfaceView: UIView, UIGestureRecognizerDelegate {
             let tap = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
             recognizers = [tap]
         case .drag:
-            // Tracks from touch-down, so drags here never scroll the transcript.
             let press = UILongPressGestureRecognizer(target: self, action: #selector(tracked(_:)))
             press.minimumPressDuration = 0
             press.allowableMovement = .greatestFiniteMagnitude
@@ -367,9 +344,6 @@ private final class VisualSurfaceView: UIView, UIGestureRecognizerDelegate {
         recognizers.forEach(addGestureRecognizer)
     }
 
-    /// Mostly-horizontal drags scrub; vertical ones scroll the transcript.
-    /// (UIKit asks this view about ancestors' recognizers too: only judge
-    /// our own.)
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         guard let pan = g as? UIPanGestureRecognizer, pan.view === self, gesture == .horizontalDrag else {
             return super.gestureRecognizerShouldBegin(g)
@@ -388,7 +362,6 @@ private final class VisualSurfaceView: UIView, UIGestureRecognizerDelegate {
         let p = g.location(in: self)
         send(.down, p)
         guard gesture == .horizontalDrag else { return send(.up, p) }
-        // A tap on a chart shows its readout for a moment.
         readoutTimer?.invalidate()
         readoutTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
             self?.send(.up, p)
@@ -407,8 +380,6 @@ private final class VisualSurfaceView: UIView, UIGestureRecognizerDelegate {
     }
 }
 
-/// A touch target over control art the worker painted: buttons, tabs,
-/// toggles, sliders, links and tappable stacks.
 private final class VisualControlView: UIControl {
     let id: UInt64
     private weak var session: VisualSession?
@@ -477,7 +448,6 @@ private final class VisualControlView: UIControl {
         }
     }
 
-    /// A finger-sized target around small art.
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
         let dy = max(0, (44 - bounds.height) / 2)
         return bounds.insetBy(dx: -4, dy: -dy).contains(point)
@@ -497,7 +467,6 @@ private final class VisualControlView: UIControl {
         }
     }
 
-    // Sliders track the finger along their track (in the visual's points).
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
         if case .slider = kind { slide(to: touch) }
         return true

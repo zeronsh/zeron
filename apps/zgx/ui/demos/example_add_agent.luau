@@ -1,10 +1,3 @@
--- Settings: adding an agent. Every agent that speaks the Agent Client
--- Protocol, a page of its own inside Providers rather than a panel over
--- it: the registry searched, one agent read before it is added (where it
--- is from, what adding it takes on the device, where its models and
--- sign-in come from), the add in the same place, done or failed; and a
--- form for an agent of your own. The pieces are in providers_parts.luau.
-
 local kit = require("@demos/example_kit")
 local parts = require("@demos/providers_parts")
 

@@ -1,5 +1,3 @@
-// Isolated development-auth test deployment. No production routes.
-// Delete this worker and its bucket after running the transport matrix.
 {
   "name": "zeron-transport-385-20260915",
   "main": "src/index.ts",

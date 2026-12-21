@@ -15,19 +15,12 @@ import uniffi.zeron_core.TranscriptView
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
-/**
- * One transcript's layout engine plus the viewport over it. Rust owns
- * geometry: each [LayoutFrame] gives exact row offsets, so this only tracks
- * the scroll offset (dp) and keeps the user's place across frames — anchored
- * to a row, or following the tail.
- */
 @Stable
 class TranscriptState {
     private val main = Handler(Looper.getMainLooper())
     private val pending = AtomicBoolean(false)
 
     val engine: TranscriptView = TranscriptView(TextEngine.shared, object : LayoutListener {
-        // Layout thread: coalesce to one pull per main-loop turn.
         override fun frameReady(revision: ULong) {
             if (pending.compareAndSet(false, true)) main.post {
                 pending.set(false)
@@ -38,15 +31,12 @@ class TranscriptState {
 
     var frame by mutableStateOf<LayoutFrame?>(null)
         private set
-    /** Scroll offset in dp (0 = top of the content). */
     var offset by mutableFloatStateOf(0f)
     var viewport by mutableFloatStateOf(0f)
-    /** Breathing room below the last row, on top of the frame's own (dp). */
     var bottomInset by mutableFloatStateOf(12f)
     var following by mutableStateOf(true)
     var dragging by mutableStateOf(false)
     val fonts = StyleFonts()
-    /** Rows present before a frame arrived don't fade in. */
     internal val knownKeys = HashSet<ULong>()
     internal var settled = false
 
@@ -58,34 +48,23 @@ class TranscriptState {
     private var width = 0f
     private var scale = 0f
 
-    /** Attachment upload progress (rings on `pending://` thumbnails). */
     var uploadProgress by mutableStateOf<Double?>(null)
 
-    // ── Runway (desktop transcript.rs `OwnTurnAnchor`) ─────────────────────
-    //
-    // On an immediate send the prompt glides to the top of the viewport and
-    // the content is held at least one viewport tall below it, so the reply
-    // streams into reserved space without the view moving on every token.
-    // Once the reply fills it, the runway retires and the ordinary follow
-    // takes over; a drag releases the hold (the space stays as scroll room).
     private class OwnTurn(val key: ULong?, val before: Set<ULong>)
     private var ownTurn by mutableStateOf<OwnTurn?>(null)
     private var queuedTurn: Set<ULong>? = null
 
-    /** Reserve the reply's space below the prompt about to be sent. */
     fun beginOwnTurn() {
         queuedTurn = null
         ownTurn = OwnTurn(null, recentUserKeys())
         following = true
     }
 
-    /** A message queued behind the live turn takes the runway once its bubble lands. */
     fun expectQueuedTurn() {
         if (queuedTurn == null) queuedTurn = recentUserKeys()
         following = true
     }
 
-    /** The newest user row not in `before`, near the tail. */
     private fun newUserRow(f: LayoutFrame, before: Set<ULong>): ULong? {
         val n = f.rowCount().toInt()
         for (i in (n - 1) downTo max(0, n - 12)) {
@@ -95,7 +74,6 @@ class TranscriptState {
         return null
     }
 
-    /** Content height the runway holds, or null when it isn't holding. */
     private val runwayHeight: Float?
         get() {
             val turn = ownTurn ?: return null
@@ -107,7 +85,6 @@ class TranscriptState {
             return if (natural >= minimum - 0.5f) null else minimum
         }
 
-    /** The runway is gliding the prompt up (ease-out instead of the settle spring). */
     val runwayActive: Boolean get() = runwayHeight != null
 
     val contentHeight: Float get() = max((frame?.totalHeight() ?: 0f) + bottomInset, runwayHeight ?: 0f)
@@ -153,12 +130,6 @@ class TranscriptState {
         }
     }
 
-    // ── Row motion ────────────────────────────────────────────────────────
-    //
-    // Fold toggles tween 140 ms ease-out; a visible tool group that grew (a
-    // new call arrived) reveals over 360 ms expo — the desktop timings. Rows
-    // interpolate from where the previous frame placed them.
-
     class Motion(val id: Int, val from: Map<ULong, Pair<Float, Float>>, val durationMs: Int, val expo: Boolean)
 
     var motion by mutableStateOf<Motion?>(null)
@@ -182,7 +153,6 @@ class TranscriptState {
         return Motion(++motionId, band.associate { it.key to (it.y to it.height) }, kind.first, kind.second)
     }
 
-    /** The display model for a row at the frame's width (cached per version). */
     fun model(frame: LayoutFrame, index: UInt, key: ULong, version: ULong): RowModel? {
         val k = Triple(key, version, frame.width())
         cache[k]?.let { return it }
@@ -190,11 +160,9 @@ class TranscriptState {
         return RowModel(display).also { cache[k] = it }
     }
 
-    /** User scroll by `delta` dp (positive = toward the tail). Returns the consumed amount. */
     fun scrollBy(delta: Float): Float {
         val before = offset
         offset = (offset + delta).coerceIn(0f, maxOffset)
-        // Momentum carrying the list back into the last 70dp re-latches follow.
         if (!following && !dragging && delta > 0 && distanceFromBottom < 70f) following = true
         return offset - before
     }
@@ -203,7 +171,6 @@ class TranscriptState {
         following = true
     }
 
-    /** A drag hands control to the user (the runway's space stays as scroll room). */
     fun released() {
         following = false
     }
@@ -218,7 +185,6 @@ class TranscriptState {
         engine.toggleDetail(row, detail, open)
     }
 
-    /** Newest user row keys (the runway looks for a new one after a send). */
     fun recentUserKeys(): Set<ULong> {
         val f = frame ?: return emptySet()
         val n = f.rowCount().toInt()
@@ -227,7 +193,6 @@ class TranscriptState {
         return out
     }
 
-    /** Where this transcript's visuals load their scripts (the chat's host) and the frames' pixel density. */
     fun setVisualSource(client: uniffi.zeron_core.CoreClient, deviceId: String, pixelScale: Float) =
         engine.setVisualSource(client, deviceId, pixelScale)
 

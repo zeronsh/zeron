@@ -1,13 +1,3 @@
-//! Live cross-language integration check: drive the REAL `ChatClient` (real
-//! tungstenite transport, real backoff/liveness actor) against a deployed
-//! chat2 room, with a real Loro doc behind the sink. A JS peer (see
-//! edge/scripts/chat2-crosscheck.mjs) seeds the room so both catch-up legs run:
-//! checkpoint-then-rows on a fresh doc, then live push/ack.
-//!
-//! Usage:
-//!   cargo run -p zeron-sync --example chat2_live -- <baseUrl> <chatId> <token> <device>
-//!
-//! Prints a single JSON result line prefixed RESULT: for the driver to parse.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -105,8 +95,6 @@ async fn main() {
         token: token.clone(),
     });
 
-    // Fresh doc, cursor 0 → the checkpoint frontier can't be contained →
-    // the client must take the CheckpointThenRows leg (GET + import + rows).
     let client = ChatClient::connect(&ws_url, sink.clone(), fetcher, device, 0)
         .await
         .expect("connect");
@@ -114,7 +102,6 @@ async fn main() {
     let caught_up_cursor = sink.cursor.load(Relaxed);
     let caught_up_text = sink.doc.lock().unwrap().get_text("t").to_string();
 
-    // Live push: append through the real doc, export the delta, enqueue.
     let update = {
         let doc = sink.doc.lock().unwrap();
         let before = doc.oplog_vv();
@@ -126,7 +113,6 @@ async fn main() {
     };
     client.enqueue_update(update);
 
-    // Wait for the ack to advance the cursor past the caught-up head.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while sink.cursor.load(Relaxed) <= caught_up_cursor {
         if std::time::Instant::now() > deadline {

@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-// Linux/macOS end-to-end resource profile. Node >=22; no npm dependencies.
-// Usage: node scripts/resource-profile.mjs BINARY OUTPUT_DIR [claude-code|mock]
-// DISPLAY must name a working X server; unset WAYLAND_DISPLAY for Xvfb.
-// Uses isolated local data and a real harness (Haiku by default). This costs
-// one API turn. RSS/CPU for the CLI child are reported separately from Zeron.
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdirSync, openSync, readFileSync, writeFileSync, existsSync, readdirSync, copyFileSync, createReadStream } from 'node:fs';
 import { resolve } from 'node:path';
@@ -26,8 +21,6 @@ const nativeWindow = `${output}/macos-profile-window`;
 if (macOS) execFileSync('xcrun', ['clang', '-O2', '-Wall', '-Wextra',
   fileURLToPath(new URL('./macos-resource-stat.c', import.meta.url)), '-o', nativeStat]);
 if (macOS) execFileSync('swiftc', ['-O', nativeWindowSource, '-o', nativeWindow]);
-// Shared Cargo targets can be replaced by another worktree mid-profile.
-// Both processes must execute the exact same immutable build throughout.
 const profiledBinary = `${output}/zeron-profiled`;
 copyFileSync(binary, profiledBinary);
 const binaryHash = createHash('sha256');
@@ -70,7 +63,6 @@ function stat(pid) {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ');
     const main = readFileSync(`/proc/${pid}/task/${pid}/stat`, 'utf8').split(') ')[1].split(' ');
     const status = readFileSync(`/proc/${pid}/status`, 'utf8');
-    // Optional proportional memory avoids counting shared mappings twice.
     const pss = process.env.ZERON_PROFILE_PSS === '1'
       ? { pssMiB: Number(readFileSync(`/proc/${pid}/smaps_rollup`, 'utf8').match(/^Pss:\s+(\d+)/m)?.[1] ?? 0) / 1024 }
       : {};
@@ -88,7 +80,6 @@ function descendants(pid) {
       const walk = parent => rows.filter(row => row[1] === parent).flatMap(([child]) => [child, ...walk(child)]);
       return walk(pid);
     }
-    // A Tokio worker can own the subprocess: inspect all task children.
     const tasks = readdirSync(`/proc/${pid}/task`);
     const children = new Set(tasks.flatMap(t => {
       try { return readFileSync(`/proc/${pid}/task/${t}/children`, 'utf8').trim().split(/\s+/).filter(Boolean).map(Number); }
@@ -118,8 +109,6 @@ try {
   for (let attempt = 0; attempt < 120; attempt++) {
     if (engine.exitCode != null) throw Error('Engine exited; inspect engine.log');
     try {
-      // The engine publishes its per-start IPC bearer in its data dir
-      // (Node's undici WebSocket accepts non-standard handshake headers).
       const token = readFileSync(`${env.ZERON_DATA_DIR}/ipc-token`, 'utf8').trim();
       ws = new WebSocket(`ws://127.0.0.1:${port}`, { headers: { authorization: `Bearer ${token}` } });
       await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
@@ -160,22 +149,16 @@ try {
     await call('Mutate', { op: 'renameChat', chatId: backgroundId, title: `Background conversation ${index + 1}` });
   }
   pending.set(++id, { reject: e => { streamError = e; }, item: frame => {
-    // apply() reuses reset/upsert objects as the mutable transcript. Capture
-    // first so later append frames cannot rewrite earlier replay records.
     frames.push({ at: Date.now(), frame: structuredClone(frame) }); apply(frame);
   } });
   ws.send(JSON.stringify({ id, method: 'WatchDocMessages', params: { chatId } }));
   const locator = createHash('sha256').update(`Local\0device:${deviceId}`).digest('hex').slice(0, 16);
   const ui = start([`zeron://open/chat/${chatId}?workspace=${locator}`], 'ui', { ZERON_DATA_DIR: `${output}/ui` });
   writeFileSync(`${output}/pids.json`, JSON.stringify({engine: engine.pid, ui: ui.pid}));
-  // Native windows activate themselves. Let the initial layout/splash settle.
   if (macOS) {
     await sleep(2000);
     execFileSync(nativeWindow, [String(ui.pid)]);
   }
-  // Xvfb has no window manager to send the initial configure/focus events.
-  // Force first paint before measuring (otherwise a mapped, transparent
-  // window can consume no rendering CPU for the entire workload).
   if (!macOS && process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
     await sleep(2000);
     const windows = execFileSync('xdotool', ['search', '--class', '^zeron$'], { encoding: 'utf8' }).trim().split('\n');
@@ -204,8 +187,6 @@ try {
   for (let turn = 0; turn < turns; turn++) {
     const priorAssistants = new Set(transcript.filter(e => e.role === 'assistant').map(e => e.id));
     if (process.env.ZERON_PROFILE_SUBMIT_UI === '1') {
-      // Functional mode exercises the composer's own-turn scroll anchoring.
-      // Use a dedicated display; the driver focused the app's composer above.
       if (macOS) {
         const promptFile = `${output}/prompt.txt`;
         writeFileSync(promptFile, prompt);
@@ -274,7 +255,6 @@ try {
         ...(macOS ? {} : { mainCpuPercent: 100000 * (last[name].mainCpuSeconds - first[name].mainCpuSeconds) / (last.at - first.at) }) };
     }
   }
-  // Report the last ten seconds separately from the completion transition.
   const settled = samples.filter(s => s.phase === 'settled');
   const quiet = settled.filter(s => s.at >= settled.at(-1).at - 10000);
   summary.postCompletionTail = { durationSeconds: (quiet.at(-1).at - quiet[0].at) / 1000 };
@@ -289,8 +269,6 @@ try {
   }
   writeFileSync(`${output}/summary.json`, JSON.stringify(summary, null, 2));
   console.log(JSON.stringify(summary, null, 2));
-  // Optional machine-specific regression budgets. Do not bake software-GPU
-  // numbers into a universal desktop threshold.
   for (const name of ['engine', 'ui']) {
     const budget = process.env[`ZERON_MAX_${name.toUpperCase()}_RSS_MIB`];
     if (budget == null) continue;
@@ -299,8 +277,6 @@ try {
     const peak = Math.max(...Object.values(summary.phases).map(p => p[name].peakRssMiB));
     if (peak > limit) throw Error(`${name} peak RSS ${peak.toFixed(1)} MiB exceeds ${limit} MiB`);
   }
-  // Keep a verified conversation open for manual interaction checks without
-  // counting those interactions in the measured phases.
   clearInterval(sampler);
   if (process.env.ZERON_PROFILE_HOLD_MS) await sleep(Number(process.env.ZERON_PROFILE_HOLD_MS));
 } finally {
@@ -310,6 +286,6 @@ try {
   writeFileSync(`${output}/transcript.json`, JSON.stringify(transcript));
   ws?.close();
   for (const child of processes.reverse()) {
-    try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already exited */ }
+    try { process.kill(-child.pid, 'SIGTERM'); } catch { }
   }
 }

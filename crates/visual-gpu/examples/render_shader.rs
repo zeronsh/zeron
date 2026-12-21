@@ -1,10 +1,3 @@
-//! Render a `ui.shader` pass headlessly, composited over a chat-like
-//! background, to check how it will look:
-//!
-//! `cargo run -p zeron-visual-gpu --example render_shader -- shader.glsl out.ppm \
-//!    [--size 1440x840] [--blend light|alpha|opaque] [--bloom 1] [--time 2] \
-//!    [--input name=value ...] [--background r,g,b]`
-
 use zeron_visual::shader::{Blend, ShaderUniforms};
 use zeron_visual_gpu::{ShaderSpec, render_shader};
 
