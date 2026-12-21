@@ -707,6 +707,27 @@ return function() return ui.text { id = "card", function() if n:get() > 0 then e
 }
 
 #[test]
+fn a_template_file_copied_before_every_script_was_equal_still_shows() {
+    let t: Files = &[("screens/card.luau", r#"return function() return ui.row { hook = false, private = true, ui.text { id = "card", "Mine" } } end"#)];
+    let l = &mut Live::new("old-copy", ZERON, &[("old", t)], "old", vec![]);
+    assert_eq!(l.app.text("card"), "Mine");
+    assert!(l.notices.is_empty(), "{:?}", l.notices);
+    assert_eq!(l.app.error(), None);
+}
+
+#[test]
+fn two_plugins_that_each_declare_open_both_load() {
+    let root = dir("same-command");
+    let first = plugin(&root, "first", r#"ui.command { id = "open", title = "Open first", run = function() end }"#, &[], &[], &[]);
+    let second = plugin(&root, "second", r#"ui.command { id = "open", title = "Open second", run = function() end }"#, &[], &[], &[]);
+    let (app, _) = app(&root, &[first, second], vec![]);
+    assert_eq!(app.error(), None);
+    let mut ids: Vec<String> = app.host.commands().get().into_iter().map(|c| c.id).filter(|id| id.ends_with("/open")).collect();
+    ids.sort();
+    assert_eq!(ids, ["first/open", "second/open"]);
+}
+
+#[test]
 fn a_template_whose_root_breaks_falls_back_to_zeron_s_whole() {
     let t: Files = &[("app.luau", "error('my app is broken')"), ("screens/card.luau", r#"return function() return ui.text { id = "card", "Mine" } end"#)];
     let l = &mut Live::new("root", ZERON, &[("bad", t)], live::BUILTIN, vec![]);
