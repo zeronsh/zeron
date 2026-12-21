@@ -5336,10 +5336,6 @@ mod keychain {
     pub(super) static UPDATE_EXISTING_OVERRIDE: std::sync::Mutex<Option<UpdateExistingHook>> =
         std::sync::Mutex::new(None);
 
-    #[cfg(test)]
-    pub(super) static SECURITY_TEST_LOCK: tokio::sync::Mutex<()> =
-        tokio::sync::Mutex::const_new(());
-
     fn security_bin() -> std::path::PathBuf {
         #[cfg(test)]
         if let Some(path) = SECURITY_OVERRIDE.lock().unwrap().clone() {
@@ -5702,21 +5698,36 @@ mod keychain {
         (None, None, None)
     }
 
+    // security -i reads into a 4096-byte line buffer. A split command can
+    // update a default item before the trailing fragment reports an error.
+    // Reserve the NUL terminator and count the final newline in the command.
+    const MAX_UPDATE_LINE: usize = 4095;
+
     pub(super) fn update_command(
         service: &str,
         target: &KeychainItemTarget,
         json: &str,
-    ) -> Option<String> {
+    ) -> Result<String, &'static str> {
         let quoted = |value: &str| {
-            (!value.contains(['"', '\\', '\n', '\r'])).then(|| format!("\"{value}\""))
+            if value.is_empty() || value.contains(['"', '\\', '\n', '\r', '\0']) {
+                return Err("unsupported Keychain account, service or path");
+            }
+            Ok(format!("\"{value}\""))
         };
-        let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
-        Some(format!(
-            "add-generic-password -U -a {} -s {} -X {hex} {}\n",
+        let prefix = format!(
+            "add-generic-password -U -a {} -s {} -X ",
             quoted(&target.account)?,
             quoted(service)?,
-            quoted(&target.keychain)?,
-        ))
+        );
+        let suffix = format!(" {}\n", quoted(&target.keychain)?);
+        let size = (prefix.len() + suffix.len()).saturating_add(json.len().saturating_mul(2));
+        if size > MAX_UPDATE_LINE {
+            return Err("Claude Code login is too large for a safe Keychain update");
+        }
+        let mut command = prefix;
+        command.push_str(&crate::repos::hex(json.as_bytes()));
+        command.push_str(&suffix);
+        Ok(command)
     }
 
     pub(super) async fn write_credentials(
@@ -5739,13 +5750,12 @@ mod keychain {
         if let Some(hook) = UPDATE_EXISTING_OVERRIDE.lock().unwrap().clone() {
             return hook(service, target, json);
         }
-        let Some(command) = update_command(service, target, json) else {
-            return WriteExistingResult::Failed(
-                "the Claude Code login's Keychain account or path can't be passed to security"
-                    .into(),
-            );
+        let command = match update_command(service, target, json) {
+            Ok(command) => command,
+            Err(reason) => return WriteExistingResult::Failed(reason.into()),
         };
-        let (code, stderr, timed_out) =
+        // security can repeat input on stderr. Never include it in a user-facing error.
+        let (code, _, timed_out) =
             run_stdin_helper(&security_bin(), &["-i"], command.as_bytes(), EXEC_TIMEOUT).await;
         if timed_out {
             let expected = serde_json::from_str::<serde_json::Value>(json)
@@ -5768,11 +5778,7 @@ mod keychain {
         match code {
             Some(0) => WriteExistingResult::Updated,
             Some(ITEM_NOT_FOUND) => WriteExistingResult::Missing,
-            _ => WriteExistingResult::Failed(if stderr.trim().is_empty() {
-                "Keychain update helper failed".into()
-            } else {
-                stderr.trim().to_owned()
-            }),
+            _ => WriteExistingResult::Failed("Keychain update helper failed".into()),
         }
     }
 
@@ -8952,9 +8958,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn claude_login_falls_back_to_the_file_when_the_keychain_refuses() {
-        let _lock = SECURITY_TEST_LOCK.lock().await;
         use std::os::unix::fs::PermissionsExt;
-        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let item = dir.path().join("item-exists");
@@ -9016,7 +9021,7 @@ mod tests {
     #[tokio::test]
     async fn claude_keychain_fallback_writes_back_to_selected_item_and_refuses_ambiguous() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let log = dir.path().join("calls.log");
@@ -9119,7 +9124,7 @@ mod tests {
     #[tokio::test]
     async fn claude_keychain_switch_updates_existing_item_through_security() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let log = dir.path().join("calls.log");
@@ -9187,22 +9192,39 @@ mod tests {
             account: "user".into(),
             keychain: "/tmp/a\"b.keychain-db".into(),
         };
-        assert!(keychain::update_command("Claude Code-credentials", &target, "{}").is_none());
+        assert!(keychain::update_command("Claude Code-credentials", &target, "{}").is_err());
         let target = KeychainItemTarget {
             account: "user".into(),
             keychain: "/tmp/login.keychain-db".into(),
         };
         assert_eq!(
             keychain::update_command("Claude Code-credentials", &target, "{}").as_deref(),
-            Some("add-generic-password -U -a \"user\" -s \"Claude Code-credentials\" -X 7b7d \"/tmp/login.keychain-db\"\n"),
+            Ok("add-generic-password -U -a \"user\" -s \"Claude Code-credentials\" -X 7b7d \"/tmp/login.keychain-db\"\n"),
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_keychain_update_fits_one_security_input_line() {
+        let target = KeychainItemTarget {
+            account: "test user".into(),
+            keychain: "/tmp/🔑.keychain-db".into(),
+        };
+        let command = |json: &str| keychain::update_command("Claude Code-credentials", &target, json);
+        let overhead = command("").unwrap().len();
+        let max = (4095 - overhead) / 2;
+        let allowed = command(&"x".repeat(max)).unwrap();
+        assert!(allowed.len() <= 4095 && allowed.ends_with('\n'));
+        assert!(command(&"x".repeat(max + 1)).is_err());
+        assert!(command(&"é".repeat(max)).is_err());
+        assert!(keychain::update_command("bad\0service", &target, "{}").is_err());
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn claude_keychain_read_rediscovers_moved_item_on_item_not_found() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let state = dir.path().join("state");
