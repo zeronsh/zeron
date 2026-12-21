@@ -6,6 +6,7 @@ local Icon = require("@ds/icon")
 local toast = require("@ds/toast")
 local keys = require("@app/screens/shell/keys")
 local prefs = require("@app/screens/settings/prefs")
+local voice_cloud = require("@app/screens/settings/voice_cloud")
 local route = require("@app/screens/shell/route")
 
 local M = {}
@@ -115,7 +116,7 @@ end
 local upgrade_notice: number? = nil
 local function upgrade()
 	local id = prefs.dictation_upgrade:peek()
-	if id == "" then return end
+	if id == "" or prefs.dictation_provider:peek() ~= voice_cloud.LOCAL then return end
 	if not prefs.dictation:peek() then prefs.dictation_upgrade:set("") return end
 	status(function(s: any)
 		if prefs.dictation_upgrade:peek() ~= id then return end
@@ -216,14 +217,24 @@ local function start(combo: string?, target: string?)
 	from_shortcut:set(chord)
 	chord_key = if chord then string.lower(string.match(combo :: string, "([^+]+)$") or "") else nil
 	local device = prefs.dictation_input:peek()
+	local provider = prefs.dictation_provider:peek()
+	local cloud: any = nil
+	if provider ~= voice_cloud.LOCAL then
+		voice_cloud.load()
+		cloud = voice_cloud.payload(provider)
+	end
 	local function ask(model: string, spare: boolean)
-		ui.call("dictation.call", { op = "start", device = if device == "system" then nil else device, model = model, hold = combo, target = target }):after(function(r: any)
+		local args: any = { op = "start", device = if device == "system" then nil else device, model = model, hold = combo, target = target }
+		if cloud then
+			args.cloud = cloud
+		end
+		ui.call("dictation.call", args):after(function(r: any)
 			starting = false
 			M.begin(r.serial, target)
 			if not held then op(if ui.now() - since < TAP then "cancel" else "stop") end
 		end, function(err: any)
 			local why = if type(err) == "table" then tostring(err.message) else tostring(err)
-			if why == "no_model" and not spare and upgrading() then
+			if why == "no_model" and not cloud and not spare and upgrading() then
 				ask("", true)
 				return
 			end

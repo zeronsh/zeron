@@ -72,6 +72,23 @@ impl Recording for zeron_voice::Session {
         self.take_level()
     }
 }
+impl Recording for zeron_voice::CloudSession {
+    fn poll(&mut self) -> Option<zeron_voice::Event> {
+        self.poll()
+    }
+    fn finish(&mut self) {
+        self.finish()
+    }
+    fn take_level(&self) -> f32 {
+        self.take_level()
+    }
+}
+
+#[derive(Clone)]
+enum Source {
+    Local(PathBuf),
+    Cloud(zeron_voice::cloud::CloudConfig),
+}
 
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 enum Download {
@@ -91,32 +108,57 @@ impl Drop for DownloadJob {
 struct Service {
     models: Option<PathBuf>,
     session: Option<Box<dyn Recording>>,
-    open: Box<dyn Fn(PathBuf, Option<String>) -> Result<Box<dyn Recording>, Option<String>>>,
-    waiting: Option<(PathBuf, Option<String>, Instant)>,
+    open: Box<dyn Fn(Source, Option<String>) -> Result<Box<dyn Recording>, Option<String>>>,
+    waiting: Option<(Source, Option<String>, Instant)>,
     access: Box<dyn Fn() -> Access>,
-    asking: Option<(mpsc::Receiver<bool>, PathBuf, Option<String>)>,
+    asking: Option<(mpsc::Receiver<bool>, Source, Option<String>)>,
     download: Option<DownloadJob>,
     deadline: Option<Instant>,
     listening: Option<Instant>,
     slow: bool,
+    cloud: bool,
     state: Json,
     fetched: Json,
     serial: u64,
     meter: Meter,
     levels_changed: bool,
 }
+fn cloud_config(args: &Json) -> Result<Option<zeron_voice::cloud::CloudConfig>, String> {
+    let Some(value) = args.get("cloud") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    if !value.is_object() {
+        return Err("Invalid transcription provider".into());
+    }
+    let config = zeron_voice::cloud::CloudConfig {
+        provider: value["provider"].as_str().unwrap_or("").trim().to_string(),
+        api_key: value["api_key"].as_str().unwrap_or("").trim().to_string(),
+        model: value["model"].as_str().unwrap_or("").trim().to_string(),
+        base_url: value["base_url"].as_str().unwrap_or("").trim().to_string(),
+    };
+    zeron_voice::cloud::validate(&config).map_err(|e| e.to_string())?;
+    Ok(Some(config))
+}
 impl Service {
     fn new(models: Option<PathBuf>) -> Self {
         Self {
             models,
             session: None,
-            open: Box::new(
-                |dir, device| match zeron_voice::Session::start(dir, device) {
+            open: Box::new(|source, device| match source {
+                Source::Local(dir) => match zeron_voice::Session::start(dir, device) {
                     Ok(session) => Ok(Box::new(session) as Box<dyn Recording>),
                     Err(_) if zeron_voice::busy() => Err(None),
                     Err(e) => Err(Some(e.to_string())),
                 },
-            ),
+                Source::Cloud(config) => match zeron_voice::CloudSession::start(config, device) {
+                    Ok(session) => Ok(Box::new(session) as Box<dyn Recording>),
+                    Err(_) if zeron_voice::busy() => Err(None),
+                    Err(e) => Err(Some(e.to_string())),
+                },
+            }),
             waiting: None,
             access: Box::new(access),
             asking: None,
@@ -124,6 +166,7 @@ impl Service {
             deadline: None,
             listening: None,
             slow: false,
+            cloud: false,
             state: json!({"phase":"idle"}),
             fetched: json!({"phase":"idle"}),
             serial: 0,
@@ -184,9 +227,15 @@ impl Service {
     }
     fn finalizing(&mut self) {
         let recorded = self.listening.map_or(Duration::ZERO, |at| at.elapsed());
-        let per_second = if self.slow { 3 } else { 1 };
+        let (base, per_second) = if self.cloud {
+            (120, 1)
+        } else if self.slow {
+            (30, 3)
+        } else {
+            (30, 1)
+        };
         self.deadline.get_or_insert_with(|| {
-            Instant::now() + Duration::from_secs(30) + recorded * per_second
+            Instant::now() + Duration::from_secs(base) + recorded * per_second
         });
     }
     fn dir(&self, args: &Json) -> Result<PathBuf, String> {
@@ -229,28 +278,45 @@ impl Service {
                     "slow":m.cpu_slow && cfg!(not(target_os = "macos"))})
             })
             .collect();
-        Ok(json!({ "models": list, "supported": zeron_voice::cpu_supported() }))
+        let providers = serde_json::to_value(zeron_voice::cloud::providers()).unwrap_or(Json::Null);
+        Ok(json!({
+            "models": list,
+            "supported": zeron_voice::cpu_supported(),
+            "providers": providers,
+        }))
     }
     fn start(&mut self, args: &Json) -> Result<Json, String> {
-        let dir = self.dir(args)?;
-        if !zeron_voice::cpu_supported() {
-            return Err(zeron_voice::CPU_UNSUPPORTED.into());
-        }
+        let cloud = cloud_config(args)?;
         if self.dictating() {
             return Err("Dictation is busy; try again when it finishes".into());
         }
-        if !zeron_voice::installed(&dir) {
-            return Err("no_model".into());
-        }
+        let source = match cloud {
+            Some(config) => {
+                self.cloud = true;
+                self.slow = false;
+                Source::Cloud(config)
+            }
+            None => {
+                let dir = self.dir(args)?;
+                if !zeron_voice::cpu_supported() {
+                    return Err(zeron_voice::CPU_UNSUPPORTED.into());
+                }
+                if !zeron_voice::installed(&dir) {
+                    return Err("no_model".into());
+                }
+                self.cloud = false;
+                self.slow = zeron_voice::model_for(&dir).is_some_and(|m| m.cpu_slow)
+                    && cfg!(not(target_os = "macos"));
+                Source::Local(dir)
+            }
+        };
         let device = args["device"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        self.slow = zeron_voice::model_for(&dir).is_some_and(|m| m.cpu_slow)
-            && cfg!(not(target_os = "macos"));
         match (self.access)() {
-            Access::Granted => self.open(dir, device)?,
-            Access::Asked(answer) => self.asking = Some((answer, dir, device)),
+            Access::Granted => self.open(source, device)?,
+            Access::Asked(answer) => self.asking = Some((answer, source, device)),
             Access::Refused(why) => return Err(why),
         }
         self.listening = None;
@@ -262,11 +328,11 @@ impl Service {
         }
         Ok(self.state.clone())
     }
-    fn open(&mut self, dir: PathBuf, device: Option<String>) -> Result<(), String> {
-        match (self.open)(dir.clone(), device.clone()) {
+    fn open(&mut self, source: Source, device: Option<String>) -> Result<(), String> {
+        match (self.open)(source.clone(), device.clone()) {
             Ok(session) => self.session = Some(session),
             Err(None) => {
-                self.waiting = Some((dir, device, Instant::now() + Duration::from_secs(15)))
+                self.waiting = Some((source, device, Instant::now() + Duration::from_secs(15)))
             }
             Err(Some(e)) => return Err(e),
         }
@@ -311,10 +377,10 @@ impl Service {
         Ok(())
     }
     fn poll(&mut self) {
-        if let Some((answer, dir, device)) = self.asking.take() {
+        if let Some((answer, source, device)) = self.asking.take() {
             match answer.try_recv() {
                 Ok(true) => {
-                    if let Err(e) = self.open(dir, device) {
+                    if let Err(e) = self.open(source, device) {
                         self.state["phase"] = json!("failed");
                         self.state["error"] = json!(e);
                     }
@@ -323,13 +389,13 @@ impl Service {
                     self.state["phase"] = json!("failed");
                     self.state["error"] = json!(REFUSED);
                 }
-                Err(mpsc::TryRecvError::Empty) => self.asking = Some((answer, dir, device)),
+                Err(mpsc::TryRecvError::Empty) => self.asking = Some((answer, source, device)),
             }
         }
-        if let Some((dir, device, until)) = self.waiting.take() {
-            match (self.open)(dir.clone(), device.clone()) {
+        if let Some((source, device, until)) = self.waiting.take() {
+            match (self.open)(source.clone(), device.clone()) {
                 Ok(session) => self.session = Some(session),
-                Err(None) if Instant::now() < until => self.waiting = Some((dir, device, until)),
+                Err(None) if Instant::now() < until => self.waiting = Some((source, device, until)),
                 Err(e) => {
                     self.state["phase"] = json!("failed");
                     self.state["error"] = json!(e.unwrap_or_else(|| {
@@ -1097,5 +1163,93 @@ mod tests {
         assert_eq!(text(&editor), "Hello there正在");
         editor.set_composition("正在", None, &[]);
         assert!(EditorLease::new(editor.clone()).is_none());
+    }
+    #[test]
+    fn dictation_status_lists_cloud_providers() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Service::new(Some(dir.path().to_owned()));
+        let status = s.status().unwrap();
+        let providers = status["providers"].as_array().unwrap();
+        assert!(
+            providers
+                .iter()
+                .any(|p| { p["id"] == "gemini" && p["default_model"] == "gemini-transcribe-1" })
+        );
+        assert!(
+            providers
+                .iter()
+                .any(|p| { p["id"] == "custom" && p["allow_base_url_edit"] == true })
+        );
+    }
+    #[test]
+    fn dictation_cloud_validates_before_touching_the_microphone() {
+        let mut s = Service::new(None);
+        s.access = Box::new(|| Access::Granted);
+        let error = s
+            .start(&json!({"cloud": {
+                "provider": "gemini",
+                "api_key": "",
+                "model": "gemini-transcribe-1",
+                "base_url": ""
+            }}))
+            .unwrap_err();
+        assert!(error.contains("API key"), "{error}");
+        let error = s
+            .start(&json!({"cloud": {
+                "provider": "custom",
+                "api_key": "",
+                "model": "",
+                "base_url": "http://localhost:8000/v1"
+            }}))
+            .unwrap_err();
+        assert!(error.contains("model"), "{error}");
+        assert!(s.session.is_none());
+    }
+    #[test]
+    fn dictation_cloud_starts_without_a_local_model() {
+        let mut s = Service::new(None);
+        s.access = Box::new(|| Access::Granted);
+        let seen = Rc::new(RefCell::new(None::<Source>));
+        let captured = seen.clone();
+        s.open = Box::new(move |source, _| {
+            *captured.borrow_mut() = Some(source);
+            Ok(Box::new(Fake {
+                events: Rc::default(),
+                cancelled: Rc::default(),
+                stopped: Rc::default(),
+                level: Rc::default(),
+            }) as Box<dyn Recording>)
+        });
+        let started = s
+            .start(&json!({"cloud": {
+                "provider": "groq",
+                "api_key": "gsk-test",
+                "model": "whisper-large-v3-turbo",
+                "base_url": "https://example.com"
+            }}))
+            .unwrap();
+        assert_eq!(started["phase"], "starting");
+        assert!(s.cloud);
+        assert!(s.session.is_some());
+        match seen.borrow().as_ref().unwrap() {
+            Source::Cloud(config) => {
+                assert_eq!(config.provider, "groq");
+                assert_eq!(config.api_key, "gsk-test");
+                assert_eq!(config.model, "whisper-large-v3-turbo");
+            }
+            Source::Local(_) => panic!("expected a cloud session"),
+        }
+    }
+    #[test]
+    fn dictation_cloud_finalizing_waits_for_a_network_response() {
+        let (mut s, _, _, _) = service();
+        s.cloud = true;
+        s.listening = Some(Instant::now() - Duration::from_secs(60));
+        s.stop();
+        let due = s.deadline.unwrap() - Instant::now();
+        assert!(
+            due > Duration::from_secs(175) && due < Duration::from_secs(185),
+            "{due:?}"
+        );
     }
 }

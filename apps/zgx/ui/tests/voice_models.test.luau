@@ -88,6 +88,8 @@ test("a Cohere model in use offers to leave out hesitations, Parakeet doesn't", 
 	expect(shows(app, "Leave out hesitations")).to_be(false)
 	app:click(`{PAGE} >> role:button "Use"`)
 	app:frames(10)
+	app:scroll(PAGE, 600)
+	app:frames(5)
 	expect(shows(app, "Leave out hesitations")).to_be(true)
 	app:click(`{PAGE} >> role:switch "Leave out hesitations"`)
 	app:frames(5)

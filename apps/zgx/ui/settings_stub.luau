@@ -6,6 +6,17 @@ local M = {}
 
 local calls = ui.state("settings_stub_calls", {} :: { string })
 local voice = ui.state("settings_stub_voice", { cohere = "absent", supported = true } :: any)
+local voice_providers = {
+	{ id = "openai", label = "OpenAI", base_url = "https://api.openai.com/v1", default_model = "gpt-4o-mini-transcribe", models = { "gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://platform.openai.com/api-keys" },
+	{ id = "gemini", label = "Google Gemini", base_url = "https://generativelanguage.googleapis.com/v1beta", default_model = "gemini-transcribe-1", models = { "gemini-transcribe-1", "gemini-2.5-flash", "gemini-2.5-pro" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://aistudio.google.com/app/apikey" },
+	{ id = "groq", label = "Groq", base_url = "https://api.groq.com/openai/v1", default_model = "whisper-large-v3-turbo", models = { "whisper-large-v3-turbo", "whisper-large-v3" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://console.groq.com/keys" },
+	{ id = "mistral", label = "Mistral", base_url = "https://api.mistral.ai/v1", default_model = "voxtral-mini-transcribe-3", models = { "voxtral-mini-transcribe-3", "voxtral-small-transcribe-3", "voxtral-mini-transcribe-latest" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://console.mistral.ai/api-keys" },
+	{ id = "xai", label = "xAI (Grok)", base_url = "https://api.grok.com", default_model = "grok-voice-transcribe-2.0", models = { "grok-voice-transcribe-2.0" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://console.x.ai/team/default/api-keys" },
+	{ id = "deepgram", label = "Deepgram", base_url = "https://api.deepgram.com", default_model = "nova-3", models = { "nova-3", "nova-2", "enhanced", "base" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://console.deepgram.com/project/default/api-keys" },
+	{ id = "assemblyai", label = "AssemblyAI", base_url = "https://api.assemblyai.com", default_model = "assemblyai-stt-3-7", models = { "assemblyai-stt-3-7", "universal-2" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://www.assemblyai.com/app/account" },
+	{ id = "elevenlabs", label = "ElevenLabs", base_url = "https://api.elevenlabs.io", default_model = "scribe_v3", models = { "scribe_v3", "scribe_v2" }, allow_base_url_edit = false, allow_model_edit = false, api_key_required = true, api_key_url = "https://elevenlabs.io/app/settings/api-keys" },
+	{ id = "custom", label = "Custom (OpenAI compatible)", base_url = "http://localhost:8000/v1", default_model = "", models = {}, allow_base_url_edit = true, allow_model_edit = true, api_key_required = false, api_key_url = nil },
+}
 local refuse = ui.state("settings_stub_refuse", false)
 local role = ui.state("settings_stub_role", "admin")
 local about_next = ui.state("settings_stub_about_next", "ok")
@@ -125,6 +136,7 @@ local answers: { [string]: (arg: any) -> any } = {
 		return settled(if arg.op == "status"
 			then {
 				supported = v.supported,
+				providers = voice_providers,
 				models = {
 					{ id = "parakeet-ultra-q8", name = "Parakeet Ultra", size = 740363168, memory = 1150000000, installed = true, present = true, marks = { "nvidia", "moondream" }, languages = PARAKEET_LANGUAGES },
 					{ id = "cohere-transcribe-2-nano-q6", name = "Cohere Transcribe 2 Nano", size = 447513632, memory = 700000000, installed = false, present = false, clean = true, marks = { "cohere" }, languages = COHERE_LANGUAGES },

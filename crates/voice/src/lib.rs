@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod cloud;
 mod resample;
 
 pub const MAX_SECONDS: usize = 60;
@@ -860,6 +861,114 @@ impl Drop for Session {
         self.cancel.cancel();
     }
 }
+
+pub struct CloudSession {
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    level: Arc<AtomicU32>,
+    events: std::sync::mpsc::Receiver<Event>,
+}
+impl CloudSession {
+    pub fn start(config: cloud::CloudConfig, device: Option<String>) -> Result<Self> {
+        let admission = BusyGuard::acquire()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0));
+        let (tx, events) = std::sync::mpsc::sync_channel(4);
+        let worker_stop = stop.clone();
+        let worker_cancel = cancel.clone();
+        let worker_level = level.clone();
+        std::thread::Builder::new()
+            .name("dictation-cloud".into())
+            .spawn(move || {
+                let _admission = admission;
+                let result = run_cloud(
+                    &config,
+                    device.as_deref(),
+                    &worker_stop,
+                    &worker_cancel,
+                    &worker_level,
+                    &tx,
+                );
+                if let Err(error) = result
+                    && !worker_cancel.load(Ordering::Acquire)
+                {
+                    let _ = tx.try_send(Event::Failed(error.to_string()));
+                }
+            })?;
+        Ok(Self {
+            stop,
+            cancel,
+            level,
+            events,
+        })
+    }
+    pub fn poll(&mut self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+    pub fn finish(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+    pub fn take_level(&self) -> f32 {
+        f32::from_bits(self.level.swap(0, Ordering::Relaxed))
+    }
+}
+impl Drop for CloudSession {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn run_cloud(
+    config: &cloud::CloudConfig,
+    device: Option<&str>,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    level: &Arc<AtomicU32>,
+    events: &std::sync::mpsc::SyncSender<Event>,
+) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let capture = Capture::start(device, level.clone())?;
+    let opened = Instant::now();
+    while !capture.flowing()
+        && opened.elapsed() < WARM_UP
+        && !stop.load(Ordering::Acquire)
+        && !cancel.load(Ordering::Acquire)
+        && !capture.ended()
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if !stop.load(Ordering::Acquire) {
+        let _ = events.try_send(Event::Listening);
+    }
+    let started = Instant::now();
+    while !stop.load(Ordering::Acquire)
+        && !cancel.load(Ordering::Acquire)
+        && !capture.ended()
+        && started.elapsed().as_secs() < MAX_SECONDS as u64
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let (samples, rate) = capture.finish()?;
+    let _ = events.try_send(Event::Finalizing);
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let text = cloud::transcribe(config, samples, rate, cancel)?;
+    if !cancel.load(Ordering::Acquire) {
+        let _ = events.try_send(Event::Final(text));
+    }
+    Ok(())
+}
+
 pub fn busy() -> bool {
     BUSY.load(Ordering::Acquire)
 }

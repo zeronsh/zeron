@@ -1021,14 +1021,14 @@
       "key_provider": "提供方",
       "key_body": "{agent} 会用这个密钥调用 {name} 的模型。",
       "key_field": "API 密钥",
+      "key_base_url": "Base URL（可选）",
       "key_kept": "保存在此电脑上 {agent} 的设置中。",
       "key_name_label": "名称",
       "key_name_placeholder": "工作、个人…",
       "rename": "重命名",
       "rename_title": "重命名 API 密钥",
       "rename_hint": "留空则使用默认名称。",
-      "key_name_optional": "名称（可选）",
-      "key_base_url": "Base URL（可选）"
+      "key_name_optional": "名称（可选）"
     },
     "command_palette": {
       "scope": {
@@ -2393,8 +2393,8 @@
     },
     "voice": {
       "title": "语音",
-      "terms": "语音 听写 麦克风 模型 speech dictation microphone model parakeet cohere",
-      "description": "对着输入框说话。转写在本设备上完成,音频不会被保存或发送。",
+      "terms": "语音 听写 麦克风 模型 speech dictation microphone model parakeet cohere hesitations fillers 提供方 云端 外部 API 密钥 openai gemini groq mistral xai grok deepgram assemblyai elevenlabs endpoint",
+      "description": "对着输入框说话。可以使用本机语音模型或外部提供方转写；只有选择外部提供方时音频才会被发送。",
       "couldnt": "语音无法完成此操作",
       "microphone": "麦克风",
       "system_default": "系统默认",
@@ -2468,6 +2468,42 @@
         "uk": "乌克兰语",
         "vi": "越南语",
         "zh": "中文"
+      },
+      "transcription": {
+        "title": "转写"
+      },
+      "provider": {
+        "title": "提供方",
+        "local": "本机",
+        "openai": "OpenAI",
+        "gemini": "Google Gemini",
+        "groq": "Groq",
+        "mistral": "Mistral",
+        "xai": "xAI (Grok)",
+        "deepgram": "Deepgram",
+        "assemblyai": "AssemblyAI",
+        "elevenlabs": "ElevenLabs",
+        "custom": "自定义（兼容 OpenAI）",
+        "unknown": "请选择转写提供方。",
+        "description_local": "在本机运行。音频不会离开你的电脑。",
+        "description_cloud": "音频会发送给 {provider}。Zeron 不会保存它。",
+        "get_key": "获取 API 密钥",
+        "api_key": {
+          "label": "API 密钥",
+          "placeholder": "粘贴你的 API 密钥",
+          "description": "仅保存在本机。只会发送给你选择的提供方 {provider}。"
+        },
+        "model": {
+          "label": "模型",
+          "placeholder": "输入模型名称"
+        },
+        "endpoint": {
+          "label": "端点 URL",
+          "description": "兼容 OpenAI 的端点，不要包含 /audio/transcriptions。"
+        },
+        "needs_key": "请添加 {provider} 的 API 密钥后再使用听写。",
+        "needs_model": "请为 {provider} 选择模型后再使用听写。",
+        "needs_endpoint": "请添加 {provider} 的端点 URL 后再使用听写。"
       }
     },
     "mcp": {
