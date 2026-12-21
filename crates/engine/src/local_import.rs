@@ -328,15 +328,19 @@ impl LocalImporter {
         chat: &zeron_proto::Chat,
         source_journals: &Path,
     ) -> Result<bool, EngineError> {
-        if let Some(bytes) = source_store.load_snapshot(&chat.id)?
-            && !self.inner.target_store.has_snapshot(&chat.id)?
-        {
-            self.inner.target_store.save_snapshot_with_cursor(
-                &chat.id,
-                &bytes,
-                0,
-                CHAT2_DOC_EPOCH,
-            )?;
+        if let Some(bytes) = source_store.load_snapshot(&chat.id)? {
+            let should_write = match self.inner.target_store.load_snapshot(&chat.id)? {
+                None => true,
+                Some(existing) => snapshot_is_empty(&existing) && !snapshot_is_empty(&bytes),
+            };
+            if should_write {
+                self.inner.target_store.save_snapshot_with_cursor(
+                    &chat.id,
+                    &bytes,
+                    0,
+                    CHAT2_DOC_EPOCH,
+                )?;
+            }
         }
 
         let src_files = journal_paths(source_journals, &chat.id)?;
@@ -350,6 +354,15 @@ impl LocalImporter {
         self.inner.workspace.import_chat_row(&row)?;
         Ok(copied)
     }
+}
+
+fn snapshot_is_empty(bytes: &[u8]) -> bool {
+    let raw = loro::LoroDoc::new();
+    if raw.import(bytes).is_err() {
+        return false;
+    }
+    let doc = zeron_doc::SessionDoc::from_doc(raw);
+    doc.read_entries().map(|e| e.is_empty()).unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]

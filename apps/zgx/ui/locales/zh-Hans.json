@@ -2283,6 +2283,22 @@
         "none_how": "签名插件时会自动创建一个。",
         "failed": "无法加载你的签名密钥",
         "retry": "重试"
+      },
+      "local_import": {
+        "label": "本地工作区",
+        "terms": "本地 导入 会话 聊天 项目 未登录 迁移 合并 同步 local import sessions chats projects",
+        "description": "退出登录期间创建的会话和项目会保留在这台电脑上，直到你将其导入到账户。",
+        "row_description": "账户中已存在的项目会被跳过。",
+        "available_both": "{chats, plural, other {# 个会话}}和 {spaces, plural, other {# 个项目}}可供导入",
+        "available_chats": "{chats, plural, other {# 个会话}}可供导入",
+        "available_spaces": "{spaces, plural, other {# 个项目}}可供导入",
+        "action": "导入",
+        "busy": "正在导入…",
+        "done_title": "已导入本地工作区",
+        "done_body": "已导入 {chats, plural, other {# 个会话}}和 {spaces, plural, other {# 个项目}}。",
+        "partial_title": "导入完成，但存在错误",
+        "partial_body": "有 {count, plural, other {# 项}}无法导入。你可以安全地重试。",
+        "failed_title": "无法导入本地工作区"
       }
     },
     "browser": {
