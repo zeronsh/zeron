@@ -1309,9 +1309,21 @@ impl Sessions {
 
     async fn fork(&self, args: Value) -> Result<Value, String> {
         let field = |key: &str| args.field(key).map(text).filter(|s| !s.is_empty());
-        let source = field("source").ok_or("Start a conversation before creating a side chat.")?;
+        let standalone = matches!(args.field("standalone"), Some(Value::Bool(true)));
+        let source = field("source").ok_or(if standalone {
+            "Start a conversation before forking it."
+        } else {
+            "Start a conversation before creating a side chat."
+        })?;
         let id = field("id").filter(|id| plain_id(id)).unwrap_or_else(new_id);
-        let params = fork_params(&self.chats.borrow(), &id, &source, field("parent").as_deref());
+        let params = fork_params(
+            &self.chats.borrow(),
+            &id,
+            &source,
+            field("parent").as_deref(),
+            field("up_to").as_deref(),
+            standalone,
+        );
         engine::get().call("ForkSideChat", params).await?;
         Ok(Value::from(id.as_str()))
     }
@@ -1457,9 +1469,24 @@ fn where_parent_is(chats: &Json, parent: &str) -> Option<Json> {
     Some(out)
 }
 
-fn fork_params(chats: &Json, id: &str, source: &str, parent: Option<&str>) -> Json {
+fn fork_params(
+    chats: &Json,
+    id: &str,
+    source: &str,
+    parent: Option<&str>,
+    up_to: Option<&str>,
+    standalone: bool,
+) -> Json {
     let device = chats.as_array().into_iter().flatten().find(|c| c["id"].as_str() == Some(source)).and_then(|c| c["deviceId"].as_str());
-    let mut params = json!({ "chatId": id, "sourceChatId": source, "parentChatId": parent.unwrap_or(source) });
+    let mut params = json!({ "chatId": id, "sourceChatId": source });
+    if standalone {
+        params["standalone"] = Json::from(true);
+    } else {
+        params["parentChatId"] = Json::from(parent.unwrap_or(source));
+    }
+    if let Some(up_to) = up_to.filter(|s| !s.is_empty()) {
+        params["upToMessageId"] = Json::from(up_to);
+    }
     if let Some(device) = device {
         params["targetDeviceId"] = Json::from(device);
     }
@@ -2308,10 +2335,14 @@ mod tests {
         );
         assert!(super::where_parent_is(&chats, "nope").is_none());
         assert_eq!(
-            super::fork_params(&chats, "new", "p", None),
+            super::fork_params(&chats, "new", "p", None, None, false),
             serde_json::json!({ "chatId": "new", "sourceChatId": "p", "parentChatId": "p", "targetDeviceId": "mac" })
         );
-        assert_eq!(super::fork_params(&chats, "new", "p", Some("top"))["parentChatId"], "top");
+        assert_eq!(super::fork_params(&chats, "new", "p", Some("top"), None, false)["parentChatId"], "top");
+        assert_eq!(
+            super::fork_params(&chats, "new", "p", None, Some("m2"), true),
+            serde_json::json!({ "chatId": "new", "sourceChatId": "p", "standalone": true, "upToMessageId": "m2", "targetDeviceId": "mac" })
+        );
     }
 
     #[test]

@@ -3690,13 +3690,22 @@ impl RpcService for EngineRpc {
                     source_chat_id: String,
                     #[serde(default)]
                     parent_chat_id: Option<String>,
+                    #[serde(default)]
+                    up_to_message_id: Option<String>,
+                    #[serde(default)]
+                    standalone: bool,
                 }
                 let p: ForkParams = parse_params(params)?;
-                let parent_chat_id = p
-                    .parent_chat_id
-                    .clone()
-                    .filter(|id| !id.trim().is_empty())
-                    .unwrap_or_else(|| p.source_chat_id.clone());
+                let parent_chat_id = if p.standalone {
+                    None
+                } else {
+                    Some(
+                        p.parent_chat_id
+                            .clone()
+                            .filter(|id| !id.trim().is_empty())
+                            .unwrap_or_else(|| p.source_chat_id.clone()),
+                    )
+                };
                 let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
                 let source = self
                     .workspace
@@ -3713,7 +3722,7 @@ impl RpcService for EngineRpc {
                     .chat(&p.chat_id)
                     .map_err(|e| RpcError::Failed(e.to_string()))?
                 {
-                    if existing.parent_chat_id.as_deref() == Some(parent_chat_id.as_str()) {
+                    if existing.parent_chat_id == parent_chat_id {
                         return RpcReply::value(&existing);
                     }
                     return Err(RpcError::Failed("Chat id already exists".into()));
@@ -3723,21 +3732,50 @@ impl RpcService for EngineRpc {
                     .doc()
                     .read_entries()
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let boundary = entries
-                    .iter()
-                    .rposition(|entry| {
-                        entry.role == zeron_doc::MessageRole::Assistant
-                            && entry.status == Some(zeron_doc::MessageStatus::Complete)
-                    })
-                    .ok_or_else(|| {
-                        RpcError::Failed(
-                            "Wait for a completed response before starting a side chat".into(),
-                        )
-                    })?;
+                let boundary = if let Some(target_id) = p
+                    .up_to_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let idx = entries
+                        .iter()
+                        .position(|entry| entry.id == target_id)
+                        .ok_or_else(|| RpcError::Failed("Message no longer exists".into()))?;
+                    if entries[idx].status == Some(zeron_doc::MessageStatus::Streaming) {
+                        return Err(RpcError::Failed(
+                            "Wait for this response to finish before forking from here".into(),
+                        ));
+                    }
+                    idx
+                } else {
+                    entries
+                        .iter()
+                        .rposition(|entry| {
+                            entry.role == zeron_doc::MessageRole::Assistant
+                                && entry.status == Some(zeron_doc::MessageStatus::Complete)
+                        })
+                        .ok_or_else(|| {
+                            RpcError::Failed(if p.standalone {
+                                "Wait for a completed response before forking this chat".into()
+                            } else {
+                                "Wait for a completed response before starting a side chat".into()
+                            })
+                        })?
+                };
                 let mut chat = source.clone();
                 chat.id = p.chat_id;
-                chat.parent_chat_id = Some(parent_chat_id);
-                chat.title = None;
+                chat.parent_chat_id = parent_chat_id;
+                chat.title = if p.standalone {
+                    source
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(|t| format!("Fork of {t}"))
+                } else {
+                    None
+                };
                 chat.archived = false;
                 chat.created_at = chrono::Utc::now();
                 chat.last_message_at = None;
@@ -3745,6 +3783,7 @@ impl RpcService for EngineRpc {
                 chat.last_seen_at = None;
                 chat.harness_session_id = None;
                 chat.harness_session_cwd = None;
+                chat.harness_session_harness = None;
                 chat.room_gen = Some(2);
                 let target = self.doc_host.open(&chat.id).map_err(failed)?;
                 let existing = target

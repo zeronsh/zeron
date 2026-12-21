@@ -582,6 +582,7 @@ return {
 	["ds.activity.review.timed-out_hint"] = "The agent's reviewer didn't decide in time, so this didn't run.",
 	["ds.activity.review.risk"] = "Risk: {risk}",
 	["ds.transcript.copy_message"] = "Copy message",
+	["ds.transcript.fork_from_here"] = "Fork from here",
 	["ds.transcript.switched"] = "Switched from {from} to {to}",
 	["ds.transcript.message_from"] = "Message from",
 	["ds.transcript.not_delivered"] = "Not delivered — send again",

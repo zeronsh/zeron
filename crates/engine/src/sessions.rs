@@ -4370,10 +4370,16 @@ impl Inner {
             .and_then(|ws| ws.chat(chat_id).ok().flatten())
             .is_some_and(|chat| chat.parent_chat_id.is_some());
         let switched = doc.provider_switched();
-        if native_command(prompt, harness_id) || !(side_chat || switched) {
+        let mut entries = doc.read_entries().unwrap_or_default();
+        let forked = entries.iter().any(|entry| {
+            entry
+                .parts
+                .iter()
+                .any(|part| matches!(part, zeron_doc::MessagePart::Fork { .. }))
+        });
+        if native_command(prompt, harness_id) || !(side_chat || switched || forked) {
             return None;
         }
-        let mut entries = doc.read_entries().unwrap_or_default();
         let watermark = match provider {
             ProviderSession::Continued(session) if switched => doc
                 .provider_session(harness_id.as_str())
@@ -4412,8 +4418,10 @@ impl Inner {
             "While you were away, this conversation continued with a different AI provider. The messages you missed are below; answer the final request as the continuation of the whole conversation. Tool calls listed below ran on the other provider — do not assume their state is still live."
         } else if switched {
             "This conversation was started with a different AI provider and you are now taking over. The earlier messages are below as context; answer the final request as the continuation of that conversation. Tool calls listed below ran on the previous provider — do not assume their state is still live."
-        } else {
+        } else if side_chat {
             "Continue this side conversation using the following prior conversation as context."
+        } else {
+            "Continue this forked conversation using the following prior conversation as context."
         };
         format_history_prompt(&entries[..end], prompt, intro)
     }

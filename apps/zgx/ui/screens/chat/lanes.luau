@@ -340,6 +340,20 @@ function M.fork(session: string?)
 	start_fork(id, session)
 end
 
+function M.fork_session(session: string?, up_to: string?)
+	if not session then
+		ds.toast.show { title = locale.s("chat.lanes.need_conversation"), tone = "warning" }
+		return
+	end
+	local id = M.new_id()
+	sessions.fork(session, nil, id, { standalone = true, up_to = up_to }):after(function()
+		route.open_session(id)
+	end, function(err: any)
+		local why = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
+		ds.toast.show { title = locale.s("chat.lane_tab.couldnt_fork"), body = if why ~= "" then why else nil, tone = "danger" }
+	end)
+end
+
 function M.retry_fork(id: string)
 	local f = M.forks:peek()[id]
 	if f then
