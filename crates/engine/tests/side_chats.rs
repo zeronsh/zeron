@@ -1119,3 +1119,184 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
     );
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn standalone_fork_preserves_settings_supports_message_boundary_and_replays_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(Capture(requests.clone())));
+    let core = EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
+    core.workspace
+        .create_chat(
+            "main",
+            None,
+            Some(&core.device_id),
+            None,
+            Some("/tmp/repo".into()),
+        )
+        .unwrap();
+    core.workspace.rename_chat("main", "Original session").unwrap();
+    core.workspace.set_chat_branch("main", "feature/keep-me").unwrap();
+    core.workspace
+        .set_chat_config(
+            "main",
+            &zeron_proto::ChatConfig {
+                harness: HarnessId::Mock,
+                model: Some("mock-model".into()),
+                reasoning: Some(ReasoningLevel::High),
+                unrecognized_reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                unrecognized_sandbox: None,
+                access: zeron_proto::AccessMode::FullAccess,
+                plan: true,
+            },
+        )
+        .unwrap();
+    core.workspace.set_chat_harness_session(
+        "main",
+        "parent-provider-session",
+        "/tmp/repo",
+        Some(HarnessId::Mock),
+    );
+    let source = core.doc_host.open("main").unwrap();
+    for entry in [
+        message("u1", MessageRole::User, "Remember MANGO", MessageStatus::Complete),
+        message("a1", MessageRole::Assistant, "I remember MANGO", MessageStatus::Complete),
+        message("u2", MessageRole::User, "Now forget it", MessageStatus::Complete),
+        message("a2", MessageRole::Assistant, "still streaming", MessageStatus::Streaming),
+    ] {
+        source.doc().push_message(&entry).unwrap();
+    }
+    let client = zeron_rpc::memory_client(core.rpc_service());
+
+    let missing = client
+        .call(
+            methods::FORK_SIDE_CHAT,
+            serde_json::json!({
+                "chatId": "fork-missing",
+                "sourceChatId": "main",
+                "standalone": true,
+                "upToMessageId": "nope",
+            }),
+        )
+        .await;
+    assert!(missing.is_err());
+
+    let streaming = client
+        .call(
+            methods::FORK_SIDE_CHAT,
+            serde_json::json!({
+                "chatId": "fork-streaming",
+                "sourceChatId": "main",
+                "standalone": true,
+                "upToMessageId": "a2",
+            }),
+        )
+        .await;
+    assert!(streaming.is_err());
+
+    let fork_params = serde_json::json!({
+        "chatId": "fork-a1",
+        "sourceChatId": "main",
+        "standalone": true,
+        "upToMessageId": "a1",
+    });
+    let fork = client
+        .call_as::<zeron_proto::Chat>(methods::FORK_SIDE_CHAT, fork_params.clone())
+        .await
+        .unwrap();
+    assert_eq!(fork.parent_chat_id, None);
+    assert_eq!(fork.title.as_deref(), Some("Fork of Original session"));
+    assert_eq!(fork.cwd.as_deref(), Some("/tmp/repo"));
+    assert_eq!(fork.branch.as_deref(), Some("feature/keep-me"));
+    assert_eq!(fork.harness_session_id, None);
+    assert_eq!(fork.harness_session_cwd, None);
+    assert_eq!(fork.harness_session_harness, None);
+    assert_eq!(
+        fork.config.as_ref().and_then(|c| c.model.as_deref()),
+        Some("mock-model")
+    );
+    assert_eq!(
+        fork.config.as_ref().and_then(|c| c.reasoning),
+        Some(ReasoningLevel::High)
+    );
+    assert_eq!(fork.config.as_ref().map(|c| c.plan), Some(true));
+    assert_eq!(
+        client
+            .call_as::<zeron_proto::Chat>(methods::FORK_SIDE_CHAT, fork_params)
+            .await
+            .unwrap()
+            .id,
+        "fork-a1"
+    );
+
+    let copied = core.doc_host.open("fork-a1").unwrap().doc().read_entries().unwrap();
+    assert_eq!(copied.len(), 3);
+    assert_eq!(copied[0].id, "u1");
+    assert_eq!(copied[1].id, "a1");
+    assert!(matches!(
+        copied[2].parts.as_slice(),
+        [MessagePart::Fork { source_chat_id, .. }] if source_chat_id == "main"
+    ));
+
+    let user_fork = client
+        .call_as::<zeron_proto::Chat>(
+            methods::FORK_SIDE_CHAT,
+            serde_json::json!({
+                "chatId": "fork-u1",
+                "sourceChatId": "main",
+                "standalone": true,
+                "upToMessageId": "u1",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_fork.parent_chat_id, None);
+    let user_copied = core.doc_host.open("fork-u1").unwrap().doc().read_entries().unwrap();
+    assert_eq!(user_copied.len(), 2);
+    assert_eq!(user_copied[0].id, "u1");
+
+    core.sessions
+        .dispatch(
+            "fork-a1",
+            HarnessId::Mock,
+            RunRequest {
+                mcp: None,
+                prompt: "What fruit did I mention?".into(),
+                harness: Some(HarnessId::Mock),
+                model: Some("mock-model".into()),
+                reasoning: Some(ReasoningLevel::High),
+                model_options: Default::default(),
+                cwd: "/tmp/repo".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                auto_approve: true,
+                access: zeron_proto::AccessMode::FullAccess,
+                plan: true,
+                code_mode: false,
+                zeron_mcp_only: false,
+                resume: None,
+                attachments: vec![],
+                worktree: None,
+                env: Default::default(),
+                extra_mcp: Vec::new(),
+                system_instructions: None,
+                disable_native_subagents: false,
+            },
+            Some("fork-u2".into()),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while requests.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let prompt = requests.lock().unwrap()[0].prompt.clone();
+    assert!(prompt.contains("Remember MANGO"), "prompt was: {prompt}");
+    assert!(!prompt.contains("Now forget it"), "prompt was: {prompt}");
+    core.shutdown().await;
+}

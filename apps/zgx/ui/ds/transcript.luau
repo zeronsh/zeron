@@ -55,6 +55,7 @@ export type Props = {
 	on_attach: ((q: Quote.Quote) -> ())?,
 	on_retry: ((id: string) -> ())?,
 	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
+	on_fork: ((id: string) -> ())?,
 	on_jump: (() -> ())?,
 	on_jump_width: ((w: number?) -> ())?,
 	beside: (() -> number?)?,
@@ -156,7 +157,7 @@ local LANE_TOP = 8
 
 local COPIED = ui.state("transcript_copied", {} :: { [string]: boolean })
 
-local function strip(m: Message, row: State<Message>, hovered: () -> boolean): Node
+local function strip(m: Message, row: State<Message>, hovered: () -> boolean, on_fork: ((id: string) -> ())?): Node
 	local mine = m.role == "user"
 	local function set_copied(on: boolean)
 		local all = table.clone(COPIED:peek())
@@ -191,7 +192,7 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 		selectable = false,
 		ui.presence(function(): string?
 			local now = row:get()
-			return if hovered() and (now.at or now.copy) and not now.streaming then "shown" else nil
+			return if hovered() and (now.at or now.copy or on_fork) and not now.streaming then "shown" else nil
 		end, function(): Node
 			return ui.row {
 				class = "message-actions",
@@ -233,6 +234,28 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 						},
 					}
 				),
+				if on_fork
+					then ui.button {
+						label = locale.t("ds.transcript.fork_from_here"),
+						tooltip = locale.s("ds.transcript.fork_from_here"),
+						w = 24,
+						h = 24,
+						p = 0,
+						items = "center",
+						justify = "center",
+						rounded = "$radius.md",
+						bg = "#00000000",
+						color = "$text.secondary",
+						hover = { bg = "$zeron.secondary.bg" },
+						active = { bg = "$zeron.secondary.hover" },
+						focus = control.ring,
+						cursor = "pointer",
+						on_click = function()
+							on_fork(row:peek().id)
+						end,
+						Icon { name = "git-branch", size = 14 },
+					}
+					else nil,
 				ui.row { hook = "chat.message.actions", gap = "$space.2", items = "center" },
 			}
 		end, { enter = { opacity = { 0, 1 }, duration = 150 } }),
@@ -560,6 +583,7 @@ end
 -- (`at_end`: whether the list rests at its end, the end then what it holds.)
 type View = {
 	turn_state: ((m: Message, sending: boolean) -> TurnLine?)?,
+	on_fork: ((id: string) -> ())?,
 	view: Ref,
 	offset: State<number>,
 	at_end: State<boolean>?,
@@ -1189,7 +1213,7 @@ local function reply(
 					},
 				}
 			end, { exit = { opacity = 0, duration = 160 } }),
-			strip(m, row, hovered),
+			strip(m, row, hovered, if view then view.on_fork else nil),
 		},
 	}
 end
@@ -2237,10 +2261,10 @@ local function Transcript(props: Props): Node
 							pictures = props.sent_pictures,
 							find = if find_for then find_for(`{m.id}:u`) else nil,
 						},
-						strip(m, state, hovered),
+						strip(m, state, hovered, props.on_fork),
 						waiting_line(state, props.on_retry, props.turn_state),
 					}
-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
+					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, on_fork = props.on_fork, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, chat_of = props.chat_of, open_chat = props.open_sender, find = find_for }),
 			},
 		}
 	end

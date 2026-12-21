@@ -1130,6 +1130,16 @@ local function menu_of(wanted: { string }): { any }?
 			icon = "copy",
 			submenu = copies_menu(one),
 		},
+		one ~= nil and {
+			label = locale.s("shell.sidebar.menu.fork"),
+			icon = "git-branch",
+			on_select = function()
+				local lanes: any = boundary.load("@app/screens/chat/lanes")
+				if lanes and lanes.fork_session then
+					lanes.fork_session(ids[1])
+				end
+			end,
+		},
 		not side and not activity.on:peek() and {
 			label = locale.s("shell.sidebar.menu.move_to"),
 			icon = "folder-with-files",

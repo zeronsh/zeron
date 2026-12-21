@@ -99,8 +99,14 @@ function M.create(req: { [string]: any }): any
 	return ui.call("sessions.create", req)
 end
 
-function M.fork(source: string, parent: string?, id: string?): any
-	return ui.call("sessions.fork", { source = source, parent = parent, id = id })
+function M.fork(source: string, parent: string?, id: string?, opts: { up_to: string?, standalone: boolean? }?): any
+	return ui.call("sessions.fork", {
+		source = source,
+		parent = parent,
+		id = id,
+		up_to = if opts then opts.up_to else nil,
+		standalone = if opts and opts.standalone then true else nil,
+	})
 end
 
 function M.children(id: string?): { Child }
