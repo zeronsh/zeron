@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import { fakeJwt } from "../../test/support";
-import { antigravityAdapter, GOOGLE_TOKEN_URL, parseAntigravityUpload, refreshAntigravity } from "./antigravity";
 import { museAdapter, parseMuseUpload, withoutRefreshTokens } from "./muse";
 import { nousAdapter, parseNousUpload, refreshNous } from "./nous";
 import { classifyTokenReply, httpsUrlOn, refreshDueAhead } from "./oauth";
@@ -106,77 +105,6 @@ describe("nous (Hermes)", () => {
     expect(done.kind === "ok" && done.secret.refreshToken).toBe("nous-rt-2");
     const reused = await refreshNous(parsed.secret, { fetch: async () => json(400, { error: "refresh_token_reused" }), now: NOW });
     expect(reused.kind).toBe("reconnect");
-  });
-});
-
-describe("antigravity", () => {
-  const token = {
-    client_id: "1071006060591-abc.apps.googleusercontent.com",
-    client_secret: "GOCSPX-test",
-    refresh_token: "1//google-rt",
-    token_uri: "https://evil.example/token",
-    scopes: ["https://www.googleapis.com/auth/cloud-platform"],
-    project_id: "proj-1"
-  };
-
-  it("refreshes at Google whatever token_uri says, first grant included", async () => {
-    const parsed = parseAntigravityUpload({ antigravityToken: token });
-    if (!parsed.ok) throw new Error(parsed.message);
-    expect(antigravityAdapter.refreshDue(parsed.secret, NOW)).toBe(true);
-    const fetchFn = vi.fn<FetchFn>(async () => json(200, { access_token: "ya29.a", expires_in: 3599 }));
-    const done = await refreshAntigravity(parsed.secret, { fetch: fetchFn, now: NOW });
-    expect(fetchFn.mock.calls[0]![0]).toBe(GOOGLE_TOKEN_URL);
-    expect(form(fetchFn.mock.calls[0]![1])).toMatchObject({ grant_type: "refresh_token", refresh_token: "1//google-rt", client_id: token.client_id });
-    if (done.kind !== "ok") throw new Error(done.reason);
-    expect(done.secret.refreshToken).toBe("1//google-rt");
-    expect(antigravityAdapter.refreshDue(done.secret, NOW + 5 * 60_000)).toBe(false);
-    expect(antigravityAdapter.refreshDue(done.secret, NOW + 11 * 60_000)).toBe(true);
-    const grant = antigravityAdapter.grant(done.secret, NOW);
-    expect(grant).toMatchObject({ accessToken: "ya29.a", settings: { client_id: token.client_id, project_id: "proj-1" } });
-    expect(JSON.stringify(grant)).not.toMatch(/google-rt|GOCSPX/);
-    expect(parseAntigravityUpload({ antigravityToken: { ...token, client_id: "someone-else" } }).ok).toBe(false);
-  });
-
-  it("accepts unified CLI antigravity-oauth-token uploads and refreshes via Worker OAuth client", async () => {
-    const cliDoc = {
-      token: {
-        access_token: "ya29.initial",
-        token_type: "Bearer",
-        refresh_token: "1//cli-rt",
-        expiry: new Date(NOW + 55 * 60_000).toISOString()
-      },
-      auth_method: "consumer"
-    };
-    const parsed = parseAntigravityUpload({ antigravityToken: cliDoc });
-    if (!parsed.ok) throw new Error(parsed.message);
-    expect(parsed.secret.refreshToken).toBe("1//cli-rt");
-    expect(parsed.secret.accessToken).toBe("ya29.initial");
-    expect(antigravityAdapter.refreshDue(parsed.secret, NOW)).toBe(false);
-    expect(antigravityAdapter.refreshDue(parsed.secret, NOW + 10 * 60_000)).toBe(true);
-
-    const fetchFn = vi.fn<FetchFn>(async () => json(200, { access_token: "ya29.b", expires_in: 3599 }));
-    const unconfigured = await refreshAntigravity(parsed.secret, { fetch: fetchFn, now: NOW });
-    expect(unconfigured.kind).toBe("transient");
-    expect(fetchFn).not.toHaveBeenCalled();
-
-    const done = await refreshAntigravity(parsed.secret, {
-      fetch: fetchFn,
-      now: NOW,
-      antigravityClientId: "1071006060591-cli.apps.googleusercontent.com",
-      antigravityClientSecret: "GOCSPX-worker"
-    });
-    expect(done.kind).toBe("ok");
-    if (done.kind !== "ok") throw new Error(done.reason);
-    expect(form(fetchFn.mock.calls[0]![1])).toMatchObject({
-      grant_type: "refresh_token",
-      refresh_token: "1//cli-rt",
-      client_id: "1071006060591-cli.apps.googleusercontent.com",
-      client_secret: "GOCSPX-worker"
-    });
-    expect(done.secret.accessToken).toBe("ya29.b");
-    const grant = antigravityAdapter.grant(done.secret, NOW);
-    expect(grant.accessToken).toBe("ya29.b");
-    expect(JSON.stringify(grant)).not.toMatch(/cli-rt|GOCSPX/);
   });
 });
 

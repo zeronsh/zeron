@@ -26,6 +26,15 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const UNAVAILABLE: &str =
     "Cloud needs a signed-in Zeron account with sync on. Sign in from Settings → Account.";
 
+fn require_supported_credential(provider: VaultProvider) -> Result<(), EngineError> {
+    if provider == VaultProvider::Antigravity {
+        return Err(EngineError::Other(
+            "Antigravity on Cloud requires a Gemini API key.".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn http() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
@@ -695,6 +704,7 @@ impl CloudClient {
         authorized_devices: Vec<String>,
         profile: Option<VaultAccountProfile>,
     ) -> Result<VaultStatus, EngineError> {
+        require_supported_credential(provider)?;
         let mut body = serde_json::json!({
             "material": material,
             "authorizedDevices": authorized_devices,
@@ -737,6 +747,7 @@ impl CloudClient {
         provider: VaultProvider,
         slot: Option<&str>,
     ) -> Result<Vec<VaultAccount>, EngineError> {
+        require_supported_credential(provider)?;
         self.target()?
             .call::<AccountList>(
                 reqwest::Method::POST,
@@ -793,6 +804,7 @@ impl CloudClient {
         provider: VaultProvider,
         slot: &str,
     ) -> Result<serde_json::Value, EngineError> {
+        require_supported_credential(provider)?;
         #[derive(Deserialize)]
         struct Usage {
             body: serde_json::Value,
@@ -825,6 +837,7 @@ impl CloudClient {
         provider: VaultProvider,
         authorized_devices: Vec<String>,
     ) -> Result<VaultStatus, EngineError> {
+        require_supported_credential(provider)?;
         self.target()?
             .call::<VaultStatus>(
                 reqwest::Method::PATCH,

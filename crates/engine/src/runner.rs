@@ -672,27 +672,6 @@ impl RunnerIdentity {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn generate_for_test(
-        org_id: &str,
-        user_id: &str,
-        device_id: &str,
-        edge_url: &str,
-    ) -> Self {
-        let rng = ring::rand::SystemRandom::new();
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        Self::from_parts(
-            RunnerConfig {
-                org_id: org_id.into(),
-                user_id: user_id.into(),
-                device_id: device_id.into(),
-                edge_url: edge_url.into(),
-            },
-            pkcs8.as_ref(),
-        )
-        .unwrap()
-    }
-
     pub fn config(&self) -> &RunnerConfig {
         &self.config
     }

@@ -8,6 +8,8 @@ export type Account = {
 	plan: string,
 	session: number,
 	week: number,
+	usage_error: string?,
+	usage_missing: boolean?,
 	active: boolean,
 	session_resets: number?,
 	week_resets: number?,
@@ -42,6 +44,7 @@ export type Agent = {
 	login_for: string?,
 	can_add: boolean?,
 	cloud_note: string?,
+	account_warning: string?,
 }
 export type Now = { state: string, list: { Agent }, target: string?}
 
