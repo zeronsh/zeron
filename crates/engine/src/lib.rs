@@ -10,6 +10,7 @@ use zeron_sync::DocsStore;
 
 pub mod acp_registry;
 pub mod agent_accounts;
+pub mod ask;
 
 pub fn build_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -49,6 +50,7 @@ pub mod diff_sync;
 pub mod doc_host;
 mod fs_watch;
 mod git_tree;
+pub mod goal;
 pub mod harness_updates;
 pub(crate) mod home_index;
 mod http_error;
@@ -332,6 +334,11 @@ impl EngineCore {
             sessions.set_cli_shim_ready(false);
         }
         sessions.set_doc_host(doc_host.clone());
+        doc_host.set_ask_backend(Arc::new(ask::AskService::new(
+            sessions.clone(),
+            workspace.clone(),
+            doc_host.clone(),
+        )));
         if !holds_work {
             match sessions.recover_stale() {
                 Ok(0) => {}
@@ -340,6 +347,7 @@ impl EngineCore {
             }
             doc_host.boot_recovery_finished();
         }
+        doc_host.set_goal_index(profile.store_root().join("goals.json"));
         doc_host.spawn_transcript_salvage(profile.store_root().join("journals"));
         let repos = Repos::new(data_dir, &device_id);
         sessions.set_scratch_root(repos.scratch_root());

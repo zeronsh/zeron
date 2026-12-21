@@ -2752,21 +2752,53 @@ fn doc_messages_stream(
     doc_messages_stream_from(rx, doc, options, None)
 }
 
+// Comparing the shared document string avoids decoding and serializing the
+// verdict history for every token in a streaming answer.
+#[derive(Default)]
+struct SentGoal(Option<loro::LoroStringValue>);
+
+impl SentGoal {
+    fn update(
+        &mut self,
+        doc: &zeron_doc::SessionDoc,
+        reset: bool,
+    ) -> (Option<zeron_proto::Goal>, bool) {
+        let current = doc.goal_json();
+        if !reset && current == self.0 {
+            return (None, false);
+        }
+        let cleared = current.is_none() && self.0.is_some();
+        self.0 = current;
+        (
+            self.0.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+            cleared,
+        )
+    }
+}
+
 fn doc_messages_stream_from(
     rx: watch::Receiver<crate::doc_host::TranscriptSnapshot>,
     doc: std::sync::Arc<zeron_doc::SessionDoc>,
     options: zeron_doc::DiffOptions,
-    start: Option<(crate::doc_host::TranscriptSnapshot, zeron_doc::TranscriptBaseline)>,
+    start: Option<(
+        crate::doc_host::TranscriptSnapshot,
+        zeron_doc::TranscriptBaseline,
+        SentGoal,
+    )>,
 ) -> BoxStream<'static, serde_json::Value> {
     use zeron_doc::transcript_delta::{TranscriptFrame, diff_transcript_with};
-    let (prev, baseline) = match start {
-        Some((snapshot, baseline)) => (Some(snapshot), baseline),
-        None => (None, zeron_doc::TranscriptBaseline::default()),
+    let (prev, baseline, sent_goal) = match start {
+        Some((snapshot, baseline, goal)) => (Some(snapshot), baseline, goal),
+        None => (
+            None,
+            zeron_doc::TranscriptBaseline::default(),
+            SentGoal::default(),
+        ),
     };
     let usage = prev.as_ref().map(|_| doc.context_usage());
     futures::stream::unfold(
-        (rx, prev, doc, usage.flatten(), baseline),
-        move |(mut rx, mut prev, doc, mut previous_usage, mut opening_baseline)| async move {
+        (rx, prev, doc, usage.flatten(), baseline, sent_goal),
+        move |(mut rx, mut prev, doc, mut previous_usage, mut opening_baseline, mut sent_goal)| async move {
             loop {
                 if prev.is_some() {
                     rx.changed().await.ok()?;
@@ -2801,7 +2833,8 @@ fn doc_messages_stream_from(
                 };
                 prev = Some(current);
                 let usage = doc.context_usage();
-                if frame.is_empty_delta() && usage == previous_usage && replay_baseline.is_none() {
+                let (goal, goal_cleared) = sent_goal.update(&doc, matches!(frame, TranscriptFrame::Reset { .. }));
+                if frame.is_empty_delta() && usage == previous_usage && replay_baseline.is_none() && goal.is_none() && !goal_cleared {
                     continue;
                 }
                 previous_usage = usage;
@@ -2809,9 +2842,11 @@ fn doc_messages_stream_from(
                     frame,
                     context_usage: usage,
                     replay_baseline,
+                    goal,
+                    goal_cleared,
                 })
                 .ok()?;
-                return Some((value, (rx, prev, doc, previous_usage, opening_baseline)));
+                return Some((value, (rx, prev, doc, previous_usage, opening_baseline, sent_goal)));
             }
         },
     )
@@ -2832,8 +2867,8 @@ async fn windowed_doc_messages_stream(
     .map_err(|e| RpcError::Failed(e.to_string()))?
     .map_err(|e| RpcError::Failed(e.to_string()))?;
     Ok(futures::stream::unfold(
-        (rx, doc, window, None, None, None),
-        |(mut rx, doc, window, mut prev, mut prev_info, mut prev_usage)| async move {
+        (rx, doc, window, None, None, None, SentGoal::default()),
+        |(mut rx, doc, window, mut prev, mut prev_info, mut prev_usage, mut sent_goal)| async move {
             loop {
                 let prev_slice: Option<&Vec<std::sync::Arc<zeron_doc::SessionMessageEntry>>> =
                     prev.as_ref();
@@ -2847,7 +2882,11 @@ async fn windowed_doc_messages_stream(
                     Some(prev) => diff_transcript(prev, slice),
                 };
                 let usage = doc.context_usage();
+                let (goal, goal_cleared) =
+                    sent_goal.update(&doc, matches!(frame, TranscriptFrame::Reset { .. }));
                 let unchanged = frame.is_empty_delta()
+                    && goal.is_none()
+                    && !goal_cleared
                     && prev_info.as_ref() == Some(&info)
                     && prev_usage == Some(usage);
                 prev = Some(slice.to_vec());
@@ -2858,12 +2897,17 @@ async fn windowed_doc_messages_stream(
                     frame,
                     context_usage: usage,
                     replay_baseline: None,
+                    goal,
+                    goal_cleared,
                 })
                 .ok()?;
                 value["window"] = serde_json::to_value(&info).ok()?;
                 prev_info = Some(info);
                 prev_usage = Some(usage);
-                return Some((value, (rx, doc, window, prev, prev_info, prev_usage)));
+                return Some((
+                    value,
+                    (rx, doc, window, prev, prev_info, prev_usage, sent_goal),
+                ));
             }
         },
     )
@@ -2892,6 +2936,8 @@ async fn since_doc_messages_stream(
         let mut preview = serde_json::to_value(zeron_doc::TranscriptUpdate {
             frame: zeron_doc::TranscriptFrame::reset(&changed),
             context_usage: handle.doc().context_usage(),
+            goal: handle.doc().goal(),
+            goal_cleared: false,
             replay_baseline: Some(zeron_doc::TranscriptBaseline::capture(&changed)),
         })
         .map_err(|e| crate::EngineError::Other(e.to_string()))?;
@@ -2940,9 +2986,13 @@ fn since_stream(
             }
             _ => baseline.clone(),
         };
+        let mut sent_goal = SentGoal::default();
+        let (goal, _) = sent_goal.update(handle.doc(), true);
         let mut first = serde_json::to_value(zeron_doc::TranscriptUpdate {
             frame,
             context_usage: handle.doc().context_usage(),
+            goal,
+            goal_cleared: false,
             replay_baseline: Some(sent),
         })
         .map_err(|e| crate::EngineError::Other(e.to_string()))?;
@@ -2950,7 +3000,7 @@ fn since_stream(
         first["orderSum"] = serde_json::json!(zeron_doc::order_sum(
             current.entries.iter().map(|e| e.id.as_str())
         ));
-        (rx, handle.doc_arc(), first, (current, baseline))
+        (rx, handle.doc_arc(), first, (current, baseline, sent_goal))
     };
     Ok(futures::stream::once(async move { first })
         .chain(doc_messages_stream_from(rx, doc, options, Some(start)))
@@ -2968,6 +3018,8 @@ async fn opening_doc_messages_stream(
         let mut preview = serde_json::to_value(zeron_doc::TranscriptUpdate {
             frame: zeron_doc::TranscriptFrame::reset(&entries),
             context_usage: handle.doc().context_usage(),
+            goal: handle.doc().goal(),
+            goal_cleared: false,
             replay_baseline: Some(zeron_doc::TranscriptBaseline::capture(&entries)),
         })
         .map_err(|e| crate::EngineError::Other(e.to_string()))?;
@@ -3789,6 +3841,7 @@ impl RpcService for EngineRpc {
                     target
                         .doc()
                         .push_message(&zeron_doc::SessionMessageEntry {
+                            origin: None,
                             duration_ms: None,
                             id: marker_id.clone(),
                             role: zeron_doc::MessageRole::System,
@@ -6620,6 +6673,7 @@ mod tests {
         handle
             .doc()
             .push_message(&zeron_doc::SessionMessageEntry {
+                origin: None,
                 id: "turn".into(),
                 role: zeron_doc::MessageRole::Assistant,
                 parts: (0..500)
@@ -7126,6 +7180,21 @@ mod context_usage_tests {
     use futures::StreamExt;
     use std::sync::Arc;
 
+    #[test]
+    fn goals_are_sent_once_per_change_and_restated_on_reset() {
+        let doc = zeron_doc::SessionDoc::init("goal-stream").unwrap();
+        let mut sent = SentGoal::default();
+        assert_eq!(sent.update(&doc, true), (None, false));
+        let goal = zeron_proto::Goal::new("g", "Build", &Default::default(), 1).unwrap();
+        doc.set_goal(&goal).unwrap();
+        assert_eq!(sent.update(&doc, false), (Some(goal.clone()), false));
+        assert_eq!(sent.update(&doc, false), (None, false));
+        assert_eq!(sent.update(&doc, true), (Some(goal), false));
+        doc.clear_goal().unwrap();
+        assert_eq!(sent.update(&doc, false), (None, true));
+        assert_eq!(sent.update(&doc, false), (None, false));
+    }
+
     #[tokio::test]
     async fn replay_cutoff_travels_with_coalesced_backfill_and_live_content() {
         use crate::doc_host::{DocHost, DocHostConfig};
@@ -7152,6 +7221,7 @@ mod context_usage_tests {
         let append = |id: &str| {
             source
                 .push_message(&zeron_doc::SessionMessageEntry {
+                    origin: None,
                     id: id.into(),
                     role: zeron_doc::MessageRole::Assistant,
                     parts: vec![zeron_doc::MessagePart::Text {
@@ -7271,6 +7341,7 @@ mod context_usage_tests {
         sink.apply_checkpoint(&source.export_snapshot().unwrap(), 0)
             .unwrap();
         let entry = |id: &str| zeron_doc::SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: zeron_doc::MessageRole::Assistant,
             parts: vec![zeron_doc::MessagePart::Text {
@@ -7614,6 +7685,7 @@ mod cold_open_tests {
         let id = format!("e{i:06}");
         if i.is_multiple_of(2) {
             return SessionMessageEntry {
+                origin: None,
                 id: id.clone(),
                 role: MessageRole::User,
                 parts: vec![MessagePart::Text { id: format!("{id}-t"), text: words.text(300) }],
@@ -7640,6 +7712,7 @@ mod cold_open_tests {
         }
         parts.push(MessagePart::Text { id: format!("{id}-t1"), text: words.text(800) });
         SessionMessageEntry {
+            origin: None,
             id,
             role: MessageRole::Assistant,
             parts,

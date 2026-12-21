@@ -137,6 +137,17 @@ fn catalog() -> Vec<ToolDef> {
             input_schema: json!({ "type": "object", "properties": {} }),
         },
         ToolDef {
+            name: "set_goal",
+            description: "Start a goal for the requested work in your own chat if it has no goal. The host waits for the current turn and independently verifies each round. A queued request may be refused. Never replace, clear or restart a goal.",
+            input_schema: json!({
+                "type": "object", "additionalProperties": false, "required": ["objective"],
+                "properties": {
+                    "objective": { "type": "string", "minLength": 1, "maxLength": zeron_proto::GOAL_OBJECTIVE_MAX_CHARS },
+                    "max_rounds": { "type": "integer", "minimum": 1, "maximum": zeron_proto::GOAL_DEFAULT_MAX_ROUNDS }
+                }
+            }),
+        },
+        ToolDef {
             name: "list_devices",
             description: "Devices in this workspace (the local engine's device is flagged). Chats and projects are hosted on a device. `online`: seen in the last 70 s (always true for this one); run_command reaches any online device.",
             input_schema: json!({ "type": "object", "properties": {} }),
@@ -855,6 +866,13 @@ struct WaitArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetGoalArgs {
+    objective: String,
+    max_rounds: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct ActArgs {
     chat: String,
     #[serde(default)]
@@ -1125,7 +1143,7 @@ impl Tools {
         tools
             .into_iter()
             .filter(|tool| match tool.name {
-                SHOW_VISUAL | SHOW_IMAGE => in_chat,
+                SHOW_VISUAL | SHOW_IMAGE | "set_goal" => in_chat,
                 WAIT_ON_BACKGROUND => waits,
                 mcp_servers::MCP_TOOLS | mcp_servers::MCP_CALL => has_pool,
                 _ => true,
@@ -1213,6 +1231,7 @@ impl Tools {
             ZERON_DISCOVER => return Box::pin(self.zeron_discover(args)).await,
             ZERON_CALL => return Box::pin(self.zeron_call(args)).await,
             "whoami" => self.whoami().await,
+            "set_goal" => self.set_goal(parse(args)?).await,
             "list_devices" => self.list_devices().await,
             DEVICE_STATS => self.device_stats(parse(args)?).await,
             "list_projects" => self.list_projects(parse(args)?).await,
@@ -2250,6 +2269,42 @@ impl Tools {
         }))
     }
 
+    async fn set_goal(&self, args: SetGoalArgs) -> anyhow::Result<Value> {
+        use zeron_proto::{Goal, GoalCommand, GoalLimits, agent_goal_permission};
+
+        let id = self
+            .zeron
+            .origin()
+            .chat_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .context("set_goal requires a chat")?;
+        let limits = GoalLimits {
+            max_rounds: args.max_rounds,
+            ..Default::default()
+        };
+        Goal::new("", &args.objective, &limits, 0)?;
+        let command = GoalCommand::Set {
+            objective: args.objective,
+            limits,
+            verifier: None,
+            replace: false,
+        };
+        // Only the host can atomically decide whether the goal slot is free.
+        agent_goal_permission(&command, None, id, id).map_err(anyhow::Error::msg)?;
+        let command_id = self
+            .zeron
+            .queue_command(
+                id,
+                &SessionCommandPayload::Goal {
+                    command,
+                    issuer: Some(id.to_owned()),
+                },
+            )
+            .await?;
+        Ok(json!({ "chatId": id, "commandId": command_id, "status": "queued" }))
+    }
+
     async fn interrupt_chat(&self, args: ActArgs) -> anyhow::Result<Value> {
         let chat = self.zeron.resolve_chat(&args.chat).await?;
         self.ensure_within_reach(&chat, args.peer).await?;
@@ -3011,6 +3066,47 @@ mod tests {
         assert_eq!(read["returned"], 1);
         assert_eq!(read["olderRemaining"], 1);
         assert_eq!(read["messages"][0]["id"], "a1");
+    }
+
+    #[tokio::test]
+    async fn set_goal_only_queues_a_bounded_request_for_the_calling_chat() {
+        let world = Arc::new(World::default());
+        let outside = tools(world.clone(), Origin::default());
+        assert!(!outside.has("set_goal"));
+        assert!(
+            outside
+                .call("set_goal", json!({"objective": "x"}))
+                .await
+                .is_err()
+        );
+        let agent = tools_from(&world, "chat-beta-2");
+        assert!(agent.has("set_goal"));
+        for bad in [
+            json!({"objective": " "}),
+            json!({"objective": "x", "max_rounds": 26}),
+            json!({"objective": "x", "chat": "alpha"}),
+            json!({"objective": "x", "issuer": null}),
+            json!({"objective": "x", "replace": true}),
+            json!({"objective": "x", "verifier": "codex"}),
+        ] {
+            assert!(agent.call("set_goal", bad).await.is_err());
+        }
+        let result = agent
+            .call("set_goal", json!({"objective": "Verify", "max_rounds": 3}))
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "queued");
+        let writes = world.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, methods::QUEUE_COMMAND);
+        assert_eq!(writes[0].1["chatId"], "chat-beta-2");
+        assert_eq!(
+            writes[0].1["command"],
+            json!({
+                "kind":"goal", "issuer":"chat-beta-2",
+                "command":{"action":"set","objective":"Verify","limits":{"maxRounds":3},"replace":false}
+            })
+        );
     }
 
     #[tokio::test]

@@ -23,6 +23,14 @@ Zeron also uses the following editor foundations from the pinned `zeronsh/gpui-c
 
 Zeron's own source code is licensed under the terms in `LICENSE`. Bundled third-party components retain their respective licenses and notices.
 
+## Goal mode
+
+The goal controller builds on [Zeron PR #708](https://github.com/zeronsh/zeron/pull/708)
+by Daniel Katulevskiy and wing-anara. Its original verification prompts drew on
+[ZCode](https://github.com/zai-org/ZCode) (Apache-2.0, zai-org). The prompts in
+`crates/engine/src/goal.rs` have been rewritten for a plan-mode verifier that
+returns a JSON verdict.
+
 ## Symbols
 
 Zeron bundles the SVG icon set and filename/folder associations from

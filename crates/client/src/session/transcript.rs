@@ -281,6 +281,7 @@ fn append_hint(prev: &Entry, next: &SessionMessageEntry) -> Option<AppendHint> {
         || old.device_id != next.device_id
         || old.status != next.status
         || old.duration_ms != next.duration_ms
+        || old.origin != next.origin
         || old.parts.len() != next.parts.len()
     {
         return None;
@@ -324,6 +325,7 @@ mod tests {
 
     fn user(id: &str, text: &str) -> SessionMessageEntry {
         SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text {

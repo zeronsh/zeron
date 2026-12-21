@@ -775,6 +775,16 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     host.action("sessions.places", move |wanted| a.want(places_of_value(&wanted)));
 }
 
+/// Peer capabilities come from the same WatchDevices list as the sidebar.
+pub(crate) fn device_supports(device: &str, capability: &str) -> bool {
+    SESSIONS.with(|s| {
+        let devices = s.devices.borrow();
+        let Some(rows) = devices.as_array() else { return false };
+        let Some(at) = s.devices_at.borrow_mut().find(rows, "id", device) else { return false };
+        rows[at]["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|c| c == capability))
+    })
+}
+
 pub(crate) fn other_devices_online() -> Vec<String> {
     let now = now_seconds();
     SESSIONS.with(|s| {
@@ -1873,6 +1883,21 @@ pub(crate) fn unix_seconds(stamp: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn goal_capability_follows_the_host_device() {
+        use zeron_proto::capabilities::GOAL_MODE_V1;
+        super::SESSIONS.with(|s| {
+            *s.devices.borrow_mut() = serde_json::json!([
+                { "id": "old" }, { "id": "new", "capabilities": [GOAL_MODE_V1] }
+            ]);
+            assert!(super::device_supports("new", GOAL_MODE_V1));
+            assert!(!super::device_supports("old", GOAL_MODE_V1));
+            assert!(!super::device_supports("unknown", GOAL_MODE_V1));
+            s.devices.borrow_mut()[1]["capabilities"] = serde_json::json!([]);
+            assert!(!super::device_supports("new", GOAL_MODE_V1));
+        });
+    }
+
     #[test]
     fn a_delete_counts_what_goes_with_it() {
         let chats = serde_json::json!([
