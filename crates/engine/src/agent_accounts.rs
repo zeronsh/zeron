@@ -5262,11 +5262,6 @@ impl AgentAccounts {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub fn run_keychain_update_helper() -> i32 {
-    keychain::run_update_helper()
-}
-
 #[cfg(any(target_os = "macos", all(unix, test)))]
 async fn run_stdin_helper(
     bin: &Path,
@@ -5340,10 +5335,6 @@ mod keychain {
     #[cfg(test)]
     pub(super) static UPDATE_EXISTING_OVERRIDE: std::sync::Mutex<Option<UpdateExistingHook>> =
         std::sync::Mutex::new(None);
-
-    #[cfg(test)]
-    pub(super) static SECURITY_TEST_LOCK: tokio::sync::Mutex<()> =
-        tokio::sync::Mutex::const_new(());
 
     fn security_bin() -> std::path::PathBuf {
         #[cfg(test)]
@@ -5707,151 +5698,36 @@ mod keychain {
         (None, None, None)
     }
 
-    #[link(name = "Security", kind = "framework")]
-    unsafe extern "C" {
-        static kSecClass: core_foundation::string::CFStringRef;
-        static kSecClassGenericPassword: core_foundation::string::CFStringRef;
-        static kSecAttrService: core_foundation::string::CFStringRef;
-        static kSecAttrAccount: core_foundation::string::CFStringRef;
-        static kSecMatchSearchList: core_foundation::string::CFStringRef;
-        static kSecUseAuthenticationUI: core_foundation::string::CFStringRef;
-        static kSecUseAuthenticationUIFail: core_foundation::string::CFStringRef;
-        static kSecValueData: core_foundation::string::CFStringRef;
-        fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
-        fn SecKeychainOpen(
-            path_name: *const std::ffi::c_char,
-            keychain: *mut core_foundation::base::CFTypeRef,
-        ) -> i32;
-        fn SecItemUpdate(
-            query: core_foundation::dictionary::CFDictionaryRef,
-            attributes_to_update: core_foundation::dictionary::CFDictionaryRef,
-        ) -> i32;
-    }
+    // security -i reads into a 4096-byte line buffer. A split command can
+    // update a default item before the trailing fragment reports an error.
+    // Reserve the NUL terminator and count the final newline in the command.
+    const MAX_UPDATE_LINE: usize = 4095;
 
-    const ERR_SEC_SUCCESS: i32 = 0;
-    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
-    const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
-    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
-
-    #[derive(Serialize, Deserialize)]
-    struct UpdateHelperRequest {
-        service: String,
-        account: String,
-        keychain: String,
-        secret: String,
-    }
-
-    pub(super) fn run_update_helper() -> i32 {
-        use std::io::Read as _;
-
-        let mut raw = Vec::new();
-        if std::io::stdin()
-            .take(256 * 1024 + 1)
-            .read_to_end(&mut raw)
-            .is_err()
-            || raw.len() > 256 * 1024
-        {
-            eprintln!("invalid keychain update request");
-            return 2;
-        }
-        let Ok(req) = serde_json::from_slice::<UpdateHelperRequest>(&raw) else {
-            eprintln!("malformed keychain update request");
-            return 2;
-        };
-        let target = KeychainItemTarget {
-            account: req.account,
-            keychain: req.keychain,
-        };
-        match update_existing_item_sync(&req.service, &target, &req.secret) {
-            WriteExistingResult::Updated => 0,
-            WriteExistingResult::Missing => ITEM_NOT_FOUND,
-            WriteExistingResult::Ambiguous => {
-                eprintln!("ambiguous keychain item");
-                3
-            }
-            WriteExistingResult::Unknown => {
-                eprintln!("keychain did not answer");
-                4
-            }
-            WriteExistingResult::Failed(err) => {
-                eprintln!("{err}");
-                1
-            }
-        }
-    }
-
-    fn update_existing_item_sync(
+    pub(super) fn update_command(
         service: &str,
         target: &KeychainItemTarget,
         json: &str,
-    ) -> WriteExistingResult {
-        use core_foundation::array::CFArray;
-        use core_foundation::base::{CFType, CFTypeRef, TCFType};
-        use core_foundation::data::CFData;
-        use core_foundation::dictionary::CFDictionary;
-        use core_foundation::string::CFString;
-
-        let Ok(c_path) = std::ffi::CString::new(target.keychain.as_str()) else {
-            return WriteExistingResult::Missing;
+    ) -> Result<String, &'static str> {
+        let quoted = |value: &str| {
+            if value.is_empty() || value.contains(['"', '\\', '\n', '\r', '\0']) {
+                return Err("unsupported Keychain account, service or path");
+            }
+            Ok(format!("\"{value}\""))
         };
-        unsafe {
-            let set_status = SecKeychainSetUserInteractionAllowed(0);
-            if set_status != ERR_SEC_SUCCESS {
-                return WriteExistingResult::Failed(format!(
-                    "Keychain noninteractive mode failed (OSStatus {set_status})"
-                ));
-            }
-            let mut kc_ref: CFTypeRef = std::ptr::null();
-            let open_status = SecKeychainOpen(c_path.as_ptr(), &mut kc_ref);
-            if open_status != ERR_SEC_SUCCESS || kc_ref.is_null() {
-                return match open_status {
-                    ERR_SEC_NO_SUCH_KEYCHAIN | ERR_SEC_ITEM_NOT_FOUND => {
-                        WriteExistingResult::Missing
-                    }
-                    _ => WriteExistingResult::Failed(format!(
-                        "Keychain open failed (OSStatus {open_status})"
-                    )),
-                };
-            }
-            let keychain = CFType::wrap_under_create_rule(kc_ref);
-            let search_list = CFArray::from_CFTypes(&[keychain]);
-            let query = CFDictionary::from_CFType_pairs(&[
-                (
-                    CFString::wrap_under_get_rule(kSecClass).as_CFType(),
-                    CFString::wrap_under_get_rule(kSecClassGenericPassword).as_CFType(),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecAttrService).as_CFType(),
-                    CFString::new(service).as_CFType(),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecAttrAccount).as_CFType(),
-                    CFString::new(target.account.as_str()).as_CFType(),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecMatchSearchList).as_CFType(),
-                    search_list.as_CFType(),
-                ),
-                (
-                    CFString::wrap_under_get_rule(kSecUseAuthenticationUI).as_CFType(),
-                    CFString::wrap_under_get_rule(kSecUseAuthenticationUIFail).as_CFType(),
-                ),
-            ]);
-            let update = CFDictionary::from_CFType_pairs(&[(
-                CFString::wrap_under_get_rule(kSecValueData).as_CFType(),
-                CFData::from_buffer(json.as_bytes()).as_CFType(),
-            )]);
-            match SecItemUpdate(query.as_concrete_TypeRef(), update.as_concrete_TypeRef()) {
-                ERR_SEC_SUCCESS => WriteExistingResult::Updated,
-                ERR_SEC_ITEM_NOT_FOUND | ERR_SEC_NO_SUCH_KEYCHAIN => WriteExistingResult::Missing,
-                ERR_SEC_INTERACTION_NOT_ALLOWED => WriteExistingResult::Failed(
-                    "macOS Keychain requires unlocking or authorization before updating".into(),
-                ),
-                status => WriteExistingResult::Failed(format!(
-                    "Keychain update failed (OSStatus {status})"
-                )),
-            }
+        let prefix = format!(
+            "add-generic-password -U -a {} -s {} -X ",
+            quoted(&target.account)?,
+            quoted(service)?,
+        );
+        let suffix = format!(" {}\n", quoted(&target.keychain)?);
+        let size = (prefix.len() + suffix.len()).saturating_add(json.len().saturating_mul(2));
+        if size > MAX_UPDATE_LINE {
+            return Err("Claude Code login is too large for a safe Keychain update");
         }
+        let mut command = prefix;
+        command.push_str(&crate::repos::hex(json.as_bytes()));
+        command.push_str(&suffix);
+        Ok(command)
     }
 
     pub(super) async fn write_credentials(
@@ -5874,19 +5750,13 @@ mod keychain {
         if let Some(hook) = UPDATE_EXISTING_OVERRIDE.lock().unwrap().clone() {
             return hook(service, target, json);
         }
-        let Ok(exe) = std::env::current_exe() else {
-            return WriteExistingResult::Failed("could not locate keychain update helper".into());
+        let command = match update_command(service, target, json) {
+            Ok(command) => command,
+            Err(reason) => return WriteExistingResult::Failed(reason.into()),
         };
-        let Ok(payload) = serde_json::to_vec(&UpdateHelperRequest {
-            service: service.to_owned(),
-            account: target.account.clone(),
-            keychain: target.keychain.clone(),
-            secret: json.to_owned(),
-        }) else {
-            return WriteExistingResult::Failed("could not serialize keychain update request".into());
-        };
-        let (code, stderr, timed_out) =
-            run_stdin_helper(&exe, &["--keychain-update-helper"], &payload, EXEC_TIMEOUT).await;
+        // security can repeat input on stderr. Never include it in a user-facing error.
+        let (code, _, timed_out) =
+            run_stdin_helper(&security_bin(), &["-i"], command.as_bytes(), EXEC_TIMEOUT).await;
         if timed_out {
             let expected = serde_json::from_str::<serde_json::Value>(json)
                 .ok()
@@ -5908,11 +5778,7 @@ mod keychain {
         match code {
             Some(0) => WriteExistingResult::Updated,
             Some(ITEM_NOT_FOUND) => WriteExistingResult::Missing,
-            _ => WriteExistingResult::Failed(if stderr.trim().is_empty() {
-                "Keychain update helper failed".into()
-            } else {
-                stderr.trim().to_owned()
-            }),
+            _ => WriteExistingResult::Failed("Keychain update helper failed".into()),
         }
     }
 
@@ -9092,9 +8958,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn claude_login_falls_back_to_the_file_when_the_keychain_refuses() {
-        let _lock = SECURITY_TEST_LOCK.lock().await;
         use std::os::unix::fs::PermissionsExt;
-        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let item = dir.path().join("item-exists");
@@ -9156,7 +9021,7 @@ mod tests {
     #[tokio::test]
     async fn claude_keychain_fallback_writes_back_to_selected_item_and_refuses_ambiguous() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let log = dir.path().join("calls.log");
@@ -9257,9 +9122,109 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn claude_keychain_switch_updates_existing_item_through_security() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let security = dir.path().join("security");
+        let log = dir.path().join("calls.log");
+        let stdin_log = dir.path().join("stdin.log");
+        let kc = dir.path().join("login.keychain-db");
+        std::fs::write(
+            &security,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 if [ \"$1\" = -i ]; then cat >> '{}'; exit 0; fi\n\
+                 HAS_W=0\n\
+                 for arg in \"$@\"; do [ \"$arg\" = -w ] && HAS_W=1; done\n\
+                 if [ \"$1\" = find-generic-password ]; then\n\
+                   if [ \"$HAS_W\" -eq 1 ]; then\n\
+                     printf '%s\\n' '{{\"claudeAiOauth\":{{\"accessToken\":\"at-1\",\"refreshToken\":\"rt-1\",\"expiresAt\":999999}}}}'\n\
+                     exit 0\n\
+                   fi\n\
+                   printf 'keychain: \"%s\"\\n    \"acct\"<blob>=\"%s\"\\n' '{}' \"$3\"\n\
+                   exit 0\n\
+                 fi\n\
+                 exit 1\n",
+                log.display(),
+                stdin_log.display(),
+                kc.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
+
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.claude_keychain_service = Some("Claude Code-credentials-test".into());
+        let accounts = AgentAccounts::new(config);
+        let (read, _, source) = accounts.read_claude_credentials_with_source().await;
+        assert!(read.is_some());
+        let CredentialSource::Keychain(target) = source else {
+            panic!("expected concrete Keychain target");
+        };
+
+        let next = serde_json::json!({ "claudeAiOauth": { "accessToken": "at-2", "refreshToken": "rt-2" } });
+        let result = accounts
+            .write_claude_credentials_for_source(&next, &CredentialSource::Keychain(target.clone()))
+            .await;
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
+        result.ok().expect("updates the existing item");
+
+        let hex: String = next.to_string().bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            std::fs::read_to_string(&stdin_log).unwrap(),
+            format!(
+                "add-generic-password -U -a \"{}\" -s \"Claude Code-credentials-test\" -X {hex} \"{}\"\n",
+                target.account, target.keychain,
+            ),
+        );
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.lines().any(|line| line == "-i"), "{calls}");
+        assert!(!calls.contains("at-2"), "the secret must not reach argv: {calls}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_keychain_update_command_refuses_unquotable_values() {
+        let target = KeychainItemTarget {
+            account: "user".into(),
+            keychain: "/tmp/a\"b.keychain-db".into(),
+        };
+        assert!(keychain::update_command("Claude Code-credentials", &target, "{}").is_err());
+        let target = KeychainItemTarget {
+            account: "user".into(),
+            keychain: "/tmp/login.keychain-db".into(),
+        };
+        assert_eq!(
+            keychain::update_command("Claude Code-credentials", &target, "{}").as_deref(),
+            Ok("add-generic-password -U -a \"user\" -s \"Claude Code-credentials\" -X 7b7d \"/tmp/login.keychain-db\"\n"),
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn claude_keychain_update_fits_one_security_input_line() {
+        let target = KeychainItemTarget {
+            account: "test user".into(),
+            keychain: "/tmp/🔑.keychain-db".into(),
+        };
+        let command = |json: &str| keychain::update_command("Claude Code-credentials", &target, json);
+        let overhead = command("").unwrap().len();
+        let max = (4095 - overhead) / 2;
+        let allowed = command(&"x".repeat(max)).unwrap();
+        assert!(allowed.len() <= 4095 && allowed.ends_with('\n'));
+        assert!(command(&"x".repeat(max + 1)).is_err());
+        assert!(command(&"é".repeat(max)).is_err());
+        assert!(keychain::update_command("bad\0service", &target, "{}").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn claude_keychain_read_rediscovers_moved_item_on_item_not_found() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let state = dir.path().join("state");
