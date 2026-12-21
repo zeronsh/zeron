@@ -356,5 +356,8 @@ async fn healthy_idle_traffic_does_not_increase() {
     };
     let baseline = pings(idle_traffic(true).await);
     let current = pings(idle_traffic(false).await);
-    assert!(current <= baseline.max(40), "{current} pings against {baseline}");
+    assert!(
+        current <= baseline + 1,
+        "{current} pings against {baseline}: one more at most, as the first lands on the wall clock's beat"
+    );
 }
