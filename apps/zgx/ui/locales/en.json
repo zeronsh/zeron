@@ -1238,7 +1238,7 @@
       },
       "auto_continue_after_sleep": {
         "label": "Automatically continue interrupted chats after sleep",
-        "description": "If Codex stays disconnected for 30 seconds after the network returns, send “Continue” once to the stalled turn.",
+        "description": "After 30 seconds online, send Continue to a disconnected Codex turn. If it keeps disconnecting for another minute, stop that turn and continue in the same chat.",
         "terms": "wake sleep lid resume continue interrupted reconnect network Codex"
       },
       "keep_running": {

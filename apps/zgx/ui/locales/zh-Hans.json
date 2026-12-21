@@ -1238,7 +1238,7 @@
       },
       "auto_continue_after_sleep": {
         "label": "唤醒后自动继续中断的对话",
-        "description": "网络恢复后，如果 Codex 仍断开连接超过 30 秒，向停滞的轮次发送一次“Continue”。",
+        "description": "网络恢复 30 秒后，向断开连接的 Codex 轮次发送一次“Continue”。如果一分钟后仍反复断开连接，则停止该轮次并在同一对话中继续。",
         "terms": "唤醒 睡眠 合盖 恢复 继续 中断 重新连接 网络 Codex"
       },
       "keep_running": {

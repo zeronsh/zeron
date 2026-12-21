@@ -580,6 +580,83 @@ async fn a_background_command_is_listed_read_and_terminated() {
 }
 
 #[tokio::test]
+async fn wake_fallback_requires_an_accepted_interrupt_and_matching_interrupted_turn() {
+    for case in ["resume", "finished", "reject", "stop", "disabled"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("wake");
+        let (mut controls, steer, _) = controls("No");
+        let (path, rx) = tokio::sync::watch::channel((None, true));
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        controls.turn = controls.turn.with_resume_path(rx)
+            .with_auto_continue_after_sleep(enabled.clone());
+        let turn = controls.turn.clone();
+        let mut req = request(&format!("scenario:wake-fallback-{case}"));
+        req.env
+            .insert("FAKE_WAKE".into(), log.to_string_lossy().into_owned());
+        let mut events = harness().run(req, controls).await.unwrap();
+        drop(steer);
+        let mut statuses = Vec::new();
+        let mut continued = false;
+        while let Some(event) = events.next().await {
+            match event.unwrap() {
+                AgentEvent::TextDelta { text } if text == "working" => {
+                    path.send_replace((Some(tokio::time::Instant::now()), true));
+                    std::fs::write(&log, "").unwrap();
+                    // The fixture holds the interrupt reply so we can race
+                    // Stop and preference changes against it deterministically.
+                    tokio::time::pause();
+                    let start = std::time::Instant::now();
+                    while std::fs::read_to_string(&log).unwrap().lines().count() < 2 {
+                        assert!(start.elapsed() < Duration::from_secs(10), "{case}");
+                        tokio::time::advance(Duration::from_millis(250)).await;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    tokio::time::resume();
+                    if case == "stop" {
+                        turn.stop_turn();
+                    } else if case == "disabled" {
+                        enabled.store(false, std::sync::atomic::Ordering::Release);
+                    }
+                    std::fs::write(log.with_extension("ack"), "").unwrap();
+                }
+                AgentEvent::TextDelta { text } if text == "continued" => continued = true,
+                AgentEvent::Steered { .. } | AgentEvent::UserMessage { .. } => {
+                    panic!("duplicate message")
+                }
+                AgentEvent::Done { status, .. } => statuses.push(status),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            statuses,
+            [if matches!(case, "reject" | "stop" | "disabled") {
+                DoneStatus::Interrupted
+            } else {
+                DoneStatus::Completed
+            }]
+        );
+        assert_eq!(continued, case == "resume");
+        let wire = std::fs::read_to_string(log).unwrap();
+        let calls: Vec<serde_json::Value> = wire
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(calls.len(), if continued { 3 } else { 2 }, "{wire}");
+        assert_eq!(calls[0]["method"], "turn/steer");
+        assert_eq!(calls[0]["params"]["expectedTurnId"], "t-1");
+        assert_eq!(calls[1]["method"], "turn/interrupt");
+        assert_eq!(calls[1]["params"]["turnId"], "t-1");
+        assert!(calls.iter().all(|c| c["params"]["threadId"] == "th-1"));
+        if continued {
+            assert_eq!(calls[2]["method"], "turn/start");
+            let prompt = calls[2]["params"]["input"][0]["text"].as_str().unwrap();
+            assert!(prompt.contains("check before repeating it"));
+            assert!(!prompt.contains("scenario:"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn wake_at_completion_never_starts_a_follow_up_turn() {
     for (reject, automatic) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = tempfile::tempdir().unwrap();

@@ -1808,9 +1808,20 @@ async fn run_session(session: Session) {
 
     let mut recovery = recovery::Recovery::new(turn.resume_path.clone());
     'main: loop {
+        // Recheck at every dispatch, including after the interrupt reply.
+        let can_recover = || {
+            !done_current && !current_native && !stopping && !interrupted
+                && router.announced && !interrupt.is_cancelled() && !turn.stop_pending()
+                && queued_steers.is_empty() && accepted_steers.is_empty() && open_commands.is_empty()
+                && !turn.background_live() && turn.watch_waiting().borrow().is_empty()
+                && request_slots.available_permits() == MAX_PENDING_SERVER_REQUESTS
+                && !event_tx.is_closed()
+        };
         tokio::select! {
             inc = incoming.recv() => match inc {
                 Some(Incoming::Notification { method, params }) => {
+                let retired = method == "turn/completed"
+                    && recovery.retired(&params, &thread_id).await;
                 if method == "error" && request_slots.available_permits() != MAX_PENDING_SERVER_REQUESTS {
                     recovery.progress();
                 } else {
@@ -2021,6 +2032,33 @@ async fn run_session(session: Session) {
                             );
                             router.note_completed(&id);
                             continue 'main;
+                        }
+                        if retired && can_recover() && router.active.as_deref() == Some(id.as_str())
+                            && incoming.is_empty() && steering.is_empty() && turn.auto_continue_after_sleep()
+                            && held_error.is_none() && recovery.online()
+                        {
+                            // Keep the same Zeron run, assistant message, permissions and
+                            // Codex thread. The original request is already in its history.
+                            router.note_completed(&id);
+                            streamed_text.clear();
+                            reasoning_streams.remove(&thread_id);
+                            let prompt = format!("Your previous turn lost its connection after sleep. {}", crate::RESUME_INSTRUCTION);
+                            let resume = start_turn(&client, turn_params(&live, &prompt));
+                            let result = tokio::select! {
+                                biased;
+                                _ = interrupt.cancelled() => { interrupted = true; break 'main; }
+                                _ = turn.stop_requested() => { interrupted = true; break 'main; }
+                                result = tokio::time::timeout(Duration::from_secs(15), resume) => result,
+                            };
+                            match result {
+                                Ok(Ok(next)) if !next.is_empty() && !router.is_completed(&next) => {
+                                    router.adopt_started(next);
+                                    continue 'main;
+                                }
+                                Ok(Err(e)) => held_error = Some(format!("Could not continue after sleep: {e}")),
+                                _ => held_error = Some("Codex did not confirm a new turn after sleep".into()),
+                            }
+                            break 'main;
                         }
                         router.note_completed(&id);
                         stop_when_announced = false;
@@ -2236,29 +2274,38 @@ async fn run_session(session: Session) {
                     );
                 }
 
-                Some(Incoming::ResponseBarrier { .. }) => {}
+                Some(Incoming::ResponseBarrier { id, outcome }) => recovery.response(id, outcome),
                 Some(Incoming::Eof) | None => break 'main,
             },
 
             action = recovery.ready(), if recovery.pending() || (turn.quiet_turns.is_some()
                 && !done_current && !current_native && !stopping && !interrupted
                 && router.announced && recovery.can_watch_silence()) => {
-                if done_current || current_native || stopping || interrupted
-                    || !router.announced || interrupt.is_cancelled() || turn.stop_pending()
-                    || !incoming.is_empty() || !steering.is_empty() || !queued_steers.is_empty()
-                    || !accepted_steers.is_empty() || !open_commands.is_empty()
-                    || turn.background_live() || !turn.watch_waiting().borrow().is_empty()
-                    || request_slots.available_permits() != MAX_PENDING_SERVER_REQUESTS
-                    || event_tx.is_closed()
-                {
+                if !can_recover() || !incoming.is_empty() || !steering.is_empty() {
                     recovery.progress();
+                } else if matches!(action, recovery::Action::Interrupt) {
+                    if turn.auto_continue_after_sleep() && held_error.is_none() {
+                        recovery.interrupt(&client, &thread_id, router.active.as_deref());
+                    } else {
+                        recovery.progress();
+                    }
                 } else if matches!(action, recovery::Action::ShowButton) {
                     if let Some((turns, chat)) = &turn.quiet_turns {
                         recovery.show_button(turns, chat);
                     }
-                } else if let Some(params) = recovery.act(
-                    action, &thread_id, router.active.as_deref(), &request_input, turn.auto_continue_after_sleep(),
-                ) {
+                } else {
+                    let automatic = turn.auto_continue_after_sleep();
+                    let track = automatic && matches!(action, recovery::Action::Offer);
+                    let Some(params) = recovery.act(
+                        action, &thread_id, router.active.as_deref(), &request_input, automatic,
+                    ) else { continue 'main };
+                    if track {
+                        let message = params["clientUserMessageId"].as_str().unwrap().to_owned();
+                        let (id, response) = client.request_now_with_barrier("turn/steer", params);
+                        drop(response); // The ordered barrier carries the result.
+                        recovery.track_steer(id, message);
+                        continue 'main;
+                    }
                     // This action expires with the turn. Never pass it through the
                     // regular steer path, which retries rejected input as a new turn.
                     let response = client.request_now("turn/steer", params);

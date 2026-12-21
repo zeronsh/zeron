@@ -4699,11 +4699,11 @@ fn answered_in(entries: &[SessionMessageEntry], user_id: &str) -> bool {
 
 fn revival_prompt(original: &str) -> String {
     format!(
-        "Your previous turn was cut off before it finished (Zeron restarted). Continue \
-         where you left off. Anything you already completed, such as edits, commands or \
-         commits, is done: check before repeating it. The request is below for \
+        "Your previous turn was cut off before it finished (Zeron restarted). \
+         {instruction} The request is below for \
          reference; if it is not in your history yet, handle it now.\n\n\
-         <request>\n{original}\n</request>"
+         <request>\n{original}\n</request>",
+        instruction = zeron_harness::RESUME_INSTRUCTION,
     )
 }
 

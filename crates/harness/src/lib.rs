@@ -25,6 +25,11 @@ pub enum HarnessError {
     NotSignedIn(String),
 }
 
+/// Shared by engine restart and same-thread recovery after sleep. The caller
+/// supplies the interruption reason and any context missing from the thread.
+pub const RESUME_INSTRUCTION: &str = "Continue where you left off. Anything you already completed, \
+    such as edits, commands or commits, is done: check before repeating it.";
+
 pub struct SteerMessage {
     pub prompt: String,
     pub message_id: Option<String>,

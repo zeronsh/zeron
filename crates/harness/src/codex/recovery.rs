@@ -7,6 +7,8 @@ use tokio::time::Instant;
 
 use super::{RequestInputFn, UserInputAnswer, item_type, new_message_id, prompt_input};
 
+const FALLBACK_GRACE: Duration = Duration::from_secs(60);
+const INTERRUPT_WINDOW: Duration = Duration::from_secs(15);
 const QUIET: Duration = Duration::from_secs(120);
 const GRACE: Duration = Duration::from_secs(30);
 const WAKE_WINDOW: Duration = Duration::from_secs(120);
@@ -27,9 +29,33 @@ pub(super) struct Recovery {
     button: Option<crate::quiet::Button>,
     pending: Option<Pending>,
     offered: bool,
+    fallback: Option<Fallback>,
+}
+
+// Only the automatic wake steer can arm this. The RPC barrier orders its
+// acceptance relative to subsequent retry notifications on the same stream.
+struct Fallback {
+    message: String,
+    expires: Instant,
+    phase: Phase,
+}
+
+type Response = futures::future::BoxFuture<'static, Result<Value, crate::HarnessError>>;
+
+enum Phase {
+    Steering(i64),
+    Accepted {
+        deadline: Instant,
+        retried: bool,
+    },
+    Interrupting {
+        expires: Instant,
+        response: Response,
+    },
 }
 
 pub(super) enum Action {
+    Interrupt,
     ShowButton,
     Clicked,
     Offer,
@@ -54,6 +80,7 @@ impl Recovery {
             button: None,
             pending: None,
             offered: false,
+            fallback: None,
         }
     }
 
@@ -68,6 +95,7 @@ impl Recovery {
         self.progress = Instant::now();
         self.button = None;
         self.pending = None;
+        self.fallback = None;
     }
 
     pub(super) fn notification(&mut self, method: &str, params: &Value, thread: &str) {
@@ -83,6 +111,22 @@ impl Recovery {
             }
             if !disconnected(params) {
                 self.progress();
+                return;
+            }
+            if self
+                .fallback
+                .as_ref()
+                .is_some_and(|f| Instant::now() >= f.expires)
+            {
+                self.progress();
+                return;
+            }
+            if let Some(Fallback {
+                phase: Phase::Accepted { retried, .. },
+                ..
+            }) = &mut self.fallback
+            {
+                *retried = true;
                 return;
             }
             if self.offered || self.pending.is_some() || !self.tools.is_empty() {
@@ -107,8 +151,18 @@ impl Recovery {
             || method.starts_with("turn/")
             || method == "thread/tokenUsage/updated"
         {
-            self.progress();
             let item = &params["item"];
+            // Our own steer echo isn't evidence that generation resumed.
+            if matches!(method, "item/started" | "item/completed")
+                && matches!(item_type(item), "userMessage" | "user_message")
+                && self
+                    .fallback
+                    .as_ref()
+                    .is_some_and(|f| item["clientId"] == f.message)
+            {
+                return;
+            }
+            self.progress();
             if let Some(id) = item["id"].as_str() {
                 match method {
                     "item/started"
@@ -128,8 +182,91 @@ impl Recovery {
         }
     }
 
+    pub(super) fn track_steer(&mut self, rpc: i64, message: String) {
+        self.fallback = Some(Fallback {
+            message,
+            expires: Instant::now() + WAKE_WINDOW,
+            phase: Phase::Steering(rpc),
+        });
+    }
+
+    pub(super) fn response(&mut self, rpc: i64, result: Result<Value, String>) {
+        let Some(f) = self.fallback.as_mut() else {
+            return;
+        };
+        if !matches!(f.phase, Phase::Steering(expected) if expected == rpc) {
+            return;
+        }
+        if Instant::now() + FALLBACK_GRACE <= f.expires
+            && result.is_ok_and(|reply| reply["turnId"] == self.turn)
+        {
+            f.phase = Phase::Accepted {
+                deadline: Instant::now() + FALLBACK_GRACE,
+                retried: false,
+            };
+        } else {
+            self.fallback = None;
+        }
+    }
+
+    pub(super) fn online(&self) -> bool {
+        self.path
+            .as_ref()
+            .is_some_and(|p| !p.has_changed().unwrap_or(true) && p.borrow().1)
+    }
+
+    pub(super) fn interrupt(
+        &mut self,
+        client: &super::RpcClient,
+        thread: &str,
+        active: Option<&str>,
+    ) {
+        if active != Some(&self.turn) || !self.online() || !self.tools.is_empty() {
+            self.progress();
+            return;
+        }
+        if self
+            .fallback
+            .as_ref()
+            .is_some_and(|f| Instant::now() >= f.expires)
+        {
+            self.progress();
+            return;
+        }
+        if let Some(f) = self.fallback.as_mut()
+            && matches!(f.phase, Phase::Accepted { retried: true, deadline } if deadline <= Instant::now())
+        {
+            f.phase = Phase::Interrupting {
+                expires: Instant::now() + INTERRUPT_WINDOW,
+                response: client.request_now(
+                    "turn/interrupt",
+                    json!({"threadId": thread, "turnId": self.turn}),
+                ),
+            };
+        }
+    }
+
+    // An interrupt request is not proof of retirement. Require both success
+    // and an exact terminal notification, in either wire order.
+    pub(super) async fn retired(&mut self, params: &Value, thread: &str) -> bool {
+        let Some(Fallback {
+            phase: Phase::Interrupting { expires, response },
+            ..
+        }) = self.fallback.take()
+        else {
+            return false;
+        };
+        params["threadId"] == thread
+            && params["turn"]["id"] == self.turn
+            && params["turn"]["status"] == "interrupted"
+            && params["turn"]["error"].is_null()
+            && Instant::now() < expires
+            && matches!(tokio::time::timeout_at(expires, response).await, Ok(Ok(_)))
+            && self.online()
+    }
+
     pub(super) fn pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.fallback.is_some()
     }
 
     pub(super) fn can_watch_silence(&self) -> bool {
@@ -169,6 +306,21 @@ impl Recovery {
 
     // Keep deadlines and the answer receiver across select! cancellations.
     pub(super) async fn ready(&mut self) -> Action {
+        if let Some(f) = &self.fallback {
+            let path = self.path.as_mut().unwrap();
+            let deadline = match f.phase {
+                Phase::Accepted {
+                    deadline,
+                    retried: true,
+                } => Some(deadline),
+                _ => None,
+            };
+            return tokio::select! {
+                biased;
+                _ = path.changed() => Action::Cancel,
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => Action::Interrupt,
+            };
+        }
         let Some(pending) = self.pending.as_mut() else {
             return self.quiet_ready().await;
         };
@@ -212,7 +364,8 @@ impl Recovery {
         // steer is used for a click, an approval, or a confirmed wake retry.
         let mut pending = self.pending.take();
         match action {
-            Action::Cancel | Action::ShowButton => {
+            Action::Interrupt | Action::Cancel | Action::ShowButton => {
+                self.fallback = None;
                 self.button = None;
                 return None;
             }
@@ -455,6 +608,110 @@ mod tests {
         assert!(r.pending());
         r.notification("item/agentMessage/delta", &json!({}), "thread");
         assert!(!r.pending());
+    }
+
+    async fn steered() -> (Recovery, watch::Sender<(Option<Instant>, bool)>) {
+        let (mut r, tx) = setup(true).await;
+        r.notification("error", &retry(), "thread");
+        let action = r.ready().await;
+        let params = r
+            .act(action, "thread", Some("turn"), &answer("No"), true)
+            .unwrap();
+        r.track_steer(
+            1,
+            params["clientUserMessageId"].as_str().unwrap().to_owned(),
+        );
+        (r, tx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_needs_another_disconnect_after_acceptance_and_a_minute_without_progress() {
+        let (mut r, _tx) = steered().await;
+        r.notification("error", &retry(), "thread");
+        r.response(1, Ok(json!({"turnId":"turn"})));
+        let echo =
+            json!({"item":{"type":"userMessage","clientId":r.fallback.as_ref().unwrap().message}});
+        r.notification("item/completed", &echo, "thread");
+        advance(FALLBACK_GRACE - Duration::from_secs(1)).await;
+        assert!(r.ready().now_or_never().is_none());
+        r.notification("error", &retry(), "thread");
+        assert!(r.ready().now_or_never().is_none());
+        advance(Duration::from_secs(1)).await;
+        assert!(matches!(r.ready().await, Action::Interrupt));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_escalation_on_silence_stale_errors_or_rejected_steers() {
+        for reply in [
+            Err("rejected".to_owned()),
+            Ok(json!({"turnId":"other"})),
+            Ok(json!({})),
+        ] {
+            let (mut r, _tx) = steered().await;
+            r.response(1, reply);
+            r.notification("error", &retry(), "thread");
+            assert!(!r.pending());
+        }
+        let (mut r, _tx) = steered().await;
+        r.response(1, Ok(json!({"turnId":"turn"})));
+        advance(WAKE_WINDOW + Duration::from_secs(1)).await;
+        assert!(r.ready().now_or_never().is_none());
+        r.notification("error", &retry(), "thread");
+        assert!(!r.pending());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_tool_input_stop_and_network_changes_disarm_the_fallback() {
+        for signal in [
+            "item/agentMessage/delta",
+            "item/reasoning/textDelta",
+            "item/started",
+            "input-or-stop",
+            "turn/started",
+            "offline",
+            "new-wake",
+        ] {
+            let (mut r, tx) = steered().await;
+            r.response(1, Ok(json!({"turnId":"turn"})));
+            r.notification("error", &retry(), "thread");
+            advance(FALLBACK_GRACE).await;
+            match signal {
+                "input-or-stop" => r.progress(),
+                "new-wake" | "offline" => {
+                    tx.send_replace((Some(Instant::now()), signal == "new-wake"));
+                    assert!(matches!(r.ready().await, Action::Cancel));
+                    r.act(Action::Cancel, "thread", Some("turn"), &answer("No"), true);
+                }
+                _ => r.notification(
+                    signal,
+                    &json!({"item":{"type":"commandExecution","id":"cmd"}}),
+                    "thread",
+                ),
+            }
+            r.notification("error", &retry(), "thread");
+            assert!(!r.pending(), "{signal}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_an_exact_interrupted_notification_can_retire_the_turn_once() {
+        for (thread, id, status, expected) in [
+            ("thread", "turn", "interrupted", true),
+            ("child", "turn", "interrupted", false),
+            ("thread", "stale", "interrupted", false),
+            ("thread", "", "interrupted", false),
+            ("thread", "turn", "completed", false),
+            ("thread", "turn", "failed", false),
+        ] {
+            let (mut r, _tx) = steered().await;
+            r.fallback.as_mut().unwrap().phase = Phase::Interrupting {
+                expires: Instant::now() + INTERRUPT_WINDOW,
+                response: Box::pin(async { Ok(json!({})) }),
+            };
+            let done = json!({"threadId":thread,"turn":{"id":id,"status":status}});
+            assert_eq!(r.retired(&done, "thread").await, expected);
+            assert!(!r.retired(&done, "thread").await);
+        }
     }
 
     #[tokio::test(start_paused = true)]

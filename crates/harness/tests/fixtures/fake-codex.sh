@@ -394,6 +394,43 @@ case "$turnline" in
   cat >/dev/null
   ;;
 
+*scenario:wake-fallback*)
+  emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
+  emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
+  emit '{"method":"item/agentMessage/delta","params":{"itemId":"m1","delta":"working"}}'
+  while [ ! -f "$FAKE_WAKE" ]; do sleep 0.01; done
+  retry='{"method":"error","params":{"threadId":"th-1","turnId":"t-1","willRetry":true,"error":{"message":"Connection reset by peer"}}}'
+  emit "$retry"
+  read -r steerline || exit 1
+  echo "$steerline" >> "$FAKE_WAKE"
+  emit "{\"id\":$(rid "$steerline"),\"result\":{\"turnId\":\"t-1\"}}"
+  emit "$retry"
+  read -r stop || exit 1
+  echo "$stop" >> "$FAKE_WAKE"
+  while [ ! -f "$FAKE_WAKE.ack" ]; do sleep 0.01; done
+  if has "$turnline" 'reject'; then
+    emit "{\"id\":$(rid "$stop"),\"error\":{\"code\":-32602,\"message\":\"already stopped\"}}"
+  else
+    emit "{\"id\":$(rid "$stop"),\"result\":{}}"
+  fi
+  if has "$turnline" 'finished'; then
+    emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"completed"}}}'
+  else
+    emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-1","status":"interrupted"}}}'
+  fi
+  while read -r next; do
+    if has "$next" '"method":"turn/interrupt"'; then
+      emit "{\"id\":$(rid "$next"),\"result\":{}}"
+      continue
+    fi
+    echo "$next" >> "$FAKE_WAKE"
+    emit "{\"id\":$(rid "$next"),\"result\":{\"turn\":{\"id\":\"t-2\"}}}"
+    emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-2"}}}'
+    emit '{"method":"item/agentMessage/delta","params":{"itemId":"m2","delta":"continued"}}'
+    emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t-2","status":"completed"}}}'
+  done
+  ;;
+
 *scenario:wake-race*)
   emit "{\"id\":$tid,\"result\":{\"turn\":{\"id\":\"t-1\"}}}"
   emit '{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t-1"}}}'
