@@ -341,10 +341,16 @@ pub(crate) fn node_version(node: &Path) -> Option<NodeVersion> {
     if let Some(known) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(node) {
         return *known;
     }
-    let version = std::process::Command::new(node)
-        .arg("--version")
+    let mut cmd = std::process::Command::new(node);
+    cmd.arg("--version")
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let version = cmd
         .output()
         .ok()
         .filter(|out| out.status.success())

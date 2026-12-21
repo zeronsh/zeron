@@ -2049,8 +2049,14 @@ pub(crate) async fn download_release_file_from(
 }
 
 fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
-    let output = std::process::Command::new(program)
-        .args(args)
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
         .output()
         .with_context(|| format!("running {program}"))?;
     if !output.status.success() {
@@ -2065,14 +2071,17 @@ fn run(program: &str, args: &[&str]) -> anyhow::Result<()> {
 }
 
 async fn verify_staged_binary(binary: &Path, version: &str) -> anyhow::Result<()> {
-    let output = tokio::time::timeout(
-        STAGED_VERSION_TIMEOUT,
-        tokio::process::Command::new(binary)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.as_std_mut().creation_flags(0x0800_0000);
+    }
+    let output = tokio::time::timeout(STAGED_VERSION_TIMEOUT, command.output())
     .await
     .context("staged binary version check timed out")?
     .with_context(|| format!("running {} --version", binary.display()))?;

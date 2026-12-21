@@ -3081,6 +3081,11 @@ async fn configure_git_helper(home: &Path, store: &Path) -> bool {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.as_std_mut().creation_flags(0x0800_0000);
+        }
         cmd
     };
     let wanted = format!("\n{value}\n");
@@ -3223,6 +3228,11 @@ async fn configure_git_identity(home: &Path, identity: &GitIdentity) {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.as_std_mut().creation_flags(0x0800_0000);
+        }
         cmd
     };
     let current = match git(&["config", "--global", "user.email"]).output().await {
