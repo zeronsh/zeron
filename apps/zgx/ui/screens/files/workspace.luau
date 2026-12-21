@@ -473,14 +473,76 @@ function M.relative(document: string, target: string): (string?, string?)
 end
 
 local pictures = ui.state("files_pictures", {} :: { [string]: string | false })
-local PICTURES = 32
+local PICTURES = 512
+local PICTURE_INFLIGHT = 6
 local reading: { [string]: boolean } = {}
-local function count_of(t: { [string]: any }): number
-	local n = 0
-	for _ in t do
-		n += 1
+local queued: { [string]: boolean } = {}
+local picture_queue: { { key: string, target: any, path: string, checkout: string, doc: string } } = {}
+local picture_order: { string } = {}
+local picture_doc: { [string]: string } = {}
+local picture_inflight = 0
+local pumping_pictures = false
+
+local function remember_picture(key: string, value: string | false, doc: string)
+	if pictures:peek()[key] == nil then
+		table.insert(picture_order, key)
 	end
-	return n
+	picture_doc[key] = doc
+	pictures:set_key(key, value)
+	local i = 1
+	while #picture_order > PICTURES and i <= #picture_order do
+		local old = picture_order[i]
+		if picture_doc[old] ~= doc and not reading[old] and not queued[old] then
+			table.remove(picture_order, i)
+			picture_doc[old] = nil
+			pictures:set_key(old, nil)
+		else
+			i += 1
+		end
+	end
+end
+
+local function pump_pictures()
+	if pumping_pictures then
+		return
+	end
+	pumping_pictures = true
+	while picture_inflight < PICTURE_INFLIGHT and #picture_queue > 0 do
+		local job = table.remove(picture_queue, 1)
+		if not job then
+			break
+		end
+		queued[job.key] = nil
+		reading[job.key] = true
+		picture_inflight += 1
+		api.image(job.target, job.path, job.checkout):after(function(r: any)
+			reading[job.key] = nil
+			picture_inflight -= 1
+			remember_picture(job.key, r.src, job.doc)
+			pump_pictures()
+		end, function()
+			reading[job.key] = nil
+			picture_inflight -= 1
+			remember_picture(job.key, false, job.doc)
+			pump_pictures()
+		end)
+	end
+	pumping_pictures = false
+end
+
+local function fetch_picture(key: string, target: any, path: string, checkout: string, doc: string)
+	if reading[key] or queued[key] then
+		return
+	end
+	queued[key] = true
+	table.insert(picture_queue, {
+		key = key,
+		target = target,
+		path = path,
+		checkout = checkout,
+		doc = doc,
+	})
+	pump_pictures()
 end
 
 function M.picture(w: Workspace, document: string, src: string): string?
@@ -498,16 +560,7 @@ function M.picture(w: Workspace, document: string, src: string): string?
 	if have ~= nil then
 		return have or nil
 	end
-	if not reading[key] and count_of(pictures:peek()) + count_of(reading) < PICTURES then
-		reading[key] = true
-		api.image(w.target, path, w.checkout or ""):after(function(r: any)
-			reading[key] = nil
-			pictures:set_key(key, r.src)
-		end, function()
-			reading[key] = nil
-			pictures:set_key(key, false)
-		end)
-	end
+	fetch_picture(key, w.target, path, w.checkout or "", `{w.key}\0{document}`)
 	return nil
 end
 
