@@ -42,8 +42,9 @@ async fn initialize_is_shared_and_curated_metadata_survives_the_live_union() {
     assert_eq!(defaults, ["claude-opus-5-5"]);
     let at = |id: &str| catalog.models.iter().position(|m| m.id == id).unwrap();
     assert_eq!(at("claude-opus-5-5") + 1, at("claude-opus-5-5[1m]"));
-    for curated in zeron_harness::claude::catalog::static_models() {
+    for mut curated in zeron_harness::claude::catalog::static_models() {
         if let Some(row) = catalog.models.iter().find(|m| m.id == curated.id) {
+            curated.default = row.default;
             assert_eq!(row, &curated);
         }
     }

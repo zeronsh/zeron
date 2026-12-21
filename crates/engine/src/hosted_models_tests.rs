@@ -303,11 +303,14 @@ fn the_staging_list_on_the_edge_is_valid() {
     let claude = &list.harnesses["claude-code"];
     assert!(!claude.models.is_empty());
     let builtin = zeron_harness::claude::catalog::static_models();
-    let models = apply(builtin.clone(), claude, Some("2.1.322"), Source::BuiltIn);
+    let models = apply(builtin.clone(), claude, Some("2.1.354"), Source::BuiltIn);
     for model in &builtin {
         assert!(models.iter().any(|m| m.id == model.id), "{}", model.id);
     }
-    assert_eq!(models.iter().filter(|m| m.default).count(), 1);
+    for cli in ["2.1.322", "2.1.354"] {
+        let models = apply(builtin.clone(), claude, Some(cli), Source::BuiltIn);
+        assert_eq!(models.iter().filter(|m| m.default).count(), 1, "{cli}");
+    }
 }
 
 #[test]

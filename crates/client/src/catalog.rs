@@ -353,11 +353,11 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
         ],
         _ => vec![
             model(
-                "claude-opus-5-5",
-                "Opus 5.5",
+                "claude-opus-5-6",
+                "Opus 5.6",
                 "Best for everyday, complex tasks",
                 FULL_LADDER,
-                vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
+                vec![context_window("200k")],
             ),
             model(
                 "claude-fable-5-1",
@@ -367,8 +367,8 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![context_window("200k")],
             ),
             model(
-                "claude-sonnet-5-5",
-                "Sonnet 5.5",
+                "claude-sonnet-5-6",
+                "Sonnet 5.6",
                 "Most efficient for simpler tasks",
                 FULL_LADDER,
                 vec![],
@@ -388,9 +388,23 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![context_window("200k")],
             ),
             model(
+                "claude-opus-5-5",
+                "Opus 5.5",
+                "Previous generation Opus",
+                FULL_LADDER,
+                vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
+            ),
+            model(
+                "claude-sonnet-5-5",
+                "Sonnet 5.5",
+                "Previous generation Sonnet",
+                FULL_LADDER,
+                vec![],
+            ),
+            model(
                 "claude-opus-5",
                 "Opus 5",
-                "Previous generation Opus",
+                "Older generation Opus",
                 FULL_LADDER,
                 vec![],
             ),
@@ -404,7 +418,7 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
             model(
                 "claude-sonnet-5",
                 "Sonnet 5",
-                "Previous generation Sonnet",
+                "Older generation Sonnet",
                 CLAUDE_XHIGH,
                 vec![context_window("200k")],
             ),
@@ -707,6 +721,19 @@ mod tests {
         assert_eq!(out[0].id, "claude-opus-5");
         assert_eq!(out[0].label, "Opus 5");
         assert!(out[0].options.iter().any(|o| o.id == "contextWindow"));
+    }
+
+    #[test]
+    fn opus_and_sonnet_5_6_carry_their_versions_on_the_phone() {
+        let live = vec![
+            model("claude-opus-5-6", "Opus", "x", &[], vec![]),
+            model("claude-sonnet-5-6", "Sonnet", "x", &[], vec![]),
+            model("opus", "Opus", "x", &[], vec![]),
+        ];
+        let out = normalize_models("claude-code", live);
+        let labels: Vec<&str> = out.iter().map(|m| &*m.label).collect();
+        assert_eq!(labels, ["Opus 5.6", "Sonnet 5.6", "Opus 5.6"]);
+        assert_eq!(fallback_models("claude-code")[0].id, "claude-opus-5-6");
     }
 
     #[test]
