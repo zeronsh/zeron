@@ -475,7 +475,26 @@ impl DocsStore {
         snap_conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         snap_conn.pragma_update(None, "synchronous", "NORMAL")?;
         snap_conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
-        Ok(Self {
+        Ok(Self::with_connections(path, conn, snap_conn, recovery))
+    }
+
+    /// Read the existing cache for a device-local copy. Never migrate, repair
+    /// or checkpoint the account's sync store as a side effect of that copy.
+    pub fn open_read_only(data_dir: &Path) -> Result<Self, StoreError> {
+        let path = data_dir.join("docs.sqlite3");
+        let open =
+            || Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let (conn, snap_conn) = (open()?, open()?);
+        Ok(Self::with_connections(path, conn, snap_conn, None))
+    }
+
+    fn with_connections(
+        path: PathBuf,
+        conn: Connection,
+        snap_conn: Connection,
+        recovery: Option<crate::store_recovery::Recovery>,
+    ) -> Self {
+        Self {
             conn: TimedMutex::new(conn),
             snap_conn: TimedMutex::new(snap_conn),
             outbox_gate: (
@@ -498,6 +517,24 @@ impl DocsStore {
             sync_jobs_changed: tokio::sync::watch::Sender::new(0),
             outbox_changed: tokio::sync::watch::Sender::new(0),
             outbox_changed_docs: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Indexed range on the primary key. Both bounds are ASCII and the final
+    /// hyphen in "--sub--" immediately precedes a period in binary collation.
+    pub fn subagent_snapshot_ids(&self, chat_id: &str) -> Result<Vec<String>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT doc_id FROM snapshots WHERE doc_id >= ?1 AND doc_id < ?2 ORDER BY doc_id",
+            )?;
+            let ids = stmt
+                .query_map(
+                    params![format!("{chat_id}--sub--"), format!("{chat_id}--sub-.")],
+                    |r| r.get(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ids)
         })
     }
 

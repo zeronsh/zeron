@@ -189,6 +189,7 @@ pub struct EngineCore {
     pub plugins: plugins::Plugins,
     pub mcp_servers: Arc<mcp_servers::McpServers>,
     workspace_scope: WorkspaceScope,
+    local_account: Option<profile::LocalAccount>,
     auth: std::sync::Mutex<Option<Auth>>,
     links: std::sync::Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     updater: std::sync::Mutex<Option<zeron_update::Updater>>,
@@ -397,7 +398,7 @@ impl EngineCore {
             agent_accounts_config.codex_home.clone()
         };
         sessions.set_generated_images(uploads.clone(), codex_home.join("generated_images"));
-        let local_import = (profile.scope() == WorkspaceScope::Synced).then(|| {
+        let importer = || {
             local_import::LocalImporter::new(
                 data_dir,
                 &device_id,
@@ -408,7 +409,15 @@ impl EngineCore {
                 workspace.clone(),
                 uploads.clone(),
             )
-        });
+        };
+        let local_import = (profile.scope() == WorkspaceScope::Synced).then(importer);
+        if profile.local_account.is_some() {
+            let source = EngineProfile::synced(data_dir, profile.org_id(), profile.user_id());
+            uploads.add_read_only_root(source.uploads_root());
+            if let Err(err) = importer().carry_down(source.store_root()) {
+                tracing::warn!(error = %err, "account chats could not be brought onto this device");
+            }
+        }
         let agent_accounts =
             AgentAccounts::with_callback_routes(agent_accounts_config, previews.callback_routes());
         registry.set_account_environment(Arc::new(agent_accounts::PinRunEnvironment(
@@ -474,6 +483,7 @@ impl EngineCore {
             plugins,
             mcp_servers,
             workspace_scope: profile.scope(),
+            local_account: profile.local_account,
             auth: std::sync::Mutex::new(None),
             links: std::sync::Mutex::new(None),
             updater: std::sync::Mutex::new(None),
@@ -621,6 +631,7 @@ impl EngineCore {
             self.workspace_scope,
         )
         .with_auth(self.auth())
+        .with_local_account(self.local_account.clone())
         .with_previews(self.previews.clone())
         .with_remote_terminals(self.remote_terminals.clone())
         .with_commands(self.commands.clone())
@@ -690,7 +701,14 @@ impl EngineCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if auth.is_some_and(|auth| forgoes_revival(self.workspace_scope, &auth.state())) {
+        if auth.is_some_and(|auth| {
+            let state = auth.state();
+            forgoes_revival(self.workspace_scope, &state)
+                || self
+                    .local_account
+                    .as_ref()
+                    .is_some_and(|a| !a.matches(&state))
+        }) {
             self.sessions.forgo_revival();
         }
         self.sessions.shutdown().await;
@@ -876,7 +894,14 @@ impl Engine {
         scope: WorkspaceScope,
     ) -> Result<Option<EngineProfile>, EngineError> {
         match scope {
-            WorkspaceScope::Local => EngineProfile::local(&config.data_dir).map(Some),
+            WorkspaceScope::Local => {
+                if auth.keeps_chats_local()
+                    && let Some(owner) = profile::LocalAccount::from_state(&auth.state())
+                {
+                    return EngineProfile::account_local(&config.data_dir, owner).map(Some);
+                }
+                EngineProfile::local(&config.data_dir).map(Some)
+            }
             WorkspaceScope::Development => {
                 let dev_token_org = config
                     .edge_token
@@ -1228,6 +1253,7 @@ impl Engine {
         let profile = profile
             .ok_or_else(|| EngineError::Other("synced workspace profile is not ready".into()))?;
 
+        let local_account = profile.local_account.clone();
         let runtime = Self::assemble_runtime(&config, auth, profile).await?;
         if let Some(updater) = runtime.core().updater() {
             updater.restart_when_superseded();
@@ -1271,6 +1297,9 @@ impl Engine {
                     tracing::info!("headless shutdown requested over IPC");
                 }
             }
+            _ = wait_for_local_switch(auth_state.clone(), workspace_scope, local_account.as_ref()) => {
+                tracing::info!("local workspace account changed; stopping engine");
+            }
             _ = wait_for_signed_out(&mut auth_state), if workspace_scope == WorkspaceScope::Synced => {
                 runtime.disconnect_edge();
                 tracing::info!("headless authentication revoked; stopping synced runtime");
@@ -1311,6 +1340,32 @@ const STORE_DAMAGED_EXIT: i32 = 70;
 
 pub(crate) fn forgoes_revival(scope: WorkspaceScope, auth: &AuthState) -> bool {
     scope == WorkspaceScope::Synced && matches!(auth, AuthState::SignedOut)
+}
+
+// Both signed-out and account-private workspaces report "local". Restart
+// even when the scope string has not changed, including on org revocation.
+async fn wait_for_local_switch(
+    mut state: tokio::sync::watch::Receiver<AuthState>,
+    scope: WorkspaceScope,
+    owner: Option<&profile::LocalAccount>,
+) {
+    // Always watch a local runtime. The setting can be enabled while
+    // signed out, after this engine and its shared profile were opened.
+    if scope != WorkspaceScope::Local {
+        return std::future::pending().await;
+    }
+    loop {
+        let same = {
+            let now = state.borrow_and_update();
+            match owner {
+                Some(account) => account.matches(&now),
+                None => now.org_id().is_none(),
+            }
+        };
+        if !same || state.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn wait_for_signed_out(state: &mut tokio::sync::watch::Receiver<AuthState>) {
@@ -1811,6 +1866,64 @@ fn replace_empty_device_id(temp_path: &Path, path: &Path) -> std::io::Result<()>
 #[cfg(test)]
 mod revival_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn private_profile_stops_on_sign_in_sign_out_revocation_and_switch() {
+        use tokio::time::{Duration, timeout};
+
+        let user = AuthUser {
+            id: "u".into(),
+            email: "u@example.com".into(),
+            name: None,
+        };
+        let signed_in = AuthState::SignedIn {
+            user: user.clone(),
+            org_id: Some("org".into()),
+        };
+        let account = profile::LocalAccount::from_state(&signed_in).unwrap();
+        let (tx, state) = tokio::sync::watch::channel(AuthState::SignedOut);
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = AuthConfig::new("http://127.0.0.1:1", dir.path());
+        config.workos_client_id = Some("client_test".into());
+        let auth = Auth::new(config);
+        let scope = Engine::initial_workspace_scope(&auth);
+        assert!(!auth.keeps_chats_local());
+        let mut watch = std::pin::pin!(wait_for_local_switch(state.clone(), scope, None));
+        assert!(futures::poll!(&mut watch).is_pending());
+        zeron_proto::set_keep_chats_local(dir.path(), true).unwrap();
+        tx.send_replace(signed_in.clone());
+        timeout(Duration::from_secs(1), watch).await.unwrap();
+        // Even an identity change before the first poll must retire the old profile.
+        timeout(
+            Duration::from_secs(1),
+            wait_for_local_switch(state.clone(), scope, None),
+        )
+        .await
+        .unwrap();
+
+        for next in [
+            AuthState::SignedOut,
+            AuthState::NeedsOrganization { user: user.clone() },
+            AuthState::SignedIn {
+                user: user.clone(),
+                org_id: Some("other".into()),
+            },
+            AuthState::SignedIn {
+                user: AuthUser {
+                    id: "other".into(),
+                    ..user.clone()
+                },
+                org_id: Some("org".into()),
+            },
+        ] {
+            tx.send_replace(signed_in.clone());
+            let mut watch =
+                std::pin::pin!(wait_for_local_switch(state.clone(), scope, Some(&account)));
+            assert!(futures::poll!(&mut watch).is_pending());
+            tx.send_replace(next);
+            timeout(Duration::from_secs(1), watch).await.unwrap();
+        }
+    }
 
     #[test]
     fn only_a_signed_out_synced_engine_forgoes_revival() {
