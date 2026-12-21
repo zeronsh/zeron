@@ -14,6 +14,8 @@ local M = {}
 M.ID = "general"
 M.TITLE = "General"
 
+local wake_recovery = host.wake_recovery == true
+
 search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"), {
 	{ key = "language", title = ui.t("settings.general.language.label"), terms = ui.t("settings.general.language.terms") },
 	{ key = "send_with", title = ui.t("settings.general.send_with.label"), terms = ui.t("settings.general.send_with.terms") },
@@ -27,6 +29,11 @@ search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"
 	{ key = "thread_naming", title = ui.t("settings.general.thread_naming.label"), terms = ui.t("settings.general.thread_naming.terms") },
 	{ key = "worktrees", title = ui.t("settings.general.worktrees.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.worktrees.terms") },
 	{ key = "commit_credit", title = ui.t("settings.general.commit_credit.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.commit_credit.terms") },
+	if wake_recovery then {
+		key = "auto_continue_after_sleep",
+		title = ui.t("settings.general.auto_continue_after_sleep.label"),
+		terms = ui.t("settings.general.auto_continue_after_sleep.terms"),
+	} else nil,
 })
 
 type Credit = { enabled: boolean, cloud: boolean? }
@@ -40,7 +47,8 @@ type Titles = { harness: string?, model: string? }
 local credit = ui.state("settings_commit_credit", nil :: Credit?)
 local worktrees = ui.state("settings_worktrees", nil :: Worktrees?)
 local titles = ui.state("settings_titles", nil :: Titles?)
-type Background = { keepRunningAfterQuit: boolean }
+type Background = { keepRunningAfterQuit: boolean, autoContinueAfterSleep: boolean? }
+local saving_background = ui.state("settings_saving_background", false)
 local background = ui.state("settings_background", nil :: Background?)
 local failed = ui.state("settings_engine_failed", {} :: { [string]: string })
 
@@ -116,6 +124,25 @@ local function change(name: string, into: State<any>, next: any, method: string,
 		end
 	end, function(err: any)
 		into:set(before)
+		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
+	end)
+end
+
+local function change_background(field: string, on: boolean)
+	local before = background:peek()
+	if not before or saving_background:peek() then
+		return
+	end
+	local updated = table.clone(before) :: any
+	updated[field] = on
+	saving_background:set(true)
+	background:set(updated)
+	engine("SetBackgroundSettings", { [field] = on }):after(function(value: any)
+		background:set(value or updated)
+		saving_background:set(false)
+	end, function(err: any)
+		background:set(before)
+		saving_background:set(false)
 		toast.show { title = ui.t("settings.engine.couldnt_save"):get(), body = says(err.message):get(), tone = "danger" }
 	end)
 end
@@ -289,11 +316,24 @@ function M.view(): Node
 						local b = background:get()
 						return if b then b.keepRunningAfterQuit else nil
 					end, function(on: boolean)
-						change("background", background, { keepRunningAfterQuit = on }, "SetBackgroundSettings", { keepRunningAfterQuit = on })
+						change_background("keepRunningAfterQuit", on)
 					end, function()
-						return background:get() == nil
+						return background:get() == nil or saving_background:get()
 					end),
 				}),
+				if wake_recovery then row("auto_continue_after_sleep", {
+					label = ui.t("settings.general.auto_continue_after_sleep.label"),
+					description = ui.t("settings.general.auto_continue_after_sleep.description"),
+					control = engine_switch(ui.t("settings.general.auto_continue_after_sleep.label"), function()
+						local b = background:get()
+						return if b then b.autoContinueAfterSleep else nil
+					end, function(on: boolean)
+						change_background("autoContinueAfterSleep", on)
+					end, function()
+						local b = background:get()
+						return not b or b.autoContinueAfterSleep == nil or saving_background:get()
+					end),
+				}) else nil,
 			},
 		},
 		ds.Settings.Section {

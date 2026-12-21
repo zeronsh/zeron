@@ -125,6 +125,8 @@
       "no_project": "无项目"
     },
     "working": {
+      "continue_turn": "继续",
+      "continue_hint": "已两分钟没有新输出。向当前轮次发送“Continue”。",
       "label": "运行中",
       "sending": "正在发送…",
       "word": "{word}…",
@@ -1233,6 +1235,11 @@
         "terms": "共同作者 署名 机器人 提交消息 co-author coauthor attribution bot commit message",
         "cloud": "Cloud 始终启用",
         "on": "智能体的提交会将 zeronsh[bot] 添加为共同作者"
+      },
+      "auto_continue_after_sleep": {
+        "label": "唤醒后自动继续中断的对话",
+        "description": "网络恢复 30 秒后，向断开连接的 Codex 轮次发送一次“Continue”。如果一分钟后仍反复断开连接，则停止该轮次并在同一对话中继续。",
+        "terms": "唤醒 睡眠 合盖 恢复 继续 中断 重新连接 网络 Codex"
       },
       "keep_running": {
         "label": "退出后让 Zeron 继续运行",

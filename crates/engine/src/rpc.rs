@@ -4357,6 +4357,18 @@ impl RpcService for EngineRpc {
                 }
                 Ok(RpcReply::Stream(watch_stream(merged)))
             }
+            methods::WATCH_QUIET_TURNS | methods::CONTINUE_QUIET_TURN => {
+                if !zeron_rpc::caller().is_local() {
+                    return Err(RpcError::Failed("Continuation is local to this device".into()));
+                }
+                let turns = self.sessions.quiet_turns();
+                if method == methods::WATCH_QUIET_TURNS {
+                    return Ok(RpcReply::Stream(turns.watch()));
+                }
+                let chat = params["chatId"].as_str().ok_or_else(|| RpcError::BadParams("missing chatId".into()))?;
+                let token = params["token"].as_str().ok_or_else(|| RpcError::BadParams("missing token".into()))?;
+                RpcReply::value(&turns.request(chat, token))
+            }
             methods::LOCAL_DEVICE => {
                 RpcReply::value(&serde_json::json!({ "deviceId": self.doc_host.device_id() }))
             }

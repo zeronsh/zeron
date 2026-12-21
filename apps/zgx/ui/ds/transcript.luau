@@ -188,6 +188,10 @@ local function strip(m: Message, row: State<Message>, hovered: () -> boolean): N
 		pt = ui.raw(LANE_TOP, "Zeron's 8 over the lane's 24-point line"),
 		items = "center",
 		justify = if mine then "end" else "start",
+		-- The empty actions strip overlays the working row while streaming.
+		pointer_events = function(): boolean
+			return row:get().streaming ~= true
+		end,
 		selectable = false,
 		ui.presence(function(): string?
 			local now = row:get()

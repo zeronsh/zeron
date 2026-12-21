@@ -25,6 +25,11 @@ pub enum HarnessError {
     NotSignedIn(String),
 }
 
+/// Shared by engine restart and same-thread recovery after sleep. The caller
+/// supplies the interruption reason and any context missing from the thread.
+pub const RESUME_INSTRUCTION: &str = "Continue where you left off. Anything you already completed, \
+    such as edits, commands or commits, is done: check before repeating it.";
+
 pub struct SteerMessage {
     pub prompt: String,
     pub message_id: Option<String>,
@@ -61,17 +66,39 @@ pub struct TurnControl {
     background: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     processes: std::sync::Arc<background::BackgroundWork>,
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    auto_continue_after_sleep: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    quiet_turns: Option<(QuietTurns, String)>,
     resume_path: Option<tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>>,
     recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl TurnControl {
+    pub fn with_quiet_turns(mut self, turns: QuietTurns, chat_id: String) -> Self {
+        self.quiet_turns = Some((turns, chat_id));
+        self
+    }
+
     pub fn with_resume_path(
         mut self,
         path: tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>,
     ) -> Self {
         self.resume_path = Some(path);
         self
+    }
+
+    /// Shared with the engine so changes apply to an already running Codex turn.
+    pub fn with_auto_continue_after_sleep(
+        mut self,
+        enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.auto_continue_after_sleep = Some(enabled);
+        self
+    }
+
+    fn auto_continue_after_sleep(&self) -> bool {
+        self.auto_continue_after_sleep
+            .as_ref()
+            .is_some_and(|enabled| enabled.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn stop_pending(&self) -> bool {
@@ -494,6 +521,8 @@ pub(crate) mod adapter_install;
 pub mod approval;
 pub mod archive_install;
 mod background;
+mod quiet;
+pub use quiet::QuietTurns;
 pub use background::{MarkOutcome, MarkRefused, OutputSource};
 pub mod bounded_file;
 mod catalog;

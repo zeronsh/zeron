@@ -95,6 +95,8 @@ pub mod methods {
     pub const DEVICE_STATS: &str = "DeviceStats";
     pub const ENGINE_READY: &str = "EngineReady";
     pub const STOP_ENGINE: &str = "StopEngine";
+    pub const WATCH_QUIET_TURNS: &str = "WatchQuietTurns";
+    pub const CONTINUE_QUIET_TURN: &str = "ContinueQuietTurn";
     pub const GET_BACKGROUND_SETTINGS: &str = "GetBackgroundSettings";
     pub const SET_BACKGROUND_SETTINGS: &str = "SetBackgroundSettings";
     pub const QUIT_CHECK: &str = "QuitCheck";
@@ -313,6 +315,8 @@ pub fn local_only(method: &str) -> bool {
         method,
         methods::ACCESS_TOKEN
             | methods::STEP_UP
+            | methods::WATCH_QUIET_TURNS
+            | methods::CONTINUE_QUIET_TURN
             | methods::GET_BACKGROUND_SETTINGS
             | methods::SET_BACKGROUND_SETTINGS
             | methods::QUIT_CHECK
@@ -622,6 +626,15 @@ mod tests {
             assert!(local_only(method), "{method}");
             assert!(peer_refused(method, &serde_json::Value::Null), "{method}");
             assert!(!agent_allowed(method), "{method}");
+        }
+    }
+
+    #[test]
+    fn quiet_turn_buttons_are_local_and_unavailable_to_agents() {
+        for method in [methods::WATCH_QUIET_TURNS, methods::CONTINUE_QUIET_TURN] {
+            assert!(local_only(method));
+            assert!(!agent_allowed(method));
+            assert!(peer_refused(method, &serde_json::Value::Null));
         }
     }
 
