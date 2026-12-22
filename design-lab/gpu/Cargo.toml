@@ -1,0 +1,10 @@
+[package]
+name = "lab-wgsl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+naga = { version = "=29.0.4", features = ["glsl-in","wgsl-out","wgsl-in"] }

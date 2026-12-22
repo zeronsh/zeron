@@ -147,6 +147,9 @@ function M.bind(b: Bind): { [string]: any }
 		if b.agent() == nil then
 			given["/"] = {}
 		elseif given["/"] == nil then
+			for _, row in ZeronCommands.rows({}, b.in_chat()) do
+				if row.zeron == "pen" then given["/"] = { row } end
+			end
 			return given
 		end
 		local slash = table.clone(given["/"] or {})

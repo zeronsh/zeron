@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Zeron Design capture",
+  "short_name": "Zeron capture",
+  "version": "1.0.0",
+  "description": "Send a page, an element or a picture of the visible area to Zeron Design as editable layers.",
+  "minimum_chrome_version": "111",
+  "permissions": ["activeTab", "scripting", "downloads"],
+  "action": {
+    "default_title": "Capture for Zeron Design",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" }
+  },
+  "icons": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" },
+  "background": { "service_worker": "background.js" },
+  "commands": {
+    "_execute_action": { "suggested_key": { "default": "Alt+Shift+Z" } }
+  }
+}

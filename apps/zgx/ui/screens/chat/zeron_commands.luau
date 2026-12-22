@@ -7,6 +7,7 @@ local M = {}
 export type Command = { name: string, detail: string, chat: boolean }
 
 M.CATALOG = {
+	{ name = "pen", detail = "Open a .pen project in Design Lab", chat = false },
 	{ name = "model", detail = "Zeron: choose agent, model, and reasoning", chat = false },
 	{ name = "new", detail = "Zeron: start a new conversation", chat = false },
 	{ name = "resume", detail = "Zeron: search and open conversations", chat = false },
@@ -20,6 +21,9 @@ M.CATALOG = {
 function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
 	local out = {}
 	for _, c in M.CATALOG do
+		if c.name == "pen" and not require("@app/screens/panel/board").available() then
+			continue
+		end
 		if c.chat and not in_chat then
 			continue
 		end
@@ -30,7 +34,7 @@ function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
 		table.insert(out, {
 			value = name,
 			label = `/{name}`,
-			detail = locale.s(`chat.zeron_commands.{c.name}`),
+			detail = if c.name == "pen" then c.detail else locale.s(`chat.zeron_commands.{c.name}`),
 			icon = "command",
 			consume = true,
 			zeron = c.name,
@@ -54,7 +58,9 @@ end
 
 function M.run(name: string, session: string?)
 	local req: any = require
-	if name == "model" then
+	if name == "pen" then
+		ui.invoke("app.run_menu_command", "design-lab/open-pen")
+	elseif name == "model" then
 		req("@app/screens/chat/shared").open_model_picker()
 	elseif name == "new" then
 		req("@app/screens/shell/route").new_chat()

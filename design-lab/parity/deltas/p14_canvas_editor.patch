@@ -1,0 +1,13 @@
+--- a/design-lab/parity/p14_libraries.py
++++ b/design-lab/parity/p14_libraries.py
+@@ -172,7 +172,9 @@
+     # original call is the fallback). Lane 05 may have added `page = ...`.
+     # (the shell knows its editor: two tabs on one Design share the source)
+     wrap_pastes(root, "tab/shell.luau", 2, 'require("./libraries").for_ctx(ext_ctx, source)')
+-    wrap_pastes(root, "tab/canvas.luau", 1)
++    # (the Canvas's own editor, given by lane 08's Shell patch as props.editor:
++    # two tabs on one Design share the source; without it, the source)
++    wrap_pastes(root, "tab/canvas.luau", 1, 'require("./libraries").for_ctx(props.editor, source)')
+ 
+     # Components tab: every page's Components, not only the open page's
+     # (lane 02 loads one page); linked library roots stay out.

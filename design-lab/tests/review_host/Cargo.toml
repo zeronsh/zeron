@@ -1,0 +1,17 @@
+# The real `zeron plugin design-review` loop (copied out of
+# apps/zeron/src/plugin_cli.rs at build time) with the plugin IPC replaced by
+# a Luau REPL running tests/review_host_bridge.luau. Its own workspace: not a
+# member of the repository's.
+[package]
+name = "review_host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+base64 = "0.22"
+anyhow = "1"
+
+[workspace]

@@ -18,3 +18,6 @@ CLAUDE.md
 .dev.vars
 .dev.vars.*
 .alchemy/
+
+/plugins/design/
+/design-lab/build/

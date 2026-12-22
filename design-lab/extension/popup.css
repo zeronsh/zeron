@@ -1,0 +1,29 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff; --fg: #18181b; --muted: #71717a; --hover: #f4f4f5; --line: #e4e4e7; --accent: #4f6bff; --bad: #dc2626;
+  font: 13px/1.35 Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #18181b; --fg: #f4f4f5; --muted: #a1a1aa; --hover: #27272a; --line: #2e2e33; --accent: #7c8cff; --bad: #f87171; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); width: 232px; }
+main { padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+header { display: flex; align-items: center; gap: 8px; padding: 4px 6px 8px; border-bottom: 1px solid var(--line); margin-bottom: 4px; min-width: 0; }
+.mark { width: 14px; height: 14px; border-radius: 4px; background: var(--accent); flex: none; }
+.host { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#capture-actions { display: flex; flex-direction: column; gap: 2px; }
+button {
+  all: unset; display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 6px; cursor: default;
+}
+button:hover, button:focus-visible { background: var(--hover); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+button[disabled] { opacity: .45; pointer-events: none; }
+button span { flex: 1; }
+svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+kbd { font-family: inherit; font-size: 11px; line-height: 1; min-width: 18px; text-align: center; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 2px 5px; }
+.toggle { display: flex; align-items: center; gap: 8px; padding: 6px 8px; color: var(--muted); }
+.toggle input { accent-color: var(--accent); margin: 0; }
+footer { min-height: 18px; padding: 2px 8px 0; color: var(--muted); }
+footer.bad { color: var(--bad); }
+footer:empty { display: none; }

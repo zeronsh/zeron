@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Zeron Design capture</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<main id="capture">
+  <header id="capture-head">
+    <span class="mark" aria-hidden="true"></span>
+    <span id="capture-host" class="host"></span>
+  </header>
+  <div id="capture-actions" role="menu">
+    <button id="act-page" role="menuitem" data-kind="page">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="1.5" width="10" height="13" rx="1.5"/><path d="M5.5 5h5M5.5 8h5M5.5 11h3"/></svg>
+      <span>Whole page</span><kbd>P</kbd>
+    </button>
+    <button id="act-viewport" role="menuitem" data-kind="viewport">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="1.5"/><path d="M1.5 6h13"/></svg>
+      <span>Visible area</span><kbd>V</kbd>
+    </button>
+    <button id="act-element" role="menuitem" data-kind="element">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5V3.5a1 1 0 0 1 1-1H5M11 2.5h1.5a1 1 0 0 1 1 1V5M13.5 11v1.5a1 1 0 0 1-1 1H11M5 13.5H3.5a1 1 0 0 1-1-1V11"/><path d="M6.5 6.5l4 1.6-1.7.7-.7 1.7z"/></svg>
+      <span>Pick element</span><kbd>E</kbd>
+    </button>
+    <button id="act-picture" role="menuitem" data-kind="picture">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><circle cx="5.5" cy="6.5" r="1.2"/><path d="M14.5 11l-3.5-3.5L4 13.5"/></svg>
+      <span>Picture</span><kbd>I</kbd>
+    </button>
+  </div>
+  <label id="capture-layout" class="toggle">
+    <input type="checkbox" id="opt-scroll" checked>
+    <span>Load lazy content first</span>
+  </label>
+  <footer id="capture-status" role="status" aria-live="polite"></footer>
+</main>
+<script src="popup.js"></script>
+</body>
+</html>

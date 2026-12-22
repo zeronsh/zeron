@@ -1,0 +1,48 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Northwind Fixture</title>
+<style>
+  body { margin: 0; font-family: "Inter", Arial, sans-serif; background: #fafaf9; color: #1c1917; }
+  header { display: flex; gap: 16px; align-items: center; padding: 12px 24px; background: #0f766e; color: white; }
+  header .logo { width: 24px; height: 24px; }
+  header nav a { color: #ccfbf1; text-decoration: none; margin-right: 12px; font-size: 14px; }
+  .hero { padding: 32px 24px; }
+  .hero h1 { font-size: 40px; line-height: 48px; letter-spacing: -1px; margin: 0 0 8px; text-transform: uppercase; }
+  .hero p { font-size: 16px; line-height: 24px; margin: 0; width: 320px; }
+  .cards { display: flex; gap: 20px; padding: 0 24px; }
+  .card { width: 200px; height: 120px; border-radius: 14px; padding: 16px; box-sizing: border-box;
+          background: linear-gradient(90deg, rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%);
+          border: 2px solid rgb(17, 24, 39); box-shadow: 0px 8px 24px -4px rgba(0, 0, 0, 0.25); color: white; }
+  .card.plain { background: oklch(0.6 0.2 30); border: 0; border-bottom: 3px dashed #333; }
+  .badge { display: inline-block; transform: rotate(30deg); background: #f59e0b; width: 60px; height: 20px; }
+  .clip { width: 100px; height: 40px; overflow: hidden; background-image: url("tile.png?token=bgsecret999&w=2"); }
+  .clip div { width: 300px; height: 300px; background: #a855f7; }
+  input { font-size: 14px; padding: 6px 8px; height: 32px; box-sizing: border-box; border: 1px solid #ccc; }
+  .tag::before { content: "New"; color: #be123c; font-size: 12px; }
+</style></head>
+<body>
+  <header id="top">
+    <svg class="logo" viewBox="0 0 24 24"><defs><symbol id="dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/></symbol></defs><use href="#dot" fill="#fde68a"/></svg>
+    <nav><a href="/pricing?token=abc123secret&amp;plan=team">Pricing</a><a href="/docs">Docs</a></nav>
+  </header>
+  <section class="hero">
+    <h1>Groceries planned</h1>
+    <p>Tell us <strong>what you like</strong> and we will plan a week of meals, with one shopping list for everyone.</p>
+  </section>
+  <div class="cards">
+    <article class="card" id="plan-team"><span>Team</span></article>
+    <article class="card plain" id="plan-solo">Solo</article>
+    <div class="badge" id="badge"></div>
+  </div>
+  <div class="clip" id="clipper"><div></div></div>
+  <form id="f"><input id="email" placeholder="you@example.com" value="person@private.test">
+  <input id="pw" type="password" value="hunter2"></form>
+  <img id="pic" alt="red" width="40" height="40" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGM4IWcDRwzEcQDgQxIh0JD36gAAAABJRU5ErkJggg==">
+  <span class="tag" id="tagged"> item</span>
+  <my-widget id="widget"></my-widget>
+  <button id="go" onclick="this.textContent='Clicked'">Go</button>
+  <script>
+    customElements.define('my-widget', class extends HTMLElement { constructor() { super(); const r = this.attachShadow({mode:'open'}); r.innerHTML = '<div style="width:80px;height:30px;background:#22c55e">Shadow</div>'; } });
+    function PlanCard() {}
+    document.getElementById('plan-team')['__reactFiber$x1'] = { type: 'article', return: { type: PlanCard, return: null } };
+  </script>
+</body></html>

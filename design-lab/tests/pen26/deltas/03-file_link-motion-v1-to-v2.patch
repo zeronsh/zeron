@@ -1,0 +1,25 @@
+--- a/design-lab/overlay/engine/file_link.luau
++++ b/design-lab/overlay/engine/file_link.luau
+@@ -579,13 +579,20 @@
+ 			D.Designs.rollback(d)
+ 			error(err, 0)
+ 		end
+-		local c = D.Designs.commit(d, "Reload from disk", "person")
++		local okc, c = pcall(D.Designs.commit, d, "Reload from disk", "person")
++		if not okc then
++			-- (lane 26) the temporary design's motion goes; the design's stays
++			if motion_plan then
++				pcall(motion_plan.finish, false)
++			end
++			error(c, 0)
++		end
+ 		if c then
+ 			tell_changed(d, c, "person", "Reload from disk")
+ 		end
+ 		local motion = nil
+ 		if motion_plan then
+-			local okm, res = pcall(motion_plan.finish, true)
++			local okm, res = pcall(motion_plan.finish, true, c) -- c: the step whose undo brings motion back
+ 			motion = if okm and type(res) == "table" then res else { status = "failed", warning = "Motion was not reloaded: " .. tostring(res) }
+ 			if type(motion.warning) == "string" then
+ 				made.warnings = made.warnings or {}

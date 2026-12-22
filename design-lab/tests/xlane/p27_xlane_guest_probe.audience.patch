@@ -1,0 +1,125 @@
+Lane 28 test delta for lane 27's design-lab/tests/p27_xlane_guest_probe.luau (27 at 792ebb851),
+for 01 to adopt with lane 28 at or after the commit that adds this file. Test-only.
+Why: guest comments belong to the link (and generation) or request they came from (lane 28
+review.md v6). The old probe expected two different links to see one guest pin and both counts
+to drop. Now ana2 (a second session on ana's link) is the positive control, bea (another link)
+the negative one, and counts are checked per audience before and after.
+Apply from the repository root: git apply design-lab/tests/xlane/p27_xlane_guest_probe.audience.patch
+The adapted file is also here whole: p27_xlane_guest_probe.audience.luau
+
+--- a/design-lab/tests/p27_xlane_guest_probe.luau
++++ b/design-lab/tests/p27_xlane_guest_probe.luau
+@@ -7,6 +7,10 @@
+ --   RUN/build/design-lab (assembled, zeron.luau replaced), RUN/tests/{this,
+ --   review_support, review_host_bridge (lane 28), workspace_db (lane 29)}
+ -- Test names start with their group: guest:, malformed:, guard:, owner:.
++-- Audience rule (lane 28 56fd65ecd): a guest's thread belongs to the link (and
++-- generation) it was written through. ana2, a second session on ana's link, is
++-- the positive control; bea, on another link, the negative one. Counts are
++-- checked per audience, before and after.
+ 
+ local B = require("./review_host_bridge")
+ local S = require("./review_support")
+@@ -61,7 +65,7 @@
+ end
+ local PNG = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGP8z8Dwn4GBgYGJAQoAAA4tAQP5ZOBBAAAAAElFTkSuQmCC"
+ 
+-local sid, base, ana, bea
++local sid, base, ana, ana2, bea
+ local guest_thread, team, shared_ref, team_ref
+ local SECRETS = {}
+ 
+@@ -95,12 +99,12 @@
+ end
+ -- every check after setup needs it: a skipped setup must never pass vacuously
+ local function ready()
+-	assert(type(ana) == "string" and type(bea) == "string" and type(guest_thread) == "string" and type(team) == "table" and type(team.id) == "string",
++	assert(type(ana) == "string" and type(ana2) == "string" and type(bea) == "string" and type(guest_thread) == "string" and type(team) == "table" and type(team.id) == "string",
+ 		"setup didn't complete: nothing below proves anything")
+ end
+ local function closed(label: string)
+ 	ready()
+-	for _, who in { ana, bea } do
++	for _, who in { ana, ana2, bea } do
+ 		local raw, st = guest_view(who)
+ 		local l = leaks(raw)
+ 		ok(#l == 0, label .. ": nothing internal reaches a guest (" .. table.concat(l, ", ") .. ")")
+@@ -124,7 +128,10 @@
+ 	local _, e1 = http("POST", base .. "exchange", { body = { k = l1.token } })
+ 	local _, e2 = http("POST", base .. "exchange", { body = { k = l2.token } })
+ 	ana, bea = e1.session, e2.session
++	local _, e3 = http("POST", base .. "exchange", { body = { k = l1.token } })
++	ana2 = e3.session
+ 	eq((http("POST", base .. "identity", { auth = ana, body = { name = "Ana" } })), 200)
++	eq((http("POST", base .. "identity", { auth = ana2, body = { name = "Ana" } })), 200, "a second session on ana's link")
+ 	eq((http("POST", base .. "identity", { auth = bea, body = { name = "Ana" } })), 200, "a second Ana")
+ 	local _, c = http("POST", base .. "comment", { auth = ana, body = { rev = p.n, screen = "home", x = 0.5, y = 0.5, text = "Guest asks: bigger logo" } })
+ 	guest_thread = c.thread
+@@ -144,33 +151,45 @@
+ 
+ test("guest: internal threads, their replies and every comment picture stay out of state, revisions, frames and downloads", function()
+ 	ready()
+-	for _, who in { ana, bea } do
++	for _, who in { ana, ana2, bea } do
+ 		local raw, st = guest_view(who)
+ 		local l = leaks(raw)
+ 		ok(#l == 0, "nothing internal or attached reaches a guest (" .. table.concat(l, ", ") .. ")")
+-		ok(find(st.threads, function(t)
++		local listed = find(st.threads, function(t)
+ 			return t.id == guest_thread
+-		end), "the shared guest thread is listed")
++		end) ~= nil
++		if who == bea then
++			ok(not listed, "another link never lists the guest's thread (negative control)")
++			ok(not string.find(raw, "Guest asks: bigger", 1, true) and not string.find(raw, guest_thread, 1, true), "nor its text or id")
++		else
++			ok(listed, "the guest thread is listed on its own link (both sessions)")
++		end
+ 	end
+ end)
+ 
+ test("guest: the person flags the guest's own thread; it leaves both guests' views and its count", function()
+ 	ready()
+-	local _, before = http("GET", base .. "state", { auth = bea })
++	-- per audience: the guest's link (both sessions) drops by one, the other link is unchanged
++	local before = {}
++	for _, who in { ana, ana2, bea } do
++		local _, st = http("GET", base .. "state", { auth = who })
++		before[who] = #st.threads
++	end
++	ok(before[ana] == before[ana2] and before[bea] == before[ana] - 1, "before: the guest's link lists one more thread than the other link")
+ 	owner("comment_visibility", { id = guest_thread, internal = true })
+ 	table.insert(SECRETS, "Guest asks: bigger")
+ 	table.insert(SECRETS, guest_thread)
+-	for _, who in { ana, bea } do
++	for who, drop in { [ana] = 1, [ana2] = 1, [bea] = 0 } do
+ 		local raw, st = guest_view(who)
+ 		local l = leaks(raw)
+ 		ok(#l == 0, "flagged thread gone (" .. table.concat(l, ", ") .. ")")
+-		eq(#st.threads, #before.threads - 1, "count drops by one")
++		eq(#st.threads, before[who] - drop, if drop == 1 then "count drops by one on the guest's link" else "count unchanged on the other link")
+ 	end
+ end)
+ 
+ test("guest: reply, resolve and reopen on an internal thread are refused as missing, even by its author", function()
+ 	ready()
+-	for _, who in { ana, bea } do
++	for _, who in { ana, ana2, bea } do
+ 		for _, id in { guest_thread, team.id } do
+ 			eq((http("POST", base .. "comment", { auth = who, body = { thread = id, text = "still there?" } })), 404, "reply")
+ 			eq((http("POST", base .. "comment", { auth = who, body = { thread = id, action = "resolve" } })), 404, "resolve")
+@@ -265,6 +284,14 @@
+ 	ok(find(st.threads, function(t)
+ 		return t.id == guest_thread
+ 	end), "back for guests")
++	local _, st2 = http("GET", base .. "state", { auth = ana2 })
++	ok(find(st2.threads, function(t)
++		return t.id == guest_thread
++	end), "back for the second session on the guest's link")
++	local _, st3 = http("GET", base .. "state", { auth = bea })
++	ok(not find(st3.threads, function(t)
++		return t.id == guest_thread
++	end), "still not on the other link")
+ 	ok(not find(st.threads, function(t)
+ 		return t.id == team.id
+ 	end), "the agent's thread stays internal")
