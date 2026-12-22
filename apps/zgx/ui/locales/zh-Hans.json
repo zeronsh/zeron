@@ -676,7 +676,9 @@
       "copy_code": "拷贝代码",
       "copied": "已拷贝",
       "view_named": "查看 {name}",
-      "done": "完成"
+      "done": "完成",
+      "footnote_ref": "脚注 {n}",
+      "footnote_back": "返回引用 {n}"
     },
     "mermaid": {
       "show_source": "显示源代码",

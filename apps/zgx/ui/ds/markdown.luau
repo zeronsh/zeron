@@ -296,6 +296,14 @@ local function veil_pieces(fading: { VeilChunk }, from: number, to: number, piec
 	end
 end
 
+type FootnoteNav = {
+	jump_to_note: (n: number, occ: number) -> (),
+	jump_to_cite: (n: number) -> (),
+	bind_note: (n: number, r: Ref) -> (),
+	flash_bg: (block_index: number) -> () -> string?,
+	note_index: (n: number) -> number?,
+}
+
 type Ctx = {
 	veil: Veil?,
 	veil_seed: boolean?,
@@ -306,12 +314,14 @@ type Ctx = {
 	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
-	tasks: { [any]: number },
+	tasks: { [number]: { number } },
+	task_cursor: { list: { number }, i: number }?,
 	pictures: ReplyPicture.Pictures?,
 	group: string?,
 	find: { q: string, cur: number, n: number }?,
 	small: boolean?,
 	source: (() -> string)?,
+	fn_nav: FootnoteNav?,
 }
 
 local orders: { [string]: { ReplyPicture.Entry } } = {}
@@ -364,24 +374,51 @@ local function without_box(item: { MarkdownBlock }): { MarkdownBlock }
 	return out
 end
 
-local function number_tasks(list: { MarkdownBlock }, into: { [any]: number })
-	local n = 0
-	local function walk(bs: { MarkdownBlock })
+local function number_tasks(list: { MarkdownBlock }, into: { [number]: { number } })
+	table.clear(into)
+	local body_map = MarkdownFind.task_map(list)
+	local body_counter = { n = 0 }
+	local function collect(bs: { MarkdownBlock }, map: { number }?, counter: { n: number }, out: { number })
 		for _, b in bs do
 			if b.t == "ul" or b.t == "ol" then
 				for _, item in b.items do
 					if task_of(item) ~= nil then
-						n += 1
-						into[item] = n
+						counter.n += 1
+						local mapped = if map then map[counter.n] else counter.n
+						table.insert(out, mapped or 0)
 					end
-					walk(item)
+					collect(item, map, counter, out)
 				end
 			elseif b.t == "quote" then
-				walk(b.b)
+				collect(b.b, map, counter, out)
 			end
 		end
 	end
-	walk(list)
+	for idx, b in list do
+		local out: { number } = {}
+		if (b :: any).t == "footnote" then
+			local fn_b = b :: any
+			collect(fn_b.blocks or {}, fn_b.tasks, { n = 0 }, out)
+		else
+			collect({ b }, body_map, body_counter, out)
+		end
+		if #out > 0 then
+			into[idx] = out
+		end
+	end
+end
+
+local function with_block_tasks(ctx: Ctx?, n: number): Ctx?
+	if not ctx or not ctx.task then
+		return ctx
+	end
+	local list = ctx.tasks[n]
+	if not list then
+		return ctx
+	end
+	local next_ctx = table.clone(ctx)
+	next_ctx.task_cursor = { list = list, i = 0 }
+	return next_ctx
 end
 
 
@@ -444,7 +481,7 @@ local function attached_runs(list: { MarkdownRun }, ctx: Ctx?): { MarkdownRun }
 	local out: { MarkdownRun }? = nil
 	for i, r in list do
 		local pieces: { MarkdownRun }? = nil
-		if not r.a and not r.c and not r.img and type(r.x) == "string" and string.find(r.x, "(attachment: ", 1, true) then
+		if not r.a and not r.c and not r.img and not (r :: any).fn and type(r.x) == "string" and string.find(r.x, "(attachment: ", 1, true) then
 			local at, copied = 1, 1
 			while true do
 				local s, e, name = string.find(r.x, ATTACHED, at)
@@ -533,7 +570,7 @@ local function autolinked(list: { MarkdownRun }): { MarkdownRun }
 	local out: { MarkdownRun }? = nil
 	for i, r in list do
 		local pieces: { MarkdownRun }? = nil
-		if not r.a and not r.c and not r.img and type(r.x) == "string" and string.find(r.x, "https?://") then
+		if not r.a and not r.c and not r.img and not (r :: any).fn and type(r.x) == "string" and string.find(r.x, "https?://") then
 			pieces = {}
 			local at, copied = 1, 1
 			while true do
@@ -582,7 +619,30 @@ end
 
 local PENDING_LINK = "zgx:pending-link"
 
-local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
+local FOOTNOTE_FONT = "Geist"
+local FOOTNOTE_PAD = { 2, 0 }
+local FOOTNOTE_BACK_PAD = { 3, 0 }
+
+local function footnote_back_span(n: number, nav: FootnoteNav?): any
+	return ui.span {
+		"↩",
+		literal = true,
+		font = FOOTNOTE_FONT,
+		color = "$text.tertiary",
+		underline = false,
+		padding = FOOTNOTE_BACK_PAD,
+		hover = { underline = false, color = "$accent" },
+		label = locale.s("ds.markdown.footnote_back", { n = n }),
+		on_click = function(): boolean
+			if nav then
+				nav.jump_to_cite(n)
+			end
+			return true
+		end,
+	}
+end
+
+local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?, tail_spans: { any }?): Node
 	list = attached_runs(autolinked(list), ctx)
 	local size, line = size_of(ctx)
 	local props: { [any]: any } = {
@@ -614,13 +674,22 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		end
 		fading = veil_chunks(veil, veil_id, table.concat(flat), if ctx then ctx.veil_seed else nil)
 	end
-	local function emit(span: { [any]: any }, text: string)
+	local function emit(span: { [any]: any }, text: string, atomic: boolean?)
 		local from, to = pos + 1, pos + #text
 		pos = to
-		if span.icon then
+		if atomic or span.icon then
 			for i, m in marks do
 				if m[1] <= to and m[2] >= from then
 					span.bg = if base + i == cur then "$zeron.editor.match_current" else "$zeron.editor.match"
+				end
+			end
+			if atomic and #fading > 0 and #marks == 0 and span[1] == text and veil then
+				local newest: VeilChunk? = nil
+				veil_pieces(fading, from, to, function(_s: number, _e: number, c: VeilChunk?)
+					newest = c or newest
+				end)
+				if newest then
+					span.color = veil_color(veil, span.color or props.color, newest)
 				end
 			end
 			table.insert(props, ui.span(span))
@@ -707,6 +776,24 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		if r.s then
 			span.strike = true
 		end
+		local fn_ref = (r :: any).fn
+		if fn_ref then
+			span.font = FOOTNOTE_FONT
+			span.color = accented_ink(span.color)
+			span.underline = false
+			span.padding = FOOTNOTE_PAD
+			span.hover = { underline = true, color = "$accent" }
+			span.label = locale.s("ds.markdown.footnote_ref", { n = fn_ref.n })
+			local nav = if ctx then ctx.fn_nav else nil
+			span.on_click = function(): boolean
+				if nav then
+					nav.jump_to_note(fn_ref.n, fn_ref.occ)
+				end
+				return true
+			end
+			emit(span, r.x, true)
+			continue
+		end
 		if r.c then
 			span.font = look.code_family()
 			span.bg = "$zeron.prose.code_wash"
@@ -781,6 +868,11 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			emit(span, r.x)
 		end
 	end
+	if tail_spans then
+		for _, extra in tail_spans do
+			table.insert(props, extra)
+		end
+	end
 	return ui.rich(props)
 end
 
@@ -788,10 +880,10 @@ local TABLE_SHORT = 20
 local TABLE_FLOOR = 144
 local TABLE_SHARE = 40
 
-local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
+local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?, tail_spans: { any }?): Node
 	local asked = if ctx then ctx.link_chip else nil
 	if not asked then
-		return runs_now(list, style, ctx, veil_id)
+		return runs_now(list, style, ctx, veil_id, tail_spans)
 	end
 	local targets: { string } = {}
 	for _, r in list do
@@ -800,7 +892,7 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 		end
 	end
 	if #targets == 0 then
-		return runs_now(list, style, ctx, veil_id)
+		return runs_now(list, style, ctx, veil_id, tail_spans)
 	end
 	return ui.presence(function(): string
 		local says: { string } = {}
@@ -810,7 +902,7 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 		end
 		return table.concat(says, "|")
 	end, function(): Node
-		return runs_now(list, style, ctx, veil_id)
+		return runs_now(list, style, ctx, veil_id, tail_spans)
 	end)
 end
 
@@ -1402,7 +1494,15 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?
 		local start = if b.t == "ol" then b.start else 1
 		for i, item in b.items do
 			local done = if ctx and ctx.task then task_of(item) else nil
-			local k = if done ~= nil and ctx then ctx.tasks[item] else nil
+			local k: number? = nil
+			if done ~= nil and ctx and ctx.task_cursor then
+				local cursor = ctx.task_cursor
+				cursor.i += 1
+				local idx = cursor.list[cursor.i]
+				if idx and idx > 0 then
+					k = idx
+				end
+			end
 			local lead = marker(ordered, start + i - 1, ctx)
 			local body = item
 			if done ~= nil and k and ctx and ctx.task then
@@ -1445,6 +1545,76 @@ local function block(b: MarkdownBlock, ink: string?, ctx: Ctx?, veil_id: string?
 			ui.div { w = 2, shrink = 0, rounded = "$radius.full", bg = "$zeron.prose.quote_rail" },
 			ui.column { grow = 1, min_w = 0, gap = "$space.3", blocks(b.b, "$text.secondary", ctx, if veil_id then `{veil_id}.q` else nil) },
 		}
+	elseif (b :: any).t == "footnote" then
+		local fn_b = b :: any
+		local fn_ctx: Ctx = if ctx then table.clone(ctx) else { tasks = {} }
+		fn_ctx.small = true
+		local fn_ink = ink or "$text.secondary"
+		local fn_veil = if veil_id then `{veil_id}.fn{fn_b.n}` else nil
+		local nav = if ctx then ctx.fn_nav else nil
+		local back_span = footnote_back_span(fn_b.n, nav)
+		local children: { Node } = {}
+		local inner: { MarkdownBlock } = fn_b.blocks or {}
+		local last = inner[#inner]
+		if last and last.t == "p" then
+			for i = 1, #inner - 1 do
+				local cid = if fn_veil then `{fn_veil}.{i}` else nil
+				table.insert(children, block(inner[i], fn_ink, fn_ctx, cid))
+			end
+			local last_id = if fn_veil then `{fn_veil}.{#inner}` else nil
+			table.insert(
+				children,
+				runs(last.s, { color = fn_ink }, fn_ctx, last_id, { ui.span { " ", literal = true }, back_span })
+			)
+		else
+			for i, child in inner do
+				local cid = if fn_veil then `{fn_veil}.{i}` else nil
+				table.insert(children, block(child, fn_ink, fn_ctx, cid))
+			end
+			local size, line = size_of(fn_ctx)
+			table.insert(
+				children,
+				ui.rich {
+					wrap = true,
+					text_size = size,
+					line_height = line,
+					color = fn_ink,
+					back_span,
+				}
+			)
+		end
+		local item_row = ui.row {
+			role = "listitem",
+			w_full = true,
+			min_w = 0,
+			items = "start",
+			marker(true, fn_b.n, fn_ctx),
+			ui.column { grow = 1, min_w = 0, gap = "$space.2", children },
+		}
+		local item_node: Node = item_row
+		if nav then
+			local r = ui.ref()
+			nav.bind_note(fn_b.n, r)
+			local block_idx = nav.note_index(fn_b.n)
+			item_node = ui.div {
+				ref = r,
+				w_full = true,
+				min_w = 0,
+				rounded = "$radius.sm",
+				bg = if block_idx then nav.flash_bg(block_idx) else nil,
+				item_row,
+			}
+		end
+		if fn_b.first then
+			return ui.column {
+				w_full = true,
+				min_w = 0,
+				gap = "$space.3",
+				ui.div { w_full = true, h = 1, my = "$space.1", bg = "$border" },
+				item_node,
+			}
+		end
+		return item_node
 	elseif b.t == "hr" then
 		return ui.div { w_full = true, h = 1, my = "$space.2", bg = "$border" }
 	elseif b.t == "table" then
@@ -1621,6 +1791,12 @@ local function estimate(b: any): number
 		return h
 	elseif t == "img" then
 		return 412
+	elseif t == "footnote" then
+		local h = if b.first then 18 else 0
+		for _, inner in b.blocks or {} do
+			h += estimate(inner)
+		end
+		return math.max(h, 24)
 	elseif t == "pics" then
 		return 240 * math.ceil(#((b :: any).list or {}) / 3)
 	end
@@ -1628,34 +1804,203 @@ local function estimate(b: any): number
 end
 
 local top_lists = 0
-local free_lists: { number } = {}
-local function own_list(): State<{ any }>
-	local ok, made = pcall(function(): State<{ any }>
-		return ui.use_state({} :: { any })
+local free_states: { [string]: { number } } = {}
+local function own_state<T>(prefix: string, initial: T): State<T>
+	local ok, made = pcall(function(): State<T>
+		return ui.use_state(initial)
 	end)
 	if ok then
 		return made
 	end
-	local id = table.remove(free_lists)
+	local pool = free_states[prefix]
+	if not pool then
+		pool = {}
+		free_states[prefix] = pool
+	end
+	local id = table.remove(pool)
 	if not id then
 		top_lists += 1
 		id = top_lists
 	end
-	local list = ui.state(`markdown_blocks_{id}`, {} :: { any })
-	list:set({})
+	local s = ui.state(`{prefix}_{id}`, initial)
+	s:set(initial)
 	pcall(ui.on_cleanup, function()
-		list:set({})
-		table.insert(free_lists, id)
+		s:set(if type(initial) == "table" then {} :: any else initial)
+		table.insert(pool, id)
 	end)
-	return list
+	return s
+end
+
+local function own_list(): State<{ any }>
+	return own_state("markdown_blocks", {} :: { any })
+end
+
+local function list_has_footnotes(list: { MarkdownBlock }): boolean
+	local last = list[#list]
+	return last ~= nil and (last :: any).t == "footnote"
+end
+
+local function scan_runs_fn(list: { any }, block_idx: number, cites: { [number]: { [number]: number } }, has_cite: { [number]: boolean })
+	for _, r in list do
+		local fn_ref = r.fn
+		if fn_ref then
+			local by_occ = cites[fn_ref.n]
+			if not by_occ then
+				by_occ = {}
+				cites[fn_ref.n] = by_occ
+			end
+			if not by_occ[fn_ref.occ] then
+				by_occ[fn_ref.occ] = block_idx
+			end
+			has_cite[block_idx] = true
+		end
+	end
+end
+
+local function scan_blocks_fn(bs: { any }, block_idx: number, cites: { [number]: { [number]: number } }, has_cite: { [number]: boolean })
+	for _, b in bs do
+		if b.t == "p" or b.t == "h" then
+			scan_runs_fn(b.s, block_idx, cites, has_cite)
+		elseif b.t == "ul" or b.t == "ol" then
+			for _, item in b.items do
+				scan_blocks_fn(item, block_idx, cites, has_cite)
+			end
+		elseif b.t == "quote" then
+			scan_blocks_fn(b.b, block_idx, cites, has_cite)
+		elseif b.t == "table" then
+			for _, cell in b.head do
+				scan_runs_fn(cell, block_idx, cites, has_cite)
+			end
+			for _, row in b.rows do
+				for _, cell in row do
+					scan_runs_fn(cell, block_idx, cites, has_cite)
+				end
+			end
+		elseif b.t == "footnote" then
+			scan_blocks_fn(b.blocks, block_idx, cites, has_cite)
+		end
+	end
+end
+
+type FootnoteIndex = {
+	notes: { [number]: number },
+	cites: { [number]: { [number]: number } },
+	cite_blocks: { [number]: boolean },
+}
+
+local function index_footnotes(list: { MarkdownBlock }, index: FootnoteIndex)
+	table.clear(index.notes)
+	table.clear(index.cites)
+	table.clear(index.cite_blocks)
+	if not list_has_footnotes(list) then
+		return
+	end
+	for idx, b in list do
+		if (b :: any).t == "footnote" then
+			index.notes[(b :: any).n] = idx
+		end
+		scan_blocks_fn({ b }, idx, index.cites, index.cite_blocks)
+	end
 end
 
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
+	local fn_index: FootnoteIndex = { notes = {}, cites = {}, cite_blocks = {} }
+	local last_occ: { [number]: number } = {}
+	local block_refs: { [number]: Ref } = {}
+	local flash_block = own_state("markdown_fn_flash", 0)
+	local jump_block = own_state("markdown_fn_jump", 0)
+	local flash_seq = 0
+	local jump_seq = 0
+
+	local function scroll_ref(r: Ref): boolean
+		local el = r:peek()
+		if not el then
+			return false
+		end
+		;(el :: any):focus({ scroll = false })
+		;(el :: any):scroll_into_view({ block = "center", animate = not Motion.reduced_now() })
+		return true
+	end
+
+	local function scroll_to_block(target: number)
+		flash_seq += 1
+		local fseq = flash_seq
+		flash_block:set(target)
+		ui.after(900, function()
+			if flash_seq == fseq then
+				flash_block:set(0)
+			end
+		end)
+
+		jump_seq += 1
+		local jseq = jump_seq
+		local r = block_refs[target]
+		if r and scroll_ref(r) then
+			jump_block:set(0)
+			return
+		end
+		jump_block:set(target)
+		ui.after(600, function()
+			if jump_seq == jseq and jump_block:peek() == target then
+				jump_block:set(0)
+			end
+		end)
+	end
+
+	local function fulfill_jump(block_idx: number, r: Ref)
+		block_refs[block_idx] = r
+		if jump_block:peek() == block_idx then
+			local jseq = jump_seq
+			ui.after(0, function()
+				if jump_seq == jseq and jump_block:peek() == block_idx then
+					scroll_ref(r)
+					ui.after(100, function()
+						if jump_seq == jseq and jump_block:peek() == block_idx then
+							jump_block:set(0)
+						end
+					end)
+				end
+			end)
+		end
+	end
+
+	local fn_nav: FootnoteNav = {
+		jump_to_note = function(n: number, occ: number)
+			last_occ[n] = occ
+			local target = fn_index.notes[n]
+			if target then
+				scroll_to_block(target)
+			end
+		end,
+		jump_to_cite = function(n: number)
+			local occ = last_occ[n] or 1
+			local cites = fn_index.cites[n]
+			local target = if cites then (cites[occ] or cites[1]) else nil
+			if target then
+				scroll_to_block(target)
+			end
+		end,
+		bind_note = function(n: number, r: Ref)
+			local idx = fn_index.notes[n]
+			if idx then
+				fulfill_jump(idx, r)
+			end
+		end,
+		flash_bg = function(block_idx: number): () -> string?
+			return function(): string?
+				return if flash_block:get() == block_idx then "$zeron.editor.reveal" else nil
+			end
+		end,
+		note_index = function(n: number): number?
+			return fn_index.notes[n]
+		end,
+	}
+
 	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
-		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
-		else nil
+		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small, fn_nav = fn_nav }
+		else { tasks = {}, fn_nav = fn_nav }
 	if type(text) == "function" then
 		ctx = ctx or { tasks = {} }
 		;(ctx :: Ctx).source = text
@@ -1682,21 +2027,37 @@ return function(props: Props): Node
 		ui.on_cleanup(track(r))
 		return ui.div { ref = r, w_full = true, min_w = 0, node }
 	end
+	local function fn_wrap(b: MarkdownBlock, n: number, node: Node): Node
+		if not fn_index.cite_blocks[n] or (b :: any).t == "footnote" then
+			return node
+		end
+		local r = ui.ref()
+		fulfill_jump(n, r)
+		return ui.div {
+			ref = r,
+			w_full = true,
+			min_w = 0,
+			rounded = "$radius.sm",
+			bg = fn_nav.flash_bg(n),
+			mb = if b.t == "h" then ui.raw(-6, "a heading sits closer to what it heads") else nil,
+			node,
+		}
+	end
 	local find = props.find
 	local function marked(b: MarkdownBlock, n: number, q: string?, k: number, seed: boolean?): Node
 		local id = if ctx and ctx.veil then tostring(n) else nil
-		local use_ctx = ctx
-		if seed and ctx and ctx.veil then
-			local seeded = table.clone(ctx)
+		local use_ctx = with_block_tasks(ctx, n)
+		if seed and use_ctx and use_ctx.veil then
+			local seeded = table.clone(use_ctx)
 			seeded.veil_seed = true
 			use_ctx = seeded
 		end
 		if not find or not q or q == "" then
-			return boxed(block(b, ink, use_ctx, id))
+			return boxed(fn_wrap(b, n, block(b, ink, use_ctx, id)))
 		end
 		local mine: Ctx = if use_ctx then table.clone(use_ctx) else { tasks = {} }
 		mine.find = { q = string.lower(q), cur = k, n = 0 }
-		local node = block(b, ink, mine, id)
+		local node = fn_wrap(b, n, block(b, ink, mine, id))
 		local reveal = (find :: Find).reveal
 		if k == 0 or not reveal then
 			return boxed(node)
@@ -1730,15 +2091,21 @@ return function(props: Props): Node
 	end
 	local function top(b: MarkdownBlock, n: number): Node
 		local id = if ctx and ctx.veil then tostring(n) else nil
+		local use_ctx = with_block_tasks(ctx, n)
 		if not find then
-			return boxed(block(b, ink, ctx, id))
+			return boxed(fn_wrap(b, n, block(b, ink, use_ctx, id)))
 		end
 		local f = find :: Find
 		local r = ui.ref()
+		if fn_index.cite_blocks[n] and (b :: any).t ~= "footnote" then
+			fulfill_jump(n, r)
+		end
 		return boxed(ui.div {
 			ref = r,
 			w_full = true,
 			min_w = 0,
+			rounded = if fn_index.cite_blocks[n] and (b :: any).t ~= "footnote" then "$radius.sm" else nil,
+			bg = if fn_index.cite_blocks[n] and (b :: any).t ~= "footnote" then fn_nav.flash_bg(n) else nil,
 			mb = if b.t == "h" then ui.raw(-6, "a heading sits closer to what it heads") else nil,
 			ui.presence(function(): string
 				local q = f.query()
@@ -1750,7 +2117,8 @@ return function(props: Props): Node
 				return `{k}:{q}`
 			end, function(sig: string): Node
 				local k, q = string.match(sig, "^(%d+):(.*)$")
-				local mine: Ctx = if ctx then table.clone(ctx) else { tasks = {} }
+				local base_ctx = with_block_tasks(ctx, n)
+				local mine: Ctx = if base_ctx then table.clone(base_ctx) else { tasks = {} }
 				mine.find = if q and q ~= "" then { q = string.lower(q), cur = tonumber(k) or 0, n = 0 } else nil
 				if mine.find and mine.find.cur > 0 and f.reveal then
 					local reveal = f.reveal
@@ -1802,7 +2170,9 @@ return function(props: Props): Node
 			local live = w.live
 			local c = if find then find.current() else nil
 			local holds = c ~= nil and find ~= nil and c.key == w.key and (c.block - 1) // CHUNK + 1 == at
-			local raw_shows = (live ~= nil and live() and last()) or holds or seen :: boolean
+			local jt = jump_block:peek()
+			local holds_jump = jt > 0 and (jt - 1) // CHUNK + 1 == at
+			local raw_shows = (live ~= nil and live() and last()) or holds or holds_jump or seen :: boolean
 			local shows = raw_shows
 			if near:peek() ~= shows then
 				flips += 1
@@ -1950,6 +2320,7 @@ return function(props: Props): Node
 				opts.first = if c and c.key == window.key then c.block else nil
 			end
 			local list = parse(text(), opts)
+			index_footnotes(list, fn_index)
 			if ctx and ctx.task then
 				ctx.tasks = {}
 				number_tasks(list, ctx.tasks)
@@ -2008,6 +2379,7 @@ return function(props: Props): Node
 				if live then
 					live()
 				end
+				jump_block:get()
 				for at = 1, runs:len() do
 					local j = judges[at]
 					if j then
@@ -2035,6 +2407,7 @@ return function(props: Props): Node
 	elseif track then
 		local out: { Node } = {}
 		local list = parse(text, opts)
+		index_footnotes(list, fn_index)
 		if ctx and ctx.task then
 			number_tasks(list, ctx.tasks)
 		end
@@ -2044,10 +2417,11 @@ return function(props: Props): Node
 		column[1] = out
 	else
 		local list = parse(text, opts)
+		index_footnotes(list, fn_index)
 		if ctx and ctx.task then
 			number_tasks(list, ctx.tasks)
 		end
-		if find then
+		if find or list_has_footnotes(list) or (ctx and ctx.task) then
 			local out: { Node } = {}
 			for i, b in list do
 				table.insert(out, top(b, i))
