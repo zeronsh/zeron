@@ -196,6 +196,20 @@ pub enum SubagentStatus {
     Failed,
 }
 
+fn subagent_status_for_completion(tool_id: &str, status: zeron_proto::DoneStatus) -> SubagentStatus {
+    use zeron_proto::DoneStatus;
+    // An interrupted OMP worker did not finish. Keep the existing document
+    // status vocabulary so older peers can still deserialize the tool row.
+    let omp_worker = tool_id.strip_prefix("omp_worker_").is_some_and(|id| {
+        id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    match status {
+        DoneStatus::Errored => SubagentStatus::Failed,
+        DoneStatus::Interrupted if omp_worker => SubagentStatus::Failed,
+        _ => SubagentStatus::Done,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MessagePart {
@@ -633,10 +647,9 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
             event,
         } => {
             let status = match event.as_ref() {
-                AgentEvent::Done { status, .. } => Some(match status {
-                    zeron_proto::DoneStatus::Errored => SubagentStatus::Failed,
-                    _ => SubagentStatus::Done,
-                }),
+                AgentEvent::Done { status, .. } => {
+                    Some(subagent_status_for_completion(parent_tool_use_id, *status))
+                }
                 AgentEvent::UserMessage { .. } | AgentEvent::Steered { .. } => {
                     Some(SubagentStatus::Running)
                 }
@@ -1215,6 +1228,26 @@ mod tests {
                 assert!(*resolved);
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn omp_worker_interruptions_use_a_compatible_document_status() {
+        use zeron_proto::DoneStatus;
+        let omp_worker = "omp_worker_0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            subagent_status_for_completion(omp_worker, DoneStatus::Interrupted),
+            SubagentStatus::Failed
+        );
+        assert_eq!(
+            subagent_status_for_completion(omp_worker, DoneStatus::Completed),
+            SubagentStatus::Done
+        );
+        for other in ["omp_worker_parent", "plain_tool"] {
+            assert_eq!(
+                subagent_status_for_completion(other, DoneStatus::Interrupted),
+                SubagentStatus::Done
+            );
         }
     }
 

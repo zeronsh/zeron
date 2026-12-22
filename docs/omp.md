@@ -56,6 +56,23 @@ replaces the user's `APPEND_SYSTEM.md` for that run. MCP runs use the Pi MCP
 bridge loaded with `--extension`; its tools are registered as essential,
 because OMP hides discoverable extension tools from the model until searched.
 
+### Subagents
+
+When OMP supports its worker-event subscription, an OMP task that actually
+spawns workers creates a separate entry for each one in **Subagents**. Select
+a row to read that worker's transcript. Workers sharing a task or role keep
+separate conversations. The row uses OMP's reported agent/role name and
+description; configured roles that have not run are not workers.
+
+Zeron records live worker messages and tools in its own session documents.
+At attachment it also requests prior messages for workers OMP still lists as
+active. Finished transcripts that Zeron recorded can be reopened without
+OMP running; it cannot reconstruct workers that finished before it connected.
+If a prior transcript is unavailable or too large, the row explains the gap
+and live updates can still arrive. This integration observes workers: selecting
+a row does not spawn, steer or stop one. Older OMP versions without worker
+events can still run normal chats.
+
 Validation:
 
 ```sh
