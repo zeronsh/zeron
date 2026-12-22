@@ -4,10 +4,12 @@
 -- is its chat, transcript and composer, as a side chat's lane draws one
 -- (screens/chat/lane_tab), where its crew's reports come in as Crew updates
 -- cards. The side panel (screens/orchestrator/panel) holds its tasks and its
--- crew. A switch in the head shows the conversation, both, or the panel
--- alone, at every width; the seam between the two sizes the panel. Width
--- and choice are kept for each orchestrator (panel_state). A new one opens
--- split like any other: its panel says nothing needs you, the board is
+-- crew. A switch in the head shows its work (the two beside each other; with
+-- no room for that, the panel under the conversation), its flow, or its side:
+-- the conversation beside the window's right panel, with its files, terminal,
+-- browser and plugins' tabs, as a chat has it. The seam between conversation
+-- and panel sizes the panel, kept for each orchestrator (panel_state). A new
+-- one opens like any other: its panel says nothing needs you, the board is
 -- empty and there's no crew yet, and its empty chat says what to type first.
 --
 --   Page { id = function() return orchestrator_id end }
@@ -25,6 +27,7 @@ local SeamDrag = require("@ds/orch_seam_drag")
 local orchestration = require("@account/orchestration")
 local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
+local shell_view = require("@app/screens/shell/view")
 local lanes = require("@app/screens/chat/lanes")
 local LaneTab = require("@app/screens/chat/lane_tab")
 local actions = require("@app/screens/orchestrator/actions")
@@ -39,14 +42,33 @@ local toast = require("@ds/toast")
 
 local M = {}
 
--- What the page shows: the conversation ("chat"), both ("split") or the
--- side panel alone ("live"); the shown orchestrator's, kept for it
--- (panel_state) once the person chooses.
-M.mode = ui.state("orch_page_mode", "chat")
-
--- What the page shows: its work (the conversation and live state) or its
--- flow, to edit (ds/orch_flow_editor).
+-- What the page shows with the window's right panel shut: its work (the
+-- conversation and live state) or its flow, to edit (ds/orch_flow_editor).
 M.view = ui.state("orch_page_view", "work")
+
+-- What it shows now: with the right panel open, its side.
+local function view_now(): string
+	return if shell_view.files:get() then "side" else M.view:get()
+end
+-- The head's switch. (Side is the right panel's being open and nothing more,
+-- so its button and its key move the switch too.)
+local view_switch: any = {
+	get = function(_self: any): string
+		return view_now()
+	end,
+	set = function(_self: any, to: string)
+		if to == "side" then
+			shell_view.set_files(true)
+			return
+		end
+		ui.batch(function()
+			M.view:set(to)
+			if shell_view.files:peek() then
+				shell_view.set_files(false)
+			end
+		end)
+	end,
+}
 
 -- The models the composer's device offers, as `harness/model`, grouped by
 -- agent: a flow block's choices.
@@ -69,7 +91,7 @@ end
 M.place = ui.state("orch_page_scroll", 0)
 
 -- The narrowest the conversation and the panel go side by side; narrower
--- than both, Split shows the conversation.
+-- than both, the panel goes under the conversation.
 local CHAT_MIN, PANEL_MIN = SeamDrag.CHAT_MIN, SeamDrag.PANEL_MIN
 -- The panel's share of a split page until it's dragged, and its bounds then.
 local SIDE_SHARE, SIDE_LEAST, SIDE_MOST = 0.4, 360, 560
@@ -177,41 +199,15 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 		end
 		return nil
 	end
-	-- Its mode as kept, else Split: the full layout from the start, an
-	-- empty orchestrator's panel saying what's empty.
-	local function kept_mode(kept: any): string
-		local k = kept and kept.mode
-		if k == "chat" or k == "split" or k == "live" then
-			return k
-		end
-		return "split"
-	end
-	ui.effect(function()
-		local m = kept_mode(panel_state.get(props.of()))
-		if M.mode:peek() ~= m then
-			M.mode:set(m)
-		end
-	end)
-	-- Chosen in the head: kept for this orchestrator.
-	ui.effect(function()
-		local m = M.mode:get()
-		local id = props.of()
-		if id and m ~= kept_mode(panel_state.peek(id)) then
-			panel_state.set(id, "mode", m)
-		end
-	end)
+	-- Whether there's room for the conversation and the panel side by side.
 	local function fits(): boolean
 		return width:get() >= CHAT_MIN + PANEL_MIN + 1
 	end
-	-- What shows: as chosen; Split too narrow for both, the conversation.
-	local function shows(): string
-		local m = M.mode:get()
-		if m == "split" and not fits() then
-			return "chat"
-		end
-		return m
+	-- Whether its tasks and crew show: with its work, not its side.
+	local function working_view(): boolean
+		return view_now() == "work"
 	end
-	-- The panel's width split: as dragged, else its share; within bounds.
+	-- The panel's width beside the conversation: as dragged, else its share; within bounds.
 	local function panel_w(): number
 		local kept = panel_state.get(props.of()).w
 		local want = kept or math.clamp(math.floor(width:get() * SIDE_SHARE), SIDE_LEAST, SIDE_MOST)
@@ -327,33 +323,16 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					color = "$text.secondary",
 				},
 			},
-			-- Its work or its flow.
+			-- Its work, its flow or its side.
 			ui.div {
 				shrink = 0,
 				ds.Segmented {
 					id = "orch-view",
-					value = M.view,
+					value = view_switch,
 					options = {
 						{ value = "work", label = ui.t("orch.page.work") :: any },
 						{ value = "flow", label = ui.t("orch.page.flow") :: any },
-					},
-				},
-			},
-			-- The conversation, both, or the panel alone: at every width,
-			-- once there's something for the panel to show.
-			ui.div {
-				id = "orch-mode",
-				shrink = 0,
-				hidden = function(): boolean
-					return M.view:get() == "flow"
-				end,
-				ds.Segmented {
-					value = M.mode,
-					label = ui.t("orch.page.mode") :: any,
-					options = {
-						{ value = "chat", label = ui.t("orch.page.chat") :: any },
-						{ value = "split", label = ui.t("orch.page.split") :: any },
-						{ value = "live", label = ui.t("orch.page.live") :: any },
+						{ value = "side", label = ui.t("orch.page.side") :: any },
 					},
 				},
 			},
@@ -488,7 +467,7 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 			shrink = 0,
 			bg = "$border",
 			hidden = function(): boolean
-				return shows() ~= "split"
+				return not (working_view() and fits())
 			end,
 			ui.div {
 				id = "orch-seam-handle",
@@ -538,33 +517,36 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 			w_full = true,
 			grow = 1,
 			min_h = 0,
+			direction = function(): "row" | "column"
+				return if fits() then "row" else "column"
+			end,
 			ui.column {
 				id = "orch-conversation",
 				grow = 1,
-				min_w = CHAT_MIN,
-				h_full = true,
-				hidden = function(): boolean
-					return shows() == "live"
+				min_w = 0,
+				min_h = 0,
+				basis = 0,
+				w = function(): string
+					return if fits() then "auto" else "100%"
+				end,
+				h = function(): string
+					return if fits() then "100%" else "auto"
 				end,
 				conversation(),
 			},
 			seam_node(),
 			ui.column {
 				id = "orch-side",
-				h_full = true,
 				min_w = 0,
 				shrink = 0,
-				grow = function(): number
-					return if shows() == "live" then 1 else 0
-				end,
 				w = function(): number | string
-					if shows() ~= "split" then
-						return "auto"
-					end
-					return panel_w()
+					return if fits() then panel_w() else "100%"
+				end,
+				h = function(): string
+					return if fits() then "100%" else "45%"
 				end,
 				hidden = function(): boolean
-					return shows() == "chat"
+					return not working_view()
 				end,
 				Panel.Panel {
 					of = props.of,
@@ -578,6 +560,16 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 					device_name = device_name,
 					open_link = open_link,
 					place = M.place,
+				},
+				ui.div {
+					absolute = true,
+					left = 0,
+					right = 0,
+					top = 0,
+					h = 1,
+					pointer_events = "none",
+					bg = "$border",
+					hidden = fits,
 				},
 			},
 		}
@@ -726,19 +718,19 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				h_full = true,
 				head(),
 				ui.div { w_full = true, h = 1, shrink = 0, bg = "$border", hidden = function(): boolean
-					return M.view:get() ~= "flow"
+					return view_now() ~= "flow"
 				end },
 				ui.column {
 					w_full = true,
 					grow = 1,
 					min_h = 0,
 					hidden = function(): boolean
-						return M.view:get() == "flow"
+						return view_now() == "flow"
 					end,
 					body(),
 				},
 				ui.show(function(): boolean
-					return M.view:get() == "flow"
+					return view_now() == "flow"
 				end, flow_view()),
 			}
 		end, { w_full = true, h_full = true }),

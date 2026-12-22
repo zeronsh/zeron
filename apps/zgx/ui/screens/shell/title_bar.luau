@@ -124,7 +124,7 @@ return function(props: Props): Node
 		ui.show(
 			function(): boolean
 				local name = if props.panel_on_home == true then route.chat:get().name else route.current:get().name
-				return name == "session" or name == "plugin" or (props.panel_on_home == true and name == "home")
+				return name == "session" or name == "plugin" or name == "orchestrator" or (props.panel_on_home == true and name == "home")
 			end,
 			ds.IconButton {
 				label = ui.t("shell.title_bar.panel"),

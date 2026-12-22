@@ -14,6 +14,7 @@ local boundary = require("@app/screens/shell/boundary")
 local updates = require("@app/screens/shell/updates")
 local splits = require("@app/screens/shell/split")
 local session_tabs = require("@app/screens/shell/session_tabs")
+local designs_tab = require("@app/screens/shell/designs_tab")
 local lanes = require("@app/screens/chat/lanes")
 local LaneTab = require("@app/screens/chat/lane_tab")
 local chat_shared = require("@app/screens/chat/shared")
@@ -484,6 +485,8 @@ return function(props: Props): Node
 		)
 	)
 
+	table.insert(pane, designs_tab.CloseList())
+
 	local function orchestration_page(kind: string): Node
 		if kind == "control" then
 			return boundary.screen(boundary.named("shell.boundary.screen.control"), "@app/builtin/orchestrators", function(orch): Node
@@ -638,6 +641,9 @@ return function(props: Props): Node
 		if c.name == "plugin" then
 			return `page:{c.plugin or ""}/{c.page or ""}`
 		end
+		if c.name == "orchestrator" then
+			return `orchestrator:{c.orchestrator or ""}`
+		end
 		return if c.name == "session" then `chat:{c.session or ""}` else c.name or ""
 	end
 	local split = { on = shown:peek(), open = props.files:peek(), owner = owner(true) }
@@ -719,6 +725,9 @@ return function(props: Props): Node
 		local c: any = if peek then route.chat:peek() else route.chat:get()
 		if c.name == "plugin" then
 			return `page:{c.plugin or ""}/{c.page or ""}`
+		end
+		if c.name == "orchestrator" then
+			return `orchestrator:{c.orchestrator or ""}`
 		end
 		return if c.name == "session" then `chat:{c.session or ""}` else c.name or ""
 	end
@@ -903,8 +912,8 @@ return function(props: Props): Node
 						visible = function(): boolean
 							return shown:get()
 						end,
-						project = route.project,
-						session = route.session,
+						project = route.panel_project,
+						session = route.panel_session,
 						page = route.page,
 						no_project = true,
 						content = {
@@ -926,7 +935,7 @@ return function(props: Props): Node
 					self = "end",
 					h_full = true,
 					boundary.screen(boundary.named("shell.boundary.screen.files"), "@app/screens/files", function(files): Node
-						return files.Pane { project = route.project, session = route.session }
+						return files.Pane { project = route.panel_project, session = route.panel_session }
 					end),
 				},
 		},

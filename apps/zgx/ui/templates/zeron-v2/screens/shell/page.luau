@@ -419,6 +419,9 @@ return function(props: Props): Node
 		if c.name == "plugin" then
 			return `page:{c.plugin or ""}/{c.page or ""}`
 		end
+		if c.name == "orchestrator" then
+			return `orchestrator:{c.orchestrator or ""}`
+		end
 		return if c.name == "session" then `chat:{c.session or ""}` else c.name or ""
 	end
 	local function now_of(): { [string]: any }
@@ -552,8 +555,8 @@ return function(props: Props): Node
 						visible = function(): boolean
 							return shown:get() and route.current:get().name ~= "settings"
 						end,
-						project = route.project,
-						session = route.session,
+						project = route.panel_project,
+						session = route.panel_session,
 						page = route.page,
 						left = function(): number
 							return props.width() - open_w:get()
@@ -567,7 +570,7 @@ return function(props: Props): Node
 					}
 				end)
 				else boundary.screen(boundary.named("shell.boundary.screen.files"), "@app/screens/files", function(files): Node
-					return files.Pane { project = route.project, session = route.session }
+					return files.Pane { project = route.panel_project, session = route.panel_session }
 				end),
 		},
 		ui.div { absolute = true, left = 0, top = 0, bottom = 0, w = 1, bg = function(): string

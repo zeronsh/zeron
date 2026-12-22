@@ -53,25 +53,16 @@ test("orchestrator page: wide, its conversation and live state side by side", fu
 	expect(app:has('#orch-panel-crew >> "Engine: orchestration state"')).to_be(true)
 end)
 
-test("orchestrator page: narrow, one half at a time, switched in its head", function()
+test("orchestrator page: narrow, its panel under the conversation; wide, beside it", function()
 	local app = open(900, 800)
-	-- Split with no room for both: the conversation.
 	expect(shown(app, "#orch-conversation")).to_be(true)
-	expect(shown(app, "#orch-side")).to_be(false)
-	app:click('#orch-head >> role:radio "Live"')
-	settle(app)
 	expect(shown(app, "#orch-side")).to_be(true)
-	expect(shown(app, "#orch-conversation")).to_be(false)
-	-- Split, widened: both.
-	app:click('#orch-head >> role:radio "Split"')
+	expect(shown(app, "#orch-seam")).to_be(false)
 	app:resize(1600, 900)
 	settle(app)
 	expect(shown(app, "#orch-conversation")).to_be(true)
 	expect(shown(app, "#orch-side")).to_be(true)
-	app:resize(900, 700)
-	settle(app)
-	expect(shown(app, "#orch-side")).to_be(false)
-	expect(shown(app, "#orch-conversation")).to_be(true)
+	expect(shown(app, "#orch-seam")).to_be(true)
 end)
 
 test("orchestrator page: an ask's choice answers it", function()

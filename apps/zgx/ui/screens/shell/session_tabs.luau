@@ -6,6 +6,7 @@ local control = require("@ds/control")
 local SessionRow = require("@ds/session_row")
 local motion = require("@ds/motion")
 local TabStrip = require("@ds/tab_strip")
+local designs_tab = require("@app/screens/shell/designs_tab")
 local look = require("@app/screens/shell/project_look")
 local route = require("@app/screens/shell/route")
 local sessions = require("@account/sessions")
@@ -137,6 +138,18 @@ local function close(key: string)
 			route.new_chat()
 		end
 	end
+end
+
+-- (The Designs tab closed: back to the chat last looked at, if its tab's here.)
+designs_tab.after = function(): string?
+	for _, id in recent:peek() do
+		for _, key in shown:peek() do
+			if table.find(splits.panes(key), id) then
+				return id
+			end
+		end
+	end
+	return nil
 end
 
 function M.close_showing(): boolean
@@ -494,7 +507,7 @@ function M.Strip(props: { window_x: (() -> number)?, width: (() -> number)?, sta
 	end)
 	local rest_room = ui.computed(function(): number
 		if p.width ~= nil then
-			return math.max(0, read_num(p.width) - start_at:get() - read_num(p.right))
+			return math.max(0, read_num(p.width) - start_at:get() - read_num(p.right) - designs_tab.room())
 		end
 		return math.max(0, (view and view.width) or 0)
 	end)
@@ -601,6 +614,7 @@ function M.Strip(props: { window_x: (() -> number)?, width: (() -> number)?, sta
 			pr = function(): any
 				return ui.raw(read_num(p.right), "clear of the title bar's controls at the right")
 			end,
+			designs_tab.Tab(),
 			strip.Frame(ui.scroll_x {
 				id = "session-tabs-scroll",
 				ref = view,

@@ -32,6 +32,9 @@ local function session(): string?
 	if c.name == "home" then
 		return "home"
 	end
+	if c.name == "orchestrator" then
+		return `orchestrator:{c.orchestrator}`
+	end
 	return if c.name == "session" then c.session else nil
 end
 local function stamp(): number
@@ -78,11 +81,12 @@ M.current = ui.computed(function(): Fit
 	local open_sidebar = not view.collapsed:get()
 	local width = if preferred then preferred() else M.SIDEBAR_DEFAULT
 	local c = route.chat:get()
-	local id = if c.name == "session" then c.session elseif c.name == "plugin" then `page:{c.plugin}/{c.page}` elseif c.name == "home" then "home" else nil
+	local id = if c.name == "session" then c.session elseif c.name == "plugin" then `page:{c.plugin}/{c.page}` elseif c.name == "home" then "home" elseif c.name == "orchestrator" then `orchestrator:{c.orchestrator}` else nil
 	local on_session = c.name == "session"
 	local on_page = c.name == "plugin"
 	local on_home = c.name == "home"
-	local open_panel = (on_session or on_page or on_home) and view.files:get()
+	local on_orchestrator = c.name == "orchestrator"
+	local open_panel = (on_session or on_page or on_home or on_orchestrator) and view.files:get()
 	local open_tree = on_session and view.files:get()
 	if vw <= 0 then
 		return { sidebar = open_sidebar, right = open_panel, files = false, sidebar_limit = width }

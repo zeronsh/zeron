@@ -13,6 +13,9 @@ local function owner(c: any): string?
 	if c.name == "plugin" and c.plugin and c.page then
 		return `page:{c.plugin}/{c.page}`
 	end
+	if c.name == "orchestrator" and c.orchestrator then
+		return `orchestrator:{c.orchestrator}`
+	end
 	if c.name == "home" then
 		return "home"
 	end

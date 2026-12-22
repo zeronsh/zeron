@@ -1464,7 +1464,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		if split then
 			return chat
 		end
-		local s = route.session:peek()
+		local s = route.panel_session:peek()
 		return if s then s.id else nil
 	end
 	local function open_link(target: string)
@@ -1481,7 +1481,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 			route.open_session(chat)
 		end
 		if r and not r.outside and panel and panel.open_file and home then
-			(panel.open_file :: any)(home, r.path, route.project:peek(), { line = r.line, column = r.column, end_line = r.end_line })
+			(panel.open_file :: any)(home, r.path, route.panel_project:peek(), { line = r.line, column = r.column, end_line = r.end_line })
 		end
 	end
 	local draft = ui.state(`chat_lane_draft_{chat}`, "")

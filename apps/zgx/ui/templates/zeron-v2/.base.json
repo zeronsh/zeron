@@ -2,9 +2,9 @@
   "ds/sidebar.luau": "87f5f2b5793e24a0",
   "ds/tokens.luau": "69d583d4287d178a",
   "screens/chat/composer.luau": "5b8f4b00d8df46fe",
-  "screens/chat/lane_tab.luau": "c42cb26b9a597b1d",
-  "screens/panel/init.luau": "9b05eebbfb86541e",
-  "screens/shell/init.luau": "68cea8bc3fea220e",
-  "screens/shell/page.luau": "4a88bcfe2535da98",
-  "screens/shell/view.luau": "5ba596189716348f"
+  "screens/chat/lane_tab.luau": "2933015baaf11f30",
+  "screens/panel/init.luau": "a9dffe84622ec2a7",
+  "screens/shell/init.luau": "627f4e6ae97cf70f",
+  "screens/shell/page.luau": "65065ee8e820d45e",
+  "screens/shell/view.luau": "7ef51a1e259db422"
 }

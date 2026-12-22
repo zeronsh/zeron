@@ -3133,6 +3133,10 @@
         "orchestrator": "The orchestrator's page"
       }
     },
+    "designs": {
+      "title": "Designs",
+      "close_list": "Close the designs list"
+    },
     "title_bar": {
       "hide_details": "Hide session details",
       "show_details": "Show session details",
@@ -4779,8 +4783,6 @@
       "needs_you": "Needs you",
       "board": "Board",
       "crew": "Crew",
-      "chat": "Chat",
-      "live": "Live",
       "paused": "Paused",
       "pause": "Pause",
       "resume": "Resume",
@@ -4791,8 +4793,7 @@
       "to_control": "Control room",
       "work": "Work",
       "flow": "Flow",
-      "mode": "Show",
-      "split": "Split",
+      "side": "Side",
       "pause_tip": "Pause: no new crew work, no wakes",
       "resume_tip": "Resume: the crew picks up new work again",
       "settings_tip": "Settings: goal, rules, machines",

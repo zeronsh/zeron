@@ -1262,7 +1262,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		return { id = open.id, device = open.device, cwd = open.cwd, here = sessions.here:get() }
 	end)
 	local function home_session(): string?
-		local s = route.session:peek()
+		local s = route.panel_session:peek()
 		return if s then s.id else nil
 	end
 	local function open_link(target: string)
@@ -1276,7 +1276,7 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		local panel: any = boundary.load("@app/screens/panel")
 		local home = home_session()
 		if r and not r.outside and panel and panel.open_file and home then
-			(panel.open_file :: any)(home, r.path, route.project:peek(), { line = r.line, column = r.column, end_line = r.end_line })
+			(panel.open_file :: any)(home, r.path, route.panel_project:peek(), { line = r.line, column = r.column, end_line = r.end_line })
 		end
 	end
 	local draft = ui.state(`chat_lane_draft_{chat}`, "")

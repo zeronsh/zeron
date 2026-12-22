@@ -2,7 +2,7 @@
 -- the sample world (ui/orchestrator_fixture.luau): its Tasks and Crew tabs
 -- and their counts; folding sections kept for each orchestrator; the crew
 -- grouped, capped and said in plain words; the panel sized by its seam
--- within bounds; Chat, Split and Live at every width; a card opened in the
+-- within bounds; Work, Flow and Side, and Work at every width; a card opened in the
 -- panel, and a thread (a Crew row, a card's Open thread or thread row)
 -- opening its chat in one click; a new
 -- orchestrator starting on its conversation alone; and no symbol typed as
@@ -256,50 +256,82 @@ test("side panel: its width as dragged, within its bounds", function()
 	expect(box(app, "#orch-side").w >= 300 - 1).to_be(true)
 end)
 
-test("side panel: Chat, Split and Live, wide", function()
-	local app = open(1440, 900)
-	expect(app:has('#orch-mode >> role:radio "Split"')).to_be(true)
+local function choose(app: any, name: string)
+	app:click(`#orch-view >> role:radio "{name}"`)
+	settle(app)
+	app:frames(60)
+end
+
+test("side panel: Work, Flow and Side, one switch", function()
+	local app = open(1600, 900)
+	expect(app:has("#orch-mode")).to_be(false)
 	expect(shown(app, "#orch-conversation")).to_be(true)
 	expect(shown(app, "#orch-side")).to_be(true)
-	app:click('#orch-mode >> role:radio "Chat"')
-	settle(app)
+	expect(app:has("#shell-files-content")).to_be(true)
+	expect(shown(app, "#panel-open-files")).to_be(false)
+	-- Side: the conversation beside the window's right panel.
+	choose(app, "Side")
+	expect(shown(app, "#orch-conversation")).to_be(true)
 	expect(shown(app, "#orch-side")).to_be(false)
-	expect(shown(app, "#orch-conversation")).to_be(true)
-	expect(kept(app, "orc-orch").mode).to_be("chat")
-	app:click('#orch-mode >> role:radio "Live"')
-	settle(app)
-	expect(shown(app, "#orch-side")).to_be(true)
-	expect(shown(app, "#orch-conversation")).to_be(false)
-	-- Kept for it: another orchestrator splits, this one comes back Live.
+	expect(box(app, "#shell-files").w >= 300).to_be(true)
+	expect(shown(app, "#panel-open-files")).to_be(true)
+	expect(shown(app, "#panel-open-terminal")).to_be(true)
+	-- Its own: another orchestrator shows its work, this one comes back so.
 	app:command("orch.vpn")
 	settle(app)
-	expect(shown(app, "#orch-conversation")).to_be(true)
 	expect(shown(app, "#orch-side")).to_be(true)
 	app:command("orch.orch")
 	settle(app)
-	expect(shown(app, "#orch-conversation")).to_be(false)
+	expect(shown(app, "#orch-side")).to_be(false)
+	expect(shown(app, "#panel-open-files")).to_be(true)
+	choose(app, "Work")
 	expect(shown(app, "#orch-side")).to_be(true)
+	expect(box(app, "#shell-files").w < 2).to_be(true)
+	expect(app:error()).to_be_nil()
 end)
 
-test("side panel: Chat, Split and Live, narrow", function()
-	local app = open(900, 800)
-	-- The switch shows narrow too; Split with no room for both, the chat.
-	expect(app:has('#orch-mode >> role:radio "Split"')).to_be(true)
+test("side panel: the panel's own button is the switch's Side", function()
+	local app = open(1600, 900)
+	choose(app, "Flow")
+	expect(shown(app, "#orch-flow-view")).to_be(true)
+	app:click('#titlebar >> role:button "Panel"')
+	app:frames(60)
+	expect(shown(app, "#orch-flow-view")).to_be(false)
 	expect(shown(app, "#orch-conversation")).to_be(true)
-	expect(shown(app, "#orch-side")).to_be(false)
-	app:click('#orch-mode >> role:radio "Live"')
+	expect(shown(app, "#panel-open-files")).to_be(true)
+	-- Shut again: what it showed before.
+	app:click('#titlebar >> role:button "Panel"')
+	app:frames(60)
+	expect(shown(app, "#orch-flow-view")).to_be(true)
+	expect(app:error()).to_be_nil()
+end)
+
+test("side panel: a tab opened on an orchestrator's page is its own chat's", function()
+	local app = open(1600, 900)
+	choose(app, "Side")
+	app:click("#panel-open-files")
 	settle(app)
+	local tabs = (app:state("panel_sessions") :: any)["chat:orc-orch"]
+	expect(tabs ~= nil and #tabs.tabs).to_be(1)
+	expect(tabs.tabs[1].kind).to_be("files")
+	expect(app:error()).to_be_nil()
+end)
+
+test("side panel: Work, narrow, puts the panel under the conversation", function()
+	local app = open(900, 800)
+	expect(shown(app, "#orch-conversation")).to_be(true)
 	expect(shown(app, "#orch-side")).to_be(true)
-	expect(shown(app, "#orch-conversation")).to_be(false)
-	app:click('#orch-mode >> role:radio "Chat"')
-	settle(app)
-	expect(shown(app, "#orch-side")).to_be(false)
-	-- Widened, Split again shows both.
-	app:click('#orch-mode >> role:radio "Split"')
+	expect(shown(app, "#orch-seam")).to_be(false)
+	local talk, side = box(app, "#orch-conversation"), box(app, "#orch-side")
+	expect(side.y >= talk.y + talk.h - 1).to_be(true)
+	expect(math.abs(side.w - talk.w) <= 1).to_be(true)
+	expect(talk.h >= 200).to_be(true)
+	-- Widened, beside it again.
 	app:resize(1600, 900)
 	settle(app)
-	expect(shown(app, "#orch-conversation")).to_be(true)
-	expect(shown(app, "#orch-side")).to_be(true)
+	talk, side = box(app, "#orch-conversation"), box(app, "#orch-side")
+	expect(side.x >= talk.x + talk.w).to_be(true)
+	expect(math.abs(side.y - talk.y) <= 1).to_be(true)
 end)
 
 -- A card's threads set (`threads`), and a crew thread's status and when it
@@ -446,11 +478,10 @@ test("side panel: a new orchestrator shows the full layout, its panel saying wha
 	app:command("orch.fresh")
 	settle(app)
 	expect(app:has('#orch-name >> "Release train"')).to_be(true)
-	-- Split from the start: the conversation, the panel, the switch.
+	-- Its work from the start: the conversation, the panel, the switch.
 	expect(shown(app, "#orch-conversation")).to_be(true)
 	expect(shown(app, "#orch-side")).to_be(true)
-	expect(shown(app, "#orch-mode")).to_be(true)
-	expect(app:has('#orch-mode >> role:radio "Split"')).to_be(true)
+	expect(app:has('#orch-view >> role:radio "Work"')).to_be(true)
 	-- Its empty chat says what to type first.
 	expect(shown(app, "#orch-first-hint")).to_be(true)
 	-- Both tabs, their counts 0 (a count of 0 is not drawn).
@@ -475,12 +506,11 @@ test("side panel: a new orchestrator shows the full layout, its panel saying wha
 	expect(app:error()).to_be_nil()
 end)
 
-test("side panel: a mode chosen for a new orchestrator still wins", function()
+test("side panel: a new orchestrator's side stays open as another's work shows", function()
 	local app = open()
 	app:command("orch.fresh")
 	settle(app)
-	app:click('#orch-mode >> role:radio "Chat"')
-	settle(app)
+	choose(app, "Side")
 	expect(shown(app, "#orch-side")).to_be(false)
 	app:click('#sidebar-orchestration >> role:button "Exnomic VPN"')
 	settle(app)

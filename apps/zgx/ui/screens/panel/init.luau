@@ -189,8 +189,8 @@ local function route_key(): string?
 	if not route then
 		return nil
 	end
-	local session = if route.session then route.session:peek() else nil
-	local project = if route.project then route.project:peek() else nil
+	local session = if route.panel_session then route.panel_session:peek() else nil
+	local project = if route.panel_project then route.panel_project:peek() else nil
 	local page = if route.page then route.page:peek() else nil
 	local k = state.key(session, project, page)
 	if k or not no_project_panel then
@@ -594,7 +594,7 @@ M.Panel = ui.component(function(props: Props): Node
 	local project, session, page = props.project, props.session, props.page
 	if project == nil and session == nil then
 		local route = require("@app/screens/shell/route") :: any
-		project, session, page = route.project, route.session, route.page
+		project, session, page = route.panel_project, route.panel_session, route.page
 	end
 	if props.no_project then
 		no_project_panel = true

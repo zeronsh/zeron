@@ -3168,6 +3168,10 @@
         "orchestrator": "The orchestrator's page"
       }
     },
+    "designs": {
+      "title": "设计",
+      "close_list": "关闭设计列表"
+    },
     "title_bar": {
       "hide_details": "隐藏会话详情",
       "show_details": "显示会话详情",
@@ -4814,8 +4818,6 @@
       "needs_you": "Needs you",
       "board": "Board",
       "crew": "Crew",
-      "chat": "Chat",
-      "live": "Live",
       "paused": "Paused",
       "pause": "Pause",
       "resume": "Resume",
@@ -4826,8 +4828,7 @@
       "to_control": "Control room",
       "work": "Work",
       "flow": "Flow",
-      "mode": "显示",
-      "split": "分栏",
+      "side": "侧栏",
       "pause_tip": "暂停：不派新的任务，不再唤醒",
       "resume_tip": "继续：团队重新接手新工作",
       "settings_tip": "设置：目标、规则、机器",

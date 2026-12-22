@@ -302,6 +302,32 @@ M.session = steady(function(): Session?
 	return { id = c.id, device = c.device, cwd = c.cwd, title = c.title, project = c.project }
 end)
 
+-- Whose right panel shows: the session's, or on an orchestrator's page its
+-- own chat's; and that chat's project. (`session` stays the open session
+-- alone: an orchestrator's page isn't one.)
+M.panel_session = steady(function(): Session?
+	local c = M.chat:get()
+	if c.name ~= "orchestrator" or not c.orchestrator then
+		return M.session:get()
+	end
+	local chat = chat_of(c.orchestrator)
+	if not chat then
+		return { id = c.orchestrator }
+	end
+	return { id = chat.id, device = chat.device, cwd = chat.cwd, title = chat.title, project = chat.project }
+end)
+M.panel_project = steady(function(): Project?
+	if M.chat:get().name ~= "orchestrator" then
+		return M.project:get()
+	end
+	local s = M.panel_session:get()
+	local p = project_of(if s then s.project else nil)
+	if not p then
+		return nil
+	end
+	return { id = p.id, device = p.device, path = p.path, name = p.name }
+end)
+
 M.device = steady(function(): string?
 	local s = M.session:get()
 	if s and s.device then

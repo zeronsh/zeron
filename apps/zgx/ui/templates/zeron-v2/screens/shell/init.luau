@@ -148,7 +148,7 @@ return function(): Node
 	end
 	runs["shell.toggle_files"] = function()
 		local name = route.current:peek().name
-		if name == "session" or name == "plugin" then
+		if name == "session" or name == "plugin" or name == "orchestrator" then
 			fit.toggle_panel()
 		end
 	end
@@ -181,21 +181,21 @@ return function(): Node
 	end
 	Links.panel = function(url: string): boolean
 		local panel: any = boundary.load("@app/screens/panel")
-		local session = route.session:peek()
+		local session = route.panel_session:peek()
 		local page = if session then nil else route.page:peek()
 		if not panel or not panel.open_url or not (session or page) then
 			return false
 		end
-		return (panel.open_url :: any)(session, url, route.project:peek(), page) == true
+		return (panel.open_url :: any)(session, url, route.panel_project:peek(), page) == true
 	end
 	Links.in_app = function(): boolean
 		return prefs.open_links:peek() == "zeron"
 	end
 	Links.panel_ready = function(): boolean
-		return route.session:peek() ~= nil or route.page:peek() ~= nil
+		return route.panel_session:peek() ~= nil or route.page:peek() ~= nil
 	end
 	Links.opener = function(url: string): boolean
-		if plugin_links.take(route.session:peek(), url) then
+		if plugin_links.take(route.panel_session:peek(), url) then
 			return true
 		end
 		if prefs.open_links:peek() ~= "zeron" then

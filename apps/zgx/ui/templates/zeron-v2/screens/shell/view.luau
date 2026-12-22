@@ -11,6 +11,9 @@ local function owner(c: any): string?
 	if c.name == "plugin" and c.plugin and c.page then
 		return `page:{c.plugin}/{c.page}`
 	end
+	if c.name == "orchestrator" and c.orchestrator then
+		return `orchestrator:{c.orchestrator}`
+	end
 	return if c.name == "session" then c.session else nil
 end
 local function session(): string?

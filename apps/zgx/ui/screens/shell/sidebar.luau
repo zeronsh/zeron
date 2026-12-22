@@ -1748,6 +1748,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 		end,
 		pages = ui.shared("plugins.pages", {} :: { any }),
 		on_page = function(page: any)
+			require("@app/screens/shell/designs_tab").show_list(page)
 			route.plugin_page(page.plugin, page.id)
 		end,
 		orchestration = orchestration_prop :: any,

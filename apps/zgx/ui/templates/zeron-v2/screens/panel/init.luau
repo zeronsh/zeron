@@ -148,8 +148,8 @@ local function route_key(chats_only: boolean?): string?
 		if chats_only and route.current and route.current:peek().name == "settings" then
 			return nil
 		end
-		local session = if route.session then route.session:peek() else nil
-		local project = if route.project then route.project:peek() else nil
+		local session = if route.panel_session then route.panel_session:peek() else nil
+		local project = if route.panel_project then route.panel_project:peek() else nil
 		local page = if route.page then route.page:peek() else nil
 		local k = state.key(session, project, page)
 		if k then
@@ -518,7 +518,7 @@ M.Panel = ui.component(function(props: Props): Node
 	local hold = props.hold
 	if project == nil and session == nil then
 		local route = require("@app/screens/shell/route") :: any
-		project, session, page = route.project, route.session, route.page
+		project, session, page = route.panel_project, route.panel_session, route.page
 	end
 	local key = ui.computed(function(): string?
 		return state.key(read(session), read(project), read(page))

@@ -5,12 +5,22 @@ local IconButton = require("@ds/icon_button").IconButton
 local pages = ui.shared("plugins.pages", {} :: {any})
 local M = {}
 
+-- The Designs page, and its panel's key.
+M.PAGE = {plugin="design-lab", id="workspace"}
+M.PAGE_KEY = "page:design-lab/workspace"
+
 local function selected(k)
 	local s = state.of(k)
 	for _,t in s.tabs do
 		if t.id == s.active and t.plugin == "design-lab" then return t end
 	end
 	return nil
+end
+
+-- Whether a board is the tab showing in panel `k`.
+function M.board_open(k)
+	local tab = selected(k)
+	return tab ~= nil and tab.plugin_kind == "design"
 end
 
 function M.context(k, tab)
@@ -50,6 +60,7 @@ function M.feedback(tab)
 	require("@app/screens/panel/feedback").handle(tab, {
 		current=function()
 			local current = route.current:peek()
+			if current.name == "orchestrator" then return current.orchestrator end
 			return if current.name == "session" then current.session else nil
 		end,
 		notice=function(message) ds.toast.show {title=message} end,
@@ -74,7 +85,7 @@ function M.alongside(tab)
 	ui.after(1, function()
 		local route = require("@app/screens/shell/route")
 		local view = require("@app/screens/shell/view")
-		local k = state.key(route.session:peek(), route.project:peek(), route.page:peek())
+		local k = state.key(route.panel_session:peek(), route.panel_project:peek(), route.page:peek())
 		show(k or state.NO_PROJECT, "design", tab.title, tab.data)
 		if view.expanded:peek() then view.toggle_expanded() end
 		view.set_files(true)
@@ -107,7 +118,8 @@ function M.controls(key, view, size)
 				function(mode)
 					local big = mode == "restore"
 					return icon(if big then "collapse-arrows" else "expand-arrows",
-						if big then "Show chat or gallery" else "Expand canvas", view.toggle_expanded)
+						if not big then "Expand canvas" elseif key:peek() == M.PAGE_KEY then "Show the designs list" else "Show chat",
+						view.toggle_expanded)
 				end, {shrink=0})),
 	})
 end
