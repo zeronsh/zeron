@@ -46,6 +46,8 @@ impl EngineRpc {
             sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
             access: Default::default(),
             plan: false,
+            unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
         });
         let before = config.clone();
         if let Some(harness) = pick.harness
@@ -55,6 +57,7 @@ impl EngineRpc {
             // Another agent's model and options don't carry over.
             config.model = None;
             config.reasoning = None;
+            config.unrecognized_reasoning = None;
             config.model_options = Default::default();
         }
         let harness = self

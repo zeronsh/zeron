@@ -266,6 +266,8 @@ async fn same_harness_then_cross_harness_switch_preserves_original_from_config()
         sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
         access: Default::default(),
         plan: false,
+        unrecognized_reasoning: None,
+        unrecognized_sandbox: None,
     };
     let codex_cfg = zeron_proto::ChatConfig {
         harness: HarnessId::Codex,

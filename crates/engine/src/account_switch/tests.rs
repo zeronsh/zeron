@@ -397,6 +397,8 @@ async fn set_chat_config_if_preserves_newer_config_edits() {
         sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
         access: Default::default(),
         plan: false,
+        unrecognized_reasoning: None,
+        unrecognized_sandbox: None,
     };
     let fallback = zeron_proto::ChatConfig {
         harness: HarnessId::Codex,

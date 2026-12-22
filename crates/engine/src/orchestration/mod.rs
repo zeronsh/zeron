@@ -1356,6 +1356,8 @@ mod frames_stream_tests {
             sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
             access: Default::default(),
             plan: false,
+            unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
         };
         core.workspace
             .create_chat(chat_id, None, Some(&core.device_id), Some(config), None)
@@ -1474,6 +1476,8 @@ mod frames_stream_tests {
             sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
             access: Default::default(),
             plan: false,
+            unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
         };
         core.workspace
             .create_chat(chat_id, None, Some(&core.device_id), Some(config), None)
@@ -1569,6 +1573,8 @@ mod frames_stream_tests {
             sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
             access: Default::default(),
             plan: false,
+            unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
         };
         core.workspace
             .create_chat(chat_id, None, Some(&core.device_id), Some(config), None)
@@ -1724,6 +1730,8 @@ mod frames_stream_tests {
                 sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
                 access: zeron_proto::AccessMode::FullAccess,
                 plan: false,
+                unrecognized_reasoning: None,
+                unrecognized_sandbox: None,
             };
             core.workspace
                 .create_chat(chat_id, None, Some(&here), Some(config), None)

@@ -1143,6 +1143,8 @@ impl EngineRpc {
             sandbox,
             access,
             plan: false,
+            unrecognized_reasoning: None,
+            unrecognized_sandbox: None,
         };
         let mut params = json!({
             "op": "createChat",
