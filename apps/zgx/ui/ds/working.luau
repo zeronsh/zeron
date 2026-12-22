@@ -32,7 +32,7 @@ local ROTATE = 7
 -- Once a second, one clock for every line showing (the script's own): the
 -- clock shows whole seconds, and the word turns on one of them. One timer,
 -- so all of them change in the same frame rather than each in its own. It
--- runs only while a line shows (the script's effect starts it as the first
+-- runs only while a line shows, in view (the script's effect starts it as the first
 -- comes, and its rerun drops it as the last goes): with none, no script
 -- runs at all.
 local now = ui.state("ds_working_now", ui.now() / 1000)
@@ -47,16 +47,23 @@ ui.effect(function()
 end)
 
 return ui.component(function(props: Props): Node
-	showing += 1
-	if showing == 1 then
-		now:set(ui.now() / 1000)
-		ticking:set(true)
-	end
-	ui.on_cleanup(function()
-		showing -= 1
-		if showing == 0 then
+	local shown = false
+	local function show(visible: boolean)
+		if visible == shown then
+			return
+		end
+		shown = visible
+		showing += if visible then 1 else -1
+		if visible and showing == 1 then
+			now:set(ui.now() / 1000)
+			ticking:set(true)
+		elseif showing == 0 then
 			ticking:set(false)
 		end
+	end
+	show(true)
+	ui.on_cleanup(function()
+		show(false)
 	end)
 	local seed = props.seed or 0
 	local function since(): number
@@ -104,6 +111,7 @@ return ui.component(function(props: Props): Node
 			items = "center",
 			selectable = false,
 			label = locale.t("ds.working.label"),
+			on_visible = show,
 			status.StatusIcon { kind = "working", size = if small then 14 else 16 },
 			RollText {
 				function(): string
@@ -113,6 +121,10 @@ return ui.component(function(props: Props): Node
 					local word = WORDS[(seed + seconds() // ROTATE) % #WORDS + 1]
 					return locale.s("ds.working.word", { word = locale.s(word) })
 				end,
+				rolls = function(): boolean
+					return shown
+				end,
+				glide = false,
 				text_size = text_size,
 				color = "$text.secondary",
 				shrink = 0,

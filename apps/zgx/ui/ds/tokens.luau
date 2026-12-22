@@ -15,6 +15,7 @@ function M.setup()
 	ui.theme.tokens {
 		zeron = {
 			space = { hair = 2, tight = 6, snug = 10 },
+			dropdown = { chip = { ink = "{text.tertiary}", ink_hover = "{text.secondary}", detail = "{text.disabled}" } },
 			inset = {
 				gap = 4,
 				radius = "{radius.xl}",
@@ -418,7 +419,7 @@ function M.setup()
 	local ok, own = pcall(require, "@app/theme")
 	if ok then
 		ui.effect(function()
-			palettes.wear(palettes.slots(own))
+			palettes.wear(palettes.slots(own), palettes.template_tokens(own))
 		end)
 	else
 		palettes.wear(nil)

@@ -541,6 +541,7 @@ return {
 	["ds.composer.machine.chosen"] = "{size} machine",
 	["ds.composer.machine.column_disk"] = "Disk",
 	["ds.composer.machine.change"] = "Change the machine size",
+	["ds.composer.focus_hint"] = "{shortcut} to focus",
 	["ds.markdown.fit_content"] = "Fit content",
 	["ds.markdown.copy_code"] = "Copy code",
 	["ds.markdown.copied"] = "Copied",

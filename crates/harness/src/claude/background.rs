@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -9,24 +9,6 @@ use super::wire::{Frame, MessageFrame, SystemFrame};
 
 const MAX_COMMANDS: usize = 256;
 
-pub(super) fn agents(tasks: Option<&[Value]>) -> Vec<zeron_proto::WaitingOn> {
-    tasks
-        .into_iter()
-        .flatten()
-        .filter(|task| task.get("task_type").and_then(Value::as_str) == Some("local_agent"))
-        .filter_map(|task| {
-            let id = task.get("task_id").and_then(Value::as_str)?;
-            let label = task
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|d| !d.is_empty())
-                .unwrap_or("Background agent");
-            Some(zeron_proto::WaitingOn::runtime(id.to_owned(), zeron_proto::WaitingKind::Agent, label.to_owned()))
-        })
-        .collect()
-}
-
 #[derive(Default)]
 pub(super) struct BackgroundShells {
     commands: Vec<(String, String)>,
@@ -34,6 +16,8 @@ pub(super) struct BackgroundShells {
     output_files: HashMap<String, PathBuf>,
     tasks_dir: Option<PathBuf>,
     listed: Vec<Listed>,
+    subagent_tasks: HashSet<String>,
+    last_roster: Vec<Value>,
 }
 
 struct Listed {
@@ -101,6 +85,11 @@ impl BackgroundShells {
     fn system(&mut self, system: &SystemFrame) -> bool {
         match system.subtype.as_str() {
             "task_started" => {
+                if system.owned_by_subagent
+                    && let Some(task) = system.task_id.as_deref().filter(|t| !t.is_empty())
+                {
+                    self.subagent_tasks.insert(task.to_owned());
+                }
                 if let (Some(task), Some(tool)) = (
                     system.task_id.as_deref().filter(|t| !t.is_empty()),
                     system.tool_use_id.as_deref().filter(|t| !t.is_empty()),
@@ -111,6 +100,7 @@ impl BackgroundShells {
                 false
             }
             "background_tasks_changed" => {
+                self.last_roster = system.tasks.clone().unwrap_or_default();
                 let now = Utc::now();
                 let roster: Vec<(String, Option<String>)> = system
                     .tasks
@@ -151,18 +141,52 @@ impl BackgroundShells {
                 true
             }
             "task_notification" => {
-                if let Some(tool) = system
-                    .task_id
-                    .as_deref()
-                    .and_then(|task| self.spawned_by.remove(task))
-                {
-                    self.commands.retain(|(id, _)| *id != tool);
-                    self.output_files.remove(&tool);
+                if let Some(task) = system.task_id.as_deref() {
+                    self.subagent_tasks.remove(task);
+                    if let Some(tool) = self.spawned_by.remove(task) {
+                        self.commands.retain(|(id, _)| *id != tool);
+                        self.output_files.remove(&tool);
+                    }
                 }
                 false
             }
             _ => false,
         }
+    }
+
+    pub fn awaited_agents(&self) -> Vec<zeron_proto::WaitingOn> {
+        self.last_roster
+            .iter()
+            .filter_map(|task| {
+                let id = task.get("task_id").and_then(Value::as_str)?;
+                let kind = match task.get("task_type").and_then(Value::as_str) {
+                    Some("local_agent") => zeron_proto::WaitingKind::Agent,
+                    Some("local_bash")
+                        if task.get("owned_by_subagent").and_then(Value::as_bool) == Some(true)
+                            || self.subagent_tasks.contains(id) =>
+                    {
+                        zeron_proto::WaitingKind::Process
+                    }
+                    _ if task.get("owned_by_subagent").and_then(Value::as_bool) == Some(true)
+                        || self.subagent_tasks.contains(id) =>
+                    {
+                        zeron_proto::WaitingKind::Agent
+                    }
+                    _ => return None,
+                };
+                let fallback = match kind {
+                    zeron_proto::WaitingKind::Process => "Background command",
+                    _ => "Background agent",
+                };
+                let label = task
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or(fallback);
+                Some(zeron_proto::WaitingOn::runtime(id.to_owned(), kind, label.to_owned()))
+            })
+            .collect()
     }
 
     pub fn tasks(&self) -> Vec<BackgroundTask> {
@@ -363,5 +387,54 @@ mod tests {
         let tasks = shells.tasks();
         assert_eq!(tasks[0].command, command);
         assert_eq!(tasks[0].description, None);
+    }
+
+    #[test]
+    fn subagent_owned_local_bash_is_awaited_and_parent_bash_is_not() {
+        let mut shells = BackgroundShells::default();
+        feed(
+            &mut shells,
+            &[
+                r#"{"type":"system","subtype":"task_started","task_id":"b_sub1","owned_by_subagent":true,"task_type":"local_bash","description":"sleep 60"}"#,
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b_sub1","task_type":"local_bash","description":"sleep 60"},{"task_id":"b_sub2","task_type":"local_bash","description":"sleep 60 two"},{"task_id":"b_parent","task_type":"local_bash","description":"dev server"},{"task_id":"a_1","task_type":"local_agent","description":"scout"}]}"#,
+            ],
+        );
+        let ids: Vec<(String, zeron_proto::WaitingKind)> = shells
+            .awaited_agents()
+            .into_iter()
+            .map(|w| (w.id, w.kind))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("b_sub1".to_owned(), zeron_proto::WaitingKind::Process),
+                ("a_1".to_owned(), zeron_proto::WaitingKind::Agent),
+            ],
+            "parent local_bash is excluded; subagent local_bash and local_agent are awaited"
+        );
+
+        // If task_started arrives AFTER background_tasks_changed, awaited_agents() picks it up too.
+        feed(
+            &mut shells,
+            &[
+                r#"{"type":"system","subtype":"task_started","task_id":"b_sub2","owned_by_subagent":true,"task_type":"local_bash","description":"sleep 60 two"}"#,
+            ],
+        );
+        let ids: Vec<String> = shells
+            .awaited_agents()
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(ids, vec!["b_sub1", "b_sub2", "a_1"]);
+
+        // task_notification clears ownership tracking and removing from roster drops it.
+        feed(
+            &mut shells,
+            &[
+                r#"{"type":"system","subtype":"task_notification","task_id":"b_sub1","status":"completed"}"#,
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b_parent","task_type":"local_bash","description":"dev server"}]}"#,
+            ],
+        );
+        assert!(shells.awaited_agents().is_empty());
     }
 }

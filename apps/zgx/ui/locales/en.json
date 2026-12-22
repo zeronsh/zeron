@@ -687,7 +687,8 @@
         "chosen": "{size} machine",
         "column_disk": "Disk",
         "change": "Change the machine size"
-      }
+      },
+      "focus_hint": "{shortcut} to focus"
     },
     "markdown": {
       "fit_content": "Fit content",
@@ -1649,6 +1650,11 @@
         "terms": "interface font typeface text size menus conversations bigger smaller",
         "description": "Menus and conversations. Code has its own, below."
       },
+      "heavier_text": {
+        "label": "Heavier text",
+        "terms": "font smoothing bold thick thin weight readability accessibility antialiasing",
+        "description": "Draw text with macOS's heavier smoothing, for readability. Off, text is drawn thin."
+      },
       "code_font_size": {
         "label": "Code & diff font size",
         "terms": "monospace typeface editor files size points",
@@ -1876,7 +1882,7 @@
     },
     "providers": {
       "title": "Providers",
-      "terms": "harnesses agents cli claude code codex cursor devin grok hermes pi opencode antigravity muse install enable disable accounts sign in login",
+      "terms": "harnesses agents cli claude code codex cursor devin grok hermes pi opencode antigravity muse omp oh my pi install enable disable accounts sign in login",
       "agent_settings": "Agent settings",
       "agents": {
         "label": "Your agents",
@@ -3168,7 +3174,8 @@
         "control_tab_board": "Control room: Board",
         "control_tab_map": "Control room: Map",
         "control_tab_chat": "Control room: Chat",
-        "control_tab_notes": "Control room: Notes"
+        "control_tab_notes": "Control room: Notes",
+        "shell_focus_composer": "Focus composer"
       },
       "group": {
         "sessions": "Sessions",
@@ -3493,6 +3500,7 @@
       "side_chat": "Side chat",
       "placeholder": "Ask the side chat…",
       "didnt_send": "Your message didn't send",
+      "file_too_large": "That file is too large to upload (24 MB max).",
       "couldnt_fork": "Couldn't fork this chat",
       "forking": "Forking…",
       "retry": "Retry"
@@ -3580,6 +3588,7 @@
       "edit_conflict": "The queued message changed meanwhile: your edit wasn't saved",
       "edit_not_saved": "Your edit wasn't saved",
       "didnt_send": "Your message didn't send",
+      "file_too_large": "That file is too large to upload (24 MB max).",
       "didnt_remove": "Couldn't remove that message",
       "starting_cloud": "Starting a Cloud machine…",
       "starting": "Starting the chat…",

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use tokio::sync::{Notify, watch};
 use zeron_proto::{BackgroundTask, BackgroundTaskOutput, WaitingKind, WaitingOn};
@@ -40,6 +41,8 @@ pub(crate) struct BackgroundWork {
     waits: Mutex<Waits>,
     waiting: watch::Sender<Vec<WaitingOn>>,
     woke: Notify,
+    wake_seq: watch::Sender<u64>,
+    wake_pending: AtomicU8,
 }
 
 impl Default for BackgroundWork {
@@ -52,6 +55,8 @@ impl Default for BackgroundWork {
             waits: Mutex::default(),
             waiting: watch::Sender::new(Vec::new()),
             woke: Notify::new(),
+            wake_seq: watch::Sender::new(0),
+            wake_pending: AtomicU8::new(0),
         }
     }
 }
@@ -143,11 +148,33 @@ impl BackgroundWork {
     }
 
     pub fn note_wake(&self) {
+        self.wake_seq.send_modify(|n| *n = n.saturating_add(1));
         self.woke.notify_one();
     }
 
     pub async fn woke(&self) {
         self.woke.notified().await;
+    }
+
+    pub fn watch_wakes(&self) -> watch::Receiver<u64> {
+        self.wake_seq.subscribe()
+    }
+
+    pub fn set_wake_pending(&self, pending: Option<bool>) {
+        let code = match pending {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.wake_pending.store(code, Ordering::Release);
+    }
+
+    pub fn take_wake_pending(&self) -> Option<bool> {
+        match self.wake_pending.swap(0, Ordering::AcqRel) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 
     fn publish_waiting(&self) {

@@ -3,7 +3,7 @@
  * engine of its own) shows in a Cloud chat's model picker. Kept by hand, so a
  * new model ships with an edge deploy, not an app release. Match it to the
  * CLIs Cloud machines install (last checked: Claude Code 2.1.307, Codex
- * 0.169.0). Each agent's first model is its default.
+ * 0.177.1). Each agent's first model is its default.
  */
 
 export interface ModelOption {
@@ -25,6 +25,7 @@ export type CloudHarness = "claude-code" | "codex";
 
 const CLAUDE_FULL = ["low", "medium", "high", "xhigh", "max", "ultracode", "ultrathink"];
 const CLAUDE_XHIGH = ["low", "medium", "high", "xhigh", "max", "ultrathink"];
+const CODEX_PERSISTENT = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const CODEX_ULTRA = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_MAX = ["low", "medium", "high", "xhigh", "max"];
 
@@ -90,6 +91,7 @@ export const CLOUD_MODELS: Readonly<Record<CloudHarness, readonly CloudModel[]>>
     model("claude-haiku-4-5", "Haiku 4.5", "Previous generation Haiku", [], [toggle("thinking", "Thinking")]),
   ],
   codex: [
+    model("gpt-6.3-astra", "GPT-6.3-Astra", "Our most capable model for complex coding and professional work.", CODEX_PERSISTENT, [serviceTier]),
     model("gpt-6.2-sol", "GPT-6.2-Sol", "Fast, go-to model for coding and everyday work.", CODEX_ULTRA, [serviceTierUltrafast]),
     model("gpt-6.2-astra", "GPT-6.2-Astra", "Our most capable model for complex coding and professional work.", CODEX_ULTRA, [serviceTier]),
     model("gpt-6.1-terra", "GPT-6.1 Terra", "Efficient model that excels at visual understanding and computer use.", CODEX_ULTRA, [serviceTier]),
@@ -225,7 +227,7 @@ export const MAX_PUBLISH_BODY = 512 * 1024;
 
 /** The reasoning levels every client parses (crates/proto `ReasoningLevel`):
  * an older phone reads a whole catalog strictly, so nothing else is kept. */
-const REASONING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "ultrathink"]);
+const REASONING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "ultracode", "ultrathink"]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);

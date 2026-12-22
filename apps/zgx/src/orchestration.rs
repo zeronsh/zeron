@@ -465,7 +465,7 @@ async fn carry_dump(op: &Value, params: &mut Json) -> Result<(), &'static str> {
         return Ok(());
     }
     let target = op.field("chat").map(crate::auth::text).and_then(|id| crate::chat::target_of(&id));
-    let carried = crate::chat::carry(op, target.as_deref()).await?;
+    let carried = crate::chat::carry(op, target.as_deref(), None).await?;
     params["attachments"] = json!(carried.paths);
     if !carried.transfers.is_empty() {
         params["transfers"] = json!(carried.transfers);

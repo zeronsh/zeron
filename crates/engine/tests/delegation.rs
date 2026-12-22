@@ -209,6 +209,8 @@ fn config(harness: HarnessId) -> ChatConfig {
         harness,
         model: None,
         reasoning: None,
+        unrecognized_reasoning: None,
+        unrecognized_sandbox: None,
         model_options: Default::default(),
         sandbox: SandboxLevel::WorkspaceWrite,
         access: AccessMode::FullAccess,

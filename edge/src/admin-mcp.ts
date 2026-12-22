@@ -45,7 +45,12 @@ import {
   type ReasoningEffort
 } from "./admin-settings";
 import type { Env } from "./env";
-import { PAGES_KIT_VERSION, ZERON_PAGE_BASE_HTML, ZERON_PAGE_GUIDE_MD } from "./pages-kit";
+import {
+  lintPageHtml,
+  PAGES_KIT_VERSION,
+  ZERON_PAGE_BASE_HTML,
+  ZERON_PAGE_GUIDE_MD
+} from "./pages-kit";
 import type { ReviewDepth } from "./pr-review-grade";
 
 const SERVER_INFO = {
@@ -957,9 +962,9 @@ const executeTool = async (
     return {
       result: toolOk({
         kitVersion: PAGES_KIT_VERSION,
-        cssUrl: `${pubOrigin}/kit/v1/zeron-page.css`,
-        jsUrl: `${pubOrigin}/kit/v1/zeron-page.js`,
-        guideUrl: `${pubOrigin}/kit/v1/guide.md`,
+        cssUrl: `${pubOrigin}/kit/${PAGES_KIT_VERSION}/zeron-page.css`,
+        jsUrl: `${pubOrigin}/kit/${PAGES_KIT_VERSION}/zeron-page.js`,
+        guideUrl: `${pubOrigin}/kit/${PAGES_KIT_VERSION}/guide.md`,
         publicPagesOrigin: pubOrigin,
         guide: ZERON_PAGE_GUIDE_MD,
         baseHtml: ZERON_PAGE_BASE_HTML
@@ -1096,7 +1101,13 @@ const executeTool = async (
         nowMs
       );
       if (!res.ok) return { result: toolError(res.error, res.message) };
-      return { result: toolOk(res as unknown as Record<string, unknown>) };
+      const warnings = lintPageHtml(html);
+      return {
+        result: toolOk({
+          ...(res as unknown as Record<string, unknown>),
+          warnings
+        })
+      };
     }
     case "list_pages": {
       const list = await listPages(env.ERRORS_DB, url, {

@@ -264,6 +264,22 @@ ui.command { id = "theme_names", title = "List the themes", run = function() the
 
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 
+local SHAPE = { zeron = { menu = { blur = 9 } }, ["font.size.xl"] = 33 }
+ui.command { id = "add_shaped", title = "Add templates with values of their own", run = function()
+	table.insert(model, { id = "shaped", name = "Shaped", author = "you", version = "1.0.0", builtin = false, active = false, status = "ok", look = { stamp = "s1", light = { tokens = SHAPE }, dark = { tokens = SHAPE } } })
+	local inked = theme("dark", "#22ccaa", "#000000", "#e8fff9")
+	inked.tokens = SHAPE
+	table.insert(model, { id = "inked", name = "Inked", author = "you", version = "1.0.0", builtin = false, active = false, status = "ok", look = { stamp = "i1", dark = inked } })
+	publish()
+end }
+for _, id in { "shaped", "inked" } do
+	ui.command { id = `wear_{id}`, title = `Wear {id}'s preview`, run = function() ui.theme.follow_system(false); ui.theme.current:set(`preview-{id}-dark`) end }
+end
+local worn_values = ui.state("worn_values", "")
+ui.command { id = "read_values", title = "Read the worn values", run = function()
+	worn_values:set(`{ui.theme.get("zeron.menu.blur")} {ui.theme.get("font.size.xl")} {ui.theme.get("zeron.window")}`)
+end }
+
 return ui.div {
 	w_full = true,
 	h_full = true,

@@ -8,6 +8,7 @@ local prefs = require("@app/screens/settings/prefs")
 local store = require("@app/screens/chat/store")
 local lanes = require("@app/screens/chat/lanes")
 local route = require("@app/screens/shell/route")
+local keys = require("@app/screens/shell/keys")
 local art = require("@app/screens/shell/art")
 local shared = require("@app/screens/chat/shared")
 local sessions = require("@account/sessions")
@@ -602,16 +603,23 @@ local function Composer(): Node
 		end
 		return out
 	end)
+	local function send_error_key(e: any): string
+		local word = if type(e) == "table" then e.message elseif type(e) == "string" then e else nil
+		if word == "too_large" then
+			return "chat.composer.file_too_large"
+		end
+		return "chat.composer.didnt_send"
+	end
 	local function release(chat: string, id: string)
 		local e = Held.remove(chat, id)
 		if not e then
 			return
 		end
-		store.send(e.req :: any):after(function() end, function()
+		store.send(e.req :: any):after(function() end, function(err: any)
 			local back = table.clone(e)
 			back.refused = true
 			Held.add(chat, back)
-			own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
+			own_notice:set { tone = "danger", key = send_error_key(err), dismissable = true }
 		end)
 	end
 	ui.effect(function()
@@ -830,7 +838,7 @@ local function Composer(): Node
 						end
 					end
 				end, function(e: any)
-					own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
+					own_notice:set { tone = "danger", key = send_error_key(e), dismissable = true }
 					if shared.text:peek() == "" then
 						ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
 					end
@@ -899,6 +907,16 @@ local function Composer(): Node
 			if shared.text:peek() == "" then
 				ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
 			end
+			shared.restore_cargo_of("", carried)
+		end
+		local function first_send_failed(chat_id: string, e: any)
+			if session_id:peek() == chat_id then
+				own_notice:set { tone = "danger", key = send_error_key(e), dismissable = true }
+				if shared.text:peek() == "" then
+					ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
+				end
+			end
+			shared.restore_cargo_of(chat_id, carried)
 		end
 		if plan.cloud then
 			warm.stop()
@@ -927,7 +945,9 @@ local function Composer(): Node
 					req.cwd = if type(cwd) == "string" and cwd ~= "" then cwd else nil
 					reach:set(nil)
 					store.created(chat_id)
-					store.send(req):after(function() end, function(_e: any) end)
+					store.send(req):after(function() end, function(e: any)
+						first_send_failed(chat_id, e)
+					end)
 				end, function(e: any)
 					local why = if type(e) == "table" and type(e.message) == "string" and string.find(e.message, " ", 1, true)
 						then e.message
@@ -978,7 +998,9 @@ local function Composer(): Node
 				store.open(id)
 				slide_to = id
 				route.open_session(id)
-				store.send(req):after(function() end, function(_e: any) end)
+				store.send(req):after(function() end, function(e: any)
+					first_send_failed(id, e)
+				end)
 			end, function(e: any)
 				if warmed then
 					store.unwarm(warmed)
@@ -1379,6 +1401,7 @@ local function Composer(): Node
 				return id ~= nil and s ~= nil and s.id == id and (s.state == "missing" or s.state == "offline")
 			end,
 			focus = shared.focus,
+			focus_key = keys.key("shell.focus_composer"),
 			mentions = completions.lists,
 			on_mention = completions.on_mention,
 			mention_enabled = completions.enabled,

@@ -143,9 +143,13 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
 
     const guide = await mcpCall(customEnv, "get_pages_guide");
     expect(guide.result?.isError).toBeUndefined();
-    expect(guide.result?.structuredContent?.cssUrl).toBe("https://pages.zeron.sh/kit/v1/zeron-page.css");
-    expect(guide.result?.structuredContent?.jsUrl).toBe("https://pages.zeron.sh/kit/v1/zeron-page.js");
-    expect(String(guide.result?.structuredContent?.baseHtml)).toContain("zeron-page.css");
+    expect(guide.result?.structuredContent?.kitVersion).toBe("v2");
+    expect(guide.result?.structuredContent?.cssUrl).toBe("https://pages.zeron.sh/kit/v2/zeron-page.css");
+    expect(guide.result?.structuredContent?.jsUrl).toBe("https://pages.zeron.sh/kit/v2/zeron-page.js");
+    expect(guide.result?.structuredContent?.guideUrl).toBe("https://pages.zeron.sh/kit/v2/guide.md");
+    expect(String(guide.result?.structuredContent?.baseHtml)).toContain("kit/v2/zeron-page.css");
+    expect(String(guide.result?.structuredContent?.baseHtml)).toContain("kit/v2/zeron-page.js");
+    expect(String(guide.result?.structuredContent?.guide)).toContain("Kit v2");
   });
 
   it("supports publish, idempotent republish, monotonic version history across rollbacks, and deletion", async () => {
@@ -1862,5 +1866,69 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     const adminJsRes = await callAdmin("https://admin.zeron.sh/admin/assets/app.js", { method: "GET" }, assetsEnv);
     expect(adminJsRes.status).toBe(200);
     expect(await adminJsRes.text()).toContain("admin-bundle");
+  });
+
+  it("serves both frozen kit/v1 and Air x Metal kit/v2 assets and returns advisory lint warnings on publish_page", async () => {
+    const customEnv = makeEnv();
+
+    // Kit v1 remains frozen and reachable for existing pages
+    const v1Css = await callPublic("https://pages.zeron.sh/kit/v1/zeron-page.css", { method: "GET" }, customEnv);
+    expect(v1Css.status).toBe(200);
+    expect(await v1Css.text()).toContain("Zeron Pages Kit v1");
+
+    // Kit v2 serves Air x Metal CSS, JS runtime, base HTML, and guide on both hosts
+    const v2Css = await callPublic("https://pages.zeron.sh/kit/v2/zeron-page.css", { method: "GET" }, customEnv);
+    expect(v2Css.status).toBe(200);
+    expect(await v2Css.text()).toContain("Zeron Pages Kit v2");
+
+    const v2Js = await callPublic("https://pages.zeron.sh/kit/v2/zeron-page.js", { method: "GET" }, customEnv);
+    expect(v2Js.status).toBe(200);
+    const v2JsText = await v2Js.text();
+    expect(v2JsText).toContain("zeron-page-theme");
+    expect(v2JsText).toContain("window.ZeronPage");
+
+    const adminV2Css = await callAdmin("https://admin.zeron.sh/pages-kit/v2/zeron-page.css", { method: "GET" }, customEnv);
+    expect(adminV2Css.status).toBe(200);
+    expect(await adminV2Css.text()).toContain("--metal-hero-wash");
+
+    const missingKit = await callPublic("https://pages.zeron.sh/kit/v2/does-not-exist.css", { method: "GET" }, customEnv);
+    expect(missingKit.status).toBe(404);
+
+    // Clean Kit v2 page publishes with zero warnings
+    const guide = await mcpCall(customEnv, "get_pages_guide");
+    const baseHtml = String(guide.result?.structuredContent?.baseHtml ?? "");
+    const cleanRes = await mcpCall(customEnv, "publish_page", {
+      slug: "clean-v2-page",
+      title: "Clean v2 page",
+      html: baseHtml
+    });
+    expect(cleanRes.result?.isError).toBeUndefined();
+    expect(cleanRes.result?.structuredContent?.warnings).toEqual([]);
+
+    // Noisy legacy page still publishes (non-blocking) and surfaces exact advisory warnings
+    const longProse = Array.from({ length: 520 }, () => "word").join(" ");
+    const noisyHtml = `<!doctype html><html><head>
+      <link rel="stylesheet" href="https://pages.zeron.sh/kit/v1/zeron-page.css">
+      <style>body { font-variant-numeric: tabular-nums; }</style>
+    </head><body>
+      <h1>Why did latency spike?</h1>
+      <p>Summary \u2014 see https://admin.zeron.sh/pages/other for context. ${longProse}</p>
+    </body></html>`;
+    const noisyRes = await mcpCall(customEnv, "publish_page", {
+      slug: "noisy-page",
+      title: "Noisy page",
+      html: noisyHtml
+    });
+    expect(noisyRes.result?.isError).toBeUndefined();
+    expect(noisyRes.result?.structuredContent?.created).toBe(true);
+    const warnings = (noisyRes.result?.structuredContent?.warnings ?? []) as { code: string; message: string }[];
+    const codes = warnings.map((w) => w.code);
+    expect(codes).toContain("em-dash");
+    expect(codes).toContain("prose-word-budget");
+    expect(codes).toContain("question-in-heading");
+    expect(codes).toContain("tabular-nums-on-body");
+    expect(codes).toContain("admin-url-embedded");
+    expect(codes).toContain("legacy-kit-v1");
+    expect(codes).toContain("missing-agent-context");
   });
 });

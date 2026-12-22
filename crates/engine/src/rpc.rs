@@ -6058,13 +6058,6 @@ impl RpcService for EngineRpc {
                         "A Cloud machine can't add API keys to your computers — add the key here.".into(),
                     ));
                 }
-                if matches!(zeron_rpc::caller(), zeron_rpc::Caller::Peer { device: None }) {
-                    return Err(RpcError::Failed(
-                        "This computer takes an API key from another device only when the relay has \
-                         verified which of your devices sent it. Update Zeron there, or add the key here."
-                            .into(),
-                    ));
-                }
                 let p: AddAgentApiKeyParams = serde_json::from_value(params)
                     .map_err(|_| RpcError::BadParams("expected {harness, provider, key}".into()))?;
                 let snapshot = self
@@ -6147,17 +6140,22 @@ impl RpcService for EngineRpc {
             }
             methods::UPLOAD_CHUNK => {
                 let p: UploadChunkParams = parse_params(params)?;
-                self.uploads
-                    .append(&p.upload_id, &p.data, p.seq)
+                let uploads = self.uploads.clone();
+                tokio::task::spawn_blocking(move || uploads.append(&p.upload_id, &p.data, p.seq))
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "ok": true }))
             }
             methods::UPLOAD_COMMIT => {
                 let p: UploadCommitParams = parse_params(params)?;
-                let path = self
-                    .uploads
-                    .commit(&p.upload_id, &p.file_name)
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                let uploads = self.uploads.clone();
+                let path = tokio::task::spawn_blocking(move || {
+                    uploads.commit(&p.upload_id, &p.file_name)
+                })
+                .await
+                .map_err(|e| RpcError::Failed(e.to_string()))?
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
                 self.doc_host.kick_drains();
                 RpcReply::value(&serde_json::json!({ "path": path }))
             }

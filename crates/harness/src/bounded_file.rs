@@ -3,12 +3,43 @@ use std::path::Path;
 
 pub fn read(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     let (file, len) = open(path, max)?;
-    let mut bytes = Vec::with_capacity(len as usize);
+    let mut bytes = Vec::with_capacity(len.min(usize::MAX as u64) as usize);
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(too_large());
     }
     Ok(bytes)
+}
+
+/// Opens `path` as a regular file no larger than `max` bytes, reads up to
+/// `header_len` initial bytes, and invokes `classify(&head)` to decide whether
+/// the rest of the file should be read into memory.
+///
+/// Returns `Ok(None)` when `classify` returns `None`, without reading the rest
+/// of the file. Re-checks `max` while reading so a file that grows after `open`
+/// still fails with [`std::io::ErrorKind::FileTooLarge`].
+pub fn read_if_header<T>(
+    path: &Path,
+    max: u64,
+    header_len: usize,
+    classify: impl FnOnce(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<(T, Vec<u8>)>> {
+    let (mut file, len) = open(path, max)?;
+    let probe_len = header_len.min(max.min(usize::MAX as u64) as usize);
+    let mut head = Vec::with_capacity(probe_len.min(len.min(usize::MAX as u64) as usize));
+    (&mut file).take(probe_len as u64).read_to_end(&mut head)?;
+    let Some(tag) = classify(&head) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::with_capacity((len.min(usize::MAX as u64) as usize).max(head.len()));
+    bytes.extend_from_slice(&head);
+    let remaining = max.saturating_sub(bytes.len() as u64);
+    file.take(remaining.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(too_large());
+    }
+    Ok(Some((tag, bytes)))
 }
 
 pub fn read_to_string(path: &Path, max: u64) -> std::io::Result<String> {
@@ -94,6 +125,45 @@ mod tests {
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let err = read_promptly(&fifo, 1024).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn read_if_header_skips_unmatched_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let png = dir.path().join("ok.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\n0123456789payload";
+        std::fs::write(&png, png_bytes).unwrap();
+        let (tag, bytes) = read_if_header(&png, 1024, 12, |head| {
+            head.starts_with(b"\x89PNG").then_some("image/png")
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(tag, "image/png");
+        assert_eq!(bytes, png_bytes);
+
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, vec![b'a'; 4096]).unwrap();
+        let mut seen_header_len = 0;
+        let skipped = read_if_header(&text, 8192, 12, |head| {
+            seen_header_len = head.len();
+            head.starts_with(b"\x89PNG").then_some("image/png")
+        })
+        .unwrap();
+        assert!(skipped.is_none());
+        assert_eq!(seen_header_len, 12);
+
+        let huge = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+        let err = read_if_header(&huge, 5 * 1024 * 1024, 12, |_| Some(())).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::FileTooLarge);
+
+        let zero = dir.path().join("zero.png");
+        std::os::unix::fs::symlink("/dev/zero", &zero).unwrap();
+        let err = read_if_header(&zero, 5 * 1024 * 1024, 12, |_| Some(())).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

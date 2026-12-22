@@ -125,6 +125,7 @@ export type Props = {
 	open_subagent: ((session: string, sub: any) -> ())?,
 	open_url: ((session: string, url: string) -> ())?,
 	showing: () -> boolean,
+	keys_on: (() -> boolean)?,
 	above: number?,
 }
 
@@ -1117,7 +1118,7 @@ M.Page = ui.component(function(props: Props): Node
 	end
 	local mine: Live = {
 		letters = letters,
-		showing = props.showing,
+		showing = props.keys_on or props.showing,
 		pass = function(letter: string)
 			passed:set({ key = letter, n = passed:peek().n + 1 })
 		end,

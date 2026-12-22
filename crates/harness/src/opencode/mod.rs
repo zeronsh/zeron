@@ -143,7 +143,10 @@ fn variant_candidates(reasoning: Option<ReasoningLevel>) -> Vec<&'static str> {
         ReasoningLevel::High => vec!["high"],
         ReasoningLevel::XHigh => vec!["xhigh", "x-high", "high"],
         ReasoningLevel::Max => vec!["max", "xhigh", "high"],
-        ReasoningLevel::Ultra | ReasoningLevel::Ultracode | ReasoningLevel::Ultrathink => {
+        ReasoningLevel::Ultra
+        | ReasoningLevel::Persistent
+        | ReasoningLevel::Ultracode
+        | ReasoningLevel::Ultrathink => {
             vec!["ultra", "max", "high"]
         }
     }
