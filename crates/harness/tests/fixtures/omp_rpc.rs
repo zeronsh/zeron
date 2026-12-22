@@ -232,6 +232,21 @@ impl Run {
     }
 }
 
+fn seeded_history(args: &[String]) -> Option<Value> {
+    let extension = args
+        .windows(2)
+        .find(|a| a[0] == "--extension" && a[1].ends_with("zeron-history.mjs"))?;
+    let file = std::path::Path::new(&extension[1]).with_extension("json");
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+fn history_entries(history: &Option<Value>) -> Value {
+    let entries: Vec<Value> = history
+        .iter()
+        .filter(|_| !std::path::Path::new("drop-history").exists())
+        .map(|h| json!({"type":"custom_message","customType":"zeron-history","content":h["text"],"details":{"id":h["id"]}}))
+        .collect();
+    json!({ "entries": entries })
+}
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
@@ -293,6 +308,7 @@ fn main() {
         );
         std::process::exit(1);
     }
+    let history = seeded_history(&args);
     let v1_only = Path::new("v1-only").exists();
     let input_limit = if Path::new("small-input").exists() {
         2 * 1024 * 1024
@@ -342,6 +358,7 @@ fn main() {
                 drop(session);
                 response(&v, state);
             }
+            "get_entries" => response(&v, history_entries(&history)),
             "get_available_models" => response(
                 &v,
                 json!({"models":[{"id":"mock","provider":"mock","name":"Mock","reasoning":true,"contextWindow":128000},{"id":"mock-2","provider":"mock","name":"Mock 2","reasoning":true,"contextWindow":128000}]}),
@@ -379,6 +396,7 @@ fn main() {
                 let id = v["id"].as_str().unwrap().to_owned();
                 let mut text = v["message"].as_str().unwrap_or("").to_owned();
                 match text.as_str() {
+                    "/recall" => text = history_entries(&history).to_string(),
                     "which-model" => text = format!("{model}/{thinking}"),
                     "agent-dir" => {
                         text = format!(

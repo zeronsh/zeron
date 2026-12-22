@@ -5,7 +5,7 @@ use crate::{HarnessError, process::Command, scratch::ScratchDir};
 
 const CONFIG_FILE_SENTINEL: &str = "const CONFIG_FILE = null;";
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -50,15 +50,19 @@ pub(super) fn configure_all(
     cmd: &mut Command,
     mcp: Option<&zeron_proto::McpServer>,
     extras: &[zeron_proto::McpServer],
+    history: Option<&super::history::PriorHistory>,
 ) -> Result<Option<ScratchDir>, HarnessError> {
     let mut servers = mcp.into_iter().chain(extras).peekable();
-    if servers.peek().is_none() {
+    if servers.peek().is_none() && history.is_none() {
         return Ok(None);
     }
     let scratch = ScratchDir::new("pi-mcp")?;
     for (index, config) in servers.enumerate() {
         let extension = write_attachment(&scratch, index, config)?;
         cmd.arg("--extension").arg(extension);
+    }
+    if let Some(history) = history {
+        history.configure(cmd, &scratch)?;
     }
     Ok(Some(scratch))
 }
@@ -97,7 +101,7 @@ mod tests {
             http: None,
         };
         let mut cmd = Command::new("pi");
-        let scratch = configure_all(&mut cmd, Some(&zeron), std::slice::from_ref(&extra))
+        let scratch = configure_all(&mut cmd, Some(&zeron), std::slice::from_ref(&extra), None)
             .unwrap()
             .expect("two servers");
         let args: Vec<String> = cmd
@@ -138,7 +142,7 @@ mod tests {
         assert!(!ext1.contains("tok-linear-secret"));
 
         let mut bare = Command::new("pi");
-        assert!(configure_all(&mut bare, None, &[]).unwrap().is_none());
+        assert!(configure_all(&mut bare, None, &[], None).unwrap().is_none());
         assert_eq!(bare.as_std().get_args().count(), 0);
     }
 }

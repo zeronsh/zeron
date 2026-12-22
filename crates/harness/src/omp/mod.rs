@@ -109,6 +109,7 @@ impl OmpHarness {
         args: &[String],
         mcp: Option<&zeron_proto::McpServer>,
         extra_mcp: &[zeron_proto::McpServer],
+        history: Option<&crate::pi::history::PriorHistory>,
         run_env: &std::collections::BTreeMap<String, String>,
     ) -> Result<Process, HarnessError> {
         let exe = self.resolve_executable()?;
@@ -131,6 +132,7 @@ impl OmpHarness {
             cwd,
             mcp,
             extra_mcp,
+            history,
             run_env,
         })
     }
@@ -140,6 +142,7 @@ impl OmpHarness {
             &["--no-session".into()],
             None,
             &[],
+            None,
             &crate::catalog_env::get(HarnessId::Omp),
         )?;
         let (mut tx, rx) = tokio::sync::oneshot::channel();
@@ -367,11 +370,16 @@ impl Harness for OmpHarness {
             args.extend(["--model".into(), model.into()]);
         }
         args.extend(crate::pi::append_system_prompt_args(&request));
+        let turn = controls.turn.clone();
+        let history = turn
+            .take_prior_context()
+            .map(crate::pi::history::PriorHistory::new);
         let process = self.spawn(
             Path::new(&request.cwd),
             &args,
             request.mcp.as_ref(),
             &request.extra_mcp,
+            history.as_ref(),
             &request.env,
         )?;
         let (tx, rx) = mpsc::channel(256);
@@ -397,6 +405,8 @@ impl Harness for OmpHarness {
                 session: String::new(),
                 assistant: uuid::Uuid::new_v4().to_string(),
                 lost_context,
+                history,
+                turn,
                 input_limit: INPUT_LIMIT,
                 parked: None,
             };
@@ -446,6 +456,8 @@ struct Runner {
     session: String,
     assistant: String,
     lost_context: Option<String>,
+    history: Option<crate::pi::history::PriorHistory>,
+    turn: crate::TurnControl,
     input_limit: usize,
     parked: Option<String>,
 }
@@ -529,6 +541,11 @@ impl Runner {
             commands: catalog::commands(&commands),
         })
         .await?;
+        if let Some(history) = self.history.take()
+            && self.process.confirm_history(&history, backlog).await?
+        {
+            self.turn.note_context_added();
+        }
         self.process
             .query(json!({"type":"get_state"}), backlog)
             .await
@@ -747,8 +764,12 @@ impl Runner {
             .ok_or_else(|| HarnessError::Protocol("Oh My Pi get_state omitted sessionId".into()))?;
         let changed = self.session != session;
         self.session = session.into();
-        if let Some(file) = data["sessionFile"].as_str() {
-            self.store.remember(&self.session, Path::new(file))?;
+        let file = data["sessionFile"].as_str().map(Path::new);
+        if let Some(file) = file {
+            self.store.remember(&self.session, file)?;
+        }
+        if self.turn.context_added() && (changed || file.is_some_and(Path::exists)) {
+            self.turn.note_context_saved();
         }
         if changed {
             self.started(data["model"]["id"].as_str().unwrap_or("default").into())

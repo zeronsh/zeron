@@ -926,3 +926,33 @@ async fn a_rejected_steer_reports_and_the_turn_goes_on() {
         "{events:?}"
     );
 }
+
+#[tokio::test]
+async fn prior_context_is_in_the_session_before_the_command_runs() {
+    for dropped in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        if dropped {
+            std::fs::write(dir.path().join("drop-history"), "").unwrap();
+        }
+        let (c, tx, _) = controls();
+        drop(tx);
+        let turn = c.turn.clone();
+        turn.set_prior_context(Some("Remember PINEAPPLE".into()));
+        let h = harness().with_session_store(dir.path().join("index"));
+        let stream = h.run(request(dir.path(), "/recall"), c).await.unwrap();
+        let events: Vec<_> =
+            tokio::time::timeout(Duration::from_secs(5), stream.map(Result::unwrap).collect())
+                .await
+                .unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text.contains("PINEAPPLE"), !dropped, "{text}");
+        assert_eq!(turn.context_added(), !dropped, "unconfirmed context stays owed");
+        assert!(turn.take_prior_context().is_none());
+    }
+}
