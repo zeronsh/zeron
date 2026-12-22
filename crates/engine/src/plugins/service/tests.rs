@@ -656,3 +656,63 @@ async fn a_service_and_its_windows_share_one_database() {
     let bad = r.ask(&plan, "bad", json!({})).await;
     assert!(bad.is_err(), "{bad:?}");
 }
+
+/// One call looks again every millisecond, each look taking longer than that,
+/// until another call lets it go.
+const WAITS: &str = r#"
+local zeron = require("./zeron")("svc")
+local free = false
+local function work(seconds)
+	local till = os.clock() + seconds
+	while os.clock() < till do end
+end
+zeron.serve("wait", function()
+	while not free do
+		zeron.sleep(0.001):await()
+		work(0.004)
+	end
+	return "went on"
+end)
+zeron.serve("free", function() free = true return "freed" end)
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_keeps_looking_doesnt_shut_the_others_out() {
+    let r = rig(quick());
+    let plan = r.plan("1.0.0", WAITS, &["service"]);
+    let both = async {
+        tokio::join!(r.ask(&plan, "wait", json!({})), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            r.ask(&plan, "free", json!({})).await
+        })
+    };
+    let (waited, freed) = tokio::time::timeout(Duration::from_secs(10), both).await.expect("neither was shut out");
+    assert_eq!((waited, freed), (Ok(json!("went on")), Ok(json!("freed"))));
+}
+
+/// Holds 40 MB of its 64 for good, then takes 60 small steps, counting those
+/// after which what the step before dropped was already collected.
+const HOLDS: &str = r#"
+local zeron = require("./zeron")("svc")
+local held = {}
+zeron.serve("steps", function()
+	for i = 1, 40 do held[i] = string.rep("x", 1048576 - 8) .. i end
+	for i = 1, 2000 do held["t" .. i] = { i } end
+	local collected = 0
+	for _ = 1, 60 do
+		local seen = setmetatable({}, { __mode = "k" })
+		seen[{}] = true
+		zeron.sleep(0):await()
+		if next(seen) == nil then collected += 1 end
+	end
+	return collected
+end)
+"#;
+
+#[tokio::test]
+async fn a_service_that_holds_a_lot_isnt_collected_after_every_step() {
+    let r = rig(quick());
+    let plan = r.plan("1.0.0", HOLDS, &["service"]);
+    let collected = r.ask(&plan, "steps", json!({})).await.unwrap().as_u64().unwrap();
+    assert!(collected < 40, "{collected} of 60 steps paid for a whole collection");
+}

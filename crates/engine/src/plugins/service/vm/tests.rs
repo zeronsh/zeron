@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+const WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct Echo {
     emitted: Mutex<Vec<(String, Json)>>,
@@ -59,7 +61,7 @@ async fn start(dir: &Path, limits: Limits) -> (Vm, Result<Described, String>, Ar
 }
 
 async fn ask(vm: &Vm, name: &str, args: Json) -> Result<Reply, &'static str> {
-    tokio::time::timeout(Duration::from_secs(10), vm.call(Kind::Method, name, args, json!({})))
+    tokio::time::timeout(Duration::from_secs(10), vm.call(Kind::Method, name, args, json!({}), WAIT))
         .await
         .map_err(|_| "timed out")?
         .map_err(|_| "ended")
@@ -144,7 +146,7 @@ async fn a_service_loads_serves_and_awaits() {
     );
     let counted = tokio::time::timeout(
         Duration::from_secs(5),
-        vm.call(Kind::Tool, "count", json!({ "text": "four" }), json!({})),
+        vm.call(Kind::Tool, "count", json!({ "text": "four" }), json!({}), WAIT),
     )
     .await
     .unwrap()
@@ -158,7 +160,7 @@ async fn calls_overlap_while_one_awaits() {
     let dir = folder(&[("service.luau", SERVICE), ("lib/util.luau", UTIL)]);
     let (vm, described, _) = start(dir.path(), Limits::default()).await;
     described.unwrap();
-    let slow = vm.call(Kind::Method, "nap", json!({}), json!({}));
+    let slow = vm.call(Kind::Method, "nap", json!({}), json!({}), WAIT);
     let quick = ask(&vm, "add", json!({ "a": 1, "b": 1 })).await.unwrap().unwrap();
     assert_eq!(quick["sum"], 2);
     assert_eq!(slow.await.unwrap().unwrap(), json!("napnap"));
@@ -600,4 +602,31 @@ async fn a_service_measures_in_a_font_from_its_bytes() {
     assert!(not_base64.as_str().unwrap().contains("isn't base64"), "{not_base64}");
     let no_bytes = load(json!({ "bytes": "x" })).await;
     assert!(no_bytes.as_str().unwrap().contains("`base64`"), "{no_bytes}");
+}
+
+/// The first call holds the VM; the second's asker gives up before its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_nobody_waits_for_any_more_isnt_started() {
+    let source = r#"
+local zeron = require("./zeron")("svc")
+local ran = 0
+zeron.serve("hold", function()
+	local till = os.clock() + 0.6
+	while os.clock() < till do end
+end)
+zeron.serve("mark", function() ran += 1 end)
+zeron.serve("ran", function() return ran end)
+"#;
+    let dir = folder(&[("service.luau", source)]);
+    let (vm, loaded, _ops) = start(dir.path(), Limits::default()).await;
+    loaded.unwrap();
+    let hold = vm.call(Kind::Method, "hold", json!({}), json!({}), WAIT);
+    let short = Duration::from_millis(100);
+    let given_up = tokio::time::timeout(short, vm.call(Kind::Method, "mark", json!({}), json!({}), short)).await;
+    assert!(given_up.is_err(), "it waited behind the first");
+    // One whose asker left early, before its time was up, still runs.
+    drop(vm.call(Kind::Method, "mark", json!({}), json!({}), WAIT));
+    hold.await.unwrap().unwrap();
+    let ran = vm.call(Kind::Method, "ran", json!({}), json!({}), WAIT).await.unwrap();
+    assert_eq!(ran.unwrap(), json!(1));
 }

@@ -124,6 +124,10 @@ impl Default for Config {
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_EMIT_BYTES: usize = 64 * 1024;
+/// A service that says what it needs (`limits.memory_mb`) may go this many
+/// times past it: what it names is a usual day, and a document that outgrew
+/// it stopped the service in the middle of someone's work.
+pub const MEMORY_ROOM: usize = 4;
 const LOG_LINES: usize = 50;
 const MAX_FETCH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -378,7 +382,7 @@ impl Services {
             limits: Limits {
                 memory: plan
                     .memory_mb
-                    .map_or(self.inner.config.limits.memory, |mb| (mb as usize) << 20),
+                    .map_or(self.inner.config.limits.memory, |mb| (mb as usize * MEMORY_ROOM) << 20),
                 ..self.inner.config.limits.clone()
             },
             eval: plan.allows("eval"),
@@ -487,7 +491,7 @@ impl Services {
                 Kind::Event if !running.described.listeners.iter().any(|l| l.0 == name) => return Err(unknown()),
                 Kind::Tool | Kind::Timer | Kind::Event => false,
             };
-            let reply = running.vm.call(kind, name, args.clone(), call.clone());
+            let reply = running.vm.call(kind, name, args.clone(), call.clone(), timeout);
             match tokio::time::timeout(timeout, reply).await {
                 Ok(Ok(Ok(value))) => return Ok(value),
                 Ok(Ok(Err(Failure::Error(why)))) => return Err(Refusal::new(reason::FAILED, why)),

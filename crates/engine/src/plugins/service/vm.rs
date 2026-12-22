@@ -19,6 +19,10 @@ const PRELUDE: &str = include_str!("prelude.luau");
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
 pub const MAX_STORE_BYTES: usize = 1 << 20;
 const MAX_DEPTH: usize = 64;
+/// Garbage worth a collection between two steps, as a share of the heap.
+const GARBAGE_SHARE: usize = 16;
+/// Without that much, collections are this many times their own length apart.
+const COLLECT_SPACING: u32 = 20;
 const OUT_OF_MEMORY: &str = "not enough memory";
 /// A service's heap unless its manifest asks more (`limits.memory_mb`).
 pub const DEFAULT_MEMORY_MB: u32 = 64;
@@ -162,6 +166,7 @@ enum ToVm {
         args: Json,
         call: Json,
         reply: oneshot::Sender<Reply>,
+        until: Instant,
     },
     Done {
         op: u64,
@@ -207,7 +212,9 @@ impl Vm {
         (vm, loaded_rx)
     }
 
-    pub fn call(&self, kind: Kind, name: &str, args: Json, call: Json) -> oneshot::Receiver<Reply> {
+    /// `timeout`: how long the caller waits; a call still queued by then
+    /// isn't started.
+    pub fn call(&self, kind: Kind, name: &str, args: Json, call: Json, timeout: Duration) -> oneshot::Receiver<Reply> {
         let (reply, rx) = oneshot::channel();
         self.status.in_flight.fetch_add(1, Ordering::SeqCst);
         self.status.touch();
@@ -217,6 +224,7 @@ impl Vm {
             args,
             call,
             reply,
+            until: Instant::now() + timeout,
         });
         if sent.is_err() {
             self.status.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -346,6 +354,8 @@ fn run(
             return;
         }
     };
+    // What the last collection left, when it ended and how long it took.
+    let kept = Cell::new((0usize, Instant::now(), Duration::ZERO));
     let enter = |f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
         deadline.set(Some(Instant::now() + limits.slice));
         let result = f();
@@ -359,7 +369,16 @@ fn run(
             // next. Collected now, even with the next call already waiting
             // (it waits one collection): skipped, that call would start on
             // the last one's garbage, run out of memory and stop the service.
-            let _ = lua.gc_collect();
+            // Only for new garbage, though: a service that holds this much
+            // for good would pay a whole collection for every small step
+            // (each look of a call waiting its turn) and do nothing else.
+            let (left, ended, took) = kept.get();
+            let grown = lua.used_memory() > left + limits.memory / GARBAGE_SHARE;
+            if grown || ended.elapsed() > took * COLLECT_SPACING {
+                let started = Instant::now();
+                let _ = lua.gc_collect();
+                kept.set((lua.used_memory(), Instant::now(), started.elapsed()));
+            }
         }
         result
     };
@@ -423,7 +442,14 @@ fn run(
                 args,
                 call,
                 reply,
+                until,
             }) => {
+                // Its asker was told it got no answer: starting it now would
+                // do the work twice once they ask again, and hold up the rest.
+                if reply.is_closed() && Instant::now() >= until {
+                    status.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
                 let id = state.next_reply.get();
                 state.next_reply.set(id + 1);
                 state.replies.borrow_mut().insert(id, reply);
@@ -474,11 +500,15 @@ fn run(
                 ops.log(&format!("a watch failed: {}", lua_message(&error)));
             }
         }
+        // Those due as this round began: one that sleeps again waits for the
+        // next, after a message. Else sleeps shorter than a step takes are
+        // always due, and nothing else is ever heard.
+        let round = Instant::now();
         loop {
             let due = {
                 let mut sleepers = state.sleepers.borrow_mut();
                 match sleepers.peek() {
-                    Some(Reverse((at, _))) if *at <= Instant::now() => sleepers.pop().map(|Reverse((_, op))| op),
+                    Some(Reverse((at, _))) if *at <= round => sleepers.pop().map(|Reverse((_, op))| op),
                     _ => None,
                 }
             };
