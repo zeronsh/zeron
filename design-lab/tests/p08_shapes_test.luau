@@ -283,7 +283,7 @@ end
 do
 	local heart = Catalog.svg("lucide:heart")
 	check("lucide heart draws offline", type(heart) == "string" and string.find(heart, "<svg", 1, true) == 1 and string.find(heart, "<path", 1, true) ~= nil)
-	check("Pen's old names resolve", Catalog.svg("lucide:home") ~= nil and Catalog.svg("lucide:trash-2") ~= nil)
+	check("Older icon names resolve", Catalog.svg("lucide:home") ~= nil and Catalog.svg("lucide:trash-2") ~= nil)
 	check("the Lab's own set", Catalog.svg("zeron:bell") ~= nil)
 	check("fonts not shipped stay unresolved", Catalog.svg("material-symbols:home") == nil and Catalog.svg("ph:house") == nil)
 	check("junk names", Catalog.svg("heart") == nil and Catalog.svg(nil :: any) == nil and Catalog.svg("lucide:") == nil)
