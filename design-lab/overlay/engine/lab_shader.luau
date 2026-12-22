@@ -506,6 +506,24 @@ function M.get(key: any): string?
 	return nil
 end
 
+-- Reads every stored source once, so nothing asks the database later. An
+-- agent's snippet runs where nothing may wait (zeron.eval), and drawing a
+-- layer there (Simulate, exports) needs its shader's source: after a restart
+-- none is held until a Screen using it was shown.
+local warmed = false
+function M.warm()
+	if warmed then
+		return
+	end
+	schema()
+	for _, row in sql().query("SELECT key, source FROM lab_shaders") do
+		if not cache[row.key] then
+			cache[row.key] = { source = row.source }
+		end
+	end
+	warmed = true
+end
+
 function M.meta(key: string): any?
 	local src = M.get(key)
 	if not src then

@@ -763,6 +763,67 @@ function M.refresh(d)
 	return changed
 end
 
+-- (lab-perf/edit) The roots of a commit that may hold a script node: those
+-- whose JSON (`roots`, id -> text, as Designs.commit's parts) names a "code"
+-- key, and any without JSON. A plain substring search in C over text the
+-- commit made anyway, instead of a Luau walk of every node; a root that
+-- merely mentions "code" is walked and finds nothing.
+M.MARK = "\"code\""
+function M.script_roots(children, roots): { any }?
+	local out = nil
+	for _, n in (if type(children) == "table" then children else {}) do
+		if type(n) == "table" then
+			local s = roots and roots[n.id]
+			if type(s) ~= "string" or string.find(s, M.MARK, 1, true) then
+				out = out or {}
+				table.insert(out, n)
+			end
+		end
+	end
+	return out
+end
+
+-- Designs.commit's refresh: as M.refresh, but only over the roots that hold
+-- a script node (none: nothing at all), inside the same undo step. A root
+-- whose script node drew again is encoded once more (`encode(n)` -> text)
+-- into `after.roots` and `d.json`. Never yields: the Design's lock is held,
+-- and a program's run has its own budget.
+function M.refresh_roots(d, after, encode)
+	local hits = M.script_roots(d.doc.children, after and after.roots)
+	if not hits then
+		return 0
+	end
+	local deadline = os.clock() + M.COMMIT_BUDGET_MS / 1000
+	local changed = 0
+	for _, root in hits do
+		local mine = 0
+		walk({ root }, function(n)
+			if os.clock() > deadline then
+				n.code.stale = true
+				mine += 1
+				return
+			end
+			local ok, did_change = pcall(M.render, d.did, n, d.doc, n.code.stale == true)
+			if ok and did_change then mine += 1 end
+			if ok and n.code.stale then
+				n.code.stale = nil
+				mine += 1
+			end
+		end, 0)
+		if mine > 0 then
+			changed += mine
+			if after and after.roots and encode and type(root.id) == "string" then
+				local s = encode(root)
+				after.roots[root.id] = s
+				if type(d.json) == "table" then
+					d.json[root.id] = s
+				end
+			end
+		end
+	end
+	return changed
+end
+
 -- The ids of nodes that run `path` in a doc.
 function M.users(doc, path)
 	local out = {}

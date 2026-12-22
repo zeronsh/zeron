@@ -16,10 +16,16 @@ local K = {
 	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 }
 
-local cache_key, cache_val = nil, nil
+-- (lab-perf/edit) digests by text, the last CACHE_MAX texts: every commit
+-- asks again for each script node's program, and a pure-Luau SHA-256 of a
+-- long one costs milliseconds.
+local CACHE_MAX = 64
+local cache: { [string]: string } = {}
+local cache_order: { string } = {}
 
 local function sha256(msg: string): string
-	if msg == cache_key then return cache_val end
+	local hit = cache[msg]
+	if hit then return hit end
 	local len = #msg
 	local bits = len * 8
 	local pad = msg .. "\128" .. string.rep("\0", (55 - len) % 64)
@@ -51,7 +57,11 @@ local function sha256(msg: string): string
 		h4, h5, h6, h7 = (h4 + e) % 4294967296, (h5 + f) % 4294967296, (h6 + g) % 4294967296, (h7 + h) % 4294967296
 	end
 	local out = string.format("%08x%08x%08x%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4, h5, h6, h7)
-	cache_key, cache_val = msg, out
+	cache[msg] = out
+	table.insert(cache_order, msg)
+	if #cache_order > CACHE_MAX then
+		cache[table.remove(cache_order, 1)] = nil
+	end
 	return out
 end
 

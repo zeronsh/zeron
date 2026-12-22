@@ -433,15 +433,26 @@ local function listen(did: string)
 		if type(e) ~= "table" or e.did ~= did then
 			return
 		end
+		-- (lab-perf/edit) one event carries every entry since the last one
+		-- (`entries`); an older service sends one entry per event
+		local batch = if type(e.entries) == "table" and #e.entries > 0 then e.entries else { e }
 		local list = table.clone(p.state:peek().feed or {})
-		table.insert(list, e)
+		local web = nil
+		for _, x in batch do
+			if type(x) == "table" then
+				table.insert(list, x)
+				-- Live change notifications: a browser's or another window's change.
+				if x.session ~= M.SESSION and x.by == "web" then
+					web = x
+				end
+			end
+		end
 		while #list > 40 do
 			table.remove(list, 1)
 		end
 		set(did, { feed = list, head = e.seq })
-		-- Live change notifications: a browser's or another window's change.
-		if e.session ~= M.SESSION and e.by == "web" then
-			toast(p, `{e.who} {string.lower(e.label or "edited")}`)
+		if web then
+			toast(p, `{web.who} {string.lower(web.label or "edited")}`)
 		end
 	end))
 	table.insert(p.offs, raw:on("ws_snapshots", function(e: any)
@@ -471,6 +482,16 @@ function M.fenced(raw: any, did: string, zeron: any?): any
 	per[did] = p
 	p.state:set(blank())
 	local proxy = {}
+	-- (lab-perf/edit) an edit this closed view can't send is kept, as a refused
+	-- one is (recovery offers it when the Design opens again); what the
+	-- caller is told.
+	local function closed(name: string, args: any, why: string): string
+		if name ~= "edit" or type(args) ~= "table" or type(args.ops) ~= "table" or #args.ops == 0 then
+			return why
+		end
+		keep(p, did, args)
+		return why .. "; the change is kept for when it opens again"
+	end
 	-- A write before this window has its session (the first moments after
 	-- it opens): sent once the session comes, as an ordinary fenced write;
 	-- refused if it can't come. Nothing is ever sent without a lease.
@@ -497,7 +518,7 @@ function M.fenced(raw: any, did: string, zeron: any?): any
 				return
 			end
 			if p.disposed then
-				fail("workspace_unavailable: the Design was closed before editing opened")
+				fail(closed(name, args, "workspace_unavailable: the Design was closed before editing opened"))
 				return
 			end
 			real = px:call(name, args, opts)
@@ -543,7 +564,7 @@ function M.fenced(raw: any, did: string, zeron: any?): any
 		end
 		if p.disposed then
 			-- A closed view never writes (nor under a reopened view's lease).
-			local why = "workspace_unavailable: the Design was closed in this window"
+			local why = closed(name, args, "workspace_unavailable: the Design was closed in this window")
 			return {
 				after = function(_pr: any, _ok: any, failed: any)
 					if failed then
