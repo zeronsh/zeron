@@ -88,12 +88,15 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
         list.onOpenChat = { [weak self] id in
             guard let self, id != self.chatId else { return }
-            if self.mainShell != nil, let nav = self.navigationController {
-                guard let session = SessionViewController(app: self.app, chatId: id) else { return }
-                nav.pushViewController(session, animated: true)
-            } else {
-                self.router?.openSession(id)
-            }
+            self.openLinkedChat(id, app: self.app)
+        }
+        list.onOpenFile = { [weak self] file in
+            guard let self else { return }
+            self.presentFile(file, chatId: self.chatId, app: self.app)
+        }
+        list.onOpenLocalhost = { [weak self] port, url in
+            guard let self else { return }
+            self.presentLocalhostPreview(chatId: self.chatId, url: url, port: port, app: self.app)
         }
         list.onDistanceFromBottom = { [weak self] d in
             guard let self else { return }

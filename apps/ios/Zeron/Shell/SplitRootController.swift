@@ -467,4 +467,18 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
 
 extension UIViewController {
     var router: AppRouter? { view.window?.rootViewController as? AppRouter }
+
+    func openLinkedChat(_ id: String, app: AppModel) {
+        guard app.row(id) != nil else {
+            return Toast.show("That chat isn't in this workspace", in: view.window)
+        }
+        if mainShell != nil, let nav = navigationController {
+            guard let session = SessionViewController(app: app, chatId: id) else {
+                return Toast.show("Couldn't open session. Try again.", in: view.window)
+            }
+            nav.pushViewController(session, animated: true)
+        } else {
+            router?.openSession(id)
+        }
+    }
 }
