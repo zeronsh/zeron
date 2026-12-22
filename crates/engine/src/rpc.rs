@@ -14,8 +14,9 @@ use tokio::sync::watch;
 
 use zeron_doc::{MessagePart, SessionCommandPayload};
 use zeron_proto::{
-    AgentEvent, ChatConfig, CreateWorktreeOutcome, EngineInfo, HarnessId, HarnessUpdatePolicy,
-    ProjectActionDraft, Space, ToolCall, WorkspaceScope,
+    AgentEvent, ChatConfig, CreateWorktreeOutcome, DeleteWorktreeOutcome, EngineInfo, HarnessId,
+    HarnessUpdatePolicy, ProjectActionDraft, Space, ToolCall, WorkspaceScope,
+    WorktreeTeardownFailure, WorktreeTeardownReason,
 };
 use zeron_rpc::{
     LinkCache, RpcError, RpcReply, RpcService, capability_errors, methods, parse_params,
@@ -246,6 +247,10 @@ struct DeleteWorktreeParams {
     repo_path: String,
     #[serde(alias = "path")]
     worktree_path: String,
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    skip_teardown: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1383,6 +1388,181 @@ impl EngineRpc {
         Ok(space)
     }
 
+    fn worktree_project(
+        &self,
+        space_id: &str,
+        repo_path: &str,
+    ) -> Result<(Space, std::path::PathBuf), RpcError> {
+        let space = self.local_project_action_space(space_id)?;
+        let space_root = std::fs::canonicalize(&space.path)
+            .map_err(|_| RpcError::Failed("Project root is unavailable".into()))?;
+        let repo_root = std::fs::canonicalize(repo_path)
+            .map_err(|_| RpcError::Failed("Worktree repository is unavailable".into()))?;
+        if space_root != repo_root {
+            return Err(RpcError::Failed(
+                "Worktree repository does not match project space".into(),
+            ));
+        }
+        Ok((space, space_root))
+    }
+
+    async fn delete_worktree(
+        &self,
+        p: DeleteWorktreeParams,
+    ) -> Result<DeleteWorktreeOutcome, RpcError> {
+        let failed = |error: crate::EngineError| RpcError::Failed(error.to_string());
+        let project = p
+            .space_id
+            .as_deref()
+            .map(|space_id| self.worktree_project(space_id, &p.repo_path))
+            .transpose()?;
+        let repo_path = std::path::Path::new(&p.repo_path);
+        let worktree_path = std::path::Path::new(&p.worktree_path);
+        let worktree = self
+            .repos
+            .deletable_worktree(repo_path, worktree_path)
+            .await
+            .map_err(failed)?;
+        let mut _deletion = None;
+        if let Some(worktree) = worktree {
+            _deletion = Some(
+                self.repos
+                    .begin_worktree_deletion(&worktree)
+                    .map_err(failed)?,
+            );
+            self.refuse_worktree_in_use(&worktree)?;
+            if let Some((space, project_root)) = project.filter(|_| !p.skip_teardown) {
+                if let Err(failure) = self
+                    .run_worktree_teardown(&space, &project_root, &worktree)
+                    .await
+                {
+                    tracing::warn!(
+                        space_id = %space.id,
+                        reason = ?failure.reason,
+                        exit_code = ?failure.exit_code,
+                        "worktree teardown failed; the worktree stays"
+                    );
+                    return Ok(DeleteWorktreeOutcome {
+                        ok: false,
+                        teardown_failure: Some(failure),
+                    });
+                }
+                self.refuse_worktree_in_use(&worktree)?;
+            }
+            self.release_worktree(&worktree).await;
+        }
+        self.repos
+            .delete_worktree(repo_path, worktree_path)
+            .await
+            .map_err(failed)?;
+        Ok(DeleteWorktreeOutcome {
+            ok: true,
+            teardown_failure: None,
+        })
+    }
+
+    async fn run_worktree_teardown(
+        &self,
+        space: &Space,
+        project_root: &std::path::Path,
+        worktree: &std::path::Path,
+    ) -> Result<(), WorktreeTeardownFailure> {
+        let action = self
+            .project_actions
+            .teardown_action(&space.id, std::path::Path::new(&space.path))
+            .map_err(|error| WorktreeTeardownFailure {
+                action_name: None,
+                reason: WorktreeTeardownReason::Error,
+                exit_code: None,
+                output: error.to_string(),
+            })?;
+        let Some(action) = action else {
+            return Ok(());
+        };
+        let branch = self
+            .repos
+            .current_branch(worktree)
+            .await
+            .unwrap_or_default();
+        crate::project_actions::run_project_teardown_action(
+            &self.commands,
+            &action,
+            project_root,
+            worktree,
+            &branch,
+            crate::project_actions::TEARDOWN_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Work in progress is never cut short by a deletion, teardown skipped or not.
+    fn refuse_worktree_in_use(&self, worktree: &std::path::Path) -> Result<(), RpcError> {
+        let within = |cwd: &str| crate::repos::is_within(std::path::Path::new(cwd), worktree);
+        let refused = |why: &str| Err(RpcError::Failed(why.into()));
+        let spaces = self
+            .workspace
+            .read_spaces()
+            .map_err(|error| RpcError::Failed(error.to_string()))?;
+        if spaces
+            .iter()
+            .any(|space| space.device_id == self.doc_host.device_id() && within(&space.path))
+        {
+            return refused(
+                "This worktree is open as a project of its own. Remove that project first.",
+            );
+        }
+        for chat_id in self.sessions.chats_with_work() {
+            let chat = self.workspace.chat(&chat_id).ok().flatten();
+            if chat
+                .and_then(|chat| chat.cwd)
+                .is_some_and(|cwd| within(&cwd))
+            {
+                return refused("A session is still working in this worktree. Stop it first.");
+            }
+        }
+        if self
+            .commands
+            .list(None)
+            .iter()
+            .any(|command| command.status == "running" && within(&command.cwd))
+        {
+            return refused(
+                "A background command is still running in this worktree. Stop it first.",
+            );
+        }
+        if self
+            .terminals
+            .opened_in(worktree)
+            .iter()
+            .any(|id| self.terminals.status(id).is_ok_and(|status| status.busy))
+        {
+            return refused(
+                "A terminal is still running a command in this worktree. Stop it first.",
+            );
+        }
+        Ok(())
+    }
+
+    /// Ends what sits idle in a worktree about to be deleted: shells and agents between turns.
+    async fn release_worktree(&self, worktree: &std::path::Path) {
+        for id in self.terminals.opened_in(worktree) {
+            if let Err(error) = self.terminals.close(&id) {
+                tracing::warn!(terminal = %id, %error, "closing a deleted worktree's terminal failed");
+            }
+        }
+        for chat in self.workspace.read_chats().unwrap_or_default() {
+            if self.sessions.has_run(&chat.id)
+                && chat
+                    .cwd
+                    .as_deref()
+                    .is_some_and(|cwd| crate::repos::is_within(std::path::Path::new(cwd), worktree))
+                && let Err(error) = self.sessions.terminate(&chat.id).await
+            {
+                tracing::warn!(chat = %chat.id, %error, "ending a deleted worktree's agent failed");
+            }
+        }
+    }
+
     async fn file_search_root(&self, p: &FileSearchParams) -> Result<std::path::PathBuf, RpcError> {
         let target = zeron_proto::WorkspaceTarget {
             chat_id: p.chat_id.clone(),
@@ -2441,6 +2621,9 @@ fn forward_deadline(method: &str) -> std::time::Duration {
         methods::CHECK_HARNESS_UPDATES => Duration::from_secs(4 * 60),
         methods::APPLY_HARNESS_UPDATE => crate::harness_updates::APPLY_REPLY_DEADLINE,
         methods::CREATE_WORKTREE => Duration::from_secs(120),
+        methods::DELETE_WORKTREE => {
+            crate::project_actions::TEARDOWN_TIMEOUT + Duration::from_secs(60)
+        }
         methods::RUN_COMMAND => crate::commands::MAX_TIMEOUT + Duration::from_secs(30),
         methods::LIST_MODELS | methods::LIST_COMMANDS => Duration::from_secs(100),
         _ => Duration::from_secs(30),
@@ -5453,20 +5636,7 @@ impl RpcService for EngineRpc {
             methods::CREATE_WORKTREE => {
                 let p: CreateWorktreeParams = parse_params(params)?;
                 let setup_space = match p.space_id.as_deref() {
-                    Some(space_id) => {
-                        let space = self.local_project_action_space(space_id)?;
-                        let space_root = std::fs::canonicalize(&space.path)
-                            .map_err(|_| RpcError::Failed("Project root is unavailable".into()))?;
-                        let repo_root = std::fs::canonicalize(&p.repo_path).map_err(|_| {
-                            RpcError::Failed("Worktree repository is unavailable".into())
-                        })?;
-                        if space_root != repo_root {
-                            return Err(RpcError::Failed(
-                                "Worktree repository does not match project space".into(),
-                            ));
-                        }
-                        Some((space, space_root))
-                    }
+                    Some(space_id) => Some(self.worktree_project(space_id, &p.repo_path)?),
                     None => None,
                 };
                 let worktree = self
@@ -5522,14 +5692,7 @@ impl RpcService for EngineRpc {
             }
             methods::DELETE_WORKTREE => {
                 let p: DeleteWorktreeParams = parse_params(params)?;
-                self.repos
-                    .delete_worktree(
-                        std::path::Path::new(&p.repo_path),
-                        std::path::Path::new(&p.worktree_path),
-                    )
-                    .await
-                    .map_err(|e| RpcError::Failed(e.to_string()))?;
-                RpcReply::value(&serde_json::json!({ "ok": true }))
+                RpcReply::value(&self.delete_worktree(p).await?)
             }
             methods::LIST_PROJECT_ACTIONS => {
                 let p: ListProjectActionsParams = parse_params(params)?;
@@ -6909,6 +7072,11 @@ mod tests {
         assert_eq!(
             forward_deadline(methods::CREATE_WORKTREE),
             Duration::from_secs(120)
+        );
+        assert!(
+            forward_deadline(methods::DELETE_WORKTREE)
+                > crate::project_actions::TEARDOWN_TIMEOUT + crate::commands::GRACE * 2,
+            "a remote teardown that times out still has time to say so"
         );
         assert_eq!(
             forward_deadline(methods::CLONE_REPO),

@@ -29,6 +29,7 @@ const EXITED_TTL: Duration = Duration::from_secs(30 * 60);
 const REAPER_INTERVAL: Duration = Duration::from_secs(60);
 
 struct LiveTerminal {
+    cwd: std::path::PathBuf,
     chat_id: Option<String>,
     seen_at: Option<chrono::DateTime<chrono::Utc>>,
     programs: ProgramTracker,
@@ -433,6 +434,7 @@ impl Terminals {
             .map_err(|e| EngineError::Other(format!("pty writer: {e}")))?;
 
         let session = Arc::new(Mutex::new(LiveTerminal {
+            cwd: cwd.into(),
             chat_id: None,
             seen_at: None,
             programs: ProgramTracker::default(),
@@ -662,6 +664,21 @@ impl Terminals {
                 "Windows terminal reader did not finish cleanup".into(),
             ))
         }
+    }
+
+    /// Terminals still running that were opened in `root`, a canonical path, or below it.
+    pub(crate) fn opened_in(&self, root: &std::path::Path) -> Vec<String> {
+        let open: Vec<_> = lock(&self.inner.sessions)
+            .iter()
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect();
+        open.into_iter()
+            .filter(|(_, session)| {
+                let session = lock(session);
+                !session.exited && crate::repos::is_within(&session.cwd, root)
+            })
+            .map(|(id, _)| id)
+            .collect()
     }
 
     pub fn any_open(&self) -> bool {

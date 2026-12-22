@@ -184,6 +184,16 @@ impl Commands {
         command: &str,
         timeout: Duration,
     ) -> Result<RunOutcome, String> {
+        self.run_with_env(cwd, command, timeout, &[]).await
+    }
+
+    pub async fn run_with_env(
+        &self,
+        cwd: &str,
+        command: &str,
+        timeout: Duration,
+        env: &[(&str, &str)],
+    ) -> Result<RunOutcome, String> {
         if command.trim().is_empty() {
             return Err("The command is empty".into());
         }
@@ -211,6 +221,7 @@ impl Commands {
             cwd,
             &script,
             ended_in.as_deref(),
+            env,
         )?;
         let (sender, mut chunks) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let readers = pumps(&mut child, sender);
@@ -274,7 +285,7 @@ impl Commands {
             ));
         }
         let script = self.inner.kind.script(command, false);
-        let mut child = spawn(&self.inner.shell, self.inner.kind, cwd, &script, None)?;
+        let mut child = spawn(&self.inner.shell, self.inner.kind, cwd, &script, None, &[])?;
         let id = format!("cmd-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let background = Arc::new(Background {
             id: id.clone(),
@@ -582,6 +593,7 @@ fn spawn(
     cwd: &str,
     script: &str,
     folder_file: Option<&std::path::Path>,
+    env: &[(&str, &str)],
 ) -> Result<owned::Child, String> {
     if !std::fs::metadata(cwd).is_ok_and(|m| m.is_dir()) {
         return Err(format!("No folder {cwd} on this device"));
@@ -595,6 +607,9 @@ fn spawn(
     }
     if let Some(file) = folder_file {
         cmd.env(FOLDER_FILE_ENV, file);
+    }
+    for (key, value) in env {
+        cmd.env(key, value);
     }
     cmd.current_dir(cwd)
         .stdin(Stdio::null())

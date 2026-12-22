@@ -1605,6 +1605,8 @@ pub struct ProjectAction {
     pub command: String,
     pub icon: ProjectActionIcon,
     pub run_on_worktree_create: bool,
+    #[serde(default)]
+    pub run_on_worktree_delete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1615,6 +1617,9 @@ pub struct ProjectActionDraft {
     pub icon: ProjectActionIcon,
     #[serde(default)]
     pub run_on_worktree_create: bool,
+    /// Absent from a client that predates it: an edit then keeps what the saved action has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_on_worktree_delete: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1643,6 +1648,36 @@ pub struct CreateWorktreeOutcome {
     pub setup_action: Option<ProjectActionRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeTeardownReason {
+    Exit,
+    Timeout,
+    /// It never ran.
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeTeardownFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_name: Option<String>,
+    pub reason: WorktreeTeardownReason,
+    /// None with `Exit` when a signal ended it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+/// `ok` is false only with `teardown_failure`: nothing was removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteWorktreeOutcome {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardown_failure: Option<WorktreeTeardownFailure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

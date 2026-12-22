@@ -1209,15 +1209,52 @@ async fn target_device_id_routes_over_the_relay() {
         .expect("close remote setup terminal");
     client
         .call(
-            methods::DELETE_WORKTREE,
+            methods::UPSERT_PROJECT_ACTION,
             serde_json::json!({
-                "repoPath": project_root,
-                "worktreePath": setup_worktree,
+                "spaceId": "space-actions",
+                "targetDeviceId": "device-b",
+                "action": {
+                    "name": "Teardown",
+                    "command": "echo host-b-refuses; echo ran > \"$ZERON_PROJECT_ROOT/teardown-marker\"; exit 4",
+                    "icon": "configure",
+                    "runOnWorktreeDelete": true,
+                },
+            }),
+        )
+        .await
+        .expect("save remote teardown");
+    let mut delete_params = serde_json::json!({
+        "repoPath": project_root,
+        "worktreePath": setup_worktree,
+        "spaceId": "space-actions",
+        "targetDeviceId": "device-b",
+    });
+    let refused = client
+        .call(methods::DELETE_WORKTREE, delete_params.clone())
+        .await
+        .expect("remote teardown reply");
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["teardownFailure"]["exitCode"], 4);
+    assert_eq!(refused["teardownFailure"]["output"], "host-b-refuses\n");
+    assert!(project_root.join("teardown-marker").exists() && setup_worktree.exists());
+    delete_params["skipTeardown"] = true.into();
+    let deleted_worktree = client
+        .call(methods::DELETE_WORKTREE, delete_params)
+        .await
+        .expect("delete remote setup worktree");
+    assert_eq!(deleted_worktree["ok"], true);
+    assert!(!setup_worktree.exists());
+    client
+        .call(
+            methods::DELETE_PROJECT_ACTION,
+            serde_json::json!({
+                "spaceId": "space-actions",
+                "actionId": "teardown",
                 "targetDeviceId": "device-b",
             }),
         )
         .await
-        .expect("delete remote setup worktree");
+        .expect("delete remote teardown Action");
 
     let deleted = client
         .call(
