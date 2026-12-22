@@ -33,6 +33,7 @@ export type Session = {
 	access: string?,
 	plan: boolean?,
 	running: boolean?,
+	turn_done: number?,
 	context: number?,
 	context_tokens: number?,
 	context_window: number?,
