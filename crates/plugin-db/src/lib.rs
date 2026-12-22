@@ -40,8 +40,9 @@ use rusqlite::{
 };
 use serde_json::{Map, Value as Json, json};
 
-/// A plugin's database at most.
-pub const MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// A plugin's database at most: room for a design tool's pictures and
+/// history, and still an end to one that never stops writing.
+pub const MAX_BYTES: u64 = 15 * 1024 * 1024 * 1024;
 const PAGE: u64 = 4096;
 /// How long a write waits for the other process's write to finish.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

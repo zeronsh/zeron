@@ -154,10 +154,11 @@ impl Item {
     }
     /// Its window's heap, in bytes: what its manifest asks for its service
     /// (`limits.memory_mb`, at most the engine's 512), its window too; none,
-    /// zgx's default for a plugin.
+    /// zgx's default for a plugin. Never under that default: a window also
+    /// holds what it draws, so a board needs more there than its service.
     pub fn window_memory(&self) -> Option<usize> {
         let mb = self.json["service_memory_mb"].as_u64().filter(|mb| *mb > 0)?;
-        Some((mb.min(512) as usize) << 20)
+        Some(((mb.min(512) as usize) << 20).max(crate::PLUGIN_MEMORY_LIMIT))
     }
 
     /// One of Zeron's own, shipped inside this app: the engine lists it as

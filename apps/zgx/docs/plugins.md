@@ -362,7 +362,7 @@ end)
 - A run waits `timeout` seconds at most (60 unless you say, 300 at most), then is stopped (`status` -1). What it prints is kept up to 16 MB.
 - Only the programs you named run; anything else is refused.
 
-**A database** (`zeron.db`, no permission). Your plugin's own SQLite file: removed with the plugin, 100 MB at most, and no other file reachable through it. Use it for a cache, an index or a history, anything past what `zeron.store`'s small JSON file holds. Your windows and your service (below) open the same file: what one writes, the other reads. Each write is its own transaction; one that meets the other side's write waits for it (up to 5 s) rather than failing.
+**A database** (`zeron.db`, no permission). Your plugin's own SQLite file: removed with the plugin, 15 GB at most, and no other file reachable through it. Use it for a cache, an index or a history, anything past what `zeron.store`'s small JSON file holds. Your windows and your service (below) open the same file: what one writes, the other reads. Each write is its own transaction; one that meets the other side's write waits for it (up to 5 s) rather than failing.
 
 ```lua
 zeron.db.exec("CREATE TABLE IF NOT EXISTS seen (url TEXT PRIMARY KEY, at INTEGER)")
