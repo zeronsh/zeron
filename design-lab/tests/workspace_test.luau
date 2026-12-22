@@ -415,6 +415,41 @@ test("snapshots: capped, oldest dropped with their bytes", function()
 	eq(Designs.kv_get("ws:snap:" .. d.did .. ":1"), nil)
 end)
 
+test("snapshots: an agent's never push out a person's", function()
+	local d = fresh()
+	local agent = { name = "Agent", kind = "agent" }
+	Ws.snapshot(d, A, "Mine")
+	for _ = 1, Ws.SNAP_MAX + 5 do
+		Ws.snapshot(d, agent)
+	end
+	local list = Ws.snapshots(d.did)
+	eq(#list, Ws.SNAP_MAX)
+	eq(list[#list].label, "Mine")
+	ok(Designs.kv_get("ws:snap:" .. d.did .. ":1") ~= nil, "with its bytes")
+	eq(list[1].n, Ws.SNAP_MAX + 6, "the newest stays")
+	eq(Designs.kv_get("ws:snap:" .. d.did .. ":2"), nil, "the agent's oldest went")
+end)
+
+test("snapshots: a board over 8 MB is saved and restored, one over the limit says its size", function()
+	local d = fresh()
+	local long = string.rep("x", 1024 * 1024)
+	for i = 1, 9 do
+		table.insert(d.doc.children, { id = "big" .. i, name = "Big", type = "text", content = long .. i })
+	end
+	local s = Ws.snapshot(d, A, "Big board")
+	ok(s.bytes > 9 * 1024 * 1024, "over 9 MB: " .. s.bytes)
+	d.doc.children[2].content = "gone"
+	Ws.restore(d, s.n)
+	eq(#node(d, "big1").content, 1024 * 1024 + 1)
+	local most = Ws.SNAP_BYTES
+	Ws.SNAP_BYTES = 1024 * 1024
+	raises(function()
+		Ws.snapshot(d, A)
+	end, "9.%d MB, a snapshot holds at most 1 MB")
+	Ws.SNAP_BYTES = most
+	eq(#Ws.snapshots(d.did), 1, "nothing half saved")
+end)
+
 test("recover: refused ops kept, then discard, retry or copy", function()
 	local d = fresh()
 	local ops = { { op = "update", id = "title", props = { content = "Mine" } } }

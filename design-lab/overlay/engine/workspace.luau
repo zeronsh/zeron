@@ -32,7 +32,7 @@ M.IDLE = 60 -- seconds without an edit: the holder shows as idle
 M.PRESENCE_TTL = 30
 M.FEED_MAX = 300
 M.SNAP_MAX = 30
-M.SNAP_BYTES = 8 * 1024 * 1024
+M.SNAP_BYTES = 48 * 1024 * 1024 -- (the database takes 64 MB in one value)
 M.STASH_OPS = 500
 M.OPS_MAX = 500
 M.LABEL = 80
@@ -569,7 +569,7 @@ end
 function M.snapshot(d: any, who: any?, name: any?): any
 	local text = deps.zeron.json.encode(d.doc)
 	if #text > M.SNAP_BYTES then
-		error("too_big: this design is over the snapshot limit", 0)
+		error(string.format("too_big: this design is %.1f MB, a snapshot holds at most %d MB", #text / 1048576, M.SNAP_BYTES // 1048576), 0)
 	end
 	local list = snaps(d.did)
 	local n = 0
@@ -578,11 +578,20 @@ function M.snapshot(d: any, who: any?, name: any?): any
 	end
 	n += 1
 	local row = { n = n, label = label(name) or ("Snapshot " .. n), version = d.version, at = now(),
-		by = if who then who.name else "Design Lab", bytes = #text }
+		by = if who then who.name else "Design Lab", agent = if who and who.kind == "agent" then true else nil, bytes = #text }
 	kv_set("ws:snap:" .. d.did .. ":" .. n, text)
 	table.insert(list, row)
 	while #list > M.SNAP_MAX do
-		local old = table.remove(list, 1)
+		-- the oldest one an agent saved goes first, so a run of theirs never
+		-- pushes out a person's (rows from before `agent` have only the name)
+		local at = 1
+		for i = 1, #list - 1 do
+			if list[i].agent or list[i].by == "Agent" then
+				at = i
+				break
+			end
+		end
+		local old = table.remove(list, at) :: any
 		kv_set("ws:snap:" .. d.did .. ":" .. old.n, nil)
 	end
 	kv_set("ws:snaps:" .. d.did, list)
