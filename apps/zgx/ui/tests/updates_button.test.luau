@@ -83,6 +83,20 @@ test("the list goes by device, and offers what each row can do", function()
 	expect(app:has('"Offline"')).to_be(true)
 end)
 
+test("this device's group comes first, however the rows arrive", function()
+	local app = open({
+		row("metal", "Codex", "codex", "steps"),
+		row("here", "Grok", "grok", "steps"),
+	})
+	app:click("#updates-button")
+	app:frames(10)
+	local function top(target: string): number
+		return tonumber(app:tree(target):match("^%s*@%d+[^\n]- [%-%d.]+,([%-%d.]+) ")) :: number
+	end
+	expect(top('"This device"') < top('"metal"')).to_be(true)
+	expect(top('role:button "View steps · Grok"') < top('role:button "View steps · Codex"')).to_be(true)
+end)
+
 test("another device's Zeron says when it updates there, and what stopping costs", function()
 	local app = open({
 		{
