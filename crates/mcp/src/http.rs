@@ -2512,6 +2512,7 @@ async fn handle(
                                     tools.waits_on_background(),
                                     tools.side_chats_only(),
                                     tools.delegation(),
+                                    tools.side_of().as_deref(),
                                     &tools.external_server_names(),
                                     tools.is_compact_bridge(),
                                     tools.allows_external_pool_calls(),
