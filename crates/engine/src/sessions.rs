@@ -4777,6 +4777,28 @@ fn history_used_legacy_zeron_mcp(
     entries: &[zeron_doc::SessionMessageEntry],
     journal: Option<(&RunJournal, &str)>,
 ) -> bool {
+    // Looked up together: reading the journal again for each call held up a resumed chat, and
+    // the engine with it, for minutes when the chat was long.
+    let wanted: std::collections::HashSet<(&str, &str)> = entries
+        .iter()
+        .flat_map(|entry| &entry.parts)
+        .filter_map(|part| match part {
+            zeron_doc::MessagePart::Tool {
+                id,
+                call: zeron_proto::ToolCall::Mcp { server, tool, .. },
+                execution_key: Some(key),
+                ..
+            } if server.eq_ignore_ascii_case("zeron")
+                && !matches!(tool.as_str(), "zeron_discover" | "zeron_call") =>
+            {
+                Some((id.as_str(), key.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let journaled = journal
+        .and_then(|(journal, chat_id)| journal.tool_calls_for_keys(chat_id, &wanted).ok())
+        .unwrap_or_default();
     let mut saw_legacy_mcp = false;
     for entry in entries.iter().rev() {
         for part in entry.parts.iter().rev() {
@@ -4801,12 +4823,10 @@ fn history_used_legacy_zeron_mcp(
                     if matches!(tool.as_str(), "zeron_discover" | "zeron_call") {
                         continue;
                     }
-                    if let (Some((journal, chat_id)), Some(exec_key)) =
-                        (journal, execution_key.as_deref())
-                        && let Ok(Some(exchange)) =
-                            journal.tool_exchange_for_key(chat_id, id, exec_key)
+                    if let Some(exec_key) = execution_key
+                        && let Some(journaled) = journaled.get(&(id.clone(), exec_key.clone()))
                     {
-                        match &exchange.call {
+                        match journaled {
                             zeron_proto::ToolCall::Exec { command }
                                 if zeron_proto::delegation::contains_zeron_cli_invocation(
                                     command,

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -656,6 +656,50 @@ impl RunJournal {
             }
         }
         Ok(None)
+    }
+
+    /// The newest call of each `(tool id, execution key)` in `wanted`, found in one pass over
+    /// the chat's journal: a chat can hold thousands of calls in a journal of 100 MB.
+    pub fn tool_calls_for_keys(
+        &self,
+        chat_id: &str,
+        wanted: &HashSet<(&str, &str)>,
+    ) -> Result<HashMap<(String, String), ToolCall>, JournalError> {
+        let mut found = HashMap::new();
+        if wanted.is_empty() {
+            return Ok(found);
+        }
+        let path = self.path_for(chat_id)?;
+        self.flush(chat_id);
+        let Some(mut lines) = RevLines::open(&path)? else {
+            return Ok(found);
+        };
+        while found.len() < wanted.len()
+            && let Some(raw) = lines.next_line()?
+        {
+            if !contains(&raw, b"\"toolCall\"") {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                continue;
+            };
+            let Some(parsed) = parse_journal_line(&path, line) else {
+                continue;
+            };
+            let Some(key) = parsed.execution_key else {
+                continue;
+            };
+            let mut event = parsed.event;
+            while let AgentEvent::Subagent { event: inner, .. } = event {
+                event = *inner;
+            }
+            if let AgentEvent::ToolCall { id, call } = event
+                && wanted.contains(&(id.as_str(), key.as_str()))
+            {
+                found.entry((id, key)).or_insert(call);
+            }
+        }
+        Ok(found)
     }
 
     pub fn stale_sessions(&self) -> Result<Vec<String>, JournalError> {
@@ -1434,5 +1478,54 @@ mod tests {
             journal.stale_sessions().unwrap().is_empty(),
             "stale_sessions must never treat .tool-policy as an event journal"
         );
+    }
+
+    #[test]
+    fn calls_looked_up_together_match_the_ones_looked_up_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RunJournal::open(dir.path()).unwrap();
+        let call = |id: &str, command: &str| AgentEvent::ToolCall {
+            id: id.into(),
+            call: ToolCall::Exec {
+                command: command.into(),
+            },
+        };
+        let mut add = |event: AgentEvent, key: Option<&str>| {
+            journal.append_with_execution_key("c", &event, key).unwrap();
+        };
+        add(call("a", "first"), Some("k1"));
+        add(call("a", "reused, other run"), Some("k2"));
+        add(call("a", "reused, same run"), Some("k1"));
+        add(call("b", "no key"), None);
+        add(
+            AgentEvent::Subagent {
+                parent_tool_use_id: "a".into(),
+                event: Box::new(call("nested", "in a subagent")),
+            },
+            Some("k1"),
+        );
+        add(call("unwanted", "\"toolCall\" a k1"), Some("k1"));
+
+        let wanted = HashSet::from([
+            ("a", "k1"),
+            ("a", "k2"),
+            ("b", "k1"),
+            ("nested", "k1"),
+            ("missing", "k1"),
+        ]);
+        let found = journal.tool_calls_for_keys("c", &wanted).unwrap();
+        for (id, key) in &wanted {
+            assert_eq!(
+                found.get(&(id.to_string(), key.to_string())).cloned(),
+                journal
+                    .tool_exchange_for_key("c", id, key)
+                    .unwrap()
+                    .map(|exchange| exchange.call),
+                "{id} {key}"
+            );
+        }
+        assert_eq!(found.len(), 3);
+        assert!(journal.tool_calls_for_keys("none", &wanted).unwrap().is_empty());
+        assert!(journal.tool_calls_for_keys("c", &HashSet::new()).unwrap().is_empty());
     }
 }
