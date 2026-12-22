@@ -3,6 +3,7 @@
 local CommandPalette = require("@ds/command_palette")
 local toast = require("@ds/toast")
 local locale = require("@ds/locale")
+local Devices = require("@ds/devices")
 local sessions = require("@account/sessions")
 local projects = require("@account/projects")
 local cloud = require("@account/cloud")
@@ -741,24 +742,24 @@ end
 local function devices(): { Item }
 	local out: { Item } = {}
 	local here_id = sessions.here:get()
+	local rows = {}
 	for _, d in sessions.computers(sessions.devices:get()) do
 		local here = d.here or d.id == here_id
-		local item = {
+		table.insert(rows, { device = d, you = here, offline = d.online == false and not here, platform = d.platform, seen = d.seen })
+	end
+	for _, row in Devices.order(rows) do
+		local d = row.device
+		table.insert(out, {
 			id = `device:{d.id}`,
 			label = d.name,
 			section = locale.s("shell.add_project.devices"),
-			icon = if here then "laptop" else "remote-server",
-			hint = if d.online == false and not here then locale.s("shell.add_project.offline") else nil,
+			icon = Devices.icon(row),
+			hint = if row.offline then locale.s("shell.add_project.offline") else nil,
 			verb = locale.s("shell.add_project.open"),
 			page = function(): Page
 				return locations_page(d.id, d.name)
 			end,
-		}
-		if here then
-			table.insert(out, 1, item)
-		else
-			table.insert(out, item)
-		end
+		})
 	end
 	if cloud.on() then
 		table.insert(out, {
