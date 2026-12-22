@@ -257,6 +257,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         layoutRows()
         refreshRunway()
         reportDistance()
+        Feel.transcript(self)
     }
 
     var maxOffsetY: CGFloat {
@@ -287,8 +288,10 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     @objc private func panned(_ pan: UIPanGestureRecognizer) {
         switch pan.state {
         case .began:
+            Feel.begin("scroll")
             setFollowing(false)
         case .ended, .cancelled:
+            if !isDecelerating, abs(pan.velocity(in: self).y) < 20 { Feel.end("scroll") }
             if distanceFromBottom < 70, pan.velocity(in: self).y <= 50 { setFollowing(true) }
         default:
             break
@@ -298,6 +301,14 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         setFollowing(false)
         return true
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        Feel.end("scroll")
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { Feel.end("scroll") }
     }
 
     func releaseFollow() { setFollowing(false) }
@@ -342,6 +353,10 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
         let animation = rowAnimation(old: old, new: frame)
         let height = contentHeight(for: frame)
+        if Feel.enabled, let key = ownTurn?.key, let i = frame.indexOf(key: key) {
+            Feel.mark("turn.bubble", perTurn: true)
+            if i + 1 < frame.rowCount() { Feel.mark("turn.reply", perTurn: true) }
+        }
         if contentSize.height != height || contentSize.width != layoutWidth {
             contentSize = CGSize(width: layoutWidth, height: height)
         }
@@ -558,6 +573,19 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
     }
 
+    #if DEBUG
+    func feelAnchor() -> (key: UInt64, y: CGFloat, height: CGFloat)? {
+        guard let frame = current, alpha >= 1 else { return nil }
+        let offset = (layer.presentation() ?? layer).bounds.origin.y
+        guard let i = frame.indexAt(y: Float(max(0, offset + bounds.height / 2))),
+              let p = frame.placement(index: i), let row = visible[p.key]
+        else { return nil }
+        let shown = row.layer.presentation() ?? row.layer
+        guard !row.isHidden, shown.opacity >= 0.99 else { return nil }
+        return (p.key, shown.frame.minY - offset, shown.frame.height)
+    }
+    #endif
+
     func firstUserBubble(in target: UIView) -> CGRect? {
         let rows = visible.values.filter { $0.kind == .user && !$0.isHidden }.sorted { $0.frame.minY < $1.frame.minY }
         for row in rows {
@@ -669,6 +697,9 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
                 actions.append(UIAction(title: "Select Text", image: UIImage(systemName: "character.cursor.ibeam")) { [weak self] _ in
                     self?.presentSelection(selectable)
                 })
+                actions.append(UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
+                    self?.presentShare(selectable, from: location)
+                })
             }
             return actions.isEmpty ? nil : UIMenu(children: actions)
         }
@@ -680,6 +711,14 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
         params.backgroundColor = Palette.background
         params.visiblePath = UIBezierPath(roundedRect: row.bounds.insetBy(dx: 8, dy: 0), cornerRadius: 16)
         return UITargetedPreview(view: row, parameters: params)
+    }
+
+    private func presentShare(_ text: String, from point: CGPoint) {
+        guard let vc = findViewController() else { return }
+        let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        sheet.popoverPresentationController?.sourceView = self
+        sheet.popoverPresentationController?.sourceRect = CGRect(origin: point, size: .zero).insetBy(dx: -1, dy: -1)
+        vc.present(sheet, animated: true)
     }
 
     private func presentSelection(_ text: String) {
