@@ -26,8 +26,8 @@ return ui.column {
 			sent:set(text)
 		end,
 		access = ui.shared("test_composer_access", "auto" :: string?),
-		access_auto = function(): boolean
-			return access_auto:get()
+		access_available = function(mode: string): boolean
+			return mode == "full" or access_auto:get()
 		end,
 		model = ui.state("test_composer_model", "sonnet" :: string?),
 		effort = ui.state("test_composer_effort", "medium" :: string?),

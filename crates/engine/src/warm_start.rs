@@ -133,6 +133,11 @@ impl SessionsEngine {
             self.warm_stop(chat_id).await;
             return Ok(WarmOutcome::Unsupported);
         }
+        let Some(access) = request.effective_access().honored_by(harness.access_modes()) else {
+            self.warm_stop(chat_id).await;
+            return Ok(WarmOutcome::Unsupported);
+        };
+        request.access = access;
         request.harness = Some(harness_id);
         request.code_mode = self.inner.registry.code_mode(harness_id);
         request.zeron_mcp_only = self.inner.zeron_mcp_only(harness_id);

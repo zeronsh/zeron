@@ -501,8 +501,8 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		placeholder = locale.s("chat.lane_tab.placeholder"),
 		running = running,
 		access = access,
-		access_auto = function(): boolean
-			return store.offers_auto(model:get())
+		access_available = function(mode: string): boolean
+			return store.offers_access(model:get(), mode)
 		end,
 		plan = plan,
 		model = model,
