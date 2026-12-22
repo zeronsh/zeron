@@ -1,3 +1,4 @@
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- luau design-lab/tests/p15_tab_test.luau -a "$(cat design-lab/overlay/tab/ext/p15_shaders.luau)"
 -- Lane 15's inspector section and palette actions against a stub ui, Kit
 -- and service: generated controls, one edit per change, conversion,
@@ -111,7 +112,7 @@ end
 
 local KEY = "0123456789abcdef"
 local fill = { type = "image", url = "lab:custom/" .. KEY, mode = "stretch",
-	pen = { as = "lab:custom/" .. KEY, shader = { type = "shader", url = "shaders/glow.glsl", uniforms = { u_speed = 1 } } } }
+	[SavedNames.KEY] = { as = "lab:custom/" .. KEY, shader = { type = "shader", url = "shaders/glow.glsl", uniforms = { u_speed = 1 } } } }
 local info = {
 	version = 3, kind = "frame", image = false,
 	fill = { { type = "color", color = "#fff" }, fill },
@@ -128,7 +129,7 @@ local info = {
 			{ name = "u_tint", kind = "color", label = "Tint", default = "#ff8800" },
 			{ name = "u_off", kind = "vec", label = "Offset", dims = 2, default = { 0, 0 } },
 			{ name = "u_pic", kind = "sampler", label = "Picture" },
-			{ name = "u_in", kind = "sampler", label = "Content", fixed = true, default = "pencil:object" },
+			{ name = "u_in", kind = "sampler", label = "Content", fixed = true, default = (SavedNames.SAMPLER_PREFIX .. "object") },
 			{ name = "u_shape", kind = "sdf", label = "Shape" },
 		},
 	} },
@@ -191,23 +192,23 @@ test("a value change is one edit of the whole fill list", function()
 	assert(#edits == 1 and edits[1].label == "Shader values")
 	local op = edits[1].ops[1]
 	assert(op.op == "update" and op.id == "n1")
-	assert(op.props.fill[2].pen.shader.uniforms.u_speed == 1.25)
+	assert(op.props.fill[2][SavedNames.KEY].shader.uniforms.u_speed == 1.25)
 	assert(op.props.fill[1].type == "color", "other fills stay")
-	assert(info.fill[2].pen.shader.uniforms.u_speed == 1, "the reply is not mutated")
+	assert(info.fill[2][SavedNames.KEY].shader.uniforms.u_speed == 1, "the reply is not mutated")
 	-- a slider drag commits once, at rest, joined
 	local slider = by_id(tree, "shader-slider-u_speed")
 	slider.on_change(0.3); slider.on_change(0.4); slider.on_change(0.5)
 	flush()
 	assert(#edits == 2 and edits[2].opts.join == true)
-	assert(edits[2].ops[1].props.fill[2].pen.shader.uniforms.u_speed == 0.5)
+	assert(edits[2].ops[1].props.fill[2][SavedNames.KEY].shader.uniforms.u_speed == 0.5)
 	made["shader-u-u_glow"].o.set(false)
-	assert(edits[3].ops[1].props.fill[2].pen.shader.uniforms.u_glow == false)
+	assert(edits[3].ops[1].props.fill[2][SavedNames.KEY].shader.uniforms.u_glow == false)
 	made["shader-u-u_tint"].o.commit("0F0")
-	assert(edits[4].ops[1].props.fill[2].pen.shader.uniforms.u_tint == "#00ff00")
+	assert(edits[4].ops[1].props.fill[2][SavedNames.KEY].shader.uniforms.u_tint == "#00ff00")
 	made["shader-u-u_tint"].o.commit("nope")
 	assert(#edits == 4 and toasts[1].tone == "danger")
 	made["shader-u-u_off-2"].o.set(7)
-	assert(edits[5].ops[1].props.fill[2].pen.shader.uniforms.u_off[2] == 7)
+	assert(edits[5].ops[1].props.fill[2][SavedNames.KEY].shader.uniforms.u_off[2] == 7)
 end)
 
 test("texture picker offers inputs and pictures", function()
@@ -219,7 +220,7 @@ test("texture picker offers inputs and pictures", function()
 	end
 	assert(labels["Fills below"] and labels["Background"] and labels["photo.png"] and labels["None"])
 	labels["photo.png"].on_click()
-	assert(edits[1].ops[1].props.fill[2].pen.shader.uniforms.u_pic == "photo.png")
+	assert(edits[1].ops[1].props.fill[2][SavedNames.KEY].shader.uniforms.u_pic == "photo.png")
 end)
 
 test("convert, hide and remove", function()
@@ -250,7 +251,7 @@ test("add menu: import, new, current file, gallery", function()
 	rows["Import GLSL file"].on_click()
 	assert(edits[1].label == "Add shader fill")
 	local added = edits[1].ops[1].props.fill[3]
-	assert(added.url == "lab:custom/fedcba9876543210" and added.pen.as == added.url and added.mode == "stretch")
+	assert(added.url == "lab:custom/fedcba9876543210" and added[SavedNames.KEY].as == added.url and added.mode == "stretch")
 	picked = { name = "broken.glsl", text = "// broken" }
 	rows["Import GLSL file"].on_click()
 	assert(#edits == 1 and toasts[1].b == "Line 4: Add a void main() entry point")
@@ -289,8 +290,8 @@ test("source editor compiles and applies a new key", function()
 	made["shader-apply"].o.on_click()
 	assert(#edits == 1 and edits[1].label == "Edit shader source")
 	local p = edits[1].ops[1].props.fill[2]
-	assert(p.url == "lab:custom/aaaaaaaaaaaaaaaa" and p.pen.as == p.url)
-	assert(p.pen.shader.uniforms.u_speed == 1, "values stay")
+	assert(p.url == "lab:custom/aaaaaaaaaaaaaaaa" and p[SavedNames.KEY].as == p.url)
+	assert(p[SavedNames.KEY].shader.uniforms.u_speed == 1, "values stay")
 	assert(modal.open:peek() == false, "Apply closes")
 	-- compile errors show as diagnostics, nothing applied
 	reply.live_frame = { error = "Unable to play this shader", kind = "failed", diagnostics = { { line = 1, message = "'x' : undeclared identifier" } } }
@@ -420,8 +421,8 @@ test("replies with JSON null and frozen tables never reach ui state as is", func
 	local raw = deep(info)
 	raw.effect = NULL
 	raw.image = NULL
-	raw.fill[2].pen.shader.uniforms.u_off = { 1, NULL }
-	raw.fill[2].pen.labTime = NULL
+	raw.fill[2][SavedNames.KEY].shader.uniforms.u_off = { 1, NULL }
+	raw.fill[2][SavedNames.KEY].labTime = NULL
 	raw.layers[1].time = NULL
 	raw.layers[1].values.u_tint = NULL
 	raw.layers[1].uniforms[2].hint = NULL
@@ -445,9 +446,9 @@ test("replies with JSON null and frozen tables never reach ui state as is", func
 			assert(#edits == 2, "each change is an edit")
 			local fill = edits[2].ops[1].props.fill
 			clean(fill, "edit")
-			assert(fill[2].pen.shader.uniforms.u_speed == 0.5 * round, "the second change builds on the first")
-			assert(fill[2].pen.shader.uniforms.u_off[1] == 1 and fill[2].pen.shader.uniforms.u_off[2] == nil, "null left out")
-			assert(fill[2].pen.labTime == nil and fill[2].pen.as == info.fill[2].pen.as, "the rest of the paint is kept")
+			assert(fill[2][SavedNames.KEY].shader.uniforms.u_speed == 0.5 * round, "the second change builds on the first")
+			assert(fill[2][SavedNames.KEY].shader.uniforms.u_off[1] == 1 and fill[2][SavedNames.KEY].shader.uniforms.u_off[2] == nil, "null left out")
+			assert(fill[2][SavedNames.KEY].labTime == nil and fill[2][SavedNames.KEY].as == info.fill[2][SavedNames.KEY].as, "the rest of the paint is kept")
 		end
 	end)
 	reply.shader_info, reply.shader_suggest, ui.use_state = old, oldSuggest, oldState

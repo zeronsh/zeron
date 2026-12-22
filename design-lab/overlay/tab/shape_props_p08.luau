@@ -177,7 +177,7 @@ function M.sections(h: Helpers): { Node }
 	return out
 end
 
--- Flex layout's "Include stroke in layout" (Pen's layoutIncludeStroke):
+-- Flex layout's "Include stroke in layout" (the format's layoutIncludeStroke):
 -- the frame's stroke counts as padding, and its children's outside strokes
 -- as part of their size (engine/layout.luau).
 function M.include_stroke(h: Helpers): Node

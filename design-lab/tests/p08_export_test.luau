@@ -1,13 +1,13 @@
 --!nonstrict
--- Lane 08 shapes through save and export on an assembled plugin: a Pen file
+-- Lane 08 shapes through save and export on an assembled plugin: a design file
 -- written and read back keeps polygon corner radii, ellipse arcs, icons and
--- "include stroke in layout"; the HTML export draws a polygon as Pen and the
+-- "include stroke in layout"; the HTML export draws a polygon as the reference editor and the
 -- board do (vertices on the inscribed ellipse, rounded corners) and lays out
 -- an include-stroke frame with its strokes counted. PNG and PDF come from the
 -- board's own drawing (tab/draw), which p08_shapes_test checks.
 -- Copied to the plugin root by tests/p08_patch_test.py and run there.
 
-local Pen = require("./engine/pen")
+local DesignFile = require("./engine/design_file")
 local Export = require("./engine/export")
 local Text = require("./engine/text")
 local Geom = require("./tab/shape_geom_p08")
@@ -39,7 +39,7 @@ local function by_id(list: any, id: string): any
 	return nil
 end
 
--- Pen: write, read back --------------------------------------------------------------------
+-- the file format: write, read back --------------------------------------------------------------------
 do
 	local d = { children = {
 		{ id = "p1", type = "polygon", name = "P", x = 0, y = 0, width = 80, height = 60, polygonCount = 5, cornerRadius = 6, fill = "#FF0000" },
@@ -51,10 +51,10 @@ do
 				{ id = "c1", type = "rectangle", width = 10, height = 10, stroke = { align = "outside", thickness = 2, fill = "#000000" } },
 			} },
 	} }
-	local pen = Pen.toPen(d)
-	local back = Pen.fromPen(pen)
+	local file_fields = DesignFile.toDesignFile(d)
+	local back = DesignFile.fromDesignFile(file_fields)
 	local list = back and back.children
-	check("Pen read back", type(list) == "table" and #list == 5)
+	check("the file format read back", type(list) == "table" and #list == 5)
 	local p1, p2 = by_id(list, "p1"), by_id(list, "p2")
 	check("polygon sides kept", p1 and p1.type == "polygon" and p1.polygonCount == 5, p1 and p1.polygonCount)
 	check("polygon radius kept", p1 and p1.cornerRadius == 6, p1 and p1.cornerRadius)
@@ -70,7 +70,7 @@ do
 	local c1 = by_id(list, "c1")
 	check("child stroke kept", c1 and c1.stroke and c1.stroke.thickness == 2 and c1.stroke.align == "outside")
 	-- a second trip changes nothing more
-	local again = Pen.fromPen(Pen.toPen(back))
+	local again = DesignFile.fromDesignFile(DesignFile.toDesignFile(back))
 	local q1 = by_id(again and again.children, "p1")
 	check("second trip stable", q1 and q1.cornerRadius == 6 and by_id(again.children, "f1").layoutIncludeStroke == true)
 end
@@ -96,7 +96,7 @@ do
 		return string.match(html, "%." .. cls .. " {(.-)}") or ""
 	end
 	local d1 = Geom.svg_d(80, 60, 5, 6)
-	check("rounded polygon path as Pen draws it", string.find(html, 'd="' .. d1 .. '"', 1, true) ~= nil, d1)
+	check("rounded polygon path as the reference editor draws it", string.find(html, 'd="' .. d1 .. '"', 1, true) ~= nil, d1)
 	check("rounded corners are curves", string.find(d1, "C", 1, true) ~= nil)
 	local d3 = Geom.svg_d(100, 100, 3, 0)
 	check("triangle on the inscribed ellipse, not the box", string.find(html, 'd="' .. d3 .. '"', 1, true) ~= nil and string.sub(d3, 1, 5) == "M50 0", d3)
@@ -142,7 +142,7 @@ if okd and type(Delivery) == "table" and type(Delivery.export) == "function" the
 	local p1 = string.match(svg, '<g data%-name="P">(.-)</g>') or ""
 	local want = string.format("M %.3f %.3f C", rounded[1][2] + 10, rounded[1][3] + 10)
 	want = (string.gsub(want, "%.?0+ ", " "))
-	check("SVG export: rounded polygon as Pen draws it", string.find(p1, want, 1, true) ~= nil and select(2, string.gsub(p1, " C ", "")) == 5, p1)
+	check("SVG export: rounded polygon as the reference editor draws it", string.find(p1, want, 1, true) ~= nil and select(2, string.gsub(p1, " C ", "")) == 5, p1)
 	local p3 = string.match(svg, '<g data%-name="T">(.-)</g>') or ""
 	check("SVG export: sharp triangle on the inscribed ellipse", string.find(p3, "M 150 100 L", 1, true) ~= nil and string.find(p3, " C ", 1, true) == nil, p3)
 	check("SVG export: include-stroke child past padding and stroke", string.find(svg, "M 207 7 L 217 7", 1, true) ~= nil)
@@ -170,7 +170,7 @@ if okd and type(Delivery) == "table" and type(Delivery.export) == "function" the
 		local at = string.format("%.3f %.3f m", rounded[1][2] + 10, rounded[1][3] + 10)
 		local _, e = string.find(bytes, at, 1, true)
 		local after = if e then string.match(bytes, "^\n([^\n]*)", e + 1) else nil
-		check("PDF export: rounded polygon as Pen draws it (a curve after its start)", after ~= nil and string.sub(after, -2) == " c", after or at)
+		check("PDF export: rounded polygon as the reference editor draws it (a curve after its start)", after ~= nil and string.sub(after, -2) == " c", after or at)
 	end
 	print("(lane 22's SVG and PDF export checked)")
 end

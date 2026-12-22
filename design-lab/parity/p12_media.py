@@ -1,7 +1,7 @@
 """Lane 12: image fills and strokes, media clipboard (audit 076, 077, 079, 080, 141, 142).
 
 Surgical hooks into the assembled plugin; the logic lives in overlay modules:
-  engine/image_crop.luau      nondestructive crop math (Pen image fill `transform`)
+  engine/image_crop.luau      nondestructive crop math (the file format image fill `transform`)
   engine/stroke_dash.luau     dash array rules (odd counts, solid detection, parsing)
   engine/ext/p12_media.luau   service calls p12_media, p12_copy, p12_svg
   tab/image_paint.luau        cropped and shape-clipped image fills on the board and in PNG/PDF export
@@ -26,7 +26,7 @@ def _once(root, rel, needle):
 # array normalized as the canvas and CSS draw it.
 SCENE = [
     ('return { k = "image", src = src, mode = mode, op = op, gif = if gif then true else nil, live = live }',
-     MARK + ''' crop (Pen `transform`) and the stored picture's pixel size, for draw and export
+     MARK + ''' crop (DesignFile `transform`) and the stored picture's pixel size, for draw and export
 		local crop = require("./image_crop").from_transform(v.transform)
 		local iw, ih = nil, nil
 		local size = if images then images["\\0size\\0" .. url] else nil

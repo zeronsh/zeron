@@ -7,6 +7,9 @@ The integration cases need design-lab/build/design-lab (or DESIGN_LAB_PLUGIN)
 built without this patch. Luau checks run when luau/luau-compile are on PATH.
 Scratch goes to $DEVTMP or ~/Documents/dev/tmp.
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import os
 from pathlib import Path
 import re
@@ -35,7 +38,7 @@ def unadapted(plugin):
     catalog = plugin / "catalog.luau"
     if not catalog.is_file():
         return False
-    m = re.search(r'id="guide/out-skills-pen-dev-execute".*?body="(b[0-9a-f]+)"', catalog.read_text())
+    m = re.search(r'id="guide/lab-execute".*?body="(b[0-9a-f]+)"', catalog.read_text())
     return bool(m) and 'Generate(type: "stock"' in gg.read_blob(plugin / "engine/pack", m[1])
 
 
@@ -109,16 +112,16 @@ class Integrate(Scratch):
         self.assertNotEqual(gg.bump_version(self.root), new)
 
     def test_packed_guides(self):
-        self.assertEqual(self.guides["guide/out-skills-pen-dev-generate"], gg.adapt("guide/out-skills-pen-dev-generate", gg.GENERATE_MD, "out/skills/pen-dev/generate.md"))
-        self.assertIn("design_svg({did, target, expectedVersion, svg})", self.guides["guide/out-skills-pen-dev-generate"])
-        self.assertTrue(self.guides["guide/pen-dev"].split("\n---\n", 1)[1].lstrip().startswith("> " + gg.NOTE))
-        execute = self.guides["guide/out-skills-pen-dev-execute"]
+        self.assertEqual(self.guides["guide/lab-generate"], gg.adapt("guide/lab-generate", gg.GENERATE_MD, (saved_names.GUIDE_DIR + "/generate.md")))
+        self.assertIn("design_svg({did, target, expectedVersion, svg})", self.guides["guide/lab-generate"])
+        self.assertTrue(self.guides["guide/lab"].split("\n---\n", 1)[1].lstrip().startswith("> " + gg.NOTE))
+        execute = self.guides["guide/lab-execute"]
         self.assertIn('function Generate(nodeId: string, prompt: string, kind: "image" | "svg")', execute)
         self.assertNotIn("get_app_state` lists `Generate`", execute)
-        self.assertIn('Generate(heroId, "Wall of paper tickets', self.guides["guide/out-skills-pen-dev-guide-whiteboard-example"])
-        self.assertIn('Generate(frameId, prompt, "svg")', self.guides["guide/out-skills-pen-dev-guide-logo"])
-        self.assertNotIn("with `get_style`", self.guides["guide/out-skills-pen-dev-new-design"])
-        self.assertNotIn("`get_style()` lists", self.guides["guide/pen-dev"])
+        self.assertIn('Generate(heroId, "Wall of paper tickets', self.guides["guide/lab-guide-whiteboard-example"])
+        self.assertIn('Generate(frameId, prompt, "svg")', self.guides["guide/lab-guide-logo"])
+        self.assertNotIn("with `get_style`", self.guides["guide/lab-new-design"])
+        self.assertNotIn("`get_style()` lists", self.guides["guide/lab"])
         for ident, text in self.guides.items():
             self.assertIsNone(gg.INCOMPATIBLE.search(text), ident)
             for target in re.findall(r"\]\((guide/[^)\s]+)\)", text):
@@ -128,8 +131,8 @@ class Integrate(Scratch):
         old = {m[1]: m[2] for m in gg.ROW.finditer((GUIDES / "catalog.luau").read_text())}
         new = {m[1]: m[2] for m in gg.ROW.finditer(self.catalog)}
         self.assertEqual(old.keys(), new.keys())
-        self.assertEqual(old["guide/pencil-skills-better-accessibility-license"], new["guide/pencil-skills-better-accessibility-license"])
-        self.assertNotEqual(old["guide/pen-dev"], new["guide/pen-dev"])
+        self.assertEqual(old["guide/skills-better-accessibility-license"], new["guide/skills-better-accessibility-license"])
+        self.assertNotEqual(old["guide/lab"], new["guide/lab"])
         rest = self.catalog.replace("\n", "")
         self.assertEqual(rest.count('kind="guide"'), (GUIDES / "catalog.luau").read_text().replace("\n", "").count('kind="guide"'))
 
@@ -144,7 +147,7 @@ class Integrate(Scratch):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = compiles(self.root / "catalog.luau")
         self.assertEqual(r.returncode, 0, r.stderr)
-        snippets = re.findall(r"```luau\n(.*?)```", self.core + self.guides["guide/out-skills-pen-dev-generate"], re.S)
+        snippets = re.findall(r"```luau\n(.*?)```", self.core + self.guides["guide/lab-generate"], re.S)
         landing = [s for s in snippets if "G.page = Insert" in s or "Generate(" in s]
         self.assertGreaterEqual(len(landing), 3)
         for i, s in enumerate(landing):
@@ -200,8 +203,8 @@ class LoaderCopy(Scratch):
         (root / "engine/guide_text.luau").write_text("M.VERSION = 1\n")
         key = gg.write_blob(root / "engine/pack", text)
         (root / "catalog.luau").write_text(
-            f'{{id="guide/out-skills-pen-dev-generate",kind="guide",title="Generate",body="{key}",n=1,'
-            'path="out/skills/pen-dev/generate.md"}\n')
+            f'{{id="guide/lab-generate",kind="guide",title="Generate",body="{key}",n=1,'
+            f'path="{saved_names.GUIDE_DIR}/generate.md"}}\n')
         return root
 
     def p17(self):
@@ -217,7 +220,7 @@ class LoaderCopy(Scratch):
         text = gg.read_blob(root / "engine/pack", m[2])
         self.assertIn('Generate(layerId, query, "stock")', text)
         self.assertIn("design_generation", text)
-        self.assertEqual(gg.adapt(m[1], text, "out/skills/pen-dev/generate.md"), text)
+        self.assertEqual(gg.adapt(m[1], text, (saved_names.GUIDE_DIR + "/generate.md")), text)
         self.p17().packed_guides(root)
         self.assertEqual((root / "catalog.luau").read_text(), catalog, "a second pass changes nothing")
 
@@ -226,8 +229,8 @@ class LoaderCopy(Scratch):
         (root / "engine").mkdir(parents=True)
         self.assertIsNone(self.p17().packed_guides(root))
 
-    PATH = "out/skills/pen-dev/generate.md"
-    ID = "guide/out-skills-pen-dev-generate"
+    PATH = (saved_names.GUIDE_DIR + "/generate.md")
+    ID = "guide/lab-generate"
 
     def linked_copy(self, src, name):
         """A copy whose every file is a hard link to src's (as cp -al makes)."""
@@ -312,21 +315,21 @@ class LoaderCopy(Scratch):
 
 
 class Units(Scratch):
-    def test_pen_calls_take_design_lab_signature(self):
+    def test_file_calls_take_design_lab_signature(self):
         text = 'Generate("ai", heroId, "Fern, macro, soft light")\nGenerate("svg", frameId, prompt)'
         self.assertEqual(gg.adapt("guide/x", text), 'Generate(heroId, "Fern, macro, soft light", "image")\nGenerate(frameId, prompt, "svg")')
 
     def test_links_become_guide_topics(self):
         text = "See [generate.md](../generate.md#cutouts) and [colors](palette-generation.md) and [site](https://x.dev/a.md)."
-        out = gg.adapt("guide/out-skills-pen-dev-guide-logo", text, "out/skills/pen-dev/guide/logo.md")
-        self.assertIn("](guide/out-skills-pen-dev-generate)", out)
-        self.assertIn("](guide/out-skills-pen-dev-guide-palette-generation)", out)
+        out = gg.adapt("guide/lab-guide-logo", text, (saved_names.GUIDE_DIR + "/guide/logo.md"))
+        self.assertIn("](guide/lab-generate)", out)
+        self.assertIn("](guide/lab-guide-palette-generation)", out)
         self.assertIn("](https://x.dev/a.md)", out)
         self.assertTrue(out.startswith("> " + gg.NOTE))
-        other = gg.adapt("guide/better-colors", "---\nname: c\n---\n\nUse [p](palette-generation.md).", "pencil/skills/better-colors/SKILL.md")
+        other = gg.adapt("guide/better-colors", "---\nname: c\n---\n\nUse [p](palette-generation.md).", (saved_names.SKILLS_DIR + "/better-colors/SKILL.md"))
         self.assertIn("---\n\n> " + gg.LINK_NOTE, other)
-        self.assertIn("](guide/pencil-skills-better-colors-palette-generation)", other)
-        self.assertEqual(gg.guide_id("pencil/skills/better-colors/SKILL.md"), "guide/better-colors")
+        self.assertIn("](guide/skills-better-colors-palette-generation)", other)
+        self.assertEqual(gg.guide_id((saved_names.SKILLS_DIR + "/better-colors/SKILL.md")), "guide/better-colors")
 
     def test_check_rejects_old_instructions(self):
         for bad in ['Generate("stock", id, "fern")', "You can't generate images.", 'use `"stock"`']:

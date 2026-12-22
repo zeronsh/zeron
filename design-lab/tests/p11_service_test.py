@@ -61,11 +61,11 @@ def stage():
                          cwd=LAB, capture_output=True, text=True, check=True).stdout
     (STAGE / "src" / "engine" / "mesh_scene_old.luau").write_text("return " + luau_string(old))
     rel_plugin = os.path.relpath(PLUGIN, STAGE)
-    rel_lib = os.path.relpath(HERE / "pen" / "lib", STAGE)
+    rel_lib = os.path.relpath(HERE / "file_format" / "lib", STAGE)
     (STAGE / "src_normal_old.luau").write_text(old.replace('require("../tab/mesh_paint")',
                                                           f'require("{rel_plugin}/tab/mesh_paint")'))
     h = (HERE / "p11_service_harness.luau").read_text()
-    h = h.replace('require("../../tests/pen/lib")', f'require("{rel_lib}")')
+    h = h.replace('require("../../tests/file_format/lib")', f'require("{rel_lib}")')
     h = h.replace('require("../design-lab/', f'require("{rel_plugin}/')
     (STAGE / "harness.luau").write_text(h)
 

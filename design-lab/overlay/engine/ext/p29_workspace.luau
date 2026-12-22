@@ -122,7 +122,7 @@ function M.install(env: any)
 		local d = held(args.did)
 		local who = window(args)
 		-- The first window to open a Design edits it; the others view it
-		-- read-only until it is free (Pen). A held lease of this session
+		-- read-only until it is free (the file format). A held lease of this session
 		-- is kept.
 		local s = Ws.status(d.did, who, args.token)
 		if not s.held then

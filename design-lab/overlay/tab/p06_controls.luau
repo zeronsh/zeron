@@ -8,9 +8,9 @@
 --     written while hidden.
 --   - Eyedropper (039): a sampled colour replaces the top solid or gradient
 --     fill of each selected layer, else its stroke's, else is added as a
---     fill (one undo step), as pen does; with nothing selected it is copied.
+--     fill (one undo step), as the reference editor does; with nothing selected it is copied.
 --   - Sticky notes (053): first-class notes (a frame with `note = true`),
---     pen's eight colours, a custom colour, Draft message (the chat's
+--     the format's eight colours, a custom colour, Draft message (the chat's
 --     message box; the person sends it).
 --   - Metadata (054): the source, tag, link, data-* and photo credit an
 --     imported layer carries, readable and removable.
@@ -209,7 +209,7 @@ M.NOTE_DEFAULT = "#FEE484"
 M.NOTE_W, M.NOTE_H = 250, 219
 M.NOTE_TEXT = "#1F2937"
 
--- A new note, `w`×`h` (pen's 250×219 for a click).
+-- A new note, `w`×`h` (the format's 250×219 for a click).
 function M.note_node(w: number?, h: number?, color: string?): any
 	return {
 		type = "frame",
@@ -228,7 +228,7 @@ function M.note_node(w: number?, h: number?, color: string?): any
 	}
 end
 
--- Where a note drawn by the tool goes: the dragged rectangle, or pen's
+-- Where a note drawn by the tool goes: the dragged rectangle, or the format's
 -- 250×219 centred on a click.
 function M.note_place(dragged: boolean, x: number, y: number, w: number, h: number): (number, number, number, number)
 	if dragged and w >= 8 and h >= 8 then
@@ -241,7 +241,7 @@ function M.is_note(node: any): boolean
 	return type(node) == "table" and node.type == "frame" and node.note == true
 end
 
--- The note's colour as pen reads it (its fill, or yellow).
+-- The note's colour as file reads it (its fill, or yellow).
 function M.note_color(node: any): string
 	local f = if type(node) == "table" then node.fill else nil
 	if type(f) == "table" and f.type == "color" then
@@ -268,7 +268,7 @@ function M.note_text(node: any): string?
 end
 
 -- What Draft message puts in the message box, or nil when the note is empty
--- (pen sends a note only when it has non-space text).
+-- (file sends a note only when it has non-space text).
 function M.note_prompt(node: any, design: string?): string?
 	local t = M.note_text(node)
 	if t == nil or not string.find(t, "%S") then
@@ -332,7 +332,7 @@ local function kebab(k: string): string
 	return "data-" .. string.lower((string.gsub(k, "(%u)", "-%1")))
 end
 
--- The rows the Metadata section shows: { label, value, url? }, pen's order
+-- The rows the Metadata section shows: { label, value, url? }, the format's order
 -- (Source, Tag, Link, then data-* keys), or a photo credit. Empty when
 -- there is nothing to show.
 function M.meta_rows(md: any): { any }
@@ -389,7 +389,7 @@ function M.meta_link(md: any): string?
 end
 
 -- The metadata without what the person removed: nil when only Vu's private
--- part (metadata.vu, round-trip data for Pen) would be left out; that part
+-- part (metadata.vu, round-trip data for the file format) would be left out; that part
 -- is always kept.
 function M.meta_without(md: any): any
 	if type(md) ~= "table" then

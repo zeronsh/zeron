@@ -1,11 +1,11 @@
 -- Camera, snapping and nudge preferences for every Design canvas in the
--- window (Pen 2.0.2 settings.general "Canvas" and "Custom nudge amount").
+-- window (version 2.0.2 settings.general "Canvas" and "Custom nudge amount").
 -- Kept plugin-wide in zeron.store("camera"), so they survive a restart; the
 -- harness and tests get an in-memory state instead. Not part of a Design and
--- not undoable, as in Pen.
+-- not undoable, as in the file format.
 local M = {}
 
--- Pen's defaults: snapToObjects, roundToPixels and showPixelGrid on,
+-- the format's defaults: snapToObjects, roundToPixels and showPixelGrid on,
 -- scrollWheelZoom and invertZoomDirection off, canvasMomentum on, nudges 1/10.
 M.DEFAULTS = {
 	pixel_grid = true, -- Show pixel grid (Shift+')

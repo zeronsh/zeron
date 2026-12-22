@@ -18,7 +18,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
-DEFAULT_SRC = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+DEFAULT_SRC = (Path(__file__).resolve().parents[1] / "build/design-lab")
 TESTS = ["file_link_test.luau", "file_session_test.luau"]
 
 

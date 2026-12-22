@@ -15,7 +15,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
 REPO = LAB.parent
-SRC = Path(os.environ.get("DESIGN_LAB_SRC", Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"))
+SRC = Path(os.environ.get("DESIGN_LAB_SRC", (Path(__file__).resolve().parents[1] / "build/design-lab")))
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 REV_BASE = "734059718"  # the overlay at the baseline assembly
 REV01 = os.environ.get("P12_I01", "091d21733")  # lane 01's integration

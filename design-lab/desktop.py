@@ -1,6 +1,6 @@
 """Copy the ZGX shell for the Design Lab launcher.
 
-Design Lab's side of the shell (the Designs button, a board beside its chat, /pen and
+Design Lab's side of the shell (the Designs button, a board beside its chat, /zdesign and
 review comments) is part of apps/zgx/ui: screens/panel/board.luau and feedback.luau,
 with their calls in the panel and the composer.
 """

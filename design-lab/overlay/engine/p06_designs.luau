@@ -1,8 +1,9 @@
 --!nonstrict
+local SavedNames = require("./saved_names")
 -- Lane 06 (audit 002): what kind of Design a gallery row is, from what the
 -- service already stores, so the gallery can show drafts, files, shared
 -- review copies and library copies apart.
---   file:    opened from a file (its path in `source`, a .pen project, or a
+--   file:    opened from a file (its path in `source`, a design file project, or a
 --            file link kept by lane 03's file session)
 --   shared:  a review copy someone sent (`source` "review")
 --   library: an editable copy of a library kit or example (`source` "library")
@@ -26,7 +27,7 @@ function M.kind(row: any, sql: any?, kv: any?): (string, string?)
 		return "file", basename(src)
 	end
 	if sql and type(row.did) == "string" then
-		local ok, rows = pcall(sql.query, "SELECT did FROM pen_projects WHERE did = ?", { row.did })
+		local ok, rows = pcall(sql.query, ("SELECT did FROM " .. SavedNames.PROJECTS_TABLE .. " WHERE did = ?"), { row.did })
 		if ok and type(rows) == "table" and rows[1] ~= nil then
 			return "file", nil
 		end

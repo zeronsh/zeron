@@ -1,5 +1,5 @@
 --!nonstrict
--- Lane 14: library files on disk that the registry follows (Pen parity 094,
+-- Lane 14: library files on disk that the registry follows (parity 094,
 -- "watch a library file"). Pure rules, shared by the service
 -- (engine/ext/p14_libraries.luau) and the window (tab/library_files.luau):
 --
@@ -100,15 +100,15 @@ function M.title_of(name: string?): string
 	local s = tostring(name or "")
 	s = string.match(s, "([^/\\]+)$") or s
 	s = string.gsub(s, "%.zlib%.json$", "")
-	s = string.gsub(s, "%.lib%.pen$", "")
-	s = string.gsub(s, "%.pen$", "")
+	s = string.gsub(s, "%.lib%design file$", "")
+	s = string.gsub(s, "%design file$", "")
 	s = string.gsub(s, "%.json$", "")
 	return s
 end
 
 function M.is_library_file(name: string?): boolean
 	local s = string.lower(tostring(name or ""))
-	return string.find(s, "%.zlib%.json$") ~= nil or string.find(s, "%.lib%.pen$") ~= nil
+	return string.find(s, "%.zlib%.json$") ~= nil or string.find(s, "%.lib%design file$") ~= nil
 end
 
 -- A row from the database as plain data.

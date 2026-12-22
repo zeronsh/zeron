@@ -12,7 +12,7 @@ local Export = require("./export")
 local Scene = require("./scene")
 local Layout = require("./layout")
 local Resolve = require("./resolve")
-local Pen = require("./pen")
+local DesignFile = require("./design_file")
 local S = require("./lab_shader")
 local H = require("./shader_html")
 local MH = require("./mesh_html")
@@ -51,7 +51,7 @@ local K = S.hash(SRC)
 S._remember(K, SRC)
 
 -- a mesh fill as lane 11's import makes it
-local MESH = Pen.fromPen({ version = "2.26", children = { { type = "frame", id = "m", width = 10, height = 10, fill = {
+local MESH = DesignFile.fromDesignFile({ version = "2.26", children = { { type = "frame", id = "m", width = 10, height = 10, fill = {
 	type = "mesh_gradient", columns = 3, rows = 3,
 	colors = { "#FF0000", "#FFD400", "#00C853", "#2962FF", "#FFFFFF", "#AA00FF", "#00E5FF", "#FF4081", "#000000" },
 	points = { { 0, 0 }, { 0.5, 0 }, { 1, 0 }, { 0, 0.5 }, { position = { 0.62, 0.4 }, rightHandle = { 0.28, -0.2 } }, { 1, 0.5 }, { 0, 1 }, { 0.5, 1 }, { 1, 1 } },

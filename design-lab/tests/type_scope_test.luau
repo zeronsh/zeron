@@ -1,9 +1,10 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Font scope (lane 09): two Designs whose "Brand" are different files each
 -- draw, measure and export their own; a Design without "Brand" draws neither.
 -- Also: the store's move out of the shared table, collections split per
 -- face, CSS-like style matching, and lane 03's companion contract for a
--- reopened .pen (doc.fonts[].styles[].url under fonts/, base64; ttf otf ttc
+-- reopened design file (doc.fonts[].styles[].url under fonts/, base64; ttf otf ttc
 -- otc woff; 64 families x 32 styles, 512 names, 10 MB a file, 32 MB in all).
 -- p09_typography_test.py runs it beside an assembled copy; no engine.
 local Sfnt = require("../engine/type_sfnt")
@@ -13,8 +14,8 @@ local Layout = require("../engine/layout")
 local Scene = require("../engine/scene")
 local Export = require("../engine/export")
 local TF = require("../engine/type_fonts")
-local Shape = require("./type_pen_shape")
-local BUILT_FLAT = TF.PEN_FLAT == true -- the built writer; .pen checks run it as built, then the other one
+local Shape = require("./type_file_shape")
+local BUILT_FLAT = TF.FLAT_FONTS == true -- the built writer; design file checks run it as built, then the other one
 local F = require("./type_fixtures")
 
 local failures = 0
@@ -188,7 +189,7 @@ check(Sfnt.kind(c1) == "sfnt" and Sfnt.faces(c1)[1].weight == 700, "each stored 
 local rt = TF.import({ { name = "Mono.ttc", base64 = F.ttc } })
 check(#rt.entries == 2 and Sfnt.kind(Sfnt.unb64(store.get("type_font_files", rt.entries[1].style.key).data)) == "sfnt", "a .ttc too")
 
--- ── lane 03's companions of a reopened .pen ──
+-- ── lane 03's companions of a reopened design file ──
 local doc3 = { children = {}, fonts = {
 	{ name = "Tee", styles = { { url = "fonts/tee.ttf", weight = 400 } } },
 	{ name = "Oh", styles = { { url = "./fonts/oh.otf", weight = 400 } } },
@@ -245,7 +246,7 @@ local function bundled(d: any): ({ any }, { any })
 end
 local function saved(d: any): (any, { any }, { string })
 	local data, files, warnings = {}, {}, {}
-	TF.export_pen(d, data, true, files, {}, warnings)
+	TF.export_design_file(d, data, true, files, {}, warnings)
 	return data, files, warnings
 end
 local lk_doc, lk = reopen("lock1", "fonts/Locked.ttf", F.ttf_locked)
@@ -267,7 +268,7 @@ check(not has(Export.html(lk_doc.doc, nil, { did = "lock1" }), lrow) and TF.font
 local ldlg = TF.document(lk_doc)[1].styles[1]
 check(ldlg.project == false and ldlg.view == false and ldlg.bundle == nil and type(ldlg.embedding) == "string", "the dialog shows the file's restriction, apart from the doc's own bundle: " .. tostring(ldlg.embedding))
 
--- a .pen that claims otherwise changes nothing
+-- a design file that claims otherwise changes nothing
 local forged = reopen("lock2", "fonts/Locked.ttf", F.ttf_locked, { bundle = true, embedding = "Installable embedding", key = lk })
 local ff, fs = bundled(forged)
 check(#ff == 0 and #fs == 1 and fs[1].why ~= "Installable embedding", "bundle = true and a made-up embedding don't override it")
@@ -308,9 +309,9 @@ for _, flat in Shape.modes(TF) do
 	Shape.run(TF, flat, function()
 		local mdata, _, mwarn = saved(mine)
 		check(#mwarn == 1 and has(mwarn[1], "opts out"), m .. "with its own warning, not a licence one: " .. tostring(mwarn[1]))
-		check(mdata.zeron and mdata.zeron.typeFontOptOut and mdata.zeron.typeFontOptOut[1].url == "fonts/Open.ttf", m .. "the saved .pen keeps the opt-out under zeron, by its written url")
+		check(mdata.zeron and mdata.zeron.typeFontOptOut and mdata.zeron.typeFontOptOut[1].url == "fonts/Open.ttf", m .. "the saved design file keeps the opt-out under zeron, by its written url")
 		local mf = Shape.face(mdata.fonts, "Locked", 1)
-		check(Shape.shape(mdata.fonts) == Shape.want(flat) and mf and mf.raw.bundle == nil, m .. "with Pen's style untouched")
+		check(Shape.shape(mdata.fonts) == Shape.want(flat) and mf and mf.raw.bundle == nil, m .. "with the format's style untouched")
 	end)
 end
 local odata = saved(open_doc)
@@ -371,10 +372,10 @@ store.db.exec("INSERT INTO type_font_files (key, family, weight, italic, data, l
 check(not select(2, TF.embeddable("doc-rawmixed")), "a stored file still a collection passes only if every face does")
 check(not select(2, TF.embeddable("doc-junk")) and not select(2, TF.embeddable("doc-nothing")), "unreadable or absent bytes never pass")
 
--- (068/069) a variable face declared as Pen writes it: weight pair and wght axis
+-- (068/069) a variable face declared as the reference editor writes it: weight pair and wght axis
 if F.var then
-	local Pen = require("../engine/pen")
-	local vdoc = Pen.fromPen({ version = "2.26", fonts = {
+	local DesignFile = require("../engine/design_file")
+	local vdoc = DesignFile.fromDesignFile({ version = "2.26", fonts = {
 		{ name = "Vary", url = "fonts/Vary-VF.ttf", weight = { 100, 900 }, axes = { { tag = "wght", start = 100, ["end"] = 900 } } },
 		{ name = "Vary", url = "fonts/Vary-Bold.ttf", weight = 700 },
 	}, children = { { type = "page", id = "p", children = {
@@ -411,7 +412,7 @@ if F.var then
 	local tb = first_text(vdoc)
 	check(tb and Text.style(tb).font == TF.scoped_name(vk), "bold (700) is inside the range too: the variable face wins (score 0)")
 end
--- HTML embeds the face that "bold" draws (Pen writes weights as strings)
+-- HTML embeds the face that "bold" draws (the reference editor writes weights as strings)
 do
 	local duo_doc = { children = { { id = "f", type = "frame", width = 300, height = 100, children = {
 		{ id = "b", type = "text", content = "Bold", fontFamily = "Duo", fontWeight = "bold" },
@@ -424,11 +425,11 @@ do
 	check(has(css, bold) and not has(css, regular), "fontWeight \"bold\": the 700 face is embedded, the unused 400 one isn't")
 end
 
--- (069) a variable face the document opts out of, saved in Pen's flat form
+-- (069) a variable face the document opts out of, saved in the format's flat form
 -- (weight [100, 900], read back as 100) and reopened twice, through both
--- writers: engine/pen's converter and export_pen (the project file)
+-- writers: engine/design_file's converter and export_design_file (the project file)
 do
-	local Pen = require("../engine/pen")
+	local DesignFile = require("../engine/design_file")
 	local function deep(v: any): any
 		if type(v) ~= "table" then
 			return v
@@ -447,18 +448,18 @@ do
 		} } } }
 	end
 	local function write(d: any, via: string): any
-		TF.PEN_FLAT = true
+		TF.FLAT_FONTS = true
 		local data
-		if via == "pen" then
-			data = Pen.toPen(d.doc)
+		if via == SavedNames.KEY then
+			data = DesignFile.toDesignFile(d.doc)
 		else
-			data = Pen.toPen(d.doc, { vuMeta = false })
-			TF.export_pen(d, data, true, {}, {}, {})
+			data = DesignFile.toDesignFile(d.doc, { vuMeta = false })
+			TF.export_design_file(d, data, true, {}, {}, {})
 		end
-		TF.PEN_FLAT = BUILT_FLAT
+		TF.FLAT_FONTS = BUILT_FLAT
 		return deep(data)
 	end
-	for _, via in { "pen", "file" } do
+	for _, via in { SavedNames.KEY, "file" } do
 		for _, opt in { true, false } do
 			local d = { did = `vopt-{via}-{opt}-0`, doc = vdoc(opt) }
 			TF.link_assets(d, { { url = "fonts/Vopt-VF.ttf", data = F.ttf_open } })
@@ -466,7 +467,7 @@ do
 			for round = 1, 2 do
 				local data = write(d, via)
 				local flat_ok = type(data.fonts) == "table" and data.fonts[1].styles == nil and type(data.fonts[1].weight) == "table"
-				local design = Pen.fromPen(data)
+				local design = DesignFile.fromDesignFile(data)
 				d = { did = `vopt-{via}-{opt}-{round}`, doc = design }
 				TF.link_assets(d, { { url = "fonts/Vopt-VF.ttf", data = F.ttf_open } })
 				TF.bind(d)
@@ -474,7 +475,7 @@ do
 				local bytes = key and store.get("type_font_files", key).data
 				local files, skipped = TF.bundle(d.did, d.doc)
 				local written = {}
-				TF.export_pen(d, Pen.toPen(d.doc, { vuMeta = false }), true, written, {}, {})
+				TF.export_design_file(d, DesignFile.toDesignFile(d.doc, { vuMeta = false }), true, written, {}, {})
 				local css = TF.font_face_css(d.did, d.doc, { use = "view" })
 				local label = `{via} writer, flat, reopened {round}x`
 				if opt then
@@ -487,12 +488,12 @@ do
 	end
 end
 
--- (069) font file names in saved copies: a standalone .pen keeps the urls its
+-- (069) font file names in saved copies: a standalone design file keeps the urls its
 -- styles were written with (spaces, Unicode, parentheses, ./) when the native
 -- reader would open them; a ZIP or loose copy with its files points every url
 -- at the file holding that face, never at another face's bytes
 do
-	local Pen = require("../engine/pen")
+	local DesignFile = require("../engine/design_file")
 	local function deep(v: any): any
 		if type(v) ~= "table" then
 			return v
@@ -511,7 +512,7 @@ do
 					table.insert(out, { name = f.name, url = st.url, weight = st.weight, italic = st.italic })
 				end
 			else
-				local w = f.weight -- Pen's flat form: a wght pair reads as its first value, italic as style
+				local w = f.weight -- the format's flat form: a wght pair reads as its first value, italic as style
 				table.insert(out, { name = f.name, url = f.url, weight = if type(w) == "table" then w[1] else w, italic = f.style == "italic" })
 			end
 		end
@@ -542,10 +543,10 @@ do
 		return files, data
 	end
 	local function zip(d: any, flat: boolean?): ({ [string]: string }, any, { string })
-		local data, list, warns = Pen.toPen(d.doc), {}, {}
-		TF.PEN_FLAT = flat == true
-		TF.export_pen(d, data, true, list, {}, warns)
-		TF.PEN_FLAT = BUILT_FLAT
+		local data, list, warns = DesignFile.toDesignFile(d.doc), {}, {}
+		TF.FLAT_FONTS = flat == true
+		TF.export_design_file(d, data, true, list, {}, warns)
+		TF.FLAT_FONTS = BUILT_FLAT
 		local files = {}
 		for _, f in list do
 			files[f.name] = f.base64
@@ -553,8 +554,8 @@ do
 		return files, deep(data), warns
 	end
 	local function standalone(d: any): (any, number)
-		local data, list = Pen.toPen(d.doc), {}
-		TF.export_pen(d, data, false, list, {}, {})
+		local data, list = DesignFile.toDesignFile(d.doc), {}
+		TF.export_design_file(d, data, false, list, {}, {})
 		return deep(data), #list
 	end
 	-- every url a copy writes for a face it carries names the file holding that face
@@ -618,7 +619,7 @@ do
 			for i, want in { "fonts/My Synth (v2).ttf", "fonts/Ünï Sans ✓.otf", "fonts/My Synth (v2).ttf", "./fonts/dot slash.ttf", "fonts/my-synth-400.ttf", "fonts/Gone (old).ttf", "fonts/Twin (copy).ttf" } do
 				kept = kept and url_of(sa, "My Synth", i) == want
 			end
-			check(kept and nfiles == 0, m .. `a standalone .pen keeps the urls as written: spaces, Unicode, parentheses, ./ ({url_of(sa, "My Synth", 1)}, {url_of(sa, "My Synth", 2)}, {url_of(sa, "My Synth", 4)})`)
+			check(kept and nfiles == 0, m .. `a standalone {SavedNames.EXT} keeps the urls as written: spaces, Unicode, parentheses, ./ ({url_of(sa, "My Synth", 1)}, {url_of(sa, "My Synth", 2)}, {url_of(sa, "My Synth", 4)})`)
 			check(url_of(sa, "My Synth", 8) == "fonts/my-synth-400.ttf", m .. `a store url (font:) points at the file beside it that holds the same face ({url_of(sa, "My Synth", 8)})`)
 		end)
 	end
@@ -628,10 +629,10 @@ do
 		for _ in files do
 			n += 1
 		end
-		local ok, why = consistent(files, Pen.fromPen(deep(zdata)), wantA)
+		local ok, why = consistent(files, DesignFile.fromDesignFile(deep(zdata)), wantA)
 		check(ok and n == 5, `{if flat then "flat" else "grouped"} ZIP: one file per written url (a store url shares its face's), every url names its own face's file ({n} files) {why}`)
 		-- reopened from the ZIP: each style links its own face again
-		local back = { did = `names-zip-{flat}`, doc = Pen.fromPen(deep(zdata)) }
+		local back = { did = `names-zip-{flat}`, doc = DesignFile.fromDesignFile(deep(zdata)) }
 		local assets = {}
 		for p, b in files do
 			table.insert(assets, { url = p, data = b })
@@ -677,10 +678,10 @@ do
 			carried = carried or b == optb
 		end
 		check(not carried, `{if flat then "flat" else "grouped"} ZIP: a file an opted-out face uses doesn't travel for another style using it`)
-		local ok, why = consistent(files, Pen.fromPen(deep(zdata)), wantB)
+		local ok, why = consistent(files, DesignFile.fromDesignFile(deep(zdata)), wantB)
 		check(ok, `{if flat then "flat" else "grouped"} ZIP: no generated name lands on the opted-out face's url ` .. why)
 		local entry = zdata.zeron and zdata.zeron.typeFontOptOut and zdata.zeron.typeFontOptOut[1]
-		local back = Pen.fromPen(deep(zdata))
+		local back = DesignFile.fromDesignFile(deep(zdata))
 		check(entry and entry.url == "fonts/other-400.ttf" and url_of(back, "Opted", 1) == entry.url and back.fonts[1].styles[1].bundle == false and back.fonts[1].styles[2].bundle == nil, `{if flat then "flat" else "grouped"} ZIP reopened: the opt-out matches its face's url, and only that face`)
 	end
 	for _, flat in Shape.modes(TF) do

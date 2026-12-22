@@ -99,7 +99,7 @@ TOOLS = [
      {"did": "string", "action": "string", "id": "string", "summary": "string", "title": "string", "url": "string",
       "fields": {"type": "array"}, "refresh": "integer", "capture": "string", "expectedVersion": "integer"}, ["did"]),
     ("design_export",
-     "Export a design for files: format zdesign, pen, pen-project, html, svg or pdf (all headless), or png (needs an open "
+     "Export a design for files: format zdesign, file, project, html, svg or pdf (all headless), or png (needs an open "
      "Design Lab window). ids (in order), or scope selection|page|document with page, limit what is exported (svg/pdf "
      "default: the whole document). svg/pdf: outline text (default true); pdf: title, labels, bookmarks. Returns files as "
      "text or base64. Content that only the window can draw fails the export unless partial=true, which leaves it out "

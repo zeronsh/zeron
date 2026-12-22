@@ -56,7 +56,7 @@ function M.make(t: string, w: number, h: number): any
 end
 
 -- The box a click (no drag) of the icon tool makes: 24 x 24 about the press,
--- as Pen's icon tool. Nil for other tools or a drag.
+-- as the format's icon tool. Nil for other tools or a drag.
 function M.icon_rect(t: string, moved: boolean, px: number, py: number): (number?, number?, number?, number?)
 	if t ~= "icon" or moved then
 		return nil, nil, nil, nil
@@ -70,7 +70,7 @@ M.MAX_SVG = 8 * 1024 * 1024
 local lab_copy_text: string? = nil
 
 -- Whether `text` is SVG markup: an <svg> root after an optional BOM, XML
--- declaration, comments and DOCTYPE (Pen's clipboard check).
+-- declaration, comments and DOCTYPE (the format's clipboard check).
 function M.is_svg(text: any): boolean
 	if type(text) ~= "string" or #text < 5 then
 		return false

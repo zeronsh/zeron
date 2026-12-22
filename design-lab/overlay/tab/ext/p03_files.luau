@@ -24,13 +24,13 @@ return {
 		F.toaster = ctx.toast
 		local s = ctx.source
 		local function need_link(): string?
-			return if linked(ctx) then nil else "Save as .pen first"
+			return if linked(ctx) then nil else "Save as design file first"
 		end
 		add({ section = "Design Lab", label = "Save", icon = "download", keys = { "Ctrl", "S" }, run = function() F.save(s) end })
-		add({ section = "Design Lab", label = "Save as .pen…", icon = "download", keys = { "Ctrl", "Shift", "S" }, run = function() F.save_as(s, false) end })
-		add({ section = "Design Lab", label = "Save as .pen with assets…", icon = "download", run = function() F.save_as(s, true) end })
+		add({ section = "Design Lab", label = "Save as design file…", icon = "download", keys = { "Ctrl", "Shift", "S" }, run = function() F.save_as(s, false) end })
+		add({ section = "Design Lab", label = "Save as design file with assets…", icon = "download", run = function() F.save_as(s, true) end })
 		add({ section = "Design Lab", label = "Save a copy…", icon = "copy", run = function() F.save_copy(s) end })
-		add({ section = "Design Lab", label = "Open .pen or design file…", icon = "folder", keys = { "Ctrl", "O" }, run = function() open(ctx) end })
+		add({ section = "Design Lab", label = "Open design file or design file…", icon = "folder", keys = { "Ctrl", "O" }, run = function() open(ctx) end })
 		add({ section = "Design Lab", label = "Toggle autosave", icon = "refresh", why = need_link, run = function()
 			local st = F.status(s.did)
 			if st and st.link then

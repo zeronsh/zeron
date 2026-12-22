@@ -4,7 +4,7 @@
 --   R.canvas(w, h): the zgx canvas as tiny-skia draws it (fill, stroke,
 --     shadow, clip, restore; plain source-over, nothing else), driven by
 --     tab/draw.luau through R.ui (ui.path, ui.linear);
---   R.reference(nodes, w, h, C): the same scene items composited as Pen's
+--   R.reference(nodes, w, h, C): the same scene items composited as the format's
 --     Skia renderer does, with real layers: blend modes per paint and per
 --     shadow, knocked-out drop shadows, inner shadows, layer blur, background
 --     blur, opacity groups, frame clips and sibling masks.
@@ -578,7 +578,7 @@ end
 
 -- The reference compositor -----------------------------------------------------------
 
--- Pen's Skia renderer on the scene items (only untransformed rects and
+-- the format's Skia renderer on the scene items (only untransformed rects and
 -- ellipses with solid or linear paints: the fixtures).
 function R.reference(nodes, w, h, C)
 	local function shape_cov(it, grow)
@@ -600,7 +600,7 @@ function R.reference(nodes, w, h, C)
 			c.a *= (p.op or 1) * op
 			return c
 		end
-		-- linear, Pen's geometry (as draw.luau's brush)
+		-- linear, the format's geometry (as draw.luau's brush)
 		local b = it.box
 		local c = p.center or {}
 		local cx, cy = c.x or 0.5, c.y or 0.5

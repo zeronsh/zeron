@@ -7,11 +7,11 @@
 --   Catalog.families()                   { { id, label, count } }
 --   Catalog.svg("lucide:heart")          SVG text, or nil
 --   Catalog.search(query, family, limit) { { name = "lucide:heart", label = "heart" } }
---   Catalog.weight_scale(weight)         stroke multiplier for a Pen weight (100-900)
+--   Catalog.weight_scale(weight)         stroke multiplier for a file weight (100-900)
 --
 -- `lucide` is the generated offline subset (engine/icon_sets_p08.luau), and
--- older Pen names such as `home` resolve through its aliases. `zeron` is the
--- Lab's own UI set (engine/local_icons.luau). Pen's other families (Material
+-- older the reference editor names such as `home` resolve through its aliases. `zeron` is the
+-- Lab's own UI set (engine/local_icons.luau). the format's other families (Material
 -- Symbols, Phosphor, Feather) need their fonts and stay unresolved offline.
 
 local Lucide: any = require("./icon_sets_p08")
@@ -195,7 +195,7 @@ function M.search(query: string?, family: string?, limit: number?): { { name: st
 	return out
 end
 
--- A Pen icon weight as a stroke multiplier: 400 is the drawing as made.
+-- A file icon weight as a stroke multiplier: 400 is the drawing as made.
 function M.weight_scale(w: any): number
 	if type(w) ~= "number" or w ~= w then
 		return 1

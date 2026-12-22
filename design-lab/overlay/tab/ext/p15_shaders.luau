@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("../../engine/saved_names")
 -- Lane 15: project GLSL shaders in the inspector (reports/15.md).
 -- A Shader section for one selected layer: its shader fills and effects
 -- with controls generated from the uniforms' annotations (slider, number,
@@ -161,9 +162,9 @@ local function update_still(ctx: any, nodeId: string, info: any, layer: any, tim
 					return
 				end
 				p.url = s.url
-				p.pen = p.pen or {}
-				p.pen.as = s.url
-				p.pen.labTime = time
+				p[SavedNames.KEY] = p[SavedNames.KEY] or {}
+				p[SavedNames.KEY].as = s.url
+				p[SavedNames.KEY].labTime = time
 				ctx.source.edit({ { op = "update", id = nodeId, props = { fill = items } } }, "Shader still", { join = quiet, done = done })
 			end, function(e: any) fail(message(e)) end)
 		end, function(e: any) fail(message(e)) end)
@@ -419,7 +420,7 @@ local function control(ctx: any, u: any, value: any, set: (v: any, join: boolean
 		return ui.column { w_full = true, gap = 2, ui.text { label, text_size = 12, color = L.pre, truncate = true }, ui.row(row) }
 	elseif u.kind == "sampler" or u.kind == "sdf" then
 		if u.kind == "sdf" or u.fixed or library then
-			local what = if u.kind == "sdf" then "Shape distance" elseif u.default == "pencil:background" then "Background" else "Layer content"
+			local what = if u.kind == "sdf" then "Shape distance" elseif u.default == (SavedNames.SAMPLER_PREFIX .. "background") then "Background" else "Layer content"
 			return label_row(L, label, ui.row {
 				h = 24, px = 8, rounded = 6, bg = L.field, items = "center", gap = 6,
 				Kit.icon(if u.kind == "sdf" then "target" else "layers", 12, L.pre),
@@ -429,8 +430,8 @@ local function control(ctx: any, u: any, value: any, set: (v: any, join: boolean
 		local current = if type(value) == "string" and value ~= "" then value else (u.default or "none")
 		local open = ui.use_state(false)
 		local function title(): string
-			if current == "pencil:object" then return "Fills below" end
-			if current == "pencil:background" then return "Background" end
+			if current == (SavedNames.SAMPLER_PREFIX .. "object") then return "Fills below" end
+			if current == (SavedNames.SAMPLER_PREFIX .. "background") then return "Background" end
 			if current == "none" then return "None" end
 			for _, p in pictures do
 				if p.url == current then return p.name end
@@ -454,7 +455,7 @@ local function control(ctx: any, u: any, value: any, set: (v: any, join: boolean
 						if bmp and type(bmp) ~= "string" then
 							return ui.image { src = bmp, w = 20, h = 20, fit = "cover" }
 						end
-						return Kit.icon(if current == "pencil:background" then "layers" elseif current == "pencil:object" then "image" else "pImage", 12, L.pre)
+						return Kit.icon(if current == (SavedNames.SAMPLER_PREFIX .. "background") then "layers" elseif current == (SavedNames.SAMPLER_PREFIX .. "object") then "image" else "pImage", 12, L.pre)
 					end)(),
 				},
 				ui.text { title(), text_size = 12, color = L.fg, grow = 1, truncate = true, min_w = 0 },
@@ -464,8 +465,8 @@ local function control(ctx: any, u: any, value: any, set: (v: any, join: boolean
 		local function item(text: string, v: string)
 			table.insert(mp, Kit.menu_item(L, { label = text, checked = current == v, on_click = function() set(v) end }))
 		end
-		item("Fills below", "pencil:object")
-		item("Background", "pencil:background")
+		item("Fills below", (SavedNames.SAMPLER_PREFIX .. "object"))
+		item("Background", (SavedNames.SAMPLER_PREFIX .. "background"))
 		if #pictures > 0 then
 			table.insert(mp, Kit.menu_head(L, "Pictures"))
 			for _, p in pictures do
@@ -604,7 +605,7 @@ local function panel(ctx: any, nodeId: string): any
 		else
 			local url = "lab:custom/" .. key
 			add_fill({ type = "image", url = url, mode = "stretch",
-				pen = { as = url, shader = { type = "shader", url = path or "shaders/shader.glsl", uniforms = values } } },
+				[SavedNames.KEY] = { as = url, shader = { type = "shader", url = path or "shaders/shader.glsl", uniforms = values } } },
 				"Add shader fill", opened)
 				-- (its still, for screenshots and exports, follows from refresh_stale)
 		end
@@ -662,9 +663,9 @@ local function panel(ctx: any, nodeId: string): any
 						local url = "lab:custom/" .. key
 						p.url = url
 						p.mode = "stretch"
-						p.pen = p.pen or {}
-						p.pen.as = url
-						p.pen.shader = p.pen.shader or { type = "shader", url = layer.path or "shaders/shader.glsl" }
+						p[SavedNames.KEY] = p[SavedNames.KEY] or {}
+						p[SavedNames.KEY].as = url
+						p[SavedNames.KEY].shader = p[SavedNames.KEY].shader or { type = "shader", url = layer.path or "shaders/shader.glsl" }
 					else
 						p.labKey = key
 					end
@@ -705,7 +706,7 @@ local function panel(ctx: any, nodeId: string): any
 				table.remove(fx, layer.index)
 				local url = "lab:custom/" .. key
 				table.insert(fills, { type = "image", url = url, mode = "stretch",
-					pen = { as = url, shader = { type = "shader", url = path or "shaders/shader.glsl", uniforms = values } } })
+					[SavedNames.KEY] = { as = url, shader = { type = "shader", url = path or "shaders/shader.glsl", uniforms = values } } })
 				edit({ fill = fills, effect = fx }, "Shader effect to fill")
 			end
 		end
@@ -736,9 +737,9 @@ local function panel(ctx: any, nodeId: string): any
 		if not p then return end
 		local s
 		if layer.where == "fill" then
-			p.pen = p.pen or {}
-			p.pen.shader = p.pen.shader or { type = "shader" }
-			s = p.pen.shader
+			p[SavedNames.KEY] = p[SavedNames.KEY] or {}
+			p[SavedNames.KEY].shader = p[SavedNames.KEY].shader or { type = "shader" }
+			s = p[SavedNames.KEY].shader
 		else
 			s = p
 		end
@@ -765,10 +766,10 @@ local function panel(ctx: any, nodeId: string): any
 							local p = items[layer.index]
 							local url = "lab:custom/" .. key
 							p.url, p.mode = url, "stretch"
-							p.pen = p.pen or {}
-							p.pen.as = url
-							p.pen.shader = p.pen.shader or {}
-							p.pen.shader.type, p.pen.shader.url = "shader", path
+							p[SavedNames.KEY] = p[SavedNames.KEY] or {}
+							p[SavedNames.KEY].as = url
+							p[SavedNames.KEY].shader = p[SavedNames.KEY].shader or {}
+							p[SavedNames.KEY].shader.type, p[SavedNames.KEY].shader.url = "shader", path
 							edit({ fill = items }, "Edit shader source", false, function()
 								edit_state.open_for({ where = "fill", index = layer.index, key = key, path = path, values = layer.values, title = layer.title })
 							end)
@@ -921,7 +922,7 @@ function M.actions(ctx: any, add: (any) -> ())
 			else
 				local fills = copy(list(info.fill))
 				local url = "lab:custom/" .. r.key
-				table.insert(fills, { type = "image", url = url, mode = "stretch", pen = { as = url, shader = { type = "shader", url = r.path } } })
+				table.insert(fills, { type = "image", url = url, mode = "stretch", [SavedNames.KEY] = { as = url, shader = { type = "shader", url = r.path } } })
 				props = { fill = fills }
 			end
 			ctx.source.edit({ { op = "update", id = id, props = props } }, if as == "effect" then "Add shader effect" else "Add shader fill")

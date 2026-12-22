@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
-const DEFAULT_GALLERY = path.join(os.homedir(), 'Downloads', 'Pen Shader Gallery.html');
+const DEFAULT_GALLERY = path.join(os.homedir(), 'Documents', 'dev', 'design-assets', 'shader-gallery.html');
 
 const FLAGS = {
   '--all': 'bool', '--id': 'str', '--out': 'str',
@@ -135,7 +135,7 @@ function validate(raw) {
   o.shape = SHAPES[shapeKey];
   o.image = raw.image !== undefined ? readImage(raw.image) : null;
 
-  o.gallery = path.resolve(raw.gallery ?? process.env.PEN_SHADER_GALLERY ?? DEFAULT_GALLERY);
+  o.gallery = path.resolve(raw.gallery ?? process.env.DESIGN_LAB_GALLERY ?? DEFAULT_GALLERY);
   if (!fs.existsSync(o.gallery) || !fs.statSync(o.gallery).isFile()) fail('gallery not found: ' + o.gallery + ' (use --gallery PATH)');
   if (!/\.html?$/i.test(o.gallery)) fail('--gallery must be an .html file');
   o.gpu = raw.gpu ?? 'auto';
@@ -144,7 +144,7 @@ function validate(raw) {
   return o;
 }
 
-const HELP = `Offline renderer for the local Pen shader gallery (headless Chromium, no network).
+const HELP = `Offline renderer for the local shader gallery (headless Chromium, no network).
 
   node render.cjs --all --out DIR [options]      every shader -> DIR/<id>.png + DIR/index.json,
                                                  every named preset -> DIR/presets/<id>-<n>.png (400x225)
@@ -163,7 +163,7 @@ Options
   --fit cover|contain    crop or letterbox the gallery's 16:9 frame (default cover)
   --supersample N        source pixels per output pixel, 1..4 (default 2)
   --max-bytes N          shrink PNGs above N bytes via a 256-color palette (default 350000 with --all)
-  --gallery PATH         gallery HTML (default ~/Downloads/Pen Shader Gallery.html or $PEN_SHADER_GALLERY)
+  --gallery PATH         gallery HTML (default ~/Documents/dev/design-assets/shader-gallery.html or $DESIGN_LAB_GALLERY)
   --gpu auto|gl|swiftshader   WebGL backend (default auto: GPU, else SwiftShader)
   --chromium PATH        browser binary (default /usr/bin/chromium or $SHADER_CHROMIUM)
   --no-presets           with --all, skip the per-preset posters in DIR/presets/

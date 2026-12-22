@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- engine/review_share.luau (lane 28, audit 208–212): browser review links.
 -- Publishing, dependency checklist, resumable upload, hash-only tokens,
 -- per-request authorization (downgrade, revocation, rotation, withdrawn
@@ -207,7 +208,7 @@ test("dependency checklist: hashes, missing, remote, fonts, scripts, libraries",
 	local doc = doc_v1()
 	table.insert(doc.children, { id = "web", type = "frame", width = 10, height = 10, fill = { { type = "image", url = "https://example.com/a.png" } } })
 	table.insert(doc.children, { id = "lost", type = "frame", width = 10, height = 10, fill = { { type = "image", url = "photos/lost.png" } } })
-	table.insert(doc.children, { id = "code", type = "frame", width = 10, height = 10, pen = { type = "script" }, scriptUri = "scripts/chart.js" })
+	table.insert(doc.children, { id = "code", type = "frame", width = 10, height = 10, [SavedNames.KEY] = { type = "script" }, scriptUri = "scripts/chart.js" })
 	table.insert(doc.children, { id = "inst", type = "ref", ref = "Button" })
 	local deps = Share.deps({ did = DID, doc = doc })
 	local by = {}

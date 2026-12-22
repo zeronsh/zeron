@@ -1,6 +1,7 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 02 pages through the real service modules (Designs, commit and undo,
--- engine/ext/p02_pages, Pen) on review_support's in-memory zeron.db.
+-- engine/ext/p02_pages, the file format) on review_support's in-memory zeron.db.
 -- Run by tests/p02_pages_test.py, which applies lanes 01 and 02 to a private
 -- copy of the assembled plugin and puts it at ../build/design-lab.
 local S = require("./review_support")
@@ -9,7 +10,7 @@ local Designs = require(ENGINE .. "designs")
 local Pages = require(ENGINE .. "doc_pages")
 local PageState = require(ENGINE .. "page_state")
 local P02 = require(ENGINE .. "ext/p02_pages")
-local Pen = require(ENGINE .. "pen")
+local DesignFile = require(ENGINE .. SavedNames.KEY)
 
 S.Designs = Designs
 S.use("one")
@@ -340,55 +341,55 @@ S.test("FindEmptySpace looks for room on one page", function()
 	S.eq(Edit.draft(d):empty_space({ width = 100, height = 80 }).x, 200, "right of page 1's roots")
 end)
 
-S.test("Pen pages: import, edit in the Lab, export", function()
-	local pen = { version = "2.26", children = {
+S.test("the file format pages: import, edit in the Lab, export", function()
+	local file_fields = { version = "2.26", children = {
 		{ type = "page", id = "P-1", name = "Cover", notes = "kept", children = { { type = "frame", id = "c1", name = "Cover art", width = 10, height = 10 } } },
 		{ type = "page", id = "lib", name = "Library", children = { { type = "frame", id = "k1", name = "Kit", reusable = true, width = 10, height = 10 } } },
 		{ type = "page", id = "bad id!", name = "Odd", children = { { type = "ref", id = "r1", ref = "k1" } } },
 	} }
-	local design = Pen.fromPen(pen)
+	local design = DesignFile.fromDesignFile(file_fields)
 	S.eq(#design.pages, 3)
 	S.eq(design.pages[1].id, "P-1"); S.eq(design.pages[3].name, "Odd")
 	S.ok(Pages.valid_id(design.pages[3].id), "sanitized id")
 	S.eq(Pages.page_of(design, "r1"), design.pages[3].id)
-	local d = Designs.create("From Pen", design)
+	local d = Designs.create("From the file format", design)
 	call("page", { did = d.did, action = "rename", id = "lib", name = "Components" })
 	call("page", { did = d.did, action = "move", id = "lib", to = 1 })
 	local np = call("page", { did = d.did, action = "add", name = "New" }).page.id
 	table.insert(d.doc.children, { id = "n1", type = "frame", name = "Added", width = 5, height = 5, page = np })
 	Designs.commit(d, "Insert", "person", nil)
-	local out = Pen.toPen(S.json.decode(S.json.encode(d.doc)))
+	local out = DesignFile.toDesignFile(S.json.decode(S.json.encode(d.doc)))
 	S.eq(#out.children, 4)
 	S.eq(out.children[1].id, "lib"); S.eq(out.children[1].name, "Components")
 	S.eq(out.children[2].id, "P-1"); S.eq(out.children[2].notes, "kept", "extra page keys kept")
-	S.eq(out.children[3].id, "bad id!", "original Pen id restored")
+	S.eq(out.children[3].id, "bad id!", "original the file format id restored")
 	S.eq(out.children[3].children[1].id, "r1")
 	S.eq(out.children[4].name, "New"); S.eq(out.children[4].children[1].id, "n1")
 	for _, pg in out.children do
 		S.eq(pg.lab, nil, "no Lab keys leak")
-		for _, r in pg.children do S.eq(r.page, nil, "no page key on Pen nodes") end
+		for _, r in pg.children do S.eq(r.page, nil, "no page key on the file format nodes") end
 	end
-	local back = Pen.fromPen(out)
+	local back = DesignFile.fromDesignFile(out)
 	S.eq(#back.pages, 4); S.eq(back.pages[1].name, "Components")
 end)
 
-S.test("Pen: a classic document with Lab pages exports as pages; single page stays implicit", function()
-	local single = Pen.fromPen({ version = "2.26", children = { { type = "frame", id = "a", width = 1, height = 1 } } })
+S.test("the file format: a classic document with Lab pages exports as pages; single page stays implicit", function()
+	local single = DesignFile.fromDesignFile({ version = "2.26", children = { { type = "frame", id = "a", width = 1, height = 1 } } })
 	S.eq(single.pages, nil)
 	local d = Designs.create("Classic", single)
 	call("page", { did = d.did, action = "add", name = "Second" })
-	local out = Pen.toPen(S.json.decode(S.json.encode(d.doc)))
+	local out = DesignFile.toDesignFile(S.json.decode(S.json.encode(d.doc)))
 	S.eq(out.children[1].type, "page"); S.eq(#out.children, 2); S.eq(out.children[2].name, "Second")
 end)
 
-S.test("linked library roots are skipped by Pen pages", function()
+S.test("linked library roots are skipped by the file format pages", function()
 	local d = fresh()
 	table.insert(d.doc.children, { id = "lib~ui", type = "frame", name = "Library UI", enabled = false, linked = { lid = "L", rev = 1 },
 		children = { { id = "ui:b", type = "frame", reusable = true } } })
 	Designs.commit(d, "Link", "person", nil)
 	call("page", { did = d.did, action = "add", name = "Two" })
 	S.eq(d.doc.children[4].page, nil)
-	local out = Pen.toPen(S.json.decode(S.json.encode(d.doc)))
+	local out = DesignFile.toDesignFile(S.json.decode(S.json.encode(d.doc)))
 	for _, pg in out.children do
 		for _, r in pg.children do S.ok(r.id ~= "lib~ui", "linked root not written") end
 	end

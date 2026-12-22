@@ -1,0 +1,67 @@
+--- a/design-lab/overlay/engine/file_link.luau
++++ b/design-lab/overlay/engine/file_link.luau
+@@ -536,6 +536,9 @@
+ 			error("bad_params: the file on disk is not a readable design file", 0)
+ 		end
+ 		local tmp = made.did
++		-- (lane 26) motion beside the design moves from exactly this temporary design
++		local mo_ok, Motion = pcall(function() return require("./design_file_check") end)
++		local motion_plan = nil
+ 		local ok, err = pcall(function()
+ 			local t = D.Designs.get(tmp)
+ 			for url, key in D.Images.links(tmp) do
+@@ -548,6 +551,9 @@
+ 			sql.exec(("CREATE TABLE IF NOT EXISTS " .. SavedNames.PROJECTS_TABLE .. " (did TEXT PRIMARY KEY, original TEXT, sources TEXT)"))
+ 			sql.exec(("DELETE FROM " .. SavedNames.PROJECTS_TABLE .. " WHERE did = ?"), { did })
+ 			sql.exec(("UPDATE " .. SavedNames.PROJECTS_TABLE .. " SET did = ? WHERE did = ?"), { did, tmp })
++			if mo_ok and type(Motion) == "table" and type(Motion.motion_reload) == "function" then
++				motion_plan = Motion.motion_reload(z, tmp, d) -- planned while d still has its own layers
++			end
+ 			d.doc = z.json.decode(z.json.encode(t.doc))
+ 			-- (lane 09) the font links the import made follow the design
+ 			local tf_ok, TF = type_fonts()
+@@ -565,13 +571,34 @@
+ 		pcall(D.Designs.delete, tmp)
+ 		pcall(emit, "designs", {})
+ 		if not ok then
++			if motion_plan then
++				pcall(motion_plan.finish, false)
++			elseif mo_ok and type(Motion) == "table" and type(Motion.motion_discard) == "function" then
++				pcall(Motion.motion_discard, tmp)
++			end
+ 			D.Designs.rollback(d)
+ 			error(err, 0)
+ 		end
+-		local c = D.Designs.commit(d, "Reload from disk", "person")
++		local okc, c = pcall(D.Designs.commit, d, "Reload from disk", "person")
++		if not okc then
++			-- (lane 26) the temporary design's motion goes; the design's stays
++			if motion_plan then
++				pcall(motion_plan.finish, false)
++			end
++			error(c, 0)
++		end
+ 		if c then
+ 			tell_changed(d, c, "person", "Reload from disk")
+ 		end
++		local motion = nil
++		if motion_plan then
++			local okm, res = pcall(motion_plan.finish, true, c) -- c: the step whose undo brings motion back
++			motion = if okm and type(res) == "table" then res else { status = "failed", warning = "Motion was not reloaded: " .. tostring(res) }
++			if type(motion.warning) == "string" then
++				made.warnings = made.warnings or {}
++				table.insert(made.warnings, motion.warning)
++			end
++		end
+ 		local l = M.link(did)
+ 		if l then
+ 			l.synced = d.version
+@@ -584,7 +611,7 @@
+ 			set_link(did, l)
+ 		end
+ 		changed(did)
+-		return { version = d.version, warnings = made.warnings, images = made.images, status = M.status(did) }
++		return { version = d.version, warnings = made.warnings, images = made.images, status = M.status(did), motion = motion }
+ 	end)
+ 
+ 	-- (003) A copy of a whole design: its document, its linked pictures and

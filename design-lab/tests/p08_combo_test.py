@@ -46,7 +46,7 @@ LAB = HERE.parent
 REPO = LAB.parent
 SWARM = REPO.parent
 PEER01 = SWARM / "01/design-lab"  # (only importers that pass their own trees use it)
-SRC = Path(os.environ.get("DESIGN_LAB_SRC", Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"))
+SRC = Path(os.environ.get("DESIGN_LAB_SRC", (Path(__file__).resolve().parents[1] / "build/design-lab")))
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 REV01 = os.environ.get("P08_REV01", "4231e3a90")
 REV12 = os.environ.get("P08_REV12", "562a178ab")
@@ -289,7 +289,7 @@ class Combo08(unittest.TestCase):
         shutil.copy2(HERE / "p08_canvas_harness.luau", dest)
         code, out = run(["luau", str(dest), "-a", variant], cwd=root, timeout=300)
         print(out.strip())
-        # (lane 08's Pen and HTML export checks with every lane of the variant)
+        # (lane 08's the file format and HTML export checks with every lane of the variant)
         shutil.copy2(HERE / "p08_export_test.luau", root / "p08_export_test.luau")
         ecode, eout = run(["luau", "p08_export_test.luau"], cwd=root, timeout=300)
         print(f"{variant} {eout.strip()}")

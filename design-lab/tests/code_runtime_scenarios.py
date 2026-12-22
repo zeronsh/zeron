@@ -4,6 +4,9 @@ Each scenario drives the plugin the way the window (service calls) and an agent
 (tool calls) do, and checks what a person would see: drawn layers, held notices,
 errors on the node, the service still answering.
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import hashlib
 import json
 import time
@@ -13,10 +16,10 @@ GRID = """/**
  * @input count: number(min=1, max=12) = 3
  * @input color: color = #FF0000
  */
-const { count, color } = pencil.input;
-const w = pencil.width / count;
+const { count, color } = input;
+const w = width / count;
 const out = [];
-for (let i = 0; i < count; i++) out.push({ type: "rectangle", x: i * w, width: w - 2, height: pencil.height, fill: color });
+for (let i = 0; i < count; i++) out.push({ type: "rectangle", x: i * w, width: w - 2, height: height, fill: color });
 return out;
 """
 
@@ -195,12 +198,12 @@ def register(scenario, check, rpc):
 
     @scenario
     async def held_import():
-        pen = {"version": "2.11", "children": [
+        doc_file = {"version": "2.11", "children": [
             {"id": "s1", "type": "script", "x": 0, "y": 0, "width": 200, "height": 50, "scriptUri": "scripts/imp.js"}]}
-        r = await rpc.service("import", {"format": "pen", "text": json.dumps(pen), "name": "Imported",
+        r = await rpc.service("import", {"format": saved_names.KEY, "text": json.dumps(doc_file), "name": "Imported",
                                          "assets": [{"url": "scripts/imp.js", "data": EVIL}]})
         did = r.get("did")
-        check("pen import with a script file", bool(did), r)
+        check("file import with a script file", bool(did), r)
         ids = [n.get("id") for n in ((await tree(did)).get("nodes") or (await tree(did)).get("children") or [])]
         sid = ids[0] if ids else "s1"
         await edit(did, [{"op": "update", "id": sid, "props": {"name": "Imported"}}], "Touch")
@@ -267,7 +270,7 @@ def register(scenario, check, rpc):
         check("editor save runs the new text at once", not e.get("error") and len(await kids(did, sid)) == 4, e)
         e = await edit(did, [{"op": "code", "action": "write", "id": sid, "text": "/** @schema 2.11 */\nreturn [;"}], "Save")
         c = await code(did, sid)
-        check("a broken save shows the error on the node (Pen's error card in place of the layers)", (c.get("error") or {}).get("title") == "Script compile error", (e, c))
+        check("a broken save shows the error on the node (the format's error card in place of the layers)", (c.get("error") or {}).get("title") == "Script compile error", (e, c))
         u = await rpc.service("undo", {"did": did})
         check("undo: back to the four-layer drawing without an error", not u.get("error") and len(await kids(did, sid)) == 4 and not (await code(did, sid)).get("error"), (u, await code(did, sid)))
         u = await rpc.service("undo", {"did": did})
@@ -293,9 +296,9 @@ def register(scenario, check, rpc):
         check("copy: the inline text is offered for review", c.get("source") == GRID, (c.get("source") or "")[:80])
         r = await edit(cdid, [{"op": "code", "action": "rerun", "id": sid, "digest": c.get("review")}], "Run")
         check("copy: runs once the person reviews it", not r.get("error") and not (await code(cdid, sid)).get("held"), r)
-        pp = await rpc.service("export", {"did": did, "format": "pen-project"})
+        pp = await rpc.service("export", {"did": did, "format": (saved_names.KEY + "-project")})
         blob = json.dumps(pp)
-        check("pen project export carries the script file", "scripts/grid.js" in blob and "pencil.input" in blob, blob[:300])
+        check("file project export carries the script file", "scripts/grid.js" in blob and f"{saved_names.SCRIPT_GLOBAL}.input" in blob, blob[:300])
         d = await rpc.service("delete", {"did": cdid})
         check("deleting the copy works", not (isinstance(d, dict) and d.get("error")), d)
         check("the original still runs after the copy is deleted", not (await code(did, sid)).get("held") and len(await kids(did, sid)) == 4)

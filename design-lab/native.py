@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import tomllib
 
+import saved_names
+
 HERE = Path(__file__).resolve().parent
 REV = '58945210de38ce529a6fd80b1e944b7f15edb2e9'
 # The fork's branch holding both 72036e0 and the orchestrators' own zgx commits.
@@ -182,26 +184,26 @@ def prepare():
     sys.path.insert(0, str(HERE / "parity"))
     import lane03_native as p03_native  # lane 03 files: stat, guarded writes, companions, reveal, drops
     update("io", [
-        ("pub(crate) type Picked =", (HERE / "pen_assets.rs").read_text() + "\npub(crate) type Picked ="),
+        ("pub(crate) type Picked =", (HERE / "companions.rs").read_text() + (HERE / "saved_names.rs").read_text() + "\npub(crate) type Picked ="),
         ('let picker = picker(opts, "Open")?;', """let project = cfg!(target_os="linux") && opts.as_ref()
-                    .and_then(|t| t.get::<bool>("pen_assets").ok()).unwrap_or(false);
+                    .and_then(|t| t.get::<bool>("""+ json.dumps(saved_names.HOST_COMPANIONS) + """).ok()).unwrap_or(false);
                 let mut picker = picker(opts, "Open")?;
                 if project {
                     picker.multiple = false;
-                    picker.title = "Open design including linked .pen images, shaders and scripts".into();
+                    picker.title = "Open design including linked design file images, shaders and scripts".into();
                 }"""),
         ("Ok(Value::List(paths.iter().map(|p| file_value(p)).collect()))", """#[cfg(target_os="linux")]
                     if project && let [path] = paths.as_slice()
-                        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pen")) {
+                        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(DESIGN_FILE_EXT)) {
                         let file = path.clone();
                         let (tell, mut heard) = zgx::task::latest::<Option<Vec<(String,String)>>>();
-                        std::thread::spawn(move || tell.send(pen_assets::read(&file)));
+                        std::thread::spawn(move || tell.send(design_companions::read(&file)));
                         if let Some(Some(assets)) = heard.recv().await
                             && let Value::Map(fields) = file_value(path) {
                             let mut fields = fields.to_vec();
                             let items = assets.into_iter().map(|(url, data)|
                                 Value::record([("url", Value::Str(url.into())), ("data", Value::Str(data.into()))]));
-                            fields.push((Rc::from("penAssets"), Value::List(items.collect())));
+                            fields.push((Rc::from(""" + json.dumps(saved_names.HOST_COMPANIONS_FIELD) + """), Value::List(items.collect())));
                             return Ok(Value::List(vec![Value::record(fields)].into()));
                         }
                     }

@@ -1,9 +1,10 @@
+include!("../../../design-lab/saved_names.rs");
 use serde_json::{Value, json};
 use zeron_cli::{PluginCommand, TemplateCommand};
 use zeron_rpc::methods;
 
 #[cfg(target_os = "linux")]
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../design-lab/pen_assets.rs"));
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../design-lab/companions.rs"));
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../design-lab/review_server.rs"));
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../design-lab/design_batch.rs"));
 
@@ -206,7 +207,7 @@ pub async fn run(
     let call = |method: &'static str, params: Value| call(&client, method, params);
     match command {
         PluginCommand::DesignImport { path, name } => {
-            import_pen(&client, path, name).await?;
+            import_design_file(&client, path, name).await?;
         }
         PluginCommand::DesignRenderer => {
             use std::io::{BufRead, Write};
@@ -763,7 +764,7 @@ async fn review(client: &zeron_rpc::RpcClient, port: u16) -> anyhow::Result<()> 
     Ok(())
 }
 
-async fn import_pen(
+async fn import_design_file(
     client: &zeron_rpc::RpcClient,
     path: Option<std::path::PathBuf>,
     name: Option<String>,
@@ -772,8 +773,8 @@ async fn import_pen(
     if let Some(path) = path {
         anyhow::ensure!(
             path.extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("pen")),
-            "Choose a .pen file"
+                .is_some_and(|s| s.eq_ignore_ascii_case(DESIGN_FILE_EXT)),
+            "Choose a design file file"
         );
         let suggested = path
             .file_stem()
@@ -783,14 +784,14 @@ async fn import_pen(
         // The CLI owns the file selection. Pass only contents to the plugin,
         // in the same bounded per-image messages the desktop picker uses.
         #[cfg(target_os = "linux")]
-        let (text, files) = pen_assets::project(&path).ok_or_else(|| {
-            anyhow::anyhow!("Choose a readable, regular .pen JSON file up to 24 MiB")
+        let (text, files) = design_companions::project(&path).ok_or_else(|| {
+            anyhow::anyhow!("Choose a readable, regular design file JSON file up to 24 MiB")
         })?;
         #[cfg(not(target_os = "linux"))]
         let (text, files) = {
             anyhow::ensure!(
                 path.is_file() && path.metadata()?.len() <= 24 << 20,
-                "Choose a .pen file up to 24 MiB"
+                "Choose a design file file up to 24 MiB"
             );
             (
                 std::fs::read_to_string(path)?,
@@ -825,7 +826,7 @@ async fn import_pen(
             client,
             methods::CALL_PLUGIN_TOOL,
             json!({
-                "plugin":"design-lab", "tool":"design_import_pen","chatId":chat,"args":args
+                "plugin":"design-lab", "tool":"design_import_file","chatId":chat,"args":args
             }),
         )
         .await?;

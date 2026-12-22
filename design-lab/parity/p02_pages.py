@@ -1,12 +1,12 @@
 """Lane 02: first-class pages, page-scoped camera/selection, document search by
 name, text, layer ID and type, stable design:<did>/<page>/<id> links, cross-page
-references and Pen page round trip (audit 013, 014, 015).
+references and the file format page round trip (audit 013, 014, 015).
 
 Contract: reports/pages.md. New modules come from the overlay:
 engine/doc_pages.luau (pure model), engine/page_state.luau, engine/ext/p02_pages.luau
 (service calls and agent tools, installed by lane 01's hub), tab/page_source.luau,
 tab/page_nav.luau, tab/page_find.luau and tab/ext/p02_pages.luau (palette, menu, keys).
-Pen import/export of pages lives in the overlay's engine/pen.luau.
+the file format import/export of pages lives in the overlay's engine/design_file.luau.
 """
 import parity_lib
 

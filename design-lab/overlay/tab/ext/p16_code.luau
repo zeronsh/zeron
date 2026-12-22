@@ -12,9 +12,9 @@ local STARTER_JS = [[/**
  * @input color: color = #3B82F6
  * @input shape: enum("rectangle", "ellipse") = "rectangle"
  */
-const { rows, columns, gap, color, shape } = pencil.input;
-const w = (pencil.width - gap * (columns - 1)) / columns;
-const h = (pencil.height - gap * (rows - 1)) / rows;
+const { rows, columns, gap, color, shape } = input;
+const w = (width - gap * (columns - 1)) / columns;
+const h = (height - gap * (rows - 1)) / rows;
 const nodes = [];
 for (let r = 0; r < rows; r++) {
   for (let c = 0; c < columns; c++) {
@@ -39,8 +39,8 @@ local STARTER_LUAU = [==[--[[
 @input stroke: number(min=0.5, max=12) = 2
 @input color: color = #F97316
 ]]
-local w, h = pencil.width, pencil.height
-local input = pencil.input
+local w, h = width, height
+local input = input
 local nodes = {}
 local cx, cy = w / 2, h / 2
 local step = math.min(w, h) / 2 / input.rings

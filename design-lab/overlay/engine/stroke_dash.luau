@@ -1,5 +1,5 @@
 --!strict
--- A stroke's dash pattern (Pen `strokeDash`, stored as `dashPattern`) as the
+-- A stroke's dash pattern (the file format `strokeDash`, stored as `dashPattern`) as the
 -- canvas and CSS draw it: numbers of at least 0, an odd count repeated once
 -- (SVG's rule: [4] is 4 on, 4 off; [4, 2, 1] is 4 2 1 4 2 1), nil when it
 -- draws a solid line (empty or all gaps of 0). At most 16 entries.

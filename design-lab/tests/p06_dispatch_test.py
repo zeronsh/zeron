@@ -63,7 +63,7 @@ def fake_copy(root, fake):
     (fake / ".luaurc").write_text('{"aliases": {"ds": "./ds_stub"}}\n')
 
 
-APP_KEYS = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/ui/screens/shell/keys.luau")
+APP_KEYS = (Path(__file__).resolve().parents[1] / "build/ui/screens/shell/keys.luau")
 BROWSER = APP_KEYS.parent.parent / "panel/browser.luau"
 CAP = {"ctrl": "cmd", "⌘": "cmd", "cmd": "cmd", "shift": "shift", "⇧": "shift", "alt": "alt", "⌥": "alt", "option": "alt"}
 

@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 07 gestures end to end, headless: tab/vector_edit.luau driven by
 -- pointer and key events as the board sends them, its edits run by the real
 -- engine (engine/edit + engine/ops + engine/vector_op) on an in-memory
@@ -8,7 +9,7 @@
 
 local Edit = require("./engine/edit")
 local Ops = require("./engine/ops")
-local Pen = require("./engine/pen")
+local DesignFile = require("./engine/design_file")
 local VE = require("./tab/vector_edit")
 local V = require("./tab/vector_path")
 
@@ -188,7 +189,7 @@ local env = {
 	source = {
 		node = function(id, done)
 			local n = find(id)
-			done(if n then { node = Pen and table.clone(n) } else nil)
+			done(if n then { node = DesignFile and table.clone(n) } else nil)
 		end,
 	},
 	toast = function(title)
@@ -239,13 +240,13 @@ local function key(k, mods)
 	return r
 end
 -- A node's anchors on the Canvas, as drawn.
--- A node of a Pen export by id (pages wrap the roots).
-local function pen_find(list, pid)
+-- A node of a file export by id (pages wrap the roots).
+local function design_file_find(list, pid)
 	for _, n in list or {} do
 		if n.id == pid then
 			return n
 		end
-		local f = pen_find(n.children, pid)
+		local f = design_file_find(n.children, pid)
 		if f then
 			return f
 		end
@@ -330,12 +331,12 @@ check("others stay (auto refit)", close(after[1][1], before[1][1], 1e-3) and clo
 check("box grew", find(id).height > drawn.height - 1e-9)
 check("one vector edit", sent[#sent].ops[1].op == "vector" and sent[#sent].label == "Move points")
 check("live preview until the scene", live_now ~= nil and live_now[1].shapes[id] ~= nil)
-check("auto viewBox kept for Pen", find(id).pen and find(id).pen.keep and find(id).pen.keep.viewBox ~= nil)
--- Pen export writes no viewBox for an auto path
+check("auto viewBox kept for the file format", find(id)[SavedNames.KEY] and find(id)[SavedNames.KEY].keep and find(id)[SavedNames.KEY].keep.viewBox ~= nil)
+-- the file format export writes no viewBox for an auto path
 do
-	local out = Pen.toPen(design.doc)
-	local pn = out and pen_find(out.children, id)
-	check("Pen export: auto viewBox", pn and pn.viewBox == nil and pn.geometry ~= nil, pn and pn.viewBox and table.concat(pn.viewBox, ","))
+	local out = DesignFile.toDesignFile(design.doc)
+	local pn = out and design_file_find(out.children, id)
+	check("the file format export: auto viewBox", pn and pn.viewBox == nil and pn.geometry ~= nil, pn and pn.viewBox and table.concat(pn.viewBox, ","))
 end
 -- Shift+click adds, a click on a selected one of several selects it alone
 local a1 = anchors(id)
@@ -495,7 +496,7 @@ do
 	ctl.set_rule("nonzero")
 	check("nonzero clears", find(id).fillRule == nil)
 	ctl.set_auto(false)
-	check("fixed marked", find(id).pen and find(id).pen.vbFixed == true and (find(id).pen.keep == nil or find(id).pen.keep.viewBox == nil))
+	check("fixed marked", find(id)[SavedNames.KEY] and find(id)[SavedNames.KEY].vbFixed == true and (find(id)[SavedNames.KEY].keep == nil or find(id)[SavedNames.KEY].keep.viewBox == nil))
 	local vb0 = table.clone(find(id).viewBox)
 	local w0 = find(id).width
 	local a = anchors(id)
@@ -503,9 +504,9 @@ do
 	gesture(a[1][1], a[1][2], nil, { { a[1][1] - 200, a[1][2] } })
 	check("fixed keeps viewBox and box", find(id).viewBox[3] == vb0[3] and find(id).width == w0)
 	check("is_auto sees fixed", not V.is_auto(find(id)))
-	local out = Pen.toPen(design.doc)
-	local pn = out and pen_find(out.children, id)
-	check("Pen export keeps a fixed viewBox", pn and type(pn.viewBox) == "table")
+	local out = DesignFile.toDesignFile(design.doc)
+	local pn = out and design_file_find(out.children, id)
+	check("the file format export keeps a fixed viewBox", pn and type(pn.viewBox) == "table")
 	ctl.set_auto(true)
 	check("auto refits", find(id).viewBox[3] ~= vb0[3] and V.is_auto(find(id)))
 end
@@ -787,9 +788,9 @@ if needs("refit under any layer map (VE.own_lin)", VE.own_lin ~= nil) then
 	end)())
 end
 
--- a Pen line (a path in the Lab, stashed as Pen's "line") -------------------------------
-if needs("Pen line export (V.reverse_path, VE.editable_item)", V.reverse_path ~= nil and VE.editable_item ~= nil) then
-	local vu = Pen.fromPen({ version = "2.0", children = {
+-- a file line (a path in the Lab, stashed as the format's "line") -------------------------------
+if needs("the file format line export (V.reverse_path, VE.editable_item)", V.reverse_path ~= nil and VE.editable_item ~= nil) then
+	local vu = DesignFile.fromDesignFile({ version = "2.0", children = {
 		{ type = "line", id = "ln1", x = 10, y = 20, width = 100, height = 50, stroke = { thickness = 2, fill = "#000000" } },
 		{ type = "line", id = "ln2", x = 10, y = 90, width = 100, height = 50, stroke = { thickness = 2, fill = "#000000" } },
 	} })
@@ -797,15 +798,15 @@ if needs("Pen line export (V.reverse_path, VE.editable_item)", V.reverse_path ~=
 		table.insert(design.doc.children, n)
 	end
 	reindex()
-	check("a Pen line is editable", (VE.editable_item("ln1", index.by.ln1.it)))
-	-- only its winding changes: still Pen's line
+	check("a file line is editable", (VE.editable_item("ln1", index.by.ln1.it)))
+	-- only its winding changes: still the format's line
 	run({ { op = "vector", id = "ln2", fillRule = "evenodd" } })
 	-- its points change (a bend in the middle): a path from now on
 	local okl, errl = run({ { op = "vector", id = "ln1", geometry = "M0 0 L0.5 0.8 L1 1", viewBox = { 0, 0, 1, 1 }, auto = false } })
 	check("line points edited", okl, errl)
-	local out = Pen.toPen(design.doc)
-	local l1 = out and pen_find(out.children, "ln1")
-	local l2 = out and pen_find(out.children, "ln2")
+	local out = DesignFile.toDesignFile(design.doc)
+	local l1 = out and design_file_find(out.children, "ln1")
+	local l2 = out and design_file_find(out.children, "ln2")
 	check("edited line exports as a path", l1 and l1.type == "path" and type(l1.geometry) == "string" and string.find(l1.geometry, "0.8", 1, true) ~= nil, l1 and l1.type)
 	check("untouched line exports as a line", l2 and l2.type == "line" and l2.geometry == nil, l2 and l2.type)
 	-- reversing a line changes its points too
@@ -813,8 +814,8 @@ if needs("Pen line export (V.reverse_path, VE.editable_item)", V.reverse_path ~=
 	local p = V.parse(d.geometry)
 	V.reverse_path(p)
 	run({ { op = "vector", id = "ln2", geometry = V.serialize(p) } })
-	local out2 = Pen.toPen(design.doc)
-	local r2 = out2 and pen_find(out2.children, "ln2")
+	local out2 = DesignFile.toDesignFile(design.doc)
+	local r2 = out2 and design_file_find(out2.children, "ln2")
 	check("reversed line exports as a path", r2 and r2.type == "path", r2 and r2.type)
 	for i = #design.doc.children, 1, -1 do
 		local id = design.doc.children[i].id
@@ -859,8 +860,8 @@ if needs("icon conversion (V.from_icon)", V.from_icon ~= nil) then
 		end
 	end
 	check("icon points stay on the board (rotated)", same)
-	local out = Pen.toPen(design.doc)
-	local pn = out and pen_find(out.children, "ic1")
+	local out = DesignFile.toDesignFile(design.doc)
+	local pn = out and design_file_find(out.children, "ic1")
 	check("converted icon exports as a path", pn and pn.type == "path" and pn.icon == nil and pn.iconFontName == nil, pn and pn.type)
 	-- a filled icon keeps its fill
 	table.insert(design.doc.children, { type = "icon", id = "ic2", icon = "mdi:square", x = 0, y = 400, width = 20, height = 20, fill = "#00FF00" })

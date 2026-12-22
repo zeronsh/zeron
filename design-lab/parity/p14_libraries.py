@@ -1,4 +1,4 @@
-"""Lane 14: linked design libraries and token management (Pen parity 092-099).
+"""Lane 14: linked design libraries and token management (parity 092-099).
 
 New modules (design-lab/overlay):
   engine/linked.luau            pure core: publish snapshots, link, update, diff,
@@ -80,10 +80,10 @@ def apply(root, patch):
          "\twalk(require(\"./engine/linked\").local_roots(d.doc), nil, 0, false) " + MARK + " (was d.doc.children)\n"),
     ])
 
-    # Pen: a document's `imports` become missing libraries to locate.
-    patch(root, "engine/pen", [
+    # the file format: a document's `imports` become missing libraries to locate.
+    patch(root, "engine/design_file", [
         ("\tdesign[M.STASH] = stash\n\treturn design, W.list()",
-         "\trequire(\"./linked\").from_pen_imports(design, stash.imports)\n\tdesign[M.STASH] = stash\n\treturn design, W.list()"),
+         "\trequire(\"./linked\").from_design_file_imports(design, stash.imports)\n\tdesign[M.STASH] = stash\n\treturn design, W.list()"),
     ])
 
     # The tab's source: any service call, and library events.

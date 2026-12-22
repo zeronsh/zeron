@@ -1,5 +1,5 @@
 --!nonstrict
--- Lane 14: the left panel's Libraries tab (Pen parity 092-099) and its
+-- Lane 14: the left panel's Libraries tab (parity 092-099) and its
 -- dialogs. Two views: Libraries (this file as a library, imported
 -- libraries with update / review changes / revisions / pin / watch /
 -- remove / detach / local copy / locate, libraries to add, built-in kits,

@@ -1,4 +1,4 @@
-"""Lane 15: project GLSL shaders (Pen parity IDs 101-107, reports/15.md).
+"""Lane 15: project GLSL shaders (parity IDs 101-107, reports/15.md).
 
 New modules come from the overlay (engine/lab_shader.luau, tab/shader_input.luau,
 engine/ext/p15_shaders.luau, tab/ext/p15_shaders.luau, shaders/custom.cjs).
@@ -8,6 +8,9 @@ custom shaders use ids ("custom/<key>") that the GPU index never offers, so
 they always take the streamed worker path, which compiles them isolated in
 a SwiftShader-only headless page with time and size limits.
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 from pathlib import Path
 import re
 
@@ -22,12 +25,12 @@ def _scene(root):
         return
     P.patch_text(root, rel, [
         # A custom paint's live id: every value and sampler binding.
-        ('        if live and v.pen then live = require("./live_key")(live, v.pen) end\n',
-         '        if live and v.pen then live = require("./live_key")(live, v.pen) end\n'
-         '        if not live and #url <= 200 and type(v.pen) == "table" and type(v.pen.shader) == "table" then\n'
+        ('        if live and v[SavedNames.KEY] then live = require("./live_key")(live, v[SavedNames.KEY]) end\n',
+         '        if live and v[SavedNames.KEY] then live = require("./live_key")(live, v[SavedNames.KEY]) end\n'
+         '        if not live and #url <= 200 and type(v[SavedNames.KEY]) == "table" and type(v[SavedNames.KEY].shader) == "table" then\n'
          '            local ck = require("./lab_shader").key_of_fill(v)\n'
          '            if ck then\n'
-         '                live = require("./lab_shader").live_id(ck, v.pen.shader, images)\n'
+         '                live = require("./lab_shader").live_id(ck, v[SavedNames.KEY].shader, images)\n'
          '                require("./lab_shader").note(url, images)\n'
          '            end\n'
          '        end\n'),
@@ -148,13 +151,13 @@ def _library(root):
     ])
 
 
-def _pen(root):
-    rel = "engine/pen_project.luau"
+def _design_file(root):
+    rel = "engine/design_project.luau"
     if not P.has(root, rel, MARK):
         P.patch_text(root, rel, [
-            ("	local design, warnings = Pen.fromPen(doc, { shader = shader, preview = Objects.previews(files) })\n",
+            ("	local design, warnings = DesignFile.fromDesignFile(doc, { shader = shader, preview = Objects.previews(files) })\n",
              '	local labFill, labEffect = require("./lab_shader").importer(shader, files)\n'
-             "	local design, warnings = Pen.fromPen(doc, { shader = labFill, effect = labEffect, preview = Objects.previews(files) })\n"),
+             "	local design, warnings = DesignFile.fromDesignFile(doc, { shader = labFill, effect = labEffect, preview = Objects.previews(files) })\n"),
             ("	local sources = if row then z.json.decode(row.sources) else {}\n",
              "	local sources = if row then z.json.decode(row.sources) else {}\n"
              '	for url, text in require("./lab_shader").sources(d.doc) do\n'
@@ -162,7 +165,7 @@ def _pen(root):
              "	end\n"
              '	require("./lab_shader").strip(data)\n'),
         ])
-    rel = "engine/pen.luau"
+    rel = "engine/design_file.luau"
     if not P.has(root, rel, "labKey"):
         P.patch_text(root, rel, [
             ('			if type(x) == "table" and x.type == "shader" then\n'
@@ -183,11 +186,11 @@ def _tool(root):
             return
     P.add_tool(
         root, "design_shader",
-        "Project GLSL shaders (Pen WebGL 1 fragment shaders with annotated uniforms). "
+        "Project GLSL shaders (WebGL 1 fragment shaders with annotated uniforms). "
         "action=check validates source; list shows the shaders a design uses; read shows a layer's "
         "shader fills/effects with their generated controls; apply adds source, a stored key or a "
         "library shader id as a fill or an effect (one undo step); uniforms sets values (and a fill's "
-        "still time) by index. Samplers take \"pencil:object\", \"pencil:background\" or a picture url.",
+        f"still time) by index. Samplers take \"{saved_names.SAMPLER_PREFIX}object\", \"{saved_names.SAMPLER_PREFIX}background\" or a picture url.",
         {
             "action": {"type": "string", "enum": ["check", "list", "read", "apply", "uniforms"]},
             "did": "string",
@@ -214,5 +217,5 @@ def apply(root, patch):
     _draw(root)
     _export(root)
     _library(root)
-    _pen(root)
+    _design_file(root)
     _tool(root)

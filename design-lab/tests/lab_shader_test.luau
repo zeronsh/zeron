@@ -1,8 +1,9 @@
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- luau design-lab/tests/lab_shader_test.luau -a "$(cat design-lab/overlay/engine/lab_shader.luau)"
--- Lane 15: project GLSL shaders. Parser (Pen's annotation rules, limits,
+-- Lane 15: project GLSL shaders. Parser (the format's annotation rules, limits,
 -- line numbers), content-addressed storage, live ids, the viewing scene
 -- pass (custom fills, effect output layers), worker requests and replies,
--- and the .pen import/export helpers.
+-- and the design file import/export helpers.
 local src = ...
 assert(type(src) == "string" and #src > 0, "pass lab_shader.luau with -a")
 
@@ -78,7 +79,7 @@ void main() {
 }
 ]]
 
-test("parses Pen's annotations into controls", function()
+test("parses the format's annotations into controls", function()
 	local r = S.parse(GOOD)
 	assert(#r.errors == 0, r.errors[1] and r.errors[1].message)
 	local by = {}
@@ -90,7 +91,7 @@ test("parses Pen's annotations into controls", function()
 	assert(by.u_speed.label == "Speed", "labels come from names")
 	assert(by.u_glow.kind == "bool" and by.u_glow.default == true)
 	assert(by.u_cells.kind == "vec" and by.u_cells.dims == 2 and by.u_cells.integer == true)
-	assert(by.u_content.kind == "sampler" and by.u_content.fixed and by.u_content.default == "pencil:object")
+	assert(by.u_content.kind == "sampler" and by.u_content.fixed and by.u_content.default == (SavedNames.SAMPLER_PREFIX .. "object"))
 	assert(by.u_shape.kind == "sdf")
 	assert(by.u_pic.kind == "sampler" and not by.u_pic.fixed)
 end)
@@ -155,10 +156,10 @@ test("stores valid sources only, content addressed", function()
 	KEY = key
 end)
 
-test("fills and effects keep a Pen shader stash", function()
+test("fills and effects keep a file shader stash", function()
 	local f = S.fill(KEY, { path = "shaders/glow.glsl", uniforms = { u_speed = 1 } })
-	assert(f.type == "image" and f.url == "lab:custom/" .. KEY and f.pen.as == f.url)
-	assert(f.pen.shader.type == "shader" and f.pen.shader.url == "shaders/glow.glsl")
+	assert(f.type == "image" and f.url == "lab:custom/" .. KEY and f[SavedNames.KEY].as == f.url)
+	assert(f[SavedNames.KEY].shader.type == "shader" and f[SavedNames.KEY].shader.url == "shaders/glow.glsl")
 	assert(S.key_of_fill(f) == KEY)
 	assert(S.key_of_fill({ url = "lab:custom/" .. KEY .. ".abc123" }) == KEY, "still variant")
 	assert(S.key_of_fill({ url = "lab:shader/aurora" }) == nil)
@@ -367,7 +368,7 @@ test("requests: source once, bounded size, validated inputs", function()
 	assert(still.still and still.compile)
 end)
 
-test("pen import: library shaders keep the fast path unless the text differs", function()
+test("file import: library shaders keep the fast path unless the text differs", function()
 	local library = function(_name: string, paint: any): string?
 		if paint.url == "shaders/aurora.glsl" then return "lab:shader/aurora" end
 		return nil
@@ -386,7 +387,7 @@ test("pen import: library shaders keep the fast path unless the text differs", f
 	assert(fill2("aurora", { url = "shaders/aurora.glsl" }) == "lab:custom/" .. KEY)
 end)
 
-test("pen export: sources and stripped keys", function()
+test("file export: sources and stripped keys", function()
 	local doc = { children = {
 		{ type = "frame", fill = { S.fill(KEY, { path = "shaders/glow.glsl" }) },
 			effect = { S.effect(KEY, { path = "shaders/fx.glsl" }) } },

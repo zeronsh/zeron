@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 09: an import whose opt-out list cannot be applied, and long family
 -- names in the opt-out indexes.
 -- (1) apply_optout raising before it marks anything, and partway (after
@@ -8,7 +9,7 @@
 -- (2) A long family name shared by many styles: the indexes hold it once,
 --     not once per style, and every style is still found.
 -- Synthetic fixtures only (type_fixtures), an in-memory database, modest sizes.
-local Pen = require("../engine/pen")
+local DesignFile = require("../engine/design_file")
 local TF = require("../engine/type_fonts")
 local Sfnt = require("../engine/type_sfnt")
 local F = require("./type_fixtures")
@@ -55,8 +56,8 @@ local function bytes_of(url: string, data: string): string
 end
 local function travels(d: any, b64: string): { string }
 	local out = {}
-	local zip, files = Pen.toPen(d.doc, { vuMeta = false }), {}
-	TF.export_pen(d, zip, true, files, {}, {})
+	local zip, files = DesignFile.toDesignFile(d.doc, { vuMeta = false }), {}
+	TF.export_design_file(d, zip, true, files, {}, {})
 	for _, f in files do
 		if (f.base64 or (TF.get(f.font) or {}).base64) == b64 then
 			table.insert(out, "ZIP")
@@ -123,15 +124,15 @@ do
 	-- save with one writer and mode, through JSON text, then open it again
 	-- (with `fault` standing in for apply_optout while it opens)
 	local function cycle(d: any, via: string, flat: boolean, fault: any, withhold_fails: boolean): (any, { string })
-		TF.PEN_FLAT = flat
+		TF.FLAT_FONTS = flat
 		local data
-		if via == "pen" then
-			data = Pen.toPen(d.doc)
+		if via == SavedNames.KEY then
+			data = DesignFile.toDesignFile(d.doc)
 		else
-			data = Pen.toPen(d.doc, { vuMeta = false })
-			TF.export_pen(d, data, false, {}, {}, {})
+			data = DesignFile.toDesignFile(d.doc, { vuMeta = false })
+			TF.export_design_file(d, data, false, {}, {}, {})
 		end
-		TF.PEN_FLAT = false
+		TF.FLAT_FONTS = false
 		local text = J.encode(data)
 		if fault then
 			TF.apply_optout = fault
@@ -141,7 +142,7 @@ do
 				error("injected in withholding")
 			end
 		end
-		local ok, doc, warns = pcall(Pen.fromPen, J.decode(text))
+		local ok, doc, warns = pcall(DesignFile.fromDesignFile, J.decode(text))
 		TF.apply_optout, TF.withhold_all = real_apply, real_withhold
 		assert(ok, doc)
 		n += 1
@@ -167,7 +168,7 @@ do
 		return table.concat(parts, "; "), total
 	end
 	for _, mode in { "before", "partway", "none" } do
-		for _, via in { "pen", "file" } do
+		for _, via in { SavedNames.KEY, "file" } do
 			for _, flat in { true, false } do
 				for _, withhold_fails in (if mode == "none" then { false } else { false, true }) do
 					n += 1
@@ -215,10 +216,10 @@ do
 	end
 	collectgarbage("collect")
 	local k0 = collectgarbage("count")
-	local _, entries = TF.pen_fonts(fonts(true))
+	local _, entries = TF.design_file_fonts(fonts(true))
 	local k1 = collectgarbage("count")
-	check(entries and #entries == STYLES, `pen_fonts: an entry for each of {STYLES} opted-out styles`)
-	check(k1 - k0 < 4096, string.format("pen_fonts: the 64 KiB name is not copied per style (%.0f KiB allocated, under 4096)", k1 - k0))
+	check(entries and #entries == STYLES, `design_file_fonts: an entry for each of {STYLES} opted-out styles`)
+	check(k1 - k0 < 4096, string.format("design_file_fonts: the 64 KiB name is not copied per style (%.0f KiB allocated, under 4096)", k1 - k0))
 	local f = fonts(false)
 	collectgarbage("collect")
 	k0 = collectgarbage("count")

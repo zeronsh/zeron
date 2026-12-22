@@ -9,7 +9,7 @@ design_image_edit tool), tab/imgedit_sheet.luau and tab/ext/p18_image_edit.luau
 Anchored edits here, each keeping its anchor so later lanes still match:
   engine/library.luau  exposes the render controller for prompt backdrops
   engine/agent.luau    Generate(layer, input, "remove-background" | "replace-background" | "vectorize-image")
-                       and the Pen order Generate(kind, layer, input)
+                       and the file format order Generate(kind, layer, input)
   service.luau         queues those after design_execute commits
   zeron-plugin.json    design_image_edit tool, Generate kinds in design_execute
 """
@@ -18,7 +18,7 @@ import re
 import parity_lib
 
 GENERATE = '''
-    -- (lane 18) image edits: Generate(layer, input, kind) or Pen's Generate(kind, layer, input)
+    -- (lane 18) image edits: Generate(layer, input, kind) or the format's Generate(kind, layer, input)
     do
         local ImageEdit = require("./imgedit")
         local base = env.Generate

@@ -4,7 +4,7 @@
 Applies lanes 01 and 16 with parity/loader.py (fresh output folder under
 $DEVTMP), checks every lane-16 anchor landed once, that a second apply is a
 no-op and that all Luau compiles, then runs tests/code_nodes_test.luau against
-the patched engine with every Pen goodie script as a fixture.
+the patched engine with every the file format goodie script as a fixture.
 
     python3 -B design-lab/tests/code_nodes_patch_test.py [--src ASSEMBLED] [--goodies DIR]
 
@@ -30,9 +30,9 @@ EXPECT = {
     "engine/ops.luau": ["function RUN.code(draft, op, made)"],
     "engine/agent.luau": ['require("./code_agent").install(env, api, draft, made, id_of)',
                           'require("./code_assets").flush(draft.code_snapshot)'],
-    "engine/pen.luau": ['require("./code_node").to_pen(', 'require("./code_node").pen_code(n, out)',
-                        'require("./code_node").pen_card(n, out, '],
-    "engine/pen_project.luau": ['require("./code_assets").sources(d.did, sources)'],
+    "engine/design_file.luau": ['require("./code_node").to_design_file(', 'require("./code_node").design_file_code(n, out)',
+                        'require("./code_node").design_file_card(n, out, '],
+    "engine/design_project.luau": ['require("./code_assets").sources(d.did, sources)'],
     "engine/library.luau#doc": ['require("./code_node").library_doc('],
     "tab/parity_ext_index.luau": ['require("./ext/p16_code")'],
     "engine/parity_ext_index.luau": ['require("./ext/p16_code")'],
@@ -90,7 +90,7 @@ def check_pcall_require(src, root):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--src", type=Path, default=HERE / "build/design-lab")
-    p.add_argument("--goodies", type=Path, default=Path.home() / "Documents/dev/pen-assets/out/editor/goodies/scripts")
+    p.add_argument("--goodies", type=Path, default=Path.home() / "Documents/dev/design-assets/out/editor/goodies/scripts")
     p.add_argument("--keep", type=Path, help="use this empty folder and keep it (debugging)")
     p.add_argument("--overlay-base", type=Path, help="the loader's baseline overlay, for a tree outside a git checkout")
     a = p.parse_args()

@@ -39,7 +39,7 @@ def main():
         base.fixtures(root)
         for name in ("type_fakedb.luau", "p09_optfail_test.luau"):
             shutil.copy(TESTS / name, root / "tests" / name)
-        shutil.copy(TESTS / "pen/json.luau", root / "tests" / "p09_json.luau")
+        shutil.copy(TESTS / "file_format/json.luau", root / "tests" / "p09_json.luau")
         r = subprocess.run(["luau", "tests/p09_optfail_test.luau"], cwd=root, capture_output=True, text=True, timeout=1200)
         text = r.stdout + r.stderr
         for line in text.splitlines():

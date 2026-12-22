@@ -3,7 +3,7 @@
 -- renderer (tab/draw.luau) and the arc handles (tab/arc_handles_p08.luau)
 -- use it. It is pure (no `ui`) and covered by tests/p08_shapes_test.luau.
 --
--- Polygons follow Pen 2.0.2: a regular polygon fills its w x h box, the
+-- Polygons follow version 2.0.2: a regular polygon fills its w x h box, the
 -- first vertex is at the top, and `cornerRadius` rounds every vertex with a
 -- circular arc. The radius is capped at half the shortest edge.
 --
@@ -32,7 +32,7 @@ function M.clamp_sides(v: any): number
 end
 
 -- A polygon's corner radius from a file value: a number, or the first entry
--- of a 4-corner list (Pen reads `cornerRadius[0]`).
+-- of a 4-corner list (the reference editor reads `cornerRadius[0]`).
 function M.polygon_radius(v: any): number
 	if type(v) == "table" then
 		v = v[1]
@@ -108,7 +108,7 @@ local function arc_to(out: { Cmd }, cx: number, cy: number, r: number, a0: numbe
 	end
 end
 
--- The rounded outline of a closed polygon `pts` (Pen's $tt): each vertex
+-- The rounded outline of a closed polygon `pts` (the format's $tt): each vertex
 -- replaced by a tangent arc of radius min(r, shortest edge / 2).
 function M.rounded(pts: { { number } }, r: number): { Cmd }
 	local n = #pts

@@ -139,7 +139,7 @@ def count_isolation(*logs):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--plugin", type=Path, required=True)
-    ap.add_argument("--engine", type=Path, default=Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/bin/zeron-engine"))
+    ap.add_argument("--engine", type=Path, default=(Path(__file__).resolve().parents[1] / "build/bin/zeron-engine"))
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--only", default="", help="comma separated scenario name parts")
     sys.path.insert(0, str(LAB / "parity"))

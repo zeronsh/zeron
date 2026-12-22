@@ -9,7 +9,7 @@
 -- is refused. Running the cleanups the shell and Canvas registered closes
 -- the tab.
 --
--- 027 (Pen's duplicateSelectedNodes and createDuplicates select the copies):
+-- 027 (the format's duplicateSelectedNodes and createDuplicates select the copies):
 --   Ctrl+D, Alt-drag and the palette's Duplicate select the new top-level
 --   copies only, by the ids the answer gives, for one, several and nested
 --   layers; a Delete right after removes the copies, never the originals,
@@ -25,7 +25,7 @@
 --   newer Duplicate (palette or Canvas, either order, A refused) took it,
 --   nor for a second tab on the same Design; the selection reads as a fresh
 --   table each time, as the runtime's keyed state does.
--- 025 (Pen defers Shift's toggle to a release without a drag): Shift
+-- 025 (the file format defers Shift's toggle to a release without a drag): Shift
 --   pressed on a selected layer keeps the selection, the drag moves it with
 --   the axis locked from the press; a Shift-click without a drag still
 --   takes the layer out; Shift after the press, Shift on an unselected

@@ -1,16 +1,17 @@
 --!nonstrict
--- Project GLSL shaders (Pen 2.x shader fills and shader effects) in the Lab.
+local SavedNames = require("./saved_names")
+-- Project GLSL shaders (version 2.x shader fills and shader effects) in the Lab.
 --
 -- A source is stored once, content addressed (`lab_shaders`), and a layer
 -- refers to it by key:
 --   fill:   {type="image", url="lab:custom/<key>", mode="stretch",
---            pen={as=url, shader={type="shader", url="shaders/x.glsl", uniforms={...}}, labTime=?}}
+--            file={as=url, shader={type="shader", url="shaders/x.glsl", uniforms={...}}, labTime=?}}
 --   effect: {type="shader", url="shaders/x.glsl", uniforms={...}, labKey="<key>"}
 -- Editing a source makes a new key, so undo, redo and history restore the
 -- exact previous program. The plugin never compiles GLSL: the local worker
 -- (design-lab/shaders/custom.cjs) compiles and runs it in a sandboxed,
 -- offline, software-rendered browser page with size, time and memory caps.
--- This module only parses declarations (Pen's annotation rules), checks the
+-- This module only parses declarations (the format's annotation rules), checks the
 -- limits and builds the transport keys. No ui, no service at load time.
 local M = {}
 
@@ -121,7 +122,7 @@ local function default_value(s: string): any
 	return out
 end
 
--- One doc comment's directives (Pen's rules: one or more `@name args` a line,
+-- One doc comment's directives (the format's rules: one or more `@name args` a line,
 -- an argument list may be parenthesized).
 local function directives(body: string): any
 	local a = {}
@@ -221,7 +222,7 @@ local function hex_of(v: { number }): string
 	return out
 end
 
--- Pen's per-type rules (a uniform's kind, its control and its default).
+-- the format's per-type rules (a uniform's kind, its control and its default).
 local function classify(name: string, glsl: string, a: any): any
 	local function no_color() if a.color then error(`Uniform '{name}': @color only valid for vec3/vec4`, 0) end end
 	local function no_range() if a.min ~= nil or a.max ~= nil then error(`Uniform '{name}': @range/@min/@max is not valid for '{glsl}'`, 0) end end
@@ -268,7 +269,7 @@ local function classify(name: string, glsl: string, a: any): any
 		if glsl ~= "sampler2D" then error(`Uniform '{name}': {which} requires sampler2D`, 0) end
 		no_color(); no_range()
 		if a.default ~= nil then error(`Uniform '{name}': {which} does not support @default`, 0) end
-		u.kind, u.mipmap, u.default, u.fixed = "sampler", a.mipmap == true, if a.content then "pencil:object" else "pencil:background", true
+		u.kind, u.mipmap, u.default, u.fixed = "sampler", a.mipmap == true, if a.content then (SavedNames.SAMPLER_PREFIX .. "object") else (SavedNames.SAMPLER_PREFIX .. "background"), true
 		return u
 	end
 	if glsl == "float" or glsl == "int" then
@@ -288,8 +289,8 @@ local function classify(name: string, glsl: string, a: any): any
 		return u
 	elseif glsl == "sampler2D" then
 		no_color(); no_range()
-		if a.default ~= nil and a.default ~= "pencil:object" and a.default ~= "pencil:background" then
-			error(`Uniform '{name}': sampler2D @default must be pencil:background or pencil:object`, 0)
+		if a.default ~= nil and a.default ~= (SavedNames.SAMPLER_PREFIX .. "object") and a.default ~= (SavedNames.SAMPLER_PREFIX .. "background") then
+			error(`Uniform '{name}': sampler2D @default must be @background or @object`, 0)
 		end
 		u.kind, u.mipmap, u.default = "sampler", a.mipmap == true, a.default
 		return u
@@ -308,7 +309,7 @@ local function classify(name: string, glsl: string, a: any): any
 end
 
 -- { uniforms, errors = {{line, message}}, warnings }. errors empty: the
--- declarations follow Pen's rules and the limits. Compilation itself is the
+-- declarations follow the format's rules and the limits. Compilation itself is the
 -- worker's (it reports GLSL errors with the same line numbers).
 function M.parse(src: any): any
 	local errors, warnings, uniforms = {}, {}, {}
@@ -339,7 +340,7 @@ function M.parse(src: any): any
 		if directive == "version" then
 			local v = string.match(rest, "^%s*(%d+)")
 			if v ~= "100" then
-				err(line, "Use a WebGL 1.0 shader (#version 100), as Pen does")
+				err(line, "Use a WebGL 1.0 shader (#version 100), as the reference editor does")
 			end
 		elseif directive == "include" then
 			err(line, "#include is not available. Paste the code into this file")
@@ -451,7 +452,7 @@ function M.name_of(path: any, src: any): string
 	return if n == "" then "shader" else n
 end
 
--- The project path a .pen export writes the source to.
+-- The project path a design file export writes the source to.
 function M.path_of(name: string): string
 	return "shaders/" .. M.name_of(name) .. ".glsl"
 end
@@ -543,14 +544,14 @@ end
 
 -- ── layer values ─────────────────────────────────────────────────────────
 
--- A fill for `key` (url keeps the live id short; the pen stash makes .pen
--- exports write a real Pen shader fill again).
+-- A fill for `key` (url keeps the live id short; the saved stash makes design file
+-- exports write a real the file format shader fill again).
 function M.fill(key: string, opts: any?): any
 	local o = opts or {}
 	local url = "lab:custom/" .. key
 	return {
 		type = "image", url = url, mode = "stretch",
-		pen = { as = url, shader = { type = "shader", url = o.path or "shaders/shader.glsl", uniforms = o.uniforms },
+		[SavedNames.KEY] = { as = url, shader = { type = "shader", url = o.path or "shaders/shader.glsl", uniforms = o.uniforms },
 			labTime = o.time },
 	}
 end
@@ -562,7 +563,7 @@ end
 
 function M.key_of_fill(p: any): string?
 	if type(p) ~= "table" then return nil end
-	local url = if type(p.pen) == "table" and type(p.pen.as) == "string" then p.pen.as else p.url
+	local url = if type(p[SavedNames.KEY]) == "table" and type(p[SavedNames.KEY].as) == "string" then p[SavedNames.KEY].as else p.url
 	if type(url) ~= "string" then return nil end
 	-- (a still variant: "lab:custom/<key>.<picture>", see shader_still)
 	return string.match(url, "^lab:custom/(%x+)$") or string.match(url, "^lab:custom/(%x+)%.[%w_%-]+$")
@@ -605,8 +606,8 @@ M.value_of = value_of
 local function binding(u: any, v: any, images: any): string?
 	local which = if type(v) == "string" and v ~= "" then v else u.default
 	if u.fixed then which = u.default end
-	if which == "pencil:object" then return "@object" end
-	if which == "pencil:background" then return "@background" end
+	if which == (SavedNames.SAMPLER_PREFIX .. "object") then return "@object" end
+	if which == (SavedNames.SAMPLER_PREFIX .. "background") then return "@background" end
 	if type(which) == "string" and images then
 		local src = images[which]
 		local k = type(src) == "string" and string.match(src, "^img:([%w%-_]+)$")
@@ -804,7 +805,7 @@ function M.scene(out: { any })
 			roles.object = nil
 			roles.mask = nil -- (an effect's @sdf follows its rendered content)
 			roles.of = it.id
-			-- (pencil:object in an effect is the rendered subtree)
+			-- (@object in an effect is the rendered subtree)
 			id = string.gsub(id, '"@object"', '"@content"')
 			local inputId = token()
 			local live = "filter/" .. inputId .. "/" .. id
@@ -1071,7 +1072,7 @@ function M.reply(request: any, args: any, reply: any)
 	end
 end
 
--- ── Pen import and export (engine/pen_project.luau) ──────────────────────
+-- ── the file format import and export (engine/design_project.luau) ──────────────────────
 
 -- Wraps the library's shader resolver: an unknown project shader with a
 -- valid source becomes a live custom shader.
@@ -1117,8 +1118,8 @@ function M.sources(doc: any): { [string]: string }
 	local function walk(n: any, depth: number)
 		if type(n) ~= "table" or depth > 200 then return end
 		local key = M.key_of_fill(n)
-		if key and type(n.pen) == "table" and type(n.pen.shader) == "table" and type(n.pen.shader.url) == "string" then
-			out[n.pen.shader.url] = M.get(key)
+		if key and type(n[SavedNames.KEY]) == "table" and type(n[SavedNames.KEY].shader) == "table" and type(n[SavedNames.KEY].shader.url) == "string" then
+			out[n[SavedNames.KEY].shader.url] = M.get(key)
 		elseif n.type == "shader" and type(n.labKey) == "string" and type(n.url) == "string" then
 			out[n.url] = M.get(n.labKey)
 		end
@@ -1130,7 +1131,7 @@ function M.sources(doc: any): { [string]: string }
 	return out
 end
 
--- Pen JSON written for export: drop the Lab's own keys from shader effects.
+-- design file JSON written for export: drop the Lab's own keys from shader effects.
 function M.strip(data: any)
 	local function walk(n: any, depth: number)
 		if type(n) ~= "table" or depth > 200 then return end

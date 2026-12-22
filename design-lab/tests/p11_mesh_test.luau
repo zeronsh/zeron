@@ -7,8 +7,8 @@ local function near(a, b, eps)
 	return math.abs(a - b) <= (eps or 1e-6)
 end
 
--- A Pen file paint: compact points, one with custom handles.
-local pen = {
+-- A design file paint: compact points, one with custom handles.
+local file_fields = {
 	type = "mesh_gradient", columns = 3, rows = 2, opacity = 0.8,
 	colors = { "#ff0000", "#00ff00", "#0000ff", "#ffffff", "$brand", "#000000" },
 	points = {
@@ -16,7 +16,7 @@ local pen = {
 		{ 0, 1 }, { position = { 0.5, 0.9 }, leftHandle = { -0.2, 0.1 }, topHandle = { 0, -0.4 } }, { 1, 1 },
 	},
 }
-local m = assert(M.normalize(pen))
+local m = assert(M.normalize(file_fields))
 assert(m.cols == 3 and m.rows == 2 and #m.points == 6)
 assert(near(m.points[2].r[1], 0.125) and near(m.points[2].b[2], 0.25), "default handles are a quarter cell")
 assert(near(m.points[5].l[1], -0.2) and near(m.points[5].r[1], 0.125) and near(m.points[5].t[2], -0.4))
@@ -24,22 +24,22 @@ assert(m.points[5].color == "$brand")
 
 -- Round trip keeps the file's form: plain points stay arrays, custom
 -- handles only where they differ, enabled/opacity/blend carried.
-local back = M.to_paint(m, pen)
+local back = M.to_paint(m, file_fields)
 assert(back.opacity == 0.8 and back.columns == 3 and back.rows == 2)
 assert(back.points[1][1] == 0 and back.points[1][2] == 0, "default point written as {x, y}")
 assert(back.points[5].position[2] == 0.9 and back.points[5].leftHandle[1] == -0.2 and back.points[5].rightHandle == nil)
 assert(back.colors[5] == "$brand")
 
--- Missing points: positions on the grid. Bad data: dropped as Pen does.
+-- Missing points: positions on the grid. Bad data: dropped as the reference editor does.
 local bare = assert(M.normalize({ type = "mesh_gradient", columns = 2, rows = 2, colors = { "#000", "#111", "#222", "#333" } }))
 assert(bare.points[4].pos[1] == 1 and bare.points[4].pos[2] == 1)
 assert(M.normalize({ type = "mesh_gradient", columns = 2, rows = 2, colors = { "#000" } }) == nil)
 assert(M.normalize({ type = "mesh_gradient", columns = 1, rows = 2, colors = { "#000", "#fff" } }) == nil)
 assert(M.normalize({ type = "mesh_gradient", columns = 2, rows = 2, colors = { "#0", "#1", "#2", "#3" }, points = { { 0, 0 } } }) == nil)
 assert(M.normalize({ type = "gradient" }) == nil)
-print("mesh model and Pen round trip passed")
+print("mesh model and the file format round trip passed")
 
--- Grid size keeps colours in reading order; defaults use Pen's palette.
+-- Grid size keeps colours in reading order; defaults use the format's palette.
 local d = M.default(3, 3)
 assert(d.points[1].color == "#fa8f73" and d.points[5].color == "#fa8f73" and d.points[4].color == "#f2c76b")
 local big = M.resize(d, 4, 2)

@@ -1,3 +1,4 @@
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- luau design-lab/tests/p15_engine_test.luau -a "$(cat design-lab/overlay/engine/ext/p15_shaders.luau)" "$(cat design-lab/overlay/engine/lab_shader.luau)"
 -- Lane 15's service calls and the design_shader agent tool against stub
 -- storage and a stub edit path: content-addressed sources, layer info,
@@ -122,7 +123,7 @@ test("agent tool: apply a fill, then an effect, then values", function()
 	local r = tool.run({ action = "apply", did = "d1", target = "n1", source = GOOD, name = "tint", uniforms = '{"u_amount":0.25}' }, { chat = "c" })
 	assert(r.version == 2 and r.key == KEY and r.path == "shaders/tint.glsl", tostring(r.error))
 	local n = find("n1")
-	assert(#n.fill == 2 and n.fill[2].url == "lab:custom/" .. KEY and n.fill[2].pen.shader.uniforms.u_amount == 0.25)
+	assert(#n.fill == 2 and n.fill[2].url == "lab:custom/" .. KEY and n.fill[2][SavedNames.KEY].shader.uniforms.u_amount == 0.25)
 	assert(commits[1] == "Add shader fill" and changed == 1)
 	local stale = tool.run({ action = "apply", did = "d1", target = "n1", key = KEY, as = "effect", expectedVersion = 1 }, {})
 	assert(stale.error and stale.version == 2, "a stale version is refused")
@@ -141,8 +142,8 @@ test("agent tool: apply a fill, then an effect, then values", function()
 	local before = d.version
 	local u = tool.run({ action = "uniforms", did = "d1", target = "n1", uniforms = { u_c = "#112233" }, time = 4 }, {})
 	assert(u.version == before + 1, tostring(u.error))
-	assert(n.fill[2].pen.shader.uniforms.u_c == "#112233" and n.fill[2].pen.shader.uniforms.u_amount == 0.25)
-	assert(n.fill[2].pen.labTime == 4)
+	assert(n.fill[2][SavedNames.KEY].shader.uniforms.u_c == "#112233" and n.fill[2][SavedNames.KEY].shader.uniforms.u_amount == 0.25)
+	assert(n.fill[2][SavedNames.KEY].labTime == 4)
 	local ue = tool.run({ action = "uniforms", did = "d1", target = "n1", as = "effect", index = 1, uniforms = { u_c = "#445566" } }, {})
 	assert(ue.version == before + 2 and n.effect[1].uniforms.u_c == "#445566")
 	assert(tool.run({ action = "uniforms", did = "d1", target = "n1", index = 9, uniforms = {} }, {}).error)

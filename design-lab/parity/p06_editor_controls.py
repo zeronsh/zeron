@@ -13,11 +13,11 @@ This module only wires what the hub cannot reach:
                 Hide UI: one focus state gates the panels and hides every
                 island; a "Show UI" pill; the keyboard reference indexes every
                 palette action with keys
-  tab/canvas    the sticky note tool (N): a click places pen's 250x219 note,
+  tab/canvas    the sticky note tool (N): a click places the format's 250x219 note,
                 a drag sizes it, typing starts in it
   engine/edit   `note` and `metadata` are known node keys (no warnings)
-  engine/pen    Pen notes import as notes and Lab notes export as Pen notes;
-                metadata edits reach a re-exported Pen placeholder
+  engine/design_file    the file format notes import as notes and Lab notes export as the reference editor notes;
+                metadata edits reach a re-exported the file format placeholder
   service       gallery rows carry created, kind and file name; tree rows
                 say which layers are sticky notes
   engine/library  library copies are marked as such
@@ -33,7 +33,7 @@ import parity_lib
 KIT = [
     # full expressions, a reason when refused
     (("\t\t\t-- (Arithmetic, as pen's fields take it: \"120+8\".)", "\t\tscrub = if o.read_only then nil else function(d: number)"),
-     """\t\t\t-- (Arithmetic, as pen's fields take it: "120+8".)
+     """\t\t\t-- (Arithmetic, as the format's fields take it: "120+8".)
 \t\t\t-- (lane 06) any expression: "(1440 - 2*24) / 3", "*2", "-=8", "50%"
 \t\t\tlocal n, why = require("./p06_calc").eval(t, o.get())
 \t\t\tif n then
@@ -144,7 +144,7 @@ SHELL += [
 
 CANVAS = [
     ("\t\tlocal node = make_node(t, w, h)\n\t\tif t == \"text\" then\n",
-     "\t\t-- (lane 06) the sticky note tool: pen's note, straight into its words\n"
+     "\t\t-- (lane 06) the sticky note tool: the format's note, straight into its words\n"
      "\t\tif t == \"note\" then\n"
      "\t\t\tlocal P06 = require(\"./p06_controls\")\n"
      "\t\t\tlocal nx, ny, nw, nh = P06.note_place(d.moved == true and r ~= nil, x, y, w, h)\n"
@@ -173,7 +173,7 @@ CANVAS += [
     # on_preview: this sits before both, so either applies first)
     ("on_panel_tab: (() -> ())?, ", "on_panel_tab: (() -> ())?, p06_editor: any?, "),
     # Escape with the UI hidden and nothing selected is the editor's (it shows
-    # the UI again): everything above (a pan, the pen, a tool, interactions, a
+    # the UI again): everything above (a pan, the file, a tool, interactions, a
     # comment pin) still comes first, and with a selection Escape still clears
     # it. Returning nothing hands the key to the editor overlay, whose
     # extension hook takes it, so it is handled once.
@@ -206,18 +206,18 @@ EDIT = [
      "ALWAYS.note = true\nALWAYS.metadata = true\n"),
 ]
 
-PEN = [
-    # import: a Pen note is a note in the Lab
+DESIGN_FILE = [
+    # import: a file note is a note in the Lab
     ("\t\tout.fill = if type(n.color) == \"string\" then n.color else \"#FEE484\"\n",
      "\t\tout.fill = if type(n.color) == \"string\" then n.color else \"#FEE484\"\n\t\tout.note = true\n"),
-    # export: a note made in the Lab is a Pen note
+    # export: a note made in the Lab is a file note
     ("\tif type(st.node) == \"table\" then\n\t\treturn self:unplace(vn, st)\n\tend\n",
      "\tif type(st.node) == \"table\" then\n\t\treturn self:unplace(vn, st)\n\tend\n"
      "\tif vn.type == \"frame\" and vn.note == true then\n\t\treturn self:note_out(vn)\n\tend\n"),
     ("-- A wrapper frame back to the reusable node it holds.\n",
-     "-- (lane 06) A sticky note made in the Lab, as Pen's note.\n"
+     "-- (lane 06) A sticky note made in the Lab, as the format's note.\n"
      "function Exp:note_out(vn: any): any\n"
-     "\tlocal out: any = { type = \"note\", id = self:pen_id(vn.id) }\n"
+     "\tlocal out: any = { type = \"note\", id = self:design_file_id(vn.id) }\n"
      "\tfor _, k in { \"name\", \"x\", \"y\", \"width\", \"height\", \"enabled\", \"opacity\", \"rotation\", \"theme\", \"metadata\" } do\n"
      "\t\tif vn[k] ~= nil then\n\t\t\tout[k] = copy(vn[k])\n\t\tend\n\tend\n"
      "\tif vn.absolute == true then\n\t\tout.layoutPosition = \"absolute\"\n\tend\n"
@@ -334,8 +334,8 @@ GALLERY += [
     ('                            if which == "library" then return library(width) end\n',
      '                            if which == "learn" then return require("./tab/p06_learn_view")(ui).hub({ host = "gallery", inner = function() return width:get() end }) end\n'
      '                            if which == "library" then return library(width) end\n'),
-    ('\t\t\t\t\t\t\tbody = "Open a .pen, .zdesign, SVG or HTML artifact (.html or .zip).",\n\t\t\t\t\t\t},\n',
-     '\t\t\t\t\t\t\tbody = "Open a .pen, .zdesign, SVG or HTML artifact (.html or .zip).",\n\t\t\t\t\t\t},\n'
+    ('\t\t\t\t\t\t\tbody = "Open a design file, .zdesign, SVG or HTML artifact (.html or .zip).",\n\t\t\t\t\t\t},\n',
+     '\t\t\t\t\t\t\tbody = "Open a design file, .zdesign, SVG or HTML artifact (.html or .zip).",\n\t\t\t\t\t\t},\n'
      '\t\t\t\t\t\tui.row {\n\t\t\t\t\t\t\tw_full = true,\n\t\t\t\t\t\t\tjustify = "center",\n\t\t\t\t\t\t\tpt = "$space.3",\n'
      '\t\t\t\t\t\t\tButton {\n\t\t\t\t\t\t\t\tid = "dp-gallery-learn",\n\t\t\t\t\t\t\t\ttone = "secondary",\n\t\t\t\t\t\t\t\tsize = "sm",\n'
      '\t\t\t\t\t\t\t\tlabel = "Learn the basics",\n\t\t\t\t\t\t\t\ton_click = function()\n\t\t\t\t\t\t\t\t\tmode:set("learn")\n\t\t\t\t\t\t\t\tend,\n'
@@ -358,7 +358,7 @@ def apply(root, patch):
     patch(root, "tab/shell", SHELL)
     patch(root, "tab/canvas", CANVAS)
     patch(root, "engine/edit", EDIT)
-    patch(root, "engine/pen", PEN)
+    patch(root, "engine/design_file", DESIGN_FILE)
     patch(root, "service", SERVICE)
     patch(root, "engine/library", LIBRARY)
     patch(root, "gallery", GALLERY)

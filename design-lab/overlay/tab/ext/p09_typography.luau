@@ -1,6 +1,6 @@
 --!nonstrict
 -- Lane 09 Typography, window side (reports/CONTRACT-01.md section 3):
--- palette rows and keys for text alignment and styles (Pen's
+-- palette rows and keys for text alignment and styles (the format's
 -- Ctrl+Alt+L / T / R / J; Ctrl+I, Ctrl+U, Ctrl+Shift+X), Custom fonts,
 -- missing fonts, and the Custom fonts dialog's mount point.
 local Panel = require("../type_panel")

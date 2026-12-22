@@ -110,7 +110,7 @@ function M.document(frame: any, opts: any): (string, any)
 			table.insert(body, "</g>")
 			depth -= 1
 		elseif k == "fill" and op.paint.k == "mesh" then
-			-- (SVG has no mesh renderers draw: Pen's own raster of it, lane
+			-- (SVG has no mesh renderers draw: the format's own raster of it, lane
 			-- 11's, inside the shape, under the layer's transform)
 			local p = op.paint
 			mesh_budget = mesh_budget or opts.mesh or List.mesh_budget(opts)

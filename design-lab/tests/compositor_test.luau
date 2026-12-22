@@ -40,7 +40,7 @@ end
 
 -- ── blend math ───────────────────────────────────────────────────────────
 
-test("aliases follow Pen's k8", function()
+test("aliases follow the format's k8", function()
 	eq(C.mode("light"), "lighten")
 	eq(C.mode("linearBurn"), "multiply")
 	eq(C.mode("linearDodge"), "plus")
@@ -49,8 +49,8 @@ test("aliases follow Pen's k8", function()
 	eq(C.mode(nil), nil)
 	eq(#C.MODES, 17, "canonical modes")
 	for _, m in C.MODES do
-		ok(C.LABELS[m] and C.PEN[m], "label and Pen name for " .. m)
-		eq(C.mode(C.PEN[m]), if m == "normal" then nil else m, "round trip " .. m)
+		ok(C.LABELS[m] and C.DESIGN_FILE[m], "label and the file format name for " .. m)
+		eq(C.mode(C.DESIGN_FILE[m]), if m == "normal" then nil else m, "round trip " .. m)
 	end
 end)
 
@@ -136,7 +136,7 @@ test("effect stack: order, disabled, blur sums", function()
 	ok(C.reach({ { k = "shadow", x = 3, y = -5, blur = 10, spread = 2 } }) >= 20, "reach")
 end)
 
-test("CSS mapping: Pen order, inset, filters, blend, mask clip", function()
+test("CSS mapping: the file format order, inset, filters, blend, mask clip", function()
 	local fx = {
 		{ k = "shadow", x = 0, y = 2, blur = 4, spread = 0, color = "#00000040" },
 		{ k = "shadow", x = 0, y = 8, blur = 16, spread = 1, color = "#ff000080" },
@@ -150,7 +150,7 @@ test("CSS mapping: Pen order, inset, filters, blend, mask clip", function()
 	end
 	eq(decl.filter, "blur(3px)", "layer blur sigma")
 	eq(decl["backdrop-filter"], "blur(5px)", "backdrop sigma")
-	eq(decl["mix-blend-mode"], "lighten", "Pen light is lighten")
+	eq(decl["mix-blend-mode"], "lighten", "the file format light is lighten")
 	decl = {}
 	for _, kv in C.css({ box = { x = 0, y = 0, w = 10, h = 10 }, fill = { { k = "solid", color = "#ff0000" }, { k = "solid", color = "#00ff00", blend = "multiply" } } }) do
 		decl[kv[1]] = kv[2]
@@ -368,7 +368,7 @@ for _, mode in C.MODES do
 	if mode ~= "normal" then
 		pixel("blend " .. mode, screen({
 			rect("b", 6, 6, 22, 30, { solid("#cc4422ff") }),
-			oval("s", 16, 12, 26, 26, { solid("#3388ddcc", C.PEN[mode]) }),
+			oval("s", 16, 12, 26, 26, { solid("#3388ddcc", C.DESIGN_FILE[mode]) }),
 		}), 14, 0.4)
 	end
 end

@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("../../engine/saved_names")
 -- Lane 29 editor extension: the workspace's edit lease, who is here, what
 -- changed, snapshots, recovery of unsaved changes and browser handoff.
 -- An inspector section (nothing selected, or whenever editing is not
@@ -46,7 +47,7 @@ function M.status(s: any): (string, string, string?, string?)
 		return "loader", "Checking editing", nil, nil
 	end
 	if l.held then
-		return "pencil", "Editing here", nil, nil
+		return SavedNames.SCRIPT_GLOBAL, "Editing here", nil, nil
 	end
 	if l.holder then
 		local who = l.holder.name or "Someone"
@@ -239,7 +240,7 @@ function M.inspector(ctx: any, ids: { string }): any
 				table.insert(row, chip(ctx, "plus", `{#others - 6}`))
 				break
 			end
-			table.insert(row, chip(ctx, if p.editing then "pencil" else (KIND_ICON[p.kind] or "eye"), p.name or "Someone", p.editing))
+			table.insert(row, chip(ctx, if p.editing then SavedNames.SCRIPT_GLOBAL else (KIND_ICON[p.kind] or "eye"), p.name or "Someone", p.editing))
 		end
 		table.insert(body, ui.row(row))
 	end

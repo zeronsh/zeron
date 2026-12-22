@@ -1,5 +1,6 @@
 --!nonstrict
--- Files (lane 03, reports/03-contract.md): a design linked to a .pen on disk.
+local SavedNames = require("./saved_names")
+-- Files (lane 03, reports/03-contract.md): a design linked to a design file on disk.
 -- The window owns every path and every read or write (the service never opens a
 -- file). The service keeps what the window needs to decide: the link and the
 -- fingerprint of the bytes last synced, recent files, recovery snapshots taken
@@ -44,10 +45,10 @@ local function type_fonts(): (boolean, any)
 	return true, TF
 end
 
--- The font styles a `fonts` list names, in either shape. Pen 2.0.2 writes one flat entry per face
+-- The font styles a `fonts` list names, in either shape. version 2.0.2 writes one flat entry per face
 -- ({ name, url, style?, weight = n | { lo, hi }?, axes? }); the Lab keeps, and earlier Lab builds
 -- wrote, entries grouped by family ({ name, styles = { { url, weight, italic, axes, bundle? } } }).
--- As lane 09's from_pen_fonts reads them: an entry needs a name, a string `url` makes it a flat
+-- As lane 09's from_design_file_fonts reads them: an entry needs a name, a string `url` makes it a flat
 -- face (any `styles` beside it is ignored), else its `styles` are the faces. Each result is the
 -- table holding the face's url (the entry itself when flat), so a rewrite changes it in place.
 -- Every slot is visited as lane 09 visits it (holes left by a JSON null do not end the list; only
@@ -334,7 +335,7 @@ function M.install(env)
 		held(did) -- a deleted design's link is a stale handle
 		local l = M.link(did)
 		if not l then
-			error("nothing: link this design to a .pen file first", 0)
+			error("nothing: link this design to a design file file first", 0)
 		end
 		l.autosave = args.on == true
 		set_link(did, l)
@@ -346,26 +347,26 @@ function M.install(env)
 	serve("file_prepare", function(args)
 		local did = str(args.did, "needs a did", 64)
 		local d = held(did)
-		local format = if args.assets == true then "pen-project" else "pen"
-		-- (lane 26) engine/pen_check: quick() skips only the visual comparison (autosave cadence);
+		local format = if args.assets == true then (SavedNames.KEY .. "-project") else SavedNames.KEY
+		-- (lane 26) engine/design_file_check: quick() skips only the visual comparison (autosave cadence);
 		-- allows(check) is its own overwrite rule, applied on top of ours
-		local okc, PenCheck = pcall(function() return require("./pen_check") end)
-		if not (okc and type(PenCheck) == "table") then
-			PenCheck = nil
+		local okc, DesignFileCheck = pcall(function() return require("./design_file_check") end)
+		if not (okc and type(DesignFileCheck) == "table") then
+			DesignFileCheck = nil
 		end
 		local result
-		if args.reason == "autosave" and PenCheck and type(PenCheck.quick) == "function" then
-			result = PenCheck.quick(function() return D.Library.export(d, format) end)
+		if args.reason == "autosave" and DesignFileCheck and type(DesignFileCheck.quick) == "function" then
+			result = DesignFileCheck.quick(function() return D.Library.export(d, format) end)
 		else
 			result = D.Library.export(d, format)
 		end
 		if type(result) ~= "table" or type(result.text) ~= "string" then
-			error("bad_params: this design cannot be written as a .pen", 0)
+			error("bad_params: this design cannot be written as a design file", 0)
 		end
 		-- (lane 26) dependency and loss check carried by the export; none at all counts as blocking
 		local check = Rules.check_gate(result.check)
-		if not check and PenCheck and type(PenCheck.allows) == "function" then
-			local oka, allowed = pcall(PenCheck.allows, result.check)
+		if not check and DesignFileCheck and type(DesignFileCheck.allows) == "function" then
+			local oka, allowed = pcall(DesignFileCheck.allows, result.check)
 			if not (oka and allowed == true) then
 				check = { blocking = 1, issues = { "Export check refused this write" }, losses = {}, key = "refused" }
 			end
@@ -444,7 +445,7 @@ function M.install(env)
 				if type(a.name) ~= "string" then
 					return false -- (no file name: the plan refuses it)
 				end
-				-- (lane 26) as pen_check's M.env: anything under fonts/ is a font file, whatever its
+				-- (lane 26) as design_file_check's M.env: anything under fonts/ is a font file, whatever its
 				-- suffix, also a stale record without a font key
 				if string.match(a.name, "^fonts/") then
 					return true
@@ -556,7 +557,7 @@ function M.install(env)
 						end
 					end
 					if okj and type(data) == "table" and type(data.fonts) == "table" then
-						-- (Pen 2.0.2's flat entries or the grouped ones, whichever lane 09 wrote; the
+						-- (version 2.0.2's flat entries or the grouped ones, whichever lane 09 wrote; the
 						-- document's opt-out list moves with its faces, so an opted-out face sharing a
 						-- rewritten file still matches it when the copy is opened again). Either list
 						-- too long to read in full: nothing is rewritten, since faces or opt-outs past
@@ -695,9 +696,9 @@ function M.install(env)
 		end
 		local okd, disk = pcall(z.json.decode, (string.gsub(args.text, "^\239\187\191", "")))
 		if not okd or type(disk) ~= "table" then
-			return { same = false, unreadable = true, summary = "The file on disk is not a readable .pen" }
+			return { same = false, unreadable = true, summary = "The file on disk is not a readable design file" }
 		end
-		local here = D.Library.export(d, "pen")
+		local here = D.Library.export(d, SavedNames.KEY)
 		local okh, mine = pcall(z.json.decode, here.text)
 		local res = Rules.compare(disk, if okh then mine else {})
 		res.disk_bytes = #args.text
@@ -713,13 +714,13 @@ function M.install(env)
 			error("bad_params: needs the file's text", 0)
 		end
 		M.snapshot(did, "before reload", "local")
-		local made = D.Library.import({ format = "pen", text = args.text, name = d.name, assets = args.assets, penOnly = true })
+		local made = D.Library.import({ format = SavedNames.KEY, text = args.text, name = d.name, assets = args.assets, designFileOnly = true })
 		if type(made) ~= "table" or not made.did then
-			error("bad_params: the file on disk is not a readable .pen", 0)
+			error("bad_params: the file on disk is not a readable design file", 0)
 		end
 		local tmp = made.did
 		-- (lane 26) motion beside the design moves from exactly this temporary design
-		local mo_ok, Motion = pcall(function() return require("./pen_check") end)
+		local mo_ok, Motion = pcall(function() return require("./design_file_check") end)
 		local motion_plan = nil
 		local ok, err = pcall(function()
 			local t = D.Designs.get(tmp)
@@ -728,11 +729,11 @@ function M.install(env)
 					D.Images.link(did, url, string.sub(key, 5))
 				end
 			end
-			-- the converted Pen metadata (original bytes and companion sources) moves too
+			-- the converted the file format metadata (original bytes and companion sources) moves too
 			local sql = D.Designs.sql
-			sql.exec("CREATE TABLE IF NOT EXISTS pen_projects (did TEXT PRIMARY KEY, original TEXT, sources TEXT)")
-			sql.exec("DELETE FROM pen_projects WHERE did = ?", { did })
-			sql.exec("UPDATE pen_projects SET did = ? WHERE did = ?", { did, tmp })
+			sql.exec(("CREATE TABLE IF NOT EXISTS " .. SavedNames.PROJECTS_TABLE .. " (did TEXT PRIMARY KEY, original TEXT, sources TEXT)"))
+			sql.exec(("DELETE FROM " .. SavedNames.PROJECTS_TABLE .. " WHERE did = ?"), { did })
+			sql.exec(("UPDATE " .. SavedNames.PROJECTS_TABLE .. " SET did = ? WHERE did = ?"), { did, tmp })
 			if mo_ok and type(Motion) == "table" and type(Motion.motion_reload) == "function" then
 				motion_plan = Motion.motion_reload(z, tmp, d) -- planned while d still has its own layers
 			end
@@ -744,10 +745,10 @@ function M.install(env)
 			end
 			-- (lane 26) the file as reloaded is what later loss reports compare with, and its
 			-- check is made again: same urls with new companion bytes must not reuse a cached export
-			local ck_ok, Check = pcall(function() return require("./pen_check") end)
+			local ck_ok, Check = pcall(function() return require("./design_file_check") end)
 			if ck_ok and type(Check) == "table" and type(Check.remember) == "function" then
 				pcall(Check.remember, z, did, args.text)
-				pcall(sql.exec, "DELETE FROM pen_checks WHERE did = ?", { tmp })
+				pcall(sql.exec, ("DELETE FROM " .. SavedNames.CHECKS_TABLE .. " WHERE did = ?"), { tmp })
 			end
 		end)
 		pcall(D.Designs.delete, tmp)
@@ -797,7 +798,7 @@ function M.install(env)
 	end)
 
 	-- (003) A copy of a whole design: its document, its linked pictures and
-	-- fonts and its Pen metadata, as a new local design. The copy is linked to
+	-- fonts and its the file format metadata, as a new local design. The copy is linked to
 	-- no file and never joins recent files; the original is untouched.
 	serve("duplicate", function(args)
 		local did = str(args.did, "needs a did", 64)
@@ -811,10 +812,10 @@ function M.install(env)
 				end
 			end
 			local sql = D.Designs.sql
-			sql.exec("CREATE TABLE IF NOT EXISTS pen_projects (did TEXT PRIMARY KEY, original TEXT, sources TEXT)")
-			local row = sql.query("SELECT original, sources FROM pen_projects WHERE did = ?", { did })[1]
+			sql.exec(("CREATE TABLE IF NOT EXISTS " .. SavedNames.PROJECTS_TABLE .. " (did TEXT PRIMARY KEY, original TEXT, sources TEXT)"))
+			local row = sql.query(("SELECT original, sources FROM " .. SavedNames.PROJECTS_TABLE .. " WHERE did = ?"), { did })[1]
 			if row then
-				sql.exec("INSERT OR REPLACE INTO pen_projects (did, original, sources) VALUES (?, ?, ?)", { nd.did, row.original, row.sources })
+				sql.exec(("INSERT OR REPLACE INTO " .. SavedNames.PROJECTS_TABLE .. " (did, original, sources) VALUES (?, ?, ?)"), { nd.did, row.original, row.sources })
 			end
 			local tf_ok, TF = type_fonts()
 			if tf_ok and type(TF) == "table" and type(TF.move_links) == "function" then

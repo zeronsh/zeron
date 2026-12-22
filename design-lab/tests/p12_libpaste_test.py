@@ -33,7 +33,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
 REPO = LAB.parent
-SRC = Path(os.environ.get("DESIGN_LAB_SRC", Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"))
+SRC = Path(os.environ.get("DESIGN_LAB_SRC", (Path(__file__).resolve().parents[1] / "build/design-lab")))
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 OWN = {
     "08": ["engine/icon_catalog_p08.luau", "engine/icon_sets_p08.luau", "tab/canvas_p08.luau", "tab/ext/p08_shapes.luau",

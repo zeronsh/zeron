@@ -1,7 +1,7 @@
 --!nocheck
 -- Lane 21 service calls end to end inside a private harness (see run.sh):
 -- the assembled plugin's engine with engine/designs.luau and engine/images.luau
--- swapped for in-memory fakes, everything else real (Edit, Ops, Pen, SVG,
+-- swapped for in-memory fakes, everything else real (Edit, Ops, the file format, SVG,
 -- Resolve/Layout and, when present, lane 02's doc_pages).
 --   cd HARNESS && luau service_test.luau
 local Ext = require("./engine/ext/p21_figma")
@@ -36,7 +36,7 @@ local BADIMG = require("./fx/badimg_fig")
 local BOMBS = require("./fx/bombs")
 local Ops = require("./engine/ops")
 local Edit = require("./engine/edit")
-local Pen = require("./engine/pen")
+local DesignFile = require("./engine/design_file")
 
 local passed, failed = 0, 0
 local function check(name, ok, msg)
@@ -160,13 +160,13 @@ local function drawn(doc, id)
 	walk2(r:roots(doc))
 	return hit
 end
--- save as .pen and open again
+-- save as design file and open again
 local function reopen(doc)
-	local pen, w1 = Pen.toPen(doc, {})
-	assert(pen, "toPen: " .. tostring(w1 and w1[1]))
-	local back, w2 = Pen.fromPen(pen, {})
-	assert(back, "fromPen: " .. tostring(w2 and w2[1]))
-	return back, pen
+	local file_fields, w1 = DesignFile.toDesignFile(doc, {})
+	assert(file_fields, "toDesignFile: " .. tostring(w1 and w1[1]))
+	local back, w2 = DesignFile.fromDesignFile(file_fields, {})
+	assert(back, "fromDesignFile: " .. tostring(w2 and w2[1]))
+	return back, file_fields
 end
 
 -- a design as text, keys sorted, to tell "unchanged"
@@ -623,7 +623,7 @@ if lib then
 	if okBack then
 		axesOk(back, "(reopened)")
 	end
-	fx("lane 09 present or axes kept by Pen alone", okLane09 or (named(lib.doc, "Axis text").fontVariations ~= nil))
+	fx("lane 09 present or axes kept by the file format alone", okLane09 or (named(lib.doc, "Axis text").fontVariations ~= nil))
 
 	-- repeat import of the instances' page: they link to the components already there
 	local before = dump(chip)

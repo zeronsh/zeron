@@ -1,5 +1,5 @@
 --!nonstrict
--- The live browser pages of this plugin window (Pen parity 122), and the gate
+-- The live browser pages of this plugin window (parity 122), and the gate
 -- everything else talks to a page through. Lane 20's DOM bridge reads
 -- `current().web` and listens with `on_message`; see reports/browser.md.
 --

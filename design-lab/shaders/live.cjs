@@ -1,7 +1,7 @@
 'use strict';
 // Persistent headless WebGL renderer for live (continuously animated) shader previews.
 //
-// One headless Chromium page keeps the local Pen gallery open (lib/browser.cjs: every request
+// One headless Chromium page keeps the local the file format gallery open (lib/browser.cjs: every request
 // other than the gallery file is refused). Each frame() is a fresh WebGL draw at the requested
 // time, read back through a small 2D canvas and returned as base64 JPEG (PNG when the frame has
 // transparency, e.g. text masks). The shader is compiled only when the shader, preset, uniforms,
@@ -24,7 +24,7 @@
 const os = require('os');
 const path = require('path');
 
-const DEFAULT_GALLERY = path.join(os.homedir(), 'Downloads', 'Pen Shader Gallery.html');
+const DEFAULT_GALLERY = path.join(os.homedir(), 'Documents', 'dev', 'design-assets', 'shader-gallery.html');
 const LIMITS = {
   width: [16, 960], height: [16, 540], time: 86400, text: 64,
   uniformsJson: 4096, uniformKeys: 48, preset: 256, ticket: 128, queue: 16,
@@ -248,12 +248,12 @@ function withTimeout(promise, ms, what) {
 
 /**
  * createLive(options?) -> { frame(job), close() }
- * options: gallery (default $PEN_SHADER_GALLERY or ~/Downloads/Pen Shader Gallery.html),
+ * options: gallery (default $DESIGN_LAB_GALLERY or ~/Documents/dev/design-assets/shader-gallery.html),
  *   gpu ('auto' | 'gl' | 'swiftshader'), chromium, idleMs (15000), frameTimeoutMs (8000),
  *   setupTimeoutMs (30000), launchTimeoutMs (120000), log (message => void).
  */
 function createLive(options = {}) {
-  const gallery = path.resolve(options.gallery || process.env.PEN_SHADER_GALLERY || DEFAULT_GALLERY);
+  const gallery = path.resolve(options.gallery || process.env.DESIGN_LAB_GALLERY || DEFAULT_GALLERY);
   const idleMs = options.idleMs ?? 15000;
   const frameTimeoutMs = options.frameTimeoutMs ?? 8000;
   const setupTimeoutMs = options.setupTimeoutMs ?? 30000;
@@ -290,6 +290,9 @@ function createLive(options = {}) {
     if (session) await dispose();
     if (!opening) {
       opening = (async () => {
+        if (!options.openGallery && !require('node:fs').existsSync(gallery)) {
+          throw new LiveError(`No shader gallery at ${gallery}. Set DESIGN_LAB_GALLERY to use gallery shaders.`);
+        }
         stats.launches++;
         const g = await withTimeout(open({ gallery, gpu: options.gpu || 'auto', chromium: options.chromium, log }), launchTimeoutMs, 'renderer launch');
         const s = { g, key: null, dead: false, inputs:new Map() };

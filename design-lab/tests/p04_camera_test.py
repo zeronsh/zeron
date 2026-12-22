@@ -22,7 +22,7 @@ from build import patch  # noqa: E402
 
 SRC = Path(os.environ.get("DESIGN_LAB_SRC", HERE / "build/design-lab"))
 if not (SRC / "tab/canvas.luau").is_file():
-    SRC = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+    SRC = (Path(__file__).resolve().parents[1] / "build/design-lab")
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 
 
@@ -110,7 +110,7 @@ class P04Camera(unittest.TestCase):
         self.assertEqual(self.canvas.count("CamMath.resized("), 1)
         self.assertNotIn("set_view(v.x + (s.w - now.w)/2, v.y + (s.h - now.h)/2, v.zoom)", self.canvas)
         self.assertNotIn("if view:peek() or s.w <= 0 or #list == 0 then", self.canvas)
-        # Shift+1 / Zoom to fit keeps the whole board, as Pen's.
+        # Shift+1 / Zoom to fit keeps the whole board, as the format's.
         self.assertRegex(self.canvas, r"local function fit\(\)\n\s+fit_rect\(extent\(\), 1, true\)\n")
 
     def test_shift_minus_is_the_canvas(self):

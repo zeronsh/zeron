@@ -1,10 +1,10 @@
 --!nonstrict
--- Stroke settings in the Properties panel's Stroke section (Pen's stroke
+-- Stroke settings in the Properties panel's Stroke section (the format's stroke
 -- options): a width per side, join, cap, dash and gap, and a custom dash
 -- array. Opened from the section's settings button; it stays open across
 -- edits and selections. Every change is one edit (one undo step) on the
 -- layer's stored `stroke` (`thickness`, `join`, `cap`, `dashPattern`),
--- which the Pen converter writes as `strokeWidth`, `strokeLinejoin`,
+-- which the file format converter writes as `strokeWidth`, `strokeLinejoin`,
 -- `strokeLinecap` and `strokeDash`.
 
 local ui = require("./pointer").ui

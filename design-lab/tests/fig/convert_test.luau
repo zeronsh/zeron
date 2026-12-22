@@ -1,13 +1,13 @@
 --!nocheck
 -- luau tests/fig/convert_test.luau -a OVERLAY_ENGINE PLUGIN_ENGINE FIXTURES
 -- The generated Figma files through the real pipeline: archive → schema →
--- message → scene → Pen 2.26 → Design Lab's own Pen converter (fromPen).
+-- message → scene → version 2.26 → Design Lab's own the file format converter (fromDesignFile).
 local engine, plugin, fx = ...
 local Codec = require(engine .. "/fig_codec")
 local Kiwi = require(engine .. "/fig_kiwi")
 local Convert = require(engine .. "/fig_convert")
 local Clip = require(engine .. "/fig_clip")
-local Pen = require(plugin .. "/pen")
+local DesignFile = require(plugin .. "/zdesign")
 
 local passed, failed = 0, 0
 local function check(name, ok, msg)
@@ -136,7 +136,7 @@ do
 			table.insert(all, c)
 		end
 	end
-	local vu = Pen.fromPen({ version = ldoc.version, variables = ldoc.variables, children = all }, {})
+	local vu = DesignFile.fromDesignFile({ version = ldoc.version, variables = ldoc.variables, children = all }, {})
 	local vref
 	local function find(n)
 		if n.name == "Buy button" then
@@ -214,7 +214,7 @@ check("rich text notes", (function()
 	end
 	return codes["rich-text-lines"] == 3 and codes["rich-text-row"] == 1 and codes["rich-text"] == 1
 end)())
--- through Design Lab's Pen import: lines, rows and runs survive
+-- through Design Lab's the file format import: lines, rows and runs survive
 do
 	local comps
 	for _, pg in doc.children do
@@ -222,7 +222,7 @@ do
 			comps = pg
 		end
 	end
-	local vu = Pen.fromPen({ version = doc.version, variables = doc.variables, children = comps.children }, {})
+	local vu = DesignFile.fromDesignFile({ version = doc.version, variables = doc.variables, children = comps.children }, {})
 	local function vnamed(list, name)
 		for _, n in list or {} do
 			if n.name == name then
@@ -277,8 +277,8 @@ check("report images", #report.images == 1 and report.images[1].missing == false
 check("report fonts", report.fonts[1] == "Inter")
 
 -- ── the document converts into Design Lab ──
-local design, warnings = Pen.fromPen(doc, {})
-check("fromPen", design and type(design.children) == "table" and #design.children >= 10, warnings and warnings[1])
+local design, warnings = DesignFile.fromDesignFile(doc, {})
+check("fromDesignFile", design and type(design.children) == "table" and #design.children >= 10, warnings and warnings[1])
 local ids = {}
 local function walk(n)
 	if ids[n.id] then
@@ -293,8 +293,8 @@ for _, n in design.children do
 	walk(n)
 end
 check("vu keeps hero", ids["f1_2"] and ids["f2_10"])
-local back = Pen.toPen(design)
-check("toPen", back ~= nil)
+local back = DesignFile.toDesignFile(design)
+check("toDesignFile", back ~= nil)
 
 -- ── older export: DEFLATE data chunk, no ZIP, image missing ──
 local octx = load("old_fig")

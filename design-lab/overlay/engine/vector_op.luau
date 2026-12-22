@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("./saved_names")
 -- (design-lab vector pen, lane 07) The `vector` hand edit (engine/ops.luau
 -- runs it as RUN.vector): writes a path's points, winding and viewBox in one
 -- undo step, turning a rectangle, ellipse, polygon or icon into a path in place
@@ -9,7 +10,7 @@
 --   vector_path.from_icon gives it: { kind, thickness?, cap?, join? }) }
 -- `dx`, `dy` move the layer (parent units) so a refitted box keeps the
 -- points where they were. `auto` true: the viewBox follows the geometry
--- (Pen exports it without one); false: it stays as given (`pen.vbFixed`).
+-- (the reference editor exports it without one); false: it stays as given (`[KEY].vbFixed`).
 
 local U = require("./util")
 local V = require("../tab/vector_path")
@@ -89,7 +90,7 @@ return function(draft: any, op: any, _made: any)
 	end
 	-- An icon in place: its colour paints the path as the icon was painted
 	-- (stroked icons: a centred stroke of the icon's width), its icon keys
-	-- and Pen's icon form go.
+	-- and the format's icon form go.
 	if node.type == "icon" then
 		local st = op.icon
 		if type(st) ~= "table" or (st.kind ~= "stroke" and st.kind ~= "fill") then
@@ -112,18 +113,18 @@ return function(draft: any, op: any, _made: any)
 		for _, k in { "icon", "weight", "library", "iconFontFamily", "iconFontName" } do
 			node[k] = nil
 		end
-		local pen = node.pen
-		if type(pen) == "table" then
-			if pen.type == "icon_font" then
-				pen.type = nil
+		local file_fields = node[SavedNames.KEY]
+		if type(file_fields) == "table" then
+			if file_fields.type == "icon_font" then
+				file_fields.type = nil
 			end
-			if type(pen.keep) == "table" then
-				pen.keep.icon = nil
-				if next(pen.keep) == nil then
-					pen.keep = nil
+			if type(file_fields.keep) == "table" then
+				file_fields.keep.icon = nil
+				if next(file_fields.keep) == nil then
+					file_fields.keep = nil
 				end
 			end
-			node.pen = if next(pen) ~= nil then pen else nil
+			node[SavedNames.KEY] = if next(file_fields) ~= nil then file_fields else nil
 		end
 	end
 	-- A shape in place: the same node, now a path (Update can't change a
@@ -139,10 +140,10 @@ return function(draft: any, op: any, _made: any)
 		end
 	end
 	draft:update(id, props)
-	-- A Pen line (imported as a path, engine/pen.luau stashes type "line")
-	-- whose points changed is a path from now on: Pen's line has no points
+	-- A file line (imported as a path, engine/design_file.luau stashes type "line")
+	-- whose points changed is a path from now on: the format's line has no points
 	-- of its own, so exporting it as a line would drop the edit.
-	local pst = node.pen
+	local pst = node[SavedNames.KEY]
 	if props.geometry ~= nil and type(pst) == "table" and pst.type == "line" then
 		local kept = type(pst.keep) == "table" and pst.keep.geometry
 		if not (type(kept) == "table" and kept.w == node.geometry) then
@@ -153,13 +154,13 @@ return function(draft: any, op: any, _made: any)
 					pst.keep = nil
 				end
 			end
-			node.pen = if next(pst) ~= nil then pst else nil
+			node[SavedNames.KEY] = if next(pst) ~= nil then pst else nil
 		end
 	end
-	-- Pen's form of the viewBox, kept beside the node (engine/pen.luau
+	-- the format's form of the viewBox, kept beside the node (engine/design_file.luau
 	-- writes "no viewBox" back while it still equals `keep.viewBox.w`).
 	if op.auto ~= nil then
-		local st = if type(node.pen) == "table" then node.pen else {}
+		local st = if type(node[SavedNames.KEY]) == "table" then node[SavedNames.KEY] else {}
 		local vb = node.viewBox
 		if op.auto == true then
 			st.vbFixed = nil
@@ -176,6 +177,6 @@ return function(draft: any, op: any, _made: any)
 				end
 			end
 		end
-		node.pen = if next(st) ~= nil then st else nil
+		node[SavedNames.KEY] = if next(st) ~= nil then st else nil
 	end
 end

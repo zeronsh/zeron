@@ -1,8 +1,9 @@
 --!nonstrict
--- Linked libraries and token management (lane 14, Pen parity 092-099) over
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
+-- Linked libraries and token management (lane 14, parity 092-099) over
 -- the patched engine: publish snapshots, link, conflicts, update, diff,
 -- rollback, kept removed components, remove, detach, local substitute,
--- relink, missing Pen imports, paste with dependencies and conflicts, token
+-- relink, missing the reference editor imports, paste with dependencies and conflicts, token
 -- usage, cycles, moves, deletes, aliases in Resolve, ops through Ops.run.
 -- Runs inside an assembled plugin with lane 14 applied (p14_apply_test.py
 -- copies it to <plugin>/p14_tests/ and runs `luau`).
@@ -419,20 +420,20 @@ test("missing libraries are marked and recoverable", function()
 	eq(doc.libraries.Lab1.missing, nil, "found again")
 end)
 
-test("Pen imports become missing libraries and export back", function()
+test("the reference editor imports become missing libraries and export back", function()
 	local doc = consumer_doc()
-	local added = Linked.from_pen_imports(doc, { ui = "../shared/ui.lib.pen", ["bad:alias"] = "x.pen" })
+	local added = Linked.from_design_file_imports(doc, { ui = ("../shared/ui.lib" .. SavedNames.EXT), ["bad:alias"] = ("x" .. SavedNames.EXT) })
 	eq(#added, 1, "valid alias only")
-	local e = doc.libraries["pen-ui"]
+	local e = doc.libraries[(SavedNames.KEY .. "-ui")]
 	eq(e.prefix, "ui", "alias is the prefix")
 	eq(e.name, "ui", "name from file")
 	eq(e.missing, true, "missing")
-	eq(Linked.pen_imports(doc).ui, "../shared/ui.lib.pen", "export")
+	eq(Linked.design_file_imports(doc).ui, ("../shared/ui.lib" .. SavedNames.EXT), "export")
 	-- located: alias:id refs resolve
 	add_instance(doc, "i1", "ui:btn")
-	Linked.unlink(doc, "pen-ui")
+	Linked.unlink(doc, (SavedNames.KEY .. "-ui"))
 	doc.tokens.brand = nil
-	Linked.link(doc, SNAP1, { prefix = "ui", src = "pen", uri = "../shared/ui.lib.pen" })
+	Linked.link(doc, SNAP1, { prefix = "ui", src = SavedNames.KEY, uri = ("../shared/ui.lib" .. SavedNames.EXT) })
 	eq(drawn(doc, "i1").fill, "#3366ffff", "alias ref resolves")
 end)
 
@@ -720,8 +721,8 @@ test("library file rules: stat, classify, revision, plan", function()
 	eq(Files.plan({ rev = 2 }, 3, 1), "review", "review")
 	eq(Files.plan({ rev = 2 }, 3, 0), "apply", "apply")
 	eq(Files.title_of("/a/b/Kit r2.zlib.json"), "Kit r2", "title")
-	eq(Files.is_library_file("x.lib.pen"), true, "lib.pen")
-	eq(Files.is_library_file("x.pen"), false, "pen")
+	eq(Files.is_library_file(("x.lib" .. SavedNames.EXT)), true, ("lib" .. SavedNames.EXT))
+	eq(Files.is_library_file(("x" .. SavedNames.EXT)), false, SavedNames.KEY)
 end)
 
 test("a file's hashes come from its content", function()

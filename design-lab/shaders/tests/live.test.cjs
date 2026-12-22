@@ -11,7 +11,7 @@ const { DEFAULT_GALLERY } = require('../lib/args.cjs');
 const driver = require('../lib/page-driver.cjs');
 const png = require('../lib/png.cjs');
 
-const gallery = process.env.PEN_SHADER_GALLERY || DEFAULT_GALLERY;
+const gallery = process.env.DESIGN_LAB_GALLERY || DEFAULT_GALLERY;
 const browserSkip = !fs.existsSync(gallery) ? 'gallery not found: ' + gallery : process.env.SHADER_SKIP_BROWSER ? 'SHADER_SKIP_BROWSER set' : false;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sha = (b64) => crypto.createHash('sha256').update(b64).digest('hex');

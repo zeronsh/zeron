@@ -1,5 +1,5 @@
 'use strict';
-// Project GLSL (Pen shader fills and effects) compiled and drawn in isolation.
+// Project GLSL (the file format shader fills and effects) compiled and drawn in isolation.
 //
 // The plugin never compiles untrusted GLSL. This module runs it in its own
 // headless Chromium page: offline, every request refused, no file access,
@@ -47,7 +47,7 @@ const bad = (m, d) => { throw new CustomError(m, d); };
 
 // ── source preparation (pure, tested without a browser) ─────────────────
 
-// Pen's dialect: WebGL 1.0 fragment shaders (#version 100) plus
+// the format's dialect: WebGL 1.0 fragment shaders (#version 100) plus
 // textureSize(sampler, lod), and gl_FragCoord in the layer's own points.
 // Returns {code, offset, sizes}; `offset` lines precede the person's line 1.
 function prepare(src) {
@@ -363,7 +363,7 @@ async function pageFrame(job) {
     return createImageBitmap(new Blob([bytes]), { resizeWidth: w, resizeHeight: h, resizeQuality: s < 1 ? 'high' : 'pixelated' });
   }
   // ImageBitmap uploads ignore UNPACK_FLIP_Y: flip (and premultiply) at
-  // decode instead, so texture2D(t, gl_FragCoord.xy / res) is upright, as in Pen.
+  // decode instead, so texture2D(t, gl_FragCoord.xy / res) is upright, as in the file format.
   async function upload(src, wrap, mip) {
     const flipped = await createImageBitmap(src, { imageOrientation: 'flipY', premultiplyAlpha: 'premultiply' });
     const t = gl.createTexture();

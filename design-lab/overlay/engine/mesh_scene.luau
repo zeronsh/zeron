@@ -1,7 +1,8 @@
 --!strict
+local SavedNames = require("./saved_names")
 -- Lane 11: a mesh gradient fill as the scene carries it (engine/scene.luau
 -- calls this for `mesh_gradient` paints, and for documents imported before
--- meshes were drawn, whose Pen mesh is kept beside a linear stand-in).
+-- meshes were drawn, whose the file format mesh is kept beside a linear stand-in).
 --
 --   { k = "mesh", mesh = <normalized>, colors = { RGBA }, mkey = "mesh:<hash>",
 --     stops, stand = <a linear paint for renderers without meshes>, op, blend }
@@ -30,12 +31,12 @@ local function same(a: any, b: any): boolean
 end
 
 -- A gradient written by an older import that still carries its untouched
--- Pen mesh (engine/pen.luau's stash): its mesh, else nil.
+-- the file format mesh (engine/design_file.luau's stash): its mesh, else nil.
 function M.stashed(v: any): any?
 	if type(v) ~= "table" or v.type ~= "gradient" then
 		return nil
 	end
-	local s = v.pen
+	local s = v[SavedNames.KEY]
 	if type(s) ~= "table" or type(s.mesh) ~= "table" or not same(v.colors, s.as) then
 		return nil
 	end

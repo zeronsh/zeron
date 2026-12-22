@@ -1,5 +1,5 @@
 --!strict
--- Editor extension points for the Pen parity lanes (contract: reports/CONTRACT-01.md).
+-- Editor extension points for the parity lanes (contract: reports/CONTRACT-01.md).
 --
 -- A lane ships tab/ext/pNN_<name>.luau (design-lab/overlay/tab/ext/) that
 -- returns a table with any of:

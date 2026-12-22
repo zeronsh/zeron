@@ -2,13 +2,13 @@
 -- engine/type_fonts.luau against a fake service host (an in-memory store for
 -- the SQL it runs): importing, the document's fonts and their states,
 -- renaming families (renamed bytes), missing fonts and per-layer usage,
--- replacing a font, bundling for Pen projects and HTML, Pen's doc.fonts.
+-- replacing a font, bundling for design projects and HTML, the format's doc.fonts.
 -- p09_typography_test.py runs it beside an assembled copy.
 local Sfnt = require("../engine/type_sfnt")
 local Text = require("../engine/text")
 local TF = require("../engine/type_fonts")
-local Shape = require("./type_pen_shape")
-local BUILT_FLAT = TF.PEN_FLAT == true -- the built writer; .pen checks run it as built, then the other one
+local Shape = require("./type_file_shape")
+local BUILT_FLAT = TF.FLAT_FONTS == true -- the built writer; design file checks run it as built, then the other one
 local F = require("./type_fixtures")
 
 local failures = 0
@@ -101,7 +101,7 @@ local d = { did = "d1", version = 0, doc = { children = {}, tokens = {} } }
 local fontsl, w = TF.normalise("d1", {
 	{ name = "  Brand  ", styles = { e1.style, e1.style, { url = "" } } },
 	{ name = "", styles = { e1.style } },
-	{ name = "Pen Brand", styles = { { url = "fonts/PenBrand-Bold.ttf", weight = 700, italic = false, axes = { { tag = "wght", start = 100, ["end"] = 900 }, { tag = "bad" } } } } },
+	{ name = "the file format Brand", styles = { { url = "fonts/LabBrand-Bold.ttf", weight = 700, italic = false, axes = { { tag = "wght", start = 100, ["end"] = 900 }, { tag = "bad" } } } } },
 	{ name = "Empty", styles = {} },
 })
 check(fontsl and #fontsl == 2, "two families kept: " .. tostring(fontsl and #fontsl))
@@ -121,8 +121,8 @@ check(none == nil, "no fonts: nil (doc.fonts removed)")
 d.doc.fonts = fontsl
 local docf = TF.document(d)
 check(docf[1].styles[1].status == "ready", "a stored style is ready")
-check(docf[2].styles[1].status == "missing", "a Pen file not here is missing")
-TF.link("d1", "fonts/PenBrand-Bold.ttf", e1.style.key)
+check(docf[2].styles[1].status == "missing", "a design file not here is missing")
+TF.link("d1", "fonts/LabBrand-Bold.ttf", e1.style.key)
 check(TF.document(d)[2].styles[1].status == "ready", "linked: ready")
 check(TF.key_for("d1", { url = "font:nothere" }) == nil, "an unknown key is missing")
 local fresh = TF.ensure(d)
@@ -195,7 +195,7 @@ table.insert(d.doc.fonts, { name = "Gone", styles = { { url = "fonts/Gone.ttf", 
 local files, skipped = TF.bundle("d1", d.doc)
 check(#files == 2, "two files bundled: " .. #files)
 check(files[1].path == "fonts/brand-400.ttf", "a stored font gets a file name: " .. files[1].path)
-check(files[2].path == "fonts/PenBrand-Bold.ttf", "a Pen file keeps its path")
+check(files[2].path == "fonts/LabBrand-Bold.ttf", "a design file keeps its path")
 check(#skipped == 2, "restricted and missing styles skipped")
 -- the project file with the built writer as built, then the other one
 for _, flat in Shape.modes(TF) do
@@ -203,19 +203,19 @@ for _, flat in Shape.modes(TF) do
 	Shape.run(TF, flat, function()
 		local data = { children = {} }
 		local out, seenp, warns = {}, {}, {}
-		local changed = TF.export_pen(d, data, true, out, seenp, warns)
+		local changed = TF.export_design_file(d, data, true, out, seenp, warns)
 		check(changed and #out == 2 and out[1].font == files[1].key, m .. "project archive carries the font files")
 		check(files[1].base64 == store.get("type_font_files", files[1].key).data and out[1].base64 == files[1].base64, m .. "bundled files carry their own bytes (base64)")
-		check(Shape.shape(data.fonts) == Shape.want(flat), m .. "the .pen's fonts are " .. Shape.want(flat) .. ": " .. Shape.shape(data.fonts))
+		check(Shape.shape(data.fonts) == Shape.want(flat), m .. "the .the format's fonts are " .. Shape.want(flat) .. ": " .. Shape.shape(data.fonts))
 		local pst = Shape.face(data.fonts, d.doc.fonts[1].name, 1)
-		check(pst and pst.url == "fonts/brand-400.ttf", m .. "the .pen points at fonts/")
-		check(pst and pst.raw.key == nil and pst.raw.license == nil and pst.raw.face == nil, m .. "only Pen's fields in the .pen")
+		check(pst and pst.url == "fonts/brand-400.ttf", m .. "the design file points at fonts/")
+		check(pst and pst.raw.key == nil and pst.raw.license == nil and pst.raw.face == nil, m .. "only the format's fields in the design file")
 		check(#warns == 2, m .. "warnings for restricted and missing styles")
 	end)
 end
 local data2 = { children = {} }
-TF.export_pen(d, data2, false, {}, {}, {})
-check(data2.fonts ~= nil, "a lone .pen still lists its fonts")
+TF.export_design_file(d, data2, false, {}, {}, {})
+check(data2.fonts ~= nil, "a lone design file still lists its fonts")
 
 -- ── HTML ──
 local css = TF.font_face_css("d1", d.doc)

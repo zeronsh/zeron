@@ -1,11 +1,11 @@
 --!nonstrict
 -- Lane 12: the Image section under Properties for a layer with an image fill
--- (Pen's fill crop editor). The whole picture is shown with the crop's box
+-- (the format's fill crop editor). The whole picture is shown with the crop's box
 -- over it: drag inside to move it, drag a corner or side to resize, or use
 -- the arrow keys on the focused picture (Shift for larger steps, Alt to
 -- resize from the bottom right). The fill mode (Fill, Fit, Stretch), ratio
 -- presets, X, Y, W, H in percent of the picture, Reset and Replace sit
--- beside it. The original pixels stay stored; the crop is the fill's Pen
+-- beside it. The original pixels stay stored; the crop is the fill's the file format
 -- `transform` (engine/image_crop.luau), one undo step per change.
 
 local ui = require("./pointer").ui

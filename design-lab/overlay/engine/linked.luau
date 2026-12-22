@@ -1,5 +1,6 @@
 --!nonstrict
--- Linked design libraries and token management (Pen parity 092-099).
+local SavedNames = require("./saved_names")
+-- Linked design libraries and token management (parity 092-099).
 --
 -- A Design published as a library gives revisions: snapshots of its
 -- Components (top-most reusable frames, with their variant sets) and its own
@@ -7,7 +8,7 @@
 -- hidden, locked root
 --   { type = "frame", id = "lib~<prefix>", enabled = false, locked = true,
 --     linked = { lid, rev }, children = <components> }
--- whose ids are "<prefix>:<original id>" (Pen's `docId:name`), so Instances
+-- whose ids are "<prefix>:<original id>" (the format's `docId:name`), so Instances
 -- keep their refs and overrides across revisions, and a missing library still
 -- draws from the last snapshot. Its Tokens join doc.tokens tagged `lib = lid`.
 -- `doc.libraries[lid]` = { name, prefix, rev, pin, watch, hash, src, uri?,
@@ -410,7 +411,7 @@ end
 -- ── snapshots (publish) ──────────────────────────────────────────────────
 
 -- Which layers can be Components: lane 13's rule (any drawable type, as in
--- Pen) when it is in the plugin, else the same list.
+-- the file format) when it is in the plugin, else the same list.
 local COMPONENT_TYPES = { frame = true, rectangle = true, ellipse = true, polygon = true, path = true, text = true, icon = true, line = true }
 local comp_rule: ((any) -> boolean)? = nil
 local function is_component(n: any): boolean
@@ -795,7 +796,7 @@ function M.free_name(taken: any, name: string): string
 end
 
 -- Applies a revision's tokens. `decisions` = { [name] = "existing" | "rename"
--- | { rename = "new-name" } } for conflicts (default: rename, as Pen's
+-- | { rename = "new-name" } } for conflicts (default: rename, as the format's
 -- dialog). Returns tokmap (incoming name -> name used) and a report.
 local function apply_tokens(doc: any, lid: string, snap: any, decisions: any, keep_map: any): (any, any)
 	doc.tokens = doc.tokens or {}
@@ -1168,7 +1169,7 @@ end
 
 -- ── remove, detach, local substitute, relink ─────────────────────────────
 
--- Removes library `lid` (Pen's Remove): its root, its tokens not used here,
+-- Removes library `lid` (the format's Remove): its root, its tokens not used here,
 -- its entry. Instances of it stop resolving (the dialog says how many).
 function M.unlink(doc: any, lid: string): any
 	local e = doc.libraries and doc.libraries[lid]
@@ -1426,10 +1427,10 @@ function M.mark_missing(doc: any, known: (string) -> boolean): { string }
 	return out
 end
 
--- ── Pen interop ──────────────────────────────────────────────────────────
+-- ── the file format interop ──────────────────────────────────────────────────────────
 
--- Pen's `imports` for an export: { [prefix] = uri } of libraries with a uri.
-function M.pen_imports(doc: any): { [string]: string }
+-- the format's `imports` for an export: { [prefix] = uri } of libraries with a uri.
+function M.design_file_imports(doc: any): { [string]: string }
 	local out = {}
 	for _, e in (doc.libraries or {}) do
 		if type(e) == "table" and type(e.uri) == "string" and e.prefix then
@@ -1439,9 +1440,9 @@ function M.pen_imports(doc: any): { [string]: string }
 	return out
 end
 
--- A Pen document's `imports` as missing libraries (located later), so
+-- A design file's `imports` as missing libraries (located later), so
 -- `alias:id` refs resolve once they are found. Returns the lids added.
-function M.from_pen_imports(doc: any, imports: any): { string }
+function M.from_design_file_imports(doc: any, imports: any): { string }
 	local out = {}
 	if type(imports) ~= "table" then
 		return out
@@ -1457,10 +1458,10 @@ function M.from_pen_imports(doc: any, imports: any): { string }
 				end
 			end
 			if not exists then
-				local lid = "pen-" .. alias
+				local lid = (SavedNames.KEY .. "-") .. alias
 				local name = string.match(uri, "([^/\\]+)$") or alias
-				name = string.gsub(string.gsub(name, "%.lib%.pen$", ""), "%.pen$", "")
-				doc.libraries[lid] = { name = name, prefix = alias, rev = 0, pin = false, watch = true, src = "pen", uri = uri, missing = true }
+				name = string.gsub(string.gsub(name, "%.lib%design file$", ""), "%design file$", "")
+				doc.libraries[lid] = { name = name, prefix = alias, rev = 0, pin = false, watch = true, src = SavedNames.KEY, uri = uri, missing = true }
 				table.insert(out, lid)
 			end
 		end
@@ -1468,7 +1469,7 @@ function M.from_pen_imports(doc: any, imports: any): { string }
 	return out
 end
 
--- A Pen library document (decoded .lib.pen / .pen JSON converted to a Lab
+-- A file library document (decoded .lib file / design file JSON converted to a Lab
 -- doc by the caller) as a snapshot.
 function M.snapshot_of_doc(doc: any, lid: string, name: string, rev: number?): any
 	return M.snapshot(doc, { lid = lid, name = name, rev = rev or 1 })

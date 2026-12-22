@@ -1,4 +1,4 @@
-"""Animate known Pen shader paints on native single-line text layers.
+"""Animate known the file format shader paints on native single-line text layers.
 
 Drawing uses a transparent crop of the gallery mask. The real editable text
 stays intact for editing, measurement and fallback.
@@ -8,16 +8,16 @@ stays intact for editing, measurement and fallback.
 def integrate(root, patch):
     patch(root, "engine/scene", [
         ("visit(root, nil, 0, nil, nil)\n", 'visit(root, nil, 0, nil, nil)\n\trequire("./paint_runtime")(out)\n'),
-        ("if live and v.pen then live =", """if not live and v.pen and type(v.pen.as) == "string" and v.pen.shader then
-            live = v.pen.as:match("^lab:(shader/[%w_%-]+)$")
+        ("if live and v[SavedNames.KEY] then live =", """if not live and v[SavedNames.KEY] and type(v[SavedNames.KEY].as) == "string" and v[SavedNames.KEY].shader then
+            live = v[SavedNames.KEY].as:match("^lab:(shader/[%w_%-]+)$")
         end
-        if live and v.pen then live ="""),
-        ('\tif v.type == "color" then', '''\t-- Some early lab documents contain raw Pen fills. Resolve only a
+        if live and v[SavedNames.KEY] then live ="""),
+        ('\tif v.type == "color" then', '''\t-- Some early lab documents contain raw the file format fills. Resolve only a
     -- gallery identifier, never load a file or execute document source.
     if v.type == "shader" and type(v.url) == "string" then
         local name = string.match(v.url, "^goodies/shader%-library/assets/([%w_%-]+)%.glsl$")
         if name then
-            v = {type="image", url="lab:shader/" .. name, pen={shader=v}}
+            v = {type="image", url="lab:shader/" .. name, [SavedNames.KEY]={shader=v}}
         end
     end
 \tif v.type == "color" then'''),

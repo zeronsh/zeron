@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The Luau JavaScript runtime against Node, script by script.
 
-Runs every Pen goodie script (pen-assets/out/editor/goodies/scripts) and the
-language cases below in Node with Pen's exact wrapper (mulberry32 seeded 0,
-the script as the body of `(pencil) => {…}`, JSON out) and in
+Runs every the file format goodie script (design-assets/out/editor/goodies/scripts) and the
+language cases below in Node with the format's exact wrapper (mulberry32 seeded 0,
+the script as the body of `(global) => {…}`, JSON out) and in
 overlay/engine/code_js.luau, then compares the JSON. Needs node and luau.
 
     python3 design-lab/tests/code_js_test.py [--goodies DIR]
@@ -21,7 +21,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE.parent / "overlay/engine"
-DEFAULT_GOODIES = Path.home() / "Documents/dev/pen-assets/out/editor/goodies/scripts"
+DEFAULT_GOODIES = Path.home() / "Documents/dev/design-assets/out/editor/goodies/scripts"
+sys.path.insert(0, str(HERE.parent))
+import saved_names  # noqa: E402
 FIXTURES = HERE / "js_fixtures"  # the skill doc's example and scripts written the way agents write them
 
 NODE_WRAP = r"""
@@ -30,10 +32,10 @@ const cases = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
 const out = {};
 for (const [name, c] of Object.entries(cases)) {
   const js = "(function(){let state = 0;function mulberry32() {  state = (state + 0x6D2B79F5) | 0;  let t = Math.imul(state ^ (state >>> 15), 1 | state);  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;}Math.random = mulberry32;})();" +
-    "(function(__input){const result = ((pencil)=>{" + c.source + "\n})(JSON.parse(__input)); return JSON.stringify(result === undefined ? null : result);})";
+    "(function(__input){const result = ((" + c.g + ")=>{" + c.source + "\n})(JSON.parse(__input)); return JSON.stringify(result === undefined ? null : result);})";
   try {
     const fn = vm.runInNewContext(js, {}, {timeout: 4000});
-    out[name] = {ok: true, value: JSON.parse(fn(JSON.stringify(c.pencil)))};
+    out[name] = {ok: true, value: JSON.parse(fn(JSON.stringify(c.env)))};
   } catch (e) {
     out[name] = {ok: false, error: String(e && e.message || e)};
   }
@@ -79,7 +81,7 @@ end
 local results = {}
 for _, c in cases do
 	local t0 = os.clock()
-	local ok, value, info = JS.run(c.source, { pencil = c.pencil })
+	local ok, value, info = JS.run(c.source, { [c.g] = c.env })
 	local ms = (os.clock() - t0) * 1000
 	local row = { name = c.name, ok = ok, ms = ms, steps = info.steps }
 	if ok then
@@ -200,16 +202,16 @@ def main():
     if args.goodies.is_dir():
         for path in sorted(args.goodies.glob("*.js")):
             src = path.read_text()
-            cases[path.stem] = dict(source=src, pencil=dict(width=720, height=420, input=defaults(src)))
+            cases[path.stem] = dict(source=src, g=saved_names.SCRIPT_GLOBAL, env=dict(width=720, height=420, input=defaults(src)))
             # resized and with changed inputs: the same answers
-            cases[path.stem + "@small"] = dict(source=src, pencil=dict(width=300, height=180, input=defaults(src)))
+            cases[path.stem + "@small"] = dict(source=src, g=saved_names.SCRIPT_GLOBAL, env=dict(width=300, height=180, input=defaults(src)))
     else:
         print("goodies not found, language cases only:", args.goodies)
     for path in sorted(FIXTURES.glob("*.js")):
         src = path.read_text()
-        cases["fx:" + path.stem] = dict(source=src, pencil=dict(width=640, height=400, input=defaults(src)))
+        cases["fx:" + path.stem] = dict(source=src, g=saved_names.SCRIPT_GLOBAL, env=dict(width=640, height=400, input=defaults(src)))
     for name, src in CASES.items():
-        cases["lang:" + name] = dict(source=src, pencil=dict(width=1, height=1, input={}))
+        cases["lang:" + name] = dict(source=src, g=saved_names.SCRIPT_GLOBAL, env=dict(width=1, height=1, input={}))
     node = subprocess.run(["node", "-e", NODE_WRAP], input=json.dumps(cases), capture_output=True, text=True, check=True)
     ref = json.loads(node.stdout)
     base = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
@@ -220,7 +222,7 @@ def main():
             shutil.copy(ENGINE / f, work / f)
         rows = [dict(name=k, **v) for k, v in cases.items()]
         for name, (src, _) in ERRORS.items():
-            rows.append(dict(name="err:" + name, source=src, pencil=dict(width=1, height=1, input={})))
+            rows.append(dict(name="err:" + name, source=src, env=dict(width=1, height=1, input={})))
         (work / "run.luau").write_text(LUAU_HARNESS % luau_lit(rows))
         res = subprocess.run(["luau", "-O2", str(work / "run.luau")], capture_output=True, text=True, timeout=600)
         if res.returncode != 0:

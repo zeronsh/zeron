@@ -1,9 +1,10 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 03 with lanes 12, 20 and 26, on an assembled plugin that has all four
 -- (tests/p03_integration_test.py). Real modules throughout:
 --   window:  tab/file_session, tab/media_clipboard (12), tab/ext/p20_dom (20)
 --   service: engine/file_link over Designs and Images, with lane 26's
---            engine/pen_project and engine/pen_check as the Library export
+--            engine/design_project and engine/design_file_check as the Library export
 -- Mock host only: a fake `ui` (state, timers, a small file system with the
 -- native write guard and companion rules, picked-file grants) and service
 -- calls dispatched in process. No dialogs, no display, no engine.
@@ -16,8 +17,8 @@ local Images = require(ENGINE .. "images")
 local Files = require(ENGINE .. "files")
 local Link = require(ENGINE .. "file_link")
 local Rules = require(ENGINE .. "file_rules")
-local Project = require(ENGINE .. "pen_project")
-local Check = require(ENGINE .. "pen_check")
+local Project = require(ENGINE .. "design_project")
+local Check = require(ENGINE .. "design_file_check")
 
 local zeron = S.zeron
 S.use("window")
@@ -67,7 +68,7 @@ local function bind(d)
 end
 local Library = {
 	export = function(d, format)
-		return Project.export(z, d, format == "pen-project", nil)
+		return Project.export(z, d, format == (SavedNames.KEY .. "-project"), nil)
 	end,
 	import = function(args)
 		local doc = z.json.decode((string.gsub(args.text, "^\239\187\191", "")))
@@ -100,11 +101,11 @@ local function install_service()
 		table.insert(LOG.dom_import, args)
 		return { layers = 3, did = args.did or "new" }
 	end
-	-- lane 26's pen_repair, as its engine/ext service does it
-	served.pen_repair = function(args)
+	-- lane 26's design_file_repair, as its engine/ext service does it
+	served.design_file_repair = function(args)
 		local d = Designs.get(args.did)
 		local out = Check.repair(z, d, args)
-		emit("pen_check", { did = d.did })
+		emit("design_file_check", { did = d.did })
 		return { undo = out.undo }
 	end
 end
@@ -369,18 +370,18 @@ local function reset_log()
 	end
 end
 
--- ── a Pen project with a missing picture: lane 26 blocks overwrites ─────
+-- ── a design project with a missing picture: lane 26 blocks overwrites ─────
 local PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 local DIR = "/fixtures/work"
-local PATH = DIR .. "/card.pen"
+local PATH = DIR .. ("/card" .. SavedNames.EXT)
 local TEXT0 = z.json.encode({ version = "2.6", children = { { type = "frame", id = "card", name = "Card", width = 200, height = 100, children = {
 	{ type = "rectangle", id = "photo", width = 50, height = 50, fill = { type = "image", url = "images/missing.png", mode = "fill" } },
 	{ type = "text", id = "t", content = "Hi", fontFamily = "Inter" },
 } } } })
 disk_write(PATH, TEXT0)
-local FILE = { path = PATH, name = "card.pen" }
+local FILE = { path = PATH, name = ("card" .. SavedNames.EXT) }
 picked[PATH] = true
-local made = Library.import({ format = "pen", text = TEXT0, name = "Card" })
+local made = Library.import({ format = SavedNames.KEY, text = TEXT0, name = "Card" })
 local d = Designs.get(made.did)
 local function other_app(tag)
 	local doc = z.json.decode(TEXT0)
@@ -417,7 +418,7 @@ local stop_watch
 test("03+26: an opened project links, and lane 26's check blocks its export", function()
 	F.linked_open({ did = d.did, version = d.version }, FILE, TEXT0)
 	eq(F.status(d.did).state, "saved", "saved after open")
-	local r = Library.export(d, "pen")
+	local r = Library.export(d, SavedNames.KEY)
 	ok(r.check and r.check.blocking > 0 and not Check.allows(r.check), "the missing picture blocks")
 	stop_watch = F.watch(src)
 	F.set_autosave(src, true)
@@ -503,7 +504,7 @@ test("03+26: a change on disk ends the confirmation", function()
 end)
 
 test("03+26: another target asks again", function()
-	local copy = { path = DIR .. "/card-copy.pen", name = "card-copy.pen" }
+	local copy = { path = DIR .. ("/card-copy" .. SavedNames.EXT), name = ("card-copy" .. SavedNames.EXT) }
 	next_save = copy
 	F.save_as(src, false)
 	eq(view() and view().kind, "deps", "Save As to another file asks")
@@ -514,8 +515,8 @@ end)
 test("03+26: lane 26's repair resumes autosave, which writes again", function()
 	reset_log()
 	local img = Images.put(PNG)
-	served.pen_repair({ did = d.did, action = "relink", url = "images/missing.png", key = img.key })
-	ok(Check.allows(Library.export(d, "pen").check), "lane 26 allows the export now")
+	served.design_file_repair({ did = d.did, action = "relink", url = "images/missing.png", key = img.key })
+	ok(Check.allows(Library.export(d, SavedNames.KEY).check), "lane 26 allows the export now")
 	edit("After repair")
 	for _ = 1, 4 do
 		run_timers(2500)
@@ -574,7 +575,7 @@ end)
 
 test("03+26: Save with assets packages lane 26's companions beside the copy", function()
 	reset_log()
-	local proj = { path = "/fixtures/out/card.pen", name = "card.pen" }
+	local proj = { path = ("/fixtures/out/card" .. SavedNames.EXT), name = ("card" .. SavedNames.EXT) }
 	next_save = proj
 	F.save_as(src, true)
 	local v = view()
@@ -586,7 +587,7 @@ test("03+26: Save with assets packages lane 26's companions beside the copy", fu
 	ok(names["images/missing.png"], "the relinked picture is in the plan")
 	eq(#v.prep.plan.refused, 0, "nothing in the plan is refused: " .. table.concat(v.prep.plan.refused, ", "))
 	F.confirm_deps(src, v, true)
-	ok(fs[proj.path] ~= nil, "the .pen is written")
+	ok(fs[proj.path] ~= nil, "the design file is written")
 	ok(count(LOG.companions, "images/missing.png") == 1, "the picture beside it")
 	eq(fs["/fixtures/out/images/missing.png"].text, Images.get(Images.links(d.did)["images/missing.png"]:sub(5)).base64, "with the stored bytes")
 	eq(F.status(d.did).link.path, proj.path, "now linked to the copy")
@@ -668,25 +669,25 @@ end)
 if SRC.fonts then
 	local TypeFonts = require(ENGINE .. "type_fonts")
 	TypeFonts.init(zeron, { hash = Images.key })
-	-- Lane 09's .pen writer: Pen 2.0.2's flat `fonts` (one entry per face) or the grouped form older
-	-- readers take (fonts[].styles[]), by TypeFonts.PEN_FLAT. The save and packaging cases run under
+	-- Lane 09's design file writer: version 2.0.2's flat `fonts` (one entry per face) or the grouped form older
+	-- readers take (fonts[].styles[]), by TypeFonts.FLAT_FONTS. The save and packaging cases run under
 	-- both, each on its own fresh design (so lane 26's export cache of one mode never serves the
 	-- other), and put the built value back after; the rest runs under the built default.
-	local BUILT_FLAT = TypeFonts.PEN_FLAT
+	local BUILT_FLAT = TypeFonts.FLAT_FONTS
 	local BUILT = if BUILT_FLAT then "flat" else "grouped"
 	local MODES = { "grouped", "flat" }
 	local function with_writer(mode: string, fn: () -> ()): () -> ()
 		return function()
-			TypeFonts.PEN_FLAT = mode == "flat"
+			TypeFonts.FLAT_FONTS = mode == "flat"
 			local okr, err = pcall(fn)
-			TypeFonts.PEN_FLAT = BUILT_FLAT
+			TypeFonts.FLAT_FONTS = BUILT_FLAT
 			assert(okr, err)
 		end
 	end
-	local PEN_FONT_KEYS = { name = true, url = true, style = true, weight = true, axes = true }
-	-- The font references of a written .pen read strictly as `mode` writes them: { url = family },
+	local DESIGN_FILE_FONT_KEYS = { name = true, url = true, style = true, weight = true, axes = true }
+	-- The font references of a written design file read strictly as `mode` writes them: { url = family },
 	-- and what does not fit that shape.
-	local function pen_refs(text: any, mode: string): ({ [string]: string }, { string })
+	local function design_file_refs(text: any, mode: string): ({ [string]: string }, { string })
 		local data = if type(text) == "string" then z.json.decode(text) else text
 		local refs, bad = {}, {}
 		local fonts = type(data) == "table" and data.fonts
@@ -700,7 +701,7 @@ if SRC.fonts then
 				else
 					refs[e.url] = e.name
 					for k in e do
-						if not PEN_FONT_KEYS[k] then
+						if not DESIGN_FILE_FONT_KEYS[k] then
 							table.insert(bad, `entry {i} carries {k}`)
 						end
 					end
@@ -717,9 +718,9 @@ if SRC.fonts then
 	end
 	-- The references, after checking the text has the mode's shape and not the other mode's.
 	local function shaped(text: string, mode: string, label: string): { [string]: string }
-		local refs, bad = pen_refs(text, mode)
+		local refs, bad = design_file_refs(text, mode)
 		eq(#bad, 0, `{label}: the {mode} writer's shape ({table.concat(bad, "; ")})`)
-		local _, other = pen_refs(text, if mode == "flat" then "grouped" else "flat")
+		local _, other = design_file_refs(text, if mode == "flat" then "grouped" else "flat")
 		ok(#other > 0, `{label}: not the other writer's shape (negative control)`)
 		return refs
 	end
@@ -750,7 +751,7 @@ if SRC.fonts then
 		return out
 	end
 	local UDIR = "/fixtures/Ünïcode проект/nested/глубже"
-	local UPATH = UDIR .. "/дизайн карта.pen"
+	local UPATH = UDIR .. ("/дизайн карта" .. SavedNames.EXT)
 	local FONT = "fonts/Synthetic-Regular.ttf"
 	local UTEXT = z.json.encode({ version = "2.6",
 		fonts = {
@@ -765,16 +766,16 @@ if SRC.fonts then
 			{ type = "rectangle", id = "p", width = 10, height = 10, fill = { type = "image", url = "images/фото.png", mode = "fill" } },
 			{ type = "rectangle", id = "q", width = 10, height = 10, fill = { type = "image", url = "images/sub/deep.png", mode = "fill" } },
 		} } } })
-	local UFILE = { path = UPATH, name = "дизайн карта.pen" }
+	local UFILE = { path = UPATH, name = ("дизайн карта" .. SavedNames.EXT) }
 	local ud, usrc
 
-	test("09+26+03: a .pen in a Unicode, nested folder opens with its fonts linked", function()
+	test("09+26+03: a design file in a Unicode, nested folder opens with its fonts linked", function()
 		reset_log()
 		disk_write(UPATH, UTEXT)
 		picked[UPATH] = true
-		-- what project_files hands the import after ui.pen_assets and upload: pictures as keys, fonts as base64
+		-- what project_files hands the import after ui.design_companions and upload: pictures as keys, fonts as base64
 		local photo = Images.put(PNG)
-		local um = Library.import({ format = "pen", text = UTEXT, name = "Карта", assets = {
+		local um = Library.import({ format = SavedNames.KEY, text = UTEXT, name = "Карта", assets = {
 			{ url = FONT, data = SRC.fonts.ttf },
 			{ url = "fonts/Locked.ttf", data = SRC.fonts.restricted_ttf },
 			{ url = "images/фото.png", key = photo.key },
@@ -792,7 +793,7 @@ if SRC.fonts then
 		eq(st.link.path, UPATH, "linked at the Unicode path")
 		eq(st.link.folder, UDIR, "its nested folder")
 		local rec = served.file_recents({}).files[1]
-		eq(rec.name, "дизайн карта.pen", "recents keep the Unicode name")
+		eq(rec.name, ("дизайн карта" .. SavedNames.EXT), "recents keep the Unicode name")
 	end)
 
 	test("09+26+03: a missing font blocks autosave; a manual save names it", function()
@@ -817,12 +818,12 @@ if SRC.fonts then
 		F.show(ud.did, nil)
 	end)
 
-	-- (per writer: a fresh design opened from the same Unicode .pen, its own copies' folders)
+	-- (per writer: a fresh design opened from the same Unicode design file, its own copies' folders)
 	local UM = {}
 	local function unicode_design(mode: string): (any, any)
 		if not UM[mode] then
 			local photo = Images.put(PNG)
-			local m = Library.import({ format = "pen", text = UTEXT, name = "Карта " .. mode, assets = {
+			local m = Library.import({ format = SavedNames.KEY, text = UTEXT, name = "Карта " .. mode, assets = {
 				{ url = FONT, data = SRC.fonts.ttf },
 				{ url = "fonts/Locked.ttf", data = SRC.fonts.restricted_ttf },
 				{ url = "images/фото.png", key = photo.key },
@@ -838,7 +839,7 @@ if SRC.fonts then
 			reset_log()
 			local ud, usrc = unicode_design(mode)
 			local dir = "/fixtures/выход/" .. mode .. "/ü"
-			local out = { path = dir .. "/копия ✓.pen", name = "копия ✓.pen" }
+			local out = { path = dir .. "/копия ✓design file", name = "копия ✓design file" }
 			next_save = out
 			F.save_as(usrc, true)
 			local v = (states["design-lab.files.view"]:peek() or {})[ud.did]
@@ -861,7 +862,7 @@ if SRC.fonts then
 			ok(table.find(plan.missing, "font Gone Grotesk") ~= nil or string.find(table.concat(plan.missing, ", "), "Gone", 1, true), "the missing font is listed: " .. table.concat(plan.missing, ", "))
 			shaped(v.prep.text, mode, "the planned copy")
 			F.confirm_deps(usrc, v, true)
-			ok(fs[out.path] ~= nil, "the .pen is written")
+			ok(fs[out.path] ~= nil, "the design file is written")
 			eq(fs[out.path].text, v.prep.text, "exactly the planned text")
 			local beside = dir .. "/" .. FONT
 			eq(fs[beside] and fs[beside].text, SRC.fonts.ttf, "the font file beside it has the font's bytes")
@@ -869,7 +870,7 @@ if SRC.fonts then
 			eq(fs[dir .. "/images/sub/deep.png"], nil, "nothing nested is written")
 			eq(fs[dir .. "/fonts/Locked.ttf"], nil, "no restricted file beside it")
 			bytes_absent(dir, SRC.fonts.restricted_ttf, "no restricted bytes under the copy's folder")
-			local t = toasted("Saved копия ✓.pen")
+			local t = toasted("Saved копия ✓design file")
 			ok(t and t.body and string.find(t.body, "assets written", 1, true) and not string.find(t.body, "failed", 1, true), "the save says what it wrote: " .. tostring(t and t.body))
 			local urls = shaped(fs[out.path].text, mode, "the written copy")
 			eq(urls[FONT], SRC.fonts.family, "the copy points at the font file beside it")
@@ -880,35 +881,35 @@ if SRC.fonts then
 			reset_log()
 			local beside2 = dir .. "/" .. FONT
 			fs[beside2] = { text = "STALE", modified = clock }
-			local out2 = { path = dir .. "/копия 2.pen", name = "копия 2.pen" }
+			local out2 = { path = dir .. ("/копия 2" .. SavedNames.EXT), name = ("копия 2" .. SavedNames.EXT) }
 			next_save = out2
 			F.save_as(usrc, true)
 			local v2 = (states["design-lab.files.view"]:peek() or {})[ud.did]
 			eq(v2 and v2.kind, "deps", "the plan shows")
 			F.confirm_deps(usrc, v2, true)
 			eq(fs[beside2].text, "STALE", "the existing companion is kept as it was")
-			local t2 = toasted("Saved копия 2.pen")
+			local t2 = toasted(("Saved копия 2" .. SavedNames.EXT))
 			ok(t2 and t2.body and string.find(t2.body, "existing kept", 1, true), "and the save says it kept it: " .. tostring(t2 and t2.body))
 			shaped(fs[out2.path].text, mode, "the second copy")
 			F.show(ud.did, nil)
 		end))
 	end
 
-	-- The built default, with no writer override: Pen 2.0.2's flat form on a real Save with assets.
-	test("09+26+03 built default: PEN_FLAT is on, and Save with assets writes Pen 2.0.2's flat fonts as built", function()
-		eq(BUILT_FLAT, true, "the built .pen writer is Pen 2.0.2's flat form")
-		eq(TypeFonts.PEN_FLAT, BUILT_FLAT, "no override in force")
+	-- The built default, with no writer override: version 2.0.2's flat form on a real Save with assets.
+	test("09+26+03 built default: FLAT_FONTS is on, and Save with assets writes version 2.0.2's flat fonts as built", function()
+		eq(BUILT_FLAT, true, "the built design file writer is version 2.0.2's flat form")
+		eq(TypeFonts.FLAT_FONTS, BUILT_FLAT, "no override in force")
 		reset_log()
 		local ud, usrc = unicode_design("as built")
 		local dir = "/fixtures/выход/as built"
-		local out = { path = dir .. "/built.pen", name = "built.pen" }
+		local out = { path = dir .. ("/built" .. SavedNames.EXT), name = ("built" .. SavedNames.EXT) }
 		next_save = out
 		F.save_as(usrc, true)
 		local v = (states["design-lab.files.view"]:peek() or {})[ud.did]
 		eq(v and v.kind, "deps", "the plan shows first")
 		shaped(v.prep.text, "flat", "the planned copy")
 		F.confirm_deps(usrc, v, true)
-		ok(fs[out.path] ~= nil, "the .pen is written")
+		ok(fs[out.path] ~= nil, "the design file is written")
 		local urls = shaped(fs[out.path].text, "flat", "the written copy")
 		eq(urls[FONT], SRC.fonts.family, "a flat face points at the font file beside it")
 		eq(fs[dir .. "/" .. FONT] and fs[dir .. "/" .. FONT].text, SRC.fonts.ttf, "with the font's bytes")
@@ -942,7 +943,7 @@ if SRC.fonts then
 			-- a fresh folder: the manual "Save anyway" (with assets) writes no restricted bytes
 			reset_log()
 			local root = "/fixtures/выход/" .. mode
-			local a = { path = root .. "/locked/копия.pen", name = "копия.pen" }
+			local a = { path = root .. ("/locked/копия" .. SavedNames.EXT), name = ("копия" .. SavedNames.EXT) }
 			local va = plan_for(a)
 			check_plan(va)
 			F.confirm_deps(usrc, va, true)
@@ -956,7 +957,7 @@ if SRC.fonts then
 			reset_log()
 			local theirs = root .. "/locked2/fonts/Locked.ttf"
 			fs[theirs] = { text = "THEIRS", modified = clock }
-			local b = { path = root .. "/locked2/копия.pen", name = "копия.pen" }
+			local b = { path = root .. ("/locked2/копия" .. SavedNames.EXT), name = ("копия" .. SavedNames.EXT) }
 			local vb = plan_for(b)
 			check_plan(vb)
 			F.confirm_deps(usrc, vb, true)
@@ -969,7 +970,7 @@ if SRC.fonts then
 	test("09+03: reloading from disk brings the file's fonts to the design, not to a temporary", function()
 		reset_log()
 		-- a design linked to the Unicode file but opened without its companions (no font links yet)
-		local bare = Library.import({ format = "pen", text = UTEXT, name = "Без шрифтов" })
+		local bare = Library.import({ format = SavedNames.KEY, text = UTEXT, name = "Без шрифтов" })
 		eq(TypeFonts.links(bare.did)[FONT], nil, "no font link before the reload")
 		served.file_link({ did = bare.did, path = UPATH, text = UTEXT, size = #UTEXT, modified = fs[UPATH].modified })
 		local before = #Designs.list()
@@ -981,11 +982,11 @@ if SRC.fonts then
 
 	test("09+26+03: a font with no bytes anywhere is listed missing, never written empty", function()
 		reset_log()
-		-- the same .pen opened without its fonts folder: nothing holds the font's bytes
-		local bare = Library.import({ format = "pen", text = UTEXT, name = "Без папки шрифтов" })
+		-- the same design file opened without its fonts folder: nothing holds the font's bytes
+		local bare = Library.import({ format = SavedNames.KEY, text = UTEXT, name = "Без папки шрифтов" })
 		local bd = Designs.get(bare.did)
 		local bsrc = source_of(bd)
-		local out = { path = "/fixtures/выход/второй/копия.pen", name = "копия.pen" }
+		local out = { path = ("/fixtures/выход/второй/копия" .. SavedNames.EXT), name = ("копия" .. SavedNames.EXT) }
 		next_save = out
 		F.save_as(bsrc, true)
 		local v = (states["design-lab.files.view"]:peek() or {})[bd.did]
@@ -1011,7 +1012,7 @@ if SRC.fonts then
 	-- ── packaging with lane 09's stored-face checks (preview-only, restricted, changed bytes) ──
 	if SRC.fonts.preview_ttf then
 		local PDIR = "/fixtures/пакет"
-		local PPATH = PDIR .. "/kit.pen"
+		local PPATH = PDIR .. ("/kit" .. SavedNames.EXT)
 		local LOCKED, PREVIEW = "fonts/Locked.ttf", "fonts/Preview.ttf"
 		local PTEXT = z.json.encode({ version = "2.6",
 			fonts = {
@@ -1035,22 +1036,22 @@ if SRC.fonts then
 			eq(v and v.kind, "deps", "the plan shows before anything is written: " .. out.path)
 			return v
 		end
-		-- (per writer: a fresh design opened from the same .pen, linked to its own file, with its own
-		-- copies' folder; the built writer's is the opened kit.pen the later packaging cases go on with)
+		-- (per writer: a fresh design opened from the same design file, linked to its own file, with its own
+		-- copies' folder; the built writer's is the opened kit[KEY] the later packaging cases go on with)
 		local KM = {}
 		local function kit_design(mode: string): any
 			if not KM[mode] then
-				local path = if mode == BUILT then PPATH else PDIR .. "/" .. mode .. "/kit.pen"
+				local path = if mode == BUILT then PPATH else PDIR .. "/" .. mode .. ("/kit" .. SavedNames.EXT)
 				disk_write(path, PTEXT)
 				picked[path] = true
-				local m = Library.import({ format = "pen", text = PTEXT, name = "Kit " .. mode, assets = {
+				local m = Library.import({ format = SavedNames.KEY, text = PTEXT, name = "Kit " .. mode, assets = {
 					{ url = FONT, data = SRC.fonts.ttf },
 					{ url = LOCKED, data = SRC.fonts.restricted_ttf },
 					{ url = PREVIEW, data = SRC.fonts.preview_ttf },
 				} })
 				local d = Designs.get(m.did)
 				local src = source_of(d)
-				F.linked_open({ did = d.did, version = d.version }, { path = path, name = "kit.pen" }, PTEXT)
+				F.linked_open({ did = d.did, version = d.version }, { path = path, name = ("kit" .. SavedNames.EXT) }, PTEXT)
 				KM[mode] = { d = d, src = src, path = path, copies = if mode == BUILT then PDIR .. "/копия" else PDIR .. "/копия-" .. mode }
 				if mode == BUILT then
 					pd, psrc = d, src
@@ -1065,7 +1066,7 @@ if SRC.fonts then
 				local k = kit_design(mode)
 				local links = TypeFonts.links(k.d.did)
 				ok(links[FONT] and links[LOCKED] and links[PREVIEW], "lane 09 linked all three faces")
-				local out = { path = k.copies .. "/kit.pen", name = "kit.pen" }
+				local out = { path = k.copies .. ("/kit" .. SavedNames.EXT), name = ("kit" .. SavedNames.EXT) }
 				next_save = out
 				F.save_as(k.src, true)
 				local v = deps_view(k.d)
@@ -1101,7 +1102,7 @@ if SRC.fonts then
 		for _, mode in MODES do
 			test(`09+26 packaging [{mode} writer]: the project ZIP carries the installable font only, records why the others stay out, and keeps both references`, with_writer(mode, function()
 				local k = kit_design(mode)
-				local zip = Library.export(k.d, "pen-project")
+				local zip = Library.export(k.d, (SavedNames.KEY .. "-project"))
 				local names, manifest = {}, nil
 				for _, a in zip.assets or {} do
 					names[a.name] = a
@@ -1120,15 +1121,15 @@ if SRC.fonts then
 				end
 				eq(status[LOCKED], "restricted", "the record says the restricted font was left out")
 				ok(status[PREVIEW] ~= nil and status[PREVIEW] ~= "ok", "and the preview-only one too: " .. tostring(status[PREVIEW]))
-				local kept = shaped(zip.text, mode, "the ZIP's .pen")
-				ok(kept[LOCKED] and kept[PREVIEW], "the ZIP's .pen keeps both references")
+				local kept = shaped(zip.text, mode, "the ZIP's design file")
+				ok(kept[LOCKED] and kept[PREVIEW], "the ZIP's design file keeps both references")
 				eq(kept[FONT], SRC.fonts.family, "and points at the font file the ZIP carries")
 			end))
 		end
 
 		-- ── lane 09's late and shared-url opt-outs through 03's Save with assets (the plan, then the
 		-- confirmed copy) and the project ZIP, after an edit, reopened from the copy and from the ZIP,
-		-- and in HTML; under both writers and from both .pen font forms. The withheld face's bytes
+		-- and in HTML; under both writers and from both design file font forms. The withheld face's bytes
 		-- must reach none of them; an authorized control face on another file must reach each. ──
 		if SRC.fonts.changed_ttf then
 			local WITHHELD, CONTROL = "fonts/Withheld.ttf", "fonts/Control.ttf"
@@ -1140,7 +1141,7 @@ if SRC.fonts then
 				end
 				return t
 			end
-			-- a .pen with the withheld face (opted out) and an authorized control face on another file
+			-- a design file with the withheld face (opted out) and an authorized control face on another file
 			local function opt_text(input: string, shared: boolean, optout: { any }): string
 				local fonts
 				if input == "flat" then
@@ -1182,14 +1183,14 @@ if SRC.fonts then
 							reset_log()
 							nrun += 1
 							local dir = `/fixtures/optout-{nrun}`
-							local path = dir .. "/opt.pen"
+							local path = dir .. ("/opt" .. SavedNames.EXT)
 							local text = opt_text(input, sc.shared, sc.optout)
 							disk_write(path, text)
 							picked[path] = true
-							local m = Library.import({ format = "pen", text = text, name = `Opt {nrun}`, assets = ASSETS() })
+							local m = Library.import({ format = SavedNames.KEY, text = text, name = `Opt {nrun}`, assets = ASSETS() })
 							local d = Designs.get(m.did)
 							local src = source_of(d)
-							F.linked_open({ did = d.did, version = d.version }, { path = path, name = "opt.pen" }, text)
+							F.linked_open({ did = d.did, version = d.version }, { path = path, name = ("opt" .. SavedNames.EXT) }, text)
 							local links = TypeFonts.links(d.did)
 							ok(links[WITHHELD] and links[CONTROL], "both faces linked")
 							local ws = 0
@@ -1216,7 +1217,7 @@ if SRC.fonts then
 							ok(string.find(css, SRC.fonts.changed_ttf, 1, true) ~= nil, "HTML: the control face is embedded")
 							-- 03's Save with assets
 							local copies = dir .. "/copy"
-							local out = { path = copies .. "/opt.pen", name = "opt.pen" }
+							local out = { path = copies .. ("/opt" .. SavedNames.EXT), name = ("opt" .. SavedNames.EXT) }
 							next_save = out
 							F.save_as(src, true)
 							local v = (states["design-lab.files.view"]:peek() or {})[d.did]
@@ -1247,19 +1248,19 @@ if SRC.fonts then
 							end
 							ok(kept, "the written copy keeps the opt-out on a url it writes")
 							-- the project ZIP
-							local zip = Library.export(d, "pen-project")
+							local zip = Library.export(d, (SavedNames.KEY .. "-project"))
 							local zcontrol = false
 							for _, a in zip.assets or {} do
 								ok(a.base64 ~= SRC.fonts.ttf, "no withheld bytes in the ZIP under any name: " .. tostring(a.name))
 								zcontrol = zcontrol or a.base64 == SRC.fonts.changed_ttf
 							end
 							ok(zcontrol, "the ZIP carries the control face")
-							shaped(zip.text, mode, "the ZIP's .pen")
-							-- reopened (the loose copy, and the ZIP's .pen), with the withheld file on hand again
+							shaped(zip.text, mode, "the ZIP's design file")
+							-- reopened (the loose copy, and the ZIP's design file), with the withheld file on hand again
 							for which, rtext in { copy = written, zip = zip.text } do
-								local rm = Library.import({ format = "pen", text = rtext, name = `Opt {nrun} {which}`, assets = ASSETS() })
+								local rm = Library.import({ format = SavedNames.KEY, text = rtext, name = `Opt {nrun} {which}`, assets = ASSETS() })
 								local rd = Designs.get(rm.did)
-								local rzip = Library.export(rd, "pen-project")
+								local rzip = Library.export(rd, (SavedNames.KEY .. "-project"))
 								local rc = false
 								for _, a in rzip.assets or {} do
 									ok(a.base64 ~= SRC.fonts.ttf, `reopened {which}: no withheld bytes in its ZIP: {tostring(a.name)}`)
@@ -1293,18 +1294,18 @@ if SRC.fonts then
 			ok(key2 and key2 ~= key1, "the reloaded font is a different stored face, linked to the design")
 			-- the folder of the first copy still has the old bytes: kept, never overwritten
 			local stale = PDIR .. "/копия/" .. FONT
-			local v1 = save_with_assets({ path = PDIR .. "/копия/kit 2.pen", name = "kit 2.pen" })
+			local v1 = save_with_assets({ path = PDIR .. ("/копия/kit 2" .. SavedNames.EXT), name = ("kit 2" .. SavedNames.EXT) })
 			F.confirm_deps(psrc, v1, true)
 			eq(fs[stale].text, SRC.fonts.ttf, "the stale companion is kept as it was")
-			local t = toasted("Saved kit 2.pen")
+			local t = toasted(("Saved kit 2" .. SavedNames.EXT))
 			ok(t and t.body and string.find(t.body, "existing kept", 1, true), "and the save says so: " .. tostring(t and t.body))
 			-- a fresh folder gets the changed bytes; the plan was shown again first
-			local v2 = save_with_assets({ path = PDIR .. "/новая/kit.pen", name = "kit.pen" })
+			local v2 = save_with_assets({ path = PDIR .. ("/новая/kit" .. SavedNames.EXT), name = ("kit" .. SavedNames.EXT) })
 			F.confirm_deps(psrc, v2, true)
 			eq(fs[PDIR .. "/новая/" .. FONT].text, SRC.fonts.changed_ttf, "the copy gets the changed bytes")
 			eq(fs[PDIR .. "/новая/" .. LOCKED], nil, "still no restricted bytes")
 			eq(fs[PDIR .. "/новая/" .. PREVIEW], nil, "still no preview-only bytes")
-			local zip = Library.export(pd, "pen-project")
+			local zip = Library.export(pd, (SavedNames.KEY .. "-project"))
 			for _, a in zip.assets or {} do
 				if a.name == FONT then
 					eq(a.base64, SRC.fonts.changed_ttf, "the ZIP has the changed bytes too")
@@ -1326,7 +1327,7 @@ if SRC.fonts then
 			psrc = source_of(pd)
 			local base = Check.baseline(z, pd.did)
 			eq(base and base.children[1].name, "Kit from the other app", "the baseline is the reloaded file, not the first one opened")
-			local r = Library.export(pd, "pen")
+			local r = Library.export(pd, SavedNames.KEY)
 			local report = r.check and r.check.report
 			eq(report and #(report.losses or {}), 0, "so the other app's change is not reported as a loss")
 		end)
@@ -1334,7 +1335,7 @@ if SRC.fonts then
 		test("26+03: if lane 26's rebase fails on Reload from disk, the next copy still gets the new companion bytes", function()
 			reset_log()
 			local function zip_font()
-				for _, a in Library.export(pd, "pen-project").assets or {} do
+				for _, a in Library.export(pd, (SavedNames.KEY .. "-project")).assets or {} do
 					if a.name == FONT then
 						return if a.base64 == SRC.fonts.ttf then "new" elseif a.base64 == SRC.fonts.changed_ttf then "old" else "other"
 					end
@@ -1353,7 +1354,7 @@ if SRC.fonts then
 			pd = Designs.get(pd.did)
 			psrc = source_of(pd)
 			local zipped = zip_font()
-			local v = save_with_assets({ path = PDIR .. "/после/kit.pen", name = "kit.pen" })
+			local v = save_with_assets({ path = PDIR .. ("/после/kit" .. SavedNames.EXT), name = ("kit" .. SavedNames.EXT) })
 			F.confirm_deps(psrc, v, true)
 			eq(fs[PDIR .. "/после/" .. FONT].text, SRC.fonts.ttf, "the copy has the bytes the reload brought, not a cached export's")
 			-- lane 26's ZIP right after the failed rebase, within its cache time (26 keys its cache on
@@ -1388,7 +1389,7 @@ if SRC.fonts then
 			-- its Save with assets writes the font from the store, through the restarted service
 			local cd = Designs.get(r.did)
 			local cs = source_of(cd)
-			next_save = { path = PDIR .. "/холодный/kit.pen", name = "kit.pen" }
+			next_save = { path = PDIR .. ("/холодный/kit" .. SavedNames.EXT), name = ("kit" .. SavedNames.EXT) }
 			F.save_as(cs, true)
 			local v = deps_view(cd)
 			eq(v and v.kind, "deps", "the plan shows")
@@ -1400,11 +1401,11 @@ if SRC.fonts then
 		end)
 	end
 
-	-- ── Pen 2.0.2's flat fonts (lane 09's PEN_FLAT, pinned on here, then off, then the built value): loose save and reopen ──
+	-- ── version 2.0.2's flat fonts (lane 09's FLAT_FONTS, pinned on here, then off, then the built value): loose save and reopen ──
 	if SRC.fonts.changed_ttf then
 		local FDIR = "/fixtures/плоский"
 		local VFURL, ITURL, OPTURL, LOCKED = "fonts/Synthetic-VF.ttf", "fonts/Synthetic-Italic.ttf", "fonts/Synthetic-Bold.ttf", "fonts/Locked.ttf"
-		local PEN_KEYS = { name = true, url = true, style = true, weight = true, axes = true }
+		local DESIGN_FILE_KEYS = { name = true, url = true, style = true, weight = true, axes = true }
 		local FTEXT = z.json.encode({ version = "2.6",
 			fonts = { -- the grouped form an earlier Lab build wrote, its opt-out as bundle = false
 				{ name = SRC.fonts.family, styles = {
@@ -1421,7 +1422,7 @@ if SRC.fonts then
 				{ type = "text", id = "c", content = "A", fontFamily = SRC.fonts.restricted_family },
 			} } } })
 		local BYTES = { [FONT] = SRC.fonts.ttf, [VFURL] = SRC.fonts.changed_ttf, [ITURL] = SRC.fonts.ttf, [OPTURL] = SRC.fonts.changed_ttf, [LOCKED] = SRC.fonts.restricted_ttf }
-		-- what ui.pen_assets (pen_assets.rs) hands the import for a picked .pen: the files its
+		-- what ui.design_companions (companions.rs) hands the import for a picked design file: the files its
 		-- root fonts name under fonts/, flat entries or grouped, that exist beside it
 		local function companions(dir, text)
 			local out, seen = {}, {}
@@ -1438,7 +1439,7 @@ if SRC.fonts then
 		end
 		local function flat_save(dd, path)
 			local s = source_of(dd)
-			next_save = { path = path, name = "flat.pen" }
+			next_save = { path = path, name = ("flat" .. SavedNames.EXT) }
 			F.save_as(s, true)
 			local v = (states["design-lab.files.view"]:peek() or {})[dd.did]
 			eq(v and v.kind, "deps", "the plan shows")
@@ -1452,14 +1453,14 @@ if SRC.fonts then
 			for i, e in data.fonts or {} do
 				ok(type(e.url) == "string" and e.styles == nil, `{label}: entry {i} is one flat face`)
 				for k in e do
-					ok(PEN_KEYS[k] == true, `{label}: entry {i} carries only Pen's keys, not {k}`)
+					ok(DESIGN_FILE_KEYS[k] == true, `{label}: entry {i} carries only the format's keys, not {k}`)
 				end
 				by[e.url] = e
 			end
 			eq(#(data.fonts or {}), 5, label .. ": one entry per face")
 			local vf = by[VFURL]
 			ok(vf and type(vf.weight) == "table" and vf.weight[1] == 100 and vf.weight[2] == 900, label .. ": the wght axis is the weight pair")
-			eq(by[ITURL] and by[ITURL].style, "italic", label .. ": italic is Pen's style")
+			eq(by[ITURL] and by[ITURL].style, "italic", label .. ": italic is the format's style")
 			eq(by[OPTURL] and by[OPTURL].weight, 700, label .. ": the opted-out face keeps its reference")
 			local oo = data.zeron and data.zeron.typeFontOptOut or {}
 			eq(#oo == 1 and oo[1].url, OPTURL, label .. ": the opt-out names that face's url")
@@ -1493,43 +1494,43 @@ if SRC.fonts then
 			eq(links[OPTURL], nil, label .. ": no file came for the opted-out face")
 		end
 
-		test("09+26+03 Pen 2.0.2 flat fonts: a loose copy saves flat, its files beside it, and reopens with the same faces and opt-out", function()
+		test("09+26+03 version 2.0.2 flat fonts: a loose copy saves flat, its files beside it, and reopens with the same faces and opt-out", function()
 			reset_log()
 			local opened = {}
 			for url, b in BYTES do
 				table.insert(opened, { url = url, data = b })
 			end
-			local m = Library.import({ format = "pen", text = FTEXT, name = "Flat", assets = opened })
+			local m = Library.import({ format = SavedNames.KEY, text = FTEXT, name = "Flat", assets = opened })
 			local fd = Designs.get(m.did)
-			local was = TypeFonts.PEN_FLAT
-			TypeFonts.PEN_FLAT = true
+			local was = TypeFonts.FLAT_FONTS
+			TypeFonts.FLAT_FONTS = true
 			local okr, err = pcall(function()
-				local first = flat_save(fd, FDIR .. "/flat.pen")
+				local first = flat_save(fd, FDIR .. ("/flat" .. SavedNames.EXT))
 				check_flat(first, FDIR, "first copy")
 				-- reopen the copy from what is beside it, then save it loose again
-				local again = Library.import({ format = "pen", text = first, name = "Flat again", assets = companions(FDIR, first) })
+				local again = Library.import({ format = SavedNames.KEY, text = first, name = "Flat again", assets = companions(FDIR, first) })
 				local ad = Designs.get(again.did)
 				check_grouped(ad, "reopened")
-				local second = flat_save(ad, FDIR .. "/второй/flat.pen")
+				local second = flat_save(ad, FDIR .. ("/второй/flat" .. SavedNames.EXT))
 				check_flat(second, FDIR .. "/второй", "second copy")
-				-- with PEN_FLAT off, the same design writes the grouped form (old readers' control)
-				-- (after an edit: lane 26 caches an unchanged design's export, and PEN_FLAT is a
+				-- with FLAT_FONTS off, the same design writes the grouped form (old readers' control)
+				-- (after an edit: lane 26 caches an unchanged design's export, and FLAT_FONTS is a
 				-- constant in the product, never part of that cache's key)
-				TypeFonts.PEN_FLAT = false
+				TypeFonts.FLAT_FONTS = false
 				ad.doc.children[1].name = "Grouped"
 				local c = Designs.commit(ad, "Edit", "person")
 				emit("changed", { did = ad.did, version = c.version })
-				local grouped = z.json.decode(flat_save(ad, FDIR .. "/grouped/flat.pen"))
+				local grouped = z.json.decode(flat_save(ad, FDIR .. ("/grouped/flat" .. SavedNames.EXT)))
 				local n = 0
 				for _, fam in grouped.fonts or {} do
-					ok(type(fam.styles) == "table", "PEN_FLAT off: grouped " .. tostring(fam.name))
+					ok(type(fam.styles) == "table", "FLAT_FONTS off: grouped " .. tostring(fam.name))
 					n += #(fam.styles or {})
 				end
-				eq(n, 5, "PEN_FLAT off: every face, grouped")
+				eq(n, 5, "FLAT_FONTS off: every face, grouped")
 			end)
-			TypeFonts.PEN_FLAT = was
+			TypeFonts.FLAT_FONTS = was
 			assert(okr, err)
-			eq(TypeFonts.PEN_FLAT, BUILT_FLAT, "PEN_FLAT is back to its built value outside this test")
+			eq(TypeFonts.FLAT_FONTS, BUILT_FLAT, "FLAT_FONTS is back to its built value outside this test")
 		end)
 	end
 end
@@ -1546,7 +1547,7 @@ local function mixed()
 	return {
 		dropped("photo.png", PNG),
 		dropped("logo.svg", "<svg xmlns='http://www.w3.org/2000/svg'><rect width='4' height='4'/></svg>"),
-		dropped("other.pen", TEXT0),
+		dropped(("other" .. SavedNames.EXT), TEXT0),
 		dropped("site.zcapture.json", "{\"format\":\"zcapture/1\"}"),
 		dropped("Synthetic.ttf", "AAEAAA=="),
 		dropped("tool.exe", "MZ"),
@@ -1581,14 +1582,14 @@ test("drops on the canvas: each file reaches one owner once", function()
 	eq(n.edits, 1, "placed in one edit")
 	eq(n.capture, 1, "the capture imported once (lane 20)")
 	eq(LOG.dom_import[1].did, d.did, "into the open design")
-	eq(n.opened, 1, "the .pen opened once (lane 03)")
-	eq(LOG.opened[1], DROP .. "other.pen", "the dropped .pen")
+	eq(n.opened, 1, "the design file opened once (lane 03)")
+	eq(LOG.opened[1], DROP .. ("other" .. SavedNames.EXT), "the dropped design file")
 	eq(n.fonts, 1, "the font loaded once (lane 03)")
 	ok(toasted("1 file not supported here"), "the .exe refused")
 	eq(count(LOG.reads, DROP .. "photo.png"), 1, "the picture read once")
 	eq(count(LOG.reads, DROP .. "site.zcapture.json"), 1, "the capture read once")
 	eq(count(LOG.reads, DROP .. "tool.exe"), 0, "the refused file never read")
-	ok(F.grants[DROP .. "other.pen"] ~= nil, "the design kept as a write grant")
+	ok(F.grants[DROP .. ("other" .. SavedNames.EXT)] ~= nil, "the design kept as a write grant")
 	eq(F.grants[DROP .. "photo.png"], nil, "a picture is not")
 	eq(F.grants[DROP .. "site.zcapture.json"], nil, "a capture is not")
 	eq(F.grants[DROP .. "tool.exe"], nil, "a refused file is not")
@@ -1614,7 +1615,7 @@ test("drops on the canvas without the Shell's services reach no lane 03 owner; t
 	Media.drop(src, mixed(), 10, 10, index, VIEW, none)
 	local n = deliveries()
 	eq(n.capture, 0, "no capture import without the file session")
-	eq(n.opened, 0, "no .pen opened without the file session")
+	eq(n.opened, 0, "no design file opened without the file session")
 	eq(n.fonts, 0, "no font loaded without the file session")
 	local ctx = { source = src }
 	local release = Host.attach(ctx) -- what the Shell runs for an editor
@@ -1622,7 +1623,7 @@ test("drops on the canvas without the Shell's services reach no lane 03 owner; t
 	Media.drop(src, mixed(), 10, 10, index, VIEW, none)
 	n = deliveries()
 	eq(n.capture, 1, "the capture imported once (lane 20)")
-	eq(n.opened, 1, "the .pen opened once (lane 03)")
+	eq(n.opened, 1, "the design file opened once (lane 03)")
 	eq(n.fonts, 1, "the font loaded once (lane 03)")
 	eq(n.image_put, 1, "the picture stored once (lane 12)")
 	release()
@@ -1638,7 +1639,7 @@ test("drops on a panel with the board open: the same single deliveries", functio
 	eq(n.image_put, 1, "picture once")
 	eq(n.svg, 1, "SVG once")
 	eq(n.capture, 1, "capture once")
-	eq(n.opened, 1, ".pen once")
+	eq(n.opened, 1, "design file once")
 	eq(n.fonts, 1, "font once")
 end)
 
@@ -1649,7 +1650,7 @@ test("drops on a panel with no board: lane 03 keeps the pictures, still once", f
 	local n = deliveries()
 	eq(n.image_put, 1, "picture stored once (lane 03's own fill path)")
 	eq(n.capture, 1, "capture once")
-	eq(n.svg + n.opened, 2, "SVG and .pen each once (both open as designs)")
+	eq(n.svg + n.opened, 2, "SVG and design file each once (both open as designs)")
 	eq(n.fonts, 1, "font once")
 end)
 
@@ -1681,11 +1682,11 @@ end)
 -- file_prepare/file_saved, file_recovery, file_workspace and file_recents, and does Save, reveal
 -- and every read or write in the window. Each test names the ledger row it is evidence for.
 local LDIR = "/fixtures/ledger"
-local LPATH = LDIR .. "/kit.pen"
+local LPATH = LDIR .. ("/kit" .. SavedNames.EXT)
 local LTEXT = z.json.encode({ version = "2.6", children = { { type = "frame", id = "kit", name = "Kit", width = 120, height = 80, children = {
 	{ type = "rectangle", id = "pic", width = 40, height = 40, fill = { type = "image", url = "images/pic.png", mode = "fill" } },
 } } } })
-local LFILE = { path = LPATH, name = "kit.pen" }
+local LFILE = { path = LPATH, name = ("kit" .. SavedNames.EXT) }
 local ld, lsrc
 local function ledit(name)
 	ld = Designs.get(ld.did)
@@ -1702,14 +1703,14 @@ local function recent_for(path)
 	return nil
 end
 
-test("[006] a picked .pen opens linked in place; the file is unchanged until a save", function()
+test("[006] a picked design file opens linked in place; the file is unchanged until a save", function()
 	reset_log()
 	disk_write(LPATH, LTEXT)
 	picked[LPATH] = true
 	-- what the opener does with a picked file: read it, import it with its companions, link it
 	local text = fs[LPATH].text
 	local pic = Images.put(PNG)
-	local m = Library.import({ format = "pen", text = text, name = "Kit", assets = { { url = "images/pic.png", key = pic.key } } })
+	local m = Library.import({ format = SavedNames.KEY, text = text, name = "Kit", assets = { { url = "images/pic.png", key = pic.key } } })
 	ld = Designs.get(m.did)
 	lsrc = source_of(ld)
 	F.linked_open({ did = ld.did, version = ld.version }, LFILE, text)
@@ -1720,10 +1721,10 @@ test("[006] a picked .pen opens linked in place; the file is unchanged until a s
 	ledit("Edited")
 	eq(F.status(ld.did).state, "unsaved", "an edit is unsaved, not written")
 	eq(fs[LPATH].text, LTEXT, "the file is unchanged")
-	-- a picked file that is not a .pen is imported as a copy and never linked
-	local svg = Library.import({ format = "pen", text = LTEXT, name = "Not a pen" })
+	-- a picked file that is not a design file is imported as a copy and never linked
+	local svg = Library.import({ format = SavedNames.KEY, text = LTEXT, name = "Not a file" })
 	F.linked_open({ did = svg.did, version = 0 }, { path = LDIR .. "/logo.svg", name = "logo.svg" }, "<svg/>")
-	eq(served.file_status({ did = svg.did }).link, nil, "a non-.pen file is never linked")
+	eq(served.file_status({ did = svg.did }).link, nil, "a non-design file file is never linked")
 end)
 
 test("[007] Save writes in place with the disk guard; Save As moves the link; autosave writes after idle", function()
@@ -1738,7 +1739,7 @@ test("[007] Save writes in place with the disk guard; Save As moves the link; au
 	-- Save As: the link moves, the old file stays as it was
 	reset_log()
 	local before = fs[LPATH].text
-	local moved = { path = LDIR .. "/kit 2.pen", name = "kit 2.pen" }
+	local moved = { path = LDIR .. ("/kit 2" .. SavedNames.EXT), name = ("kit 2" .. SavedNames.EXT) }
 	next_save = moved
 	ledit("Moved")
 	F.save_as(lsrc, false)
@@ -1782,7 +1783,7 @@ test("[003] rename keeps the file link; duplicate copies the whole design, unlin
 		ok(f.did ~= cd.did, "and not in recent files")
 	end
 	-- the copy's export is lane 26's, with the same companions
-	local zc, zo = Library.export(cd, "pen-project"), Library.export(ld, "pen-project")
+	local zc, zo = Library.export(cd, (SavedNames.KEY .. "-project")), Library.export(ld, (SavedNames.KEY .. "-project"))
 	eq(#(zc.assets or {}), #(zo.assets or {}), "the copy packages the same companions")
 	-- editing the copy leaves the original and its file alone
 	cd.doc.children[1].name = "Only the copy"
@@ -1905,7 +1906,7 @@ end)
 -- its dependency record, fonts, missing and restricted files); [010] also has the crash test.
 
 -- ── [003] delete with duplicates, both ways, and stale handles ───────────
--- The service's `delete` (service.luau): lane 26's pen_project.forget, then Designs.delete, then the
+-- The service's `delete` (service.luau): lane 26's design_project.forget, then Designs.delete, then the
 -- `designs` event with `deleted`.
 local function delete_design(did)
 	Project.forget(did)
@@ -1913,20 +1914,20 @@ local function delete_design(did)
 	emit("designs", { deleted = did })
 end
 local function fresh_linked(name)
-	local path = LDIR .. "/" .. name .. ".pen"
+	local path = LDIR .. "/" .. name .. SavedNames.EXT
 	disk_write(path, LTEXT)
 	picked[path] = true
 	local pic = Images.put(PNG)
-	local m = Library.import({ format = "pen", text = LTEXT, name = name, assets = { { url = "images/pic.png", key = pic.key } } })
+	local m = Library.import({ format = SavedNames.KEY, text = LTEXT, name = name, assets = { { url = "images/pic.png", key = pic.key } } })
 	local dd = Designs.get(m.did)
-	local file = { path = path, name = name .. ".pen" }
+	local file = { path = path, name = name .. SavedNames.EXT }
 	F.linked_open({ did = dd.did, version = dd.version }, file, LTEXT)
 	return dd, source_of(dd), file
 end
 local function stale_handles_refused(did, label)
 	for _, call in {
 		{ "file_status", { did = did } }, { "file_prepare", { did = did, reason = "save" } },
-		{ "file_autosave", { did = did, on = true } }, { "file_link", { did = did, path = LDIR .. "/x.pen" } },
+		{ "file_autosave", { did = did, on = true } }, { "file_link", { did = did, path = LDIR .. ("/x" .. SavedNames.EXT) } },
 		{ "file_unlink", { did = did } }, { "duplicate", { did = did } },
 		{ "file_reload", { did = did, text = LTEXT } },
 	} do
@@ -1939,7 +1940,7 @@ test("[003] duplicate, delete the copy, reopen the original: the original and it
 	local od, os_, ofile = fresh_linked("orig-a")
 	local before_doc = z.json.encode(Designs.get(od.did).doc)
 	local before_links = z.json.encode(Images.links(od.did))
-	local before_zip = Library.export(od, "pen-project")
+	local before_zip = Library.export(od, (SavedNames.KEY .. "-project"))
 	local copy = served.duplicate({ did = od.did })
 	local csrc = source_of(Designs.get(copy.did))
 	delete_design(copy.did)
@@ -1952,7 +1953,7 @@ test("[003] duplicate, delete the copy, reopen the original: the original and it
 	eq(z.json.encode(Designs.get(od.did).doc), before_doc, "with its document")
 	eq(z.json.encode(Images.links(od.did)), before_links, "and its picture links")
 	ok(Images.get(string.sub(Images.links(od.did)["images/pic.png"], 5)) ~= nil, "whose bytes are still stored")
-	local zip = Library.export(od, "pen-project")
+	local zip = Library.export(od, (SavedNames.KEY .. "-project"))
 	eq(zip.text, before_zip.text, "its export is unchanged")
 	eq(served.file_status({ did = od.did }).link.path, ofile.path, "still linked to its file")
 	eq(fs[ofile.path].text, LTEXT, "which is untouched")
@@ -1975,7 +1976,7 @@ test("[003] inverse: duplicate, delete the original: the copy stays whole and th
 	local cd = Designs.get(copy.did)
 	local copy_doc = z.json.encode(cd.doc)
 	local copy_pic = Images.links(cd.did)["images/pic.png"]
-	local copy_zip = Library.export(cd, "pen-project")
+	local copy_zip = Library.export(cd, (SavedNames.KEY .. "-project"))
 	delete_design(od.did)
 	stale_handles_refused(od.did, "original")
 	reset_log()
@@ -1986,7 +1987,7 @@ test("[003] inverse: duplicate, delete the original: the copy stays whole and th
 	eq(z.json.encode(Designs.get(cd.did).doc), copy_doc, "the copy's document is whole")
 	eq(Images.links(cd.did)["images/pic.png"], copy_pic, "its picture link is kept")
 	ok(Images.get(string.sub(copy_pic, 5)) ~= nil, "with its bytes")
-	local zip = Library.export(cd, "pen-project")
+	local zip = Library.export(cd, (SavedNames.KEY .. "-project"))
 	eq(#(zip.assets or {}), #(copy_zip.assets or {}), "its export packages the same companions")
 	eq(served.file_status({ did = cd.did }).link, nil, "the copy is still linked to no file")
 	-- the file's recent entry no longer names a design: reopening reads the file again
@@ -2004,7 +2005,7 @@ test("26+03: a picture with new bytes under the same url reaches the next copy, 
 	reset_log()
 	local PNG2 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
 	local od, osrc, ofile = fresh_linked("pic-change")
-	local _ = Library.export(od, "pen-project") -- lane 26's cache now holds the first picture
+	local _ = Library.export(od, (SavedNames.KEY .. "-project")) -- lane 26's cache now holds the first picture
 	local newpic = Images.put(PNG2)
 	local real = Check.remember
 	Check.remember = function() error("remember failed (test)") end
@@ -2015,7 +2016,7 @@ test("26+03: a picture with new bytes under the same url reaches the next copy, 
 	eq(Images.links(od.did)["images/pic.png"], "img:" .. newpic.key, "the design now links the new picture")
 	od = Designs.get(od.did)
 	osrc = source_of(od)
-	next_save = { path = LDIR .. "/pic-out/kit.pen", name = "kit.pen" }
+	next_save = { path = LDIR .. ("/pic-out/kit" .. SavedNames.EXT), name = ("kit" .. SavedNames.EXT) }
 	F.save_as(osrc, true)
 	local v = (states["design-lab.files.view"]:peek() or {})[od.did]
 	eq(v and v.kind, "deps", "the plan shows")

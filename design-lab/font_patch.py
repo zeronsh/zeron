@@ -7,7 +7,7 @@ integration, before ids are normalised). It
 - names the families installed system-wide (fontconfig's directories outside
   the home folder, which both the engine's shaper and the windows read), so
   text in them measures and draws in the real face with no bytes copied;
-- copies faces from the private lab cache (``fonts/fetch.py``), the Pen
+- copies faces from the private lab cache (``fonts/fetch.py``), the file format
   editor's own font, and common families installed only in the home folder
   (run.py gives the window its own XDG_DATA_HOME, so it can't see those)
   into ``fonts/lab/`` within a size budget;
@@ -18,10 +18,11 @@ integration, before ids are normalised). It
 
 Settings, each a keyword argument or an environment variable:
     cache      DESIGN_LAB_FONT_CACHE      (~/.local/share/zeron-design-lab/fonts)
-    assets     DESIGN_LAB_ASSETS          (~/Documents/dev/pen-assets)
+    assets     DESIGN_LAB_ASSETS          (~/Documents/dev/design-assets)
     budget_mb  DESIGN_LAB_FONT_BUDGET_MB  (10 MiB of copied font files)
     installed  DESIGN_LAB_FONTS_INSTALLED (1; 0 names no installed family)
 """
+import saved_names
 import json
 import os
 from pathlib import Path
@@ -241,7 +242,7 @@ def is_system(path):
     return not p.startswith(home + os.sep) and any(p.startswith(d + os.sep) for d in SYSTEM_DIRS)
 
 
-def pen_fonts(assets):
+def design_file_fonts(assets):
     out = []
     for base in assets:
         d = Path(base) / "out/editor/fonts"
@@ -294,7 +295,7 @@ def _family_rank(lower):
     return PRIORITY.index(lower) if lower in PRIORITY else len(PRIORITY)
 
 
-def plan(cache_files, pen_files, installed, budget, max_files=MAX_FILES, scratch=None, register=False):
+def plan(cache_files, design_file_files, installed, budget, max_files=MAX_FILES, scratch=None, register=False):
     """Decide what is named natively and what is copied.
 
     installed: [(path, faces)] from the machine. With `register`, the cache folder is one the
@@ -323,7 +324,7 @@ def plan(cache_files, pen_files, installed, budget, max_files=MAX_FILES, scratch
                     home_faces.append(dict(face, family=base, src=Path(path), source="home",
                                            rename=base != face["family"]))
     candidates = []
-    for source, files in (("cache", cache_files), ("pen", pen_files)):
+    for source, files in (("cache", cache_files), (saved_names.KEY, design_file_files)):
         for p in files:
             real = unwrap(Path(p), scratch) if scratch else (Path(p) if Path(p).suffix.lower() in FONT_EXT else None)
             if real is None:
@@ -347,7 +348,7 @@ def plan(cache_files, pen_files, installed, budget, max_files=MAX_FILES, scratch
                     continue
                 candidates.append(dict(face, src=real, source=source))
     candidates += home_faces
-    order = {"cache": 0, "pen": 1, "home": 2}
+    order = {"cache": 0, saved_names.KEY: 1, "home": 2}
     candidates.sort(key=lambda f: (_family_rank(f["family"].lower()), order[f["source"]]) + _rank(f))
     seen, copy, skipped, used = set(), [], [], 0
     for face in candidates:
@@ -648,7 +649,7 @@ def integrate(root, patch, cache=None, assets=None, budget_mb=None, installed=No
     cache = Path(cache or os.environ.get("DESIGN_LAB_FONT_CACHE") or DEFAULT_CACHE).expanduser()
     if assets is None:
         env = os.environ.get("DESIGN_LAB_ASSETS")
-        assets = [Path(env)] if env else [Path.home() / "Documents/dev/pen-assets"]
+        assets = [Path(env)] if env else [Path.home() / "Documents/dev/design-assets"]
     elif isinstance(assets, (str, Path)):
         assets = [Path(assets)]
     budget = int(float(budget_mb if budget_mb is not None else
@@ -658,15 +659,15 @@ def integrate(root, patch, cache=None, assets=None, budget_mb=None, installed=No
     machine = [(f, read_faces(f)) for f in files]
     scratch = root / ".font-scratch"
     try:
-        # Pen's editor font comes once, from the first folder that has it.
-        pens = pen_fonts(assets)
-        seen_names, pen_unique = set(), []
+        # the format's editor font comes once, from the first folder that has it.
+        pens = design_file_fonts(assets)
+        seen_names, design_file_unique = set(), []
         for pf in pens:
             if pf.name not in seen_names:
                 seen_names.add(pf.name)
-                pen_unique.append(pf)
+                design_file_unique.append(pf)
         register = _env_flag(register, "DESIGN_LAB_FONT_REGISTER", default=False)
-        p = plan(cache_fonts(cache), pen_unique, machine, budget, scratch=scratch, register=register)
+        p = plan(cache_fonts(cache), design_file_unique, machine, budget, scratch=scratch, register=register)
         out_dir = root / "fonts/lab"
         if p["copy"]:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -682,7 +683,7 @@ def integrate(root, patch, cache=None, assets=None, budget_mb=None, installed=No
                 shutil.copyfile(face["src"], out_dir / name)
             face["file"] = f"fonts/lab/{name}"
         licences = [pf for pf in (Path(a) / "out/editor/fonts/Inter-OFL.txt" for a in assets) if pf.is_file()]
-        if licences and any(f["source"] == "pen" for f in p["copy"]):
+        if licences and any(f["source"] == saved_names.KEY for f in p["copy"]):
             shutil.copyfile(licences[0], out_dir / "OFL-Inter.txt")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -720,16 +721,16 @@ def main(argv=None):
     ap.add_argument("--budget-mb", type=float)
     a = ap.parse_args(argv)
     cache = Path(a.cache or os.environ.get("DESIGN_LAB_FONT_CACHE") or DEFAULT_CACHE).expanduser()
-    assets = [Path(x) for x in a.assets] if a.assets else [Path.home() / "Documents/dev/pen-assets"]
+    assets = [Path(x) for x in a.assets] if a.assets else [Path.home() / "Documents/dev/design-assets"]
     budget = int((a.budget_mb if a.budget_mb is not None else DEFAULT_BUDGET_MB) * 1048576)
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
-        p = plan(cache_fonts(cache), pen_fonts(assets), [(f, read_faces(f)) for f in installed_files()],
+        p = plan(cache_fonts(cache), design_file_fonts(assets), [(f, read_faces(f)) for f in installed_files()],
                  budget, scratch=Path(tmp))
         json.dump({
             "cache": str(cache), "bytes": p["bytes"], "budget": budget,
             "copy": [dict(family=f["family"], weight=f["weight"], italic=f["italic"], source=f["source"],
-                          src=str(f["src"]) if f["source"] != "pen" else f["src"].name, bytes=f["size"])
+                          src=str(f["src"]) if f["source"] != saved_names.KEY else f["src"].name, bytes=f["size"])
                      for f in p["copy"]],
             "skipped": [dict(family=f["family"], weight=f["weight"], source=f["source"]) for f in p["skipped"]],
             "installed": sorted(e["family"] for e in p["native"].values() if not e.get("app")),

@@ -1,5 +1,5 @@
 --!nonstrict
--- The compositor's canvas side (reports/render.md, lane 10): Pen's effect
+-- The compositor's canvas side (reports/render.md, lane 10): the format's effect
 -- stack, blend modes, group isolation and sibling masks drawn with the zgx
 -- canvas's own primitives (fill, shadow, clip, restore), so the editor, Play,
 -- thumbnails, PNG/PDF export and agent screenshots, which all draw through
@@ -634,7 +634,7 @@ local function blur_of(c: any, P: any, i: number): number?
 end
 
 -- Open hook, before an item draws anything: a native layer for its group
--- opacity and its layer blur (Pen's saveLayer), ended after its stroke.
+-- opacity and its layer blur (the format's saveLayer), ended after its stroke.
 -- Returns the opacity its own paints and its children draw at.
 function M.open(c: any, it: any, m: any, i: number?, op: number): number
 	local mine = op * (it.op or 1)

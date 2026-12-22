@@ -9,16 +9,19 @@ then
 - checks the canvas edits: the index kept between builds, rotate drawn
   lifted, resize reading the kept lines;
 - runs tests/latency_bench/check.luau: the patched index after 120 edits of
-  every kind, snaps and guides on every Screen of the local Pen corpus, and
+  every kind, snaps and guides on every Screen of the local the file format corpus, and
   the lifted rotate's commands, against the original;
 - with ``--time``, the script time of both.
 
     python3 -B design-lab/tests/latency_test.py [--build DIR] [--assets DIR] [--time]
 
 Also runs under ``unittest discover -p '*_test.py'`` (check only). Needs luau
-and the pen-assets documents; skips without them. Writes only under $DEVTMP
+and the design-assets documents; skips without them. Writes only under $DEVTMP
 (default ~/Documents/dev/tmp).
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import argparse
 import os
 import re
@@ -35,7 +38,7 @@ sys.path.insert(0, str(LAB))
 import latency_patch  # noqa: E402
 
 BUILD = LAB / "build/design-lab"
-ASSETS = Path.home() / "Documents/dev/pen-assets/out"
+ASSETS = Path.home() / "Documents/dev/design-assets/out"
 PRELUDE = 'local ui = require("../../harness/stub").ui\n'
 
 
@@ -139,7 +142,7 @@ def prepare(build, assets, work):
     problems = analyze_pair(before, after)
     shutil.copytree(HERE / "speed_bench", work / "harness")
     shutil.copy(HERE / "latency_bench/check.luau", work / "harness/check.luau")
-    shutil.copy(HERE / "pen/json.luau", work / "harness/json.luau")
+    shutil.copy(HERE / "file_format/json.luau", work / "harness/json.luau")
     shutil.copytree(build / "engine", work / "engine")
     for v in (before, after):
         for f in (v / "tab").glob("*.luau"):
@@ -147,7 +150,7 @@ def prepare(build, assets, work):
     fx = work / "fx"
     fx.mkdir()
     names = []
-    for d in sorted((assets / "data").glob("*.pen")):
+    for d in sorted((assets / "data").glob(("*" + saved_names.EXT))):
         name = "doc_" + d.stem.replace(".", "_").replace("-", "_")
         (fx / f"{name}.luau").write_text("return [=========[" + d.read_text() + "]=========]\n")
         names.append(name)
@@ -178,7 +181,7 @@ def scratch():
 
 
 @unittest.skipUnless(shutil.which("luau") and (BUILD / "tab/canvas.luau").is_file()
-                     and any((ASSETS / "data").glob("*.pen")), "needs luau, an assembled plugin and pen-assets")
+                     and any((ASSETS / "data").glob(("*" + saved_names.EXT))), "needs luau, an assembled plugin and design-assets")
 class LatencyPatch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

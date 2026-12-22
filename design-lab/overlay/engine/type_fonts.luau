@@ -1,7 +1,7 @@
 --!nonstrict
 -- Design Lab document fonts (lane 09: audit 066-069), the service's half.
 --
--- A Design's custom fonts live in `doc.fonts` in Pen 2.0.2's shape:
+-- A Design's custom fonts live in `doc.fonts` in version 2.0.2's shape:
 --   { { name = "Family", styles = { { url, weight, italic, axes = { { tag, start, end } } } } } }
 -- with Lab-only extras per style (`key`, axis `default`, `instances`,
 -- `license`, `embedding`, `bundle`, `file`, `face`).
@@ -14,7 +14,7 @@
 -- (`M.scope`, `M.pick`): two Designs whose "Brand" are different files each
 -- draw their own, and a Design without "Brand" in its fonts never draws
 -- another's. Exports name the Design's family and carry its own bytes.
--- `url` is `font:<key>` for bytes the Lab holds, or the Pen file's own
+-- `url` is `font:<key>` for bytes the Lab holds, or the design file's own
 -- relative path (`fonts/Brand.ttf`): those resolve through `font_links`
 -- (did, url, key), filled when a file is located or a project brings it.
 --
@@ -243,7 +243,7 @@ end
 
 -- The one decision on whether a face's bytes may leave the Lab, read from
 -- the stored file's own OS/2 fsType, never from doc.fonts: a style from an
--- opened .pen carries no `bundle`, or a forged one, and a doc style can only
+-- opened design file carries no `bundle`, or a forged one, and a doc style can only
 -- restrict further. `output`: "project" (a saved copy or project archive,
 -- editable: fsType 0 or 8) or "view" (HTML, read-only: 4 as well).
 -- A stored file is one face (collections are split on import); one that is
@@ -1001,8 +1001,8 @@ local function file_name(fam: string, st: any, used: { [string]: boolean }): str
 	return `fonts/{final}.ttf`
 end
 
--- Whether a style's url names a font file beside the .pen that the native
--- reader (03's pen_assets companion rule) opens: fonts/<file> or
+-- Whether a style's url names a font file beside the design file that the native
+-- reader (03's design_companions companion rule) opens: fonts/<file> or
 -- ./fonts/<file>, one name of at most 255 bytes, not hidden, no / \ : or
 -- control characters, a font suffix. Such a url is kept as written in a
 -- standalone copy; nothing else is ever newly written as one.
@@ -1128,7 +1128,7 @@ local function is_array(t: any): boolean
 end
 M.is_array = is_array
 
--- A style's `wght` range (the first such axis, as Pen's writer takes it), or nil.
+-- A style's `wght` range (the first such axis, as the format's writer takes it), or nil.
 local function wght_range(st: any): (number?, number?)
 	if type(st) == "table" and is_array(st.axes) then
 		for _, a in st.axes do
@@ -1140,19 +1140,19 @@ local function wght_range(st: any): (number?, number?)
 	return nil, nil
 end
 
-M.FILE_FONTS = 4096 -- (faces read from one .pen, and opt-outs applied to them)
+M.FILE_FONTS = 4096 -- (faces read from one design file, and opt-outs applied to them)
 
--- Pen 2.0.2's own `fonts` in a .pen file is flat, one entry per face:
+-- version 2.0.2's own `fonts` in a design file file is flat, one entry per face:
 -- { name, url, style = "italic"?, weight = n | { lo, hi }?, axes = { { tag,
 -- start, end } }? } (its validator allows only these keys; its reader groups
--- them by name, a weight pair giving its first value). In memory, as Pen's
+-- them by name, a weight pair giving its first value). In memory, as the format's
 -- own editor does, the Lab keeps { name, styles = { { url, weight, italic,
--- axes } } }. from_pen_fonts reads the file form, and the grouped form an
+-- axes } } }. from_design_file_fonts reads the file form, and the grouped form an
 -- earlier Lab build wrote; it returns the grouped list (or nil) and the
--- entries it skipped, as Pen's reader skips them.
+-- entries it skipped, as the format's reader skips them.
 M.SKIP_SAID = 4 -- (skipped entries named one by one; the rest only counted)
 
-function M.from_pen_fonts(list: any): ({ any }?, { string })
+function M.from_design_file_fonts(list: any): ({ any }?, { string })
 	local warnings, skips = {}, 0
 	-- (a skipped entry is named only while few are: a list of millions of
 	-- them costs a count, not millions of messages)
@@ -1228,7 +1228,7 @@ function M.from_pen_fonts(list: any): ({ any }?, { string })
 			if a.url ~= "" then
 				local st = { url = a.url, weight = w, italic = a.style == "italic", axes = axes_of(a.axes, at()) }
 				if pair and not wght_range(st) then
-					-- (Pen's writer gives a wght axis as this pair; written without
+					-- (the format's writer gives a wght axis as this pair; written without
 					-- the axis, the pair is still the face's range)
 					st.axes = st.axes or {}
 					table.insert(st.axes, { tag = "wght", start = pair[1], ["end"] = pair[2] })
@@ -1237,7 +1237,7 @@ function M.from_pen_fonts(list: any): ({ any }?, { string })
 				faces += 1
 			end
 		elseif is_array(a.styles) then
-			-- (the grouped form an earlier Lab build wrote into .pen files,
+			-- (the grouped form an earlier Lab build wrote into design file files,
 			-- with a document's opt-out as bundle = false on the style)
 			for j, st in a.styles do
 				if faces >= M.FILE_FONTS then
@@ -1271,10 +1271,10 @@ function M.from_pen_fonts(list: any): ({ any }?, { string })
 	return if #out > 0 then out else nil, warnings
 end
 
--- The grouped list (as pen_fonts gives it) in Pen 2.0.2's file form, as
--- Pen's own writer makes it: families by name, a `wght` axis as the weight
+-- The grouped list (as design_file_fonts gives it) in version 2.0.2's file form, as
+-- the format's own writer makes it: families by name, a `wght` axis as the weight
 -- pair, weight 400 and upright left out, axes only when there are some.
-function M.pen_file_fonts(grouped: any): { any }?
+function M.design_file_listed_fonts(grouped: any): { any }?
 	if not is_array(grouped) then
 		return nil
 	end
@@ -1317,12 +1317,12 @@ function M.pen_file_fonts(grouped: any): { any }?
 	return if #out > 0 then out else nil
 end
 
--- Whether .pen files get Pen's flat `fonts` (pen_file_fonts): on. Every lane
+-- Whether design file files get the format's flat `fonts` (design_file_listed_fonts): on. Every lane
 -- that reads written font data reads the flat form as well as the grouped one
--- (03's pen_assets.rs and file_link, 26's pen_check and pen_deps, and this
+-- (03's companions.rs and file_link, 26's design_file_check and design_file_deps, and this
 -- module's opt-outs, older variable-face entries included), so files from
 -- earlier Lab builds still open. Tests run both writers whatever this says.
-M.PEN_FLAT = true
+M.FLAT_FONTS = true
 
 -- Faces and opt-outs are found by family name, then url, then a short
 -- `place` (italic and range or weight), each a table level of its own: a name
@@ -1349,8 +1349,8 @@ local function level(t: any, a: string, b: string, make: boolean): any
 	return y
 end
 
--- A face's weight as it reads back from either form: Pen's writer leaves
--- weight 0 out as it does 400, so its reader (and from_pen_fonts) gives 400.
+-- A face's weight as it reads back from either form: the format's writer leaves
+-- weight 0 out as it does 400, so its reader (and from_design_file_fonts) gives 400.
 local function face_weight(w: any): number
 	return if type(w) == "number" and w ~= 0 then w else 400
 end
@@ -1358,7 +1358,7 @@ end
 -- One opt-out entry for the document's "zeron" block. Besides { url, weight,
 -- italic } (what earlier Lab builds wrote and read) it names the face as it
 -- reads back from either form: its family, its `wght` range when it has one
--- (Pen's flat form keeps the range and loses the nominal weight), and which
+-- (the format's flat form keeps the range and loses the nominal weight), and which
 -- of the faces under that family name with that url, italic and range or
 -- weight it is (`count` spans the whole list: the reader joins families
 -- written under one name).
@@ -1377,7 +1377,7 @@ M.optout_entry = optout_entry
 -- its family with that url, italic and range (or weight, for a face without
 -- one); an older entry matches its url, weight and italic (and family, when it
 -- names one) exactly, or, when no face does, every variable face on that same
--- url with that italic (and family) whose wght range holds the weight: Pen's
+-- url with that italic (and family) whose wght range holds the weight: the format's
 -- flat form reads a variable face back at its range's start, and the faces it
 -- can no longer tell apart share the one file, which stays home whichever of
 -- them is marked (a file one style opts out of travels for none). An entry
@@ -1425,7 +1425,7 @@ function M.apply_optout(fonts: any, list: any): { string }
 		return at and at[k]
 	end
 	-- variable faces by family (and "" for any), url and italic, for an older
-	-- entry nothing matches exactly: Pen's flat form reads a variable face
+	-- entry nothing matches exactly: the format's flat form reads a variable face
 	-- back at its range's start, so the weight such an entry states (its
 	-- nominal one) is found in the range instead
 	local ranged_any, ranged_named = {}, {}
@@ -1590,11 +1590,11 @@ function M.withhold_all(fonts: any)
 	end
 end
 
--- doc.fonts as Pen 2.0.2 writes it: only url, weight, italic and axes
+-- doc.fonts as version 2.0.2 writes it: only url, weight, italic and axes
 -- { tag, start, end }, with `url` from `paths` ({ [old url] = path }).
 -- Second: the styles the document opted out of bundling (optout_entry),
 -- Lab data for the document's "zeron" block, or nil.
-function M.pen_fonts(fonts: any, paths: { [string]: string }?): ({ any }?, { any }?)
+function M.design_file_fonts(fonts: any, paths: { [string]: string }?): ({ any }?, { any }?)
 	if not is_array(fonts) then
 		return nil, nil
 	end
@@ -1633,10 +1633,10 @@ function M.pen_fonts(fonts: any, paths: { [string]: string }?): ({ any }?, { any
 	return if #out > 0 then out else nil, optout
 end
 
--- For pen_project.export: points the Pen copy's fonts at `fonts/…` and, in
+-- For design_project.export: points the file format copy's fonts at `fonts/…` and, in
 -- a project archive, adds the files ({ name, font = key, base64 }). True when the
 -- document text changed.
-function M.export_pen(d: any, data: any, archive: boolean, files: { any }, seen: { [string]: boolean }, warnings: { string }): boolean
+function M.export_design_file(d: any, data: any, archive: boolean, files: { any }, seen: { [string]: boolean }, warnings: { string }): boolean
 	if type(d.doc.fonts) ~= "table" or #d.doc.fonts == 0 or type(data) ~= "table" or data[1] ~= nil then
 		return false
 	end
@@ -1654,9 +1654,9 @@ function M.export_pen(d: any, data: any, archive: boolean, files: { any }, seen:
 		end
 	end
 	local optout
-	data.fonts, optout = M.pen_fonts(d.doc.fonts, paths)
-	if M.PEN_FLAT then
-		data.fonts = M.pen_file_fonts(data.fonts)
+	data.fonts, optout = M.design_file_fonts(d.doc.fonts, paths)
+	if M.FLAT_FONTS then
+		data.fonts = M.design_file_listed_fonts(data.fonts)
 	end
 	-- (the opt-out as the urls are written here; none written for a
 	-- document without one)
@@ -1722,7 +1722,7 @@ function M.forget(did: string)
 	generation += 1
 end
 
--- Font files a Pen project brought ({ url, data = base64 }) for doc.fonts urls.
+-- Font files a design project brought ({ url, data = base64 }) for doc.fonts urls.
 function M.link_assets(d: any, assets: any): number
 	local count = 0
 	if type(assets) ~= "table" or type(d.doc.fonts) ~= "table" then
@@ -1830,7 +1830,7 @@ function M.font_face_css(did: string?, doc: any, opts: any?): string
 			if k and st.bundle ~= false and not (file and withheld[file]) and select(2, embeddable(k, output)) and (used == nil or used[M.scoped_name(k)] or (not installed and used[fam.name])) then
 				local r = query("SELECT data FROM type_font_files WHERE key = ?", { k })[1]
 				-- (only numbers, a cleaned name and stored base64 reach the CSS:
-				-- doc.fonts may come from an imported .pen)
+				-- doc.fonts may come from an imported design file)
 				local data = r and type(r.data) == "string" and string.match(r.data, "^[%w%+/=]+$")
 				if data then
 					local function weight(v: any): number?

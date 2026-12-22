@@ -1,7 +1,7 @@
 -- Scoped project files (audit 187): the text files a design uses, such as
--- shaders and scripts, under the same rules as Pen's ReadAsset, WriteAsset
--- and EditAsset. Files live in the design's project record (`pen_projects`
--- sources), so a Pen project export carries them. Nothing touches disk.
+-- shaders and scripts, under the same rules as the format's ReadAsset, WriteAsset
+-- and EditAsset. Files live in the design's project record (`design_projects`
+-- sources), so a design project export carries them. Nothing touches disk.
 local M = {}
 
 M.LIMIT = 1024 * 1024

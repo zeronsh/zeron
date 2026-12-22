@@ -1,5 +1,5 @@
 /// `c:layer`'s options (lane 10, render-native.md): `opacity`, `blend` (a
-/// name, Pen's and CSS's spellings too), `blur` and `backdrop_blur` (CSS's,
+/// name, the format's and CSS's spellings too), `blur` and `backdrop_blur` (CSS's,
 /// twice the sigma, as `c:shadow`'s), `clip` (a path), `bounds`
 /// (`{x, y, w, h}` or `{x, y, w, h}` by position).
 fn layer_arg(options: Option<&Table>) -> mlua::Result<zgx::canvas::Layer> {

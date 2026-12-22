@@ -128,7 +128,7 @@ return {
 	shortcuts = {
 		{ section = "View", label = "Zoom in at pointer", keys = { "Z", "Click" } },
 		{ section = "View", label = "Zoom out at pointer", keys = { "Z", "Alt", "Click" } },
-		-- Ctrl held while a move is under way (Pen's), not Ctrl at the press:
+		-- Ctrl held while a move is under way (the format's), not Ctrl at the press:
 		-- that is lane 05's Deep box select (Ctrl+Drag).
 		{ section = "Edit", label = "Skip snapping while moving", keys = { "Drag", "Hold Ctrl" } },
 	},

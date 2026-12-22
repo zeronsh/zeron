@@ -1,12 +1,12 @@
 --!strict
--- Lane 11: a typed clipboard for paints and effects (Pen's fill, stroke and
+-- Lane 11: a typed clipboard for paints and effects (the format's fill, stroke and
 -- effect list copy and paste), apart from the layers' clipboard.
 --
 --   copy:  a layer's fills, stroke (its paints, weight and alignment),
 --          effects, or all three; or one paint (the paint picker).
 --          Variables they use are noted with the value they had.
 --   paste: onto every selected layer; fills and effects are added after
---          the layer's own (Pen inserts at the selection; the panel has
+--          the layer's own (the file format inserts at the selection; the panel has
 --          none), a stroke replaces the stroke's paints and keeps its weight
 --          unless it had none; one paint replaces the paint it's pasted on.
 --          A variable the target Design has (same name and kind) stays

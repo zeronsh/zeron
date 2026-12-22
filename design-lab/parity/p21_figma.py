@@ -3,7 +3,7 @@
 Modules (overlay, copied before this runs):
   engine/fig_codec.luau     ZIP, DEFLATE, Zstandard and base64 over strings
   engine/fig_kiwi.luau      fig-kiwi archive, Kiwi binary schema and messages
-  engine/fig_convert.luau   Figma scene to a Pen 2.26 document with a report
+  engine/fig_convert.luau   Figma scene to a version 2.26 document with a report
   engine/fig_clip.luau      Figma's text/html clipboard buffer
   engine/ext/p21_figma.luau service calls fig_scan/fig_import/fig_paste/fig_report and the agent tool
   tab/fig_flow.luau         window flow: pick, scan, import, paste with fallbacks
@@ -26,7 +26,7 @@ SHEET = SHEET_ANCHOR + """\t\trequire("./fig_sheet").Sheet({
 """
 
 OPEN_ANCHOR = '\t\tlocal artifact = if ext == "html" or ext == "htm" then "html"'
-OPEN = '''\t\tif ext == "fig" and not (ticket or penOnly) then
+OPEN = '''\t\tif ext == "fig" and not (ticket or designFileOnly) then
 \t\t\tzeron.toast("Importing " .. filename .. " from Figma…")
 \t\t\trequire("./fig_flow").open_new(f, ready, function(why: string)
 \t\t\t\tzeron.toast("Figma import failed: " .. why)

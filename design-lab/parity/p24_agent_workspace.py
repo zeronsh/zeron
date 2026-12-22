@@ -1,4 +1,4 @@
-"""Lane 24 Agent workspace (Pen parity 168-170, 172-176, 183).
+"""Lane 24 Agent workspace (parity 168-170, 172-176, 183).
 
 Parallel agent runs launched from the board: split a job, competing versions
 or iterations, one to six workers with their own models, leased frames,

@@ -1,5 +1,6 @@
 --!nonstrict
--- Lane 14: linked libraries on the service side (Pen parity 092-099).
+local SavedNames = require("../saved_names")
+-- Lane 14: linked libraries on the service side (parity 092-099).
 -- Keeps every published revision (table lib_revs, the plugin database),
 -- serves the Libraries panel and the paste dialog, and propagates a new
 -- revision to watching Designs. Every change to a Design runs as engine ops
@@ -163,13 +164,13 @@ local function kit_rows(): { any }
 		return {}
 	end
 	-- (kits that share components: a demo board is a reference, not a
-	-- library). Pen ships a kit twice, as a starter file and as its
-	-- `.lib.pen`: one row each, the library file when there is one.
+	-- library). the file format ships a kit twice, as a starter file and as its
+	-- `.lib file`: one row each, the library file when there is one.
 	local by: { [string]: any } = {}
 	for _, row in entries do
 		if row.kind == "kit" and row.body and string.find(tostring(row.summary), "component", 1, true) then
 			local name = string.gsub(tostring(row.title), "%s+Library$", "")
-			local lib = string.find(tostring(row.path), "%.lib%.pen$") ~= nil
+			local lib = string.find(tostring(row.path), "%.lib%design file$") ~= nil
 			local have = by[name]
 			if not have or (lib and not have.lib) then
 				local r = table.clone(row)
@@ -522,9 +523,9 @@ local function entry_of(d: any, lid: string): any
 	return e
 end
 
--- A file's text as a library snapshot: an exported .zlib.json, or a Pen
--- document (.lib.pen / .pen) converted with the Lab's reader.
--- `lid`: the library a followed Pen file already is (its content hash
+-- A file's text as a library snapshot: an exported .zlib.json, or a file format
+-- document (.lib file / design file) converted with the Lab's reader.
+-- `lid`: the library a followed design file already is (its content hash
 -- would otherwise make every edit a new library).
 local function snapshot_from_text(text: string, name: string?, lid: string?): (any, string)
 	local ok, data = pcall(json.decode, (string.gsub(text, "^\239\187\191", "")))
@@ -542,17 +543,17 @@ local function snapshot_from_text(text: string, name: string?, lid: string?): (a
 		local Files = require("../files")
 		local doc = Files.read(env.zeron, text)
 		if type(doc) ~= "table" then
-			fail("bad_params", "the Pen document couldn't be read")
+			fail("bad_params", "the design file couldn't be read")
 		end
 		local comps = Linked.components_of(doc)
 		if #comps == 0 and next(doc.tokens or {}) == nil then
 			fail("not_library", "the selected file has no components or variables to share")
 		end
-		local nm = name or "Pen library"
-		local id = lid or ("pen-" .. Linked.hash(nm .. "\0" .. text):sub(1, 8))
-		return Linked.snapshot(doc, { lid = id, name = nm, rev = 1 }), "pen"
+		local nm = name or "the file format library"
+		local id = lid or ((SavedNames.KEY .. "-") .. Linked.hash(nm .. "\0" .. text):sub(1, 8))
+		return Linked.snapshot(doc, { lid = id, name = nm, rev = 1 }), SavedNames.KEY
 	end
-	fail("not_library", "the selected file is not a Design Lab or Pen library")
+	fail("not_library", "the selected file is not a Design Lab or the file format library")
 	return nil, ""
 end
 
@@ -887,7 +888,7 @@ function M.install(e: any)
 		return run_ops(d, ops, `Relink {e2.name} to {snap.name}`)
 	end)
 
-	-- A library file chosen in the picker (.zlib.json or a Pen document):
+	-- A library file chosen in the picker (.zlib.json or a design file):
 	-- stored in the registry; with did + lid, the missing library it locates
 	-- is relinked to it. With `file` ({ path, name, size?, modified? }, a
 	-- file picked in this run) the registry follows the file from now on.
@@ -939,11 +940,11 @@ function M.install(e: any)
 					return { needs = "decisions", conflicts = real, lid = lid, rev = snap.rev, name = snap.name, locate = old }
 				end
 			end
-			-- Pen imports: the alias stays the prefix, so `alias:id` refs resolve
+			-- the reference editor imports: the alias stays the prefix, so `alias:id` refs resolve
 			local ops = {}
-			if e2.src == "pen" and lid ~= old then
+			if e2.src == SavedNames.KEY and lid ~= old then
 				table.insert(ops, { op = "unlinkLibrary", lid = old })
-				table.insert(ops, { op = "linkLibrary", snap = snap, prefix = e2.prefix, uri = e2.uri, src = "pen", decisions = decisions })
+				table.insert(ops, { op = "linkLibrary", snap = snap, prefix = e2.prefix, uri = e2.uri, src = SavedNames.KEY, decisions = decisions })
 			else
 				table.insert(ops, { op = "relinkLibrary", lid = old, snap = snap, decisions = decisions })
 			end

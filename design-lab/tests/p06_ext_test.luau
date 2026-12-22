@@ -3,7 +3,7 @@
 -- component across selections the way the host can.
 --   luau design-lab/tests/p06_ext_test.luau -a "$(cat design-lab/overlay/tab/ext/p06_editor_controls.luau)" \
 --     "$(cat design-lab/overlay/tab/p06_controls.luau)" "$(cat design-lab/overlay/tab/p06_calc.luau)" \
---     "$(cat design-lab/tests/fixtures/p06_metadata.luau)" "$(cat design-lab/tests/pen/json.luau)" \
+--     "$(cat design-lab/tests/fixtures/p06_metadata.luau)" "$(cat design-lab/tests/file_format/json.luau)" \
 --     "$(cat design-lab/overlay/tab/p06_learn.luau)"
 -- (the last, Learn's engine, is optional: a root without audit 017 has none)
 -- Covers lane 01's top slot (inspector_top; nothing in the bottom slot), the
@@ -319,7 +319,7 @@ flush()
 stale()
 check(tree.key() == "none", "a late reply for the note does not come back")
 
--- metadata from the fixture: the inspector shows what pen.dev wrote
+-- metadata from the fixture: the inspector shows what the reference editor wrote
 local function walk(l, f)
 	for _, x in l or {} do
 		f(x)
@@ -371,7 +371,7 @@ check(#hc == 5, "hero: Source, Tag, Link and two data rows")
 check(hc[1].label == "Source" and hc[1].value == "example.com" and hc[1].tip == "https://example.com/docs/start.html", "Source shows the host, the full address on hover")
 check(hc[2].label == "Tag" and hc[2].value == "h1 #top", "Tag with its id")
 check(hc[3].label == "Link" and hc[3].value == "../pricing", "Link as written")
-check(hc[4].label == "data-data-testid" and hc[4].value == "hero-title" and hc[5].label == "data-data-track" and hc[5].value == "landing", "data keys as pen labels them, sorted")
+check(hc[4].label == "data-data-testid" and hc[4].value == "hero-title" and hc[5].label == "data-data-track" and hc[5].value == "landing", "data keys as file labels them, sorted")
 local copy, remove = button(hero, "meta-copy-link"), button(hero, "meta-remove")
 check(copy ~= nil and remove ~= nil, "Copy source link and Remove metadata")
 copy.o.on_click()

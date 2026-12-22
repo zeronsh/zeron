@@ -19,12 +19,12 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
-DEFAULT_SRC = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+DEFAULT_SRC = (Path(__file__).resolve().parents[1] / "build/design-lab")
 LANES = "01,03,09,12,20,26"
 # tab/p12_host: lane 12's window services for the media clipboard (lane 03's file session among them),
 # which the Shell attaches; the tests boot it as the Shell does and check the assembled Shell attaches it
 WINDOW = ["tab/file_session", "tab/media_clipboard", "tab/ext/p20_dom", "tab/p12_host"]
-NEEDS = ["engine/pen_check.luau", "engine/pen_project.luau", "engine/file_link.luau"] + [w + ".luau" for w in WINDOW]
+NEEDS = ["engine/design_file_check.luau", "engine/design_project.luau", "engine/file_link.luau"] + [w + ".luau" for w in WINDOW]
 
 
 def long_string(text):

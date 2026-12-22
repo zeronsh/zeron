@@ -1,11 +1,11 @@
 --!strict
 -- The Design Lab compositor's pure core (reports/render.md): blend modes as
--- Pen 2.0.2 draws them (Skia's, W3C Compositing Level 1), the effect stack
--- in Pen's order, what the canvas can draw exactly, and the CSS and SVG an
+-- version 2.0.2 draws them (Skia's, W3C Compositing Level 1), the effect stack
+-- in the format's order, what the canvas can draw exactly, and the CSS and SVG an
 -- exporter writes for the same item. No `ui`: the service, the window and
 -- the exporters share it.
 --
--- Pen's order for one node: background blur, drop shadows (in list order,
+-- the format's order for one node: background blur, drop shadows (in list order,
 -- each knocked out under a translucent silhouette), fills (each with its own
 -- blend), inner shadows, children, stroke. Layer blur and opacity wrap it.
 -- Every blur takes sigma = radius / 2.
@@ -23,14 +23,14 @@ M.LABELS = {
 	hardLight = "Hard light", difference = "Difference", exclusion = "Exclusion", hue = "Hue", saturation = "Saturation",
 	color = "Color", luminosity = "Luminosity",
 }
--- Pen's own spelling for each canonical mode (what a saved file carries).
-M.PEN = {
+-- the format's own spelling for each canonical mode (what a saved file carries).
+M.DESIGN_FILE = {
 	normal = "normal", darken = "darken", multiply = "multiply", colorBurn = "colorBurn", lighten = "light",
 	screen = "screen", colorDodge = "colorDodge", plus = "linearDodge", overlay = "overlay", softLight = "softLight",
 	hardLight = "hardLight", difference = "difference", exclusion = "exclusion", hue = "hue", saturation = "saturation",
 	color = "color", luminosity = "luminosity",
 }
--- Pen's `k8`: linearBurn draws as multiply, light as lighten, linearDodge as plus.
+-- the format's `k8`: linearBurn draws as multiply, light as lighten, linearDodge as plus.
 local ALIAS: { [string]: string } = {
 	normal = "normal", darken = "darken", multiply = "multiply", linearBurn = "multiply", colorBurn = "colorBurn",
 	lighten = "lighten", light = "lighten", screen = "screen", colorDodge = "colorDodge", linearDodge = "plus",
@@ -352,7 +352,7 @@ end
 
 export type Stack = { drops: { any }, inners: { any }, blur: number?, bgblur: number?, shader: boolean? }
 
--- The item's effects in Pen's drawing order, disabled and empty ones left
+-- The item's effects in the format's drawing order, disabled and empty ones left
 -- out. Several layer blurs (or background blurs) add as Gaussians do.
 function M.stack(fx: { any }?): Stack
 	local out: Stack = { drops = {}, inners = {} }
@@ -393,7 +393,7 @@ function M.reach(fx: { any }?): number
 end
 
 -- Whether the item's own paint covers its silhouette fully (a drop shadow
--- is then hidden under it as is; otherwise Pen knocks the shadow out).
+-- is then hidden under it as is; otherwise the file format knocks the shadow out).
 function M.opaque(it: any, op: number?): boolean
 	if (op or 1) < 0.999 or (it.op or 1) < 0.999 then
 		return false
@@ -529,8 +529,8 @@ local CSS_BLEND = {
 }
 M.CSS_BLEND = CSS_BLEND
 
--- `box-shadow` for the item's shadows in Pen's order (CSS lists the topmost
--- first: Pen draws later shadows over earlier ones). Inner shadows go over
+-- `box-shadow` for the item's shadows in the format's order (CSS lists the topmost
+-- first: the reference editor draws later shadows over earlier ones). Inner shadows go over
 -- the fill and drop shadows under it in both.
 function M.box_shadow(fx: { any }?): string?
 	local st = M.stack(fx)
@@ -653,7 +653,7 @@ local function svg_rgb(hex: string?): (string, string)
 	return string.format("#%02x%02x%02x", b255(c.r), b255(c.g), b255(c.b)), num(c.a)
 end
 
--- An SVG `<filter>` drawing the item's effects in Pen's order: drop shadows
+-- An SVG `<filter>` drawing the item's effects in the format's order: drop shadows
 -- (knocked out under the shape), the shape, inner shadows. Returns the
 -- defs markup and the attribute to put on the item, or nil without effects.
 -- (`mix-blend-mode` of a shadow has no SVG primitive inside one filter:
@@ -680,7 +680,7 @@ function M.svg_filter(it: any, id: string): (string?, string?)
 		table.insert(parts, `<feOffset in="{name}b" dx="{num(e.x or 0)}" dy="{num(e.y or 0)}" result="{name}o"/>`)
 		table.insert(parts, `<feFlood flood-color="{rgb}" flood-opacity="{a}"/>`)
 		table.insert(parts, `<feComposite in2="{name}o" operator="in" result="{name}c"/>`)
-		-- (Pen: the shadow is knocked out under a translucent silhouette)
+		-- (the file format: the shadow is knocked out under a translucent silhouette)
 		table.insert(parts, `<feComposite in="{name}c" in2="SourceAlpha" operator="out" result="{name}"/>`)
 		table.insert(merged, name)
 	end

@@ -25,7 +25,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent.parent
-BASE = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab")
+BASE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 DEVTMP = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 sys.path.insert(0, str(HERE / "parity"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))

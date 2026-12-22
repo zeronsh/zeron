@@ -1,10 +1,10 @@
 --!nonstrict
--- Lane 05 (026): Pen's Scale tool. K turns it on (the Move tool stays: the
+-- Lane 05 (026): the format's Scale tool. K turns it on (the Move tool stays: the
 -- board's selection and handles work as before), the Properties show a
 -- Scale section with W and H, the factor (typed as 2, 200% or 0.5x, or a
 -- preset) and the 3 by 3 anchor; corner and edge handles keep the ratio and
 -- send one recursive `scale` edit on release. Done or Esc turns it off.
--- The factor counts from 1 for each selection, as Pen's.
+-- The factor counts from 1 for each selection, as the format's.
 local ui = require("./pointer").ui
 local Kit = require("./kit")
 local Toast = require("./toast")

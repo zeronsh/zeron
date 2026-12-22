@@ -9,7 +9,7 @@
 --   { op = "combineVariants", ids, name? }       Components into a variant set
 --   { op = "variantEdit", set, action, ... }     the set's properties and values
 --
--- Slot content is Pen's override form: `descendants[slot] = { children }`.
+-- Slot content is the format's override form: `descendants[slot] = { children }`.
 
 local U = require("./util")
 local Resolve = require("./resolve")
@@ -60,7 +60,7 @@ function M.slot_node(draft: any, id: string): any
 		if type(v) == "table" and v.type == nil and type(v.children) == "table" then
 			local n, list, i = find_stored(v.children, want)
 			-- (a slot's content is drawn under the slot: "inst/slot/child",
-			-- Pen's descendant path; deeper layers keep the same prefix)
+			-- the format's descendant path; deeper layers keep the same prefix)
 			if n and string.match(rest, "^(.*)/[^/]+$") == key then
 				return n, list, i, f.node, key
 			end
@@ -374,7 +374,7 @@ function M.combine(draft: any, op: any, made: { any })
 	draft:stale()
 	draft.proto_touched = true
 	table.insert(made, built.id)
-	-- (one Component: Pen's "Add variant" makes the set with a second member)
+	-- (one Component: the format's "Add variant" makes the set with a second member)
 	if op.addVariant == true then
 		M.variant_edit(draft, { op = "variantEdit", set = plan.set, action = "addVariant", from = nodes[#nodes].id }, made)
 	end
@@ -531,7 +531,7 @@ function M.agent(env: any, api: any, draft: any, id_of: any, made: any)
 	env.ClearSlot = api("ClearSlot", function(slot: any)
 		run({ { op = "slot", id = slot, action = "reset" } })
 	end)
-	-- CombineVariants({ ids }, name?): Components into a set (Pen's variants node).
+	-- CombineVariants({ ids }, name?): Components into a set (the format's variants node).
 	env.CombineVariants = api("CombineVariants", function(ids: any, name: any)
 		local list = {}
 		for _, x in (if type(ids) == "table" then ids else {}) do

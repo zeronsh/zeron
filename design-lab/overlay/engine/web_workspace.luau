@@ -389,7 +389,7 @@ function api.upload(ctx: any, g: any, body: any): any
 	end)
 end
 
--- Hands editing to the desktop Lab: the lease is released (Pen's
+-- Hands editing to the desktop Lab: the lease is released (the format's
 -- handOverEditLock) and the Lab's windows are told.
 function api.handoff(ctx: any, g: any, body: any): any
 	return write(ctx, g, body, function(d, who, token)

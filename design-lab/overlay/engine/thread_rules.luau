@@ -19,7 +19,7 @@
 
 local M = {}
 
-M.MAX_FILES = 8 -- reference images per comment or reply (Pen's limit)
+M.MAX_FILES = 8 -- reference images per comment or reply (the format's limit)
 M.MAX_BYTES = 8 * 1048576 -- per image
 M.MAX_SIDE = 4096 -- pixels, either side
 M.MAX_PROMPT_IMAGES = 8 -- images one agent brief carries

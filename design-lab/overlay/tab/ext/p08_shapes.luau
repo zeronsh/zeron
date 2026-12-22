@@ -2,7 +2,7 @@
 -- (design-lab p08) Palette and context menu entries for shapes and layout
 -- (reports/CONTRACT-01.md). They give keyboard access to what lane 08 adds:
 -- the polygon and icon tools, SVG paste, arc presets, and the flex frame's
--- "Include stroke in layout" and "Remove flex layout" (Shift+Alt+A, pen's
+-- "Include stroke in layout" and "Remove flex layout" (Shift+Alt+A, the format's
 -- key). No rail buttons: the toolbar stays compact.
 local ui = require("../pointer").ui
 local P08 = require("../canvas_p08")
@@ -74,7 +74,7 @@ local function toggle_include(ctx: any, ids: { string })
 	end
 end
 
--- Pen's remove-layout: one unlayout op (frames keep their size, children
+-- the format's remove-layout: one unlayout op (frames keep their size, children
 -- stay put). False when no flex frame is selected.
 local function remove_flex(ctx: any, ids: { string }): boolean
 	if not flex_frames(ctx, ids) then

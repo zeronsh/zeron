@@ -1,4 +1,4 @@
-"""Lane 03 Files: a design as a .pen on disk (audit 003, 006–011, 016).
+"""Lane 03 Files: a design as a design file on disk (audit 003, 006–011, 016).
 
 Save in place, Save As (with assets), autosave, external-change checks,
 compare and reload, recovery copies, recent files and folders, the workspace

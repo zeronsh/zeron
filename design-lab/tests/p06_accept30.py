@@ -13,17 +13,20 @@ staged copy's own modules, not against this branch's overlay:
             gallery views, sort and kinds)
   ext       tests/p06_ext_test.luau with the root's extension modules
             (Note and Metadata sections, Draft message, palette and menu rows)
-  pen       tests/pen/test_p06_notes + test_p06_metadata on the staged copy
-            (Pen notes and metadata import, duplicate, export, round trip)
+  file       tests/file_format/test_p06_notes + test_p06_metadata on the staged copy
+            (the file format notes and metadata import, duplicate, export, round trip)
   dispatch  tests/p06_dispatch_test.py --root (the real shell: Ctrl+\\, the
             palette's Hide UI, Esc, N, context menu rows, host key order)
   probe     tests/p06_accept30_probe.luau: lane 30's 053/054 probe shapes
-            beside the Pen and Lab shapes, through the same insert path
+            beside the file format and Lab shapes, through the same insert path
 
 No engine, window, network or user data is touched.
 
   python3 design-lab/tests/p06_accept30.py --root PATH/TO/design-lab [--keep] [--json OUT]
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import argparse
 import json
 import os
@@ -43,7 +46,7 @@ IDS = {
     "engine": ["039", "053", "054"],
     "controls": ["002", "038", "039", "053", "054"],
     "ext": ["038", "039", "053", "054"],
-    "pen": ["053", "054"],
+    saved_names.KEY: ["053", "054"],
     "dispatch": ["038", "053"],
     "probe": ["053", "054"],
 }
@@ -89,7 +92,7 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="p06-accept30-", dir=SCRATCH))
     results = {}
     try:
-        staged = tmp / "pen/build/design-lab"
+        staged = tmp / "file_format/build/design-lab"
         stage(root, staged)
 
         # engine
@@ -100,7 +103,7 @@ def main():
         code, log = run(["luau", str(eng)], cwd=staged)
         results["engine"] = (code == 0 and "p06 engine checks passed" in log, summary(log))
 
-        # probe: lane 30's 053/054 probe shapes beside Pen's and the Lab's
+        # probe: lane 30's 053/054 probe shapes beside the format's and the Lab's
         probe = staged / "p06_accept30_probe.luau"
         shutil.copy2(HERE / "p06_accept30_probe.luau", probe)
         code, log = run(["luau", str(probe)], cwd=staged)
@@ -123,23 +126,23 @@ def main():
         # ext: the root's extension modules
         srcs = []
         for f in (root / "tab/ext/p06_editor_controls.luau", root / "tab/p06_controls.luau", root / "tab/p06_calc.luau",
-                  HERE / "fixtures/p06_metadata.luau", HERE / "pen/json.luau"):
+                  HERE / "fixtures/p06_metadata.luau", HERE / "file_format/json.luau"):
             srcs.append(f.read_text() if f.is_file() else "")
         if (root / "tab/p06_learn.luau").is_file():  # (audit 017; older roots have none)
             srcs.append((root / "tab/p06_learn.luau").read_text())
         code, log = run(["luau", str(HERE / "p06_ext_test.luau"), "-a", *srcs])
         results["ext"] = (code == 0, summary(log))
 
-        # pen: lane 06's two Pen tests on the staged copy
-        tests = tmp / "pen/tests"
-        shutil.copytree(HERE / "pen", tests / "pen")
-        for f in (tests / "pen").glob("test_*.luau"):
+        # file: lane 06's two the file format tests on the staged copy
+        tests = tmp / "file_format/tests"
+        shutil.copytree(HERE / "file_format", tests / "file_format")
+        for f in (tests / "file_format").glob("test_*.luau"):
             if f.name not in ("test_p06_notes.luau", "test_p06_metadata.luau"):
                 f.unlink()
         shutil.copytree(HERE / "fixtures", tests / "fixtures")
-        env = dict(os.environ, PEN_TEST_TMP=str(tmp / "pen-fixtures"))
-        code, log = run(["bash", str(tests / "pen/run.sh")], env=env)
-        results["pen"] = (code == 0 and "test_p06_notes:" in log and "test_p06_metadata:" in log, summary(log))
+        env = dict(os.environ, FORMAT_TEST_TMP=str(tmp / "format-fixtures"))
+        code, log = run(["bash", str(tests / "file_format/run.sh")], env=env)
+        results[saved_names.KEY] = (code == 0 and "test_p06_notes:" in log and "test_p06_metadata:" in log, summary(log))
 
         # dispatch: the real shell, the host's key order
         code, log = run([sys.executable, "-B", str(HERE / "p06_dispatch_test.py"), "--root", str(staged)])

@@ -19,7 +19,7 @@ document and nothing is stored.
 LIVE_ID = (
     'local live = if #url <= 160 then (string.match(url, "^lab:(shader/[%w%-_%.]+)$")'
     ' or string.match(url, "^lab:(preset/[%w%-_%.]+)$")) else nil'
-    '\n\t\tif live and v.pen then live = require("./live_key")(live, v.pen) end'
+    '\n\t\tif live and v[SavedNames.KEY] then live = require("./live_key")(live, v[SavedNames.KEY]) end'
 )
 
 

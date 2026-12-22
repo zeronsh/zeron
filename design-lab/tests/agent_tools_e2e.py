@@ -15,6 +15,9 @@ profile, signs it with the profile's own key, mints the local review and allows 
 drives the plugin's tools and service calls over the engine's local IPC exactly as an agent
 and the window do. Nothing outside the temporary profile is read or written.
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import argparse
 import asyncio
 import json
@@ -144,8 +147,8 @@ Print(#ReadAsset("library://shader/aurora") > 100)
     lst = await rpc.tool("design_files", {"did": did, "action": "list"})
     names = [f["path"] for f in lst.get("files", [])]
     check("187 failed or stale call writes no files", "stale.txt" not in names and "failed.txt" not in names and "shaders/glow.glsl" in names, {"boom": str(boom)[:200], "files": names})
-    pen = await rpc.tool("design_export", {"did": did, "format": "pen-project"})
-    check("187/195 pen-project export carries project files", any(f["name"].endswith("glow.glsl") for f in pen.get("files", [])) or "files" in pen, pen if "error" in pen else [f["name"] for f in pen.get("files", [])])
+    doc_file = await rpc.tool("design_export", {"did": did, "format": (saved_names.KEY + "-project")})
+    check("187/195 project export carries project files", any(f["name"].endswith("glow.glsl") for f in doc_file.get("files", [])) or "files" in doc_file, doc_file if "error" in doc_file else [f["name"] for f in doc_file.get("files", [])])
 
     # 188/192 guides
     g = await rpc.tool("design_guide", {"topic": "logo"}, chat="e2e-guide")
@@ -223,7 +226,7 @@ Print(#Sources())
     check("193 refreshed card no longer stale", src2.get("stale") == 0, src2)
 
     # 195 export
-    for fmt in ("zdesign", "pen", "html"):
+    for fmt in ("zdesign", saved_names.KEY, "html"):
         e = await rpc.tool("design_export", {"did": did, "format": fmt})
         check(f"195 design_export {fmt}", e.get("files") and (e["files"][0].get("text") or "") != "", str(e)[:300])
     e = await rpc.tool("design_export", {"did": did, "format": "png"})

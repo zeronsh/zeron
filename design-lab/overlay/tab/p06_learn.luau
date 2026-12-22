@@ -7,8 +7,8 @@
 -- Kept free of UI so tests run it under plain luau; tab/p06_learn_view.luau
 -- draws it (the gallery's Learn tab and the editor's Help sheet).
 --
--- Pen 2.0.2's Learn section ("Learn pen.dev") lists
--- YouTube videos fetched from pen.dev and opens them in the browser. Here
+-- version 2.0.2's Learn section ("Learn the reference editor") lists
+-- YouTube videos fetched from the reference editor and opens them in the browser. Here
 -- every lesson is local: the demonstrations are animations drawn from the
 -- frames below, there is no video player, no network and no external link.
 

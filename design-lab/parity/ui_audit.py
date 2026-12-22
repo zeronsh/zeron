@@ -21,7 +21,7 @@ from pathlib import Path
 import re
 import sys
 
-BASELINE = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab")
+BASELINE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 SYMBOLS = "·•→←↑↓✓✔✕✗×"
 BOUND = {
     "ctrl+p", "ctrl+f", "?", "ctrl+z", "ctrl+shift+z", "ctrl+enter", "shift+space", "v", "r", "o", "l", "p", "t", "f", "h",

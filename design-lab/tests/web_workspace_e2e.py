@@ -51,7 +51,7 @@ import zlib
 from websockets.asyncio.client import connect as ws_connect
 
 HERE = Path(__file__).resolve().parent
-SWARM = Path.home() / "Documents/dev/tmp/design-parity-4b15-MNYM"
+SWARM = Path.home() / "Documents/dev/tmp/design-parity"
 PLUGIN = "design-lab"
 CHAT = "e2e-ws29"
 RESULTS = []

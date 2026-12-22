@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 12 (image fills, strokes, media clipboard) on an assembled plugin with
 -- lanes 01 and 12 applied. Run by tests/p12_media_test.py, which copies this
 -- file into the private plugin's root and passes the window modules' sources:
@@ -280,7 +281,7 @@ local Crop = require("./engine/image_crop")
 local Dash = require("./engine/stroke_dash")
 
 -- 077: crop math ----------------------------------------------------------------
-test("Pen right-half transform reads as the right half", function()
+test("the file format right-half transform reads as the right half", function()
 	local c = Crop.from_transform({ 2, 0, 0, 1, -1, 0 })
 	near(c.x, 0.5, "x")
 	near(c.y, 0, "y")
@@ -554,7 +555,7 @@ test("the editor finds the topmost enabled image paint", function()
 	eq(Editor.image_paint({ type = "image", url = "x" }), 1)
 	eq(Editor.image_paint("#fff"), nil)
 end)
-test("the editor writes the crop as a Pen transform and clears it when full", function()
+test("the editor writes the crop as a file transform and clears it when full", function()
 	local fill = { "#fff", { type = "image", url = "a", mode = "cover" } }
 	local out = Editor.with(fill, 2, { x = 0.5, y = 0, w = 0.5, h = 1 }, nil)
 	eq(out[2].transform[1], 2)
@@ -623,16 +624,16 @@ test("Copy as PNG lowers the scale past one picture's pixels", function()
 	assert(s > 0.5, "not lowered more than needed")
 end)
 
--- Pen round trip: the crop and stroke options survive -----------------------------------
-test("a Pen image fill transform and stroke options survive import and export", function()
-	local Pen = require("./engine/pen")
+-- the file format round trip: the crop and stroke options survive -----------------------------------
+test("a file image fill transform and stroke options survive import and export", function()
+	local DesignFile = require("./engine/design_file")
 	local doc = { version = "2.26", children = { {
 		type = "rectangle", id = "r1", x = 0, y = 0, width = 100, height = 80,
 		fill = { type = "image", url = "./images/a.png", mode = "contain", transform = { 2, 0, 0, 1, -1, 0 } },
 		stroke = "#ff0000", strokeWidth = { top = 2, right = 0, bottom = 4, left = 0 },
 		strokeLinecap = "round", strokeLinejoin = "bevel", strokeAlignment = "outer", strokeDash = { 4, 2, 1, 2 },
 	} } }
-	local lab, warns = Pen.fromPen(doc)
+	local lab, warns = DesignFile.fromDesignFile(doc)
 	assert(lab, tostring(warns and warns[1]))
 	local n = lab.children[1]
 	while n and n.type ~= "rectangle" and n.children do
@@ -643,7 +644,7 @@ test("a Pen image fill transform and stroke options survive import and export", 
 	eq(n.stroke.cap, "round")
 	eq(n.stroke.join, "bevel")
 	eq(#n.stroke.dashPattern, 4)
-	local back = Pen.toPen(lab, { form = "example" })
+	local back = DesignFile.toDesignFile(lab, { form = "example" })
 	local function find(list)
 		for _, x in list do
 			if x.id == "r1" then
@@ -684,16 +685,16 @@ test("scene image paints carry crop and pixel size", function()
 	eq(plain.crop, nil)
 end)
 
--- 142: Pen JSON -----------------------------------------------------------------------------
-test("Copy as JSON writes Pen node JSON, pretty and deterministic", function()
+-- 142: design file JSON -----------------------------------------------------------------------------
+test("Copy as JSON writes the file format node JSON, pretty and deterministic", function()
 	local Ext = require("./engine/ext/p12_media")
-	local Pen = require("./engine/pen")
-	local text = Ext.pen_json(Pen, { { type = "rectangle", id = "a", name = "Card \"1\"", width = 10, height = 5, fill = "#fff", stroke = { fill = "#000", thickness = 2, dashPattern = { 3, 1 } } } })
+	local DesignFile = require("./engine/design_file")
+	local text = Ext.design_file_json(DesignFile, { { type = "rectangle", id = "a", name = "Card \"1\"", width = 10, height = 5, fill = "#fff", stroke = { fill = "#000", thickness = 2, dashPattern = { 3, 1 } } } })
 	assert(string.find(text, '"type": "rectangle"', 1, true), text)
 	assert(string.find(text, '"name": "Card \\"1\\""', 1, true), "escaped quotes")
-	assert(string.find(text, '"strokeDash": [', 1, true), "Pen stroke keys: " .. text)
+	assert(string.find(text, '"strokeDash": [', 1, true), "the file format stroke keys: " .. text)
 	assert(string.sub(text, 1, 1) == "{", "one node is an object")
-	local two = Ext.pen_json(Pen, { { type = "rectangle", id = "a" }, { type = "ellipse", id = "b" } })
+	local two = Ext.design_file_json(DesignFile, { { type = "rectangle", id = "a" }, { type = "ellipse", id = "b" } })
 	assert(string.sub(two, 1, 1) == "[", "several nodes are an array")
 	eq(Ext.json({ a = {}, b = { 1, 2 }, c = 1.5, d = "x\n" }), '{\n  "a": [],\n  "b": [\n    1,\n    2\n  ],\n  "c": 1.5,\n  "d": "x\\n"\n}')
 end)
@@ -838,8 +839,8 @@ test("turned crops export as picture layers; upright ones stay backgrounds", fun
 	eq(Crop.is_turned({ k = "image", src = "x", crop = turned.crop }), false, "without a pixel size it can't be drawn turned")
 	eq(Crop.fit_clip({ turned }, { w = 200, h = 200 }), nil, "no background padding for a turned layer")
 end)
-test("mirrored, rotated and stacked picture transforms survive the Pen round trip exactly", function()
-	local Pen = require("./engine/pen")
+test("mirrored, rotated and stacked picture transforms survive the file format round trip exactly", function()
+	local DesignFile = require("./engine/design_file")
 	local mats = { { -1, 0, 0, 1, 1, 0 }, { 0, 1, -1, 0, 1, 0 }, { 1.5, 0.25, -0.25, 1.5, -0.3, -0.1 } }
 	local doc = { version = "2.26", children = { {
 		type = "rectangle", id = "r2", x = 0, y = 0, width = 100, height = 80,
@@ -850,9 +851,9 @@ test("mirrored, rotated and stacked picture transforms survive the Pen round tri
 			{ type = "image", url = "./images/c.png", mode = "stretch", transform = mats[3] },
 		},
 	} } }
-	local lab = Pen.fromPen(doc)
+	local lab = DesignFile.fromDesignFile(doc)
 	assert(lab, "imported")
-	local back = Pen.toPen(lab, { form = "example" })
+	local back = DesignFile.toDesignFile(lab, { form = "example" })
 	local function find(list)
 		for _, x in list do
 			if x.id == "r2" then
@@ -913,7 +914,7 @@ test("a mixed drop delivers every file once: pictures here, the rest to lane 03"
 	table.clear(SERVICE_CALLS)
 	local ctx, edits, toasts = drop_ctx()
 	local files = {
-		{ name = "a.png", path = "/x/a.png" }, { name = "b.pen", path = "/x/b.pen" }, { name = "c.ttf", path = "/x/c.ttf" },
+		{ name = "a.png", path = "/x/a.png" }, { name = ("b" .. SavedNames.EXT), path = ("/x/b" .. SavedNames.EXT) }, { name = "c.ttf", path = "/x/c.ttf" },
 		{ name = "d.txt", path = "/x/d.txt" }, { name = "e.SVG", path = "/x/e.SVG" },
 	}
 	Media.dispatch(ctx, files, { x = 10, y = 20 })
@@ -926,7 +927,7 @@ test("a mixed drop delivers every file once: pictures here, the rest to lane 03"
 	eq(#FILE_SESSION_CALLS, 1, "lane 03 is called once")
 	local rest = FILE_SESSION_CALLS[1].files
 	eq(#rest, 3)
-	eq(rest[1].name, "b.pen")
+	eq(rest[1].name, ("b" .. SavedNames.EXT))
 	eq(rest[2].name, "c.ttf")
 	eq(rest[3].name, "d.txt", "lane 03 refuses what nobody takes")
 	eq(FILE_SESSION_CALLS[1].where, "editor")
@@ -978,9 +979,9 @@ test("drops outside the board use the last open board, or say no", function()
 	eq(box[1], 10 - 20, "centred on the mapped drop point")
 end)
 test("copied file names are recognised from file manager text", function()
-	local n = Media.file_uris("file:///home/u/a%20b.png\r\nfile:///home/u/c.pen\n")
+	local n = Media.file_uris(("file:///home/u/a%20b.png\r\nfile:///home/u/c" .. SavedNames.EXT .. "\n"))
 	eq(#n, 2)
-	eq(n[2], "c.pen")
+	eq(n[2], ("c" .. SavedNames.EXT))
 	eq(Media.file_uris("/home/u/x.svg")[1], "x.svg", "absolute paths too")
 	eq(Media.file_uris("hello world"), nil)
 	eq(Media.file_uris(""), nil)
@@ -992,7 +993,7 @@ test("a copy puts the layers on the system clipboard and remembers its clip", fu
 	CLIPBOARD.types, CLIPBOARD.text = { ["image/png"] = "stale" }, "old"
 	Media.last_mark = nil
 	Media.on_copy(ctx, { "n1" })
-	eq(CLIPBOARD.text, "{\"type\":\"frame\"}", "Pen JSON as text")
+	eq(CLIPBOARD.text, "{\"type\":\"frame\"}", "design file JSON as text")
 	eq(CLIPBOARD.types["image/png"], nil, "an older picture can't win the next paste")
 	local mark = CLIPBOARD.types[Media.MARK]
 	assert(type(mark) == "string" and mark == Media.last_mark, "the clip is this window's own")
@@ -1026,13 +1027,13 @@ test("copied files are dispatched when the host can read them", function()
 	local ctx, edits = drop_ctx()
 	CLIPBOARD.types, CLIPBOARD.text = {}, ""
 	FakeClipboard.read_files = function()
-		return { { name = "p.png", path = "/p.png" }, { name = "d.pen", path = "/d.pen" } }
+		return { { name = "p.png", path = "/p.png" }, { name = ("d" .. SavedNames.EXT), path = ("/d" .. SavedNames.EXT) } }
 	end
 	eq(Media.on_paste(ctx), true)
 	FakeClipboard.read_files = nil
 	eq(#edits, 1)
 	eq(#FILE_SESSION_CALLS, 1)
-	eq(FILE_SESSION_CALLS[1].files[1].name, "d.pen")
+	eq(FILE_SESSION_CALLS[1].files[1].name, ("d" .. SavedNames.EXT))
 end)
 
 test("the picker preview draws the stored picture from Draw.images, keys in state", function()
@@ -1314,7 +1315,7 @@ test("without lanes 03 and 08: pictures still land, other files get a message, C
 	Media.provide({})
 	table.clear(FILE_SESSION_CALLS)
 	local ctx, edits, toasts = drop_ctx()
-	Media.dispatch(ctx, { { name = "a.png", path = "/x/a.png" }, { name = "b.pen", path = "/x/b.pen" } }, nil)
+	Media.dispatch(ctx, { { name = "a.png", path = "/x/a.png" }, { name = ("b" .. SavedNames.EXT), path = ("/x/b" .. SavedNames.EXT) } }, nil)
 	eq(#edits, 1, "the picture placed")
 	eq(#FILE_SESSION_CALLS, 0)
 	eq(#toasts, 1)
@@ -1323,7 +1324,7 @@ test("without lanes 03 and 08: pictures still land, other files get a message, C
 	eq(Media.on_paste(ctx), true, "no in-app clipboard to defer to: the SVG is pasted")
 	CLIPBOARD.text = ""
 	Host.provide()
-	Media.dispatch(ctx, { { name = "b.pen", path = "/x/b.pen" } }, nil)
+	Media.dispatch(ctx, { { name = ("b" .. SavedNames.EXT), path = ("/x/b" .. SavedNames.EXT) } }, nil)
 	eq(#FILE_SESSION_CALLS, 1, "provided again: lane 03 opens it")
 	eq(FILE_SESSION_CALLS[1].where, "editor")
 	eq(FILE_SESSION_CALLS[1].ctx, ctx)
@@ -1363,11 +1364,11 @@ test("two editors on one source share the window's services; a late close stops 
 	rel_a()
 	eq(Media.editor_alive(a), false)
 	eq(Media.editor_alive(b), true)
-	Media.dispatch(b, { { name = "p.png", path = "/p.png" }, { name = "d.pen", path = "/d.pen" } }, nil)
+	Media.dispatch(b, { { name = "p.png", path = "/p.png" }, { name = ("d" .. SavedNames.EXT), path = ("/d" .. SavedNames.EXT) } }, nil)
 	eq(#FILE_SESSION_CALLS, 1, "lane 03 once, for the other editor")
 	eq(FILE_SESSION_CALLS[1].ctx, b)
 	eq(#FILE_SESSION_CALLS[1].files, 1)
-	eq(FILE_SESSION_CALLS[1].files[1].name, "d.pen", "the picture not delegated")
+	eq(FILE_SESSION_CALLS[1].files[1].name, ("d" .. SavedNames.EXT), "the picture not delegated")
 	eq(#ea + #eb, 1, "one placement")
 end)
 

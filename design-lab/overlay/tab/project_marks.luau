@@ -4,13 +4,13 @@
 local function project(c, v, w, h, marks, options)
     local z,x0,y0 = v.zoom,v.x,v.y
     local text = {}
-    local pen = {}
-    function pen:line(x,y,u,t,color,width)
+    local file_fields = {}
+    function file_fields:line(x,y,u,t,color,width)
         local a,b,d,e = x*z+x0,y*z+y0,u*z+x0,t*z+y0
         if math.max(a,d)<-2 or math.min(a,d)>w+2 or math.max(b,e)<-2 or math.min(b,e)>h+2 then return end
         c:line(a,b,d,e,color,width*z)
     end
-    function pen:rect(x,y,width,height,color,r)
+    function file_fields:rect(x,y,width,height,color,r)
         local a,b,dx,dy = x*z+x0,y*z+y0,width*z,height*z
         if a+dx<0 or a>w or b+dy<0 or b>h then return end
         c:rect(a,b,dx,dy,color,if r then r*z else 0)
@@ -20,7 +20,7 @@ local function project(c, v, w, h, marks, options)
         style.size=math.round(opts.size*z)
         return style
     end
-    function pen:measure_text(s,opts)
+    function file_fields:measure_text(s,opts)
         -- Titles are measured in screen points already. Badge layout
         -- uses world units, so convert the metrics back for its caller.
         if opts.baseline then
@@ -29,7 +29,7 @@ local function project(c, v, w, h, marks, options)
         end
         return c:measure_text(s,opts)
     end
-    function pen:text(s,x,y,opts)
+    function file_fields:text(s,x,y,opts)
         local a,b = x*z+x0,y*z+y0
         if b < -24 or b > h+24 or a>w then return end
         local style = pixels(opts)
@@ -38,7 +38,7 @@ local function project(c, v, w, h, marks, options)
     end
     -- Reject off-screen labels before measuring or shaping their text.
     options.titleClip = {-x0/z, -y0/z, (w-x0)/z, (h+26-y0)/z}
-    marks.draw(pen,options)
+    marks.draw(file_fields,options)
     for _,t in text do c:text(t[1],t[2],t[3],t[4]) end
 end
 return project

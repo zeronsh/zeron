@@ -118,7 +118,7 @@ EXPORT_FAMILY = ('''		set("font-family", tokened(w, "fontFamily", quote(tx.font)
 				return require("./type_fonts").is_scoped(tx.font)
 			end)
 			if okf and scoped then
-				-- (cleaned as its @font-face name is: a .pen's family can't
+				-- (cleaned as its @font-face name is: a .the format's family can't
 				-- close the style element or the declaration)
 				css_family = (string.gsub(item.__node.fontFamily, "[%c\\"\\\\<>;{}]", ""))
 			end
@@ -139,7 +139,7 @@ EXPORT_LINK = ('''	local ia = ia_attr(item)
 		return nil, "", ia
 	end''', '''	local ia = ia_attr(item)
 	if not e then
-		-- A text's own link (Pen's href) ''' + MARK + '''
+		-- A text's own link (the format's href) ''' + MARK + '''
 		local href = item.text and item.text.href
 		if type(href) == "string" and #href <= 2048 and not string.find(href, "[%s<>\\"]")
 			and (string.find(href, "^https?://") or string.find(href, "^mailto:") or string.find(href, "^tel:") or string.find(href, "^#")) then
@@ -172,14 +172,14 @@ EXPORT_FACES = ('''	table.insert(head, [=[<meta http-equiv="Content-Security-Pol
 		end
 	end''')
 
-# ── pen.luau: doc.fonts both ways ──────────────────────────────────────────────
+# ── design_file.luau: doc.fonts both ways ──────────────────────────────────────────────
 
-PEN_FROM = ('\tdesign[M.STASH] = stash\n\treturn design, W.list()',
-            '\t' + MARK + ' a Pen document\'s custom fonts become the Design\'s own\n'
+DESIGN_FILE_FROM = ('\tdesign[M.STASH] = stash\n\treturn design, W.list()',
+            '\t' + MARK + ' a design file\'s custom fonts become the Design\'s own\n'
             '\tif not is_list(doc) and type(doc.fonts) == "table" and next(doc.fonts) ~= nil then\n'
-            '\t\t-- (Pen 2.0.2 writes them flat; the Lab groups them by family, as Pen\'s editor does)\n'
+            '\t\t-- (version 2.0.2 writes them flat; the Lab groups them by family, as the reference editor\'s editor does)\n'
             '\t\tlocal okf, grouped, skipped = pcall(function()\n'
-            '\t\t\treturn require("./type_fonts").from_pen_fonts(doc.fonts)\n'
+            '\t\t\treturn require("./type_fonts").from_design_file_fonts(doc.fonts)\n'
             '\t\tend)\n'
             '\t\tif okf then\n'
             '\t\t\tdesign.fonts = grouped\n'
@@ -218,37 +218,37 @@ PEN_FROM = ('\tdesign[M.STASH] = stash\n\treturn design, W.list()',
             '\t\tend\n'
             '\tend\n'
             '\tdesign[M.STASH] = stash\n\treturn design, W.list()')
-PEN_TO = ('\t-- Vu\'s own document data\n\tlocal vu = nil',
-          '\t' + MARK + ' doc.fonts as Pen 2.0.2 writes it (TypeFonts.pen_fonts), and the document\'s opt-outs\n'
+DESIGN_FILE_TO = ('\t-- Vu\'s own document data\n\tlocal vu = nil',
+          '\t' + MARK + ' doc.fonts as version 2.0.2 writes it (TypeFonts.design_file_fonts), and the document\'s opt-outs\n'
           '\tlocal type_optout = nil\n'
           '\tif type(design.fonts) == "table" then\n'
           '\t\tlocal okf, tf = pcall(function()\n\t\t\treturn require("./type_fonts")\n\t\tend)\n'
           '\t\tif okf and type(tf) == "table" then\n'
-          '\t\t\tlocal pen_fonts\n'
-          '\t\t\tpen_fonts, type_optout = tf.pen_fonts(design.fonts)\n'
-          '\t\t\tif pen_fonts then\n'
-          '\t\t\t\tout.fonts = if tf.PEN_FLAT then tf.pen_file_fonts(pen_fonts) else pen_fonts\n'
+          '\t\t\tlocal design_file_fonts\n'
+          '\t\t\tdesign_file_fonts, type_optout = tf.design_file_fonts(design.fonts)\n'
+          '\t\t\tif design_file_fonts then\n'
+          '\t\t\t\tout.fonts = if tf.FLAT_FONTS then tf.design_file_listed_fonts(design_file_fonts) else design_file_fonts\n'
           '\t\t\tend\n'
           '\t\tend\n'
           '\tend\n'
           '\t-- Vu\'s own document data\n\tlocal vu = nil')
-PEN_ZERON = ('\tif vu and opts.vuMeta ~= false then\n\t\tout.zeron = vu',
+DESIGN_FILE_ZERON = ('\tif vu and opts.vuMeta ~= false then\n\t\tout.zeron = vu',
              '\tif type_optout and opts.vuMeta ~= false then ' + MARK + '\n'
              '\t\tvu = vu or {}\n'
              '\t\tvu.typeFontOptOut = type_optout\n'
              '\tend\n'
              '\tif vu and opts.vuMeta ~= false then\n\t\tout.zeron = vu')
-PEN_VUONLY = ('lintIgnore = true, props = true }',
-              'lintIgnore = true, props = true, fontVariations = true }') # (lane 09: Pen 2.0.2's text has no such key; Lab data goes in metadata.vu)
-PEN_VU = ('\t\tif not VU_DOC_KEYS[k] and type(k) == "string" then',
+DESIGN_FILE_VUONLY = ('lintIgnore = true, props = true }',
+              'lintIgnore = true, props = true, fontVariations = true }') # (lane 09: version 2.0.2's text has no such key; Lab data goes in metadata.vu)
+DESIGN_FILE_VU = ('\t\tif not VU_DOC_KEYS[k] and type(k) == "string" then',
           '\t\tif not VU_DOC_KEYS[k] and k ~= "fonts" and type(k) == "string" then')
 
-# ── pen_project.luau and project_files.luau: font files in a project ──────────
+# ── design_project.luau and project_files.luau: font files in a project ──────────
 
 PROJECT_EXPORT = ('\tlocal count = 0\n\tfor _ in missing do',
-                  '\tdo ' + MARK + ' fonts/ beside the .pen, files in a project archive\n'
+                  '\tdo ' + MARK + ' fonts/ beside the design file, files in a project archive\n'
                   '\t\tlocal okf, changed = pcall(function()\n'
-                  '\t\t\treturn require("./type_fonts").export_pen(d, data, archive, files, seen, warnings)\n'
+                  '\t\t\treturn require("./type_fonts").export_design_file(d, data, archive, files, seen, warnings)\n'
                   '\t\tend)\n'
                   '\t\tif okf and changed then\n\t\t\trewritten = true\n\t\telseif not okf then\n'
                   '\t\t\ttable.insert(warnings, "Custom fonts were not exported: " .. tostring(changed))\n\t\tend\n'
@@ -451,8 +451,8 @@ def apply(root, patch):
     patch(root, "engine/scene", [SCENE])
     patch(root, "engine/edit", [EDIT])
     patch(root, "engine/export", [EXPORT_DECOR, EXPORT_FAMILY, EXPORT_VALIGN, EXPORT_LINK, EXPORT_LINK_GATE, EXPORT_FACES])
-    patch(root, "engine/pen", [PEN_FROM, PEN_TO, PEN_VU, PEN_ZERON, PEN_VUONLY])
-    patch(root, "engine/pen_project", [PROJECT_EXPORT, PROJECT_IMPORT])
+    patch(root, "engine/design_file", [DESIGN_FILE_FROM, DESIGN_FILE_TO, DESIGN_FILE_VU, DESIGN_FILE_ZERON, DESIGN_FILE_VUONLY])
+    patch(root, "engine/design_project", [PROJECT_EXPORT, PROJECT_IMPORT])
     patch(root, "tab/project_files", [ARCHIVE])
     parity_lib.add_file(root, "engine/type_font_meta.luau", meta_source(root))
     parity_lib.add_tool(root, *GUIDE_TOOL)

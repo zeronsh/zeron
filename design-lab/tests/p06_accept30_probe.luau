@@ -1,6 +1,6 @@
 --!nonstrict
 -- Lane 06 for lane 30 (audit 053, 054): lane 30's probe shapes beside the
--- shapes Pen 2.0.2 and the Lab use, through the same edit path an insert
+-- shapes version 2.0.2 and the Lab use, through the same edit path an insert
 -- takes (engine/edit draft + engine/ops). Run from an assembled design-lab
 -- root (tests/p06_accept30.py stages one and runs this in it). Synthetic.
 local Edit = require("./engine/edit")
@@ -26,8 +26,8 @@ local function warned(dr, key)
 	return false
 end
 
--- 053: a sticky note is Pen's { type = "note" } in a .pen file and a frame
--- with note = true in the Lab (Pen import maps one to the other: tests/pen/
+-- 053: a sticky note is the format's { type = "note" } in a design file file and a frame
+-- with note = true in the Lab (the file format import maps one to the other: tests/file_format/
 -- test_p06_notes.luau)
 local lab_note = { type = "frame", name = "Sticky", note = true, width = 250, height = 219, fill = "#C7F0C4",
 	children = { { type = "text", name = "content", content = "Fix spacing" } } }
@@ -41,9 +41,9 @@ local ok_probe = pcall(function()
 	local m = d2.doc and d2.doc.children and d2.doc.children[1]
 	assert(m and m.type == "note")
 end)
-print(`053 lane 30 probe shape (type = "note", color = "yellow") through the Lab's insert: {if ok_probe then "accepted" else "refused (no Lab node type note; Pen's note maps to a frame on import)"}`)
+print(`053 lane 30 probe shape (type = "note", color = "yellow") through the Lab's insert: {if ok_probe then "accepted" else "refused (no Lab node type note; the format's note maps to a frame on import)"}`)
 
--- 054: Pen keeps a layer's source, tag and image credit in `metadata`
+-- 054: the reference editor keeps a layer's source, tag and image credit in `metadata`
 -- (dom-import: sourceUrl, tag, htmlId, href, data*; unsplash: author, link).
 -- "Layer context" is the layer's context menu, not a node property.
 local dr3 = draft()
@@ -51,7 +51,7 @@ Ops.run(dr3, { { op = "insert", node = { type = "frame", name = "Hero", width = 
 	metadata = { type = "dom-import", sourceUrl = "https://example.com/start", tag = "h1", htmlId = "top" } } },
 	{ op = "insert", node = { type = "rectangle", name = "Photo", width = 10, height = 10,
 		metadata = { type = "unsplash", author = "Ada Example", link = "https://unsplash.com/photos/abc" } } } })
-check(#dr3.warnings == 0, "054 Pen-shaped metadata (source link, tag, unsplash credit) inserts with no warning")
+check(#dr3.warnings == 0, "054 file-shaped metadata (source link, tag, unsplash credit) inserts with no warning")
 local dr4 = draft()
 Ops.run(dr4, { { op = "insert", node = { type = "frame", name = "Hero", width = 10, height = 10, context = "hero section",
 	metadata = { owner = "design" }, credit = "Photo by A" } } })

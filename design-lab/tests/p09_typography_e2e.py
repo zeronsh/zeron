@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lane 09 typography in a real headless engine: missing fonts, importing,
 saving, renaming, locating and replacing document fonts, undo, the
-design_fonts tool and Pen project export with bundled font files.
+design_fonts tool and design project export with bundled font files.
 
     python3 design-lab/parity/isolate.py --profile <swarm>/profiles/09-NAME ... -- \
         /usr/bin/python3 -B design-lab/tests/p09_typography_e2e.py --plugin /abs/assembled/design-lab \
@@ -18,6 +18,9 @@ decides or installs a plugin (parity/plugin_ready.py):
                     Design Lab on; ListPlugins must show it on with that hash and exactly its
                     manifest's grants before the scenario drives it as the window and agents do.
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import argparse
 import asyncio
 import base64
@@ -33,8 +36,8 @@ import time
 from websockets.asyncio.client import connect as ws_connect
 
 DEVTMP = Path.home() / "Documents/dev/tmp"
-SWARM = DEVTMP / "design-parity-4b15-MNYM"
-ENGINE = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/bin/zeron-engine"
+SWARM = DEVTMP / "design-parity"
+ENGINE = (Path(__file__).resolve().parents[1] / "build/bin/zeron-engine")
 PLUGIN = "design-lab"
 CHAT = "p09-e2e-chat"
 
@@ -138,13 +141,13 @@ G.b = Insert(G.screen, {type="text", name="Bundled", content="Inter text", fontF
     pick = next((f for f in renamed["families"] if f["family"] == "Brand Mono"), None)
     check("067 the renamed family is offered as This document", pick and pick["source"] == "document" and pick["label"] == "This document", pick)
 
-    # 067: a Pen file's missing font file, located from disk
-    with_pen = list(renamed["document"]) + [{"name": "Pen Font", "styles": [{"url": "fonts/PenFont.ttf", "weight": 400, "italic": False}]}]
-    s2 = await rpc.service("type_fonts_save", {"did": did, "fonts": with_pen})
-    pf = fam_of(s2, "Pen Font")
+    # 067: a design file's missing font file, located from disk
+    with_design_file = list(renamed["document"]) + [{"name": "Lab Font", "styles": [{"url": "fonts/LabFont.ttf", "weight": 400, "italic": False}]}]
+    s2 = await rpc.service("type_fonts_save", {"did": did, "fonts": with_design_file})
+    pf = fam_of(s2, "Lab Font")
     check("067 a font file not here is a missing style", pf and pf["styles"][0]["status"] == "missing", s2.get("document"))
-    loc = await rpc.service("type_font_locate", {"did": did, "url": "fonts/PenFont.ttf", "name": "PenFont.ttf", "base64": base64.b64encode(ttf).decode()})
-    pf = fam_of(loc, "Pen Font")
+    loc = await rpc.service("type_font_locate", {"did": did, "url": "fonts/LabFont.ttf", "name": "LabFont.ttf", "base64": base64.b64encode(ttf).decode()})
+    pf = fam_of(loc, "Lab Font")
     check("067 located: ready, renamed to the family it stands for", pf and pf["styles"][0]["status"] == "ready", loc.get("document") or loc)
 
     # 066: replace the missing family (one undo step)
@@ -163,17 +166,17 @@ G.b = Insert(G.screen, {type="text", name="Bundled", content="Inter text", fontF
     lst = await rpc.tool("design_fonts", {"did": did})
     check("069 design_fonts lists the document fonts", "Brand Mono" in json.dumps(lst), lst)
 
-    # 069: bundling on save as a Pen project
-    pen = await rpc.service("export", {"did": did, "format": "pen-project"})
-    names = [f.get("name") for f in pen.get("assets") or pen.get("files") or []]
-    check("069 the project archive carries the font files", any(n and n.startswith("fonts/") for n in names), names or str(pen)[:300])
-    text = pen.get("text") or ""
+    # 069: bundling on save as a design project
+    doc_file = await rpc.service("export", {"did": did, "format": (saved_names.KEY + "-project")})
+    names = [f.get("name") for f in doc_file.get("assets") or doc_file.get("files") or []]
+    check("069 the project archive carries the font files", any(n and n.startswith("fonts/") for n in names), names or str(doc_file)[:300])
+    text = doc_file.get("text") or ""
     doc = json.loads(text) if text.startswith("{") else {}
     urls = [s["url"] for f in doc.get("fonts") or [] for s in f.get("styles") or []]
-    check("069 the .pen lists fonts with relative urls", urls and all(u.startswith("fonts/") for u in urls), doc.get("fonts") or text[:300])
-    check("065 Pen text keeps decorations and link", '"underline": true' in text or '"underline":true' in text, "")
-    lone = await rpc.service("export", {"did": did, "format": "pen"})
-    check("069 a lone .pen still names its fonts", '"fonts"' in (lone.get("text") or ""), (lone.get("text") or "")[:200])
+    check("069 the design file lists fonts with relative urls", urls and all(u.startswith("fonts/") for u in urls), doc.get("fonts") or text[:300])
+    check("065 the file format text keeps decorations and link", '"underline": true' in text or '"underline":true' in text, "")
+    lone = await rpc.service("export", {"did": did, "format": saved_names.KEY})
+    check("069 a lone design file still names its fonts", '"fonts"' in (lone.get("text") or ""), (lone.get("text") or "")[:200])
 
 
 async def main_async(port, token, plugin_root, gate):

@@ -1,5 +1,5 @@
 --!nonstrict
--- Live browser, service side (Pen parity 122-127, 137, 155).
+-- Live browser, service side (parity 122-127, 137, 155).
 --
 -- browser_layers {did}       every browser layer of a Design: {id, name, url, deviceId, zoom}
 -- browser_lab {did, id, set?, keep?, drop?}  lab settings and kept preview (M.lab)

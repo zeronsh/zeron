@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Lane 02 (pages, search, links): apply lanes 01 and 02 to a private copy of an
 assembled plugin, check the patches landed once, compile every Luau file, then
-run the Luau tests against that copy. The Pen converter suite runs there with
-the files whose lanes are applied (tests/pen_scope.py), and in full on a pinned
+run the Luau tests against that copy. The the file format converter suite runs there with
+the files whose lanes are applied (tests/format_scope.py), and in full on a pinned
 composition of this checkout's lanes 01, 02 and every lane the suite needs.
 
     python3 -B design-lab/tests/p02_pages_test.py [--src ASSEMBLED] [--keep]
@@ -22,12 +22,12 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
-BASE = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+BASE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 DEVTMP = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 
 # Overlay files lane 02 changes or adds: a real build copies the whole overlay,
 # the loader only adds missing files, so these are put over the copy.
-OWN = ["engine/doc_pages.luau", "engine/page_state.luau", "engine/ext/p02_pages.luau", "engine/pen.luau",
+OWN = ["engine/doc_pages.luau", "engine/page_state.luau", "engine/ext/p02_pages.luau", "engine/design_file.luau",
        "tab/page_source.luau", "tab/page_nav.luau", "tab/page_find.luau", "tab/ext/p02_pages.luau"]
 
 EXPECT = {
@@ -87,22 +87,22 @@ def replay(lines):
     return len(lines), n_q, problems, con
 
 
-def pen_suite(src, scratch, root, out):
-    """tests/pen on the sparse 01+02 copy (``root``, loader output ``out``)
+def design_file_suite(src, scratch, root, out):
+    """tests/file_format on the sparse 01+02 copy (``root``, loader output ``out``)
     and on a pinned 01+02+06+11+13 composition. Returns failures."""
     sys.path.insert(0, str(HERE))
-    import pen_scope as P
+    import format_scope as P
     failures = []
-    pen = HERE / "pen"
-    files, lacking, problems = P.plan(pen, root, out)
-    failures += ["pen scope (01+02): " + p for p in problems]
-    print(f"pen on 01+02: {', '.join(files)}")
+    doc_file = HERE / "file_format"
+    files, lacking, problems = P.plan(doc_file, root, out)
+    failures += ["file scope (01+02): " + p for p in problems]
+    print(f"file on 01+02: {', '.join(files)}")
     for f, miss in lacking.items():
-        print(f"pen on 01+02: {f} needs lane(s) {', '.join(miss)}: run on the pinned composition")
-    code, log = P.run_pen(pen, root.parent.parent / "tests", files, scratch / "pen-tmp")
+        print(f"file on 01+02: {f} needs lane(s) {', '.join(miss)}: run on the pinned composition")
+    code, log = P.run_design_file(doc_file, root.parent.parent / "tests", files, scratch / "format-tmp")
     print("\n".join(P.summary(log)))
     if code or P.passed_files(log, files) != files:
-        failures.append("pen suite failed on 01+02: " + log[-1500:])
+        failures.append("file suite failed on 01+02: " + log[-1500:])
     # The pinned composition: the same --src, this checkout's lanes and overlay.
     lanes = sorted({"02", *P.SUITE_LANES})
     pin = scratch / "pin"
@@ -112,21 +112,21 @@ def pen_suite(src, scratch, root, out):
     if code:
         return failures + ["pinned loader failed: " + log[-1500:]]
     _, recs = P.applied(pin / "out")
-    print(f"pen pinned composition at {head}: " + ", ".join(f"{r['lane']} {r['sha256']}" for r in recs))
+    print(f"file pinned composition at {head}: " + ", ".join(f"{r['lane']} {r['sha256']}" for r in recs))
     (pin / "lay/build").mkdir(parents=True)
     proot = pin / "lay/build/design-lab"
     shutil.move(str(pin / "out/design-lab"), str(proot))
-    pfiles, placking, problems = P.plan(pen, proot, pin / "out")
-    failures += ["pen scope (pinned): " + p for p in problems]
+    pfiles, placking, problems = P.plan(doc_file, proot, pin / "out")
+    failures += ["file scope (pinned): " + p for p in problems]
     if placking:
         failures.append(f"pinned composition lacks lanes: {placking}")
-    code, log = P.run_pen(pen, pin / "lay/tests", pfiles, pin / "pen-tmp")
+    code, log = P.run_design_file(doc_file, pin / "lay/tests", pfiles, pin / "format-tmp")
     print("\n".join(P.summary(log)))
     if code or P.passed_files(log, pfiles) != pfiles:
-        failures.append("pen suite failed on the pinned composition: " + log[-1500:])
+        failures.append("file suite failed on the pinned composition: " + log[-1500:])
     never = sorted(set(P.NEEDS) - set(files) - set(pfiles))
     if never:
-        failures.append(f"pen files run on neither copy: {never}")
+        failures.append(f"file files run on neither copy: {never}")
     return failures
 
 
@@ -222,11 +222,11 @@ def main():
         failures += ["sqlite: " + p for p in problems[:10]]
         if not any(r[0] == "History" and r[1] == 100 for r in steps):
             failures.append("sqlite: History design should keep 100 steps")
-        # The Pen converter suite: on this copy, the files whose lanes are
-        # applied here (pen_scope reads the loader's index and the hooks);
+        # The the file format converter suite: on this copy, the files whose lanes are
+        # applied here (format_scope reads the loader's index and the hooks);
         # then all of it on a pinned composition of this checkout's lanes
         # 01, 02 and every lane the suite needs (06, 11, 13).
-        failures += pen_suite(a.src, scratch, root, out)
+        failures += design_file_suite(a.src, scratch, root, out)
     finally:
         if a.keep:
             print("kept", scratch)

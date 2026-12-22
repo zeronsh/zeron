@@ -1,6 +1,6 @@
 --!nocheck
--- Figma scene (decoded NodeChanges) to a Pen 2.26 document, ported from
--- pen.dev's importer and extended. Every node keeps its Figma id; a report
+-- Figma scene (decoded NodeChanges) to a version 2.26 document, ported from
+-- the reference editor's importer and extended. Every node keeps its Figma id; a report
 -- lists what changed or was left out.
 local M = {}
 
@@ -229,7 +229,7 @@ function M.pages(ctx)
 	return out
 end
 
--- ── variables and styles (Pen's semantics) ──────────────────────────────
+-- ── variables and styles (the format's semantics) ──────────────────────────────
 local Conv = {}
 Conv.__index = Conv
 
@@ -647,7 +647,7 @@ local function flip(seg)
 	return { start = seg["end"], ["end"] = seg.start }
 end
 
--- Orients a loop's segments end to start (pen.dev's Vpt).
+-- Orients a loop's segments end to start (the reference editor's Vpt).
 local function orient(list)
 	if #list < 2 then
 		return list
@@ -1878,7 +1878,7 @@ end
 -- ── linked instances ─────────────────────────────────────────────────────
 -- Instances are converted as expanded copies. When the main component came
 -- along too, an instance whose layers line up with it (same layers, by
--- Figma id) becomes a Pen ref, its differences as overrides; anything else
+-- Figma id) becomes a file ref, its differences as overrides; anything else
 -- stays a copy. A paste gives new ids: the service points refs at them (relink).
 
 local LINK_SKIP = { id = true, children = true, metadata = true, reusable = true, type = true }

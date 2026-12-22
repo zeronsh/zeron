@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- The Vector inspector section (tab/ext/p07_vector.luau) against a fake ui
 -- whose state refuses userdata, as zgx's does. Run from the root of an
 -- assembled plugin copy with tests/vector_inspector_ui_stub.luau as
@@ -45,7 +46,7 @@ local NULL = newproxy(false) -- (a JSON null as the service hands it over)
 local nodes = {
 	p1 = { id = "p1", type = "path", geometry = "M0 0 L10 0 L10 10 Z", fill = NULL, stroke = { fill = NULL }, viewBox = NULL, width = 10, height = 10 },
 	r1 = { id = "r1", type = "rectangle", width = 40, height = 20, cornerRadius = NULL, effect = NULL },
-	f1 = { id = "f1", type = "path", geometry = "M0 0 L10 0", viewBox = { 0, 0, 10, 2 }, fillRule = "evenodd", width = 10, height = 2, pen = { vbFixed = true } },
+	f1 = { id = "f1", type = "path", geometry = "M0 0 L10 0", viewBox = { 0, 0, 10, 2 }, fillRule = "evenodd", width = 10, height = 2, [SavedNames.KEY] = { vbFixed = true } },
 	-- an Instance of a linked library's rectangle Component, a missing one,
 	-- and a Component's own (main) rectangle
 	i1 = { id = "i1", type = "instance", ref = "lib:c1", width = 40, height = 20 },

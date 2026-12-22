@@ -1,7 +1,7 @@
 --!nonstrict
 -- Lane 12, service side: media and clipboard calls for the window.
 --   p12_media     { did, url }        -> { key, mime, w, h } of a fill's stored picture
---   p12_copy      { did, ids, clip? } -> { text = Pen node JSON, clip? = Lab clip JSON }
+--   p12_copy      { did, ids, clip? } -> { text = the file format node JSON, clip? = Lab clip JSON }
 --   p12_svg       { svg, name? }      -> { node, w, h, warnings } editable layers of an SVG
 -- The pixels themselves still come from `image_get`; pictures are stored with
 -- `image_put` and layers placed with an ordinary `edit` (one undo step).
@@ -12,7 +12,7 @@ local zeron: any = nil
 local MAX_SVG = 8 * 1024 * 1024
 local MAX_JSON = 8 * 1024 * 1024
 
--- Pen's own key order for the first keys of a node, the rest sorted.
+-- the format's own key order for the first keys of a node, the rest sorted.
 local FIRST = { "type", "id", "name", "x", "y", "width", "height" }
 local RANK = {}
 for i, k in FIRST do
@@ -34,7 +34,7 @@ local function is_array(t: any): boolean
 	return count == n
 end
 
--- Deterministic pretty JSON (2 spaces, as Pen's Copy as JSON), strings
+-- Deterministic pretty JSON (2 spaces, as the format's Copy as JSON), strings
 -- escaped per RFC 8259. Functions and userdata are left out.
 function M.json(v: any, indent: string?): string
 	local out = {}
@@ -140,13 +140,13 @@ function M.media(Images: any, did: string?, url: string): any?
 	return { key = r.key, mime = r.mime, w = r.w, h = r.h, size = r.size }
 end
 
--- The Pen JSON of nodes (one object for one node, else an array), as Pen's
+-- The design file JSON of nodes (one object for one node, else an array), as the format's
 -- Copy as JSON writes it.
-function M.pen_json(Pen: any, nodes: { any }, tokens: any?): (string?, { string })
+function M.design_file_json(DesignFile: any, nodes: { any }, tokens: any?): (string?, { string })
 	local design = { version = "1.0", children = nodes, tokens = tokens }
-	local roots, warnings = Pen.toPen(design, { form = "example", vuMeta = false })
+	local roots, warnings = DesignFile.toDesignFile(design, { form = "example", vuMeta = false })
 	if type(roots) ~= "table" then
-		return nil, warnings or { "Pen conversion failed" }
+		return nil, warnings or { "the file format conversion failed" }
 	end
 	local value = if #roots == 1 then roots[1] else roots
 	return M.json(value), warnings or {}
@@ -260,7 +260,7 @@ function M.install(env: any)
 		if #nodes == 0 then
 			error("not_found: nothing to copy", 0)
 		end
-		local text, warnings = M.pen_json(require("../pen"), nodes, d.doc.tokens)
+		local text, warnings = M.design_file_json(require("../design_file"), nodes, d.doc.tokens)
 		if not text then
 			error("bad_params: " .. tostring(warnings[1]), 0)
 		end

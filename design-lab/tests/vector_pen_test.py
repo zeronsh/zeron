@@ -22,7 +22,7 @@ from parity import loader  # noqa: E402
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 SRC = Path(os.environ.get(
     "DESIGN_LAB_SRC",
-    Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"))
+    (Path(__file__).resolve().parents[1] / "build/design-lab")))
 
 
 @unittest.skipUnless(SRC.is_dir() and shutil.which("luau") and shutil.which("luau-compile"),

@@ -2,7 +2,7 @@
 """Runs agent_modules_test.luau over lane 25's engine modules with the real
 style data (archetypes, options, imagery) turned into a Luau fixture.
 
-    python3 -B design-lab/tests/agent_modules_test.py [--styles ~/Documents/dev/pen-assets/styles]
+    python3 -B design-lab/tests/agent_modules_test.py [--styles ~/Documents/dev/design-assets/styles]
 """
 import argparse
 import json
@@ -46,7 +46,7 @@ def lua(v):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--styles", default=os.path.expanduser("~/Documents/dev/pen-assets/styles"))
+    ap.add_argument("--styles", default=os.path.expanduser("~/Documents/dev/design-assets/styles"))
     a = ap.parse_args()
     styles = pathlib.Path(a.styles)
     data = {n: json.loads((styles / f"{n}.json").read_text()) for n in ("archetypes", "options", "imagery")}

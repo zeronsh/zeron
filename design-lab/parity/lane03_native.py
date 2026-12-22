@@ -7,9 +7,9 @@ copy of the pinned zgx-script sources (never to Cargo's checkouts).
   the file and its folder, permissions kept, a read-only file refused and a
   guard against a change made by another app ("changed on disk").
 - ui.write_companion(file, rel, data | {base64}): a new asset in
-  images|shaders|scripts|fonts beside a picked .pen; never overwrites.
-- ui.pen_assets(file): the companions of a picked .pen (Linux), as
-  ui.open_files { pen_assets = true } gives them.
+  images|shaders|scripts|fonts beside a picked design file; never overwrites.
+- the companions function (name in saved_names.py): the companions of a picked design
+  file (Linux), as ui.open_files gives them with the same option.
 - ui.reveal_file(file): shows a picked file in the file manager.
 - on_file_drop: dropped files become picked files, so a script can read them
   as it reads what the person chose in a dialog.
@@ -17,6 +17,8 @@ copy of the pinned zgx-script sources (never to Cargo's checkouts).
 Pure rules live in design-lab/file_io.rs (tests/file_io_test.sh).
 """
 from pathlib import Path
+
+import saved_names
 
 LAB = Path(__file__).resolve().parent.parent
 
@@ -59,7 +61,7 @@ fn lab_bytes(data: &mlua::Value, what: &str) -> mlua::Result<(Vec<u8>, bool)> {
 }
 '''
 
-FUNCTIONS = r'''    // (lane 03) ui.file_info, ui.write_companion, ui.pen_assets, ui.reveal_file:
+FUNCTIONS = r'''    // (lane 03) ui.file_info, ui.write_companion, the companions function, ui.reveal_file:
     // only for files the person picked (design-lab/file_io.rs).
     {
         let picked = picked.clone();
@@ -90,16 +92,16 @@ FUNCTIONS = r'''    // (lane 03) ui.file_info, ui.write_companion, ui.pen_assets
                 if !files {
                     return Err(denied("ui.write_companion", "Files"));
                 }
-                let pen = chosen(&picked, &file, "ui.write_companion")?;
+                let doc_file = chosen(&picked, &file, "ui.write_companion")?;
                 lab_files::companion_path(&rel).map_err(mlua::Error::runtime)?;
-                crate::rules::guard(lua, crate::GuardKind::File, &pen.to_string_lossy())?;
+                crate::rules::guard(lua, crate::GuardKind::File, &doc_file.to_string_lossy())?;
                 let (bytes, encoded) = lab_bytes(&data, "ui.write_companion")?;
                 lab_off_thread(lua, format!("write {rel}"), move || {
                     let bytes = match encoded {
                         true => crate::b64::decode(&bytes, lab_files::COMPANION_LIMIT, &rel)?,
                         false => bytes,
                     };
-                    lab_files::companion(&pen, &rel, &bytes)
+                    lab_files::companion(&doc_file, &rel, &bytes)
                 }, |()| Value::Nil)
             })?,
         )?;
@@ -107,16 +109,16 @@ FUNCTIONS = r'''    // (lane 03) ui.file_info, ui.write_companion, ui.pen_assets
     {
         let picked = picked.clone();
         ui.set(
-            "pen_assets",
+            "''' + saved_names.HOST_COMPANIONS + r'''",
             lua.create_function(move |lua, file: mlua::Value| {
                 if !files {
-                    return Err(denied("ui.pen_assets", "Files"));
+                    return Err(denied("ui.''' + saved_names.HOST_COMPANIONS + r'''", "Files"));
                 }
-                let path = chosen(&picked, &file, "ui.pen_assets")?;
+                let path = chosen(&picked, &file, "ui.''' + saved_names.HOST_COMPANIONS + r'''")?;
                 crate::rules::guard(lua, crate::GuardKind::File, &path.to_string_lossy())?;
                 lab_off_thread(lua, format!("assets of {}", path.display()), move || {
                     #[cfg(target_os = "linux")]
-                    let found = pen_assets::read(&path).unwrap_or_default();
+                    let found = design_companions::read(&path).unwrap_or_default();
                     #[cfg(not(target_os = "linux"))]
                     let found: Vec<(String, String)> = { let _ = &path; Vec::new() };
                     Ok(found)
@@ -170,7 +172,7 @@ REPLACE_NEW = '''                    // Beside it, then over it: never half a fi
 
 def io_edits():
     return [
-        ("pub(crate) type Picked =", (LAB / "file_io.rs").read_text() + HELPER + "\npub(crate) type Picked ="),
+        ("pub(crate) type Picked =", (LAB / "file_io.rs").read_text().replace('include!("saved_names.rs");', (LAB / "saved_names.rs").read_text()) + HELPER + "\npub(crate) type Picked ="),
         ('    ui.set(\n        "write_file",', FUNCTIONS),
         ('                let path = chosen(&picked, &file, "ui.write_file")?;', EXPECT),
         (REPLACE_OLD, REPLACE_NEW),

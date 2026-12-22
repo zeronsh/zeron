@@ -10,6 +10,7 @@
 //! on disk and replaces whole; `ui.write_companion` stays in asset folders and
 //! never overwrites; `ui.file_info` stats only picked files; an interrupted
 //! write (no room for the temporary) leaves the file whole.
+include!("../saved_names.rs");
 mod common;
 use common::Harness;
 use std::{
@@ -19,6 +20,11 @@ use std::{
 };
 use zgx::input::InputEvent;
 use zgx_script::ScriptHost;
+
+/// The app, with the design file ending filled in.
+fn app() -> String {
+    APP.replace("{EXT}", &format!(".{DESIGN_FILE_EXT}"))
+}
 
 const APP: &str = r#"
 local said = ui.state("said", "")
@@ -53,7 +59,7 @@ return ui.column {
         end
         local first = files[1]
         table.insert(out, `secret={try(function() return ui.read_file(beside(first, "secret.txt")):await() end)}`)
-        table.insert(out, `inside={try(function() return ui.read_file(beside(first, "folder/inside.pen")):await() end)}`)
+        table.insert(out, `inside={try(function() return ui.read_file(beside(first, "folder/inside{EXT}")):await() end)}`)
         table.insert(out, `stat-secret={try(function() return ui.file_info(beside(first, "secret.txt")):await() end)}`)
         return table.concat(out, " ")
     end),
@@ -91,13 +97,13 @@ fn wait_for(h: &mut Harness, text: &str) {
     panic!("label reads {:?}, not {text:?} ({:?})", h.text("label"), h.host.error().get());
 }
 
-/// A project folder of the test's own: a.pen, a neighbour and a folder.
+/// A project folder of the test's own: a design file, a neighbour and a folder.
 fn project(test: &str) -> PathBuf {
     let dir = common::temp_dir(&format!("lab-files-{test}"));
-    std::fs::write(dir.join("a.pen"), "{}").unwrap();
+    std::fs::write(dir.join(format!("a.{DESIGN_FILE_EXT}")), "{}").unwrap();
     std::fs::write(dir.join("secret.txt"), "not dropped").unwrap();
     std::fs::create_dir_all(dir.join("folder")).unwrap();
-    std::fs::write(dir.join("folder/inside.pen"), "{}").unwrap();
+    std::fs::write(dir.join(format!("folder/inside.{DESIGN_FILE_EXT}")), "{}").unwrap();
     dir
 }
 
@@ -114,31 +120,31 @@ fn leftovers(d: &Path) -> Vec<String> {
 #[test]
 fn a_dropped_file_reads_and_nothing_beside_it_does() {
     let dir = project("read");
-    let mut h = Harness::inline(APP);
-    drop_files(&mut h, vec![dir.join("a.pen"), dir.join("folder")]);
+    let mut h = Harness::inline(&app());
+    drop_files(&mut h, vec![dir.join(format!("a.{DESIGN_FILE_EXT}")), dir.join("folder")]);
     wait_for(&mut h, "2 dropped");
     h.click("read");
-    wait_for(&mut h, "a.pen=ok folder=no secret=no inside=no stat-secret=no");
+    wait_for(&mut h, &format!("a.{DESIGN_FILE_EXT}=ok folder=no secret=no inside=no stat-secret=no"));
 }
 
 #[test]
 fn the_write_guard_refuses_a_change_on_disk_and_replaces_whole() {
     let dir = project("guard");
-    let pen = dir.join("a.pen");
-    let mut h = Harness::inline(APP);
-    drop_files(&mut h, vec![pen.clone()]);
+    let doc_file = dir.join(format!("a.{DESIGN_FILE_EXT}"));
+    let mut h = Harness::inline(&app());
+    drop_files(&mut h, vec![doc_file.clone()]);
     wait_for(&mut h, "1 dropped");
     h.click("stat");
     wait_for(&mut h, "stat true 2 false");
-    std::fs::write(&pen, "{\"theirs\":true}").unwrap();
+    std::fs::write(&doc_file, "{\"theirs\":true}").unwrap();
     h.click("write");
     wait_for(&mut h, "write=no");
-    assert_eq!(std::fs::read_to_string(&pen).unwrap(), "{\"theirs\":true}", "the other app's bytes stay");
+    assert_eq!(std::fs::read_to_string(&doc_file).unwrap(), "{\"theirs\":true}", "the other app's bytes stay");
     h.click("stat");
     wait_for(&mut h, "stat true 15 false");
     h.click("write");
     wait_for(&mut h, "write=ok");
-    assert_eq!(std::fs::read_to_string(&pen).unwrap(), "{\"v\":2}");
+    assert_eq!(std::fs::read_to_string(&doc_file).unwrap(), "{\"v\":2}");
     assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
 }
 
@@ -146,9 +152,9 @@ fn the_write_guard_refuses_a_change_on_disk_and_replaces_whole() {
 fn an_interrupted_write_leaves_the_file_whole() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = project("interrupted");
-    let pen = dir.join("a.pen");
-    let mut h = Harness::inline(APP);
-    drop_files(&mut h, vec![pen.clone()]);
+    let doc_file = dir.join(format!("a.{DESIGN_FILE_EXT}"));
+    let mut h = Harness::inline(&app());
+    drop_files(&mut h, vec![doc_file.clone()]);
     wait_for(&mut h, "1 dropped");
     h.click("stat");
     wait_for(&mut h, "stat true 2 false");
@@ -156,15 +162,15 @@ fn an_interrupted_write_leaves_the_file_whole() {
     h.click("write");
     wait_for(&mut h, "write=no");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(std::fs::read_to_string(&pen).unwrap(), "{}");
+    assert_eq!(std::fs::read_to_string(&doc_file).unwrap(), "{}");
     assert!(leftovers(&dir).is_empty());
 }
 
 #[test]
 fn companions_stay_in_asset_folders_and_never_overwrite() {
     let dir = project("companions");
-    let mut h = Harness::inline(APP);
-    drop_files(&mut h, vec![dir.join("a.pen")]);
+    let mut h = Harness::inline(&app());
+    drop_files(&mut h, vec![dir.join(format!("a.{DESIGN_FILE_EXT}"))]);
     wait_for(&mut h, "1 dropped");
     h.click("companions");
     wait_for(&mut h, "first=ok again=no up=no root=no");
@@ -198,7 +204,7 @@ fn a_plugin_without_files_reads_nothing_it_is_dropped() {
         host
     });
     h.frames(1);
-    drop_files(&mut h, vec![dir.join("a.pen")]);
+    drop_files(&mut h, vec![dir.join(format!("a.{DESIGN_FILE_EXT}"))]);
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline && h.text("plugin-heard").is_empty() {
         h.settle();

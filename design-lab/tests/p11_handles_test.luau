@@ -280,7 +280,7 @@ do
 	run_timers()
 	m = Mesh.normalize(paint)
 	check(m and near(m.points[5].pos[1], 0.6) and near(m.points[5].pos[2], 0.4), "a point drags")
-	check(paint.points[5].position ~= nil or paint.points[5][1] ~= nil, "written in Pen's form")
+	check(paint.points[5].position ~= nil or paint.points[5][1] ~= nil, "written in the format's form")
 
 	-- its handles show; the right one drags, mirrored
 	H.open({ ids = { "a" }, slot = "paint-fill-1" }, paint, id, commit)

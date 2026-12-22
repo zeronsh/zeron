@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BASE = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/native-72036e0")
+BASE = (Path(__file__).resolve().parents[1] / "build/native-72036e0")
 
 
 def load_hooks():
@@ -86,7 +86,7 @@ def cargo(tree, out):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tree", type=Path, default=BASE)
-    ap.add_argument("--out", type=Path, default=Path.home() / "Documents/dev/tmp/design-parity-4b15-MNYM/native10-check")
+    ap.add_argument("--out", type=Path, default=Path.home() / "Documents/dev/tmp/design-parity/native10-check")
     ap.add_argument("--cargo", action="store_true")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)

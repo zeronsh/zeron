@@ -1,6 +1,6 @@
 --!nonstrict
 -- Slides (lane 23, audit 152-154): a deck read from a Design's top-level
--- frames, as Pen 2.0.2's slides manager reads its page's frames, with an
+-- frames, as version 2.0.2's slides manager reads its page's frames, with an
 -- order of its own so reordering slides never changes layer paint order.
 --
 -- Stored in the Design (saved and undone with it, the step's `rest` part):
@@ -185,7 +185,7 @@ function M.deck(doc: any, scope: any, opts: any?): { any }
 end
 
 -- The slides `ids` names, kept in deck order (a selection made in any
--- order exports in deck order, as Pen's "Export selected slides").
+-- order exports in deck order, as the format's "Export selected slides").
 function M.pick(deck: { any }, ids: { string }?): { any }
 	if not ids or #ids == 0 then
 		return deck
@@ -203,7 +203,7 @@ function M.pick(deck: { any }, ids: { string }?): { any }
 	return out
 end
 
--- The next slide from `id` by `step` (+1 / -1) in `deck`, wrapping as Pen's
+-- The next slide from `id` by `step` (+1 / -1) in `deck`, wrapping as the format's
 -- getAdjacentSlide does; an unknown id gives the first.
 function M.adjacent(deck: { any }, id: string?, step: number): any?
 	local n = #deck
@@ -218,7 +218,7 @@ function M.adjacent(deck: { any }, id: string?, step: number): any?
 	return deck[1]
 end
 
--- The presenter's keys (linear, as Pen's presentation mode: no links are
+-- The presenter's keys (linear, as the format's presentation mode: no links are
 -- followed and prototype starts are untouched). Returns "go" and the slide
 -- number to show (wrapping), "zoom", "close", or nil for keys it leaves alone.
 M.NEXT_KEYS = { ArrowRight = true, ArrowDown = true, PageDown = true, [" "] = true, Space = true, Enter = true, n = true, N = true }

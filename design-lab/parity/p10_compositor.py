@@ -2,11 +2,11 @@
 
 Hooks tab/fx.luau (overlay) into tab/draw.luau, the path the editor, Play,
 thumbnails, PNG/PDF/ZIP export and agent screenshots share, so they draw
-Pen's ordered effect stack (background blur, drop shadows knocked out under
+the format's ordered effect stack (background blur, drop shadows knocked out under
 translucent silhouettes, inner shadows, layer blur), blend modes per paint
 and per shadow, group opacity isolation and sibling masks. Maps the same
 model to CSS in the HTML exporter through engine/composite.luau, and lets the
-scene, the agent API and the Pen converter carry `mask` and Pen's blend
+scene, the agent API and the file format converter carry `mask` and the format's blend
 aliases. Contract: reports/render.md.
 """
 import parity_lib
@@ -17,7 +17,7 @@ DRAW = [
      'local Motion = require("./motion")\nlocal Fx = require("./fx")'),
     (("local function draw_shadows(c: Canvas, it: any, m: Affine, op: number)", "-- `skip_gif`: GIF paints left out"),
      "local function draw_shadows(c: Canvas, it: any, m: Affine, op: number, i: number?)\n"
-     "\t-- (lane 10: background blur and drop shadows in Pen's order, tab/fx.luau)\n"
+     "\t-- (lane 10: background blur and drop shadows in the format's order, tab/fx.luau)\n"
      "\tFx.under(c, it, m, op, i)\nend\n\n"),
     # (after `local s`, so the function head and its first line stay one
     # anchor for other lanes: lane 11 puts its mesh stroke there, ahead of this)
@@ -62,7 +62,7 @@ return M
 """
 
 SCENE = [
-    # Pen's spellings (`light`, `linearBurn`) are kept and drawn as Pen draws them.
+    # the format's spellings (`light`, `linearBurn`) are kept and drawn as the reference editor draws them.
     ("\thue = true, saturation = true, color = true, luminosity = true,\n}",
      "\thue = true, saturation = true, color = true, luminosity = true,\n"
      "\tlight = true, linearBurn = true, plus = true,\n}"),
@@ -85,7 +85,7 @@ SCENE = [
 
 EXPORT = [
     ('local Vars = require("./vars")', 'local Vars = require("./vars")\nlocal Composite = require("./composite")'),
-    # Shadows in Pen's order (CSS lists the topmost first); a frame without
+    # Shadows in the format's order (CSS lists the topmost first); a frame without
     # its own paint casts them from its contents (filter: drop-shadow).
     ("\t\tfor _, e in (item.fx or {}) do\n\t\t\tif e.k == \"shadow\" then\n"
      "\t\t\t\ttable.insert(shadows, (if e.inner then \"inset \" else \"\") .. `{px(e.x)} {px(e.y)} {px(e.blur)} {px(e.spread)} {css_color(e.color)}`)\n"
@@ -119,15 +119,15 @@ def apply(root, patch):
     parity_lib.patch_text(root, "tab/draw.luau", [("\nreturn M\n", DRAW_TAIL)])
     patch(root, "engine/scene", SCENE)
     patch(root, "engine/export", EXPORT)
-    # The Lab's own key for masks: agents may set it, Pen keeps it in metadata.vu.
+    # The Lab's own key for masks: agents may set it, the reference editor keeps it in metadata.vu.
     # (01 integration) without the line head: lane 02 puts page = true first
     patch(root, "engine/edit", [("type = true, locked = true, inProgressBy = true,",
                                  "type = true, mask = true, locked = true, inProgressBy = true,")])
-    patch(root, "engine/pen", [("local VU_ONLY = { interactions = true,",
+    patch(root, "engine/design_file", [("local VU_ONLY = { interactions = true,",
                                 "local VU_ONLY = { mask = true, interactions = true,")])
     patch(root, "engine/guide_text", [
         ("`blendMode` is `normal`, `darken`, `multiply`, `colorBurn`, `lighten`, `screen`, `colorDodge`, `linearDodge`, `overlay`, `softLight`, `hardLight`, `difference`, `exclusion`, `hue`, `saturation`, `color` or `luminosity`.",
          "`blendMode` is `normal`, `darken`, `multiply`, `colorBurn`, `lighten`, `screen`, `colorDodge`, `linearDodge`, `overlay`, `softLight`, `hardLight`, `difference`, `exclusion`, `hue`, `saturation`, `color` or `luminosity` "
-         "(Pen's `light` and `linearBurn` draw as lighten and multiply). Shadows take `blendMode` too. "
-         "Effects draw in Pen's order: background blur, drop shadows, fills, inner shadows, children, stroke. "
+         "(the format's `light` and `linearBurn` draw as lighten and multiply). Shadows take `blendMode` too. "
+         "Effects draw in the format's order: background blur, drop shadows, fills, inner shadows, children, stroke. "
          "`mask = true` on a rectangle, ellipse, polygon or path clips the siblings after it in the same parent and hides the mask itself.")])

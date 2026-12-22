@@ -1,14 +1,14 @@
 --!strict
--- Lane 05 (Pen parity 023-032): the Canvas's selection rules that Pen has
+-- Lane 05 (parity 023-032): the Canvas's selection rules that the reference editor has
 -- and the Lab missed, and the arrange keys. Pure (no ui): the Canvas hands
 -- its index (model.luau) and a small context.
 --
--- - deep box select (Ctrl+drag, Pen's findNodesInRectRecursive): a group or
+-- - deep box select (Ctrl+drag, the format's findNodesInRectRecursive): a group or
 --   frame the box covers whole is picked itself, else its insides, down to
 --   leaves, Instances' insides included, locked layers and their insides
 --   left out;
 -- - Select parent (Shift+Enter) and Edit selection (Enter) for every
---   selected layer, Select all as Pen (siblings when they share a parent,
+--   selected layer, Select all as the reference editor (siblings when they share a parent,
 --   else the page's roots);
 -- - every pick from the board stays on the current page (`root_ok`, lane
 --   02's page_source.on_page) even when roots of other pages overlap;
@@ -37,7 +37,7 @@ local function container(n: any): boolean
 	return t == "frame" or t == "instance" or t == "group"
 end
 
--- Pen's box select from the page down. `deep`: Ctrl held.
+-- the format's box select from the page down. `deep`: Ctrl held.
 function M.box(ix: Ix, rect: { number }, deep: boolean, root_ok: ((id: string) -> boolean)?): { string }
 	local out: { string } = {}
 	local function on_page(id: string): boolean
@@ -76,7 +76,7 @@ function M.box(ix: Ix, rect: { number }, deep: boolean, root_ok: ((id: string) -
 	return out
 end
 
--- Shift: what was selected, with the box's picks toggled (Pen's XOR).
+-- Shift: what was selected, with the box's picks toggled (the format's XOR).
 function M.toggle(start: { string }, found: { string }): { string }
 	local inside: { [string]: boolean } = {}
 	for _, id in found do
@@ -131,7 +131,7 @@ end
 
 -- Select parent: each selected layer by its parent (a root stays).
 function M.parents(ix: Ix, sel: { string }): { string }
-	-- Pen's set walk, in selection order: add the parent, drop the layer.
+	-- the format's set walk, in selection order: add the parent, drop the layer.
 	local order: { string } = table.clone(sel)
 	local in_set: { [string]: boolean } = {}
 	for _, id in sel do
@@ -176,7 +176,7 @@ function M.children(ix: Ix, sel: { string }): ({ string }, boolean)
 	return out, changed
 end
 
--- Select all (Pen): nothing selected, the page's roots; one shared parent,
+-- Select all (the file format): nothing selected, the page's roots; one shared parent,
 -- its children; mixed parents, unchanged (nil).
 function M.all(ix: Ix, sel: { string }, root_ok: ((id: string) -> boolean)?): { string }?
 	local parent: string? = nil
@@ -371,7 +371,7 @@ function M.tracked(state: any, key: string): any
 	return proxy
 end
 
--- Duplicate as Pen's duplicateSelectedNodes (Ctrl+D) and createDuplicates
+-- Duplicate as the format's duplicateSelectedNodes (Ctrl+D) and createDuplicates
 -- (Alt-drag): afterwards the new top-level copies are selected, by the ids
 -- the answer lists (the duplicate op answers one per layer it copied).
 -- While the answer is on its way nothing is selected, so a Delete right

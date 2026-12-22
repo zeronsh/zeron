@@ -162,14 +162,14 @@ pub(crate) mod lab_files {
         Ok((dir, name))
     }
 
-    /// A new asset beside a picked .pen. Never replaces a file (`already
-    /// exists`), never follows a link, never leaves the .pen's folder.
-    pub(crate) fn companion(pen: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    /// A new asset beside a picked design file. Never replaces a file (`already
+    /// exists`), never follows a link, never leaves the .the format's folder.
+    pub(crate) fn companion(doc_file: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
         if bytes.len() > COMPANION_LIMIT {
             return Err(format!("{rel}: too large ({} MiB at most)", COMPANION_LIMIT >> 20));
         }
         let (dir, name) = companion_path(rel)?;
-        let base = match pen.parent() {
+        let base = match doc_file.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
         };
@@ -288,6 +288,7 @@ pub(crate) mod lab_files {
     #[cfg(all(test, unix))]
     mod tests {
         use super::*;
+        include!("saved_names.rs");
 
         fn dir(name: &str) -> PathBuf {
             let base = std::env::var_os("LAB_FILES_TEST_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -304,24 +305,24 @@ pub(crate) mod lab_files {
         #[test]
         fn drops_make_only_the_dropped_regular_files_readable() {
             let d = dir("drop");
-            let f = d.join("a.pen");
+            let f = d.join(format!("a.{DESIGN_FILE_EXT}"));
             let sibling = d.join("secret.txt");
             fs::write(&f, "{}").unwrap();
             fs::write(&sibling, "x").unwrap();
             let sub = d.join("folder");
             fs::create_dir_all(&sub).unwrap();
-            fs::write(sub.join("inside.pen"), "{}").unwrap();
-            let link = d.join("link.pen");
+            fs::write(sub.join(format!("inside.{DESIGN_FILE_EXT}")), "{}").unwrap();
+            let link = d.join(format!("link.{DESIGN_FILE_EXT}"));
             std::os::unix::fs::symlink(&f, &link).unwrap();
-            let dangling = d.join("gone.pen");
+            let dangling = d.join(format!("gone.{DESIGN_FILE_EXT}"));
             std::os::unix::fs::symlink(d.join("nowhere"), &dangling).unwrap();
             let got = droppable(&[
                 f.clone(),
                 f.clone(),
                 sub.clone(),
                 PathBuf::from("/dev/null"),
-                d.join("missing.pen"),
-                PathBuf::from("relative.pen"),
+                d.join(format!("missing.{DESIGN_FILE_EXT}")),
+                PathBuf::from(format!("relative.{DESIGN_FILE_EXT}")),
                 dangling,
                 link.clone(),
             ]);
@@ -341,7 +342,7 @@ pub(crate) mod lab_files {
         #[test]
         fn info_reports_missing_files_and_stats() {
             let d = dir("info");
-            let f = d.join("a.pen");
+            let f = d.join(format!("a.{DESIGN_FILE_EXT}"));
             assert_eq!(info(&f).unwrap().exists, false);
             fs::write(&f, "abc").unwrap();
             let i = info(&f).unwrap();
@@ -353,7 +354,7 @@ pub(crate) mod lab_files {
         fn replace_writes_whole_files_and_keeps_permissions() {
             use std::os::unix::fs::PermissionsExt as _;
             let d = dir("replace");
-            let f = d.join("a.pen");
+            let f = d.join(format!("a.{DESIGN_FILE_EXT}"));
             replace(&f, b"one", &Expect::Absent).unwrap();
             assert_eq!(fs::read(&f).unwrap(), b"one");
             fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).unwrap();
@@ -367,7 +368,7 @@ pub(crate) mod lab_files {
         #[test]
         fn replace_refuses_external_changes() {
             let d = dir("guard");
-            let f = d.join("a.pen");
+            let f = d.join(format!("a.{DESIGN_FILE_EXT}"));
             fs::write(&f, "mine").unwrap();
             let i = info(&f).unwrap();
             fs::write(&f, "theirs, longer").unwrap();
@@ -386,10 +387,10 @@ pub(crate) mod lab_files {
         fn interrupted_writes_leave_the_original_whole() {
             use std::os::unix::fs::PermissionsExt as _;
             let d = dir("interrupted");
-            let f = d.join("a.pen");
+            let f = d.join(format!("a.{DESIGN_FILE_EXT}"));
             fs::write(&f, "the last good file").unwrap();
             // an earlier run died between writing its temporary and the rename
-            let stale = d.join(".a.pen.zgx-write-1-0");
+            let stale = d.join(format!(".a.{DESIGN_FILE_EXT}.zgx-write-1-0"));
             fs::write(&stale, "half a fi").unwrap();
             assert_eq!(fs::read(&f).unwrap(), b"the last good file", "the original is untouched by a dead write");
             // the next write uses its own temporary, replaces the file whole and leaves the stale one alone
@@ -411,7 +412,7 @@ pub(crate) mod lab_files {
         fn replace_refuses_read_only_files() {
             use std::os::unix::fs::PermissionsExt as _;
             let d = dir("readonly");
-            let f = d.join("a.pen");
+            let f = d.join(format!("a.{DESIGN_FILE_EXT}"));
             fs::write(&f, "keep").unwrap();
             fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
             let e = replace(&f, b"new", &Expect::Any).unwrap_err();
@@ -424,9 +425,9 @@ pub(crate) mod lab_files {
         #[test]
         fn replace_refuses_links() {
             let d = dir("link");
-            let real = d.join("real.pen");
+            let real = d.join(format!("real.{DESIGN_FILE_EXT}"));
             fs::write(&real, "old").unwrap();
-            let link = d.join("link.pen");
+            let link = d.join(format!("link.{DESIGN_FILE_EXT}"));
             std::os::unix::fs::symlink(&real, &link).unwrap();
             assert!(replace(&link, b"new", &Expect::Any).unwrap_err().contains("symbolic link"));
             assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
@@ -436,23 +437,23 @@ pub(crate) mod lab_files {
         #[test]
         fn replace_reports_missing_folders() {
             let d = dir("nofolder");
-            let e = replace(&d.join("gone/a.pen"), b"x", &Expect::Any).unwrap_err();
+            let e = replace(&d.join(format!("gone/a.{DESIGN_FILE_EXT}")), b"x", &Expect::Any).unwrap_err();
             assert!(e.contains("os error 2"), "{e}");
         }
 
         #[test]
         fn companions_stay_in_project_folders_and_never_overwrite() {
             let d = dir("companion");
-            let pen = d.join("a.pen");
-            fs::write(&pen, "{}").unwrap();
-            companion(&pen, "images/p.png", b"png").unwrap();
+            let doc_file = d.join(format!("a.{DESIGN_FILE_EXT}"));
+            fs::write(&doc_file, "{}").unwrap();
+            companion(&doc_file, "images/p.png", b"png").unwrap();
             assert_eq!(fs::read(d.join("images/p.png")).unwrap(), b"png");
-            companion(&pen, "./fonts/Inter.ttf", b"ttf").unwrap();
-            let e = companion(&pen, "images/p.png", b"other").unwrap_err();
+            companion(&doc_file, "./fonts/Inter.ttf", b"ttf").unwrap();
+            let e = companion(&doc_file, "images/p.png", b"other").unwrap_err();
             assert!(e.contains("already exists"));
             assert_eq!(fs::read(d.join("images/p.png")).unwrap(), b"png");
             for bad in ["../x.png", "images/../x.png", "images/.x", "other/x.png", "images/a/b.png", "images", "/etc/x", "images/a:b"] {
-                assert!(companion(&pen, bad, b"x").is_err(), "{bad}");
+                assert!(companion(&doc_file, bad, b"x").is_err(), "{bad}");
             }
             assert!(leftovers(&d.join("images")).is_empty());
         }
@@ -461,41 +462,41 @@ pub(crate) mod lab_files {
         fn unicode_and_nested_project_paths() {
             let d = dir("unicode").join("Ünïcode проект").join("глубже");
             fs::create_dir_all(&d).unwrap();
-            let pen = d.join("дизайн карта ✓.pen");
+            let doc_file = d.join("дизайн карта ✓design file");
             // a whole write, guarded, in a Unicode folder
-            replace(&pen, "{}".as_bytes(), &Expect::Absent).unwrap();
-            let i = info(&pen).unwrap();
-            replace(&pen, "{\"v\":2}".as_bytes(), &Expect::Stat { size: Some(i.size), modified: Some(i.modified) }).unwrap();
-            assert_eq!(fs::read_to_string(&pen).unwrap(), "{\"v\":2}");
+            replace(&doc_file, "{}".as_bytes(), &Expect::Absent).unwrap();
+            let i = info(&doc_file).unwrap();
+            replace(&doc_file, "{\"v\":2}".as_bytes(), &Expect::Stat { size: Some(i.size), modified: Some(i.modified) }).unwrap();
+            assert_eq!(fs::read_to_string(&doc_file).unwrap(), "{\"v\":2}");
             assert!(leftovers(&d).is_empty());
             // Unicode companion names are fine; nesting and escapes never are
-            companion(&pen, "images/фото.png", b"png").unwrap();
-            companion(&pen, "fonts/Шрифт Regular.ttf", b"ttf").unwrap();
+            companion(&doc_file, "images/фото.png", b"png").unwrap();
+            companion(&doc_file, "fonts/Шрифт Regular.ttf", b"ttf").unwrap();
             assert_eq!(fs::read(d.join("images/фото.png")).unwrap(), b"png");
             for bad in ["images/sub/deep.png", "fonts/../../x.ttf", "images/\u{202e}gnp.exe/x", "images/a\u{0}b.png", "шрифты/x.ttf"] {
-                assert!(companion(&pen, bad, b"x").is_err(), "{bad}");
+                assert!(companion(&doc_file, bad, b"x").is_err(), "{bad}");
             }
             assert!(!d.join("images/sub").exists());
-            assert!(file_uri(&pen).starts_with("file:///") && !file_uri(&pen).contains(' '));
+            assert!(file_uri(&doc_file).starts_with("file:///") && !file_uri(&doc_file).contains(' '));
         }
 
         #[test]
         fn companions_refuse_linked_folders() {
             let d = dir("companion-link");
             let outside = dir("companion-outside");
-            let pen = d.join("a.pen");
-            fs::write(&pen, "{}").unwrap();
+            let doc_file = d.join(format!("a.{DESIGN_FILE_EXT}"));
+            fs::write(&doc_file, "{}").unwrap();
             std::os::unix::fs::symlink(&outside, d.join("images")).unwrap();
-            assert!(companion(&pen, "images/p.png", b"x").unwrap_err().contains("not a plain folder"));
+            assert!(companion(&doc_file, "images/p.png", b"x").unwrap_err().contains("not a plain folder"));
             assert!(fs::read_dir(&outside).unwrap().next().is_none());
             fs::write(d.join("shaders"), "a file").unwrap();
-            assert!(companion(&pen, "shaders/s.glsl", b"x").is_err());
+            assert!(companion(&doc_file, "shaders/s.glsl", b"x").is_err());
         }
 
         #[test]
         fn file_uris_escape_reserved_bytes() {
-            assert_eq!(file_uri(Path::new("/home/u/My File #1.pen")), "file:///home/u/My%20File%20%231.pen");
-            assert_eq!(file_uri(Path::new("/a/é.pen")), "file:///a/%C3%A9.pen");
+            assert_eq!(file_uri(Path::new(&format!("/home/u/My File #1.{DESIGN_FILE_EXT}"))), format!("file:///home/u/My%20File%20%231.{DESIGN_FILE_EXT}"));
+            assert_eq!(file_uri(Path::new(&format!("/a/é.{DESIGN_FILE_EXT}"))), format!("file:///a/%C3%A9.{DESIGN_FILE_EXT}"));
         }
     }
 }

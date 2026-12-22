@@ -15,7 +15,7 @@ sys.path.insert(0, str(HERE / "parity"))
 import p18_image_edit as p18  # noqa: E402
 
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
-SRC = Path(os.environ.get("DESIGN_LAB_SRC", Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"))
+SRC = Path(os.environ.get("DESIGN_LAB_SRC", (Path(__file__).resolve().parents[1] / "build/design-lab")))
 FILES = ("engine/library.luau", "engine/agent.luau", "service.luau", "zeron-plugin.json")
 OVERLAY = ("engine/imgcodec.luau", "engine/imgops.luau", "engine/imgedit.luau",
            "engine/ext/p18_image_edit.luau", "tab/imgedit_sheet.luau", "tab/ext/p18_image_edit.luau")

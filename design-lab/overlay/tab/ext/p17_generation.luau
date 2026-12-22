@@ -91,7 +91,7 @@ function M.handoff(did: string, name: string?, job: any): string
 		`Call design_state with did={did} first and use design.version as expectedVersion.`,
 		if job.kind == "svg" then "Write original SVG markup for this brief and place it with " .. tool .. "."
 			else "Use an image tool enabled in this chat that I authorized, then apply the PNG with " .. tool .. ". If none is available, ask me for a local image.",
-		"The job completes when the layer receives it. Do not send anything to Pen or another provider I have not approved.",
+		"The job completes when the layer receives it. Do not send anything to the file format or another provider I have not approved.",
 	}
 	if job.direction then table.insert(lines, "Art direction: " .. job.direction) end
 	table.insert(lines, "Brief: " .. job.prompt)

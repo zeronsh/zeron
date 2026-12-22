@@ -1,6 +1,6 @@
 --!strict
 -- Lane 11: on-canvas paint handles while a gradient or mesh paint's picker
--- is open for one layer (Pen's gradient and mesh editing states).
+-- is open for one layer (the format's gradient and mesh editing states).
 --
 --   Linear: both ends drag (the other end stays put); stops slide along
 --   the line; a click on the line adds a stop with the colour there.
@@ -259,7 +259,7 @@ function M.stops(g: any, resolve: ((any) -> any)?): { any }
 	return out
 end
 
--- Where stop t sits, in box fractions (Pen's colorStopAnchorPos).
+-- Where stop t sits, in box fractions (the format's colorStopAnchorPos).
 function M.stop_at(f: any, t: number): (number, number)
 	if f.kind == "angular" then
 		local a = t * math.pi * 2
@@ -295,7 +295,7 @@ function M.t_at(f: any, x: number, y: number, w: number, h: number): number
 	return math.clamp((((x - f.p0x) * w) * ax + ((y - f.p0y) * h) * ay) / len2, 0, 1)
 end
 
--- The colour of a gradient at t (Pen's q8), resolved stops.
+-- The colour of a gradient at t (the format's q8), resolved stops.
 function M.color_at(stops: { any }, t: number): string
 	local function rgba(c: any): { number }
 		local v = Mesh.parse(c) or { 0, 0, 0, 255 }
@@ -346,7 +346,7 @@ local function with_geometry(g: any, cx: number, cy: number, sw: number, sh: num
 end
 
 -- Dragging gradient handle `what` to (x, y) box fractions; `start` is the
--- gradient's frame when the drag began. Pen's drag rules.
+-- gradient's frame when the drag began. the format's drag rules.
 function M.drag_gradient(g: any, start: any, what: string, x: number, y: number): any
 	local f = start
 	if what == "p1" or what == "p0" then

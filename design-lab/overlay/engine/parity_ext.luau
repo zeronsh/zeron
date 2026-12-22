@@ -1,5 +1,5 @@
 --!strict
--- Service extension point for the Pen parity lanes (reports/CONTRACT-01.md).
+-- Service extension point for the parity lanes (reports/CONTRACT-01.md).
 -- A lane ships engine/ext/pNN_<name>.luau returning
 --   { id = "16-code", install = function(env) ... end }
 -- where env = { zeron, serve, emit, held, exclusive, tell_changed }.

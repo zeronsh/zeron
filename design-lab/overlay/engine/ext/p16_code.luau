@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("../saved_names")
 -- Lane 16 service side: script nodes' runtime bound to the service, and the
 -- design_asset agent tool (version-checked project text assets).
 local Code = require("../code_node")
@@ -44,7 +45,7 @@ return {
 					return { did = did, assets = Assets.list(did) }
 				elseif action == "read" then
 					local text, v = Assets.read(did, args.path)
-					local users = if string.sub(args.path, 1, 9) == "pencil://" then nil else Code.users(env.held(did).doc, (Assets.check_path(args.path)))
+					local users = if string.sub(args.path, 1, 9) == SavedNames.ASSET_SCHEME then nil else Code.users(env.held(did).doc, (Assets.check_path(args.path)))
 					return { path = args.path, version = v, text = text, usedBy = users }
 				elseif action == "version" then
 					return { path = args.path, version = Assets.version(did, args.path) }

@@ -1,18 +1,19 @@
 --!nonstrict
+local SavedNames = require("./saved_names")
 -- A sandboxed JavaScript runtime for script nodes, written in Luau.
 --
 --   local JS = require("./code_js")
---   local ok, value, info = JS.run(source, { pencil = {...} }, opts?)
+--   local ok, value, info = JS.run(source, { [global] = {...} }, opts?)
 --
--- The program sees only its own values, the `pencil` argument and pure
+-- The program sees only its own values, the script global argument and pure
 -- builtins (Math, JSON, Object, Array, Number, String, Map, Set, Error,
 -- console.log captured). There is no file, network, clock, host or Luau
--- access. Math.random is Pen's mulberry32, seeded 0 at the start of every
+-- access. Math.random is the format's mulberry32, seeded 0 at the start of every
 -- run, so a script gives the same nodes for the same inputs. A run stops
 -- with an error past `opts.steps` loop iterations and calls (default 20
--- million), `opts.ms` of wall time (default 2000, Pen's limit), 400 nested
+-- million), `opts.ms` of wall time (default 2000, the format's limit), 400 nested
 -- calls or `opts.cells` allocated cells (objects, array slots, string
--- bytes / 64; default 4 million, about Pen's 16 MiB heap).
+-- bytes / 64; default 4 million, about the format's 16 MiB heap).
 --
 -- Errors come back as { name, message, line } (a syntax error also has
 -- `syntax = true`). `info` = { logs = {...}, steps = n }.
@@ -862,7 +863,7 @@ local S = {} -- statement compilers by node type
 local expr, stmt, block_body, pattern_binder, compile_fn
 
 local function src_name(n)
-	-- a short spelling of a callee for messages: pencil.input.rows
+	-- a short spelling of a callee for messages: input.rows
 	if n.type == "Id" then return n.name end
 	if n.type == "This" then return "this" end
 	if n.type == "Member" then
@@ -4172,7 +4173,7 @@ local function globals()
 			return 31 - math.floor(math.log(v, 2) + 1e-9)
 		end, 1),
 		nf("fround", n1(function(x) return x end), 1),
-		-- Pen's generator: mulberry32, seeded 0 for each run
+		-- the format's generator: mulberry32, seeded 0 for each run
 		nf("random", function()
 			local state = (R.rng + 0x6D2B79F5) % 4294967296
 			R.rng = state
@@ -4482,7 +4483,7 @@ local function compile(src)
 	local top = new_scope(nil, true, nil)
 	top.fn = top
 	top:declare("%this", "const")
-	local pencil_v = top:declare("pencil", "let")
+	local script_global_v = top:declare(SavedNames.SCRIPT_GLOBAL, "let")
 	local vars = {}
 	var_names(ast, vars)
 	local var_slots = {}
@@ -4490,7 +4491,7 @@ local function compile(src)
 		if not top.map[name] then table.insert(var_slots, top:declare(name, "var").slot) end
 	end
 	local body = block_body(ast.body, top)
-	local prog = { body = body, pencil = pencil_v.slot, vars = var_slots }
+	local prog = { body = body, [SavedNames.SCRIPT_GLOBAL] = script_global_v.slot, vars = var_slots }
 	cache[src] = prog
 	table.insert(cache_order, src)
 	if #cache_order > 24 then
@@ -4533,7 +4534,7 @@ function M.check(src)
 	return error_info(err)
 end
 
--- Runs `src` with `args` (Luau values) bound by name (only `pencil` is
+-- Runs `src` with `args` (Luau values) bound by name (only the script global is
 -- declared). Returns ok, result (JS value) or error info, info.
 function M.run(src, args, opts)
 	opts = opts or {}
@@ -4555,7 +4556,7 @@ function M.run(src, args, opts)
 	env[1] = UNDEF
 	for _, s in prog.vars do env[s] = UNDEF end
 	local ran, s, v = pcall(function()
-		env[prog.pencil] = from_luau(args and args.pencil)
+		env[prog[SavedNames.SCRIPT_GLOBAL]] = from_luau(args and args[SavedNames.SCRIPT_GLOBAL])
 		return prog.body(env)
 	end)
 	local info = { logs = R.logs, steps = steps - R.steps }

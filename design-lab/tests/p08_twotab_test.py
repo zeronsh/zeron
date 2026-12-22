@@ -184,10 +184,10 @@ def main():
         shutil.move(str(root), str(lay / "build/design-lab"))  # (require doesn't follow a linked folder)
         (lay / "tests").mkdir()
         shutil.copy2(i13 / "tests/components_test.luau", lay / "tests")
-        if (i13 / "tests/pen").is_dir():
-            shutil.copytree(i13 / "tests/pen", lay / "tests/pen")
-        elif (i01 / "tests/pen").is_dir():
-            shutil.copytree(i01 / "tests/pen", lay / "tests/pen")
+        if (i13 / "tests/file_format").is_dir():
+            shutil.copytree(i13 / "tests/file_format", lay / "tests/file_format")
+        elif (i01 / "tests/file_format").is_dir():
+            shutil.copytree(i01 / "tests/file_format", lay / "tests/file_format")
         suite("lane 13 components_test", ["luau", "tests/components_test.luau"], lay)
         shutil.move(str(lay / "build/design-lab"), str(root))
         acc = w / "acceptance30"

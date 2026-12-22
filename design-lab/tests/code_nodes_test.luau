@@ -1,9 +1,10 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 16 at runtime, on a copy of the assembled plugin with
 -- parity/p16_code_nodes.py applied (tests/code_nodes_patch_test.py makes it):
 -- design assets, script nodes through the `code` edit op and commits (inputs,
 -- resize, variable binding, history, errors, undo), conversion to layers and
--- back, Pen export/import (imported programs held until a person runs them),
+-- back, the file format export/import (imported programs held until a person runs them),
 -- the Luau sandbox, design_execute's asset and script calls and the
 -- design_asset tool.
 -- Layout: <tmp>/design-lab (patched plugin), <tmp>/tests/{this, review_support, code_fixtures}.
@@ -14,7 +15,7 @@ local ENGINE = "../design-lab/engine/"
 local Designs = require(ENGINE .. "designs")
 local Edit = require(ENGINE .. "edit")
 local Ops = require(ENGINE .. "ops")
-local Pen = require(ENGINE .. "pen")
+local DesignFile = require(ENGINE .. SavedNames.KEY)
 local Assets = require(ENGINE .. "code_assets")
 local Code = require(ENGINE .. "code_node")
 local Agent = require(ENGINE .. "agent")
@@ -30,7 +31,7 @@ local function raises(f, pattern, what)
 	if not string.find(msg, pattern) then error((what or "call") .. ": error \"" .. msg .. "\" doesn't match " .. pattern, 2) end
 	return msg
 end
--- the first node of a type in a Pen document (pages wrap the children)
+-- the first node of a type in a design file (pages wrap the children)
 local function find_type(list, t)
 	for _, n in (list or {}) do
 		if type(n) == "table" then
@@ -43,7 +44,7 @@ local function find_type(list, t)
 end
 local zeron = S.zeron
 
--- ── a zeron.db for code_assets (and pen_projects) beside review_support's ──
+-- ── a zeron.db for code_assets (and design_projects) beside review_support's ──
 local assets_rows = {}
 local projects = {}
 local function done(v)
@@ -123,7 +124,7 @@ local trust_rows = {}
 local function asset_sql(sql, p)
 	sql = string.gsub(sql, "%s+", " ")
 	if string.match(sql, "^%s*CREATE") then
-		if string.find(sql, "code_", 1, true) or string.find(sql, "pen_projects", 1, true) then return {} end
+		if string.find(sql, "code_", 1, true) or string.find(sql, SavedNames.PROJECTS_TABLE, 1, true) then return {} end
 		return nil
 	end
 	if string.find(sql, "code_trust", 1, true) then
@@ -149,14 +150,14 @@ local function asset_sql(sql, p)
 		if r then return r end
 		error("test db: can't run " .. sql)
 	end
-	if string.find(sql, "pen_projects", 1, true) then
+	if string.find(sql, SavedNames.PROJECTS_TABLE, 1, true) then
 		if string.match(sql, "^SELECT sources") then
 			return { projects[p[1]] }
-		elseif string.match(sql, "^UPDATE pen_projects SET sources") then
+		elseif string.match(sql, ("^UPDATE " .. SavedNames.PROJECTS_TABLE .. " SET sources")) then
 			projects[p[2]].sources = p[1]
-		elseif string.match(sql, "^INSERT INTO pen_projects") then
+		elseif string.match(sql, ("^INSERT INTO " .. SavedNames.PROJECTS_TABLE)) then
 			projects[p[1]] = { original = p[2], sources = p[3] }
-		elseif string.match(sql, "^DELETE FROM pen_projects") then
+		elseif string.match(sql, ("^DELETE FROM " .. SavedNames.PROJECTS_TABLE)) then
 			projects[p[1]] = nil
 		end
 		return {}
@@ -264,11 +265,11 @@ local GRID = [[/**
  * @input round: boolean = false
  * @input shape: enum("rectangle", "ellipse") = "rectangle"
  */
-const { count, color, round, shape } = pencil.input;
-const w = pencil.width / count;
+const { count, color, round, shape } = input;
+const w = width / count;
 const out = [];
 for (let i = 0; i < count; i++) {
-  out.push({ type: shape, x: i * w, y: 0, width: w - 2, height: pencil.height, fill: color, cornerRadius: round ? 4 : 0, opacity: Math.random() });
+  out.push({ type: shape, x: i * w, y: 0, width: w - 2, height: height, fill: color, cornerRadius: round ? 4 : 0, opacity: Math.random() });
 }
 return out;
 ]]
@@ -305,7 +306,7 @@ test("assets: write, read, versions and conflicts", function()
 	eq(v, 2)
 	raises(function() Assets.write(d.did, "scripts/a.js", string.rep("x", Assets.MAX_BYTES + 1)) end, "1 MiB", "size cap")
 	raises(function() Assets.write(d.did, "scripts/a.js", "\xff\xfe") end, "UTF%-8", "text only")
-	raises(function() Assets.write(d.did, "pencil://scripts/chart.js", "x") end, "read only", "goodies are read only")
+	raises(function() Assets.write(d.did, (SavedNames.ASSET_SCHEME .. "scripts/chart.js"), "x") end, "read only", "goodies are read only")
 	local list = Assets.list(d.did)
 	eq(#list, 1)
 	eq(list[1].path, "scripts/a.js")
@@ -347,7 +348,7 @@ end)
 
 -- ── header ───────────────────────────────────────────────────────────────
 
-test("header: Pen's @input grammar and @schema", function()
+test("header: the format's @input grammar and @schema", function()
 	local h = Code.header(GRID, "js")
 	eq(h.schema, "2.11")
 	eq(#h.params, 4)
@@ -513,12 +514,12 @@ test("file: switching to a missing file shows it on the node", function()
 	raises(function() edit(d, { { op = "code", action = "file", id = id, uri = "../x.js" } }) end, "%.%.", "bad path refused")
 end)
 
--- ── Pen export / import ──────────────────────────────────────────────────
+-- ── the file format export / import ──────────────────────────────────────────────────
 
-test("export: a script node goes back to Pen without its drawn layers", function()
+test("export: a script node goes back to the file format without its drawn layers", function()
 	local d = fresh()
 	local id = create_grid(d, { inputs = { count = 2 } })
-	local data = Pen.toPen(d.doc)
+	local data = DesignFile.toDesignFile(d.doc)
 	local s = find_type(data.children, "script")
 	ok(s, "script node exported")
 	eq(s.scriptUri, "scripts/grid.js")
@@ -528,41 +529,41 @@ test("export: a script node goes back to Pen without its drawn layers", function
 	eq(s.width, 300)
 end)
 
--- Pen fidelity: the importer's card look (name = the type, radius 8, clip)
+-- the file format fidelity: the importer's card look (name = the type, radius 8, clip)
 -- is a generated child, never the node's stored attributes; whatever the node
 -- holds (the file's value, an edit to any value, nothing after a removal) is
 -- what goes back.
-local function pen_script(extra)
+local function design_file_script(extra)
 	local n = { id = "s1", type = "script", x = 10, y = 20, width = 200, height = 80, scriptUri = "scripts/imp.js" }
 	for k, v in (extra or {}) do n[k] = v end
-	local doc = assert(Pen.fromPen({ version = "2.11", children = { n } }, {}))
+	local doc = assert(DesignFile.fromDesignFile({ version = "2.11", children = { n } }, {}))
 	local d = fresh(doc.children)
 	projects[d.did] = { sources = S.json.encode({ ["scripts/imp.js"] = GRID }) }
 	return d, doc.children[1].id
 end
 local function exported(d)
-	return find_type(Pen.toPen(d.doc).children, "script")
+	return find_type(DesignFile.toDesignFile(d.doc).children, "script")
 end
 local function keys3(s)
 	return S.json.encode({ name = s.name, cornerRadius = s.cornerRadius, clip = s.clip })
 end
 
-test("pen fidelity: absent, explicitly default and different originals export as they came", function()
-	local d, id = pen_script()
+test("file fidelity: absent, explicitly default and different originals export as they came", function()
+	local d, id = design_file_script()
 	local n = node(d, id)
 	eq(keys3(n), "{}", "the node stores none of the card's look")
 	local card = n.children and n.children[1]
 	ok(card and card.clip == true and card.locked and card.width == "fill_container", "a generated frame keeps the card inside")
 	eq(keys3(exported(d)), "{}", "absent: nothing added")
 	eq(exported(d).children, nil, "no card in the file")
-	d, id = pen_script({ name = "script", cornerRadius = 8, clip = true })
+	d, id = design_file_script({ name = "script", cornerRadius = 8, clip = true })
 	eq(keys3(exported(d)), S.json.encode({ name = "script", cornerRadius = 8, clip = true }), "explicit defaults kept")
-	d, id = pen_script({ name = "chart", cornerRadius = 4, clip = false })
+	d, id = design_file_script({ name = "chart", cornerRadius = 4, clip = false })
 	eq(keys3(exported(d)), S.json.encode({ name = "chart", cornerRadius = 4, clip = false }), "different values kept")
 end)
 
-test("pen fidelity: edited to the default value, removed, undone", function()
-	local d, id = pen_script()
+test("file fidelity: edited to the default value, removed, undone", function()
+	local d, id = design_file_script()
 	edit(d, { { op = "update", id = id, props = { name = "script", cornerRadius = 8 } } }, "Same values")
 	local s = exported(d)
 	eq(s.name, "script", "a name set by hand, even the type, is written")
@@ -576,30 +577,30 @@ test("pen fidelity: edited to the default value, removed, undone", function()
 	Designs.redo(d)
 	eq(exported(d).cornerRadius, 8, "redo: the edit again")
 	-- removed: a radius and name the file had, taken off
-	d, id = pen_script({ name = "chart", cornerRadius = 4 })
+	d, id = design_file_script({ name = "chart", cornerRadius = 4 })
 	edit(d, { { op = "update", id = id, props = { cornerRadius = U.NULL } } }, "No radius")
 	s = exported(d)
 	eq(s.cornerRadius, nil, "removed radius gone from the file")
 	eq(s.name, "chart")
 	-- changed by an agent's Update: the same rule
-	d, id = pen_script()
+	d, id = design_file_script()
 	local r = Agent.execute(zeron, d, ("Update(%q, { cornerRadius = 8 })"):format(id), "radius", nil)
 	ok(r and not r.error, tostring(r and r.error))
 	eq(exported(d).cornerRadius, 8, "agent-set radius written")
 	eq(exported(d).name, nil, "name still only the card's")
 	-- set on the document directly (no Update): the same
-	d, id = pen_script()
+	d, id = design_file_script()
 	n = node(d, id)
 	n.name, n.cornerRadius, n.clip = "script", 8, true
 	eq(keys3(exported(d)), S.json.encode({ name = "script", cornerRadius = 8, clip = true }), "direct edits to the defaults written")
 	-- explicitly default in the file, removed by hand
-	d, id = pen_script({ name = "script", cornerRadius = 8, clip = true })
+	d, id = design_file_script({ name = "script", cornerRadius = 8, clip = true })
 	edit(d, { { op = "update", id = id, props = { name = U.NULL, cornerRadius = U.NULL, clip = U.NULL } } }, "Off")
 	eq(keys3(exported(d)), "{}", "removed explicit defaults gone")
 end)
 
-test("pen fidelity: held vs released, re-export and reopen keep the file and the approval", function()
-	local d, id = pen_script({ inputs = { count = 2 } })
+test("file fidelity: held vs released, re-export and reopen keep the file and the approval", function()
+	local d, id = design_file_script({ inputs = { count = 2 } })
 	local held = exported(d)
 	eq(keys3(held), "{}", "held")
 	edit(d, { { op = "update", id = id, props = { x = 30 } } }, "Move")
@@ -613,13 +614,13 @@ test("pen fidelity: held vs released, re-export and reopen keep the file and the
 	eq(s.inputs.count, 2)
 	-- re-export is stable; reopening the exported file and exporting again changes nothing
 	eq(S.json.encode(exported(d)), S.json.encode(s), "second export identical")
-	local doc2 = assert(Pen.fromPen({ version = "2.11", children = { s } }, {}))
+	local doc2 = assert(DesignFile.fromDesignFile({ version = "2.11", children = { s } }, {}))
 	local d2 = fresh(doc2.children)
-	local again = find_type(Pen.toPen(d2.doc).children, "script")
+	local again = find_type(DesignFile.toDesignFile(d2.doc).children, "script")
 	eq(S.json.encode(again), S.json.encode(s), "reopen + export: same node")
 	-- the design reopened from its stored document keeps its approval and provenance
 	d = fresh()
-	local pd, pid = pen_script()
+	local pd, pid = design_file_script()
 	edit(pd, { { op = "update", id = pid, props = { x = 12 } } }, "Touch")
 	local rv = node(pd, pid).code.review
 	edit(pd, { { op = "code", action = "rerun", id = pid, digest = rv } }, "Run")
@@ -628,7 +629,7 @@ test("pen fidelity: held vs released, re-export and reopen keep the file and the
 	eq(node(pd, pid).code.held, nil, "approval kept on reopen")
 	eq(keys3(exported(pd)), "{}", "still none of the card's keys on reopen")
 	-- an edit made while held survives Run
-	d, id = pen_script({ cornerRadius = 4 })
+	d, id = design_file_script({ cornerRadius = 4 })
 	edit(d, { { op = "update", id = id, props = { cornerRadius = 8, name = "script" } } }, "Held edit")
 	rv = node(d, id).code.review
 	edit(d, { { op = "code", action = "rerun", id = id, digest = rv } }, "Run")
@@ -637,11 +638,11 @@ test("pen fidelity: held vs released, re-export and reopen keep the file and the
 	eq(keys3(exported(d)), S.json.encode({ name = "script", cornerRadius = 8 }), "the held edit is kept")
 end)
 
-test("import: a Pen script node is held, never run, until a person runs it", function()
-	local pen = { version = "2.11", children = {
+test("import: a file script node is held, never run, until a person runs it", function()
+	local file_fields = { version = "2.11", children = {
 		{ id = "s1", type = "script", name = "Imported", x = 10, y = 20, width = 200, height = 80, scriptUri = "./scripts/imp.js", inputs = { count = 2 } },
 	} }
-	local doc = assert(Pen.fromPen(pen, {}))
+	local doc = assert(DesignFile.fromDesignFile(file_fields, {}))
 	local f = doc.children[1]
 	ok(type(f.code) == "table" and f.code.held == true, "held")
 	eq(f.code.uri, "scripts/imp.js", "canonical path")
@@ -666,8 +667,8 @@ test("import: a Pen script node is held, never run, until a person runs it", fun
 	eq(n.code.held, nil)
 	eq(#n.children, 2, "drawn with its inputs")
 	eq(n.layout, "none")
-	-- back to Pen with the imported spelling and its source
-	local out = find_type(Pen.toPen(d.doc).children, "script")
+	-- back to the file format with the imported spelling and its source
+	local out = find_type(DesignFile.toDesignFile(d.doc).children, "script")
 	eq(out.scriptUri, "./scripts/imp.js", "spelling kept")
 	eq(out.id, "s1", "id kept")
 end)
@@ -676,7 +677,7 @@ end)
 
 local RINGS = [[-- @input rings: number(min=1, max=10) = 3
 local out = {}
-for i = 1, pencil.input.rings do
+for i = 1, input.rings do
 	table.insert(out, { type = "ellipse", width = i * 10, height = i * 10, opacity = math.random() })
 end
 return out
@@ -724,7 +725,7 @@ test("agent: assets, InsertScript, SetInputs, Script, ConvertToLayers in one cal
 	ok(res and not res.error, "agent call: " .. tostring(res and res.error))
 	local live = {}
 	Code.walk(d.doc, function(n) table.insert(live, n) end)
-	eq(#live, 2, "two live nodes (InsertScript and nested Insert of a Pen script)")
+	eq(#live, 2, "two live nodes (InsertScript and nested Insert of a file script)")
 	local main
 	for _, n in live do
 		if n.code.inputs.count == 6 then main = n end
@@ -872,9 +873,9 @@ test("agent: snapshot calls (no database inside eval), flushed before the commit
 end)
 
 test("agent: can't launder a held program, nor change one a held node runs", function()
-	local pen = { version = "2.11", children = {
+	local file_fields = { version = "2.11", children = {
 		{ id = "s1", type = "script", width = 100, height = 50, scriptUri = "scripts/imp.js" } } }
-	local doc = assert(Pen.fromPen(pen, {}))
+	local doc = assert(DesignFile.fromDesignFile(file_fields, {}))
 	local d = fresh(doc.children)
 	projects[d.did] = { sources = S.json.encode({ ["scripts/imp.js"] = EVIL }) }
 	edit(d, { { op = "update", id = "s1", props = { name = "Imported" } } }, "Touch")

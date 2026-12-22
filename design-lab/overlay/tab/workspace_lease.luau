@@ -7,7 +7,7 @@
 -- Discard) instead of being lost or replayed behind anyone's back.
 --
 -- The first window to open a Design edits it; others view it read-only
--- until it is free, then take it without asking (Pen). The owner's windows
+-- until it is free, then take it without asking (the file format). The owner's windows
 -- may take over from anyone.
 
 local M = {}

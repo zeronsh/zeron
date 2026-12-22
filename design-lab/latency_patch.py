@@ -3,7 +3,7 @@
 Run on the integrated Luau after speed_patch, before the id rename:
 ``integrate(root, patch)`` with build.py's ``patch``. Nothing here skips a
 pointer move or holds back an update. Each change computes the same result
-with less work. ``tests/latency_test.py`` checks that on the local Pen corpus
+with less work. ``tests/latency_test.py`` checks that on the local the file format corpus
 and times both versions.
 
 - model, the index after an edit: the board's index (hit testing, selection,

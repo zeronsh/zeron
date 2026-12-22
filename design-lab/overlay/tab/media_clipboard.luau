@@ -1,13 +1,13 @@
 --!nonstrict
 -- Lane 12: pictures and SVG in and out of the board through the system
--- clipboard, drag and drop and the file picker (Pen's paste, drop and
+-- clipboard, drag and drop and the file picker (the format's paste, drop and
 -- "Copy as PNG / JSON").
 --
 -- In: a PNG, JPEG, WebP or GIF (file, drop or clipboard picture) becomes a
 -- rectangle with a local image fill at its pixel size, an SVG becomes
 -- editable vector layers; both land on the active board (the selected frame,
 -- the frame under the drop point, or the frame in the middle of the view) in
--- one undo step. Out: Copy as PNG (2x, Ctrl+Shift+C) and Copy as JSON (Pen
+-- one undo step. Out: Copy as PNG (2x, Ctrl+Shift+C) and Copy as JSON (the file format
 -- node JSON). Ctrl+C also puts the layers on the system clipboard, so Ctrl+V
 -- in another Lab window pastes them, and Ctrl+V of a copied picture or SVG
 -- markup places it here; anything else keeps the board's own paste.
@@ -798,7 +798,7 @@ function M.on_paste(ctx: any): boolean
 	return true
 end
 
--- Ctrl+C / Ctrl+X: the layers also go on the system clipboard (Pen JSON as
+-- Ctrl+C / Ctrl+X: the layers also go on the system clipboard (design file JSON as
 -- text, the Lab clip under M.MARK). The board's own copy still runs.
 function M.on_copy(ctx: any, ids: { string })
 	if #ids == 0 then
@@ -821,7 +821,7 @@ function M.on_copy(ctx: any, ids: { string })
 	end, function() end)
 end
 
--- Copy as JSON: Pen node JSON on the clipboard.
+-- Copy as JSON: the file format node JSON on the clipboard.
 function M.copy_json(ctx: any, ids: { string })
 	if #ids == 0 then
 		toast(ctx, "Select layers to copy")

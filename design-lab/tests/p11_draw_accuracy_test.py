@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Lane 11: the mesh as tab/mesh_draw.luau draws it (triangles, each a
-linear gradient plus a fading second one) against Pen's own raster of the
+linear gradient plus a fading second one) against the format's own raster of the
 same curved 3x3 six-colour mesh (mesh_paint.luau's reference), at 1x, at 4x
 and turned 30 degrees. The draw commands come from
 tests/p11_draw_test.luau -a dump; they are rasterized here with numpy at
@@ -90,7 +90,7 @@ def compare(scale, deg, name):
     w, h, mp, cmds, ref = dump(scale, deg)
     got = rasterize(w, h, cmds)
     a, b, c, d, e, f = mp
-    # each picture pixel back into the box, Pen's raster there
+    # each picture pixel back into the box, the format's raster there
     ys, xs = np.mgrid[0:h, 0:w] + 0.5
     det = a * d - b * c
     bx = (d * (xs - e) - c * (ys - f)) / det
@@ -120,7 +120,7 @@ class Accuracy(unittest.TestCase):
         self.assertLess(mean, mean_max)
         self.assertLess(p99, p99_max)
 
-    # (Pen's raster is sampled at one point per pixel in the box; at 4x and
+    # (the format's raster is sampled at one point per pixel in the box; at 4x and
     # turned, nearest sampling of it adds its own step to the difference)
     def test_1x(self):
         self.check(1, 0, "mesh_1x", 1.5, 6)

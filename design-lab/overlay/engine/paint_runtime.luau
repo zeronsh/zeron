@@ -1,5 +1,5 @@
 -- Convert legacy agent renders in the viewing scene only. Never change the
--- saved document, its media, or its Pen round-trip data.
+-- saved document, its media, or its the file format round-trip data.
 local key = require("./live_key")
 local images = require("./image_effects")
 local serial = 0

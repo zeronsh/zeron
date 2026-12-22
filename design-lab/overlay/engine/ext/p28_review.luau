@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("../saved_names")
 -- Lane 28: browser review links. Installs engine/review_share.luau in the
 -- service: `review_http` for the loopback server (zeron plugin
 -- design-review) and the owner's `share_*` calls for the Lab window.
@@ -83,7 +84,7 @@ local function install(env: any)
 		end,
 		project_sources = function(did)
 			local ok, sources = pcall(function()
-				local row = Designs.sql.query("SELECT sources FROM pen_projects WHERE did = ?", { did })[1]
+				local row = Designs.sql.query(("SELECT sources FROM " .. SavedNames.PROJECTS_TABLE .. " WHERE did = ?"), { did })[1]
 				return if row and type(row.sources) == "string" then z.json.decode(row.sources) else nil
 			end)
 			return if ok and type(sources) == "table" then sources else {}

@@ -6,7 +6,7 @@ local M = {}
 
 M.STEPS = { 0.02, 0.05, 0.1, 0.125, 0.25, 0.33, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8, 12, 16, 25 }
 
--- Pen shows its pixel grid above 400 % and fades it in up to 550 %.
+-- the reference editor shows its pixel grid above 400 % and fades it in up to 550 %.
 M.GRID_FROM, M.GRID_FULL = 4, 5.5
 -- A drag shorter than this (screen points) on the zoom tool is a click.
 M.REGION_SLOP = 4
@@ -215,7 +215,7 @@ end
 
 -- Where a view the person chose (or a restored one) goes when the Canvas
 -- changes size from `old` to `new`: it stays put (the board keeps its place
--- on screen, as in Pen and Figma), so growth past an edge the host clips
+-- on screen, as in the file format and Figma), so growth past an edge the host clips
 -- never carries the board out of sight. Only when no object that showed in
 -- the uncovered area (`ins`, the panels now) still shows as much of itself
 -- there (up to a KEEP_STRIP, at least REACH_MIN) does the view move, by as
@@ -279,7 +279,7 @@ function M.same_view(v: any, auto: any): boolean
 		and math.abs(v.zoom - auto.zoom) < 1e-9
 end
 
--- What a wheel event does, per Pen's input handler:
+-- What a wheel event does, per the format's input handler:
 --   Ctrl (a trackpad pinch on most hosts): zoom, never inverted;
 --   Meta, or any wheel with "Use scroll wheel to zoom": zoom, inverted with
 --   "Invert zoom direction"; Shift then still pans sideways;
@@ -408,7 +408,7 @@ function M.grid_lines(v: any, w: number, h: number): ({ number }, { number })
 	return xs, ys
 end
 
--- The pixel grid's segments over content only, as Pen draws it (its shader
+-- The pixel grid's segments over content only, as the reference editor draws it (its shader
 -- skips transparent pixels): `boxes` are Canvas rects { x, y, w, h } (the
 -- top-level layers' bounds); each line is cut to the boxes it crosses, and
 -- the empty canvas around them stays clear. Returns a flat list

@@ -167,7 +167,7 @@ test("pages: page scope, document scope in page order, orphans on the first page
 	eq(#s.pages, 2)
 end)
 
-test("adjacent wraps, unknown id gives the first (Pen's getAdjacentSlide)", function()
+test("adjacent wraps, unknown id gives the first (the format's getAdjacentSlide)", function()
 	local deck = Deck.deck(doc_basic(), "document")
 	eq(Deck.adjacent(deck, "c", 1).id, "a")
 	eq(Deck.adjacent(deck, "a", -1).id, "c")
@@ -185,7 +185,7 @@ test("presenter steps through linearly: keys, wrap, Home/End, zoom, exit", funct
 		at = i
 		table.insert(seen, tostring(at))
 	end
-	eq(table.concat(seen, ","), "2,3,1,3,2,1,3,1,3,2", "wraps both ways (Pen's getAdjacentSlide)")
+	eq(table.concat(seen, ","), "2,3,1,3,2,1,3,1,3,2", "wraps both ways (the format's getAdjacentSlide)")
 	eq((Deck.present_key("f", 2, 3)), "zoom")
 	eq((Deck.present_key("0", 2, 3)), "zoom")
 	eq((Deck.present_key("Escape", 2, 3)), "close")

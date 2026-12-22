@@ -72,20 +72,20 @@ end)
 
 test("typography across guides and styles", function()
 	local rows = Search.find(catalog, "typography")
-	for _, id in { "guide/better-typography", "guide/pencil-skills-better-typography-choosing-fonts",
-		"guide/out-skills-pen-dev-guide-charts", "style/brutalist-console", "look/brutalist-console-hero" } do
+	for _, id in { "guide/better-typography", "guide/skills-better-typography-choosing-fonts",
+		"guide/lab-guide-charts", "style/brutalist-console", "look/brutalist-console-hero" } do
 		assert(has(rows, id), "missing " .. id)
 	end
 	assert(not has(rows, "kit/halo-lib"), "kit bodies are not indexed")
 	assert(not has(rows, "style/soft-bento"), "soft bento does not mention typography")
-	assert(position(rows, "guide/better-typography") < position(rows, "guide/out-skills-pen-dev-guide-charts"),
+	assert(position(rows, "guide/better-typography") < position(rows, "guide/lab-guide-charts"),
 		"title match should outrank a passing mention")
 end)
 
 test("accessibility across guides", function()
 	local rows = Search.find(catalog, "accessibility")
 	assert(has(rows, "guide/better-accessibility"))
-	assert(has(rows, "guide/pencil-skills-better-colors-accessibility-contrast"))
+	assert(has(rows, "guide/skills-better-colors-accessibility-contrast"))
 	assert(not has(rows, "guide/typography"))
 	assert(not has(rows, "kit/halo-lib"))
 end)
@@ -122,11 +122,11 @@ test("shared source ranks in catalog order", function()
 end)
 
 test("file names match", function()
-	assert(has(Search.find(catalog, "choosing"), "guide/pencil-skills-better-typography-choosing-fonts"))
+	assert(has(Search.find(catalog, "choosing"), "guide/skills-better-typography-choosing-fonts"))
 end)
 
 test("text-only hit: kerning", function()
-	local want = "guide/pencil-skills-better-typography-spacing-and-sizing"
+	local want = "guide/skills-better-typography-spacing-and-sizing"
 	for _, kind in { "guide", nil :: string? } do
 		local rows = Search.find(catalog, "kerning", kind)
 		eqList(ids(rows), { want })
@@ -145,17 +145,17 @@ test("license and attribution rank below reference pages", function()
 			last = i
 		end
 	end
-	for _, id in { "guide/pencil-skills-better-typography-attribution", "guide/pencil-skills-better-typography-license" } do
+	for _, id in { "guide/skills-better-typography-attribution", "guide/skills-better-typography-license" } do
 		local p = position(rows, id)
 		assert(p and p > last, id .. " ranks above a reference page: " .. table.concat(ids(rows), ", "))
 	end
 end)
 
 test("license and attribution still win on exact search", function()
-	assert(Search.find(catalog, "Attribution")[1].id == "guide/pencil-skills-better-typography-attribution")
-	assert(Search.find(catalog, "License", "guide")[1].id == "guide/pencil-skills-better-typography-license")
-	assert(Search.find(catalog, "pencil-skills-better-typography-license")[1].id
-		== "guide/pencil-skills-better-typography-license")
+	assert(Search.find(catalog, "Attribution")[1].id == "guide/skills-better-typography-attribution")
+	assert(Search.find(catalog, "License", "guide")[1].id == "guide/skills-better-typography-license")
+	assert(Search.find(catalog, "skills-better-typography-license")[1].id
+		== "guide/skills-better-typography-license")
 end)
 
 test("punctuation only matches nothing", function()

@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 03 Files: tab/file_session.luau end to end against the real service
 -- handlers (engine/file_link.luau over Designs and review_support's db), with
 -- a fake `ui` (dialogs, picked files, a small file system with the native
@@ -37,7 +38,7 @@ end
 
 -- ── the service, dispatching to the real handlers ───────────────────────
 local served, listeners = {}, {}
-local function pen_of(d)
+local function design_file_of(d)
 	return zeron.json.encode({ version = "2.0.2", pages = d.doc.pages, children = d.doc.children })
 end
 local next_check, no_check = nil, false
@@ -46,8 +47,8 @@ Link.deps = {
 	Designs = Designs, Files = Files, Images = Images,
 	Library = {
 		export = function(d, format)
-			return { text = pen_of(d), name = d.name, warnings = {}, check = if no_check then nil else (next_check or CLEAN),
-				assets = if format == "pen-project" then { { name = "images/a.png", key = "k1" } } else nil }
+			return { text = design_file_of(d), name = d.name, warnings = {}, check = if no_check then nil else (next_check or CLEAN),
+				assets = if format == (SavedNames.KEY .. "-project") then { { name = "images/a.png", key = "k1" } } else nil }
 		end,
 		import = function(args)
 			local doc = zeron.json.decode(args.text)
@@ -311,17 +312,17 @@ end
 
 local d = Designs.create("Doc", paged())
 local src = source_of(d)
-local PATH = "/home/u/work/doc.pen"
-local file = { path = PATH, name = "doc.pen", size = 0 }
+local PATH = ("/home/u/work/doc" .. SavedNames.EXT)
+local file = { path = PATH, name = ("doc" .. SavedNames.EXT), size = 0 }
 
-test("opening a .pen links the design to the file", function()
-	disk_write(PATH, pen_of(d))
+test("opening a design file links the design to the file", function()
+	disk_write(PATH, design_file_of(d))
 	F.linked_open({ did = d.did, version = d.version }, file, fs[PATH].text)
 	local st = F.status(d.did)
 	eq(st.state, "saved", "saved after open")
 	eq(st.link.path, PATH, "linked path")
 	ok(F.grants[PATH] ~= nil, "granted for this run")
-	-- not a .pen: stays a local copy
+	-- not a design file: stays a local copy
 	local other = Designs.create("Svg", paged())
 	F.linked_open({ did = other.did }, { path = "/home/u/a.svg", name = "a.svg" }, "<svg/>")
 	eq(F.status(other.did), nil, "svg import is not linked")
@@ -336,7 +337,7 @@ test("save writes in place with the stat guard", function()
 	ok(w.opts and w.opts.expect and w.opts.expect.size, "guarded by size and mtime")
 	eq(zeron.json.decode(fs[PATH].text).children[1].name, "Edited", "disk has the edit")
 	eq(F.status(d.did).state, "saved", "saved")
-	ok(string.find(last_toast().title or "", "Saved doc.pen", 1, true), "said so")
+	ok(string.find(last_toast().title or "", ("Saved doc" .. SavedNames.EXT), 1, true), "said so")
 end)
 
 test("an external change stops the save and shows the conflict", function()
@@ -403,11 +404,11 @@ test("after a restart the first save confirms the location", function()
 	F.save(src, { auto = true })
 	eq(#dialogs.save, 0, "no dialog for autosave")
 	ok(F.status(d.did).needs_confirm, "waits for a confirmation")
-	next_save = { path = PATH, name = "doc.pen" }
+	next_save = { path = PATH, name = ("doc" .. SavedNames.EXT) }
 	F.save(src)
 	local opts = dialogs.save[#dialogs.save]
 	eq(opts.directory, "/home/u/work", "dialog at the file's folder")
-	eq(opts.name, "doc.pen", "prefilled name")
+	eq(opts.name, ("doc" .. SavedNames.EXT), "prefilled name")
 	eq(zeron.json.decode(fs[PATH].text).children[1].name, "Restarted", "saved")
 	eq(F.status(d.did).link.autosave, true, "autosave kept")
 end)
@@ -509,7 +510,7 @@ test("after a restart the file stays as it is until a confirmed save", function(
 	eq(fs[PATH].text, original, "bytes unchanged across the restart")
 	eq(#writes, w0, "no write")
 	-- a manual save confirms the location, then shows the findings for this write
-	next_save = { path = PATH, name = "doc.pen" }
+	next_save = { path = PATH, name = ("doc" .. SavedNames.EXT) }
 	F.save(src)
 	local v = states["design-lab.files.view"]:peek()[d.did]
 	eq(v and v.kind, "deps", "review shown")
@@ -529,7 +530,7 @@ test("after a restart the file stays as it is until a confirmed save", function(
 	eq(#writes, w0 + 1, "and writes nothing yet")
 	F.show(d.did, nil)
 	-- and that file only
-	next_save = { path = "/home/u/work/other.pen", name = "other.pen" }
+	next_save = { path = ("/home/u/work/other" .. SavedNames.EXT), name = ("other" .. SavedNames.EXT) }
 	F.save_as(src, false)
 	eq((states["design-lab.files.view"]:peek()[d.did] or {}).kind, "deps", "another file asks too")
 	F.show(d.did, nil)
@@ -544,7 +545,7 @@ test("no export check pauses autosave; a clean check resumes it", function()
 	ok(F.status(d.did).link.paused.unavailable, "paused as unchecked")
 	no_check = false
 	local stop = F.watch(src)
-	emit("pen_check", { did = d.did })
+	emit("design_file_check", { did = d.did })
 	run_timers(3000)
 	eq(zeron.json.decode(fs[PATH].text).children[1].name, "Changed again", "clean autosave writes")
 	eq(F.status(d.did).state, "saved", "saved")
@@ -555,11 +556,11 @@ test("no export check pauses autosave; a clean check resumes it", function()
 end)
 
 test("save as with assets previews and writes companions", function()
-	local NEW = "/home/u/elsewhere/copy.pen"
-	next_save = { path = NEW, name = "copy.pen" }
+	local NEW = ("/home/u/elsewhere/copy" .. SavedNames.EXT)
+	next_save = { path = NEW, name = ("copy" .. SavedNames.EXT) }
 	F.save_as(src, true)
 	local opts = dialogs.save[#dialogs.save]
-	eq(opts.name, "Doc.pen", "suggested name")
+	eq(opts.name, ("Doc" .. SavedNames.EXT), "suggested name")
 	local v = states["design-lab.files.view"]:peek()[d.did]
 	eq(v.kind, "deps", "dependency preview")
 	eq(#v.prep.plan.write, 1, "one asset")
@@ -569,7 +570,7 @@ test("save as with assets previews and writes companions", function()
 	eq(fs["/home/u/elsewhere/images/a.png"].text, "UE5H", "asset bytes")
 	eq(F.status(d.did).link.path, NEW, "now linked to the new file")
 	-- a second save as into the same folder keeps the existing asset
-	next_save = { path = "/home/u/elsewhere/copy2.pen", name = "copy2.pen" }
+	next_save = { path = ("/home/u/elsewhere/copy2" .. SavedNames.EXT), name = ("copy2" .. SavedNames.EXT) }
 	F.save_as(src, true)
 	F.confirm_deps(src, states["design-lab.files.view"]:peek()[d.did], true)
 	ok(string.find(last_toast().body or "", "1 existing kept", 1, true), "existing kept: " .. tostring(last_toast().body))
@@ -577,7 +578,7 @@ end)
 
 test("a companion with no bytes is reported, never written empty or skipped silently", function()
 	local done = nil
-	F.companions({ path = "/home/u/pkg/p.pen", name = "p.pen" }, { { name = "fonts/Empty.ttf" }, { name = "scripts/ok.js", text = "1" } }, function(w, k, failed)
+	F.companions({ path = ("/home/u/pkg/p" .. SavedNames.EXT), name = ("p" .. SavedNames.EXT) }, { { name = "fonts/Empty.ttf" }, { name = "scripts/ok.js", text = "1" } }, function(w, k, failed)
 		done = { w = w, k = k, failed = failed }
 	end)
 	eq(done.w, 1, "the one with bytes is written")
@@ -587,21 +588,21 @@ end)
 
 test("save a copy leaves the link where it was", function()
 	local before = F.status(d.did).link.path
-	next_save = { path = "/home/u/copies/doc copy.pen", name = "doc copy.pen" }
+	next_save = { path = ("/home/u/copies/doc copy" .. SavedNames.EXT), name = ("doc copy" .. SavedNames.EXT) }
 	F.save_copy(src)
-	ok(fs["/home/u/copies/doc copy.pen"] ~= nil, "copy written")
+	ok(fs[("/home/u/copies/doc copy" .. SavedNames.EXT)] ~= nil, "copy written")
 	eq(F.status(d.did).link.path, before, "still linked to the original")
-	eq(dialogs.save[#dialogs.save].name, "Doc copy.pen", "copy name")
+	eq(dialogs.save[#dialogs.save].name, ("Doc copy" .. SavedNames.EXT), "copy name")
 	local recent = served.file_recents({}).files[1]
-	eq(recent.path, "/home/u/copies/doc copy.pen", "the copy is a recent file")
+	eq(recent.path, ("/home/u/copies/doc copy" .. SavedNames.EXT), "the copy is a recent file")
 end)
 
-test("a local design saves as a new .pen", function()
+test("a local design saves as a new design file", function()
 	local loc = Designs.create("Local one", paged())
 	local s2 = source_of(loc)
-	next_save = { path = "/home/u/work/local one.pen", name = "local one.pen" }
+	next_save = { path = ("/home/u/work/local one" .. SavedNames.EXT), name = ("local one" .. SavedNames.EXT) }
 	F.save(s2)
-	eq(dialogs.save[#dialogs.save].name, "Local one.pen", "save as for a local copy")
+	eq(dialogs.save[#dialogs.save].name, ("Local one" .. SavedNames.EXT), "save as for a local copy")
 	eq(F.status(loc.did).state, "saved", "linked after save")
 	F.unlink(s2)
 	eq(F.status(loc.did).state, "local", "kept as local copy")
@@ -610,11 +611,11 @@ end)
 test("drops open designs, load fonts and refuse the rest", function()
 	local opened = {}
 	F.opener = function(_panel, _done, f) table.insert(opened, f.name) end
-	F.drop({ { path = "/d/a.pen", name = "a.pen" }, { path = "/d/f.ttf", name = "f.ttf" }, { path = "/d/x.exe", name = "x.exe" } }, "home", nil, nil)
-	eq(opened[1], "a.pen", "design opened")
+	F.drop({ { path = ("/d/a" .. SavedNames.EXT), name = ("a" .. SavedNames.EXT) }, { path = "/d/f.ttf", name = "f.ttf" }, { path = "/d/x.exe", name = "x.exe" } }, "home", nil, nil)
+	eq(opened[1], ("a" .. SavedNames.EXT), "design opened")
 	eq(fonts[1], "f.ttf", "font loaded")
 	ok(string.find(last_toast().title or "", "not supported", 1, true), "refused")
-	ok(F.grants["/d/a.pen"] ~= nil, "a dropped design is granted for saving")
+	ok(F.grants[("/d/a" .. SavedNames.EXT)] ~= nil, "a dropped design is granted for saving")
 	eq(F.grants["/d/f.ttf"], nil, "a font is not")
 	eq(F.grants["/d/x.exe"], nil, "nor a refused file")
 	-- a path the host refused to hand over (a folder, a pipe, no Files grant) stays unreadable
@@ -637,12 +638,12 @@ test("drops open designs, load fonts and refuse the rest", function()
 		files = function(c, list, at) table.insert(handed, { ctx = c, list = list, at = at }) end,
 	}
 	local ctx = { source = source_of(loc), selection = function() return {} end }
-	F.drop({ { path = "/d/q.png", name = "q.png" }, { path = "/d/v.svg", name = "v.svg" }, { path = "/d/b.pen", name = "b.pen" } }, "editor", nil, source_of(loc), nil, ctx)
+	F.drop({ { path = "/d/q.png", name = "q.png" }, { path = "/d/v.svg", name = "v.svg" }, { path = ("/d/b" .. SavedNames.EXT), name = ("b" .. SavedNames.EXT) } }, "editor", nil, source_of(loc), nil, ctx)
 	eq(#handed, 1, "one hand-over")
 	eq(#handed[1].list, 2, "both pictures")
 	eq(handed[1].ctx, ctx, "with the editor context")
 	eq(#loc.doc.children, 2, "not placed a second time here")
-	eq(opened[#opened], "b.pen", "the design still opens")
+	eq(opened[#opened], ("b" .. SavedNames.EXT), "the design still opens")
 	eq(F.grants["/d/q.png"], nil, "pictures are not write grants")
 	-- lane 12's route and drop_media: it takes pictures and SVG while a board is open
 	local routed, board_open = {}, true
@@ -656,10 +657,10 @@ test("drops open designs, load fonts and refuse the rest", function()
 		end,
 		drop_media = function(m) table.insert(routed, #m); return board_open end,
 	}
-	F.drop({ { path = "/d/r.png", name = "r.png" }, { path = "/d/c.pen", name = "c.pen" } }, "editor", nil, source_of(loc))
+	F.drop({ { path = "/d/r.png", name = "r.png" }, { path = ("/d/c" .. SavedNames.EXT), name = ("c" .. SavedNames.EXT) } }, "editor", nil, source_of(loc))
 	eq(routed[1], 1, "the picture went to lane 12")
 	eq(#loc.doc.children, 2, "and was not placed here too")
-	eq(opened[#opened], "c.pen", "the design opened here")
+	eq(opened[#opened], ("c" .. SavedNames.EXT), "the design opened here")
 	-- no board: lane 12 declines and the picture is placed here, once
 	board_open = false
 	F.drop({ { path = "/d/p.png", name = "p.png" } }, "editor", nil, source_of(loc))
@@ -667,23 +668,23 @@ test("drops open designs, load fonts and refuse the rest", function()
 	eq(#loc.doc.children, 3, "then placed here")
 	-- lane 12 fails part way: its pictures are never delivered a second time here
 	fake_media.drop_media = function() error("attempt to modify a readonly table") end
-	F.drop({ { path = "/d/p.png", name = "p.png" }, { path = "/d/e.pen", name = "e.pen" } }, "editor", nil, source_of(loc))
+	F.drop({ { path = "/d/p.png", name = "p.png" }, { path = ("/d/e" .. SavedNames.EXT), name = ("e" .. SavedNames.EXT) } }, "editor", nil, source_of(loc))
 	eq(#loc.doc.children, 3, "not placed again after lane 12 failed")
-	eq(opened[#opened], "e.pen", "the rest still goes to its owner")
+	eq(opened[#opened], ("e" .. SavedNames.EXT), "the rest still goes to its owner")
 	ok(toast_titled("Could not place the files"), "and the failure is said")
 	fake_media = nil
 end)
 
 test("recent files reopen their design", function()
 	local opened = {}
-	F.open_recent(nil, { path = PATH, did = d.did, name = "doc.pen" }, function(did) table.insert(opened, did) end)
+	F.open_recent(nil, { path = PATH, did = d.did, name = ("doc" .. SavedNames.EXT) }, function(did) table.insert(opened, did) end)
 	eq(opened[1], d.did, "the linked design opens directly")
 	local picked = {}
 	F.opener = function(_p, _d, f) table.insert(picked, f.path) end
-	next_open = { path = "/home/u/old.pen", name = "old.pen" }
-	F.open_recent(nil, { path = "/home/u/old.pen", name = "old.pen" }, nil)
+	next_open = { path = ("/home/u/old" .. SavedNames.EXT), name = ("old" .. SavedNames.EXT) }
+	F.open_recent(nil, { path = ("/home/u/old" .. SavedNames.EXT), name = ("old" .. SavedNames.EXT) }, nil)
 	eq(dialogs.open[#dialogs.open].directory, "/home/u", "dialog at its folder")
-	eq(picked[1], "/home/u/old.pen", "opened")
+	eq(picked[1], ("/home/u/old" .. SavedNames.EXT), "opened")
 end)
 
 test("web captures go to their owner before any document import", function()
@@ -700,16 +701,16 @@ test("web captures go to their owner before any document import", function()
 	end)
 	local loc = Designs.create("Capture target", paged())
 	local ctx = { source = source_of(loc) }
-	F.drop({ cap, { path = "/d/x.pen", name = "x.pen" } }, "editor", nil, source_of(loc), nil, ctx)
+	F.drop({ cap, { path = ("/d/x" .. SavedNames.EXT), name = ("x" .. SavedNames.EXT) } }, "editor", nil, source_of(loc), nil, ctx)
 	eq(#taken, 1, "taken once")
 	eq(taken[1].file.path, cap.path, "the capture")
 	eq(taken[1].info.where, "editor", "with where")
 	eq(taken[1].info.ctx, ctx, "and the editor context")
-	eq(opened[#opened], "x.pen", "the design still opens")
+	eq(opened[#opened], ("x" .. SavedNames.EXT), "the design still opens")
 	eq(F.grants[cap.path], nil, "no write grant")
 	ok(F.take(cap, { where = "open" }), "the Open picker path asks the same registry")
 	eq(#taken, 2, "and hands it over")
-	ok(not F.take({ path = "/d/y.pen", name = "y.pen" }, {}), "other files are not taken")
+	ok(not F.take({ path = ("/d/y" .. SavedNames.EXT), name = ("y" .. SavedNames.EXT) }, {}), "other files are not taken")
 	F.claims = {}
 end)
 

@@ -1,12 +1,12 @@
 --!nonstrict
--- Lane 09: a document's font opt-out wherever it sits in the .pen's list.
+-- Lane 09: a document's font opt-out wherever it sits in the .the format's list.
 -- An installable face in the first slot whose valid opt-out comes after
 -- 4096 other entries (stale or malformed), in a sparse or keyed list, or on
 -- a url another style shares, must stay out of every copy after import, an
 -- edit, and a ZIP or loose save, with either writer mode. Controls: the same
 -- entry at slot 4096, no opt-out at all, and fonts cut at 4096 faces.
 -- Synthetic fixtures only (type_fixtures), an in-memory database.
-local Pen = require("../engine/pen")
+local DesignFile = require("../engine/design_file")
 local TF = require("../engine/type_fonts")
 local Sfnt = require("../engine/type_sfnt")
 local F = require("./type_fixtures")
@@ -66,9 +66,9 @@ local OPEN = "fonts/Open.ttf"
 local NEW_ENTRY = { name = "Open", url = OPEN, weight = 400, italic = false, nth = 1 }
 local OLD_ENTRY = { url = OPEN, weight = 400, italic = false }
 
--- a .pen as a person's file could have it: Open 400 first (and Open 700 on the
--- same file when shared), fonts grouped (earlier Lab builds) or flat (Pen 2.0.2)
-local function pen_file(flat: boolean, shared: boolean, optout: any, fonts_before: { any }?): any
+-- a design file as a person's file could have it: Open 400 first (and Open 700 on the
+-- same file when shared), fonts grouped (earlier Lab builds) or flat (version 2.0.2)
+local function design_file_file(flat: boolean, shared: boolean, optout: any, fonts_before: { any }?): any
 	local fonts = {}
 	for _, e in fonts_before or {} do
 		table.insert(fonts, e)
@@ -98,7 +98,7 @@ local OPEN_BYTES = nil
 -- assets: the standalone text plus the bundle beside it); what travels?
 local function run(file: any, flat_save: boolean): any
 	n += 1
-	local design, warns = Pen.fromPen(deep(file))
+	local design, warns = DesignFile.fromDesignFile(deep(file))
 	local d = { did = `cap{n}`, doc = design }
 	TF.link_assets(d, { { url = OPEN, data = F.ttf_open } })
 	TF.bind(d)
@@ -117,12 +117,12 @@ local function run(file: any, flat_save: boolean): any
 			table.insert(out.carried, where)
 		end
 	end
-	TF.PEN_FLAT = flat_save
-	local zip, files = Pen.toPen(d.doc, { vuMeta = false }), {}
-	TF.export_pen(d, zip, true, files, {}, {})
-	local standalone = Pen.toPen(d.doc, { vuMeta = false })
-	TF.export_pen(d, standalone, false, {}, {}, {})
-	TF.PEN_FLAT = false
+	TF.FLAT_FONTS = flat_save
+	local zip, files = DesignFile.toDesignFile(d.doc, { vuMeta = false }), {}
+	TF.export_design_file(d, zip, true, files, {}, {})
+	local standalone = DesignFile.toDesignFile(d.doc, { vuMeta = false })
+	TF.export_design_file(d, standalone, false, {}, {}, {})
+	TF.FLAT_FONTS = false
 	for _, f in files do
 		note("ZIP " .. tostring(f.name), f.base64 or (TF.get(f.font) or {}).base64)
 	end
@@ -134,7 +134,7 @@ local function run(file: any, flat_save: boolean): any
 		out.kept_optout = out.kept_optout or e.url == OPEN
 	end
 	-- and the saved ZIP opened again
-	local again = Pen.fromPen(deep(zip))
+	local again = DesignFile.fromDesignFile(deep(zip))
 	local d2 = { did = `cap{n}b`, doc = again }
 	TF.link_assets(d2, { { url = OPEN, data = F.ttf_open } })
 	TF.bind(d2)
@@ -180,7 +180,7 @@ for _, c in CASES do
 		for _, shared in { false, true } do
 			for _, flat_save in { false, true } do
 				local label = `{c.what}; {if flat_in then "flat" else "grouped"} fonts{if shared then ", url shared by 700" else ""}; saved {if flat_save then "flat" else "grouped"}`
-				local r = run(pen_file(flat_in, shared, c.list), flat_save)
+				local r = run(design_file_file(flat_in, shared, c.list), flat_save)
 				check(r.styles == (if shared then 2 else 1) and #r.carried == 0, `{label}: Open's bytes stay out of every copy ({table.concat(r.carried, ", ")})`)
 				check(r.kept_optout, `{label}: the saved copy keeps the opt-out`)
 				check(not warned(r.warns, "only the first"), `{label}: no opt-out is cut`)
@@ -190,16 +190,16 @@ for _, c in CASES do
 end
 -- the warnings say what was not applied, and nothing more
 do
-	local _, ws = Pen.fromPen(deep(pen_file(false, false, with(stale(4096), NEW_ENTRY))))
+	local _, ws = DesignFile.fromDesignFile(deep(design_file_file(false, false, with(stale(4096), NEW_ENTRY))))
 	check(warned(ws, "4096 matched no font"), "4096 stale entries are counted as matching no font")
-	local _, ws2 = Pen.fromPen(deep(pen_file(false, false, { [1] = stale(1)[1], [5000] = NEW_ENTRY })))
+	local _, ws2 = DesignFile.fromDesignFile(deep(design_file_file(false, false, { [1] = stale(1)[1], [5000] = NEW_ENTRY })))
 	check(warned(ws2, "1 matched no font"), "a sparse list: its stale entry is counted, its valid one applied")
 end
 
 -- controls: no opt-out, Open travels (the test sees bytes when they go)
 for _, flat_in in { false, true } do
 	for _, flat_save in { false, true } do
-		local r = run(pen_file(flat_in, false, nil), flat_save)
+		local r = run(design_file_file(flat_in, false, nil), flat_save)
 		local zip_seen = false
 		for _, w in r.carried do
 			zip_seen = zip_seen or has(w, "ZIP")
@@ -214,7 +214,7 @@ do
 		table.insert(before, if i % 2 == 0 then "junk" else { name = i, url = "fonts/x.ttf" })
 	end
 	for _, flat_in in { false, true } do
-		local r = run(pen_file(flat_in, false, { NEW_ENTRY }, before), false)
+		local r = run(design_file_file(flat_in, false, { NEW_ENTRY }, before), false)
 		check(r.styles == 1 and #r.carried == 0 and r.kept_optout, `5000 malformed font slots before Open ({if flat_in then "flat" else "grouped"}): Open read, opted out, carried nowhere ({table.concat(r.carried, ", ")})`)
 	end
 	-- 4096 valid faces before Open: Open is past the face limit, so never read nor carried
@@ -222,7 +222,7 @@ do
 	for i = 1, 4096 do
 		table.insert(many, { name = "Many", url = `fonts/m{i}.ttf` })
 	end
-	local r = run(pen_file(true, false, nil, many), false)
+	local r = run(design_file_file(true, false, nil, many), false)
 	check(#r.carried == 0 and warned(r.warns, "only the first 4096 faces read"), "past the 4096-face limit a face is not read, so nothing of it travels, and it is said")
 end
 

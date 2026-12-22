@@ -10,8 +10,8 @@
 -- This file itself runs in the normal CLI: it builds the documents and the
 -- reference rasters (tab/mesh_paint with buffer) and prints results for
 -- the Python side, which decodes every PNG.
-local L = require("../../tests/pen/lib")
-local Pen, U = L.Pen, L.U
+local L = require("../../tests/file_format/lib")
+local DesignFile, U = L.DesignFile, L.U
 local NMesh = require("../design-lab/tab/mesh_paint") -- normal env: references
 local NScene = require("../design-lab/engine/mesh_scene")
 
@@ -146,8 +146,8 @@ local function rect(id, x, y, w, h, fill, extra)
 	end
 	return r
 end
-local function doc_of(pen)
-	local d = Pen.fromPen(U.deep_copy(pen))
+local function doc_of(file_fields)
+	local d = DesignFile.fromDesignFile(U.deep_copy(file_fields))
 	return L.stored(d)
 end
 local MAIN = frame({
@@ -159,7 +159,7 @@ local MAIN = frame({
 })
 
 -- what a document's meshes are, for the references: mkey -> { mesh, colors }
-local function meshes_of(pen, into)
+local function meshes_of(file_fields, into)
 	into = into or {}
 	local function walk(n)
 		if type(n) ~= "table" then
@@ -177,7 +177,7 @@ local function meshes_of(pen, into)
 			end
 		end
 	end
-	walk(pen)
+	walk(file_fields)
 	return into
 end
 
@@ -313,8 +313,8 @@ end
 
 if case == "all" or case == "interleave" then
 	-- two exports at once, interleaving at every yield
-	local other_pen = frame({ rect("x", 0, 0, 600, 400, DENTED), rect("y", 0, 500, 500, 500, random_mesh(3, 4)) })
-	local other = doc_of(other_pen)
+	local other_design_file = frame({ rect("x", 0, 0, 600, 400, DENTED), rect("y", 0, 500, 500, 500, random_mesh(3, 4)) })
+	local other = doc_of(other_design_file)
 	local Export, MH = fresh()
 	local solo_a = nil
 	local co = task(function()
@@ -373,8 +373,8 @@ if case == "all" or case == "suspend" then
 	-- Export.html itself awaiting (as lane 12's image_crop.doc_links may,
 	-- through engine/images) in both runs, with another document exporting
 	-- meanwhile at another scale and budget: each the document it gives alone
-	local other_pen = frame({ rect("x", 0, 0, 600, 400, DENTED), rect("y", 0, 500, 500, 500, random_mesh(3, 4)) })
-	local other = doc_of(other_pen)
+	local other_design_file = frame({ rect("x", 0, 0, 600, 400, DENTED), rect("y", 0, 500, 500, 500, random_mesh(3, 4)) })
+	local other = doc_of(other_design_file)
 	local OA = { scaffold = true, mesh_scale = 1 }
 	local OB = { scaffold = true, mesh_scale = 3, mesh_pixels = 60000 }
 	local function solo(doc, opts)
@@ -458,7 +458,7 @@ if case == "all" or case == "suspend" then
 	print("SUSPEND_REP a " .. ra.value.rep)
 	print("SUSPEND_REP b " .. rb.value.rep)
 	emit("susp_a", ra.value.html, mk, ra.value.rep)
-	emit("susp_b", rb.value.html, meshes_of(other_pen), rb.value.rep)
+	emit("susp_b", rb.value.html, meshes_of(other_design_file), rb.value.rep)
 	-- a hook that fails in the first run only (after awaiting), while B
 	-- exports: A's error reaches its caller, B is untouched, and the next
 	-- export in A's place is whole
@@ -531,9 +531,9 @@ if case == "all" or case == "budget" then
 	for i = 1, 300 do
 		table.insert(kids, rect("m" .. i, (i % 20) * 60, (i // 20) * 60, 50, 50, random_mesh(i, 2)))
 	end
-	local many_pen = frame(kids, 1300, 1000)
-	local many = doc_of(many_pen)
-	local mk2 = meshes_of(many_pen)
+	local many_design_file = frame(kids, 1300, 1000)
+	local many = doc_of(many_design_file)
+	local mk2 = meshes_of(many_design_file)
 	local Export2, MH2 = fresh()
 	local t0 = #slices + 1
 	local start = os.clock()
@@ -566,8 +566,8 @@ end
 
 if case == "all" or case == "stress" then
 	-- a 16x16 random mesh over a big box, and five documents in a row
-	local big_pen = frame({ rect("g", 0, 0, 1200, 900, random_mesh(7, 16)) })
-	local big = doc_of(big_pen)
+	local big_design_file = frame({ rect("g", 0, 0, 1200, 900, random_mesh(7, 16)) })
+	local big = doc_of(big_design_file)
 	local Export, MH = fresh()
 	local peak = 0
 	MH.probe = function()
@@ -581,11 +581,11 @@ if case == "all" or case == "stress" then
 	run_all()
 	MH.probe = nil
 	local most, n = slice_stats(t0)
-	emit("big", results[co].value, meshes_of(big_pen), string.format("slices=%d longest_slice=%.3f total=%.3f heap_peak_kb=%d %s", n, most, os.clock() - start, peak, report_line(MH)))
+	emit("big", results[co].value, meshes_of(big_design_file), string.format("slices=%d longest_slice=%.3f total=%.3f heap_peak_kb=%d %s", n, most, os.clock() - start, peak, report_line(MH)))
 	local cache_most = 0
 	for i = 1, 5 do
-		local pen = frame({ rect("s" .. i, 0, 0, 800, 600, random_mesh(100 + i, 5)), rect("t" .. i, 0, 700, 600, 400, CURVED) })
-		local d = doc_of(pen)
+		local file_fields = frame({ rect("s" .. i, 0, 0, 800, 600, random_mesh(100 + i, 5)), rect("t" .. i, 0, 700, 600, 400, CURVED) })
+		local d = doc_of(file_fields)
 		co = task(function()
 			return Export.html(d, nil, OPTS)
 		end)

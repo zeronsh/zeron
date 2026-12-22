@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start the Pen parity build in its own throwaway Zeron profile.
+"""Start the parity build in its own throwaway Zeron profile.
 
     PARITY_DISPLAY_NAME=NAME agent-display run $id --bg -- python3 design-lab/parity/launch.py --profile <swarm>/profiles/<lane>-NAME
     python3 design-lab/parity/launch.py --check           show what would run
@@ -52,7 +52,7 @@ import run  # noqa: E402
 import preview_assets  # noqa: E402
 
 SWARM = LAB.parent.parent  # <swarm root>/<NN>/design-lab
-BASELINE_BIN = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/bin")
+BASELINE_BIN = (Path(__file__).resolve().parents[1] / "build/bin")
 NORMAL_LAB = "~/.local/share/zeron-design-lab"
 MARK = ".parity-profile"
 

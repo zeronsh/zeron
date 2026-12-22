@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Assemble a local Zeron plugin without publishing either input."""
+import saved_names
 import argparse
+import os
 import io
 import json
 from pathlib import Path
@@ -27,6 +29,12 @@ def patch(root, path, replacements):
         if text.count(before) != 1:
             raise ValueError(f"{path}: ambiguous or missing anchor {before[:80]}")
         text = text.replace(before, after)
+    if "SavedNames." in text and "local SavedNames" not in text:
+        rel = os.path.relpath("engine/saved_names", os.path.dirname(path) or ".")
+        lines = text.split("\n")
+        at = next((i for i, line in enumerate(lines) if not line.startswith("--!")), 0)
+        lines.insert(at, f'local SavedNames = require("{rel if rel.startswith(".") else "./" + rel}")')
+        text = "\n".join(lines)
     f.write_text(text)
 
 
@@ -135,15 +143,15 @@ require("./tab/project_files").listen(zeron, KIND)
 
 ''')])
     patch(root, "service", [
-        ('Designs.delete(did)', 'require("./engine/pen_project").forget(did)\n    Designs.delete(did)')])
+        ('Designs.delete(did)', 'require("./engine/design_project").forget(did)\n    Designs.delete(did)')])
     patch(root, "tab/shell", [
         ('ui.presence(save_kind,', '''require("./project_files").exports(source, Kit, L, Look, require("./lab").save),
         ui.presence(save_kind,''')])
     patch(root, "gallery", [
-        ('label = "Open design…",', 'label = "Open design or Pen document…",'),
-        ('ui.text { "Open…" },', 'ui.text { "Open .pen…" },'),
+        ('label = "Open design…",', 'label = "Open design or design file…",'),
+        ('ui.text { "Open…" },', 'ui.text { "Open design file…" },'),
         ("Make one with New, open a .zdesign file, or ask an agent to design something.",
-         "Open a .pen, .zdesign, SVG or HTML artifact (.html or .zip)."),
+         "Open a design file, .zdesign, SVG or HTML artifact (.html or .zip)."),
         ('local query = ui.use_state("")', '''local query = ui.use_state("")
         local mode = ui.use_state("designs")
         local library = require("./library")(ctx, panel)'''),
@@ -203,7 +211,7 @@ def manifest(root):
             tool["input"]["properties"]["did"] = {"type": "string"}
             tool["description"] += " Pass did to get design.version for that board. Check generation for localImage availability, queue activity, SVG and media support and your recent job statuses."
         if tool["name"] == "design_guide":
-            tool["description"] += " For local references use pen-dev or an ID from design_library."
+            tool["description"] += " For local references use lab or an ID from design_library."
     for name, desc, fields, required in [
         ("design_library", "Find local kits, shader scenes, scripts, styles, looks and guides. "
          "Actions list, read (source or examples), preview, create (editable copy, index 1-based, 0 for live fill, -1 for all examples).",
@@ -211,14 +219,14 @@ def manifest(root):
               examples="boolean", index="integer", offset="integer", limit="integer"), []),
         ("design_timeline", "Read animation tracks by did. To replace, pass expected=revision and data as timeline JSON (see design_guide).",
          dict(did="string", data="string", expected="string"), ["did"]),
-        ("design_import_pen", "Open a .pen project in this chat. No arguments opens the desktop picker with linked assets. "
-         "If pending, call again with ticket. Or pass inline Pen JSON as text. For a local path use the bundled CLI zeron plugin design-import FILE.pen. Returns did and version.",
+        ("design_import_file", "Open a design file project in this chat. No arguments opens the desktop picker with linked assets. "
+         "If pending, call again with ticket. Or pass inline design file JSON as text. For a local path use the bundled CLI zeron plugin design-import FILE. Returns did and version.",
          dict(text="string", name="string", ticket="string"), []),
         ("design_svg", "Insert editable SVG markup inside an existing frame using did, target and expectedVersion. Omit all three to create a design.",
          dict(svg="string", name="string", did="string", target="string", expectedVersion="integer"), ["svg"]),
         ("design_generate", "Poll a Generate ticket for automatic placement status. Or submit prompt to a configured local model, then poll ticket to retrieve a fill (with did) or a new design (without did).",
          dict(did="string", prompt="string", ticket="string", width="integer", height="integer", seed="integer"), []),
-        ("design_render", "Get a looping live shader by default. Keep the entire fill including pen. Place one live filter above editable artwork. Avoid stacking a baked copy beneath it, which doubles text. Only use still=true for PNG or gif=true for a short GIF. Supply did to obtain an image fill, or omit to create a design. Requires the optional local worker.",
+        ("design_render", "Get a looping live shader by default. Keep the entire fill. Place one live filter above editable artwork. Avoid stacking a baked copy beneath it, which doubles text. Only use still=true for PNG or gif=true for a short GIF. Supply did to obtain an image fill, or omit to create a design. Requires the optional local worker.",
          dict(did="string", id="string", text="string", time="number", preset="string", uniforms="string", gif="boolean", still="boolean"), ["id"]),
         ("design_media", "Supply did and PNG, JPEG, GIF or WebP base64 to obtain a local image fill. Add target and expectedVersion to apply it to a layer now.",
          dict(did="string", base64="string", target="string", expectedVersion="integer"), ["did", "base64"])]:
@@ -234,7 +242,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--vu", type=Path, default=build / "vu")
     p.add_argument("--fetch-vu", action="store_true", help="Clone the pinned plugin if missing")
-    p.add_argument("--assets", type=Path, default=Path.home() / "Documents/dev/pen-assets")
+    p.add_argument("--assets", type=Path, default=Path.home() / "Documents/dev/design-assets")
     p.add_argument("--renders", type=Path, default=build / "renders")
     args = p.parse_args()
     build.mkdir(exist_ok=True)
@@ -242,8 +250,8 @@ def main():
         subprocess.run(["git", "clone", "--no-checkout", REMOTE, args.vu], check=True)
     if not args.vu.is_dir():
         p.error("Supply --vu /path/to/zeron-design or --fetch-vu")
-    if not (args.assets / "out/skills/pen-dev/SKILL.md").is_file():
-        p.error("Supply --assets /path/to/pen-assets")
+    if not (args.assets / (saved_names.GUIDE_DIR + "/SKILL.md")).is_file():
+        p.error("Supply --assets /path/to/design-assets")
     archive = subprocess.check_output(["git", "-C", args.vu, "archive", VU])
     with tempfile.TemporaryDirectory(dir=build) as temp:
         root = Path(temp) / "design-lab"
@@ -251,6 +259,7 @@ def main():
             tar.extractall(root, filter="data")
         for path in root.glob(".*"):
             shutil.rmtree(path) if path.is_dir() else path.unlink()
+        vu_files = [p.relative_to(root) for p in root.rglob("*") if p.is_file()]
         shutil.copytree(HERE / "overlay", root, dirs_exist_ok=True)
         integrate(root)
         manifest(root)
@@ -266,11 +275,13 @@ def main():
               ",".join("[" + json.dumps(k) + "]=true" for k in stills) + "}")])
         inputs = sorted(k for k, v in shaders.items() if v["kind"] == "Image" and not v["inputs"]["text"])
         (root/"engine/image_effects.luau").write_text("return {"+",".join("["+json.dumps(k)+"]=true" for k in inputs)+"}\n")
-        # Pen parity lanes: design-lab/parity/pNN_*.py, sorted, apply(root, patch)
+        # parity lanes: design-lab/parity/pNN_*.py, sorted, apply(root, patch)
         from parity.loader import apply_all
         apply_all(root, patch)
         import repairs
         repairs.apply_all(root, patch)
+        # Last: Vu's own comments and notes are worded in our terms (rules in saved_names.py).
+        saved_names.reword_vu(root, vu_files)
         paths = [f for f in root.rglob("*") if f.is_file()]
         size = sum(f.stat().st_size for f in paths)
         print(len(paths), "files,", round(size/1048576, 2), "MiB")

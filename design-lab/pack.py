@@ -1,4 +1,5 @@
 """Build data-only modules for both the window and the headless service."""
+import saved_names
 import base64
 import hashlib
 import io
@@ -96,8 +97,8 @@ def pack(root, source, renders):
                 row["mime"] = "image/png" if "A" in im.getbands() else "image/jpeg"
         catalog.append(row)
 
-    for path in sorted((source / "out/data").glob("*.pen")):
-        title = path.stem.replace("pencil-", "").replace(".lib", " library").title().replace("Heroui", "HeroUI")
+    for path in sorted((source / "out/data").glob(("*" + saved_names.EXT))):
+        title = path.stem.replace(saved_names.KIT_PREFIX, "").replace(".lib", " library").title().replace("Heroui", "HeroUI")
         add("kit", slug(path.stem), path, title=title)
         catalog[-1].update(kit_info(json.loads(path.read_text())))
     previews = {p.stem: p for p in (goods / "images/shaders").glob("*.webp")}
@@ -118,7 +119,7 @@ def pack(root, source, renders):
             if prev["body"] == blob(path.read_text()):
                 continue
             key += "-alternate"
-        ex = shaders / f"examples/{path.stem}.pen.json"
+        ex = shaders / f"examples/{path.stem}{saved_names.EXT}.json"
         examples = ex.read_text() if ex.exists() and key == path.stem else None
         poster = renders / f"{'soft-shape-original' if key == 'soft-shape' else key}.png"
         if examples:
@@ -133,9 +134,9 @@ def pack(root, source, renders):
             catalog[-1]["warning"] = warnings[key]
         if key in previews and not poster.exists():
             used.add(key)
-    for path in sorted((shaders / "examples").glob("*.pen.json")):
+    for path in sorted((shaders / "examples").glob(("*" + saved_names.EXT + ".json"))):
         if path not in examples_seen:
-            key = path.name.removesuffix(".pen.json")
+            key = path.name.removesuffix((saved_names.EXT + ".json"))
             scenes = json.loads(path.read_text())
             if has_presets:
                 scenes, mapping = presets.prepare(scenes, key, renders, blob)
@@ -146,7 +147,7 @@ def pack(root, source, renders):
             # Source thumbnails can differ from a rendered preset.
             add("poster", key, shaders / "provenance.json", preview=path)
     scripts = json.loads(subprocess.check_output(
-        ["node", HERE / "scripts.cjs", goods / "scripts"], text=True))
+        ["node", HERE / "scripts.cjs", goods / "scripts", saved_names.SCRIPT_GLOBAL], text=True))
     for name, nodes in scripts.items():
         add("script", name[:-3], goods / "scripts" / name,
             examples=json.dumps(nodes, separators=(",", ":")), count=1)
@@ -165,10 +166,11 @@ def pack(root, source, renders):
             continue
         rel = path.relative_to(source)
         if path.suffix.lower() == ".md" or rel.parts[0] == "styles" or "skills" in rel.parts:
-            key = slug(str(rel.with_suffix("")))
+            named = Path(saved_names.catalog_path(rel.as_posix()))
+            key = slug(str(named.with_suffix("")))
             if path.name == "SKILL.md":
-                key = path.parent.name
-            add("guide", key, path, title=path.parent.name if path.name == "SKILL.md" else path.stem.replace("-", " ").title())
+                key = named.parent.name
+            add("guide", key, path, title=named.parent.name if path.name == "SKILL.md" else path.stem.replace("-", " ").title())
 
     def row_literal(row):
         return "{" + ",".join(k + "=" + json.dumps(v, ensure_ascii=False) for k, v in row.items()) + "}"

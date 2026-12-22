@@ -19,26 +19,26 @@ The launcher uses `~/.local/share/zeron-design-lab` for its own workspace, a loc
 1. Choose **Designs → Library → Shaders → Aurora**. Open the example scenes as editable frames, choose **Use live fill**, or render a PNG or looping GIF. Live fills take an optional text mask and JSON uniforms. The time field applies to exports. Live fills and GIFs loop when the board opens. The triangle starts a separate prototype player. Pause freezes live fills. The multiplier cycles through 1×, 2×, 4×, 8× and 0.5×.
 2. Open **Kits** and try a design system. Edit its layers, variables, components and variants in the canvas. **Objects** creates editable copies of 13 procedural examples. **Styles** contains style briefs and reference images. **Guides** searches local skills and supporting documents.
 3. Select a layer and press **Ctrl+P**. Search for a shader by name or choose **Fill from local image**. Try **Open in second window** to work on the same document alongside the panel.
-4. **Open .pen…** accepts Pen documents, scene arrays in `.pen.json`, SVG, `.zdesign`, `.zreview` and HTML artifacts.
+4. **Open design file…** accepts design files, scene arrays in `design file JSON`, SVG, `.zdesign`, `.zreview` and HTML artifacts.
 5. For asynchronous review choose **Save review copy**. The reviewer opens the file, pins comments and saves a new review copy. In your original document use **Merge review comments**. This imports feedback without replacing your edits. Share the file yourself. It can contain design content, linked images and discussions.
 
-## Open and export a Pen project
+## Open and export a design project
 
-Type `/pen` in the Lab composer and select **Open a .pen project in Design Lab**. This opens the local picker without sending a prompt. If an agent already has a command called `pen`, choose `/zeron:pen`.
+Type `/zdesign` in the Lab composer and select **Open a design file in Design Lab**. This opens the local picker without sending a prompt. If an agent already has a command called `zdesign`, choose `/zeron:zdesign`.
 
-Agents can call `design_import_pen` without arguments for the picker or supply the JSON string as `text` with an optional `name`. On `pending`, repeat the call with just the returned `ticket` until `imported` or `cancelled`. Use the returned `did` for edits. For files already accessible to a Lab agent, the bundled CLI accepts `zeron plugin design-import FILE.pen [--name NAME]`. It reads companions locally on Linux and uses the agent’s `ZERON_CHAT_ID` to open the result in its chat. The plugin itself has no arbitrary path access.
+Agents can call `design_import_file` without arguments for the picker or supply the JSON string as `text` with an optional `name`. On `pending`, repeat the call with just the returned `ticket` until `imported` or `cancelled`. Use the returned `did` for edits. For files already accessible to a Lab agent, the bundled CLI accepts `zeron plugin design-import FILE [--name NAME]`. It reads companions locally on Linux and uses the agent’s `ZERON_CHAT_ID` to open the result in its chat. The plugin itself has no arbitrary path access.
 
-Alternatively, select **Designs → Open .pen…** and choose the document. This creates an editable local copy. Keep the original next to its asset folders. The Linux Lab picker reads only referenced files directly in `images/` (PNG, JPEG, WebP, GIF), `shaders/` (GLSL) and `scripts/` (JS). It skips symlinks and remote resources. The automatic lookup handles up to 512 references and 32 MiB of companions per document, with 15 MiB per image and 1 MiB per text file. A missing image can be linked separately. Rebuild the Lab host with `design-lab/setup.sh` when upgrading from a checkout without this picker.
+Alternatively, select **Designs → Open design file…** and choose the document. This creates an editable local copy. Keep the original next to its asset folders. The Linux Lab picker reads only referenced files directly in `images/` (PNG, JPEG, WebP, GIF), `shaders/` (GLSL) and `scripts/` (JS). It skips symlinks and remote resources. The automatic lookup handles up to 512 references and 32 MiB of companions per document, with 15 MiB per image and 1 MiB per text file. A missing image can be linked separately. Rebuild the Lab host with `design-lab/setup.sh` when upgrading from a checkout without this picker.
 
-The two buttons beside the design name save copies. **.pen** saves the document alone and keeps relative links. Choose **.zip** to include the available assets, particularly after adding local images or library shaders. Extract the ZIP first and open the enclosed `.pen` in Pen or Design Lab. The ordinary ZIP importer expects HTML. Both export actions also appear in **Ctrl+P**.
+The two buttons beside the design name save copies. **design file** saves the document alone and keeps relative links. Choose **.zip** to include the available assets, particularly after adding local images or library shaders. Extract the ZIP first and open the enclosed `design file` in the file format or Design Lab. The ordinary ZIP importer expects HTML. Both export actions also appear in **Ctrl+P**.
 
-An unedited Pen 2.x document opened as a `.pen` keeps its original bytes. After edits the converter rebuilds the document from the layer tree and retained Pen metadata. Pages share one canvas. Check warnings before replacing an original. Linked component libraries, embedded browsers and arbitrary scripts remain inactive. The Lab previews recognized circle text, contours, dot fields and price perforations using local drawing routines. It uses known library effects for shader previews and keeps imported source files for project export. Fonts and effects can look different in the two editors.
+An unedited version 2.x document opened as a `design file` keeps its original bytes. After edits the converter rebuilds the document from the layer tree and retained the file format metadata. Pages share one canvas. Check warnings before replacing an original. Linked component libraries, embedded browsers and arbitrary scripts remain inactive. The Lab previews recognized circle text, contours, dot fields and price perforations using local drawing routines. It uses known library effects for shader previews and keeps imported source files for project export. Fonts and effects can look different in the two editors.
 
 ## Canvas GPU playback
 
 The native compiler and WebGL worker share a [noise pass](shaders/lib/noise.cjs). It computes shared corners of interpolated noise cells with integer coordinates so neighboring cells sample the same value, including at negative positions. This can change the appearance of a seeded pattern slightly. Pixel grids, independent grain and palette lookups keep their original sampling.
 
-After assembly, `python3 design-lab/tests/noise_gpu_test.py` checks continuity across cell boundaries on available Vulkan devices. This optional test needs the Python `wgpu` package and local assets. Set `DESIGN_LAB_ASSETS` if they live outside `~/Documents/dev/pen-assets`.
+After assembly, `python3 design-lab/tests/noise_gpu_test.py` checks continuity across cell boundaries on available Vulkan devices. This optional test needs the Python `wgpu` package and local assets. Set `DESIGN_LAB_ASSETS` if they live outside `~/Documents/dev/design-assets`.
 
 Assembly uses the small Rust helper under `gpu/` to translate supported local GLSL to WGSL with Naga. Only the local library supplies shader source. The renderer validates each program before use. The board separates static canvas segments at supported paints, then lets ZGX animate each native paint on the window's frame clock. The local WebGL worker prepares text distance fields once per mask. Native shape shaders reconstruct the outline at the current zoom independently of the bevel. The worker packs extra precision near the rim and labels that encoding so older workers can still supply linear masks. Restart the worker with the plugin to get the sharper outlines. The gallery font, clipping, gradients and screen-space sampling can differ from the WebGL previews. Native image filters use the layer's aspect ratio and size in document points. Frost, Smoke, Smoosh and Noise Strings take their reference colour once from the underlying scene, even if the camera crops that corner. Refraction still samples the visible compositor image, with samples clamped just inside its edges. Place a single live filter over editable content. Stacking a baked screenshot under the filter can give text a second, misaligned outline. A local GIF can run as a native image at normal speed.
 
@@ -83,7 +83,7 @@ The **Editable layout** screen contains positioned text, rectangles and pictures
 - Press **C** or choose the comment bubble. Hover to check the highlighted target. Click a control, Alt-click to target its inner layer, or drag a rectangle with the left button. Enter saves the pin with a snapshot of the target and selected layers. The numbers beside the chat action open the draft list. Remove a pin here to keep its thread without including it in the request.
 - Right-click the comment bubble and toggle **Auto-send comments**. Only new pins go directly to the attached chat or, outside a chat, a dedicated design agent for this board. It uses New Chat’s local project and model settings. This can start paid model work. The toggle is off by default and scoped to the current board and destination for the app session. Click the Auto badge to turn it off. To retry a failed send, queue the saved comment manually.
 - Select a layer and click **Motion timeline** at the top right. Choose Fade up, Pop, Slide in or Spin, or scrub and set individual keys for position, opacity, rotation and scale. Set duration, easing and loop, then press Play. Close the timeline to see the design at rest. Keys are saved separately in the local workspace and stay out of design exports and undo history. Agents can read and update them with `design_timeline` and a revision check.
-- Pen imports retain path bounds, sizing fallbacks, text growth and themed aliases. Prompts and notes become editable cards. Embedded scripts and browser nodes have visual stand-ins. The importer never executes them.
+- the reference editor imports retain path bounds, sizing fallbacks, text growth and themed aliases. Prompts and notes become editable cards. Embedded scripts and browser nodes have visual stand-ins. The importer never executes them.
 
 ## Fonts
 
@@ -105,7 +105,7 @@ First add a local project folder in **New chat** so the agent has a working dire
 
 > Make a web dashboard in a new Design Lab document. Read a typography guide and a style brief from the library. Start with two variants, use an Aurora shader for one chart, then inspect a screenshot and fix any overflow. Leave the variants on the canvas for review.
 
-The tools include `design_execute` for transactional Luau edits, `design_svg` for original vector markup, `design_render` for looping shader fills (keep the entire fill, including `pen`, or explicitly request `still=true` or `gif=true` for export), and `design_media` for image bytes. Pass `expectedVersion` on edits to catch changes from other people or agents. Re-read the document if it changes. The service serializes writes. Separate chats can edit a shared document. This experiment does not provide a new multi-user sync server, remote cursors or simultaneous offline editing of the same file.
+The tools include `design_execute` for transactional Luau edits, `design_svg` for original vector markup, `design_render` for looping shader fills (keep the entire fill, including the saved key, or explicitly request `still=true` or `gif=true` for export), and `design_media` for image bytes. Pass `expectedVersion` on edits to catch changes from other people or agents. Re-read the document if it changes. The service serializes writes. Separate chats can edit a shared document. This experiment does not provide a new multi-user sync server, remote cursors or simultaneous offline editing of the same file.
 
 **Choosing and placing assets**
 
@@ -131,11 +131,11 @@ For `needs_agent`, the agent supplies the artwork. Call `design_svg` with `svg`,
 
 ## Rebuild
 
-The repository contains integration code and tests. The assembled plugin, Pen files, local gallery, models, binaries and Vu checkout stay outside version control. You need the local assets folder and gallery listed below to rebuild this installation. No Pen runtime, account, telemetry client or license service is loaded.
+The repository contains integration code and tests. The assembled plugin, design files, local gallery, models, binaries and Vu checkout stay outside version control. You need the local assets folder and gallery listed below to rebuild this installation. No the file format runtime, account, telemetry client or license service is loaded.
 
 - Linux, a working Zeron Rust/ZGX development toolchain, Git, Python 3.12+ with Pillow, Node.js, Chromium and Playwright. Set `SHADER_PLAYWRIGHT` to the installed Playwright module directory if needed. See [renderer options](shaders/README.md).
-- `~/Documents/dev/pen-assets` containing `out/data`, `out/editor/goodies`, `out/editor/images/styles`, `out/skills`, `pencil/skills`, and `styles`. Override with `--assets DIR`. Keep this input trusted. Only the 13 shipped scripts matching `scripts.sha256` run during assembly.
-- `~/Downloads/Pen Shader Gallery.html`, or set `PEN_SHADER_GALLERY` to the existing trusted gallery. Its JS and GLSL run in the local renderer. The build renders the gallery once, then packs the previews with the source data. Shader effects needing extra inputs can look different from Pen. Check the warnings in the library and the renderer's `index.json`.
+- `~/Documents/dev/design-assets` containing `out/data`, `out/editor/goodies`, `out/editor/images/styles`, `out/skills`, the skills folder and `styles`. Override with `--assets DIR`. Keep this input trusted. Only the 13 shipped scripts matching `scripts.sha256` run during assembly.
+- `~/Documents/dev/design-assets/shader-gallery.html`, or set `DESIGN_LAB_GALLERY` to the existing trusted gallery. Its JS and GLSL run in the local renderer. The build renders the gallery once, then packs the previews with the source data. Shader effects needing extra inputs can look different from the file format. Check the warnings in the library and the renderer's `index.json`.
 
 ```sh
 # Initial setup, including fetching Vu's public repository if missing
@@ -155,7 +155,7 @@ The builder verifies the pinned Git object by extracting that commit, checks eve
 Run from the checkout root after assembly.
 
 ```sh
-design-lab/tests/pen/run.sh
+design-lab/tests/file_format/run.sh
 luau design-lab/tests/review_test.luau
 luau design-lab/tests/svg_test.luau
 luau design-lab/tests/window_test.luau -a "$(cat design-lab/overlay/tab/dev.luau)"
@@ -182,6 +182,6 @@ cargo test -p zeron-engine --lib plugins::
 DESIGN_LAB_PLUGIN="$PWD/design-lab/build/design-lab" cargo test -p zeron-engine --lib design_lab_tests -- --ignored --test-threads=1
 ```
 
-On Linux, set `DESIGN_LAB_PEN` to a local paged Pen 2.x project with a frame on the first page to include the untouched export, one-field edit and linked asset checks. Use `--include-ignored` in place of `--ignored` to run the picker isolation check too.
+On Linux, set `DESIGN_LAB_SAMPLE_PROJECT` to a local paged version 2.x project with a frame on the first page to include the untouched export, one-field edit and linked asset checks. Use `--include-ignored` in place of `--ignored` to run the picker isolation check too.
 
 Engine fixtures create temporary profiles and keys. The image transport test uses a fixture in place of real model inference. Corpus tests check conversion and scene construction. They cannot establish visual parity for every imported document.

@@ -1,5 +1,5 @@
 --!nonstrict
--- Lane 09 Typography: the Custom fonts dialog (audit 067), as Pen 2.0.2's:
+-- Lane 09 Typography: the Custom fonts dialog (audit 067), as version 2.0.2's:
 -- the document's families on the left, the chosen family's styles on the
 -- right (each with its weight, file, axes, licence and embedding), Import
 -- fonts and dropped files, rename a family, remove a family or a style,

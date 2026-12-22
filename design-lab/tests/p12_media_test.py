@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "parity"))
 
-DEFAULT_SRC = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+DEFAULT_SRC = (Path(__file__).resolve().parents[1] / "build/design-lab")
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 SRC = Path(os.environ.get("P12_SRC", DEFAULT_SRC))
 

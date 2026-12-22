@@ -18,9 +18,9 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent.parent
-BASE = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab")
+BASE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 FILES = ["tab/draw.luau", "tab/speed.luau", "engine/scene.luau", "engine/export.luau",
-         "engine/edit.luau", "engine/pen.luau", "engine/guide_text.luau"]
+         "engine/edit.luau", "engine/design_file.luau", "engine/guide_text.luau"]
 
 
 def build_patch(root, path, replacements):
@@ -93,7 +93,7 @@ def main():
                 print("FAIL draw.luau lacks", needle)
                 failed = True
         for rel, needle in (("engine/scene.luau", "made.mclip"), ("engine/export.luau", "Composite.css(item, false)"),
-                            ("engine/edit.luau", "mask = true"), ("engine/pen.luau", "VU_ONLY = { mask = true")):
+                            ("engine/edit.luau", "mask = true"), ("engine/design_file.luau", "VU_ONLY = { mask = true")):
             if needle not in (root / rel).read_text():
                 print("FAIL", rel, "lacks", needle)
                 failed = True

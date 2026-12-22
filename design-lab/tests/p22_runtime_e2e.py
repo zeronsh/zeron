@@ -46,8 +46,8 @@ import time
 from websockets.asyncio.client import connect as ws_connect
 
 HERE = Path(__file__).resolve().parent
-SWARM = Path.home() / "Documents/dev/tmp/design-parity-4b15-MNYM"
-BASE_ENGINE = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/bin/zeron-engine")
+SWARM = Path.home() / "Documents/dev/tmp/design-parity"
+BASE_ENGINE = (Path(__file__).resolve().parents[1] / "build/bin/zeron-engine")
 PLUGIN = "design-lab"
 CHECKS_DIR = HERE.parent / "parity"  # lane 01's isolation_checks.py, in this checkout
 

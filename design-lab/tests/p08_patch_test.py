@@ -9,7 +9,7 @@ and the Luau tests pass on the patched files:
   tests/p08_layout_test.luau   include stroke in layout, flex edge cases
   tests/p08_unlayout_test.luau Remove flex layout on the real Draft and ops,
                                frames, instances and layers inside them
-  tests/p08_export_test.luau   Pen write/read and HTML export of radius,
+  tests/p08_export_test.luau   the file format write/read and HTML export of radius,
                                arcs, icons and include-stroke frames
 tests/p08_combo_test.py runs the Canvas with lanes 04, 12 and 21 as well.
 
@@ -31,7 +31,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "parity"))
 import p08_shapes_layout as lane  # noqa: E402
 
-SRC = Path(os.environ.get("DESIGN_LAB_SRC", Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"))
+SRC = Path(os.environ.get("DESIGN_LAB_SRC", (Path(__file__).resolve().parents[1] / "build/design-lab")))
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 BUDGET = 150 * 1024
 

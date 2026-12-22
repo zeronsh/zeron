@@ -1,14 +1,15 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 09: how a document's font opt-outs are keyed and serialized.
--- (1) A face with weight 0: Pen's flat writer leaves weight 0 out, so it
+-- (1) A face with weight 0: the format's flat writer leaves weight 0 out, so it
 --     reads back as 400; its opt-out must still find it.
 -- (2) Family names and urls holding NUL: two different faces must never
 --     share an opt-out's key, whatever the family order, through JSON and
---     both writers (engine/pen's converter and export_pen).
--- (3) Measured: opt-out and font lists as large as the 24 MiB .pen input
+--     both writers (engine/design_file's converter and export_design_file).
+-- (3) Measured: opt-out and font lists as large as the 24 MiB design file input
 --     allows, mostly malformed, with a valid opt-out last.
 -- Synthetic fixtures only (type_fixtures), an in-memory database.
-local Pen = require("../engine/pen")
+local DesignFile = require("../engine/design_file")
 local TF = require("../engine/type_fonts")
 local Sfnt = require("../engine/type_sfnt")
 local F = require("./type_fixtures")
@@ -53,18 +54,18 @@ local n = 0
 -- save with one writer and mode, through JSON text, then open it again with
 -- the same files beside it
 local function cycle(d: any, via: string, flat: boolean, data_for: (string) -> string): any
-	TF.PEN_FLAT = flat
+	TF.FLAT_FONTS = flat
 	local data
-	if via == "pen" then
-		data = Pen.toPen(d.doc)
+	if via == SavedNames.KEY then
+		data = DesignFile.toDesignFile(d.doc)
 	else
-		data = Pen.toPen(d.doc, { vuMeta = false })
-		TF.export_pen(d, data, false, {}, {}, {})
+		data = DesignFile.toDesignFile(d.doc, { vuMeta = false })
+		TF.export_design_file(d, data, false, {}, {}, {})
 	end
-	TF.PEN_FLAT = false
+	TF.FLAT_FONTS = false
 	local text = J.encode(data)
 	n += 1
-	local back = { did = `keys{n}`, doc = Pen.fromPen(J.decode(text)) }
+	local back = { did = `keys{n}`, doc = DesignFile.fromDesignFile(J.decode(text)) }
 	-- (each family's file beside the copy, under whatever url the copy wrote:
 	-- a url the native reader can't open is pointed at its bundled name)
 	local files = {}
@@ -85,8 +86,8 @@ local function bytes_of(url: string, data: string): string
 end
 local function travels(d: any, b64: string): { string }
 	local out = {}
-	local zip, files = Pen.toPen(d.doc, { vuMeta = false }), {}
-	TF.export_pen(d, zip, true, files, {}, {})
+	local zip, files = DesignFile.toDesignFile(d.doc, { vuMeta = false }), {}
+	TF.export_design_file(d, zip, true, files, {}, {})
 	for _, f in files do
 		if (f.base64 or (TF.get(f.font) or {}).base64) == b64 then
 			table.insert(out, "ZIP")
@@ -115,9 +116,9 @@ end
 do
 	local ZERO = "fonts/Zero.ttf"
 	local zb = bytes_of(ZERO, F.ttf_open)
-	local imported = Pen.fromPen(J.decode(J.encode({ version = "2.26", fonts = { { name = "Zero", url = ZERO, weight = 0 } }, children = {} })))
-	check(imported.fonts and imported.fonts[1].styles[1].weight == 0, "a flat .pen face with weight 0 imports as weight 0 (Pen's reader keeps it too)")
-	local grouped = Pen.fromPen(J.decode(J.encode({ version = "2.26", fonts = { { name = "Zero", styles = { { url = ZERO, weight = 0 } } } }, children = {} })))
+	local imported = DesignFile.fromDesignFile(J.decode(J.encode({ version = "2.26", fonts = { { name = "Zero", url = ZERO, weight = 0 } }, children = {} })))
+	check(imported.fonts and imported.fonts[1].styles[1].weight == 0, "a flat design file face with weight 0 imports as weight 0 (the format's reader keeps it too)")
+	local grouped = DesignFile.fromDesignFile(J.decode(J.encode({ version = "2.26", fonts = { { name = "Zero", styles = { { url = ZERO, weight = 0 } } } }, children = {} })))
 	check(grouped.fonts and grouped.fonts[1].styles[1].weight == 0, "so does a grouped one")
 	local function zdoc(opt: boolean, sibling: boolean): any
 		local styles = { { url = ZERO, weight = 0, italic = false, bundle = if opt then false else nil } }
@@ -128,7 +129,7 @@ do
 			{ type = "text", id = "t", content = "Z", fontFamily = "Zero", fontWeight = 400 },
 		} } }, fonts = { { name = "Zero", styles = styles } } }
 	end
-	for _, via in { "pen", "file" } do
+	for _, via in { SavedNames.KEY, "file" } do
 		for _, flat in { true, false } do
 			for _, sibling in { false, true } do
 				for _, opt in { true, false } do
@@ -173,7 +174,7 @@ do
 	end
 	for _, opted in { "O", "V" } do
 		for _, order in { "OV", "VO" } do
-			for _, via in { "pen", "file" } do
+			for _, via in { SavedNames.KEY, "file" } do
 				for _, flat in { true, false } do
 					n += 1
 					local d = { did = `nul{n}`, doc = ndoc(opted, order) }
@@ -200,7 +201,7 @@ do
 	local fonts = function()
 		return { { name = O.name, styles = { { url = O.url, weight = 400, italic = false } } }, { name = V.name, styles = { { url = V.url, weight = 400, italic = false } } } }
 	end
-	local _, oo = TF.pen_fonts({ { name = O.name, styles = { { url = O.url, weight = 400, bundle = false } } }, { name = V.name, styles = { { url = V.url, weight = 400, bundle = false } } } })
+	local _, oo = TF.design_file_fonts({ { name = O.name, styles = { { url = O.url, weight = 400, bundle = false } } }, { name = V.name, styles = { { url = V.url, weight = 400, bundle = false } } } })
 	check(oo and #oo == 2 and oo[1].nth == 1 and oo[2].nth == 1, `each face counts its own place, not a shared one ({oo and oo[1].nth}, {oo and oo[2].nth})`)
 	for _, e in {
 		{ name = O.name, url = O.url, weight = 400, italic = false, nth = 1 },
@@ -217,7 +218,7 @@ do
 	end
 end
 
--- ── (3) measured: lists as large as a 24 MiB .pen allows ──
+-- ── (3) measured: lists as large as a 24 MiB design file allows ──
 -- "0," is the shortest malformed entry: 24 MiB holds about 12.5 million.
 do
 	local function list_of(count: number, last: any): { any }
@@ -240,13 +241,13 @@ do
 		-- fonts: count malformed entries, then one face
 		local flist = list_of(count, { name = "Open", url = "fonts/Open.ttf" })
 		t0 = os.clock()
-		local grouped, fw = TF.from_pen_fonts(flist)
+		local grouped, fw = TF.from_design_file_fonts(flist)
 		dt = os.clock() - t0
 		local wbytes = 0
 		for _, w in fw do
 			wbytes += #w
 		end
-		print(string.format("time from_pen_fonts: %d malformed entries then a face: %.3f s, %d warnings (%d bytes)", count, dt, #fw, wbytes))
+		print(string.format("time from_design_file_fonts: %d malformed entries then a face: %.3f s, %d warnings (%d bytes)", count, dt, #fw, wbytes))
 		check(grouped and grouped[1].styles[1].url == "fonts/Open.ttf", `{count} malformed font entries: the face after them is read`)
 		check(has(fw[#fw], `{count} entries skipped in all`), "and the total is said once")
 		check(#fw <= 8 and wbytes < 4096, `the skips are counted, not one warning string per entry ({#fw} warnings, {wbytes} bytes)`)

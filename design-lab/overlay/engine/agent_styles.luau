@@ -1,5 +1,5 @@
 -- Parameterized style archetypes (audit 189), the local counterpart of
--- Pen's get_style: list, required parameters with their options, and the
+-- the format's get_style: list, required parameters with their options, and the
 -- filled brief with resolved reference values. Pure: `data(name)` supplies
 -- the decoded JSON of the packed styles files (archetypes, options, imagery).
 local M = {}

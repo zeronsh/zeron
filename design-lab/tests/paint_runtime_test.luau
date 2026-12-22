@@ -1,3 +1,4 @@
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 local adapt = require("../build/design-lab/engine/paint_runtime")
 local function image(opts)
     opts.k,opts.src = "image","img:mock"
@@ -29,7 +30,7 @@ require(E.."library").install(z,function() end,function() end,function(did)
     return {did=did,name="Test"}
 end)
 local job = tools.design_render({id="shader/chrome-pro",did="shared",text="Sample",uniforms='{"u_speed":0.6}'})
-assert(job.live and job.fill.pen.liveText=="Sample" and job.fill.pen.shader.uniforms.u_speed==0.6)
+assert(job.live and job.fill[SavedNames.KEY].liveText=="Sample" and job.fill[SavedNames.KEY].shader.uniforms.u_speed==0.6)
 local filter = tools.design_render({id="shader/frost",did="shared"})
 assert(filter.backdrop and filter.placement:find("single overlay",1,true))
 assert(tools.design_render({id="shader/frost",did="shared",still=true}).error)

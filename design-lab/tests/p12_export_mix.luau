@@ -37,7 +37,7 @@ local function pic(id: string, x: number, y: number, w: number, h: number, mode:
 	return n
 end
 
--- lane 11's mesh paint (Pen's mesh_gradient); without lane 11 the export may draw it as a stand-in or not at all
+-- lane 11's mesh paint (the format's mesh_gradient); without lane 11 the export may draw it as a stand-in or not at all
 local function mesh(): any
 	return { type = "mesh_gradient", columns = 2, rows = 2, colors = { "#FF0000", "#FFD400", "#2962FF", "#FFFFFF" },
 		points = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } } }

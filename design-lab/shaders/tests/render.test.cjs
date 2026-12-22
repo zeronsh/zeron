@@ -10,7 +10,7 @@ const { DEFAULT_GALLERY } = require('../lib/args.cjs');
 const { openGallery } = require('../lib/browser.cjs');
 const png = require('../lib/png.cjs');
 
-const gallery = process.env.PEN_SHADER_GALLERY || DEFAULT_GALLERY;
+const gallery = process.env.DESIGN_LAB_GALLERY || DEFAULT_GALLERY;
 const skip = !fs.existsSync(gallery) ? 'gallery not found: ' + gallery : process.env.SHADER_SKIP_BROWSER ? 'SHADER_SKIP_BROWSER set' : false;
 const CLI = path.join(__dirname, '..', 'render.cjs');
 const dir = fs.mkdtempSync(path.join(process.env.SHADER_TEST_TMP || os.tmpdir(), 'shader-render-'));

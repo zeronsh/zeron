@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("../saved_names")
 -- Lane 15: project GLSL shaders, service side (reports/15.md).
 -- Calls for the inspector (tab/ext/p15_shaders.luau) and the agent tool
 -- design_shader. Every document change goes through the ordinary edit path:
@@ -33,7 +34,7 @@ end
 
 local function library_id(p: any): string?
 	if type(p) ~= "table" then return nil end
-	local url = if type(p.pen) == "table" and type(p.pen.as) == "string" then p.pen.as else p.url
+	local url = if type(p[SavedNames.KEY]) == "table" and type(p[SavedNames.KEY].as) == "string" then p[SavedNames.KEY].as else p.url
 	return type(url) == "string" and (string.match(url, "^lab:(shader/[%w_%-]+)$") or string.match(url, "^lab:(preset/[%w_%-]+)$")) or nil
 end
 
@@ -62,11 +63,11 @@ local function layers_of(node: any): { any }
 		local key = Shader.key_of_fill(p)
 		local lib = not key and library_id(p)
 		if key or lib then
-			local shader = type(p.pen) == "table" and p.pen.shader or {}
+			local shader = type(p[SavedNames.KEY]) == "table" and p[SavedNames.KEY].shader or {}
 			local row = { where = "fill", index = i, key = key, library = lib, enabled = p.enabled ~= false,
 				path = type(shader.url) == "string" and shader.url or nil,
 				values = type(shader.uniforms) == "table" and shader.uniforms or {},
-				time = type(p.pen) == "table" and p.pen.labTime or nil }
+				time = type(p[SavedNames.KEY]) == "table" and p[SavedNames.KEY].labTime or nil }
 			local meta
 			if key then
 				meta = Shader.meta(key)
@@ -111,7 +112,7 @@ local function used_in(doc: any): { any }
 		if type(n) ~= "table" or depth > 200 then return end
 		local key = Shader.key_of_fill(n)
 		if key then
-			add("custom", key, type(n.pen) == "table" and type(n.pen.shader) == "table" and n.pen.shader.url or nil)
+			add("custom", key, type(n[SavedNames.KEY]) == "table" and type(n[SavedNames.KEY].shader) == "table" and n[SavedNames.KEY].shader.url or nil)
 		elseif n.type == "shader" and type(n.labKey) == "string" then
 			add("custom", n.labKey, n.url)
 		else
@@ -307,7 +308,7 @@ function M.install(env)
 			if action == "check" then
 				local parsed = Shader.parse(args.source)
 				return { errors = parsed.errors, uniforms = described(parsed),
-					note = "Declarations follow Pen's rules. The local renderer compiles and reports GLSL errors with line numbers on first use." }
+					note = "Declarations follow the format's rules. The local renderer compiles and reports GLSL errors with line numbers on first use." }
 			end
 			if type(args.did) ~= "string" then return { error = "Pass did" } end
 			local ok, d = pcall(env.held, args.did)
@@ -365,15 +366,15 @@ function M.install(env)
 				if not found then return { error = "No shader " .. where .. " on that layer" } end
 				local p = z.json.decode(z.json.encode(items[found]))
 				if where == "fill" then
-					p.pen = if type(p.pen) == "table" then p.pen else { as = p.url }
-					p.pen.shader = if type(p.pen.shader) == "table" then p.pen.shader else { type = "shader" }
+					p[SavedNames.KEY] = if type(p[SavedNames.KEY]) == "table" then p[SavedNames.KEY] else { as = p.url }
+					p[SavedNames.KEY].shader = if type(p[SavedNames.KEY].shader) == "table" then p[SavedNames.KEY].shader else { type = "shader" }
 				end
-				local target = if where == "fill" then p.pen.shader else p
+				local target = if where == "fill" then p[SavedNames.KEY].shader else p
 				target.uniforms = target.uniforms or {}
 				for k, v in values or {} do
 					if type(k) == "string" and #k <= 64 then target.uniforms[k] = v end
 				end
-				if type(args.time) == "number" and where == "fill" then p.pen.labTime = math.clamp(args.time, 0, 86400) end
+				if type(args.time) == "number" and where == "fill" then p[SavedNames.KEY].labTime = math.clamp(args.time, 0, 86400) end
 				items[found] = p
 				return commit(d.did, { { op = "update", id = args.target, props = { [where] = items } } }, "Shader values", chat, args.expectedVersion)
 			end

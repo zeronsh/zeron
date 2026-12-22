@@ -1,7 +1,7 @@
 
     // Lane 10: layers (render-native.md).
     #[test]
-    fn blend_names_round_trip_with_pen_and_css_spellings() {
+    fn blend_names_round_trip_with_file_and_css_spellings() {
         for blend in Blend::ALL {
             assert_eq!(Blend::from_name(blend.name()), Some(blend));
         }

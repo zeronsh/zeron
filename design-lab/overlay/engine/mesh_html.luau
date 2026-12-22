@@ -1,6 +1,7 @@
 --!strict
+local SavedNames = require("./saved_names")
 -- Lane 11: a mesh gradient as an HTML background layer. CSS has no mesh
--- gradients (Pen rasterizes them too), so each layer is a PNG, drawn and
+-- gradients (the file format rasterizes them too), so each layer is a PNG, drawn and
 -- encoded here in plain Luau: the service has no `buffer`, no image
 -- library, and runs each call in 2 s slices (service/vm.rs), so nothing
 -- below uses `buffer` and the work yields between parts.
@@ -695,7 +696,7 @@ function M.encode_png(img: any, check: (() -> ())?): string
 end
 
 -- The mesh drawn into w × h pixels (straight alpha; uncovered pixels clear,
--- triangles in Pen's strip order, later over earlier where a curved grid
+-- triangles in the format's strip order, later over earlier where a curved grid
 -- folds: as tab/mesh_paint's raster) and encoded as a PNG, in bands of
 -- M.BAND pixels, calling `check` between parts.
 local function mesh_png(m: any, colors: { any }, w: number, h: number, check: () -> ()): string
@@ -1198,14 +1199,14 @@ function M.begin(opts: any?)
 end
 
 -- Whether a document holds a mesh paint anywhere (or an old import's
--- stashed Pen mesh).
+-- stashed the file format mesh).
 local function has_mesh(doc: any): boolean
 	local stack, seen = { doc }, {}
 	while #stack > 0 do
 		local t = table.remove(stack)
 		if type(t) == "table" and not seen[t] then
 			seen[t] = true
-			if t.type == "mesh_gradient" or (t.type == "gradient" and type(t.pen) == "table" and t.pen.mesh ~= nil) then
+			if t.type == "mesh_gradient" or (t.type == "gradient" and type(t[SavedNames.KEY]) == "table" and t[SavedNames.KEY].mesh ~= nil) then
 				return true
 			end
 			for _, v in t do

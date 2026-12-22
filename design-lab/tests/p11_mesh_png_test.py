@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Lane 11: the Luau mesh raster's PNG is valid (CRC, zlib, size) and matches
-a reference evaluation of Pen's patch formula at sample pixels.
+a reference evaluation of the format's patch formula at sample pixels.
 
 python3 design-lab/tests/p11_mesh_png_test.py [--save OUT.png]
 """

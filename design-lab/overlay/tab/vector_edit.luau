@@ -1,6 +1,6 @@
 --!nonstrict
 -- (design-lab vector pen, lane 07) Point editing and the Bézier pen on the
--- board, as Pen's vector mode: Enter or a double-click edits a path's (or a
+-- board, as the format's vector mode: Enter or a double-click edits a path's (or a
 -- shape's) points; P draws, V selects points, X cuts.
 --
 -- Select points: click, Shift+click, drag a marquee; drag points, segments
@@ -353,7 +353,7 @@ function M.new(env: any): any
 		end
 	end
 
-	-- Loads the layer's file values (its geometry, viewBox, Pen keys) and
+	-- Loads the layer's file values (its geometry, viewBox, the file format keys) and
 	-- builds the editable path.
 	local function load(id: string, keep_sel: boolean?)
 		local n = node_of(id)

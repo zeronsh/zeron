@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""speed_patch.py, before and after, on the local Pen corpus.
+"""speed_patch.py, before and after, on the local the file format corpus.
 
 From an assembled plugin (with or without speed_patch in it) this makes both
 versions in a scratch folder on disk, checks that they draw every root of every
-local Pen document with the same canvas commands (twice, so kept paths are
+local design file with the same canvas commands (twice, so kept paths are
 compared too, and under a live paint and a live text), then times the Luau side
 of both with a fake canvas: whole Designs, a live paint's Screen per move, the
 overlay's per-frame scan, and a burst of six fonts. Rust's side (paths built,
@@ -11,9 +11,12 @@ tiles rasterized) is not in these numbers.
 
     python3 -B design-lab/tests/speed_bench.py [--build DIR] [--assets DIR] [--rounds N]
 
-Needs luau and the pen-assets documents. Writes only under $DEVTMP (default
+Needs luau and the design-assets documents. Writes only under $DEVTMP (default
 ~/Documents/dev/tmp).
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import argparse
 import os
 import shutil
@@ -71,21 +74,21 @@ def luau(work, *args):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--build", type=Path, default=LAB / "build/design-lab")
-    p.add_argument("--assets", type=Path, default=Path.home() / "Documents/dev/pen-assets/out")
+    p.add_argument("--assets", type=Path, default=Path.home() / "Documents/dev/design-assets/out")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--keep", action="store_true", help="Leave the scratch folder")
     args = p.parse_args()
     if not (args.build / "tab/draw.luau").is_file():
         p.error(f"no assembled plugin at {args.build}")
-    docs = sorted((args.assets / "data").glob("*.pen"))
+    docs = sorted((args.assets / "data").glob(("*" + saved_names.EXT)))
     if not docs:
-        p.error(f"no .pen documents in {args.assets / 'data'}")
+        p.error(f"no design file documents in {args.assets / 'data'}")
     base = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
     base.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="speed-bench-", dir=base))
     try:
         shutil.copytree(HERE / "speed_bench", work / "harness")
-        shutil.copy(HERE / "pen/json.luau", work / "harness/json.luau")
+        shutil.copy(HERE / "file_format/json.luau", work / "harness/json.luau")
         shutil.copytree(args.build / "engine", work / "engine")
         variant(args.build, work / "before", False)
         variant(args.build, work / "after", True)

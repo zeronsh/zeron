@@ -1,5 +1,5 @@
 --!nonstrict
--- Lane 14: the window's side of followed library files (Pen parity 094).
+-- Lane 14: the window's side of followed library files (parity 094).
 -- While a Design is open, each library it links that follows a file is
 -- checked every WATCH_MS: when the file's size or time moved, its text goes
 -- to the service (library_file_changed), which stores a new revision and

@@ -1,5 +1,5 @@
 -- Tasks with skills, styles, editable plans and worker specs (audit 190),
--- the local counterpart of Pen's start_task and spawn_agents. Plans persist
+-- the local counterpart of the format's start_task and spawn_agents. Plans persist
 -- in the plugin's key/value store. The person edits them in Agent desk, agents
 -- with design_task. Every write checks the revision. Lane 24 launches the
 -- workers from the specs returned by split. This module never starts chats.

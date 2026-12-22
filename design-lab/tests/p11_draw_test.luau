@@ -4,7 +4,7 @@
 -- through a turn, the two gradients of each), native layers when the host
 -- has them, blend emulation over a backdrop, strokes, final pictures vs
 -- the board's bitmaps (budget, zoom, coalescing), determinism, and lane
--- 22's API. `-a dump <scale> <turn>` prints the draw commands and Pen's
+-- 22's API. `-a dump <scale> <turn>` prints the draw commands and the format's
 -- raster for tests/p11_draw_accuracy_test.py instead.
 local B = "../build/design-lab/"
 local MD = require(B .. "tab/mesh_draw")
@@ -160,7 +160,7 @@ if args[1] == "dump" then
 			end
 		end
 	end
-	-- Pen's raster (the reference) in the box
+	-- the format's raster (the reference) in the box
 	local rgba = Mesh.raster(P.mesh, P.colors, w, h)
 	local hexes = table.create(h)
 	for y = 0, h - 1 do
@@ -180,7 +180,7 @@ end
 
 -- triangles -------------------------------------------------------------------------------
 local steps = MD.steps_for(M, MD.FINAL_TRIS)
-check(steps == 32, "Pen's 32 steps for a 3x3 mesh in a final picture")
+check(steps == 32, "the format's 32 steps for a 3x3 mesh in a final picture")
 check(MD.steps_for(Mesh.default(9, 9), MD.FINAL_TRIS) < 32, "a large grid gets fewer steps")
 check(MD.steps_for(M, MD.BOARD_TRIS) < steps, "lighter on the board")
 local tris = MD.triangles(M, P.colors, 4, 200, 160, turn(0), nil)
@@ -348,7 +348,7 @@ check(#jobs == 1, "asked once")
 -- the bitmap's own drawing is the final one
 local cj, kj = recorder(nil)
 jobs[1].draw(cj)
-check(kj[1][1] == "clip" and count(kj, "fill") >= 2 * 4 * 32 * 32, "the bitmap: Pen's full grid")
+check(kj[1][1] == "clip" and count(kj, "fill") >= 2 * 4 * 32 * 32, "the bitmap: the format's full grid")
 jobs[1].ok("PNG1")
 check(told[1] == P.mkey, "arrival redraws the roots showing it")
 table.clear(kb)

@@ -170,7 +170,7 @@ test("several layers scale about their shared bounds, children of a selected lay
 	eq(r.x, 10 + (40 - 10) * 2, "R moves away from the anchor")
 end)
 
-test("fill and fit sizing as Pen: a selected fill layer becomes fixed", function()
+test("fill and fit sizing as the reference editor: a selected fill layer becomes fixed", function()
 	local d = design({
 		{ id = "S", type = "frame", x = 0, y = 0, width = 300, height = 200, layout = "vertical", gap = 4, children = {
 			{ id = "A", type = "frame", width = "fill_container", height = 40 },

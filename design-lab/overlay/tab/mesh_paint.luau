@@ -3,7 +3,7 @@
 -- picker, the canvas handles and the HTML export (engine requires it as
 -- "../tab/mesh_paint").
 --
--- The paint is stored exactly as Pen's file has it, so a .pen round trip
+-- The paint is stored exactly as the format's file has it, so a design file round trip
 -- keeps it byte for byte where nothing changed:
 --   { type = "mesh_gradient", columns, rows, colors = { c, … },
 --     points = { {x, y} | { position = {x, y}, leftHandle?, rightHandle?,
@@ -15,7 +15,7 @@
 -- The surface between four neighbouring points is a bicubic patch whose
 -- edges are the points' handle curves and whose inner (twist) controls
 -- follow the parallelogram rule; colours blend bilinearly with smoothstep
--- weights across the patch, as Pen draws it (drawVertices, 32 steps).
+-- weights across the patch, as the reference editor draws it (drawVertices, 32 steps).
 
 local M = {}
 
@@ -28,7 +28,7 @@ M.MAX_POINTS = 16 -- what an imported file may have along a side
 M.LEFT, M.RIGHT, M.TOP, M.BOTTOM = 1, 2, 3, 4
 M.OPPOSITE = { 2, 1, 4, 3 }
 local HKEY = { "l", "r", "t", "b" }
-local PEN_KEY = { "leftHandle", "rightHandle", "topHandle", "bottomHandle" }
+local DESIGN_FILE_KEY = { "leftHandle", "rightHandle", "topHandle", "bottomHandle" }
 
 export type Vec = { number }
 export type Point = { pos: Vec, l: Vec, r: Vec, t: Vec, b: Vec, color: any }
@@ -61,7 +61,7 @@ function M.is_mesh(p: any): boolean
 end
 
 -- A file's mesh paint as points with every handle filled in, or nil (and
--- why) when Pen would drop it too.
+-- why) when the file format would drop it too.
 function M.normalize(p: any): (Mesh?, string?)
 	if not M.is_mesh(p) then
 		return nil, "not a mesh gradient"
@@ -110,7 +110,7 @@ local function near(a: Vec, b: Vec): boolean
 	return math.abs(a[1] - b[1]) <= 1e-4 and math.abs(a[2] - b[2]) <= 1e-4
 end
 
--- Back to the file's form (Pen's own writer: default handles left out, a
+-- Back to the file's form (the format's own writer: default handles left out, a
 -- point with only defaults written as {x, y}). `base` carries enabled,
 -- opacity and blendMode over.
 function M.to_paint(m: Mesh, base: any?): any
@@ -125,7 +125,7 @@ function M.to_paint(m: Mesh, base: any?): any
 			local h = (pt :: any)[HKEY[k]]
 			if not near(h, defaults[k]) then
 				plain = false
-				o[PEN_KEY[k]] = round4(h)
+				o[DESIGN_FILE_KEY[k]] = round4(h)
 			end
 		end
 		table.insert(points, if plain then o.position else o)
@@ -145,7 +145,7 @@ function M.copy(m: Mesh): Mesh
 	return { cols = m.cols, rows = m.rows, points = pts }
 end
 
--- A fresh grid, colours taken in turn from `colors` (Pen's default palette
+-- A fresh grid, colours taken in turn from `colors` (the format's default palette
 -- when none).
 function M.default(cols: number, rows: number, colors: { any }?): Mesh
 	local pal = if colors and #colors > 0 then colors else M.PALETTE
@@ -158,7 +158,7 @@ function M.default(cols: number, rows: number, colors: { any }?): Mesh
 end
 
 -- The grid picker: `cells` across and down (1 to 5 each). Points are laid
--- out afresh, colours carried over in reading order, as Pen does.
+-- out afresh, colours carried over in reading order, as the reference editor does.
 function M.resize(m: Mesh, cells_x: number, cells_y: number): Mesh
 	local cx = math.clamp(math.floor(cells_x), M.MIN_CELLS, M.MAX_CELLS) + 1
 	local cy = math.clamp(math.floor(cells_y), M.MIN_CELLS, M.MAX_CELLS) + 1
@@ -235,7 +235,7 @@ function M.handle(p: Point, cp: number): Vec
 	return (p :: any)[HKEY[cp]]
 end
 
--- The handles the canvas shows for a selection (Pen's
+-- The handles the canvas shows for a selection (the format's
 -- getEditableControlPoints): a selected point's own handles toward each
 -- neighbour, and the neighbour's handle back toward it unless that
 -- neighbour is selected too.
@@ -324,7 +324,7 @@ function M.parse(c: any): RGBA?
 end
 
 -- Resolved colours for each point (`resolve` turns a "$token" into its
--- hex); an unreadable one is black, as Pen falls back.
+-- hex); an unreadable one is black, as the reference editor falls back.
 function M.rgba(m: Mesh, resolve: ((any) -> any)?): { RGBA }
 	local out = {}
 	for _, p in m.points do
@@ -393,7 +393,7 @@ end
 
 -- The mesh as a vertex grid: `sub` steps a patch side, positions scaled
 -- by (w, h). Returns xs, ys, colours (r, g, b, a arrays) and the grid width
--- and height in vertices. Pen's A3t.
+-- and height in vertices. the format's A3t.
 function M.tessellate(m: Mesh, colors: { RGBA }, sub: number, w: number, h: number)
 	local cols, rows = m.cols, m.rows
 	local gw, gh = (cols - 1) * sub + 1, (rows - 1) * sub + 1
@@ -448,7 +448,7 @@ function M.tessellate(m: Mesh, colors: { RGBA }, sub: number, w: number, h: numb
 end
 
 -- Steps a patch side for a raster of `size` pixels: about four pixels a
--- step, between 4 and 32 (Pen's).
+-- step, between 4 and 32 (the format's).
 function M.steps(m: Mesh, size: number): number
 	local cells = math.max(m.cols - 1, m.rows - 1, 1)
 	return math.clamp(math.floor(size / (cells * 4)), 4, 32)
@@ -457,7 +457,7 @@ end
 -- Raster ----------------------------------------------------------------------------
 
 -- The mesh drawn into a w × h RGBA buffer (straight alpha). Uncovered
--- pixels stay clear. Triangles go in Pen's strip order, later over
+-- pixels stay clear. Triangles go in the format's strip order, later over
 -- earlier where a curved grid folds.
 function M.raster(m: Mesh, colors: { RGBA }, w: number, h: number, sub: number?): buffer
 	w = if w < 1 then 1 else math.floor(w)
@@ -650,7 +650,7 @@ function M.png_base64(m: Mesh, colors: { RGBA }, w: number, h: number): string
 end
 
 -- The grid lines, as cubic segments in box fractions:
--- { x0, y0, c1x, c1y, c2x, c2y, x1, y1 } (Pen's outline path).
+-- { x0, y0, c1x, c1y, c2x, c2y, x1, y1 } (the format's outline path).
 function M.outline(m: Mesh): { { number } }
 	local out = {}
 	local P, cols, rows = m.points, m.cols, m.rows

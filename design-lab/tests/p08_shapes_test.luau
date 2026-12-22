@@ -1,5 +1,5 @@
 --!nonstrict
--- Lane 08 shapes: rounded polygons (Pen's geometry), ellipse arc handles,
+-- Lane 08 shapes: rounded polygons (the format's geometry), ellipse arc handles,
 -- the offline icon catalog, SVG paste and the shape sections of Properties.
 -- Modules load from an assembled plugin with a stub `ui`. Run through
 --   python3 -B design-lab/tests/p08_patch_test.py

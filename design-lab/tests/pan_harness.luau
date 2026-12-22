@@ -225,7 +225,7 @@ do
 	check(x == 40 and y == 15, "middle during a Space drag pans once, got " .. x .. "," .. y)
 end
 
--- With no pan, Escape still clears the selection (pen's behaviour, unchanged).
+-- With no pan, Escape still clears the selection (the format's behaviour, unchanged).
 board.on_key(key("Escape"))
 check(#selected:peek() == 0, "Escape outside a pan still clears the selection")
 

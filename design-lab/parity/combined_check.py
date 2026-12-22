@@ -3,12 +3,15 @@
 
 1. applies every lane to a private copy of the baseline assembly (loader, compile check)
 2. runs the UI audit on what the lanes added
-3. runs the Pen <-> Vu suite against the combined plugin
+3. runs the file format <-> Vu suite against the combined plugin
 4. runs each lane's Python test (design-lab/tests/p*_test.py, *_test.py of lane 01)
    with --src pointing at the baseline when the test accepts it
 
     python3 -B design-lab/parity/combined_check.py --out SCRATCH [--skip-lane-tests] [--json REPORT]
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import argparse
 import hashlib
 import json
@@ -133,17 +136,17 @@ def main(argv=None):
     plugin = out / "apply/design-lab"
     if results["loader"]["rc"] == 0:
         results["audit"] = run(py + [HERE / "ui_audit.py", "--root", plugin, "--base", a.src, "--json", out / "audit.json"], logs / "audit.log")
-        pen = out / "pen-run"
-        shutil.rmtree(pen, ignore_errors=True)
-        (pen / "design-lab/tests").mkdir(parents=True)
-        (pen / "design-lab/build").mkdir()
-        shutil.copytree(LAB / "tests/pen", pen / "design-lab/tests/pen")
+        doc_file = out / "format-run"
+        shutil.rmtree(doc_file, ignore_errors=True)
+        (doc_file / "design-lab/tests").mkdir(parents=True)
+        (doc_file / "design-lab/build").mkdir()
+        shutil.copytree(LAB / "tests/file_format", doc_file / "design-lab/tests/file_format")
         if (LAB / "tests/fixtures").is_dir():  # test_p06_metadata requires ../fixtures/p06_metadata
-            shutil.copytree(LAB / "tests/fixtures", pen / "design-lab/tests/fixtures")
-        shutil.copytree(plugin, pen / "design-lab/build/design-lab")  # luau require does not follow symlinks
-        env = dict(os.environ, PEN_TEST_TMP=str(pen / "tmp"))
-        results["pen"] = run(["bash", pen / "design-lab/tests/pen/run.sh"], logs / "pen.log", env=env)
-        shutil.rmtree(pen, ignore_errors=True)
+            shutil.copytree(LAB / "tests/fixtures", doc_file / "design-lab/tests/fixtures")
+        shutil.copytree(plugin, doc_file / "design-lab/build/design-lab")  # luau require does not follow symlinks
+        env = dict(os.environ, FORMAT_TEST_TMP=str(doc_file / "tmp"))
+        results[saved_names.KEY] = run(["bash", doc_file / "design-lab/tests/file_format/run.sh"], logs / "format.log", env=env)
+        shutil.rmtree(doc_file, ignore_errors=True)
     if not a.skip_lane_tests:
         # DESIGN_LAB_BUILD too: tests that default to the checkout's build/ would otherwise read
         # whatever an earlier build.py left there (already patched), not the baseline

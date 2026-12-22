@@ -12,7 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
 CANDIDATES = [os.environ.get("DESIGN_LAB_PLUGIN"), LAB / "build/design-lab",
-              Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"]
+              (Path(__file__).resolve().parents[1] / "build/design-lab")]
 
 
 def plugin():

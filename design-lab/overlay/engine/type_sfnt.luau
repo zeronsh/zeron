@@ -4,7 +4,7 @@
 -- needs no host help.
 --   - `faces(bytes)`: each face's family (typographic, else legacy),
 --     subfamily, weight, italic, own line height, variation axes (fvar,
---     hidden axes left out as Pen does) and named instances, licence and
+--     hidden axes left out as the reference editor does) and named instances, licence and
 --     embedding permission (OS/2 fsType);
 --   - `unwrap(bytes)`: a WOFF 1.0 file as plain SFNT (zlib inflated here);
 --     WOFF2 needs Brotli and a glyf transform, so it is refused by name;
@@ -152,7 +152,7 @@ function M.names(b: string, t: { [string]: { number } }): { [number]: string }
 end
 
 -- What OS/2 fsType allows (OpenType spec, bits 0-3, 9): (why, project, view).
--- `project`: the bytes may travel inside an editable copy (a .pen and its
+-- `project`: the bytes may travel inside an editable copy (a design file and its
 -- fonts/, a project archive, code or handoff HTML): installable (0) or
 -- editable (8) only. `view`: they may be embedded in a document opened
 -- read-only: preview and print (4) as well. Restricted (2) and bitmap-only

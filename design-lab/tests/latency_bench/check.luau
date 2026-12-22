@@ -1,5 +1,5 @@
 --!nonstrict
--- latency_patch.py, before and after, on the local Pen corpus. Run by
+-- latency_patch.py, before and after, on the local the file format corpus. Run by
 -- ../latency_test.py from its scratch folder:
 --   luau harness/check.luau -a ../before ../after [check | time]
 -- check: the patched index, snaps, guides and lifted rotate give what the

@@ -17,7 +17,7 @@ try:
 except ImportError:
     wgpu = None
 
-ASSETS = Path(os.getenv("DESIGN_LAB_ASSETS", Path.home() / "Documents/dev/pen-assets"))
+ASSETS = Path(os.getenv("DESIGN_LAB_ASSETS", Path.home() / "Documents/dev/design-assets"))
 FUNCTION = re.compile(r"\b(vec[234]|float)\s+(\w+)\s*\(([^)]*)\)\s*\{([^{}]*)\}")
 FIELDS = {
     "noise",

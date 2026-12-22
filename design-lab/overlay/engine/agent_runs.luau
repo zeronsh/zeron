@@ -1,5 +1,5 @@
 --!nonstrict
--- Agent workspace runs (Pen parity 168-176, 183): pure logic, no I/O.
+-- Agent workspace runs (parity 168-176, 183): pure logic, no I/O.
 --
 -- A run is one launch from the Design tab: one to six worker chats on one
 -- board, each scoped to frames it leases.
@@ -24,7 +24,7 @@
 local M = {}
 
 M.MAX_WORKERS = 6
-M.MAX_ITERATIONS = 5 -- additional versions in iterate mode, as Pen
+M.MAX_ITERATIONS = 5 -- additional versions in iterate mode, as the reference editor
 M.MAX_RUNS = 20 -- kept per board, newest first
 M.MAX_UNDO = 20
 M.LEASE_TTL = 6 * 3600 -- seconds; a lease outlives a stalled chat this long

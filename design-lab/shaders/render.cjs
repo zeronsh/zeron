@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-// Offline renderer for the local Pen shader gallery. See README.md.
+// Offline renderer for the local shader gallery. See README.md.
 
 const fs = require('fs');
 const path = require('path');

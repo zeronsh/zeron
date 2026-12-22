@@ -16,6 +16,7 @@
 //! DESIGN_LAB_PLUGIN=/abs/path/to/generated/plugin \
 //!   cargo test -p zeron-engine --lib plugins::design_lab_tests -- --ignored --nocapture --test-threads=1
 //! ```
+include!("../../../../design-lab/saved_names.rs");
 
 use std::path::{Path, PathBuf};
 
@@ -392,7 +393,7 @@ async fn design_lab_runs_through_the_engine() {
         .collect();
     for name in [
         "design_execute",
-        "design_import_pen",
+        "design_import_file",
         "design_state",
         "design_guide",
         "design_library",
@@ -448,21 +449,21 @@ async fn design_lab_runs_through_the_engine() {
         "the core guide: {core}"
     );
     assert!(core["topics"].is_array(), "{core}");
-    let pen = lab
+    let doc_file = lab
         .tool_ok(
             "design_guide",
-            json!({ "topic": "pen-dev" }),
+            json!({ "topic": "lab" }),
             Some(LIBRARY_CHAT),
         )
         .await;
     assert!(
-        pen.get("error").is_none(),
-        "the pen-dev topic exists: {pen}"
+        doc_file.get("error").is_none(),
+        "the lab topic exists: {doc_file}"
     );
-    assert_eq!(pen["topic"], "pen-dev", "{pen}");
+    assert_eq!(doc_file["topic"], "lab", "{doc_file}");
     assert!(
-        pen["guide"].as_str().is_some_and(|g| !g.is_empty()),
-        "{pen}"
+        doc_file["guide"].as_str().is_some_and(|g| !g.is_empty()),
+        "{doc_file}"
     );
     let missing = lab
         .tool_ok(
@@ -682,7 +683,7 @@ return G.screen
     );
 
     // The service is still serving after all of that.
-    lab.tool_ok("design_guide", json!({ "topic": "pen-dev" }), Some(CHAT))
+    lab.tool_ok("design_guide", json!({ "topic": "lab" }), Some(CHAT))
         .await;
     let status = call(
         &lab.plugins,
@@ -769,11 +770,12 @@ async fn design_lab_library_media_and_review() {
         .await;
     let image = preview["imageContent"][0]["data"].as_str().unwrap();
     assert!(image.len() > 1000);
+    let kit = format!("kit/{KIT_PREFIX}welcome");
     for id in [
         "shader/aurora",
         "scene/chrome-typography",
         "script/chart",
-        "kit/pencil-welcome",
+        kit.as_str(),
     ] {
         let d = lab
             .tool_ok(
@@ -791,15 +793,15 @@ async fn design_lab_library_media_and_review() {
             let design = exported["text"].as_str().unwrap();
             assert!(design.contains("lab:preset/aurora-1"), "first preset");
             assert!(design.contains("lab:preset/aurora-2"), "second preset");
-            let pen = lab
-                .service_ok("export", json!({"did":did, "format":"pen"}))
+            let doc_file = lab
+                .service_ok("export", json!({"did":did, "format":DESIGN_FILE_EXT}))
                 .await;
-            let pen = pen["text"].as_str().unwrap();
+            let doc_file = doc_file["text"].as_str().unwrap();
             assert!(
-                !pen.contains("labPreview"),
+                !doc_file.contains("labPreview"),
                 "transport metadata should stay local"
             );
-            assert!(pen.contains("u_turbulence"));
+            assert!(doc_file.contains("u_turbulence"));
         }
         assert!(
             reply["roots"].as_array().is_some_and(|a| !a.is_empty()),
@@ -818,7 +820,7 @@ async fn design_lab_library_media_and_review() {
     assert_eq!(made["generationRequests"][0]["layer"], made["returned"]);
     let did = made["design"]["did"].as_str().unwrap();
     let archive = lab
-        .service_ok("export", json!({"did":did,"format":"pen-project"}))
+        .service_ok("export", json!({"did":did,"format":"project"}))
         .await;
     let shader = "shaders/aurora.glsl";
     assert!(archive["text"].as_str().unwrap().contains(shader));
@@ -846,7 +848,7 @@ async fn design_lab_library_media_and_review() {
         )
         .await;
     assert!(media["fill"]["url"].as_str().unwrap().starts_with("media:"));
-    for format in ["pen", "zreview"] {
+    for format in [DESIGN_FILE_EXT, "zreview"] {
         let saved = lab
             .service_ok("export", json!({"did":did,"format":format}))
             .await;
@@ -1013,17 +1015,17 @@ async fn design_lab_vector_search_and_generation() {
 #[cfg(target_os = "linux")]
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../design-lab/pen_assets.rs"
+    "/../../design-lab/companions.rs"
 ));
 
-/// Exercise the Linux picker reader with a local paged Pen project. Use a
+/// Exercise the Linux picker reader with a local paged design project. Use a
 /// private fixture, never commit its contents or include them in assertion logs.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "requires DESIGN_LAB_PLUGIN and DESIGN_LAB_PEN (a .pen with linked assets)"]
-async fn design_lab_pen_file() {
-    let Some(file) = std::env::var_os("DESIGN_LAB_PEN") else {
-        eprintln!("Set DESIGN_LAB_PEN to run the local Pen project fixture");
+#[ignore = "requires DESIGN_LAB_PLUGIN and DESIGN_LAB_SAMPLE_PROJECT (a design file with linked assets)"]
+async fn design_lab_design_file() {
+    let Some(file) = std::env::var_os("DESIGN_LAB_SAMPLE_PROJECT") else {
+        eprintln!("Set DESIGN_LAB_SAMPLE_PROJECT to run the local design project fixture");
         return;
     };
     let file = PathBuf::from(file);
@@ -1031,7 +1033,7 @@ async fn design_lab_pen_file() {
     let mut expected: Value = serde_json::from_str(&text).unwrap();
     let lab = lab(true).await;
     lab.boot().await;
-    let assets = pen_assets::read(&file).unwrap();
+    let assets = design_companions::read(&file).unwrap();
     let mut refs = vec![];
     for (url, data) in &assets {
         if url.trim_start_matches("./").starts_with("images/") {
@@ -1044,7 +1046,7 @@ async fn design_lab_pen_file() {
     }
     let reply = lab
         .tool(
-            "design_import_pen",
+            "design_import_file",
             json!({"name":"Market","text":text,"assets":refs}),
             Some(CHAT),
         )
@@ -1117,7 +1119,7 @@ async fn design_lab_pen_file() {
         );
     }
     let saved = lab
-        .service_ok("export", json!({"did":did,"format":"pen"}))
+        .service_ok("export", json!({"did":did,"format":DESIGN_FILE_EXT}))
         .await;
     assert!(saved["text"].as_str() == Some(&text), "unchanged bytes");
     let root = expected["children"][0]["children"]
@@ -1133,7 +1135,7 @@ async fn design_lab_pen_file() {
     )
     .await;
     let saved = lab
-        .service_ok("export", json!({"did":did,"format":"pen-project"}))
+        .service_ok("export", json!({"did":did,"format":"project"}))
         .await;
     let copy: Value = serde_json::from_str(saved["text"].as_str().unwrap()).unwrap();
     assert!(copy == expected, "edited project changed other fields");
@@ -1156,7 +1158,7 @@ async fn design_lab_pen_file() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn design_lab_pen_picker_reads_only_project_companions() {
+fn design_lab_picker_reads_only_project_companions() {
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -1169,7 +1171,7 @@ fn design_lab_pen_picker_reads_only_project_companions() {
     fs::write(dir.path().join("test.js"), b"skip").unwrap();
     symlink(dir.path(), base.join("scripts")).unwrap();
     symlink(dir.path().join("outside.png"), base.join("images/link.png")).unwrap();
-    let project = base.join("test.pen");
+    let project = base.join(format!("test.{DESIGN_FILE_EXT}"));
     let doc = json!({"children":[
         {"type":"image","url":"images/local.png"},
         {"type":"image","url":"images/local.png"},
@@ -1180,7 +1182,7 @@ fn design_lab_pen_picker_reads_only_project_companions() {
         {"type":"browser","url":"images/unreferenced.png"}
     ]});
     fs::write(&project, doc.to_string()).unwrap();
-    let files = pen_assets::read(&project).unwrap();
+    let files = design_companions::read(&project).unwrap();
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].0, "images/local.png");
 }
@@ -1432,10 +1434,10 @@ async fn design_lab_targeted_assets() {
 
 #[tokio::test]
 #[ignore = "requires DESIGN_LAB_PLUGIN"]
-async fn design_lab_import_pen_in_chat() {
+async fn design_lab_import_file_in_chat() {
     let lab = lab(true).await;
-    let tool = "design_import_pen";
-    let pen = r##"{"version":"2.26","children":[{"id":"banner","type":"frame","width":200,"height":90,"fill":"#123456"}]}"##;
+    let tool = "design_import_file";
+    let doc_file = r##"{"version":"2.26","children":[{"id":"banner","type":"frame","width":200,"height":90,"fill":"#123456"}]}"##;
     for args in [
         json!({"text":"{bad json"}),
         json!({"text":"<svg/>"}),
@@ -1447,7 +1449,7 @@ async fn design_lab_import_pen_in_chat() {
         assert!(rejected["error"].is_string(), "{rejected}");
     }
     let result = lab
-        .tool_ok(tool, json!({"text":pen,"name":"From chat"}), Some(CHAT))
+        .tool_ok(tool, json!({"text":doc_file,"name":"From chat"}), Some(CHAT))
         .await;
     assert_eq!(result["status"], "imported", "{result}");
     assert_eq!(result["name"], "From chat");
@@ -1460,9 +1462,9 @@ async fn design_lab_import_pen_in_chat() {
         .await;
     assert!(other["open"][0].is_null());
     let out = lab
-        .service_ok("export", json!({"did":did,"format":"pen"}))
+        .service_ok("export", json!({"did":did,"format":DESIGN_FILE_EXT}))
         .await;
-    assert_eq!(out["text"], pen);
+    assert_eq!(out["text"], doc_file);
     let updated = lab.execute_ok(json!({"expectedVersion":result["version"], "snippet":r#"Update("banner", {name="Changed"})"#}),Some(CHAT)).await;
     assert_eq!(updated["design"]["did"], did);
     assert_eq!(lab.version_of(did).await, 1);

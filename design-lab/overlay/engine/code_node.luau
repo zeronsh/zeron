@@ -1,5 +1,6 @@
 --!nonstrict
--- Script nodes: layers drawn by a program, as Pen's `script` node.
+local SavedNames = require("./saved_names")
+-- Script nodes: layers drawn by a program, as the format's `script` node.
 --
 -- A script node is a frame with a `code` record:
 --   code = {
@@ -22,13 +23,13 @@
 -- `refresh(d)` runs inside every commit: a node whose program, size or
 -- inputs (with bound variables) changed draws again in the same undo step.
 --
--- Programs run with no access to anything but their `pencil` argument:
--- JavaScript in code_js (Pen semantics: `@schema` required, mulberry32
+-- Programs run with no access to anything but their the script global argument:
+-- JavaScript in code_js (the file format semantics: `@schema` required, mulberry32
 -- Math.random seeded 0 per run, at most 1000 output nodes), Luau with
 -- zeron.eval in an environment of frozen pure libraries.
 local JS = require("./code_js")
 local Assets = require("./code_assets")
-local Pen = require("./pen")
+local DesignFile = require("./design_file")
 local U = require("./util")
 
 local M = {}
@@ -51,7 +52,7 @@ function M.bind(z)
 	Assets.bind(z)
 end
 
--- ── the header: @schema and @input, Pen's grammar ─────────────────────
+-- ── the header: @schema and @input, the format's grammar ─────────────────────
 
 local function perr(title, description, code)
 	error({ code_error = true, title = title, description = description, code = code }, 0)
@@ -313,7 +314,7 @@ local function resolver(doc)
 end
 M.resolver = resolver
 
--- The values a run gets: every declared parameter, as Pen's runner.
+-- The values a run gets: every declared parameter, as the format's runner.
 function M.values(params, inputs, resolve)
 	local out = {}
 	local bound = {}
@@ -426,7 +427,7 @@ local function run_luau(source, w, h, values)
 	math_.randomseed = function() end
 	local logs = {}
 	local env = {
-		pencil = table.freeze({ width = w, height = h, input = table.freeze(table.clone(values)) }),
+		[SavedNames.SCRIPT_GLOBAL] = table.freeze({ width = w, height = h, input = table.freeze(table.clone(values)) }),
 		math = table.freeze(math_),
 		string = libs.string, table = libs.table, utf8 = libs.utf8, bit32 = libs.bit32,
 		pairs = pairs, ipairs = ipairs, next = next, select = select, tonumber = tonumber, tostring = tostring,
@@ -452,7 +453,7 @@ local function run_luau(source, w, h, values)
 end
 
 local function run_js(source, w, h, values)
-	local ok, result, info = JS.run(source, { pencil = { width = w, height = h, input = values } }, { ms = M.JS_MS, cells = M.JS_CELLS })
+	local ok, result, info = JS.run(source, { [SavedNames.SCRIPT_GLOBAL] = { width = w, height = h, input = values } }, { ms = M.JS_MS, cells = M.JS_CELLS })
 	if not ok then
 		local title = if result.syntax then "Script compile error" elseif result.limit then "Script stopped" else "Script runtime error"
 		perr(title, result.name .. ": " .. result.message, excerpt(source, result.line))
@@ -463,7 +464,7 @@ local function run_js(source, w, h, values)
 	return JS.to_luau(result), info.logs
 end
 
--- Pen's checks on a program's output: a list; at most 1000 nodes; no
+-- the format's checks on a program's output: a list; at most 1000 nodes; no
 -- reusable or connection nodes; ids dropped.
 local function check_output(nodes)
 	if type(nodes) ~= "table" or (next(nodes) ~= nil and nodes[1] == nil) then
@@ -543,15 +544,15 @@ end
 
 local function strip(n)
 	if type(n) ~= "table" then return end
-	n[Pen.STASH] = nil
+	n[DesignFile.STASH] = nil
 	n.locked = true
 	for _, c in (if type(n.children) == "table" then n.children else {}) do strip(c) end
 end
 
--- Pen output as the frame's children: converted, ids "<frame id>-<n>".
+-- the file format output as the frame's children: converted, ids "<frame id>-<n>".
 function M.children(fid, nodes)
 	if #nodes == 0 then return {}, {} end
-	local design, warnings = Pen.fromPen(U.deep_copy(nodes), { seed = "code:" .. fid })
+	local design, warnings = DesignFile.fromDesignFile(U.deep_copy(nodes), { seed = "code:" .. fid })
 	if not design then return {}, warnings or {} end
 	local kids = U.list(design.children)
 	local n = 0
@@ -836,7 +837,7 @@ end
 -- ── making and converting ─────────────────────────────────────────────
 
 local COMMON = { "x", "y", "width", "height", "name", "enabled", "opacity", "rotation", "flipX", "flipY", "layoutPosition", "clip", "effect", "theme", "metadata", "cornerRadius" }
--- Keys held in Zeron exactly as Pen spells them: absent in Zeron means removed.
+-- Keys held in Zeron exactly as the reference editor spells them: absent in Zeron means removed.
 local REMOVABLE = { name = true, cornerRadius = true, clip = true }
 
 -- A new script node (a Vu frame) running `uri` with `inputs`.
@@ -849,8 +850,8 @@ function M.new_node(id, o)
 	return n
 end
 
--- A Pen `script` node as the frame Vu keeps (import, Insert).
-function M.from_pen(n, id)
+-- A file format `script` node as the frame Vu keeps (import, Insert).
+function M.from_design_file(n, id)
 	local out = M.new_node(id or n.id, { uri = n.scriptUri, inputs = if type(n.inputs) == "table" then n.inputs else {}, name = n.name, width = n.width, height = n.height, x = n.x, y = n.y })
 	for _, k in COMMON do
 		if n[k] ~= nil and out[k] == nil then out[k] = U.deep_copy(n[k]) end
@@ -860,14 +861,14 @@ function M.from_pen(n, id)
 	return out
 end
 
--- The importer's card draws with these, keys Pen's script node never takes
+-- The importer's card draws with these, keys the format's script node never takes
 -- from the frame (export keeps the file's): the file's own come back on Run.
 local CARD_LOOK = { "fill", "stroke", "layout", "padding", "gap" }
 
--- The `code` record of a Pen script node met by the importer: held (an
+-- The `code` record of a file script node met by the importer: held (an
 -- imported file never runs by itself). The node keeps the file's own name:
 -- the importer's label (the type) is display only, never a stored attribute.
-function M.pen_code(n, out)
+function M.design_file_code(n, out)
 	if type(out) == "table" then out.name = U.deep_copy(n.name) end
 	local look = {}
 	for _, k in CARD_LOOK do
@@ -882,14 +883,14 @@ function M.pen_code(n, out)
 	}
 end
 
--- After the importer drew its inert card on `out`. The keys Pen writes back
+-- After the importer drew its inert card on `out`. The keys the reference editor writes back
 -- from the node (name, cornerRadius, clip) stay exactly the file's: the
 -- card's radius 8 and clip are display defaults, never stored attributes, so
 -- whatever the node holds later (the file's value, a person's edit even to 8,
--- "script" or true, or nothing after a removal) is what goes back to Pen.
+-- "script" or true, or nothing after a removal) is what goes back to the file format.
 -- The card's labels sit in one generated, locked frame `made` by the
 -- importer, which keeps them inside the node without a stored clip.
-function M.pen_card(n, out, made)
+function M.design_file_card(n, out, made)
 	local c = type(out) == "table" and out.code
 	if type(c) ~= "table" then return end
 	out.name, out.cornerRadius, out.clip = U.deep_copy(n.name), U.deep_copy(n.cornerRadius), U.deep_copy(n.clip)
@@ -904,7 +905,7 @@ function M.pen_card(n, out, made)
 end
 
 -- A person ran a held node: it draws from now on, with the file's own look.
--- The keys Pen takes from the node stay as they are (the file's or the
+-- The keys the reference editor takes from the node stay as they are (the file's or the
 -- person's).
 function M.release(n)
 	local c = n.code
@@ -945,9 +946,9 @@ function M.library_doc(title, name, source)
 	return { version = "1.0", children = { node } }
 end
 
--- Back to Pen: a `script` node with the frame's place and inputs; the
+-- Back to the file format: a `script` node with the frame's place and inputs; the
 -- imported original's other keys survive.
-function M.to_pen(vn, pen_id, stash)
+function M.to_design_file(vn, design_file_id, stash)
 	local c = vn.code
 	local orig = if type(stash) == "table" and type(stash.node) == "table" and stash.node.type == "script" then stash.node else nil
 	local base = if orig then U.deep_copy(orig) else {}
@@ -962,7 +963,7 @@ function M.to_pen(vn, pen_id, stash)
 		end
 	end
 	base.type = "script"
-	base.id = pen_id
+	base.id = design_file_id
 	-- (the imported spelling when it names the same file: ./scripts/x.js)
 	if not (type(base.scriptUri) == "string" and Assets.check_path(base.scriptUri) == c.uri) then
 		base.scriptUri = c.uri

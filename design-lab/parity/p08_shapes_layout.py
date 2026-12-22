@@ -2,7 +2,7 @@
 "Include stroke in layout" and "Remove flex layout" (audit 041-044, 052, 055-060).
 
 Overlay modules (copied before ``apply``):
-  tab/shape_geom_p08.luau      rounded polygons (Pen's $tt) and arc handle maths
+  tab/shape_geom_p08.luau      rounded polygons (the format's $tt) and arc handle maths
   tab/canvas_p08.luau          polygon and icon tools, SVG paste, arc handles
   tab/shape_props_p08.luau     Arc, Polygon and Icon sections, include-stroke check
   tab/icon_browser_p08.luau    icon search, family, weight and swap
@@ -26,7 +26,7 @@ MARK = "-- (design-lab p08)"
 # engine/layout.luau ------------------------------------------------------------
 
 LAYOUT_HELPERS = '''
--- (design-lab p08) Include stroke in layout (Pen's layoutIncludeStroke, Figma's
+-- (design-lab p08) Include stroke in layout (the format's layoutIncludeStroke, Figma's
 -- "strokes included in layout"). In a flex frame that sets it, the part of
 -- the frame's own stroke inside its box adds to its padding, and the part of
 -- each child's stroke outside the child's box takes room in the flow (gaps,
@@ -166,7 +166,7 @@ LAYOUT = [
 
 SCENE = [
     ("\t\treturn { k = \"polygon\", sides = U.clamp(math.floor(U.num(node.polygonCount, 3)), 3, 64) }",
-     "\t\tlocal p08_r = node.cornerRadius " + MARK + " (Pen reads cornerRadius[0])\n"
+     "\t\tlocal p08_r = node.cornerRadius " + MARK + " (the reference editor reads cornerRadius[0])\n"
      "\t\tif type(p08_r) == \"table\" then\n\t\t\tp08_r = p08_r[1]\n\t\tend\n"
      "\t\tif type(p08_r) == \"number\" and p08_r > 0 and p08_r == p08_r then\n"
      "\t\t\treturn { k = \"polygon\", sides = U.clamp(math.floor(U.num(node.polygonCount, 3)), 3, 64), pr = p08_r }\n"
@@ -184,7 +184,7 @@ DRAW = [
      "\t\treturn polygon_cmds(w, h, sh.sides or 3, out)"),
     ("\tlocal scale = math.sqrt(math.abs(f.a * f.d - f.b * f.c))\n",
      "\tlocal scale = math.sqrt(math.abs(f.a * f.d - f.b * f.c))\n"
-     "\tif type(ic.weight) == \"number\" and ic.weight == ic.weight then " + MARK + " a Pen weight thins or thickens strokes\n"
+     "\tif type(ic.weight) == \"number\" and ic.weight == ic.weight then " + MARK + " a file weight thins or thickens strokes\n"
      "\t\tscale *= math.clamp(ic.weight, 100, 900) / 400\n"
      "\tend\n"),
 ]
@@ -229,7 +229,7 @@ PROPS = [
 
 # engine/ops.luau: the unlayout op ------------------------------------------------
 
-OPS_UNLAYOUT = '''-- (design-lab p08) Remove flex layout, as pen's remove-layout: each frame
+OPS_UNLAYOUT = '''-- (design-lab p08) Remove flex layout, as the format's remove-layout: each frame
 -- keeps its size, fixed, and its children stay where the layout put them
 -- (fill children keep their size too); its flex-only props are dropped.
 -- Works on the drawn tree, so an Instance (or a frame inside one) gets
@@ -374,7 +374,7 @@ EXPORT = [
      "\treturn item.lay ~= nil and type(n) == \"table\" and n.layoutIncludeStroke == true\n"
      "end\n\n"
      + EXPORT_PATH_ANCHOR +
-     "\tif sh.k == \"polygon\" then " + MARK + " pen's outline (inscribed, rounded corners), as the board draws it\n"
+     "\tif sh.k == \"polygon\" then " + MARK + " the format's outline (inscribed, rounded corners), as the board draws it\n"
      "\t\treturn require(\"../tab/shape_geom_p08\").svg_d(w, h, sh.sides or 3, sh.pr), \"0 0 \" .. num(w) .. \" \" .. num(h)\n"
      "\tend\n"),
     ("\t\t\tlocal el = element(item, written_by[item.id], parent_kind, parent_box)\n",
@@ -391,10 +391,10 @@ EXPORT = [
 # reaches the extensions' keys too (lanes 12 and 21), once, before the board's paste.
 
 # Lane 22's vector SVG/PDF writer (engine/vx_geom.luau), when the plugin has
-# it: a rounded polygon as Pen and the board draw it (its own is sharp).
+# it: a rounded polygon as the reference editor and the board draw it (its own is sharp).
 VX = [
     ("\telseif sh.k == \"polygon\" then\n\t\treturn polygon(w, h, sh.sides or 3, g), true\n",
-     "\telseif sh.k == \"polygon\" and (sh.pr or 0) > 0 then " + MARK + " rounded corners as Pen draws them\n"
+     "\telseif sh.k == \"polygon\" and (sh.pr or 0) > 0 then " + MARK + " rounded corners as the reference editor draws them\n"
      "\t\treturn require(\"../tab/shape_geom_p08\").polygon(w, h, sh.sides or 3, sh.pr, g), true\n"
      "\telseif sh.k == \"polygon\" then\n\t\treturn polygon(w, h, sh.sides or 3, g), true\n"),
 ]

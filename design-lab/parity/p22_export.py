@@ -32,7 +32,7 @@ FACES = [
 UNICODES = list(range(0x20, 0x7F)) + [0xA0, 0xA9, 0xAE, 0xB0, 0xD7, 0x2013, 0x2014, 0x2018, 0x2019,
                                       0x201C, 0x201D, 0x2022, 0x2026, 0x20AC]
 BUILTIN_ANCHOR = "\t\t-- HTML is the Code section's, as in pen.\n\t\tif props.render_png then"
-BUILTIN_REPLACEMENT = ("\t\t-- HTML is the Code section's, as in pen.\n"
+BUILTIN_REPLACEMENT = ("\t\t-- HTML is the Code section's.\n"
                        "\t\t-- (lane 22: the parity inspector's Export section replaces this one when present)\n"
                        "\t\tif props.render_png and not require(\"./vx_export\").replaces_builtin() then")
 

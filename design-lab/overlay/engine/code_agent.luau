@@ -1,6 +1,6 @@
 --!nonstrict
--- design_execute's script-node and asset calls (Pen's names):
---   ReadAsset(path) -> text                 a design asset or a pencil:// goodie
+-- design_execute's script-node and asset calls (the format's names):
+--   ReadAsset(path) -> text                 a design asset or a bundled links goodie
 --   WriteAsset(path, text, opts?) -> version   opts.expectedVersion: fail on a newer file
 --   EditAsset(path, edits, opts?) -> version   edits = { {find, replace, all?} }
 --   AssetVersion(path) -> number?           nil when the file doesn't exist
@@ -69,13 +69,13 @@ function M.install(env, api, draft, made, id_of)
 		return Assets.list(snap)
 	end)
 
-	-- Pen's script nodes in Insert, at any depth of what is inserted.
+	-- the format's script nodes in Insert, at any depth of what is inserted.
 	local function convert(node, depth)
 		if type(node) ~= "table" or depth > 48 then return node end
 		if node.type == "script" then
 			local p, why = Assets.check_path(node.scriptUri)
 			if not p then error("script node: " .. why, 0) end
-			local out = Code.from_pen(node, node.id)
+			local out = Code.from_design_file(node, node.id)
 			out.code.uri = p
 			if node.inProgress ~= nil then out.inProgress = node.inProgress end
 			return out

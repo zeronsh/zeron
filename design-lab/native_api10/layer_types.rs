@@ -1,6 +1,6 @@
 /// How a layer composites onto what is under it: the W3C compositing and
-/// blending modes, and Skia's `Plus` (Pen's `linearDodge`). Colours blend
-/// premultiplied in the target's encoded (sRGB) space, as Pen, Skia and CSS do.
+/// blending modes, and Skia's `Plus` (the format's `linearDodge`). Colours blend
+/// premultiplied in the target's encoded (sRGB) space, as the reference editor, Skia and CSS do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Blend {
     /// Source over.
@@ -82,8 +82,8 @@ impl Blend {
             Blend::Luminosity => "luminosity",
         }
     }
-    /// The mode a name gives: Design Lab's names, Pen's spellings (`light`,
-    /// `linearDodge`, and `linearBurn`, which Pen draws as multiply) and
+    /// The mode a name gives: Design Lab's names, the format's spellings (`light`,
+    /// `linearDodge`, and `linearBurn`, which the reference editor draws as multiply) and
     /// CSS's kebab-case ones.
     pub fn from_name(name: &str) -> Option<Blend> {
         let found = match name {
@@ -108,7 +108,7 @@ impl Blend {
     }
 }
 
-/// An isolated group (Pen's and Skia's `saveLayer`): what is drawn between
+/// An isolated group (the format's and Skia's `saveLayer`): what is drawn between
 /// [`Draw::Layer`] and its [`Draw::EndLayer`] goes into a transparent surface
 /// of its own, which is then blurred, masked and composited onto what is
 /// under it, through the clips open outside it.

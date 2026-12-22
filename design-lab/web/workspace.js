@@ -1426,7 +1426,7 @@
       if ((r.changed || []).length && !this.sending) await this.loadScene(r.changed);
       if (this.closed) return;
       else if ((r.removed || []).length) this.rebuild();
-      // Free and nobody waiting on a decision: edit here again (Pen).
+      // Free and nobody waiting on a decision: edit here again (the file format).
       if (this.rights.edit && !this.lease.held && this.lease.claimable && !this.handedOff && !this.stopped && this.resumed && !this.notice) await this.claim(false, true);
       this.renderAll();
       this.flush();

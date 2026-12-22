@@ -23,7 +23,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
-BASELINE = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+BASELINE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 MODULES = ("engine/agent_runs.luau", "engine/ext/p24_agent_runs.luau", "tab/agent_presence.luau",
            "tab/agent_desk.luau", "tab/ext/p24_agents.luau")

@@ -1,7 +1,8 @@
 --!nonstrict
+local SavedNames = require("../engine/saved_names")
 -- (design-lab vector pen, lane 07) Editable Bézier paths: SVG path data as
 -- contours of anchor points with absolute in and out handles, and the point,
--- handle and segment operations the pen and point editing share. Pure: no
+-- handle and segment operations the file and point editing share. Pure: no
 -- ui, so the service (engine/vector_op.luau) and tests load it too.
 --
 -- A point { x, y, ix?, iy?, ox?, oy? }: `i*` is the handle of the segment
@@ -527,7 +528,7 @@ function M.bounds(path: Path): (number?, number?, number?, number?)
 	return x0, y0, x1, y1
 end
 
--- The viewBox Pen gives a path without one (engine/pen.luau
+-- The viewBox the reference editor gives a path without one (engine/design_file.luau
 -- tight_view_box): its tight bounds, a flat side 1 wide and centred.
 function M.tight_box(path: Path): { number }?
 	local x0, y0, x1, y1 = M.bounds(path)
@@ -863,7 +864,7 @@ end
 -- The path direction reversed: every contour, or those in `only` (a set of
 -- contour indices). The shape is unchanged; the winding of each contour
 -- flips (holes under nonzero), and so do start and end of open ones
--- (where markers and the pen's resume go).
+-- (where markers and the format's resume go).
 function M.reverse_path(path: Path, only: { [number]: boolean }?): number
 	local count = 0
 	for ci, c in path.contours do
@@ -1389,15 +1390,15 @@ function M.refit(path: Path, vb: { number }, w: number, h: number, auto: boolean
 	return { geometry = geometry, viewBox = tb, width = r6(nw), height = r6(nh), dx = r6(dx), dy = r6(dy) }
 end
 
--- Whether a node's viewBox follows its geometry (Pen's default: a path
+-- Whether a node's viewBox follows its geometry (the format's default: a path
 -- without a viewBox fits its tight bounds). Fixed when the Lab marked it
--- so (`pen.vbFixed`); auto when the Pen import kept "no viewBox" for it, or
+-- so (`[KEY].vbFixed`); auto when the file format import kept "no viewBox" for it, or
 -- when it has none or it equals the tight bounds.
 function M.is_auto(node: any): boolean
 	if type(node) ~= "table" then
 		return true
 	end
-	local st = node.pen
+	local st = node[SavedNames.KEY]
 	if type(st) == "table" and st.vbFixed == true then
 		return false
 	end

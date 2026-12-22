@@ -1,5 +1,5 @@
 --!nonstrict
--- Slides (lane 23, audit 152-154), as Pen 2.0.2's Slides sidebar and
+-- Slides (lane 23, audit 152-154), as version 2.0.2's Slides sidebar and
 -- presentation: the Design's top-level frames as a deck with its own order
 -- (engine/deck.luau), so reordering slides leaves layer order alone.
 --
@@ -563,7 +563,7 @@ end
 -- ── presenting ──────────────────────────────────────────────────────────
 
 -- Starts the presentation from `from` (a slide id), else the selected slide
--- when it is one, else the first; as Pen, with no frames it says so.
+-- when it is one, else the first; as the reference editor, with no frames it says so.
 function M.present(source: any, from: string?)
 	local st = M.states(source)
 	M.refresh(source, function(r: any)

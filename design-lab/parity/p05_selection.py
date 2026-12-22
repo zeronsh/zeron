@@ -1,4 +1,4 @@
-"""Lane 05 Selection (Pen parity 023-032), applied by parity/loader.py.
+"""Lane 05 Selection (parity 023-032), applied by parity/loader.py.
 
 Overlay modules (copied before this runs):
   engine/p05_arrange.luau     scale, replace, replace_inside, ungroup, order,
@@ -11,7 +11,7 @@ Overlay modules (copied before this runs):
 
 This module wires what the extension points cannot reach: the op table in
 engine/ops.luau, the Canvas's keys, Ctrl+drag, marquee and handle drags,
-Duplicate's selection (Ctrl+D, Alt-drag, the palette: the copies, as Pen;
+Duplicate's selection (Ctrl+D, Alt-drag, the palette: the copies, as the reference editor;
 service_source counts the selection's writes so a late answer can tell),
 and four buggy built-in rows of the shell (Paste to replace pasted into a frame
 and deleted it, Flip only ever set true, front/back reversed a
@@ -45,7 +45,7 @@ CANVAS_HELPERS = '''	local tab_id = props.id or "design"
 	end)
 '''
 
-CANVAS_KEY_FN = '''	-- (lane 05) Pen's arrange and selection keys (tab/p05_select.luau)
+CANVAS_KEY_FN = '''	-- (lane 05) the format's arrange and selection keys (tab/p05_select.luau)
 	local function p05_key(k: any): boolean
 		local a = P05.action(k, {
 			sel = sel,
@@ -142,7 +142,7 @@ CANVAS = [
      '\t\t\thold_shown(sh0)\n\t\t\tif d.dup then\n\t\t\t\tp05_duplicate(ops, label)\n\t\t\telse\n\t\t\t\tsend(ops, label)\n\t\t\tend\n'),
     # Shift on a selected layer keeps the selection, so a drag moves it with
     # the axis lock from the press; a release without a drag takes it out
-    # (Pen defers the toggle with selectNodeOnMouseUp)
+    # (the file format defers the toggle with selectNodeOnMouseUp)
     ('\t\tif on_sel and not d.shift then\n\t\t\td.kind, d.id, d.click = "press", id, id\n\t\t\treturn\n\t\tend\n',
      '''		if on_sel and not d.shift then
 			d.kind, d.id, d.click = "press", id, id
@@ -173,7 +173,7 @@ CANVAS = [
      '\t\tif await_key(k) then\n\t\t\treturn true\n\t\tend\n'
      '\t\tif p05_key(k) then\n\t\t\treturn true\n\t\tend\n'
      '\t\tlocal key = k.key\n'),
-    # Ctrl+drag: Pen's deep box select from anywhere; Ctrl+click deep selects on release
+    # Ctrl+drag: the format's deep box select from anywhere; Ctrl+click deep selects on release
     ('\t\tlocal id = Model.hit(ix:peek(), cx, cy, sel(), d.deep, nil)\n\t\tpress_on(id, d, false)',
      '''		if d.deep then
 			d.kind = "marquee"
@@ -315,11 +315,11 @@ SERVICE = [
 """),
 ]
 
-# The Layers tree (031): Pen's click, range and toggle, multi-layer drags into
+# The Layers tree (031): the format's click, range and toggle, multi-layer drags into
 # one `layers_move`, the eye and the lock for the selection, inherited locks.
 LAYERS = [
     ('local Look = require("./look")\n',
-     'local Look = require("./look")\nlocal P05Tree = require("./p05_tree") -- (lane 05) Pen\'s tree rules\nlocal P05Toast = require("./toast")\n'),
+     'local Look = require("./look")\nlocal P05Tree = require("./p05_tree") -- (lane 05) the file format\'s tree rules\nlocal P05Toast = require("./toast")\n'),
     ("\tlocal function row(r: any, _i: number): Node\n",
      """	-- (lane 05) the tree's selection and edits; a refused edit says why
 	local function p05_select(s: { string })

@@ -1,12 +1,13 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 09: an older opt-out entry ({ url, weight, italic, name? }, as earlier
 -- Lab builds and an experimental flat converter wrote) against a variable face
--- that Pen's flat form reads back at its range's start: the face must stay home.
+-- that the format's flat form reads back at its range's start: the face must stay home.
 -- Exact matches first; then, only on that same file and italic (and family,
 -- when the entry names one), the variable faces whose wght range holds the
 -- weight. Never another file, never a malformed entry, nth entries unchanged.
 -- Synthetic fixtures only (type_fixtures), an in-memory database, modest sizes.
-local Pen = require("../engine/pen")
+local DesignFile = require("../engine/design_file")
 local TF = require("../engine/type_fonts")
 local Sfnt = require("../engine/type_sfnt")
 local F = require("./type_fixtures")
@@ -61,8 +62,8 @@ local function bytes_of(url: string, data: string): string
 end
 local function travels(d: any, b64: string): { string }
 	local out = {}
-	local zip, files = Pen.toPen(d.doc, { vuMeta = false }), {}
-	TF.export_pen(d, zip, true, files, {}, {})
+	local zip, files = DesignFile.toDesignFile(d.doc, { vuMeta = false }), {}
+	TF.export_design_file(d, zip, true, files, {}, {})
 	for _, f in files do
 		if (f.base64 or (TF.get(f.font) or {}).base64) == b64 then
 			table.insert(out, "ZIP")
@@ -106,7 +107,7 @@ local function doc(): any
 	}
 end
 local function open(data: any): (any, { string })
-	local d, ws = Pen.fromPen(J.decode(J.encode(data)))
+	local d, ws = DesignFile.fromDesignFile(J.decode(J.encode(data)))
 	n += 1
 	local back = { did = `leg{n}`, doc = d }
 	local files = {}
@@ -122,15 +123,15 @@ local function open(data: any): (any, { string })
 	return back, ws or {}
 end
 local function save(d: any, via: string, flat: boolean): any
-	TF.PEN_FLAT = flat
+	TF.FLAT_FONTS = flat
 	local data
-	if via == "pen" then
-		data = Pen.toPen(d.doc)
+	if via == SavedNames.KEY then
+		data = DesignFile.toDesignFile(d.doc)
 	else
-		data = Pen.toPen(d.doc, { vuMeta = false })
-		TF.export_pen(d, data, false, {}, {}, {})
+		data = DesignFile.toDesignFile(d.doc, { vuMeta = false })
+		TF.export_design_file(d, data, false, {}, {}, {})
 	end
-	TF.PEN_FLAT = false
+	TF.FLAT_FONTS = false
 	return data
 end
 local function marks(d: any): string
@@ -175,7 +176,7 @@ local lists = {
 
 -- ── (1) saved by the Lab (both writers), the opt-outs replaced by an older entry ──
 for _, form in { "array", "keyed", "named" } do
-	for _, via in { "pen", "file" } do
+	for _, via in { SavedNames.KEY, "file" } do
 		for _, flat in { true, false } do
 			n += 1
 			local d = { did = `src{n}`, doc = doc() }
@@ -208,7 +209,7 @@ for _, form in { "array", "keyed", "named" } do
 	end
 end
 
--- ── (2) a flat file as Pen writes it: the weight pair with and without a wght axis ──
+-- ── (2) a flat file as the reference editor writes it: the weight pair with and without a wght axis ──
 for _, axes in { true, false } do
 	for _, form in { "array", "keyed", "named" } do
 		local data = {
@@ -227,7 +228,7 @@ for _, axes in { true, false } do
 		home(back, label)
 		check(marks(back) == "Sib1", `{label}: the upright face on V only ({marks(back)})`)
 		check(not warned(ws, "matched no font"), `{label}: nothing said dropped`)
-		local again = open(save(back, "pen", true))
+		local again = open(save(back, SavedNames.KEY, true))
 		home(again, `{label}, saved flat and reopened`)
 	end
 end
@@ -235,7 +236,7 @@ end
 -- ── (3) what still matches nothing, and what stays exact ──
 do
 	local function with(list: any): (any, { string })
-		local data = save({ did = "w", doc = doc() }, "pen", true)
+		local data = save({ did = "w", doc = doc() }, SavedNames.KEY, true)
 		data.zeron = { typeFontOptOut = list }
 		return open(data)
 	end
@@ -253,7 +254,7 @@ do
 	check(marks(back) == "Sib1,Sib2", `the weight the flat form reads back (100): exact, as before ({marks(back)})`)
 	-- a static face at that weight on the same file is matched exactly and
 	-- alone; the variable faces only when nothing is exact
-	local data = save({ did = "w", doc = doc() }, "pen", true)
+	local data = save({ did = "w", doc = doc() }, SavedNames.KEY, true)
 	table.insert(data.fonts, { name = "Sib", url = V, weight = 500 })
 	data.zeron = { typeFontOptOut = { { url = V, weight = 500, italic = false } } }
 	back = open(data)

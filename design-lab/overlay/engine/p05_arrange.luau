@@ -1,16 +1,16 @@
 --!nonstrict
--- Lane 05 (Pen parity 023-032): the person's arrange edits that Vu's op set
+-- Lane 05 (parity 023-032): the person's arrange edits that Vu's op set
 -- lacks, installed into engine/ops.luau's RUN table so each stays one undo
 -- step of the existing `edit` call.
 --
---   scale          { ids, factor, anchor }  recursive, as Pen's Scale tool:
+--   scale          { ids, factor, anchor }  recursive, as the format's Scale tool:
 --                  boxes, type, strokes, dashes, radii, padding, gap and
 --                  effects. Instances get overrides, Tokens are detached
 --                  with a warning, Components warn about their Instances.
 --   replace        { ids, clip? }           paste to replace, each target in
 --                  its own place (index, parent, position, page); a layer
 --                  inside an Instance becomes a node override.
---   replace_inside { ids }                  Pen's Replace inside instance:
+--   replace_inside { ids }                  the format's Replace inside instance:
 --                  one outside layer takes an inner layer's place, or one
 --                  inner layer goes back to its Component's.
 --   ungroup        { ids }                  groups and frames, many at once.
@@ -337,7 +337,7 @@ local function topmost(draft: any, ids: { string }): { string }
 end
 M.topmost = topmost
 
--- Selection groups as Pen's: roots together, others by their root.
+-- Selection groups as the format's: roots together, others by their root.
 local function groups_of(draft: any, ids: { string }): { { string } }
 	local by, order = {}, {}
 	for _, id in ids do

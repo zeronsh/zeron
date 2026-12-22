@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("../../engine/saved_names")
 -- Lane 13 Components in the editor: an inspector section for Instances
 -- (main component, variant properties, swap, slots, overrides), Components
 -- (variant set authoring with a preview of new problems before a change is
@@ -373,7 +374,7 @@ local function set_editor(ctx: any, sel: any, ui_st: any, pending: any): Node
 			items = "center",
 			ui.div { grow = 1, basis = 0, min_w = 0, name_field },
 			ui.div { grow = 1, basis = 0, min_w = 0, value_field },
-			icon_btn(ctx, "pencil", `Rename values of {ax.name}`, function()
+			icon_btn(ctx, SavedNames.SCRIPT_GLOBAL, `Rename values of {ax.name}`, function()
 				ui_st.rename = if renaming then nil else ax.name
 				ui_st.bump()
 			end, `comp-rename-values-{i}`, renaming),

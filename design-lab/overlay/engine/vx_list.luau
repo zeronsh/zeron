@@ -45,7 +45,7 @@ local function stops_of(p: any, a: number): { any }
 	return out
 end
 
--- Lane 11's pure mesh module (reports/11-contract.md): Pen's mesh raster
+-- Lane 11's pure mesh module (reports/11-contract.md): the format's mesh raster
 -- for SVG; PDF writes the patches themselves as a Type 7 shading.
 local ok_mp, MeshPaint = pcall(function() return require("../tab/mesh_paint") end)
 if not ok_mp or type(MeshPaint) ~= "table" or type(MeshPaint.png_base64) ~= "function" then
@@ -215,7 +215,7 @@ end
 -- (net[row][col], rows along v), cols = 4 {r, g, b, a} 0..1 (u0v0, u1v0,
 -- u0v1, u1v1) }. Each of the mesh's patches (lane 11's control net: edges
 -- from the handles, twists by the parallelogram rule) is cut `sub` × `sub`
--- so the colours follow Pen's smoothstep blend between corners.
+-- so the colours follow the format's smoothstep blend between corners.
 function M.mesh_patches(p: any, sub: number?): { any }
 	local n = sub or 4
 	local mesh, colors = p.mesh, p.colors
@@ -392,7 +392,7 @@ function M.dash(d: any): { number }?
 	return out
 end
 
--- Pen's raster of a mesh paint (lane 11) for SVG, within the export's mesh
+-- the format's raster of a mesh paint (lane 11) for SVG, within the export's mesh
 -- budget `b`: (PNG base64, w, h, nil | "reduced") or (nil, 0, 0, why it's
 -- left out). The paint's colours already hold its opacity and the layer's
 -- (paint_of), so nothing applies it again; the writer places the raster

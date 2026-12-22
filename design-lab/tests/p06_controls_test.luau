@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 06: Hide UI gating, eyedropper ops, sticky notes, metadata rows,
 -- the keyboard reference index, gallery kinds and views.
 --   luau design-lab/tests/p06_controls_test.luau
@@ -71,7 +72,7 @@ do
 	check(ops[4].props.fill == "#FF0000", "no fill: added")
 	check(ops[5].props.fill == "#FF0000", "a gradient becomes the solid")
 	check(type(ops[6].props.fill) == "table" and ops[6].props.fill.color == "#FF0000" and ops[6].props.fill.enabled == false, "a hidden paint stays hidden")
-	check(ops[7].props.fill == "#FF0000", "a token-bound colour is replaced, as pen does")
+	check(ops[7].props.fill == "#FF0000", "a token-bound colour is replaced, as the reference editor does")
 	-- topmost of several
 	local o2 = C.eyedrop_ops({ { id = "x", node = { type = "rectangle", fill = { "#111111", "#222222" } } } }, "#00FF00")
 	check(o2[1].props.fill[1] == "#111111" and o2[1].props.fill[2] == "#00FF00", "the top solid of several")
@@ -86,14 +87,14 @@ end
 
 -- ── sticky notes (053) ───────────────────────────────────────────────────
 do
-	check(#C.NOTE_COLORS == 8, "pen's eight colours")
-	check(C.NOTE_COLORS[1].color == "#FEE484" and C.NOTE_COLORS[8].name == "Gray", "pen's order")
+	check(#C.NOTE_COLORS == 8, "the format's eight colours")
+	check(C.NOTE_COLORS[1].color == "#FEE484" and C.NOTE_COLORS[8].name == "Gray", "the format's order")
 	local nn = C.note_node()
 	check(nn.type == "frame" and nn.note == true and nn.width == 250 and nn.height == 219 and nn.fill == "#FEE484", "a click's note")
 	check(nn.children[1].type == "text" and nn.children[1].name == "content" and nn.children[1].content == "", "an empty text to type in")
 	check(C.note_node(10, 10, "#abc").width == 40 and C.note_node(10, 10, "#abc").fill == "#AABBCC", "minimum size, custom colour")
 	local x, y, w, h = C.note_place(false, 500, 400, 100, 100)
-	check(x == 375 and y == 290.5 and w == 250 and h == 219, "a click centres pen's note")
+	check(x == 375 and y == 290.5 and w == 250 and h == 219, "a click centres the format's note")
 	x, y, w, h = C.note_place(true, 10, 20, 300, 160)
 	check(x == 10 and y == 20 and w == 300 and h == 160, "a drag sizes it")
 	x, y, w, h = C.note_place(true, 10, 20, 3, 3)
@@ -171,18 +172,18 @@ end
 do
 	check(D.kind({ source = "review" }) == "shared", "review copy")
 	check(D.kind({ source = "library" }) == "library", "library copy")
-	local k, f = D.kind({ source = "/home/u/Designs/app.pen" })
-	check(k == "file" and f == "app.pen", "opened from a file")
+	local k, f = D.kind({ source = ("/home/u/Designs/app" .. SavedNames.EXT) })
+	check(k == "file" and f == ("app" .. SavedNames.EXT), "opened from a file")
 	check(D.kind({ did = "d1", source = "" }) == "draft", "draft")
 	local sql = { query = function(_q, p)
 		return if p[1] == "dpen" then { { did = "dpen" } } else {}
 	end }
-	check(D.kind({ did = "dpen", source = "" }, sql) == "file", "a .pen project")
+	check(D.kind({ did = "dpen", source = "" }, sql) == "file", "a design file project")
 	local kv = function(key)
-		return if key == "file:link:dl" then { name = "linked.pen" } else nil
+		return if key == "file:link:dl" then { name = ("linked" .. SavedNames.EXT) } else nil
 	end
 	local k2, f2 = D.kind({ did = "dl" }, sql, kv)
-	check(k2 == "file" and f2 == "linked.pen", "a file link from the file session")
+	check(k2 == "file" and f2 == ("linked" .. SavedNames.EXT), "a file link from the file session")
 	check(D.kind({ did = "dx" }, { query = function()
 		error("no table")
 	end }) == "draft", "a missing table is a draft")

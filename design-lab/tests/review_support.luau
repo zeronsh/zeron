@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Test support for engine/review.luau under the plain Luau CLI: a `zeron`
 -- with an in-memory zeron.db (the few SQL shapes Designs, Images and
 -- Comments send), zeron.json, zeron.sleep, and "devices" (one database
@@ -244,8 +245,8 @@ local function split(s: string, sep: string): { string }
 	return out
 end
 
--- (lanes 09, 26) fonts, their per-Design links and Pen project metadata
-PK.fonts, PK.type_font_files, PK.font_links, PK.pen_projects = { "key" }, { "key" }, { "did", "url" }, { "did" }
+-- (lanes 09, 26) fonts, their per-Design links and design project metadata
+PK.fonts, PK.type_font_files, PK.font_links, PK[SavedNames.PROJECTS_TABLE] = { "key" }, { "key" }, { "did", "url" }, { "did" }
 
 function S.new_db(): any
 	local db = { tables = {}, calls = 0 }

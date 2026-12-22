@@ -1,6 +1,7 @@
 --!nonstrict
+local SavedNames = require("./saved_names")
 -- A design's text assets: the shaders, scripts, SVG, JSON and text files a
--- document refers to by relative path ("scripts/contours.js"), as Pen's
+-- document refers to by relative path ("scripts/contours.js"), as the format's
 -- ReadAsset / WriteAsset / EditAsset see them. They live in the plugin's
 -- database per design, never on disk: no path here is ever opened.
 --
@@ -13,13 +14,13 @@
 -- `store` is a design's did (the database) or a snapshot of it (below).
 -- `expected`: the version the caller read. A mismatch fails with
 -- { conflict = true, version = current } and writes nothing. Version 0 is
--- a project file this store didn't write (a .pen import's companion, or a
+-- a project file this store didn't write (a design file import's companion, or a
 -- file another tool keeps in the project record); a missing file has no
 -- version (expected = -1 asks for "must not exist").
--- `pencil://scripts/x.js` and `pencil://shaders/x.glsl` read the bundled
+-- `bundled:scripts/x.js` and `bundled:shaders/x.glsl` read the bundled
 -- goodies (read only).
 --
--- The project record (`pen_projects.sources`, which a Pen project export
+-- The project record (`design_projects.sources`, which a design project export
 -- carries and other lanes' file tools edit) mirrors every write, and a
 -- change made there by another tool is taken in as a new version.
 --
@@ -48,7 +49,7 @@ local function schema()
 	if ready then return end
 	sql.exec("CREATE TABLE IF NOT EXISTS code_assets (did TEXT NOT NULL, path TEXT NOT NULL, text TEXT NOT NULL, version INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (did, path))")
 	sql.exec("CREATE TABLE IF NOT EXISTS code_trust (did TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, by TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (did, digest))")
-	sql.exec("CREATE TABLE IF NOT EXISTS pen_projects (did TEXT PRIMARY KEY, original TEXT, sources TEXT)")
+	sql.exec(("CREATE TABLE IF NOT EXISTS " .. SavedNames.PROJECTS_TABLE .. " (did TEXT PRIMARY KEY, original TEXT, sources TEXT)"))
 	ready = true
 end
 
@@ -100,7 +101,7 @@ end
 
 local function project_map(did)
 	schema()
-	local ok, rows = pcall(function() return sql.query("SELECT sources FROM pen_projects WHERE did = ?", { did }) end)
+	local ok, rows = pcall(function() return sql.query(("SELECT sources FROM " .. SavedNames.PROJECTS_TABLE .. " WHERE did = ?"), { did }) end)
 	if not ok or not rows[1] then return {}, false end
 	if type(rows[1].sources) ~= "string" or rows[1].sources == "" then return {}, true end
 	local okj, map = pcall(M.decode, rows[1].sources)
@@ -125,15 +126,15 @@ local function mirror(did, p, text)
 	map[key] = text
 	local json = M.encode(map)
 	if exists then
-		sql.exec("UPDATE pen_projects SET sources = ? WHERE did = ?", { json, did })
+		sql.exec(("UPDATE " .. SavedNames.PROJECTS_TABLE .. " SET sources = ? WHERE did = ?"), { json, did })
 	else
-		sql.exec("INSERT INTO pen_projects (did, original, sources) VALUES (?, ?, ?)", { did, "", json })
+		sql.exec(("INSERT INTO " .. SavedNames.PROJECTS_TABLE .. " (did, original, sources) VALUES (?, ?, ?)"), { did, "", json })
 	end
 end
 
--- Bundled goodies by pencil:// url.
+-- Bundled goodies by bundled links url.
 local function goodie(url)
-	local kind, name = string.match(url, "^pencil://(%a+)/([%w%-_]+)%.%a+$")
+	local kind, name = string.match(url, ("^" .. SavedNames.ASSET_SCHEME .. "(%a+)/([%w%-_]+)%.%a+$"))
 	if not kind then fail("Unknown bundled asset " .. url) end
 	local id = if kind == "scripts" then "script/" .. name elseif kind == "shaders" then "shader/" .. name else nil
 	local ok, catalog = pcall(function() return require("../catalog") end)
@@ -292,7 +293,7 @@ end
 -- ── the operations ────────────────────────────────────────────────────
 
 function M.read(store, path)
-	if type(path) == "string" and string.sub(path, 1, 9) == "pencil://" then
+	if type(path) == "string" and string.sub(path, 1, 9) == SavedNames.ASSET_SCHEME then
 		return goodie(path), 0
 	end
 	local p = canonical(path)
@@ -337,7 +338,7 @@ end
 -- `by` = "agent" applies the agent rule; anything else approves nothing
 -- (the person's approvals are made by the edit that asks to run them).
 function M.write(store, path, text, expected, by, held_paths)
-	if type(path) == "string" and string.sub(path, 1, 9) == "pencil://" then fail("Bundled assets are read only") end
+	if type(path) == "string" and string.sub(path, 1, 9) == SavedNames.ASSET_SCHEME then fail("Bundled assets are read only") end
 	local p = canonical(path)
 	if type(text) ~= "string" then fail("Asset text is a string") end
 	if #text > M.MAX_BYTES then fail("Assets are at most 1 MiB") end
@@ -361,7 +362,7 @@ function M.write(store, path, text, expected, by, held_paths)
 	return version, p
 end
 
--- Edits as Pen's: { {find, replace, all?} } in order; each find matches
+-- Edits as the format's: { {find, replace, all?} } in order; each find matches
 -- exactly once unless all; nothing is written when one doesn't.
 function M.apply_edits(text, edits)
 	if type(edits) ~= "table" or edits[1] == nil then fail("Give edits as a list of {find, replace}") end
@@ -459,7 +460,7 @@ function M.forget(did)
 	sql.exec("DELETE FROM code_assets WHERE did = ?", { did })
 	sql.exec("DELETE FROM code_trust WHERE did = ?", { did })
 	-- the mirror too, or the files would be taken in again from it
-	sql.exec("DELETE FROM pen_projects WHERE did = ?", { did })
+	sql.exec(("DELETE FROM " .. SavedNames.PROJECTS_TABLE .. " WHERE did = ?"), { did })
 	trust_cache[did] = nil
 end
 function M.copy(from, to)

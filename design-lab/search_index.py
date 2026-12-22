@@ -18,6 +18,7 @@ Index shape:
 
 Run `python3 search_index.py --selftest` for the headless fixture test.
 """
+import saved_names
 import math
 import os
 import re
@@ -204,50 +205,50 @@ def write(root, catalog, source, *, adapted=None):
 # --- headless self-test ---------------------------------------------------
 
 FIXTURE = {
-    "pencil/skills/better-typography/SKILL.md":
+    (saved_names.SKILLS_DIR + "/better-typography/SKILL.md"):
         "---\nname: better-typography\ndescription: Typography rules for readable interfaces.\n---\n"
         "# Better typography\nPick a type scale. Line height and measure matter for typography.\n",
-    "pencil/skills/better-typography/choosing-fonts.md":
+    (saved_names.SKILLS_DIR + "/better-typography/choosing-fonts.md"):
         "# Choosing fonts\nPair a serif with a sans. Typography starts with the font family.\n",
-    "pencil/skills/better-typography/spacing-and-sizing.md":
+    (saved_names.SKILLS_DIR + "/better-typography/spacing-and-sizing.md"):
         "# Spacing and sizing\nTighten kerning on large display headings. Track small caps loosely.\n",
-    "pencil/skills/better-typography/ATTRIBUTION.md":
+    (saved_names.SKILLS_DIR + "/better-typography/ATTRIBUTION.md"):
         "# Attribution\nTypography typography typography skill adapted from typography notes.\n",
-    "pencil/skills/better-typography/LICENSE":
+    (saved_names.SKILLS_DIR + "/better-typography/LICENSE"):
         "MIT License. Typography skill typography files. Permission is granted.\n",
-    "pencil/skills/better-accessibility/SKILL.md":
+    (saved_names.SKILLS_DIR + "/better-accessibility/SKILL.md"):
         "---\nname: better-accessibility\ndescription: Accessibility checks.\n---\n"
         "# Better accessibility\nKeyboard focus, contrast and screen readers. Accessibility is not optional.\n",
-    "pencil/skills/better-colors/accessibility-contrast.md":
+    (saved_names.SKILLS_DIR + "/better-colors/accessibility-contrast.md"):
         "# Accessibility contrast\nWCAG contrast ratios for text colors. Accessibility of palettes.\n",
-    "out/skills/pen-dev/guide/charts.md":
+    (saved_names.GUIDE_DIR + "/guide/charts.md"):
         "# Charts\nAxis labels use small typography. Bars, lines and legends.\n",
     "styles/Brutalist Console.md":
         "# Brutalist Console\nMonospace typography, raw grids, harsh contrast.\n",
     "styles/Soft Bento.md":
         "# Soft Bento\nRounded cards in a bento grid with gentle shadows.\n",
-    "out/data/halo.lib.pen": '{"children":[{"name":"typography accessibility kit body"}]}',
+    ("out/data/halo.lib" + saved_names.EXT): '{"children":[{"name":"typography accessibility kit body"}]}',
     "out/editor/goodies/shader-library/assets/halftone.glsl": "// halftone dots\nvoid main(){}\n",
 }
 FIXTURE_ROWS = [
-    ("kit/halo-lib", "kit", "Halo Lib", "out/data/halo.lib.pen"),
+    ("kit/halo-lib", "kit", "Halo Lib", ("out/data/halo.lib" + saved_names.EXT)),
     ("shader/halftone", "shader", "Halftone", "out/editor/goodies/shader-library/assets/halftone.glsl"),
     ("style/brutalist-console", "style", "Brutalist Console", "styles/Brutalist Console.md"),
     ("style/soft-bento", "style", "Soft Bento", "styles/Soft Bento.md"),
     ("look/brutalist-console-hero", "look", "Brutalist Console Hero", "styles/Brutalist Console.md"),
-    ("guide/out-skills-pen-dev-guide-charts", "guide", "Charts", "out/skills/pen-dev/guide/charts.md"),
-    ("guide/better-accessibility", "guide", "better-accessibility", "pencil/skills/better-accessibility/SKILL.md"),
-    ("guide/pencil-skills-better-colors-accessibility-contrast", "guide", "Accessibility Contrast",
-     "pencil/skills/better-colors/accessibility-contrast.md"),
-    ("guide/pencil-skills-better-typography-choosing-fonts", "guide", "Choosing Fonts",
-     "pencil/skills/better-typography/choosing-fonts.md"),
-    ("guide/pencil-skills-better-typography-attribution", "guide", "Attribution",
-     "pencil/skills/better-typography/ATTRIBUTION.md"),
-    ("guide/pencil-skills-better-typography-license", "guide", "License", "pencil/skills/better-typography/LICENSE"),
-    ("guide/better-typography", "guide", "better-typography", "pencil/skills/better-typography/SKILL.md"),
-    ("guide/pencil-skills-better-typography-spacing-and-sizing", "guide", "Spacing And Sizing",
-     "pencil/skills/better-typography/spacing-and-sizing.md"),
-    ("guide/typography", "guide", "Typography", "pencil/skills/better-typography/SKILL.md"),
+    ("guide/lab-guide-charts", "guide", "Charts", (saved_names.GUIDE_DIR + "/guide/charts.md")),
+    ("guide/better-accessibility", "guide", "better-accessibility", (saved_names.SKILLS_DIR + "/better-accessibility/SKILL.md")),
+    ("guide/skills-better-colors-accessibility-contrast", "guide", "Accessibility Contrast",
+     (saved_names.SKILLS_DIR + "/better-colors/accessibility-contrast.md")),
+    ("guide/skills-better-typography-choosing-fonts", "guide", "Choosing Fonts",
+     (saved_names.SKILLS_DIR + "/better-typography/choosing-fonts.md")),
+    ("guide/skills-better-typography-attribution", "guide", "Attribution",
+     (saved_names.SKILLS_DIR + "/better-typography/ATTRIBUTION.md")),
+    ("guide/skills-better-typography-license", "guide", "License", (saved_names.SKILLS_DIR + "/better-typography/LICENSE")),
+    ("guide/better-typography", "guide", "better-typography", (saved_names.SKILLS_DIR + "/better-typography/SKILL.md")),
+    ("guide/skills-better-typography-spacing-and-sizing", "guide", "Spacing And Sizing",
+     (saved_names.SKILLS_DIR + "/better-typography/spacing-and-sizing.md")),
+    ("guide/typography", "guide", "Typography", (saved_names.SKILLS_DIR + "/better-typography/SKILL.md")),
 ]
 
 
@@ -273,7 +274,7 @@ def selftest():
     text = out.read_text()
     _check_data_only(text)
     assert text == build(catalog, source), "output is not deterministic"
-    assert "halo.lib.pen" not in text and "halftone.glsl" not in text, "non-text kinds must not be indexed"
+    assert ("halo.lib" + saved_names.EXT) not in text and "halftone.glsl" not in text, "non-text kinds must not be indexed"
     assert "kit body" not in text, "source text must not be copied"
     assert text.count("styles/Brutalist Console.md") == 1, "shared paths are indexed once"
     small = build(catalog, source, budget=len(text.encode()) - 1)

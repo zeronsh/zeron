@@ -1,8 +1,8 @@
 """Lane 11: gradients, Bézier mesh gradients and the paint clipboard.
 
-Pen audit IDs 070, 072-075, 084. New modules live in the overlay:
+the file format audit IDs 070, 072-075, 084. New modules live in the overlay:
 
-  tab/mesh_paint.luau      mesh model (Pen's file form), editing, tessellation, raster, PNG
+  tab/mesh_paint.luau      mesh model (the format's file form), editing, tessellation, raster, PNG
   tab/mesh_draw.luau       mesh fills on the board as cached bitmaps (keeps the GPU image path)
   tab/paint_handles.luau   on-canvas handles: linear/radial/angular geometry and stops, mesh points
   tab/mesh_panel.luau      the picker's mesh section (grid, mirroring, outline, colours, point tools)
@@ -27,7 +27,7 @@ def _scene(root, patch):
          '\t\treturn require("./mesh_scene").paint(v, op, blend)\n'
          '\telseif v.type == "gradient" then\n\t\tlocal kind = v.gradientType'),
     ])
-    # Keep gradient handles' geometry in the scene: Pen's size can be negative
+    # Keep gradient handles' geometry in the scene: the format's size can be negative
     # (a flipped ellipse); the scene's numbers already pass through.
 
 
@@ -76,13 +76,13 @@ def _draw(root, patch):
     ])
 
 
-def _pen(root, patch):
-    # Import keeps the Pen mesh as a mesh (drawn faithfully) instead of a
+def _design_file(root, patch):
+    # Import keeps the file format mesh as a mesh (drawn faithfully) instead of a
     # two-colour linear gradient; export writes it back unchanged.
-    patch(root, "engine/pen", [
+    patch(root, "engine/design_file", [
         (('\t\t\telseif p.type == "mesh_gradient" then\n', '\t\t\tend\n\t\tend\n\t\ttable.insert(out, np)'),
          '\t\t\telseif p.type == "mesh_gradient" then\n'
-         f'\t\t\t\t{MARK} kept as Pen wrote it; the board draws its control lattice\n'
+         f'\t\t\t\t{MARK} kept as the reference editor wrote it; the board draws its control lattice\n'
          '\t\t\t\tlocal _, why = require("../tab/mesh_paint").normalize(p)\n'
          '\t\t\t\tif why then\n'
          '\t\t\t\t\tctx.W.add("mesh", why .. "; kept but not drawn", id)\n'
@@ -221,7 +221,7 @@ def apply(root, patch):
             raise FileNotFoundError(f"{need} missing: the overlay was not copied")
     _scene(root, patch)
     _draw(root, patch)
-    _pen(root, patch)
+    _design_file(root, patch)
     _export(root, patch)
     _props_label(root, patch)
     _picker(root, patch)

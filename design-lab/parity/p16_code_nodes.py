@@ -10,6 +10,9 @@ engine/ext/p16_code (the design_asset tool) and tab/ext/p16_code
 This file only wires them into the assembled engine. Every anchor keeps its
 original text so later lanes still match it.
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import parity_lib
 
 MARK = "require(\"./code_node\").refresh(d)"
@@ -65,13 +68,13 @@ AGENT = [
     ),
 ]
 
-PEN = [
+DESIGN_FILE = [
     (
         "function Exp:node(vn: any, ptype: string?): any\n\tif type(vn) ~= \"table\" then\n\t\treturn nil\n\tend\n",
         "function Exp:node(vn: any, ptype: string?): any\n\tif type(vn) ~= \"table\" then\n\t\treturn nil\n\tend\n"
         "\tif type(vn.code) == \"table\" then\n"
-        "\t\t-- (lane 16) a script node goes back as Pen's `script`, without its drawn layers\n"
-        "\t\treturn require(\"./code_node\").to_pen(vn, self:pen_id(vn.id), vn[M.STASH])\n"
+        "\t\t-- (lane 16) a script node goes back as the format's `script`, without its drawn layers\n"
+        "\t\treturn require(\"./code_node\").to_design_file(vn, self:design_file_id(vn.id), vn[M.STASH])\n"
         "\tend\n",
     ),
     (
@@ -80,7 +83,7 @@ PEN = [
         "\t\t-- (lane 16) a live script node, held: an imported program never runs\n"
         "\t\t-- until a person runs it; until then the preview or card below shows\n"
         "\t\tdo\n"
-        "\t\t\tlocal okc, code = pcall(function() return require(\"./code_node\").pen_code(n, out) end)\n"
+        "\t\t\tlocal okc, code = pcall(function() return require(\"./code_node\").design_file_code(n, out) end)\n"
         "\t\t\tif okc then out.code = code end\n"
         "\t\tend\n"
         "\t\tlocal img = call(self.opts.script, n.scriptUri, copy(n))\n",
@@ -89,7 +92,7 @@ PEN = [
         "\t\tself.W.add(\"script\", \"script node kept inert (not run)\", vid)\n",
         "\t\t-- (lane 16) the card's look is a generated child: the node keeps the file's fields\n"
         "\t\tif type(out.code) == \"table\" then\n"
-        "\t\t\trequire(\"./code_node\").pen_card(n, out, function(key, t) return self:made(p, key, t) end)\n"
+        "\t\t\trequire(\"./code_node\").design_file_card(n, out, function(key, t) return self:made(p, key, t) end)\n"
         "\t\tend\n"
         "\t\tself.W.add(\"script\", \"script node kept inert (not run)\", vid)\n",
     ),
@@ -135,11 +138,11 @@ ASSET_TOOL = (
     "version checked. action: list | read | version | write | edit. write replaces text; "
     "edit applies edits [{find, replace, all?}] where each find must match once unless all. "
     "Pass expectedVersion from read (-1: must not exist) to avoid lost updates. "
-    "pencil://scripts/<name>.js reads a bundled goodie. Script nodes using the path redraw at once."
+    f"{saved_names.ASSET_SCHEME}scripts/<name>.js reads a bundled goodie. Script nodes using the path redraw at once."
 )
 
 EXECUTE_NOTE = (
-    " Script nodes: InsertScript(parent?, {uri, source?, inputs?, x?, y?, width?, height?}), Insert of Pen script nodes, "
+    " Script nodes: InsertScript(parent?, {uri, source?, inputs?, x?, y?, width?, height?}), Insert of the file format script nodes, "
     "SetInputs(id, inputs), Rerun(id), Script(id), ConvertToLayers(id), ReadAsset(path), "
     "WriteAsset(path, text, {expectedVersion}?), EditAsset(path, edits, {expectedVersion}?), AssetVersion(path), ListAssets()."
 )
@@ -224,8 +227,8 @@ def apply(root, patch):
     parity_lib.patch_text(root, "engine/edit.luau", EDIT)
     parity_lib.patch_text(root, "engine/ops.luau", OPS)
     parity_lib.patch_text(root, "engine/agent.luau", AGENT)
-    parity_lib.patch_text(root, "engine/pen.luau", PEN)
-    parity_lib.patch_text(root, "engine/pen_project.luau", PROJECT)
+    parity_lib.patch_text(root, "engine/design_file.luau", DESIGN_FILE)
+    parity_lib.patch_text(root, "engine/design_project.luau", PROJECT)
     parity_lib.patch_text(root, "engine/library.luau", LIBRARY)
     parity_lib.patch_text(root, "service.luau", SERVICE)
     parity_lib.add_tool(root, "design_asset", ASSET_TOOL, {

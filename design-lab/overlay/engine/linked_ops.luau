@@ -1,5 +1,5 @@
 --!nonstrict
--- Edit ops for linked libraries and token management (Pen parity 093-099),
+-- Edit ops for linked libraries and token management (parity 093-099),
 -- registered into engine/ops' RUN by parity/p14_libraries.py. Each runs on a
 -- draft, so a call's ops commit as one undo step (Designs.commit compares
 -- the whole doc, `libraries` and `tokens` included).

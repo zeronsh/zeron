@@ -38,7 +38,7 @@ function solid(w, h, rgba, fn) {
   return encodeTruecolor(px, w, h).toString('base64');
 }
 
-test('prepare keeps line numbers and adapts Pen\'s dialect', () => {
+test('prepare keeps line numbers and adapts the file format\'s dialect', () => {
   const src = '#version 100\n#extension GL_OES_standard_derivatives : enable\nuniform sampler2D u_t;\nvoid main() {\n  vec2 s = vec2(textureSize(u_t, 0));\n  gl_FragColor = vec4(gl_FragCoord.xy / s, 0., 1.);\n}';
   const p = prepare(src);
   assert.match(p.code, /^#extension GL_OES_standard_derivatives : enable\n/);
@@ -103,7 +103,7 @@ test('renders in an isolated page: uniforms, diagnostics, textures, masks and li
     assert.equal(failed.diagnostics[0].line, 3);
     assert.match(failed.diagnostics[0].message, /nope/);
 
-    // pencil:object / background / content inputs, upright like Pen.
+    // @object / background / content inputs, upright like the reference editor.
     const top = solid(16, 16, null, (x, y) => (y < 8 ? [255, 0, 0, 255] : [0, 0, 255, 255]));
     const sample = '/** @resolution */ uniform vec2 u_r;\nuniform sampler2D u_img;\nvoid main(){ gl_FragColor = texture2D(u_img, gl_FragCoord.xy / u_r); }';
     r = await custom.frame(job({ key: 'aaaa0003', source: sample, uniforms: '{"u_img":"@object"}', auto: { resolution: ['u_r'] },
@@ -287,14 +287,14 @@ test('browser arguments reach Chromium verbatim and never become jail options', 
     fs.writeFileSync(fake, '#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n', { mode: 0o700 });
     const script = path.join(dir, 'jail');
     fs.writeFileSync(script, jailScript("/opt/odd dir/chro'mium", '/x/icd.json', fake), { mode: 0o700 });
-    const hostile = ['--user-data-dir=/tmp/x y', '--user-data-dir=/home/user', "a'b", '$(touch ' + path.join(dir, 'pwned') + ')', '--bind', '/', '/', '`id`'];
+    const hostile = ['--user-data-dir=/tmp/x y', '--user-data-dir=/home/someone', "a'b", '$(touch ' + path.join(dir, 'pwned') + ')', '--bind', '/', '/', '`id`'];
     const out = execFileSync(script, hostile, { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } }).split('\n').slice(0, -1);
     const at = out.indexOf("/opt/odd dir/chro'mium");
     assert.ok(at > 0, 'the binary, quoted');
     assert.deepEqual(out.slice(at + 1), hostile, 'the arguments, verbatim, after the binary');
     const opts = out.slice(0, at);
     assert.ok(!opts.includes('--bind') && !opts.includes('--bind-try'), 'no writable bind among the jail options');
-    assert.ok(!opts.some((a) => a.includes('/tmp/x y') || a === '/home/user'), 'no profile path reaches bwrap');
+    assert.ok(!opts.some((a) => a.includes('/tmp/x y') || a === '/home/someone'), 'no profile path reaches bwrap');
     assert.equal(fs.existsSync(path.join(dir, 'pwned')), false, 'nothing is evaluated');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -1,20 +1,20 @@
 --!nonstrict
 -- Components (lane 13): which nodes can be Components, variant sets with
--- Pen's wildcard rule, their diagnostics (duplicates, unreachable members,
+-- the format's wildcard rule, their diagnostics (duplicates, unreachable members,
 -- combinations no member covers) and the edit ops the variant editor sends.
 -- Pure: works on decoded doc tables and never changes them.
 --
 -- A member's `variant = { set, props }`. An axis a member leaves out matches
--- any value (Pen's `reusable` axes inside a `variants` node). A set's axes
+-- any value (the format's `reusable` axes inside a `variants` node). A set's axes
 -- come from its container's `variantAxes` (ordered { {name, values} }, the
 -- first value the default) when it has one, then from its members in
--- document order. Lookup is Pen's: the first member matching every axis.
+-- document order. Lookup is the format's: the first member matching every axis.
 
 local U = require("./util")
 
 local M = {}
 
--- Node types that can be a Component (any drawable layer, as in Pen).
+-- Node types that can be a Component (any drawable layer, as in the file format).
 M.TYPES = { frame = true, rectangle = true, ellipse = true, polygon = true, path = true, text = true, icon = true, line = true }
 
 function M.is_component(n: any): boolean
@@ -153,7 +153,7 @@ local function matches(p: any, combo: any): boolean
 end
 M.matches = matches
 
--- Pen's lookup: the first member matching `combo` on every axis it names
+-- the format's lookup: the first member matching `combo` on every axis it names
 -- (wildcards match), or nil.
 function M.first(s: any, combo: any): string?
 	for _, id in s.members do
@@ -678,7 +678,7 @@ function M.free_name(vs: any, want: string): string
 	return `{want} {i}`
 end
 
--- Combine top-level nodes into a new set inside a container frame (Pen's
+-- Combine top-level nodes into a new set inside a container frame (the format's
 -- variants node): `nodes` = { node } as found (top-level, any Component
 -- type). Returns { ops, set, container = template } where the first op
 -- inserts the container; the caller then reparents with `reparent`.

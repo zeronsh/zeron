@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- tab/vector_path.luau (lane 07): parsing, writing, segment and point
 -- operations, shape conversion and the viewBox refit. Run from the repo root:
 --   luau design-lab/tests/vector_path_test.luau -a "$(cat design-lab/overlay/tab/vector_path.luau)"
@@ -271,8 +272,8 @@ do
 	check("fixed keeps", fx.viewBox[3] == 24 and fx.width == 48 and fx.dx == 0)
 	check("is_auto tight", V.is_auto({ geometry = "M0 0 L10 10", viewBox = { 0, 0, 10, 10 } }))
 	check("is_auto fixed", not V.is_auto({ geometry = "M0 0 L10 10", viewBox = { 0, 0, 24, 24 } }))
-	check("is_auto marked fixed", not V.is_auto({ geometry = "M0 0 L10 10", viewBox = { 0, 0, 10, 10 }, pen = { vbFixed = true } }))
-	check("is_auto kept from Pen", V.is_auto({ geometry = "M0 0 L10 10", viewBox = { 1, 1, 5, 5 }, pen = { keep = { viewBox = { w = { 1, 1, 5, 5 }, p = {} } } } }))
+	check("is_auto marked fixed", not V.is_auto({ geometry = "M0 0 L10 10", viewBox = { 0, 0, 10, 10 }, [SavedNames.KEY] = { vbFixed = true } }))
+	check("is_auto kept from the file format", V.is_auto({ geometry = "M0 0 L10 10", viewBox = { 1, 1, 5, 5 }, [SavedNames.KEY] = { keep = { viewBox = { w = { 1, 1, 5, 5 }, p = {} } } } }))
 	check("is_auto none", V.is_auto({ geometry = "M0 0 L10 10" }))
 	local vw = V.view_of(nil, 30, 20)
 	check("no viewBox draws at own coordinates", vw[1] == 0 and vw[3] == 30 and vw[4] == 20)

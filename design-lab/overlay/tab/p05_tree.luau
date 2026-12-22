@@ -1,5 +1,5 @@
 --!strict
--- Lane 05 (031): the Layers tree's rules, as Pen's layer list. Pure (no ui):
+-- Lane 05 (031): the Layers tree's rules, as the format's layer list. Pure (no ui):
 -- tab/layers.luau hands its rows (as shown, top to bottom) and the tree's
 -- nodes ({ id, p, t, hidden, lock }).
 --

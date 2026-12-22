@@ -1,5 +1,5 @@
 """Lane 11: the HTML export's mesh layers (engine/mesh_html.luau) against
-Pen's raster at the export's device pixels. tests/p11_html_test.luau -a dump
+the format's raster at the export's device pixels. tests/p11_html_test.luau -a dump
 prints a layer's PNG, the old 128 px export and the reference; here the PNGs
 are decoded with zlib (the deflate encoder must be valid), stretched over
 the box the way a browser does (bilinear, pixel centres) and compared.

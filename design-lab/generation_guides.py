@@ -11,6 +11,7 @@ Every file it writes goes through replace_text: unchanged content is not
 written at all, and changed content replaces the name with a new file, so an
 assembly whose files are hard links to another tree never alters that tree.
 """
+import saved_names
 import hashlib
 import json
 import os
@@ -20,15 +21,15 @@ import re
 import tempfile
 
 SPLIT = 228000  # pack.py's per-module character limit
-PEN = "out/skills/pen-dev/"
-NOTE = "Zeron Design Lab: a pen.dev reference"
+DESIGN_FILE = (saved_names.GUIDE_DIR + "/")
+NOTE = "Zeron Design Lab: an offline reference"
 LINK_NOTE = "Links name Design Lab guides: open one with design_guide"
 
 PREAMBLE = (
     f"> {NOTE} for visual direction. Build with design_execute Luau as the core design_guide describes, "
     "translating JavaScript examples to it. Where a step names a tool Design Lab lacks, such as get_style, "
     "import_website or browser nodes, use the nearest Design Lab equivalent or skip it. A shader path like "
-    'pencil://shaders/NAME.glsl is the design_library shader used as Material("shader/NAME"). '
+    f'{saved_names.ASSET_SCHEME}shaders/NAME.glsl is the design_library shader used as Material("shader/NAME"). '
     f"{LINK_NOTE} (topic = the link target without guide/) or design_library action=\"read\".\n\n"
 )
 LINKS_ONLY = f"> {LINK_NOTE} (topic = the link target without guide/) or design_library action=\"read\".\n\n"
@@ -116,32 +117,32 @@ Use stock photos or a background-removal tool only when this chat has one and th
 
 # (key, old, new). A replacement whose new text is present is already applied.
 REPLACEMENTS = [
-    ("guide/pen-dev",
+    ("guide/lab",
      "| `generate` | Using the `Generate` function: AI images (stock photos only as their fallback), SVG artwork, and transforming an image already in the document. Read before showing any object, place, person, scene or illustration, since those are generated and not built from shapes. |",
      "| `generate` | Using the `Generate` function: art-directed images, SVG artwork, cutouts and how requests resolve in Design Lab. Read before showing any object, place, person, scene or illustration, since those are generated and not built from shapes. |"),
-    ("guide/pen-dev",
+    ("guide/lab",
      "Generate standalone artwork with `Generate(\"ai\", …)`, including drawn or painted subjects. When the subject sits on the page background, use the cutout workflow in",
      "Generate standalone artwork with `Generate(id, prompt, \"image\")`, including drawn or painted subjects. When the subject sits on the page background, use the cutout steps in"),
-    ("guide/pen-dev",
+    ("guide/lab",
      "`get_style` provides visual style archetypes with configurable fonts, colors, and imagery. For a new design, load one before building.",
      "design_library holds visual style archetypes (kind style) with fonts, colors and imagery, and looks rendered from them (kind look). For a new design, read one before building."),
-    ("guide/pen-dev",
+    ("guide/lab",
      "`get_style()` lists every style with a one-line description, and `start_task` returns the same list when it gets a `direction` or `style` is true. Load one with `get_style({ name: \"...\" })`; if it requires params, the tool returns the options: call it again with all of them filled in.",
      "List them with design_library kind=\"style\" or a query, read one with action=\"read\", and preview a look with action=\"preview\"."),
-    ("guide/out-skills-pen-dev-new-design",
+    ("guide/lab-new-design",
      "Start the subject with `Generate(\"ai\", …)` as soon as its frame exists and build the layout while it resolves. For a running-shoe feature, generate the shoe in the intended style, remove its background once the image arrives, then mark",
      "Start the subject with `Generate(id, prompt, \"image\")` as soon as its frame exists and build the layout while it resolves. For a running-shoe feature, generate the shoe in the intended style as a transparent cutout, then mark"),
-    ("guide/out-skills-pen-dev-new-design",
+    ("guide/lab-new-design",
      "Load a style with `get_style` before building.",
      "Load a style from design_library (kind style) before building."),
-    ("guide/out-skills-pen-dev-execute",
+    ("guide/lab-execute",
      'function Generate(type: "ai" | "svg", nodeId: string, prompt: string): void; // generate an image fill or an SVG drawing - see generate.md\n'
      'function Generate(type: "stock", nodeId: string, query: string): void;\n'
      'function Generate(type: "vectorize-image", nodeId: string, imageUrl: string): void;\n'
      'function Generate(type: "remove-background", imageUrl: string): string; // returns the new asset url\n'
      'function Generate(type: "replace-background", imageUrl: string, prompt: string): string;\n',
      'function Generate(nodeId: string, prompt: string, kind: "image" | "svg"): void; // Design Lab: an image fill or SVG artwork - see generate.md\n'),
-    ("guide/out-skills-pen-dev-execute",
+    ("guide/lab-execute",
      re.compile(r"### Generate\n\n- Brings imagery.*?- Read \[generate\.md\]\(\./generate\.md\) before calling it\.\n", re.S),
      "### Generate\n\n"
      "- `Generate(nodeId, prompt, \"image\")` requests an art-directed image fill and `Generate(nodeId, prompt, \"svg\")` requests editable vector artwork inside a frame. Insert the target first. `design_state` reports what is available under `generation`.\n"
@@ -149,21 +150,21 @@ REPLACEMENTS = [
      "- Requests come back in `generationRequests`. A local image request queues by itself: keep designing and check it occasionally with `design_generate({ticket})`. A `needs_agent` request is yours: `design_svg` for SVG, `design_media` for an image from a chat tool the user authorized.\n"
      "- Default to `\"image\"` for standalone artwork, including illustrations. For a cutout, prompt for the subject on a transparent background. Use `\"svg\"` for artwork that needs editable paths. Use native shapes and paths for annotations, diagrams, charts and controls.\n"
      "- Read [generate.md](./generate.md) before calling it.\n"),
-    ("guide/out-skills-pen-dev-execute",
+    ("guide/lab-execute",
      "A picture of something comes from `Generate(\"svg\")`",
      "A picture of something comes from `Generate(id, prompt, \"svg\")`"),
-    ("guide/out-skills-pen-dev-whiteboard",
+    ("guide/lab-whiteboard",
      "Use `Generate` with `\"stock\"` for real places and things and `\"ai\"` for a scene in the palette (see [generate.md](./generate.md)), and `screenshot-to-canvas` for what is on a source page.",
      "Use verified photos of real places and things (attach files with design_media) and `Generate(id, prompt, \"image\")` for a scene in the palette (see [generate.md](./generate.md))."),
-    ("guide/out-skills-pen-dev-travel-plan",
+    ("guide/lab-travel-plan",
      "give every stop, stay, and activity a `\"stock\"` photo.",
      "give every stop, stay, and activity a photo: a verified one attached with design_media, or a generated scene."),
-    ("guide/out-skills-pen-dev-guide-composition",
+    ("guide/lab-guide-composition",
      "3. Put a copy of the photo layer above the text, with the same bounds, and turn it into the cutout as in the `\"remove-background\"` steps of [generate.md](../generate.md). Spreading the source fill into the update keeps the image mode and crop aligned with the back layer.",
      "3. Put the subject above the text as a transparent cutout with the same bounds, image mode and crop as the back layer (see the cutout steps in [generate.md](../generate.md))."),
 ]
 
-PEN_CALL = re.compile(r'Generate\(\s*"(ai|svg)"\s*,\s*([A-Za-z_][\w.]*)\s*,\s*("(?:[^"\\\n]|\\.)*"|[A-Za-z_]\w*)\s*\)')
+DESIGN_FILE_CALL = re.compile(r'Generate\(\s*"(ai|svg)"\s*,\s*([A-Za-z_][\w.]*)\s*,\s*("(?:[^"\\\n]|\\.)*"|[A-Za-z_]\w*)\s*\)')
 LINK = re.compile(r"\]\((?!https?:|mailto:|#)([^)\s]+?\.md)(#[^)\s]*)?\)")
 # Calls or tools a Design Lab guide must not ask for.
 INCOMPATIBLE = re.compile(
@@ -178,7 +179,7 @@ def slug(s):
 
 def guide_id(path):
     """The catalog id pack.py gives a guide file at this asset-relative path."""
-    p = posixpath.normpath(path)
+    p = saved_names.catalog_path(posixpath.normpath(path))
     if posixpath.basename(p) == "SKILL.md":
         return "guide/" + posixpath.basename(posixpath.dirname(p))
     return "guide/" + slug(posixpath.splitext(p)[0])
@@ -195,12 +196,12 @@ def _replace(text, old, new):
 def adapt(key, text, path=None):
     """Return a guide's text adapted for Design Lab. key is the catalog id
     (guide/...), path the asset-relative source path when known."""
-    if key == "guide/out-skills-pen-dev-generate":
+    if key == "guide/lab-generate":
         text = GENERATE_MD
     for k, old, new in REPLACEMENTS:
         if k == key:
             text = _replace(text, old, new)
-    text = PEN_CALL.sub(lambda m: f'Generate({m[2]}, {m[3]}, "{"image" if m[1] == "ai" else "svg"}")', text)
+    text = DESIGN_FILE_CALL.sub(lambda m: f'Generate({m[2]}, {m[3]}, "{"image" if m[1] == "ai" else "svg"}")', text)
     linked = False
     if path:
         def link(m):
@@ -208,9 +209,9 @@ def adapt(key, text, path=None):
             linked = True
             return "](" + guide_id(posixpath.join(posixpath.dirname(path), m[1])) + ")"
         text = LINK.sub(link, text)
-    pen = (path or "").startswith(PEN) or key == "guide/pen-dev" or key.startswith("guide/out-skills-pen-dev-")
-    if NOTE not in text and (pen or (linked and LINK_NOTE not in text)):
-        note = PREAMBLE if pen else LINKS_ONLY
+    doc_file = (path or "").startswith(DESIGN_FILE) or key == "guide/lab" or key.startswith("guide/lab-")
+    if NOTE not in text and (doc_file or (linked and LINK_NOTE not in text)):
+        note = PREAMBLE if doc_file else LINKS_ONLY
         head = re.match(r"---\n.*?\n---\n+", text, re.S)
         at = head.end() if head else 0
         text = text[:at] + note + text[at:]

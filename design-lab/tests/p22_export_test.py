@@ -33,12 +33,12 @@ import zlib
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
 REPO_ROOT = LAB.parent
-BASE = Path(os.environ.get("DESIGN_LAB_PLUGIN", Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"))
+BASE = Path(os.environ.get("DESIGN_LAB_PLUGIN", (Path(__file__).resolve().parents[1] / "build/design-lab")))
 SWARM = Path.home() / "Documents/dev/tmp"
 # lane 11's mesh modules (read only), for the mesh gradient checks
-LANE12 = Path(os.environ.get("P22_LANE12", Path.home() / "Documents/dev/tmp/design-parity-4b15-MNYM/12/design-lab/overlay"))
+LANE12 = Path(os.environ.get("P22_LANE12", Path.home() / "Documents/dev/tmp/design-parity/12/design-lab/overlay"))
 QUAD = [(220, 30, 30), (30, 170, 60), (30, 60, 220), (240, 200, 20)]
-LANE11 = Path(os.environ.get("P22_LANE11", Path.home() / "Documents/dev/tmp/design-parity-4b15-MNYM/11/design-lab/overlay"))
+LANE11 = Path(os.environ.get("P22_LANE11", Path.home() / "Documents/dev/tmp/design-parity/11/design-lab/overlay"))
 MESH = None
 sys.path.insert(0, str(LAB / "parity"))
 import p22_export  # noqa: E402
@@ -739,7 +739,7 @@ class FontDeterminism(unittest.TestCase):
 
 
 class RestrictedFonts(unittest.TestCase):
-    """Document fonts from a .pen: lane 09's bundle gate, this lane's own fsType check, named fallbacks."""
+    """Document fonts from a design file: lane 09's bundle gate, this lane's own fsType check, named fallbacks."""
 
     def w(self):
         return dict(l.split("=", 1) for l in OUT["rf"].splitlines())
@@ -959,7 +959,7 @@ class Effects(unittest.TestCase):
 
 @unittest.skipIf(not (LANE11 / "tab/mesh_paint.luau").is_file(), "lane 11 mesh modules not found")
 class Mesh(unittest.TestCase):
-    """Lane 11 k = "mesh" paints: a real mesh in PDF (Type 7), Pen's raster in SVG, no stand-in."""
+    """Lane 11 k = "mesh" paints: a real mesh in PDF (Type 7), the format's raster in SVG, no stand-in."""
 
     def test_layer_is_turned(self):
         self.assertNotEqual(MESH["mesh_xf"], "none")
@@ -1058,7 +1058,7 @@ class Mesh(unittest.TestCase):
         """Lane 11's real mesh_draw: an export capture inside Motion.board is the same cold or warm."""
         w = dict(l.split("=", 1) for l in MESH["mesh_cold_warm"].splitlines())
         fills = int(w["cold"].split(" ")[0])
-        self.assertGreater(fills, 1000)   # Pen's grid of triangles, at the picture's size
+        self.assertGreater(fills, 1000)   # the format's grid of triangles, at the picture's size
         self.assertEqual(w["cold"], f"{fills} fills 0 images bitmaps=0 kept=0")
         # the board makes and then places a bitmap
         self.assertTrue(w["board_warm"].startswith("0 fills 1 images"), w["board_warm"])

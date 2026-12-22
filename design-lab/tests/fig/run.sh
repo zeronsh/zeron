@@ -12,7 +12,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 lab="$(cd "$here/../.." && pwd)"
-src="${1:-$HOME/Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab}"
+src="${1:-$(cd "$(dirname "$0")/../.." && pwd)/build/design-lab}"
 pages="${2:-}"
 devtmp="${DEVTMP:-$HOME/Documents/dev/tmp}"
 work="$(mktemp -d -p "$devtmp" fig-tests-XXXX)"
@@ -54,10 +54,10 @@ t luau convert_test.luau -a "$(rel "$plug/engine")" "$(rel "$plug/engine")" "$(r
 # real files saved by Figma (SOURCES.md), when FIG_REAL_DIR holds them
 if [ -n "${FIG_REAL_DIR:-}" ]; then
 	python3 -B "$here/real_fixtures.py" "$FIG_REAL_DIR" "$work/real"
-	# lane 26's Pen loss report, from the assembly or lane 26's branch, when there is one
-	if [ ! -f "$plug/engine/pen_fidelity.luau" ]; then
-		git -C "$lab" show "${PEN26_REF:-lab-4b15/26}:design-lab/overlay/engine/pen_fidelity.luau" \
-			>"$work/real/pen_fidelity.luau" 2>/dev/null || rm -f "$work/real/pen_fidelity.luau"
+	# lane 26's the file format loss report, from the assembly or lane 26's branch, when there is one
+	if [ ! -f "$plug/engine/design_file_fidelity.luau" ]; then
+		git -C "$lab" show "${FILE_CHECK_REF:-lab-4b15/26}:design-lab/overlay/engine/design_file_fidelity.luau" \
+			>"$work/real/design_file_fidelity.luau" 2>/dev/null || rm -f "$work/real/design_file_fidelity.luau"
 	fi
 	t luau real_test.luau -a "$(rel "$plug/engine")" "$(rel "$plug/engine")" "$(rel "$work/real")"
 else

@@ -1,5 +1,5 @@
 --!strict
--- Arithmetic for the editor's number fields (lane 06, audit 036), as pen's
+-- Arithmetic for the editor's number fields (lane 06, audit 036), as the format's
 -- and Figma's fields take it: "120+8", "(1440 - 2*24) / 3", "50%" on a
 -- percent field, "2^3", "min(320, 50*8)". A field can also start with an
 -- operator to change what it shows: "*2" doubles, "/2" halves, "+8" adds,

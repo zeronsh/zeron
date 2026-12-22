@@ -1,11 +1,11 @@
 --!nonstrict
--- Real scene roots for the bench: each local Pen document converted to a
--- Vu design (engine/pen), resolved, laid out (a stand-in shaper, as the pen
+-- Real scene roots for the bench: each local design file converted to a
+-- Vu design (engine/design_file), resolved, laid out (a stand-in shaper, as the file
 -- tests use) and turned into the items the tab draws (engine/scene), with
 -- the bundled local icons.
 local J = require("./json")
 local E = {
-	Pen = require("../engine/pen"),
+	DesignFile = require("../engine/design_file"),
 	Resolve = require("../engine/resolve"),
 	Layout = require("../engine/layout"),
 	Scene = require("../engine/scene"),
@@ -32,7 +32,7 @@ local M = {}
 function M.build(fixtures: any, names: { string }): { { name: string, roots: { any }, items: number } }
 	local out = {}
 	for _, name in names do
-		local doc = E.Pen.fromPen(J.decode(fixtures[name]), { shader = function(n)
+		local doc = E.DesignFile.fromDesignFile(J.decode(fixtures[name]), { shader = function(n)
 			return "still:" .. n
 		end })
 		local r = E.Resolve.new(doc, {})

@@ -1,13 +1,14 @@
 --!strict
+local SavedNames = require("./saved_names")
 -- Files (lane 03): pure rules shared by the window and the service. No I/O,
 -- no `zeron`: error diagnosis, recent lists, dependency plans and a node-id
--- comparison of two Pen documents.
+-- comparison of two design files.
 local M = {}
 
 M.RECENT_MAX = 30
 M.FOLDERS_MAX = 10
 M.SNAPSHOTS_MAX = 4
--- Lane 26's dependency manifest: a ZIP entry, never a loose companion beside a .pen.
+-- Lane 26's dependency manifest: a ZIP entry, never a loose companion beside a design file.
 M.ZIP_MANIFEST = "zeron-dependencies.json"
 M.SNAPSHOT_BYTES = 16 * 1024 * 1024
 
@@ -98,12 +99,12 @@ function M.dirname(path: string): string?
 end
 
 -- A file name for a design: no folder separators or control characters,
--- trimmed, at most 120 bytes before the extension, ending in `.pen`.
-function M.pen_name(name: string?): string
+-- trimmed, at most 120 bytes before the extension, ending in `design file`.
+function M.design_file_name(name: string?): string
 	local n = string.gsub(tostring(name or ""), "[/\\:%*%?\"<>|%c]", "-")
 	n = string.gsub(n, "^%s+", "")
 	n = string.gsub(n, "[%s%.]+$", "")
-	n = string.gsub(n, "%.pen$", "")
+	n = string.gsub(n, "%design file$", "")
 	if n == "" then
 		n = "Untitled design"
 	end
@@ -114,15 +115,15 @@ function M.pen_name(name: string?): string
 			n = string.sub(n, 1, -2)
 		end
 	end
-	return n .. ".pen"
+	return n .. SavedNames.EXT
 end
 
-function M.is_pen(name: string?): boolean
+function M.is_design_file(name: string?): boolean
 	local n = string.lower(tostring(name or ""))
-	return string.sub(n, -4) == ".pen" or string.sub(n, -9) == ".pen.json"
+	return string.sub(n, -4) == SavedNames.EXT or string.sub(n, -9) == (SavedNames.EXT .. ".json")
 end
 
--- A companion beside a .pen: one of the folders Pen resolves, one plain name.
+-- A companion beside a design file: one of the folders the file format resolves, one plain name.
 local FOLDERS = { images = true, shaders = true, scripts = true, fonts = true }
 function M.companion_ok(rel: any): boolean
 	if type(rel) ~= "string" or #rel > 255 then
@@ -142,7 +143,7 @@ end
 -- ── what kind of file a drop or a recent entry is ───────────────────────
 
 local KINDS = {
-	pen = "design", ["pen.json"] = "design", zdesign = "design", zreview = "design",
+	[SavedNames.KEY] = "design", [(SavedNames.EXT_WORD .. ".json")] = "design", zdesign = "design", zreview = "design",
 	svg = "design", html = "design", htm = "design", zip = "design",
 	png = "image", jpg = "image", jpeg = "image", webp = "image", gif = "image",
 	ttf = "font", otf = "font", woff = "font", woff2 = "font",
@@ -150,7 +151,7 @@ local KINDS = {
 }
 function M.kind_of(name: string?): string?
 	local n = string.lower(tostring(name or ""))
-	if string.sub(n, -9) == ".pen.json" then
+	if string.sub(n, -9) == (SavedNames.EXT .. ".json") then
 		return "design"
 	end
 	if string.sub(n, -14) == ".zcapture.json" then
@@ -271,7 +272,7 @@ function M.deps_plan(assets: { any }?, missing: { string }?, existing: { [string
 	return plan
 end
 
--- ── comparing two Pen documents ─────────────────────────────────────────
+-- ── comparing two design files ─────────────────────────────────────────
 
 local function index(doc: any): ({ [string]: string }, { [string]: string }, { string }, { [string]: string })
 	local nodes, names, tops, pages = {}, {}, {}, {}

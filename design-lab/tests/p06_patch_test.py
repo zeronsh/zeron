@@ -2,7 +2,7 @@
 through the parity loader, every patched Luau file compiles, the lane's own
 modules type-check clean, the patched engine accepts a note node without
 warnings and runs an eyedropper edit and a metadata removal as single undo
-steps, the whole Pen suite (with test_p06_notes) passes against the copy,
+steps, the whole the file format suite (with test_p06_notes) passes against the copy,
 and the Luau unit tests pass.
 
     python3 -B design-lab/tests/p06_patch_test.py [--src ASSEMBLED_PLUGIN]
@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent.parent
-BASE = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+BASE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 
 ENGINE = r'''
@@ -117,7 +117,7 @@ def main():
                 print(detail[-4000:])
 
     try:
-        # (tests/pen resolves ../../build/design-lab: the copy lives there)
+        # (tests/file_format resolves ../../build/design-lab: the copy lives there)
         out = tmp / "build"
         out.mkdir()
         code, log = run([sys.executable, "-B", str(HERE / "parity/loader.py"), "--src", str(a.src),
@@ -139,8 +139,8 @@ def main():
         check(text("tab/props.luau").count("p06_calc\").number(t)") == 2 and "p06_calc\").number(text)" in text("tab/proto_panel.luau"),
               "props and proto panel fields use the arithmetic")
         check("ALWAYS.note = true" in text("engine/edit.luau"), "edit: note and metadata known")
-        pen = text("engine/pen.luau")
-        check("function Exp:note_out" in pen and "out.note = true" in pen and "(lane 06) metadata removed" in pen, "pen: notes and metadata")
+        doc_file = text("engine/design_file.luau")
+        check("function Exp:note_out" in doc_file and "out.note = true" in doc_file and "(lane 06) metadata removed" in doc_file, "file: notes and metadata")
         check("p06_designs\").decorate(" in text("service.luau") and "p06_designs\").mark(" in text("engine/library.luau"), "service and library")
         check("item.note = n.note == true" in text("service.luau"), "service: tree rows say which layers are notes")
         check('if key == "Escape" and #s == 0 and require("./p06_controls").focus(props.source):peek() then\n\t\t\treturn nil' in canvas
@@ -194,20 +194,20 @@ def main():
         check(code == 0 and "p06 engine checks passed" in log, "engine: note insert, eyedropper, metadata removal, duplicate", log)
         eng.unlink()
 
-        # the Pen suite (test_p06_notes and the metadata fixture included) on
+        # the file format suite (test_p06_notes and the metadata fixture included) on
         # a copy with the lanes its shared tests expect: 01, 06, 11 (mesh
         # gradients) and 13 (components)
-        pen_root = tmp / "pen"
-        (pen_root / "build").mkdir(parents=True)
+        design_file_root = tmp / "file_format"
+        (design_file_root / "build").mkdir(parents=True)
         code, plog = run([sys.executable, "-B", str(HERE / "parity/loader.py"), "--src", str(a.src),
-                          "--out", str(pen_root / "build"), "--only", "01,06,11,13"])
-        check(code == 0, "lanes 01, 06, 11 and 13 apply for the Pen suite", plog)
-        tests = pen_root / "tests"
-        shutil.copytree(HERE / "tests/pen", tests / "pen")
+                          "--out", str(design_file_root / "build"), "--only", "01,06,11,13"])
+        check(code == 0, "lanes 01, 06, 11 and 13 apply for the file format suite", plog)
+        tests = design_file_root / "tests"
+        shutil.copytree(HERE / "tests/file_format", tests / "file_format")
         shutil.copytree(HERE / "tests/fixtures", tests / "fixtures")
-        env = dict(os.environ, PEN_TEST_TMP=str(tmp / "pen-fixtures"))
-        code, log = run(["bash", str(tests / "pen/run.sh")], env=env)
-        check(code == 0 and "test_p06_notes:" in log and "test_p06_metadata:" in log, "Pen suite passes on the patched copy (notes, metadata fixture)", log)
+        env = dict(os.environ, FORMAT_TEST_TMP=str(tmp / "format-fixtures"))
+        code, log = run(["bash", str(tests / "file_format/run.sh")], env=env)
+        check(code == 0 and "test_p06_notes:" in log and "test_p06_metadata:" in log, "the file format suite passes on the patched copy (notes, metadata fixture)", log)
         for line in log.splitlines():
             if ": " in line and ("passed" in line or "failed" in line):
                 print("     " + line)
@@ -219,7 +219,7 @@ def main():
             print("     " + log.strip().splitlines()[-1] if log.strip() else "")
         srcs = [(HERE / f).read_text() for f in ("overlay/tab/ext/p06_editor_controls.luau",
                                                  "overlay/tab/p06_controls.luau", "overlay/tab/p06_calc.luau",
-                                                 "tests/fixtures/p06_metadata.luau", "tests/pen/json.luau",
+                                                 "tests/fixtures/p06_metadata.luau", "tests/file_format/json.luau",
                                                  "overlay/tab/p06_learn.luau")]
         code, log = run(["luau", str(HERE / "tests/p06_ext_test.luau"), "-a", *srcs])
         check(code == 0, "tests/p06_ext_test.luau", log)

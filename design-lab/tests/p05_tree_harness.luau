@@ -132,7 +132,7 @@ local function last()
 	return e and e.ops, e and e.label
 end
 
--- rows in Pen's order: a free parent's children topmost first
+-- rows in the format's order: a free parent's children topmost first
 do
 	local ids = {}
 	for _, r in rows() do

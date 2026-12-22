@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 03 Files: engine/file_rules.luau and engine/file_link.luau against the
 -- real Designs, Files and Images modules over review_support's in-memory db.
 -- Run through tests/p03_files_test.py, which assembles a private copy and
@@ -23,20 +24,20 @@ local test, eq, ok = S.test, S.eq, S.ok
 
 test("diagnose names each failure and what to do", function()
 	local cases = {
-		{ "/x/a.pen: No space left on device (os error 28)", "diskfull" },
-		{ "/x/a.pen: Permission denied (os error 13)", "permission" },
-		{ "/x/a.pen: Read-only file system (os error 30)", "readonly" },
-		{ "/x/a.pen: read-only file", "readonly" },
-		{ "/x/a.pen: No such file or directory (os error 2)", "missing" },
-		{ "/x/a.pen: Text file busy (os error 26)", "locked" },
-		{ "/x/a.pen: Resource busy (os error 16)", "locked" },
-		{ "/x/a.pen: changed on disk", "changed" },
-		{ "/x/a.pen: Disk quota exceeded (os error 122)", "diskfull" },
-		{ "/x/a.pen: File name too long (os error 36)", "name" },
-		{ "/x/a.pen: Is a directory (os error 21)", "folder" },
+		{ ("/x/a" .. SavedNames.EXT .. ": No space left on device (os error 28)"), "diskfull" },
+		{ ("/x/a" .. SavedNames.EXT .. ": Permission denied (os error 13)"), "permission" },
+		{ ("/x/a" .. SavedNames.EXT .. ": Read-only file system (os error 30)"), "readonly" },
+		{ ("/x/a" .. SavedNames.EXT .. ": read-only file"), "readonly" },
+		{ ("/x/a" .. SavedNames.EXT .. ": No such file or directory (os error 2)"), "missing" },
+		{ ("/x/a" .. SavedNames.EXT .. ": Text file busy (os error 26)"), "locked" },
+		{ ("/x/a" .. SavedNames.EXT .. ": Resource busy (os error 16)"), "locked" },
+		{ ("/x/a" .. SavedNames.EXT .. ": changed on disk"), "changed" },
+		{ ("/x/a" .. SavedNames.EXT .. ": Disk quota exceeded (os error 122)"), "diskfull" },
+		{ ("/x/a" .. SavedNames.EXT .. ": File name too long (os error 36)"), "name" },
+		{ ("/x/a" .. SavedNames.EXT .. ": Is a directory (os error 21)"), "folder" },
 		{ "ui.write_file: a script reads and writes only files the user picked", "grant" },
 		{ "images/a.png: already exists", "exists" },
-		{ "/x/a.pen: is a symbolic link", "link" },
+		{ ("/x/a" .. SavedNames.EXT .. ": is a symbolic link"), "link" },
 		{ "something odd", "unknown" },
 	}
 	for _, c in cases do
@@ -47,27 +48,27 @@ test("diagnose names each failure and what to do", function()
 end)
 
 test("names, folders and companions are safe", function()
-	eq(Rules.pen_name("My/Design: v2"), "My-Design- v2.pen", "separators")
-	eq(Rules.pen_name("  "), "Untitled design.pen", "empty")
-	eq(Rules.pen_name("a.pen"), "a.pen", "no double extension")
-	eq(Rules.pen_name("dots..."), "dots.pen", "trailing dots")
-	ok(#Rules.pen_name(string.rep("é", 100)) <= 124, "long names cut on a character boundary")
-	ok(utf8.len(Rules.pen_name(string.rep("é", 100))) ~= nil, "valid UTF-8")
-	eq(Rules.basename("/home/u/a b.pen"), "a b.pen", "basename")
-	eq(Rules.dirname("/home/u/a.pen"), "/home/u", "dirname")
-	eq(Rules.dirname("/a.pen"), "/", "root")
+	eq(Rules.design_file_name("My/Design: v2"), ("My-Design- v2" .. SavedNames.EXT), "separators")
+	eq(Rules.design_file_name("  "), ("Untitled design" .. SavedNames.EXT), "empty")
+	eq(Rules.design_file_name(("a" .. SavedNames.EXT)), ("a" .. SavedNames.EXT), "no double extension")
+	eq(Rules.design_file_name("dots..."), ("dots" .. SavedNames.EXT), "trailing dots")
+	ok(#Rules.design_file_name(string.rep("é", 100)) <= 124, "long names cut on a character boundary")
+	ok(utf8.len(Rules.design_file_name(string.rep("é", 100))) ~= nil, "valid UTF-8")
+	eq(Rules.basename(("/home/u/a b" .. SavedNames.EXT)), ("a b" .. SavedNames.EXT), "basename")
+	eq(Rules.dirname(("/home/u/a" .. SavedNames.EXT)), "/home/u", "dirname")
+	eq(Rules.dirname(("/a" .. SavedNames.EXT)), "/", "root")
 	for _, good in { "images/a.png", "./shaders/x.glsl", "fonts/Inter Var.ttf", "scripts/a.js" } do
 		ok(Rules.companion_ok(good), good)
 	end
 	for _, bad in { "../a.png", "images/../a.png", "images/.hidden", "other/a.png", "images/sub/a.png", "/etc/passwd", "images/a:b", 7 } do
 		ok(not Rules.companion_ok(bad), tostring(bad))
 	end
-	eq(Rules.kind_of("x.PEN"), "design", "pen")
-	eq(Rules.kind_of("x.pen.json"), "design", "pen.json")
+	eq(Rules.kind_of("x.DESIGN_FILE"), "design", SavedNames.KEY)
+	eq(Rules.kind_of(("x" .. SavedNames.EXT .. ".json")), "design", (SavedNames.EXT_WORD .. ".json"))
 	eq(Rules.kind_of("x.woff2"), "font", "font")
 	eq(Rules.kind_of("x.webp"), "image", "image")
 	eq(Rules.kind_of("x.exe"), nil, "unknown")
-	ok(Rules.is_pen("A.Pen") and not Rules.is_pen("a.zip"), "is_pen")
+	ok(Rules.is_design_file("A.the file format") and not Rules.is_design_file("a.zip"), "is_design_file")
 end)
 
 test("export check reduces to blocking problems", function()
@@ -101,21 +102,21 @@ end)
 test("recent files and folders", function()
 	local list = {}
 	for i = 1, 35 do
-		list = Rules.recent_touch(list, { path = `/p{i % 3}/f{i}.pen`, name = `f{i}`, at = i })
+		list = Rules.recent_touch(list, { path = `/p{i % 3}/f{i}{SavedNames.EXT}`, name = `f{i}`, at = i })
 	end
 	eq(#list, Rules.RECENT_MAX, "capped")
-	eq(list[1].path, "/p2/f35.pen", "newest first")
-	list = Rules.recent_touch(list, { path = "/p1/f34.pen", name = "again", at = 99 })
+	eq(list[1].path, ("/p2/f35" .. SavedNames.EXT), "newest first")
+	list = Rules.recent_touch(list, { path = ("/p1/f34" .. SavedNames.EXT), name = "again", at = 99 })
 	eq(list[1].name, "again", "touch moves to the top")
 	local n = 0
 	for _, r in list do
-		if r.path == "/p1/f34.pen" then
+		if r.path == ("/p1/f34" .. SavedNames.EXT) then
 			n += 1
 		end
 	end
 	eq(n, 1, "no duplicates")
-	list = Rules.recent_remove(list, "/p1/f34.pen")
-	eq(list[1].path, "/p2/f35.pen", "removed")
+	list = Rules.recent_remove(list, ("/p1/f34" .. SavedNames.EXT))
+	eq(list[1].path, ("/p2/f35" .. SavedNames.EXT), "removed")
 	local folders = Rules.recent_folders(list, { "/ws" })
 	eq(folders[1], "/p2", "folders by recency")
 	eq(#folders, 4, "unique folders plus extra")
@@ -177,19 +178,19 @@ local function call(name, args)
 	return f(args or {})
 end
 
-local function pen_of(d)
+local function design_file_of(d)
 	return zeron.json.encode({ version = "2.0.2", pages = d.doc.pages, children = d.doc.children })
 end
 
 local export_check = nil -- a lane 26 check for the next exports; nil = none at all
-local extra_assets = {} -- more pen-project assets for the next exports
-local export_text = nil -- a function giving the next exports' text instead of pen_of
+local extra_assets = {} -- more project assets for the next exports
+local export_text = nil -- a function giving the next exports' text instead of design_file_of
 local Library = {
 	export = function(d, format)
 		return {
 			check = export_check,
-			text = if export_text then export_text(d) else pen_of(d), name = d.name, warnings = { "1 linked assets unavailable. Original references retained." },
-			assets = if format == "pen-project" then table.move(extra_assets, 1, #extra_assets, 3, { { name = "images/a.png", key = "k" }, { name = "../evil", text = "x" } }) else nil,
+			text = if export_text then export_text(d) else design_file_of(d), name = d.name, warnings = { "1 linked assets unavailable. Original references retained." },
+			assets = if format == (SavedNames.KEY .. "-project") then table.move(extra_assets, 1, #extra_assets, 3, { { name = "images/a.png", key = "k" }, { name = "../evil", text = "x" } }) else nil,
 		}
 	end,
 	import = function(args)
@@ -237,8 +238,8 @@ end
 test("link, edit, save, fail and recover", function()
 	local d = Designs.create("Linked", paged_doc())
 	eq(call("file_status", { did = d.did }).state, "local", "starts local")
-	local disk = pen_of(d)
-	local st = call("file_link", { did = d.did, path = "/home/u/a.pen", name = "a.pen", text = disk, size = #disk, modified = 1000 })
+	local disk = design_file_of(d)
+	local st = call("file_link", { did = d.did, path = ("/home/u/a" .. SavedNames.EXT), name = ("a" .. SavedNames.EXT), text = disk, size = #disk, modified = 1000 })
 	eq(st.state, "saved", "linked and in sync")
 	eq(st.link.folder, "/home/u", "folder shown")
 	ok(type(st.link.hash) == "string", "fingerprint kept")
@@ -252,9 +253,9 @@ test("link, edit, save, fail and recover", function()
 	ok(st.dirty, "dirty")
 
 	-- a failed write keeps a recovery copy with the pages and ids
-	local prep = call("file_prepare", { did = d.did, reason = "save", path = "/home/u/a.pen" })
+	local prep = call("file_prepare", { did = d.did, reason = "save", path = ("/home/u/a" .. SavedNames.EXT) })
 	ok(type(prep.text) == "string" and prep.snapshot, "bytes and a snapshot")
-	local fail = call("file_failed", { did = d.did, snapshot = prep.snapshot, error = "/home/u/a.pen: No space left on device (os error 28)", path = "/home/u/a.pen" })
+	local fail = call("file_failed", { did = d.did, snapshot = prep.snapshot, error = ("/home/u/a" .. SavedNames.EXT .. ": No space left on device (os error 28)"), path = ("/home/u/a" .. SavedNames.EXT) })
 	eq(fail.diagnostic.code, "diskfull", "diagnosed")
 	eq(fail.status.state, "error", "error state")
 	eq(fail.status.recovery, 1, "one open recovery copy")
@@ -273,7 +274,7 @@ test("link, edit, save, fail and recover", function()
 	eq(snapDoc.children[1].name, "Home 2", "the unsaved edit is in the copy")
 
 	-- then a good write
-	st = call("file_saved", { did = d.did, version = prep.version, path = "/home/u/a.pen", name = "a.pen", snapshot = prep.snapshot, text = prep.text, size = #prep.text, modified = 2000 })
+	st = call("file_saved", { did = d.did, version = prep.version, path = ("/home/u/a" .. SavedNames.EXT), name = ("a" .. SavedNames.EXT), snapshot = prep.snapshot, text = prep.text, size = #prep.text, modified = 2000 })
 	eq(st.state, "saved", "saved")
 	eq(st.recovery, 0, "nothing left to recover")
 	eq(st.link.error, nil, "error cleared")
@@ -291,7 +292,7 @@ test("link, edit, save, fail and recover", function()
 
 	-- autosave and unlink
 	eq(call("file_autosave", { did = d.did, on = true }).link.autosave, true, "autosave on")
-	local relinked = call("file_saved", { did = d.did, path = "/home/u/a.pen", text = prep.text })
+	local relinked = call("file_saved", { did = d.did, path = ("/home/u/a" .. SavedNames.EXT), text = prep.text })
 	eq(relinked.link.autosave, true, "autosave survives a save to the same file")
 	eq(call("file_unlink", { did = d.did }).state, "local", "unlinked")
 end)
@@ -346,8 +347,8 @@ end)
 
 test("reload from disk replaces in place, keeps the link and undoes", function()
 	local d = Designs.create("Reload", paged_doc())
-	local disk = pen_of(d)
-	call("file_link", { did = d.did, path = "/home/u/r.pen", text = disk })
+	local disk = design_file_of(d)
+	call("file_link", { did = d.did, path = ("/home/u/r" .. SavedNames.EXT), text = disk })
 	local changedDisk = zeron.json.decode(disk)
 	changedDisk.children[1].name = "From disk"
 	table.insert(changedDisk.pages, { id = "pc", name = "Extra" })
@@ -401,8 +402,8 @@ test("lane 09's store is used only once installed; an uninstalled one leaves rel
 	Designs.sql.exec("INSERT OR REPLACE INTO fonts (key, family, weight, italic, data, lh, at) VALUES (?, ?, ?, ?, ?, ?, ?)", { "fk1", "Kept", 400, 0, "AAEAAA==", 1.2, 0 })
 	Designs.sql.exec("INSERT OR REPLACE INTO fonts (key, family, weight, italic, data, lh, at) VALUES (?, ?, ?, ?, ?, ?, ?)", { "fk-old", "Old", 400, 0, "T0xE", 1.2, 0 })
 	local function reload_once(d)
-		local disk = pen_of(d)
-		call("file_link", { did = d.did, path = "/home/u/store-" .. d.did .. ".pen", text = disk })
+		local disk = design_file_of(d)
+		call("file_link", { did = d.did, path = "/home/u/store-" .. d.did .. SavedNames.EXT, text = disk })
 		local changed = zeron.json.decode(disk)
 		changed.children[1].name = "From disk"
 		local text = zeron.json.encode(changed)
@@ -596,7 +597,7 @@ if okSfnt and type(Sfnt) == "table" and type(Sfnt.b64) == "function" then
 		Link.deps.TypeFonts = nil
 	end)
 
-	-- (lane 01) pen_check's M.env counts anything under fonts/ as a font file (a.font or ^fonts/):
+	-- (lane 01) design_file_check's M.env counts anything under fonts/ as a font file (a.font or ^fonts/):
 	-- a stale record with no font key and an odd suffix must not pass as an ordinary companion
 	test("fonts: a stale record under fonts/ with no font key and a nonstandard suffix is still a font", function()
 		local stale = {
@@ -619,7 +620,7 @@ if okSfnt and type(Sfnt) == "table" and type(Sfnt.b64) == "function" then
 		end
 		Link.deps.TypeFonts = nil
 	end)
-	-- Pen 2.0.2 flat entries in a stored document (the Lab stores them grouped; read the same way)
+	-- version 2.0.2 flat entries in a stored document (the Lab stores them grouped; read the same way)
 	-- and faces sharing one file with conflicting permission: the opt-out wins, in either order.
 	test("fonts: with no store, flat document entries are read like grouped ones and a shared file's opt-out wins", function()
 		legacy_row("doc-flat", FREE)
@@ -837,8 +838,8 @@ else
 	print("     note: engine/type_sfnt missing in this plugin: font permission cases skipped")
 end
 
--- ── Pen 2.0.2 flat `fonts` in a loose copy (lanes 09, 26): urls pointed at the files beside it ──
-local PEN_FONT_KEYS = { name = true, url = true, style = true, weight = true, axes = true }
+-- ── version 2.0.2 flat `fonts` in a loose copy (lanes 09, 26): urls pointed at the files beside it ──
+local DESIGN_FILE_FONT_KEYS = { name = true, url = true, style = true, weight = true, axes = true }
 local LAB_FONTS = {
 	{ name = "Brand", styles = {
 		{ url = "font:doc-vf", weight = 400, axes = { { tag = "wght", start = 100, ["end"] = 900 } } },
@@ -867,7 +868,7 @@ local function flat_store()
 end
 local OPTOUT = { { url = "font:doc-vf", weight = 700, italic = false }, { url = "font:doc-op", weight = 400, italic = false } }
 local SHAPES = {
-	flat = { -- what lane 09 writes with PEN_FLAT on (pen_file_fonts)
+	flat = { -- what lane 09 writes with FLAT_FONTS on (design_file_listed_fonts)
 		{ name = "Brand", url = "font:doc-vf", weight = { 100, 900 }, axes = { { tag = "wght", start = 100, ["end"] = 900 } } },
 		{ name = "Brand", url = "font:doc-it", style = "italic" },
 		{ name = "Brand", url = "font:doc-vf", weight = 700 },
@@ -907,7 +908,7 @@ for _, shape in { "flat", "grouped" } do
 	test(`fonts: {shape} entries in a loose copy point at the files beside it; weight pairs, italic, axes and opt-outs kept`, function()
 		Link.deps.TypeFonts = flat_store()
 		export_text = copy_of(SHAPES[shape])
-		local d = font_doc("Pen fonts " .. shape, LAB_FONTS)
+		local d = font_doc("the file format fonts " .. shape, LAB_FONTS)
 		local by, prep, missing = prepared(d, {})
 		export_text = nil
 		Link.deps.TypeFonts = nil
@@ -932,11 +933,11 @@ for _, shape in { "flat", "grouped" } do
 		if shape == "flat" then
 			eq(#data.fonts, 5, "still one entry per face")
 			eq(type(faces[1].weight) == "table" and faces[1].weight[1] == 100 and faces[1].weight[2] == 900, true, "the weight pair is kept")
-			eq(faces[2].style, "italic", "italic stays Pen's style")
+			eq(faces[2].style, "italic", "italic stays the format's style")
 			eq(faces[3].weight, 700, "a plain weight stays")
 			for i, e in data.fonts do
 				for k in e do
-					ok(PEN_FONT_KEYS[k] == true, `entry {i} has only Pen's keys, not {k}`)
+					ok(DESIGN_FILE_FONT_KEYS[k] == true, `entry {i} has only the format's keys, not {k}`)
 				end
 			end
 		else
@@ -1146,7 +1147,7 @@ test("snapshots are capped and keep one good copy", function()
 	for i = 1, 7 do
 		local p = call("file_prepare", { did = d.did, reason = "save" })
 		if i % 2 == 0 then
-			call("file_saved", { did = d.did, path = "/home/u/c.pen", snapshot = p.snapshot })
+			call("file_saved", { did = d.did, path = ("/home/u/c" .. SavedNames.EXT), snapshot = p.snapshot })
 		else
 			call("file_failed", { did = d.did, snapshot = p.snapshot, error = "Permission denied (os error 13)" })
 		end
@@ -1164,10 +1165,10 @@ end)
 
 test("a paused autosave gets no bytes and keeps one held copy beside the good one", function()
 	local d = Designs.create("Paused", paged_doc())
-	call("file_link", { did = d.did, path = "/home/u/p.pen", name = "p.pen", text = "{}" })
+	call("file_link", { did = d.did, path = ("/home/u/p" .. SavedNames.EXT), name = ("p" .. SavedNames.EXT), text = "{}" })
 	local good = call("file_prepare", { did = d.did, reason = "save" })
 	ok(good.check and good.check.unavailable, "no check is never clean")
-	call("file_saved", { did = d.did, path = "/home/u/p.pen", snapshot = good.snapshot })
+	call("file_saved", { did = d.did, path = ("/home/u/p" .. SavedNames.EXT), snapshot = good.snapshot })
 	export_check = { deps = { { key = "font:X", kind = "font", ref = "X", status = "missing", severity = "error" } }, report = { status = "edited" }, blocking = 1 }
 	for i = 1, 5 do
 		d.doc.children[1].name = `Edit {i}`
@@ -1190,7 +1191,7 @@ test("a paused autosave gets no bytes and keeps one held copy beside the good on
 	export_check = { deps = {}, report = { status = "clean" }, blocking = 0 }
 	local p = call("file_prepare", { did = d.did, reason = "autosave" })
 	ok(type(p.text) == "string" and p.check == nil, "clean check, bytes back")
-	call("file_saved", { did = d.did, path = "/home/u/p.pen", snapshot = p.snapshot, version = p.version })
+	call("file_saved", { did = d.did, path = ("/home/u/p" .. SavedNames.EXT), snapshot = p.snapshot, version = p.version })
 	eq(call("file_status", { did = d.did }).link.paused, nil, "pause cleared")
 	export_check = nil
 end)

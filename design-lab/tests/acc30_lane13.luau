@@ -1,3 +1,4 @@
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 13 case for lane 30's acceptance harness (design-lab/acceptance30):
 -- copy to acceptance30/cases/lane13.luau, then
 --   python3 design-lab/acceptance30/run.py --root ASSEMBLED/design-lab --label l13 --out res.json --only lane13
@@ -5,7 +6,7 @@
 -- Lane 13 offline acceptance on lane 30's headless host and window host:
 -- library main navigation, a deleted main, swap + undo/redo, selection
 -- changes across all of them, slot/variant persistence across reload and a
--- Pen round trip, and the Components inspector at the properties width,
+-- the file format round trip, and the Components inspector at the properties width,
 -- dark and light, on layers carrying null metadata. No engine, no GUI.
 local L = require("../lib")
 local T, H = L.T, L.H
@@ -351,7 +352,7 @@ T.check({ "085", "088", "091", "094" }, "inspector across selection changes: lib
 	return "12 selections each in dark and light; " .. table.concat(summary, "; ")
 end)
 
-T.check({ "089", "091", "151" }, "slot content, a switched variant and a swap persist across reload and a Pen round trip", function()
+T.check({ "089", "091", "151" }, "slot content, a switched variant and a swap persist across reload and a file round trip", function()
 	local f = fixture()
 	local made = edit(f.app, { { op = "slot", id = f.ids.c1 .. "/" .. string.match(f.body, "[^/]+$"), action = "insert", nodes = { { type = "instance", ref = f.ids.item, name = "Row" } } } }, "Fill slot")
 	T.ok(type(made) == "table", "slot filled")
@@ -369,19 +370,19 @@ T.check({ "089", "091", "151" }, "slot content, a switched variant and a swap pe
 	L.forget_all()
 	local after = state(f.app, f.ids.c1, f.ids.tog)
 	T.eq(T.json(after), T.json(before), "same after reload")
-	-- serialization: Pen export and import
-	local pen = H.call(h, "export", { did = f.app, format = "pen" })
-	T.ok(type(pen) == "table" and type(pen.text) == "string", "pen export")
-	local r = H.tool(h, "design_import_pen", { text = pen.text, name = "App back" })
+	-- serialization: the file format export and import
+	local file_fields = H.call(h, "export", { did = f.app, format = SavedNames.KEY })
+	T.ok(type(file_fields) == "table" and type(file_fields.text) == "string", "file export")
+	local r = H.tool(h, "design_import_file", { text = file_fields.text, name = "App back" })
 	local did2 = r.did or (r.design and r.design.did)
 	local doc2 = L.doc(h, did2)
 	local c2, t2 = L.by_name(doc2, "CardUse"), L.by_name(doc2, "TogUse")
 	T.ok(c2 and t2, "instances back by name")
 	local back = state(did2, c2.id, t2.id)
-	T.eq(back.slot_n, 2, "slot content kept through Pen")
-	T.eq(back.tog, "false", "variant choice kept through Pen")
+	T.eq(back.slot_n, 2, "slot content kept through the file format")
+	T.eq(back.tog, "false", "variant choice kept through the file format")
 	T.eq(back.main, "Card", "main kept")
-	return `reload and Pen: slot {back.slot_n} children, variant On={back.tog}`
+	return `reload and the file format: slot {back.slot_n} children, variant On={back.tog}`
 end)
 
 -- ── two Design tabs in the window's one plugin VM ────────────────────────

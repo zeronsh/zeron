@@ -1,5 +1,5 @@
 --!nonstrict
--- Live browser in Design Lab (Pen parity 122-127, 137, 155).
+-- Live browser in Design Lab (parity 122-127, 137, 155).
 --
 -- Three surfaces share one page controller per preview, so a page keeps its
 -- state as it moves between them:

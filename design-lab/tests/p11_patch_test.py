@@ -21,14 +21,14 @@ sys.path.insert(0, str(HERE / "parity"))
 from build import patch  # noqa: E402
 import p11_gradients  # noqa: E402
 
-SRC = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab")
+SRC = (Path(__file__).resolve().parents[1] / "build/design-lab")
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
-TOUCHED = ["engine/scene", "engine/pen", "engine/export", "tab/draw", "tab/speed", "tab/props", "tab/picker", "tab/canvas"]
+TOUCHED = ["engine/scene", "engine/design_file", "engine/export", "tab/draw", "tab/speed", "tab/props", "tab/picker", "tab/canvas"]
 OVERLAY = ["tab/mesh_paint", "tab/mesh_draw", "tab/paint_handles", "tab/mesh_panel", "tab/paint_clipboard",
            "tab/ext/p11_paints", "engine/mesh_scene", "engine/mesh_html", "engine/ext/p11_mesh"]
 HOOKS = {
     "engine/scene": ['v.type == "mesh_gradient" or require("./mesh_scene").stashed(v)'],
-    "engine/pen": ['require("../tab/mesh_paint").normalize(p)'],
+    "engine/design_file": ['require("../tab/mesh_paint").normalize(p)'],
     "engine/export": ['require("./mesh_scene").css(p, box)', 'require("./mesh_scene").begin(opts)', 'M.html = require("./mesh_scene").wrap(M.html)'],
     "tab/draw": ['mesh_draw().fill(c, it, m, op, p, shape_path, canvas_bounds, MeshNodes)', 'p = p.stand or p', 'MeshDraw = require("./mesh_draw")',
                  'MeshDraw.on_board = Motion.on_board', 'mesh_draw().stroke(c, it, m, op, mesh_p, s, shape_path, MeshNodes)',

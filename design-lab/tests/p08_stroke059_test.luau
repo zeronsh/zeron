@@ -3,15 +3,15 @@
 -- control (tab/shape_props_p08) drives real edits through the engine's ops,
 -- one commit and one undo step each (Designs over lane 01's review_support
 -- fake database, the way the service's `edit` call commits), then undo, redo,
--- unrelated edits, Remove flex layout, and Pen write and reopen. Run at the
+-- unrelated edits, Remove flex layout, and the file format write and reopen. Run at the
 -- plugin root by tests/p08_acceptance.py, with review_support.luau beside it.
--- Pen's side (no Pen app): reports/08-acceptance.md.
+-- the format's side (no the file format app): reports/08-acceptance.md.
 
 local S = require("./review_support")
 local Designs = require("./engine/designs")
 local Edit = require("./engine/edit")
 local Ops = require("./engine/ops")
-local Pen = require("./engine/pen")
+local DesignFile = require("./engine/design_file")
 local Text = require("./engine/text")
 local Props = require("./tab/shape_props_p08")
 Text.use(function(s, o)
@@ -135,9 +135,9 @@ for _ = 1, #unrelated do
 end
 check("redoing them leaves it on", on(d) and node(d, "row").layout == "vertical")
 
--- Pen write and reopen, after the edits
-local pen = Pen.toPen(d.doc)
-local function pen_row(doc: any): any
+-- the file format write and reopen, after the edits
+local file_fields = DesignFile.toDesignFile(d.doc)
+local function design_file_row(doc: any): any
 	local function find(list)
 		for _, n in list or {} do
 			if n.id == "row" then
@@ -152,32 +152,32 @@ local function pen_row(doc: any): any
 	end
 	return find(doc and doc.children)
 end
-local pr = pen_row(pen)
-check("Pen file: layoutIncludeStroke is a boolean true on the frame", pr ~= nil and pr.layoutIncludeStroke == true, pr and tostring(pr.layoutIncludeStroke))
-check("Pen file: no includeStroke key", pr ~= nil and pr.includeStroke == nil)
-local back = Pen.fromPen(pen)
-local br = pen_row(back)
+local pr = design_file_row(file_fields)
+check("design file: layoutIncludeStroke is a boolean true on the frame", pr ~= nil and pr.layoutIncludeStroke == true, pr and tostring(pr.layoutIncludeStroke))
+check("design file: no includeStroke key", pr ~= nil and pr.includeStroke == nil)
+local back = DesignFile.fromDesignFile(file_fields)
+local br = design_file_row(back)
 check("reopened: kept", br ~= nil and br.layoutIncludeStroke == true)
-local again = pen_row(Pen.fromPen(Pen.toPen(back)))
+local again = design_file_row(DesignFile.fromDesignFile(DesignFile.toDesignFile(back)))
 check("second trip: kept", again ~= nil and again.layoutIncludeStroke == true)
 
--- the control off clears it (Pen writes false by leaving it out)
+-- the control off clears it (the reference editor writes false by leaving it out)
 control(d).set(false)
 check("control off: cleared, not false", node(d, "row").layoutIncludeStroke == nil)
-local off_row = pen_row(Pen.toPen(d.doc))
-check("Pen file with it off: key left out (as Pen writes)", off_row ~= nil and off_row.layoutIncludeStroke == nil)
+local off_row = design_file_row(DesignFile.toDesignFile(d.doc))
+check("design file with it off: key left out (as the reference editor writes)", off_row ~= nil and off_row.layoutIncludeStroke == nil)
 Designs.undo(d)
 check("undo the off: on again", on(d))
 
--- Remove flex layout drops it (Pen's serializer drops it with layout none)
+-- Remove flex layout drops it (the format's serializer drops it with layout none)
 local okx, errx = pcall(edit, d, { { op = "unlayout", ids = { "row" } } }, "Remove flex layout")
 check("Remove flex layout: cleared with the layout", okx and node(d, "row").layoutIncludeStroke == nil and (node(d, "row").layout == nil or node(d, "row").layout == "none"), errx)
 Designs.undo(d)
 check("undo Remove flex layout: back on", on(d) and node(d, "row").layout == "vertical")
 
--- a Pen file that has it with no flex layout opens without error, keeps it
-local odd = Pen.fromPen({ version = "2.18", children = { { id = "z", type = "frame", x = 0, y = 0, width = 10, height = 10, layout = "none", layoutIncludeStroke = true } } })
-check("Pen file with it on a non-flex frame opens", odd ~= nil and odd.children ~= nil and #odd.children == 1)
+-- a design file that has it with no flex layout opens without error, keeps it
+local odd = DesignFile.fromDesignFile({ version = "2.18", children = { { id = "z", type = "frame", x = 0, y = 0, width = 10, height = 10, layout = "none", layoutIncludeStroke = true } } })
+check("design file with it on a non-flex frame opens", odd ~= nil and odd.children ~= nil and #odd.children == 1)
 
 local failed = 0
 for _, x in results do

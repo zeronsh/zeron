@@ -20,7 +20,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
-DEFAULT_SRC = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+DEFAULT_SRC = (Path(__file__).resolve().parents[1] / "build/design-lab")
 
 
 def run(cmd, cwd=None, timeout=600):
@@ -58,7 +58,7 @@ def main():
         checks = {
             "engine/ops.luau": ['require("./linked").clip_extend(', 'require("./linked_ops").install(RUN, M)'],
             "engine/resolve.luau": ["an alias: follow it"],
-            "engine/pen.luau": ['require("./linked").from_pen_imports(design, stash.imports)'],
+            "engine/design_file.luau": ['require("./linked").from_design_file_imports(design, stash.imports)'],
             "service.luau": ['require("./engine/linked").local_roots(d.doc)'],
             "tab/service_source.luau": ["source.lib_call = function", 'service:on("library_changed"',
                                          'require("./library_files")', "source.lib_files_load()"],

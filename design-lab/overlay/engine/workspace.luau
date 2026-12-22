@@ -1,10 +1,11 @@
 --!nonstrict
+local SavedNames = require("./saved_names")
 -- Web workspace (lane 29, audit 018/213/214): who may edit a Design right
 -- now, who else is looking, what changed, named snapshots, and recovery of
 -- changes a window or browser could not save. Local only: the service is the
 -- one place that decides, windows and browser tabs ask.
 --
--- Edit lease (Pen's cloud-document-edit-lock, ported): one session edits a
+-- Edit lease (the format's cloud-document-edit-lock, ported): one session edits a
 -- Design, the others view it read-only until the lease is free. A lease has
 -- a fencing token: every write names the token it holds, and once the lease
 -- moves on (takeover, release, expiry, revoked access) that token never
@@ -178,7 +179,7 @@ local function version_of(did: string): number?
 	return if ok and d then d.version else nil
 end
 
--- The lease as `viewer` sees it (Pen's CloudDocumentEditLockStatus).
+-- The lease as `viewer` sees it (the format's CloudDocumentEditLockStatus).
 function M.status(did: string, viewer: any?, token: number?): any
 	local l = read_lease(did)
 	if l and expired(l) then
@@ -199,7 +200,7 @@ function M.status(did: string, viewer: any?, token: number?): any
 		name = l.name, kind = l.kind, sameUser = same,
 		idle = now() - (l.active or l.since or 0) > M.IDLE, since = l.since,
 	}
-	-- Pen: the owner may take over, and so may the holder's own user elsewhere.
+	-- the file format: the owner may take over, and so may the holder's own user elsewhere.
 	s.canTakeOver = viewer ~= nil and (viewer.owner == true or same)
 	-- A stale token in the same session: the lease moved on and came back.
 	if viewer and l.session == viewer.session then
@@ -329,7 +330,7 @@ function M.fence(did: string, who: any, token: number?): number
 		return l.token
 	end
 	-- Free (or expired). A token from before means this session lost the lease:
-	-- final for that token, as Pen. Without one, claim it for the writer.
+	-- final for that token, as the reference editor. Without one, claim it for the writer.
 	if token ~= nil then
 		error("edit_locked: editing moved to another session, claim it again", 0)
 	end
@@ -857,7 +858,7 @@ local function canon(v: any): any
 				stops[i] = if type(stop) == "table" then { color = canon(stop.color), position = stop.position } else { color = canon(stop) }
 			end
 			out[k] = stops
-		elseif k ~= "pen" then
+		elseif k ~= SavedNames.KEY then
 			out[k] = x
 		end
 	end

@@ -2,7 +2,7 @@
 
 Run on the integrated Luau (after the other patches, before the id rename):
 ``integrate(root, patch)`` with build.py's ``patch``. Each change leaves what is
-drawn as it was; ``tests/speed_test.py`` checks that on the local Pen corpus.
+drawn as it was; ``tests/speed_test.py`` checks that on the local the file format corpus.
 
 - draw: the corner box without four tables a call; outline and icon paths kept
   with the numbers they were built from; bursts of fonts and decoded pictures

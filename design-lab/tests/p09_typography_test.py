@@ -21,8 +21,8 @@ import zlib
 
 HERE = Path(__file__).resolve().parent.parent
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
-DEFAULT_SRC = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
-LUAU_TESTS = ["type_sfnt_test.luau", "type_fonts_test.luau", "type_draw_test.luau", "type_pen_test.luau", "type_ui_test.luau", "type_scope_test.luau", "type_coldstart_test.luau"]
+DEFAULT_SRC = (Path(__file__).resolve().parents[1] / "build/design-lab")
+LUAU_TESTS = ["type_sfnt_test.luau", "type_fonts_test.luau", "type_draw_test.luau", "type_file_test.luau", "type_ui_test.luau", "type_scope_test.luau", "type_coldstart_test.luau"]
 UI_STUBS = {  # last: the window modules against tests/type_ui.luau's fake ui and zeron
     "tab/pointer.luau": 'return { ui = require("../tests/type_ui").ui }\n',
     "zeron.luau": 'return function(_id)\n\treturn require("./tests/type_ui").zeron\nend\n',
@@ -255,10 +255,10 @@ def main():
         check("fontVariations" in read("engine/edit.luau"), "edit: fontVariations accepted")
         exp = read("engine/export.luau")
         check("font-variation-settings" in exp and "underline line-through" in exp and "font_face_css" in exp, "export: variations, both decorations, @font-face")
-        pen_src = read("engine/pen.luau")
-        check("from_pen_fonts(doc.fonts)" in pen_src and "copy(doc.fonts)" not in pen_src and "apply_optout(design.fonts" in pen_src, "pen: doc.fonts read through TypeFonts, never copied unchecked")
-        pp = read("engine/pen_project.luau")
-        check("export_pen" in pp and "link_assets" in pp, "pen project: fonts bundled and linked")
+        design_file_src = read("engine/design_file.luau")
+        check("from_design_file_fonts(doc.fonts)" in design_file_src and "copy(doc.fonts)" not in design_file_src and "apply_optout(design.fonts" in design_file_src, "file: doc.fonts read through TypeFonts, never copied unchecked")
+        pp = read("engine/design_project.luau")
+        check("export_design_file" in pp and "link_assets" in pp, "file project: fonts bundled and linked")
         check("item.font" in read("tab/project_files.luau"), "project archive: font files")
         check("design_fonts" in read("zeron-plugin.json"), "manifest: design_fonts tool")
         meta = read("engine/type_font_meta.luau")
@@ -292,7 +292,7 @@ def main():
 
         family, var = fixtures(root)
         print(f"fixtures: {SMALL_TTF} ({family}), variable: {var or 'none'}")
-        for name in LUAU_TESTS + ["type_ui.luau", "type_fakedb.luau", "type_pen_shape.luau"]:
+        for name in LUAU_TESTS + ["type_ui.luau", "type_fakedb.luau", "type_file_shape.luau"]:
             shutil.copy(HERE / "tests" / name, root / "tests" / name)
         for name in LUAU_TESTS:
             if name == "type_ui_test.luau":

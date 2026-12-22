@@ -38,7 +38,7 @@ function M.install(env)
 	local Images = require("../images")
 	local Edit = require("../edit")
 	local Ops = require("../ops")
-	local Pen = require("../pen")
+	local DesignFile = require("../design_file")
 	local okPages, Pages = pcall(function() return require("../doc_pages") end)
 	if not okPages or type(Pages) ~= "table" or type(Pages.ensure) ~= "function" then
 		Pages = nil
@@ -174,8 +174,8 @@ function M.install(env)
 	end
 
 	-- ── conversion ───────────────────────────────────────────────────────
-	-- Pen document → Vu roots per page, tokens merged. One import for every
-	-- page, so an instance can name a component on another page; each Pen
+	-- design file → Vu roots per page, tokens merged. One import for every
+	-- page, so an instance can name a component on another page; each the file format
 	-- root gives one Vu root, in order, which splits them back by page.
 	local function toVu(doc)
 		local all, pages = {}, {}
@@ -186,7 +186,7 @@ function M.install(env)
 			end
 			table.insert(pages, { id = page.id, name = page.name, roots = ids, n = #page.children })
 		end
-		local design, w = Pen.fromPen({ version = doc.version, variables = doc.variables, children = all }, {})
+		local design, w = DesignFile.fromDesignFile({ version = doc.version, variables = doc.variables, children = all }, {})
 		if not design then
 			error("bad_file: " .. tostring(w and w[1] or "conversion failed"), 0)
 		end

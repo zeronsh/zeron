@@ -1,23 +1,24 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 13 Components (audit 085-091) on the assembled plugin after
 -- parity/p13_components.py: Components on any layer, Instances of them,
--- swap, slots (Pen's descendants children form), variant sets with
+-- swap, slots (the format's descendants children form), variant sets with
 -- wildcards, their diagnostics and previews, the variant editor's ops, and
--- Pen round trips. Run by tests/p13_test.py (it applies the lane to a
+-- the file format round trips. Run by tests/p13_test.py (it applies the lane to a
 -- private copy under build/design-lab next to this file's tests folder).
 local E = "../build/design-lab/engine/"
 local _ = E
 local Resolve = require("../build/design-lab/engine/resolve")
 local Edit = require("../build/design-lab/engine/edit")
 local Ops = require("../build/design-lab/engine/ops")
-local Pen = require("../build/design-lab/engine/pen")
+local DesignFile = require("../build/design-lab/engine/design_file")
 local Proto = require("../build/design-lab/engine/proto")
 local Text = require("../build/design-lab/engine/text")
 local U = require("../build/design-lab/engine/util")
 local CompV = require("../build/design-lab/engine/comp_variants")
 local CompOps = require("../build/design-lab/engine/comp_ops")
 local Info = require("../build/design-lab/engine/ext/p13_components")
-local J = require("./pen/json")
+local J = require("./file_format/json")
 
 Text.use(function(s: string, o: any)
 	local w = #s * o.size * 0.55
@@ -368,7 +369,7 @@ test("091 fill a slot with an Instance; parent edits stay live", function()
 	eq(#draft.warnings, 0, "recommended component: no warning")
 	local slot = drawn(d, "c1/body")
 	eq(#slot.children, 2, "default content kept, plus the new one")
-	eq(slot.children[1].id, "c1/body/ph", "content ids under the slot (Pen's descendant path)")
+	eq(slot.children[1].id, "c1/body/ph", "content ids under the slot (the format's descendant path)")
 	ok(string.sub(made[1], 1, 3) == "c1/", "made id is drawn id: " .. made[1])
 	local row = drawn(d, made[1])
 	eq(row.__inst, "item", "slot child is an Instance")
@@ -676,9 +677,9 @@ test("088 one Design in two tabs: one source, two editors, each its own", functi
 	Nav._set_page_nav(nil)
 end)
 
--- ── Pen round trips ──────────────────────────────────────────────────────
+-- ── the file format round trips ──────────────────────────────────────────────────────
 
-local PEN = [==[
+local DESIGN_FILE = [==[
 {
   "version": "2.26",
   "children": [
@@ -710,8 +711,8 @@ local function stored(v)
 	return J.decode(J.encode(v))
 end
 
-test("Pen: multi-axis variants import with axes and wildcards", function()
-	local vu = stored((Pen.fromPen(J.decode(PEN))))
+test("the file format: multi-axis variants import with axes and wildcards", function()
+	local vu = stored((DesignFile.fromDesignFile(J.decode(DESIGN_FILE))))
 	local box = find(vu.children, "button")
 	eq(box.variantSet, "Button", "container set name")
 	eq(#box.variantAxes, 2, "two axes")
@@ -721,23 +722,23 @@ test("Pen: multi-axis variants import with axes and wildcards", function()
 	ok(bg.variant.props.size == nil and bg.variant.props.tone == "ghost", "wildcard member keeps its missing axis")
 	local reps = CompV.diagnose(vu)
 	ok(reps.Button.ok, "set ok: " .. table.concat(CompV.lines(reps.Button, CompV.sets(vu).by.Button), "; "))
-	eq(find(vu.children, "r2").ref, "bg", "ref picks the wildcard member as Pen does")
+	eq(find(vu.children, "r2").ref, "bg", "ref picks the wildcard member as the reference editor does")
 end)
 
-test("Pen: shapes and text Components are not wrapped", function()
-	local vu = stored((Pen.fromPen(J.decode(PEN))))
+test("the file format: shapes and text Components are not wrapped", function()
+	local vu = stored((DesignFile.fromDesignFile(J.decode(DESIGN_FILE))))
 	local dot = find(vu.children, "dot")
 	eq(dot.type, "rectangle", "rectangle stays a rectangle")
 	eq(dot.reusable, true, "reusable")
-	ok(dot.pen == nil or dot.pen.wrap == nil, "no wrapper")
+	ok(dot[SavedNames.KEY] == nil or dot[SavedNames.KEY].wrap == nil, "no wrapper")
 	local d = { did = "x", version = 1, doc = vu }
 	eq(drawn(d, "d1").fill, "#00FF00", "instance override")
 	eq(drawn(d, "t1").content, "Hi", "text instance content")
 	eq(drawn(d, "t1").type, "text", "text instance type")
 end)
 
-test("Pen: slot content stays a live override", function()
-	local vu = stored((Pen.fromPen(J.decode(PEN))))
+test("the file format: slot content stays a live override", function()
+	local vu = stored((DesignFile.fromDesignFile(J.decode(DESIGN_FILE))))
 	local c1 = find(vu.children, "c1")
 	eq(c1.type, "instance", "c1 is an instance")
 	local o = c1.descendants and c1.descendants.body
@@ -751,10 +752,10 @@ test("Pen: slot content stays a live override", function()
 	eq(#problems(d), 0, "no problems: " .. J.encode(problems(d)))
 end)
 
-test("Pen: unchanged round trip", function()
-	local src = J.decode(PEN)
-	local vu = stored((Pen.fromPen(J.decode(PEN))))
-	local back = stored((Pen.toPen(vu)))
+test("the file format: unchanged round trip", function()
+	local src = J.decode(DESIGN_FILE)
+	local vu = stored((DesignFile.fromDesignFile(J.decode(DESIGN_FILE))))
+	local back = stored((DesignFile.toDesignFile(vu)))
 	local function same(a, b, path)
 		if type(a) ~= type(b) then
 			error(`{path}: {J.encode(a)} vs {J.encode(b)}`)
@@ -775,13 +776,13 @@ test("Pen: unchanged round trip", function()
 	same(src, back, "")
 end)
 
-test("Pen: edits in the Lab go back as Pen variants, refs and slots", function()
-	local vu = stored((Pen.fromPen(J.decode(PEN))))
+test("the file format: edits in the Lab go back as the reference editor variants, refs and slots", function()
+	local vu = stored((DesignFile.fromDesignFile(J.decode(DESIGN_FILE))))
 	local d = { did = "x", version = 1, doc = vu }
 	run(d, { { op = "variantEdit", set = "Button", action = "renameValue", axis = "size", from = "large", to = "xl" } })
 	run(d, { { op = "update", id = "r1", props = { props = { tone = "ghost" } } } })
 	run(d, { { op = "slot", id = "c1/body", action = "insert", nodes = { { type = "instance", ref = "dot", name = "Third" } } } })
-	local back = stored((Pen.toPen(stored(d.doc))))
+	local back = stored((DesignFile.toDesignFile(stored(d.doc))))
 	local button = find(back.children, "button")
 	eq(button.type, "variants", "variants node")
 	ok(table.find(button.reusable.size, "xl") and not table.find(button.reusable.size, "large"), "axis values renamed: " .. J.encode(button.reusable))
@@ -791,15 +792,15 @@ test("Pen: edits in the Lab go back as Pen variants, refs and slots", function()
 	eq(r1.variant.tone, "ghost", "with the variant")
 	local c1 = find(back.children, "c1")
 	local kids = c1.descendants.body.children
-	eq(#kids, 3, "slot content back as Pen children")
+	eq(#kids, 3, "slot content back as the reference editor children")
 	eq(kids[3].type, "ref", "new child is a ref")
 	eq(kids[3].ref, "dot", "to dot")
 	-- and it reads again the same way
-	local again = stored((Pen.fromPen(back)))
+	local again = stored((DesignFile.fromDesignFile(back)))
 	eq(#find(again.children, "c1").descendants.body.children, 3, "re-import keeps the slot content")
 end)
 
-test("Pen: a set made in the Lab exports as a variants node", function()
+test("the file format: a set made in the Lab exports as a variants node", function()
 	local d = design({
 		{ id = "a", type = "frame", name = "Size=S", reusable = true, width = 10, height = 10 },
 		{ id = "b", type = "frame", name = "Size=L", reusable = true, width = 20, height = 20 },
@@ -807,7 +808,7 @@ test("Pen: a set made in the Lab exports as a variants node", function()
 	})
 	local made = run(d, { { op = "combineVariants", ids = { "a", "b" } } })
 	run(d, { { op = "update", id = "i", props = { props = { Size = "L" } } } })
-	local back = stored((Pen.toPen(stored(d.doc))))
+	local back = stored((DesignFile.toDesignFile(stored(d.doc))))
 	local box = find(back.children, made[1])
 	eq(box.type, "variants", "variants node")
 	eq(box.reusable.Size[1], "S", "axes from member names")
@@ -815,7 +816,7 @@ test("Pen: a set made in the Lab exports as a variants node", function()
 	local ref = find(back.children, "i")
 	eq(ref.ref, made[1], "ref to the set")
 	eq(ref.variant.Size, "L", "variant")
-	ok(box.variantSet == nil and box.variantAxes == nil, "no Lab keys in Pen")
+	ok(box.variantSet == nil and box.variantAxes == nil, "no Lab keys in the file format")
 end)
 
 -- ── agent calls ──────────────────────────────────────────────────────────

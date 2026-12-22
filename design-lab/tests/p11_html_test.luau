@@ -7,8 +7,8 @@
 -- 20000 unit box, 40 meshes in one export) in the plain CLI. `-a dump <w> <h> <scale>
 -- <fixture>` prints a layer's PNG and the full-scale reference raster for
 -- tests/p11_html_accuracy_test.py instead.
-local L = require("./pen/lib")
-local Pen, U = L.Pen, L.U
+local L = require("./file_format/lib")
+local DesignFile, U = L.DesignFile, L.U
 local B = "../build/design-lab/"
 local MH = require(B .. "engine/mesh_html")
 local MS = require(B .. "engine/mesh_scene")
@@ -82,7 +82,7 @@ if args[1] == "dump" then
 	-- the old export: at most 128 px on the long side, stored PNG
 	local ow, oh = Mesh.raster_size(bw, bh, math.min(128, math.max(8, math.ceil(math.max(bw, bh)))))
 	print("OLD " .. Mesh.png_base64(P.mesh, P.colors, ow, oh))
-	-- the reference: Pen's raster at the export's device pixels
+	-- the reference: the format's raster at the export's device pixels
 	local rw, rh = math.ceil(bw * scale), math.ceil(bh * scale)
 	local rgba = Mesh.raster(P.mesh, P.colors, rw, rh)
 	print(`REF {rw} {rh} {buffer.len(rgba)}`)
@@ -160,7 +160,7 @@ do
 			{ type = "rectangle", id = "b", x = 400, y = 300, width = 300, height = 200, rotation = 30, fill = U.deep_copy(MESH) },
 		} },
 	} }
-	local d = Pen.fromPen(U.deep_copy(DOC))
+	local d = DesignFile.fromDesignFile(U.deep_copy(DOC))
 	local Export = require(B .. "engine/export")
 	MH.forget()
 	local html = Export.html(L.stored(d), nil, { scaffold = true })

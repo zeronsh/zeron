@@ -11,7 +11,7 @@ const { parseArgs, validate, UsageError, DEFAULT_GALLERY } = require('../lib/arg
 const { presetFile, presetSummary, renderPresets, supersampleRatio, PRESET_SIZE } = require('../render.cjs');
 const png = require('../lib/png.cjs');
 
-const gallery = process.env.PEN_SHADER_GALLERY || DEFAULT_GALLERY;
+const gallery = process.env.DESIGN_LAB_GALLERY || DEFAULT_GALLERY;
 const haveGallery = fs.existsSync(gallery);
 const browserSkip = !haveGallery ? 'gallery not found: ' + gallery : process.env.SHADER_SKIP_BROWSER ? 'SHADER_SKIP_BROWSER set' : false;
 const pySkip = spawnSync('python3', ['-c', 'import PIL'], { encoding: 'utf8' }).status === 0 ? false : 'python3 with Pillow not found';

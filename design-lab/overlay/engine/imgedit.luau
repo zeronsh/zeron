@@ -47,7 +47,7 @@ local function lazy(deps)
 	}
 end
 
--- The visible image paint of a fill (Pen: the last image in a list).
+-- The visible image paint of a fill (the file format: the last image in a list).
 function M.image_paint(fill: any): (any, number?)
 	if type(fill) ~= "table" then
 		return nil, nil
@@ -1191,7 +1191,7 @@ function M.submit(d: any, draft: any, chat: string?): { any }
 end
 
 -- Generate(...) arguments for an image edit, or nil when it's not one.
--- Lab order: Generate(layer, input, kind); Pen order: Generate(kind, layer, input).
+-- Lab order: Generate(layer, input, kind); the file format order: Generate(kind, layer, input).
 function M.parse_generate(a: any, b: any, c: any, opts: any): any?
 	local kind, layer, input
 	if M.KINDS[c] then

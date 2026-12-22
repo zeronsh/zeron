@@ -89,7 +89,7 @@ local function set_fill_blend(ctx: any, mode: string, index: number?, ids: { str
 		end
 		for k, f in l do
 			if index == nil or index == k then
-				f.blendMode = if mode == "normal" then nil else C.PEN[mode] or mode
+				f.blendMode = if mode == "normal" then nil else C.DESIGN_FILE[mode] or mode
 			end
 		end
 		return { fill = put(l) }
@@ -107,7 +107,7 @@ local function set_shadow_blend(ctx: any, mode: string, index: number, ids: { st
 		if type(e) ~= "table" or e.type ~= "shadow" then
 			return nil
 		end
-		e.blendMode = if mode == "normal" then nil else C.PEN[mode] or mode
+		e.blendMode = if mode == "normal" then nil else C.DESIGN_FILE[mode] or mode
 		return { effect = put(l) }
 	end, "Shadow blend mode", ids)
 end

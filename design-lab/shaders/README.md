@@ -1,13 +1,13 @@
 # design-lab/shaders: offline shader renderer
 
 `render.cjs` is a command-line tool that renders still previews (PNG) and short looping GIFs of the shaders in
-the local **Pen Shader Gallery** HTML file. It runs headless Chromium through Playwright and calls the gallery's
+the local **shader gallery** HTML file. It runs headless Chromium through Playwright and calls the gallery's
 own WebGL code (`select`, `controls`, `draw`, `shape`, `sample`, `resize`). That way every gallery fix (Gasfire
 edge envelope, heated-shapes seam smoothing, stroke centerline falloff, SDF regularization, shape mask
 antialiasing) applies to the output exactly as it does in the gallery.
 
 The gallery is a runtime input. Nothing from it is copied into this repository. By default the tool reads
-`~/Downloads/Pen Shader Gallery.html`; you can point it elsewhere with `--gallery PATH` or `$PEN_SHADER_GALLERY`.
+`~/Documents/dev/design-assets/shader-gallery.html`; you can point it elsewhere with `--gallery PATH` or `$DESIGN_LAB_GALLERY`.
 The tool never modifies that file.
 
 ## Usage
@@ -65,7 +65,7 @@ With `--id`, stdout gets one JSON object: `path`, the shader's metadata (below),
   "galleryCount": 132, "count": 132, "rendered": 132,
   "failures": [ { "id": "...", "error": "..." } ],        // errors, blank output, over --max-bytes
   "warnings": [ { "id": "...", "warnings": ["..."] } ],   // faint or no-op previews (see below)
-  "network": { "allowed": ["Pen Shader Gallery.html"], "blocked": [] },
+  "network": { "allowed": ["shader-gallery.html"], "blocked": [] },
   "shaders": {
     "<id>": {
       "file": "<id>.png", "title": "...", "kind": "Procedural|Image|Shape", "motion": true,
@@ -99,7 +99,7 @@ frame that shows something. If none does, it keeps the gallery default. The chos
 
 What remains in `warnings` is gallery behavior, not a render error:
 - `export-deband-overlay` is a noise layer with alpha of at most 14/255. It is meant to be composited.
-- The `code-*` shaders need Pen's code text map and glyph atlas, and `rounded-glass*` and
+- The `code-*` shaders need the format's code text map and glyph atlas, and `rounded-glass*` and
   `liquid-chrome-core-glow` need a separate content layer. The gallery binds its sample picture to those inputs,
   so in the gallery too they show the input (nearly) unchanged. Use `--image` with a transparent PNG to give
   them real content.

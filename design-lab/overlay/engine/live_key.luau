@@ -20,14 +20,14 @@ local function encode(x)
     end
 end
 
-return function(id, pen, strict)
-    if not id or type(pen) ~= "table" then return id end
-    local text = if type(pen.liveText) == "string" then pen.liveText else ""
+return function(id, file_fields, strict)
+    if not id or type(file_fields) ~= "table" then return id end
+    local text = if type(file_fields.liveText) == "string" then file_fields.liveText else ""
     if #text > 256 or (utf8.len(text) or 65) > 64 or text:find("%c") then
         if strict then error("Use up to 64 printable characters for the mask") end
         text = ""
     end
-    local data = if type(pen.shader) == "table" then pen.shader.uniforms else nil
+    local data = if type(file_fields.shader) == "table" then file_fields.shader.uniforms else nil
     local parts = {}
     if type(data) == "table" and not id:match("^preset/") then
         for k,v in data do

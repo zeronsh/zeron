@@ -2,7 +2,7 @@
 -- Go to main component and back (lane 13, audit 087/088): each jump to a
 -- main component remembers the layer it left, per design, across boards
 -- and pages; "Back to instance" returns there. Window-only state (a
--- session's navigation, as in Pen): not saved, not undone.
+-- session's navigation, as in the file format): not saved, not undone.
 --
 --   Nav.go(source, from_id, main_id, select, via?)  remember from_id, show main_id
 --   Nav.back(source, select, via?)                  the last remembered layer

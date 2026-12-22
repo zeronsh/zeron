@@ -19,7 +19,7 @@ local R = require("./compositor_raster")
 local BUNDLE = require("./bundle")
 local PPM = (...) == "ppm"
 local P = "../design-lab/"
-local Pen = require(P .. "engine/pen")
+local DesignFile = require(P .. "engine/design_file")
 local Resolve = require(P .. "engine/resolve")
 local Layout = require(P .. "engine/layout")
 local Scene = require(P .. "engine/scene")
@@ -145,7 +145,7 @@ function canvas(features)
 	return c
 end
 
--- ── the document (Pen 2.x) ────────────────────────────────────────────────────
+-- ── the document (version 2.x) ────────────────────────────────────────────────────
 
 local function screen(id, children, extra)
 	local f = { type = "frame", id = id, name = id, x = 0, y = 0, width = W, height = H, fill = "#FFFFFF", layout = "none", children = children }
@@ -208,7 +208,7 @@ local DOC = {
 	},
 }
 
-local d, warns = Pen.fromPen(DOC)
+local d, warns = DesignFile.fromDesignFile(DOC)
 assert(d, "imports: " .. table.concat(warns or {}, "; "))
 local function walk(list, f)
 	for _, n in list or {} do
@@ -225,7 +225,7 @@ local function effect(still)
 end
 walk(d.children, function(n)
 	if n.id == "mk" then
-		n.mask = true -- (the Lab's own key; Pen keeps it in metadata.vu)
+		n.mask = true -- (the Lab's own key; the reference editor keeps it in metadata.vu)
 	elseif n.id == "shader_g" then
 		n.effect = { effect(nil) }
 	elseif n.id == "shader_still_g" or n.id == "shader_turned_g" then

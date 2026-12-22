@@ -1,3 +1,4 @@
+local SavedNames = require("../engine/saved_names")
 local ui = require("./pointer").ui
 local zeron = require("../zeron")("design-lab")
 local assets = require("./assets")
@@ -17,13 +18,13 @@ function M.save(source, format)
         return false
     end
     local service = zeron.service()
-    local archive = format == "pen-project"
+    local archive = format == (SavedNames.KEY .. "-project")
     local extension = if archive then "zip" else format
     service:call("export", {did=source.did, format=format}, {timeout=120}):after(function(result)
         warnings(result)
         local name = string.gsub(result.name or "Design", "[/\\:%c]", "-")
         local filename = name .. "." .. extension
-        local title = if format=="pen" then "Save .pen beside its assets" else "Save design copy"
+        local title = if format==SavedNames.KEY then "Save design file beside its assets" else "Save design copy"
         ui.save_file({title=title, name=filename}):after(function(file)
             if not file then return end
             local function saved() report("Saved " .. (file.name or filename)) end
@@ -92,7 +93,7 @@ function M.request(source, ids, kind)
             .. "then apply the PNG with design_media {did=\"" .. did .. "\", base64, target=<layer>, expectedVersion}. Otherwise ask me for a local image.")
     end
     table.insert(lines, if kind == "svg" then "Use no external provider for SVG. Brief: "
-        else "Keep generation local unless GPT Image is authorized as described above. Do not send anything to Pen. Brief: ")
+        else "Keep generation local unless GPT Image is authorized as described above. Do not send anything to the file format. Brief: ")
     return table.concat(lines, "\n")
 end
 
@@ -101,8 +102,8 @@ function M.actions(source, selection, edit, actions)
         table.insert(actions, {section="Design Lab", label=label, icon="palette", run=run})
     end
     add("Open in second window", function() require("./dev").open(source.did, source.name) end)
-    add("Export .pen copy…", function() M.save(source, "pen") end)
-    add("Export Pen project with assets…", function() M.save(source, "pen-project") end)
+    add("Export design file copy…", function() M.save(source, SavedNames.KEY) end)
+    add("Export design project with assets…", function() M.save(source, (SavedNames.KEY .. "-project")) end)
     add("Merge review comments…", function() M.merge(source) end)
     add("Fill from local image…", function()
         local ids = table.clone(selection())

@@ -1,5 +1,5 @@
 --!nonstrict
--- Lane 05 (Pen parity 023-032): palette rows, right-click rows and the
+-- Lane 05 (parity 023-032): palette rows, right-click rows and the
 -- Scale inspector section for selection, transform, scale, paste to
 -- replace, groups, order and alignment (reports/CONTRACT-01.md §3).
 -- The board's keys and drags are in tab/p05_select.luau, patched into the

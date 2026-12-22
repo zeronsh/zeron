@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discover and apply the Pen parity lane patches.
+"""Discover and apply the parity lane patches.
 
 Each lane owns exactly one module ``design-lab/parity/pNN_<name>.py`` that
 defines ``apply(root, patch)``. ``root`` is the assembled plugin directory
@@ -11,7 +11,7 @@ Lane modules are applied in sorted file-name order (p01 first). A lane that
 raises stops the build with its file name in the error. Run this file
 directly to apply the lanes to a private copy of an assembled plugin:
 
-    python3 -B /home/user/Documents/dev/tmp/design-parity-4b15-MNYM/01/design-lab/parity/loader.py \
+    python3 -B design-lab/parity/loader.py \
         --lanes "$PWD/design-lab/parity" --out SCRATCH [--only 01,05] [--analyze]
 """
 import argparse
@@ -276,7 +276,7 @@ def copy_new_overlay(overlay, root):
     return added
 
 
-BASELINE = Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab")
+BASELINE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 MARKER = ".parity-scratch"
 
 

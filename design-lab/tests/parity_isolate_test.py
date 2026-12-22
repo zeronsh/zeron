@@ -251,7 +251,7 @@ class Isolated(unittest.TestCase):
             I.canary(self.profile)
 
     def test_env_allow_list_and_overrides(self):
-        base = {"PATH": "/x", "HOME": "/home/user", "SSH_AUTH_SOCK": "/s", "FAKE_API_KEY": "k", "LANG": "C.UTF-8",
+        base = {"PATH": "/x", "HOME": "/home/someone", "SSH_AUTH_SOCK": "/s", "FAKE_API_KEY": "k", "LANG": "C.UTF-8",
                 "ZGX_X": "1", "ZGX_SOCK": f"/run/user/{I.UID}/real.sock", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/b",
                 "LD_PRELOAD": "/x.so"}
         env = I.build_env(self.profile, base=base)
@@ -264,7 +264,7 @@ class Isolated(unittest.TestCase):
                                         "ZERON_IPC_TOKEN_FILE": str(self.profile / "ipc-token"),
                                         "DBUS_SESSION_BUS_ADDRESS": "disabled:"}, base={})
         self.assertEqual(ok["ZERON_EDGE_URL"], "http://127.0.0.1:1")
-        for extra in ({"HOME": "/home/user"}, {"PATH": "/usr/bin"}, {"XDG_RUNTIME_DIR": f"/run/user/{I.UID}"},
+        for extra in ({"HOME": "/home/someone"}, {"PATH": "/usr/bin"}, {"XDG_RUNTIME_DIR": f"/run/user/{I.UID}"},
                       {"WAYLAND_DISPLAY": "wayland-1"}, {"LD_PRELOAD": str(self.profile / "x.so")},
                       {"ZERON_EDGE_TOKEN": "t"}, {"ZERON_EDGE_URL": "https://example.com"},
                       {"ZERON_DATA_DIR": str(I.REAL_HOME / ".local/share/zeron")},

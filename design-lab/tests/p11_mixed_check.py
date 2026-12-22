@@ -14,7 +14,7 @@ Then, on the copy:
 `--legacy` also runs the earlier configuration (01 091d21733, 12 ae2822807, 15 c07cefc6e, 23 957ce36ff), which
 fails at lane 12's old export anchor, and its emulated-anchor trace, in folders of their own.
 Lane files are only read from git: no other lane's worktree or files are touched.
-Scratch: ~/Documents/dev/tmp/design-parity-4b15-MNYM/11-html/mixed-<label>/ (a label's own folder is replaced
+Scratch: ~/Documents/dev/tmp/design-parity/11-html/mixed-<label>/ (a label's own folder is replaced
 when the same configuration runs again; other folders, such as earlier traces, are left alone).
 
     python3 -B design-lab/tests/p11_mixed_check.py [--rev11 SHA | --worktree] [--no-service] [--no-12] [--legacy]
@@ -29,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
 REPO = LAB.parent
-SCRATCH = Path.home() / "Documents/dev/tmp/design-parity-4b15-MNYM/11-html"
+SCRATCH = Path.home() / "Documents/dev/tmp/design-parity/11-html"
 BASE = "734059718"  # the overlay as of the baseline assembly (lane 23's p23_combo.py)
 I01 = "3f496fceb"  # lane 01's integration (15 and 23 as integrated there)
 PIN12 = "562a178ab"  # lane 12 with its export anchor at the Scene.items calls

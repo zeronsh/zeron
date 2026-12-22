@@ -153,7 +153,7 @@ local function grid_picker(L: any, cells: () -> (number, number), pick: (cx: num
 	return ui.column(rows)
 end
 
--- The paint's blend mode (Pen's per-fill blendMode): a dropdown like the
+-- The paint's blend mode (the format's per-fill blendMode): a dropdown like the
 -- colour format's, Normal first.
 local BLENDS = {
 	{ "normal", "Normal" }, { "darken", "Darken" }, { "multiply", "Multiply" }, { "colorBurn", "Color burn" },

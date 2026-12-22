@@ -3,7 +3,7 @@
 -- places: the gallery's Learn tab (beside Designs and Library) and the
 -- editor's Help sheet (Command palette, Help, "Learn Design Lab").
 --
---   list    the lessons, filtered by category (pills, as pen's "Tutorial
+--   list    the lessons, filtered by category (pills, as the format's "Tutorial
 --           categories"); Up and Down move between them, Enter opens one
 --   lesson  a step: what to do, the sample to try it on (its own undo, redo
 --           and reset), a drawn demonstration with Play, Pause and Replay,

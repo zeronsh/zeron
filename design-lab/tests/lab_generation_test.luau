@@ -25,7 +25,7 @@ local function run(label)
     for _,a in acts do if a.label == label then a.run() return end end
     error("no action " .. label)
 end
-for _,label in {"Open in second window", "Export .pen copy…", "Export Pen project with assets…",
+for _,label in {"Open in second window", "Export design file copy…", "Export design project with assets…",
         "Merge review comments…", "Fill from local image…"} do
     local found = false
     for _,a in acts do found = found or a.label == label end
@@ -72,7 +72,7 @@ for _,s in {'Generate("hero", brief, "image")\nGenerate("logo", brief, "image")'
         "enabled in this chat and I authorized it", 'design_media {did="d1", base64, target=<layer>, expectedVersion}',
         "ask me for a local image"} do has(img, s) end
 lacks(img, "design_svg")
-lacks(img, "Do not use Pen or any other provider")
+lacks(img, "Do not use the file format or any other provider")
 has(img, "unless GPT Image is authorized")
 local snippet = assert(img:match("(Generate%(.-%)\nGenerate%(.-%))\n"))
 local targets = {}

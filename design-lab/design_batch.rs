@@ -2,6 +2,7 @@
 // design-shell`). Pure parsing, file naming and the run loops live here, generic over
 // the IPC call, so they are tested without an engine. Only plugin_cli.rs talks IPC.
 mod design_batch {
+    use super::DESIGN_FILE_EXT;
     use serde_json::{Map, Value, json};
     use std::future::Future;
     use std::io::Write;
@@ -371,9 +372,11 @@ mod design_batch {
         scale: Option<f64>,
         partial: bool,
     ) -> Result<Value, String> {
-        const FORMATS: [&str; 7] = ["svg", "pdf", "png", "html", "pen", "pen-project", "zdesign"];
+        const FORMATS: [&str; 7] = ["svg", "pdf", "png", "html", "file", "project", "zdesign"];
         let format = format.to_ascii_lowercase();
-        if !FORMATS.contains(&format.as_str()) {
+        // The saved format tags are accepted too, as older callers send them.
+        let saved = format == DESIGN_FILE_EXT || format == format!("{DESIGN_FILE_EXT}-project");
+        if !saved && !FORMATS.contains(&format.as_str()) {
             return Err(format!("Format is one of {}", FORMATS.join(", ")));
         }
         if did.trim().is_empty() {
@@ -683,18 +686,18 @@ mod design_batch {
             assert!(write(&file, &one, false).unwrap_err().contains("--force"));
             write(&file, &one, true).unwrap();
             let many = Export {
-                files: vec![("a.pen".into(), b"{}".to_vec()), ("images/i.png".into(), vec![1, 2])],
+                files: vec![(format!("a.{DESIGN_FILE_EXT}").into(), b"{}".to_vec()), ("images/i.png".into(), vec![1, 2])],
                 warnings: vec![],
                 partial: false,
             };
             let folder = d.join("project");
             let paths = write(&folder, &many, false).unwrap();
-            assert_eq!(paths, vec![folder.join("a.pen"), folder.join("images/i.png")]);
+            assert_eq!(paths, vec![folder.join(format!("a.{DESIGN_FILE_EXT}")), folder.join("images/i.png")]);
             assert_eq!(std::fs::read(folder.join("images/i.png")).unwrap(), vec![1, 2]);
             // all-or-nothing: one existing target refuses the whole export
-            std::fs::remove_file(folder.join("a.pen")).unwrap();
+            std::fs::remove_file(folder.join(format!("a.{DESIGN_FILE_EXT}"))).unwrap();
             assert!(write(&folder, &many, false).is_err());
-            assert!(!folder.join("a.pen").exists());
+            assert!(!folder.join(format!("a.{DESIGN_FILE_EXT}")).exists());
             assert!(std::fs::read_dir(&folder).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".part")));
             std::fs::remove_dir_all(&d).unwrap();
         }

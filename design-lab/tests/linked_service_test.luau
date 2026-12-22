@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Lane 14's service extension (engine/ext/p14_libraries.luau) end to end
 -- over the real Designs store with an in-memory database: publish
 -- revisions, link with variable conflicts, undo and redo, watching Designs
@@ -545,7 +546,7 @@ test("errors are reported clearly", function()
 	end, "isn't stored")
 	S.raises(function()
 		F.library_import_file({ text = "{\"hello\":1}" })
-	end, "not a Design Lab or Pen library")
+	end, "not a Design Lab or the file format library")
 	S.raises(function()
 		F.library_import_file({ text = "nope" })
 	end, "isn't JSON")
@@ -1071,19 +1072,19 @@ test("without file stats the file is read now and then; unfollow stops it", func
 	LF.claim()
 	ok(claims["14-libraries"], "claimed")
 	eq(claims["14-libraries"]("Kit r2.zlib.json"), true, "zlib taken")
-	eq(claims["14-libraries"]("board.pen"), false, "documents left to 03")
+	eq(claims["14-libraries"](("board" .. SavedNames.EXT)), false, "documents left to 03")
 	LF.fs = false
 end)
 
-test("a followed Pen document keeps its library id when edited", function()
-	local pen = [[{"version":"2.6","children":[{"type":"frame","id":"c1","name":"Chip","reusable":true,"width":80,"height":24,"fill":"#ff0000"}]}]]
-	local r = F.library_import_file({ text = pen, name = "Chips", file = { path = "/fx/chips.lib.pen", name = "chips.lib.pen", size = #pen, modified = 1 } })
+test("a followed design file keeps its library id when edited", function()
+	local file_fields = [[{"version":"2.6","children":[{"type":"frame","id":"c1","name":"Chip","reusable":true,"width":80,"height":24,"fill":"#ff0000"}]}]]
+	local r = F.library_import_file({ text = file_fields, name = "Chips", file = { path = ("/fx/chips.lib" .. SavedNames.EXT), name = ("chips.lib" .. SavedNames.EXT), size = #file_fields, modified = 1 } })
 	ok(r.followed, "followed")
-	local pen2 = string.gsub(pen, "#ff0000", "#00ff00")
-	local r2 = F.library_import_file({ text = pen2, name = "Chips", file = { path = "/fx/chips.lib.pen", name = "chips.lib.pen", size = #pen2, modified = 2 } })
+	local design_file2 = string.gsub(file_fields, "#ff0000", "#00ff00")
+	local r2 = F.library_import_file({ text = design_file2, name = "Chips", file = { path = ("/fx/chips.lib" .. SavedNames.EXT), name = ("chips.lib" .. SavedNames.EXT), size = #design_file2, modified = 2 } })
 	eq(r2.lid, r.lid, "same library id")
 	eq(r2.rev, r.rev + 1, "next revision")
-	local ch = F.library_file_changed({ lid = r.lid, text = pen, size = #pen, modified = 3 })
+	local ch = F.library_file_changed({ lid = r.lid, text = file_fields, size = #file_fields, modified = 3 })
 	eq(ch.result, "stale", "back to revision 1 is stale")
 end)
 
@@ -1254,7 +1255,7 @@ test("followed paths stay on this device: not in documents, exports, events, rev
 	end
 	for _, did in { fa.did, fb.did, fc.did } do
 		ok(not has_path(S.json.encode(Designs.get(did).doc)), "document " .. did)
-		ok(not has_path(Linked.pen_imports(Designs.get(did).doc)), "Pen imports " .. did)
+		ok(not has_path(Linked.design_file_imports(Designs.get(did).doc)), "the reference editor imports " .. did)
 	end
 	ok(not has_path(F.library_export({ lid = klid }).text), "library export")
 	ok(not has_path(F.library_diff({ did = fa.did, lid = klid, rev = 1, previews = false })), "review diff")

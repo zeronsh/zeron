@@ -36,7 +36,7 @@ local function overview(extra)
 		missing = { { family = "Ghost", layers = { "t2" }, weights = { 400 } } },
 		document = {
 			{ name = "Brand", styles = { { url = "font:doc-1", key = "doc-1", weight = 400, italic = false, status = "ready", axes = { WGHT, WDTH }, face = "Brand" } } },
-			{ name = "Pen Font", styles = { { url = "fonts/Pen.ttf", weight = 700, italic = false, status = "missing" } } },
+			{ name = "Lab Font", styles = { { url = "fonts/the file format.ttf", weight = 700, italic = false, status = "missing" } } },
 		},
 		layers = 2,
 	}
@@ -182,7 +182,7 @@ local function dialog()
 end
 Panel.info:set(overview())
 local dtree = dialog()
-check(Fake.find(dtree, "type-fonts-dialog") and Fake.find(dtree, "type-fonts-family-brand") and Fake.find(dtree, "type-fonts-family-pen-font"), "document families listed")
+check(Fake.find(dtree, "type-fonts-dialog") and Fake.find(dtree, "type-fonts-family-brand") and Fake.find(dtree, "type-fonts-family-lab-font"), "document families listed")
 check(Fake.find(dtree, "type-fonts-import") and Fake.find(dtree, "type-fonts-save") and Fake.find(dtree, "type-fonts-cancel"), "Import, Save, Cancel")
 local dlg = Fake.find(dtree, "type-fonts-dialog")
 check(type(dlg.props.on_file_drop) == "function" and type(dlg.props.on_key) == "function", "drop target and keys")
@@ -211,7 +211,7 @@ local all = Fake.texts(dtree)
 check(string.find(all, "bad.ttf", 1, true) and string.find(all, "not a valid font", 1, true), "a bad file's error shown")
 -- save
 Fake.answers.type_fonts_save = function(a)
-	return overview({ saved = a.fonts, warnings = { "Pen Font: 1 style missing" } })
+	return overview({ saved = a.fonts, warnings = { "Lab Font: 1 style missing" } })
 end
 local save = Fake.find(dtree, "type-fonts-save")
 save.props.on_click()
@@ -221,11 +221,11 @@ local names = {}
 for _, f in sc.args.fonts do
 	names[f.name] = f
 end
-check(names.Brand and names["Pen Font"] and names.New, "saved: kept and imported families: " .. #sc.args.fonts)
+check(names.Brand and names["Lab Font"] and names.New, "saved: kept and imported families: " .. #sc.args.fonts)
 check(names.New and names.New.styles[1].url == "font:doc-2", "imported style keeps its url")
-check(closed == 1 and toasts[#toasts].b == "Pen Font: 1 style missing", "closes with the warning")
+check(closed == 1 and toasts[#toasts].b == "Lab Font: 1 style missing", "closes with the warning")
 -- locate a missing file
-Fake.files = { { name = "Pen.ttf" } }
+Fake.files = { { name = "the file format.ttf" } }
 Fake.answers.type_font_locate = function(a)
 	local r = overview()
 	r.document[2].styles[1].status = "ready"
@@ -235,7 +235,7 @@ Fake.answers.type_font_locate = function(a)
 end
 Panel.info:set(overview())
 dtree = dialog()
-click(dtree, "type-fonts-family-pen-font")
+click(dtree, "type-fonts-family-lab-font")
 dtree = Fake.render(Fake.find(dtree, "type-fonts-dialog"))
 local loc = nil
 for _, n in dtree do
@@ -247,7 +247,7 @@ check(loc ~= nil, "a missing style offers Locate")
 if loc then
 	loc.props.on_click()
 	local lc = Fake.calls[#Fake.calls]
-	check(lc.name == "type_font_locate" and lc.args.url == "fonts/Pen.ttf" and lc.args.name == "Pen.ttf", "Locate sends the chosen file for that url")
+	check(lc.name == "type_font_locate" and lc.args.url == "fonts/the file format.ttf" and lc.args.name == "the file format.ttf", "Locate sends the chosen file for that url")
 end
 -- Escape closes
 local before = closed
@@ -273,7 +273,7 @@ local acts = {}
 Ext.actions(ectx, function(a)
 	acts[a.label] = a
 end)
-check(acts["Text align justified"] and table.concat(acts["Text align justified"].keys, "+") == "Ctrl+Alt+J", "justify row with Pen's key")
+check(acts["Text align justified"] and table.concat(acts["Text align justified"].keys, "+") == "Ctrl+Alt+J", "justify row with the format's key")
 check(acts["Toggle italic"] and acts["Manage custom fonts…"] and acts["Select layers with missing fonts"], "style, fonts and missing rows")
 check(acts["Toggle italic"].why() == nil, "enabled for selected text")
 check(Ext.key(ectx, { key = "j", cmd = true, alt = true }) and ops[#ops].o[1].props.textAlign == "justify", "Ctrl+Alt+J justifies")

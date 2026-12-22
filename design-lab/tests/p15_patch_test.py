@@ -17,8 +17,8 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE / "parity"))
 SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 BUILD = Path(os.environ.get("DESIGN_LAB_BUILD", HERE / "build" / "design-lab"))
-FILES = ["engine/scene.luau", "engine/stream.luau", "engine/library.luau", "engine/pen_project.luau",
-         "engine/pen.luau", "engine/export.luau", "tab/motion.luau", "tab/draw.luau", "zeron-plugin.json"]
+FILES = ["engine/scene.luau", "engine/stream.luau", "engine/library.luau", "engine/design_project.luau",
+         "engine/design_file.luau", "engine/export.luau", "tab/motion.luau", "tab/draw.luau", "zeron-plugin.json"]
 
 
 def lane():
@@ -67,8 +67,8 @@ class Patch(unittest.TestCase):
         export = first["engine/export.luau"]
         self.assertEqual(export.count('require("./lab_shader").html_items('), 2, "both places Export.html builds scene items")
         self.assertIn("PLACEHOLDER", first["engine/library.luau"])
-        self.assertIn("effect = labEffect", first["engine/pen_project.luau"])
-        self.assertIn("x.labKey = labKey", first["engine/pen.luau"])
+        self.assertIn("effect = labEffect", first["engine/design_project.luau"])
+        self.assertIn("x.labKey = labKey", first["engine/design_file.luau"])
         tools = {t["name"]: t for t in json.loads(first["zeron-plugin.json"])["tools"]}
         self.assertIn("design_shader", tools)
         self.assertEqual(tools["design_shader"]["input"]["required"], ["action"])

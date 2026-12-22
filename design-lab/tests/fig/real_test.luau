@@ -1,23 +1,23 @@
 --!nocheck
 -- Real files saved by Figma (fig2sketch's test data, see SOURCES.md), through
 -- the import path a new design takes: zip, canvas, Kiwi, conversion with linked
--- instances, then Design Lab's own Pen import.
+-- instances, then Design Lab's own the file format import.
 --   luau real_test.luau -a ENGINE PLUGIN_ENGINE REAL_FIXTURES
 local engine, plugin, fx = ...
 local Codec = require(engine .. "/fig_codec")
 local Kiwi = require(engine .. "/fig_kiwi")
 local Convert = require(engine .. "/fig_convert")
-local Pen = require(plugin .. "/pen")
+local DesignFile = require(plugin .. "/zdesign")
 local Resolve = require(plugin .. "/resolve")
 local Layout = require(plugin .. "/layout")
 local Fidelity = require("./fidelity")
 -- lane 26's loss report when it is in the assembly or beside the fixtures
 local okPF, PF = pcall(function()
-	return require(plugin .. "/pen_fidelity")
+	return require(plugin .. "/design_file_fidelity")
 end)
 if not okPF then
 	okPF, PF = pcall(function()
-		return require(fx .. "/pen_fidelity")
+		return require(fx .. "/design_file_fidelity")
 	end)
 end
 -- zgx's shaper isn't here: a fixed-advance measure (0.6 em, one line per \n)
@@ -73,14 +73,14 @@ local function load(name)
 	end
 	local doc, report = Convert.convert(ctx, nil, { images = images, link = true })
 	local copies = Convert.convert(ctx, nil, { images = images })
-	-- the whole document through Design Lab's Pen import, as a new design does
+	-- the whole document through Design Lab's the file format import, as a new design does
 	local all = {}
 	for _, pg in doc.children do
 		for _, c in pg.children do
 			table.insert(all, c)
 		end
 	end
-	local vu, warnings = Pen.fromPen({ version = doc.version, variables = doc.variables, children = all }, {})
+	local vu, warnings = DesignFile.fromDesignFile({ version = doc.version, variables = doc.variables, children = all }, {})
 	return { version = r.version, doc = doc, report = report, vu = vu, warnings = warnings or {}, entries = entries,
 		page = doc.children[1], ctx = ctx, copies = copies }
 end
@@ -99,11 +99,11 @@ for _, name in { "structure", "corners", "stacks_wrap", "sections", "broken_imag
 	local ok, f = pcall(load, name)
 	check(name .. " imports", ok, f)
 	if ok then
-		check(name .. " Pen import without warnings", f.vu and #f.warnings == 0, #f.warnings)
+		check(name .. " the file format import without warnings", f.vu and #f.warnings == 0, #f.warnings)
 	end
 end
 
--- ── every file: layers against their Figma nodes, instances as drawn, Pen round trip ──
+-- ── every file: layers against their Figma nodes, instances as drawn, the file format round trip ──
 local function enc(v)
 	if type(v) ~= "table" then
 		return tostring(v)
@@ -123,14 +123,14 @@ local function enc(v)
 	end
 	return "{" .. table.concat(parts, ",") .. "}"
 end
-local function laid(pen)
+local function laid(file_fields)
 	local all = {}
-	for _, pg in pen.children do
+	for _, pg in file_fields.children do
 		for _, c in pg.children do
 			table.insert(all, c)
 		end
 	end
-	local vu = assert(Pen.fromPen({ version = pen.version, variables = pen.variables, children = all }, {}))
+	local vu = assert(DesignFile.fromDesignFile({ version = file_fields.version, variables = file_fields.variables, children = all }, {}))
 	local roots = Resolve.new(vu, nil):roots(vu)
 	Layout.run(roots)
 	local by = {}
@@ -206,16 +206,16 @@ for _, name in FILES do
 	local diffs, compared = drawnDiffs(f)
 	totalDrawn += compared
 	check(name .. " linked instances draw as their copies", #diffs == 0, table.concat(diffs, "; "))
-	-- saved as .pen and opened again: nothing lost, every value and link kept
-	local vu = assert(Pen.fromPen(f.doc, {}))
-	local after = assert(Pen.toPen(vu, {}))
+	-- saved as design file and opened again: nothing lost, every value and link kept
+	local vu = assert(DesignFile.fromDesignFile(f.doc, {}))
+	local after = assert(DesignFile.toDesignFile(vu, {}))
 	if okPF then
 		local sem = PF.semantic(f.doc, after)
-		check(name .. " Pen round trip (lane 26 loss report)", PF.edits(sem) == 0 and #sem.meta_lost == 0
+		check(name .. " the file format round trip (lane 26 loss report)", PF.edits(sem) == 0 and #sem.meta_lost == 0
 			and #sem.refs_broken == 0 and #sem.refs_unresolved == 0,
 			`edits {PF.edits(sem)} lost {#sem.meta_lost} broken {#sem.refs_broken}`)
 	end
-	local again = assert(Pen.fromPen(after, {}))
+	local again = assert(DesignFile.fromDesignFile(after, {}))
 	local a1, a2 = laid(f.doc), laid(after)
 	local drift = {}
 	for id, n in a1 do
@@ -320,7 +320,7 @@ end
 -- ── corners (version 106) ──
 do
 	local f = load("corners")
-	-- Figma's corners go clockwise from top left; Pen's too
+	-- Figma's corners go clockwise from top left; the format's too
 	check("frame corner order", named(f.page, "frame radius=4:8:12:16").cornerRadius[3] == 16
 		and named(f.page, "frame radius=4:8:12:16").cornerRadius[4] == 12)
 	check("rectangle radius", named(f.page, "rect radius=12, smoothing=none").cornerRadius == 12)

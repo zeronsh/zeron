@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- Live shader fills (overlay/tab/motion.luau) under a fake clock, service
 -- and board: frames, backpressure, fairness, frame rate, visibility, the
 -- hidden window, pause, unmount, errors. Then, against an assembled tree with
@@ -907,9 +908,9 @@ else
     test("each live variant gets the original picture and a distinct clock key", function()
         local id = "lab:shader/aurora"
         local ps = Scene.paints({
-            {type="image", url=id, pen={liveText="Lab", shader={uniforms={u_color="#ff0033", u_a={1,2}}}}},
-            {type="image", url=id, pen={shader={uniforms={u_a=0.5}}}},
-            {type="image", url=id, pen={shader={uniforms={bogus="untrusted"}}}},
+            {type="image", url=id, [SavedNames.KEY]={liveText="Lab", shader={uniforms={u_color="#ff0033", u_a={1,2}}}}},
+            {type="image", url=id, [SavedNames.KEY]={shader={uniforms={u_a=0.5}}}},
+            {type="image", url=id, [SavedNames.KEY]={shader={uniforms={bogus="untrusted"}}}},
         }, {[id]="img:k"})
         eq(ps[1].src, ps[2].src)
         eq(ps[1].live, 'shader/aurora\nLab\n{"u_a":[1,2],"u_color":"#ff0033"}')

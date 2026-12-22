@@ -1,11 +1,11 @@
 --!nonstrict
 -- Lane 11 on an assembled plugin (design-lab/build/design-lab, after the
--- parity loader with --only 01,11): a Pen mesh gradient imports as a mesh,
+-- parity loader with --only 01,11): a file mesh gradient imports as a mesh,
 -- exports unchanged, reaches the scene as a mesh paint, draws as triangles
 -- (a cached native bitmap on the board), and exports to HTML as an embedded
 -- PNG. Older imports (linear stand-in + stash) draw as meshes.
-local L = require("./pen/lib")
-local Pen, J, U = L.Pen, L.J, L.U
+local L = require("./file_format/lib")
+local DesignFile, J, U = L.DesignFile, L.J, L.U
 local Scene = L.Scene
 local check = L.check
 local B = "../build/design-lab/"
@@ -27,18 +27,18 @@ local DOC = {
 	},
 }
 
-local d, warns = Pen.fromPen(U.deep_copy(DOC))
+local d, warns = DesignFile.fromDesignFile(U.deep_copy(DOC))
 check(d ~= nil, "imports")
 local r, e
 L.walk(d.children, function(n)
 	if n.id == "r" then r = n elseif n.id == "e" then e = n end
 end)
-check(r and r.fill.type == "mesh_gradient" and r.fill.columns == 3 and r.fill.points[5].topHandle[2] == -0.5, "mesh kept as Pen wrote it")
+check(r and r.fill.type == "mesh_gradient" and r.fill.columns == 3 and r.fill.points[5].topHandle[2] == -0.5, "mesh kept as the reference editor wrote it")
 check(e and e.fill[2].type == "mesh_gradient", "mesh in a stack")
 for _, w in warns do
 	check(not string.find(w, "mesh", 1, true), "no mesh approximation warning: " .. w)
 end
-local back = Pen.toPen(L.stored(d))
+local back = DesignFile.toDesignFile(L.stored(d))
 local br
 L.walk(back.children, function(n)
 	if n.id == "r" then br = n end
@@ -50,7 +50,7 @@ local Mesh = require(B .. "tab/mesh_paint")
 local m = assert(Mesh.normalize(r.fill))
 local edited = Mesh.to_paint(Mesh.move_handle(m, 2, Mesh.BOTTOM, 0.6, 0.4, true), r.fill)
 r.fill = edited
-local back2 = Pen.toPen(L.stored(d))
+local back2 = DesignFile.toDesignFile(L.stored(d))
 L.walk(back2.children, function(n)
 	if n.id == "r" then br = n end
 end)
@@ -78,7 +78,7 @@ check(ei and #ei.fill == 2 and ei.fill[2].k == "mesh", "stack order kept")
 -- once the gradient was edited, it stays the edited gradient
 local stash = { type = "gradient", gradientType = "linear", rotation = 225,
 	colors = { { color = "#FF0000", position = 0 }, { color = "#000000", position = 1 } } }
-stash[Pen.STASH] = { mesh = U.deep_copy(MESH), as = U.deep_copy(stash.colors) }
+stash[DesignFile.STASH] = { mesh = U.deep_copy(MESH), as = U.deep_copy(stash.colors) }
 local old = Scene.paints({ stash })
 check(old and old[1].k == "mesh", "stashed mesh drawn")
 local changed = U.deep_copy(stash)

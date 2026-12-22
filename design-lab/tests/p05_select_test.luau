@@ -124,7 +124,7 @@ local function ctx(sel: { string }): any
 	}
 end
 
-test("keys map to Pen's actions", function()
+test("keys map to the format's actions", function()
 	local function act(k, sel)
 		return S.action(k, ctx(sel or { "Title", "Btn/Label" }))
 	end

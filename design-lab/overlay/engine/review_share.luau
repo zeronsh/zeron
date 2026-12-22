@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("./saved_names")
 -- Browser review links (audit 208–212): explicitly published, read-only
 -- snapshots of a Design served by the loopback review server
 -- (`zeron plugin design-review`), which forwards every HTTP request here as
@@ -594,7 +595,7 @@ function M.deps(d: any, opts: any?): any
 			local key = string.match(links[url] or "", "^img:(.+)$") or string.match(url, "^media:([%w%-]+)$")
 			local shader = string.match(url, "^lab:shader/(.+)$")
 			if shader then
-				local src = n.pen and n.pen.shader and n.pen.shader.url
+				local src = n[SavedNames.KEY] and n[SavedNames.KEY].shader and n[SavedNames.KEY].shader.url
 				local text = (type(src) == "string" and ((D.shader_source and D.shader_source(src)) or sources[src])) or nil
 				add("shader", shader, {
 					status = if text then "ok" else "still",

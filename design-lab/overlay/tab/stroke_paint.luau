@@ -1,5 +1,5 @@
 --!nonstrict
--- Strokes with a width of their own on each side (Pen `strokeWidth` as
+-- Strokes with a width of their own on each side (the file format `strokeWidth` as
 -- { top, right, bottom, left }), as draw.luau draws them.
 --
 -- Solid: one even-odd ring between the outer and inner edge, placed inside,

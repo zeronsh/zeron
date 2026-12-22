@@ -1,5 +1,5 @@
 --!nonstrict
--- Script time of the board's drawing on the local Pen corpus, with a fake
+-- Script time of the board's drawing on the local the file format corpus, with a fake
 -- canvas (no Rust calls: the numbers are the Luau side alone). Run by
 -- ../speed_bench.py, from its scratch folder:
 --   luau harness/bench.luau -a ../before [time | dump]

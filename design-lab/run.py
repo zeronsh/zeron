@@ -405,7 +405,7 @@ STATUS_HINTS = {
 
 
 def require_isolation_in_experiment(profile=None):
-    """This copy of run.py belongs to the Pen parity experiment branch: an engine or window starts
+    """This copy of run.py belongs to the parity experiment branch: an engine or window starts
     only inside the isolated runner's sandbox (design-lab/parity/isolate.py), wherever the tree
     sits (moved, archived, unpacked elsewhere) and whatever the environment says. Without the
     checks module it refuses. The person's own Design Lab checkout has its own run.py."""

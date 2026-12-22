@@ -5,8 +5,8 @@
 -- 043: a hexagon with cornerRadius, inserted by the engine's ops, exports as
 -- a rounded path (the agent's `code` HTML: Export.html with css, no
 -- scaffold, layer names) and, when lane 22 is built in, in its SVG and PDF.
--- 059: Pen's property is `layoutIncludeStroke`; lane 30's probe sets
--- `includeStroke`, which the engine reports as not a property. Pen 2.0.2
+-- 059: the format's property is `layoutIncludeStroke`; lane 30's probe sets
+-- `includeStroke`, which the engine reports as not a property. version 2.0.2
 -- stores the flag but its layout passes measure width/height only, so the
 -- arithmetic is lane 08's: a child's outside stroke takes room in the flow.
 -- With a 4 pt outside stroke on a 20 pt child, the next child starts 24 pt
@@ -59,7 +59,7 @@ do
 	local path = string.match(code, ' d="([^"]+)"') or ""
 	local _, curves = string.gsub(path, "C", "")
 	check("043", "HTML: six rounded corners (curves)", curves == 6, path)
-	check("043", "HTML: the path Pen draws (inscribed, rounded)", path == Geom.svg_d(100, 100, 6, 12), path)
+	check("043", "HTML: the path the reference editor draws (inscribed, rounded)", path == Geom.svg_d(100, 100, 6, 12), path)
 	local doc = Edit.draft(d).d.doc
 	local n = doc.children[1]
 	check("043", "side count and radius kept on the layer", n.polygonCount == 6 and n.cornerRadius == 12)
@@ -106,7 +106,7 @@ do
 	for _, w in warnings do
 		said ..= (if type(w) == "table" then tostring(w.message) else tostring(w)) .. " "
 	end
-	check("059", "lane 30's `includeStroke` is not Pen's property (S2 at +20, the engine says so)",
+	check("059", "lane 30's `includeStroke` is not the format's property (S2 at +20, the engine says so)",
 		probe.S2.x - probe.S1.x == 20 and string.find(said, "includeStroke", 1, true) ~= nil, said)
 end
 

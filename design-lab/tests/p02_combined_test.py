@@ -26,11 +26,11 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 LAB = HERE.parent
 REPO = LAB.parent
-BASE = Path.home() / "Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab"
+BASE = (Path(__file__).resolve().parents[1] / "build/design-lab")
 DEVTMP = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 LANES = "01,02,04,05,13"
 MINE = ["overlay/engine/doc_pages.luau", "overlay/engine/page_state.luau", "overlay/engine/ext/p02_pages.luau",
-        "overlay/engine/pen.luau", "overlay/tab/page_source.luau", "overlay/tab/page_nav.luau",
+        "overlay/engine/design_file.luau", "overlay/tab/page_source.luau", "overlay/tab/page_nav.luau",
         "overlay/tab/page_find.luau", "overlay/tab/ext/p02_pages.luau", "parity/p02_pages.py"]
 
 

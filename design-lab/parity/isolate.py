@@ -68,6 +68,9 @@ Guarantees (each checked by the canary on every start):
 Limits: /usr is the host's (read only). GPU devices are shared on a display run.
 The canary proves the checks it lists, nothing more.
 """
+import sys as _sys, pathlib as _pl
+_sys.path.insert(0, str(_pl.Path(__file__).resolve().parent / '..'))
+import saved_names
 import argparse
 import json
 import os
@@ -99,7 +102,7 @@ MARKER = "marker.json"  # inside state_dir(profile), never inside the profile
 
 AGENTS = ("claude", "claude-code", "claude-desktop", "codex", "cursor", "cursor-agent", "devin", "opencode", "gemini",
           "grok", "grok-cli", "pi", "amp", "qwen", "copilot", "droid", "kimi", "crush", "goose", "aider", "muse",
-          "hermes", "agy", "antigravity", "kiro", "openai-codex", "zeron", "pen", "pencil")
+          "hermes", "agy", "antigravity", "kiro", "openai-codex", "zeron", saved_names.KEY, saved_names.SCRIPT_GLOBAL)
 PACKAGERS = ("node", "nodejs", "npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "deno", "uv", "uvx", "pipx")
 OPENERS = ("xdg-open", "gio", "gvfs-open", "kde-open", "kde-open5", "gnome-open", "exo-open", "x-www-browser",
            "www-browser", "sensible-browser", "firefox", "chromium", "google-chrome", "zenity", "kdialog",
@@ -138,8 +141,8 @@ LOGIN_PATHS = (".claude", ".claude.json", ".codex", ".cursor", ".devin", ".confi
 ABSOLUTE_PROBES = ("/opt/agents/bin/pi", "/opt/agy_acp_server.par", "/usr/lib/devin-cli/bin/devin",
                    "/usr/local/bin/claude", "/usr/local/bin/codex", "/usr/local/bin/cursor-agent")
 # read-only folders outside the scratch root a launcher may need (the original assembled baseline's binaries)
-ALLOWED_RO = {Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/bin"),
-              Path("/home/user/Documents/dev/zeron-wt/design-lab/design-lab/build/design-lab")}
+ALLOWED_RO = {(Path(__file__).resolve().parents[1] / "build/bin"),
+              (Path(__file__).resolve().parents[1] / "build/design-lab")}
 
 
 class Unsafe(Exception):

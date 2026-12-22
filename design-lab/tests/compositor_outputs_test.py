@@ -29,7 +29,7 @@ import sys
 import tempfile
 
 LAB = Path(__file__).resolve().parent.parent
-SWARM = Path.home() / "Documents/dev/tmp/design-parity-4b15-MNYM"
+SWARM = Path.home() / "Documents/dev/tmp/design-parity"
 # Window modules the test stands in for: no engine, window or frames here.
 STUBS = {"tab/motion", "tab/streaming", "tab/pointer"}
 REQ = re.compile(r'require\("(\.{1,2}/[^"]+)"\)')

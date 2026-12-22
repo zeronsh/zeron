@@ -1,5 +1,5 @@
 -- Momentum after a pan drag (hand tool, Space or the middle button), as
--- Pen's camera: the last 32 pointer samples, a least-squares velocity over
+-- the format's camera: the last 32 pointer samples, a least-squares velocity over
 -- the newest 60 ms, then an exponential glide that covers velocity x tau and
 -- stops below 15 points a second. A release more than 40 ms after the last
 -- move (the pointer held still) throws nothing, slow releases (under 400
@@ -20,7 +20,7 @@ M.PERIOD = 1000 / 120
 M.MAX_DT = 0.25 -- seconds: a long stall finishes no more than this much at once
 
 -- Least-squares slope of value over time (seconds) for the samples within
--- WINDOW_MS of `t_end` (at least two), newest first, as Pen's gestureVelocity.
+-- WINDOW_MS of `t_end` (at least two), newest first, as the format's gestureVelocity.
 function M.velocity(times: { number }, vals: { number }, count: number, head: number, t_end: number): number
 	local n, sx, sy, sxx, sxy = 0, 0, 0, 0, 0
 	for s = 1, count do
@@ -133,7 +133,7 @@ function M.new(ui: any, view: any, present: (number, number, number) -> (), enab
 	end
 
 	-- The pointer let go at time t (ms, default now). Returns true when a
-	-- glide started. `kind` "touch" uses Pen's touch constants.
+	-- glide started. `kind` "touch" uses the format's touch constants.
 	function G.release(t: number?, kind: string?): boolean
 		local c = if kind == "touch" then M.TOUCH else M.MOUSE
 		local at = t or now()

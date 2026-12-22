@@ -1,11 +1,12 @@
 --!nonstrict
--- Live browser model (Pen parity 122-127, 137, 155). Pure: no ui, no zeron.
+local SavedNames = require("./saved_names")
+-- Live browser model (parity 122-127, 137, 155). Pure: no ui, no zeron.
 --
--- A browser layer is a frame whose Pen stash holds a Pen `browser` node:
---   frame.pen = { node = { type = "browser", url, deviceId?, zoom?, scrollX?, scrollY? } }
--- That is exactly what Pen import makes (engine/pen.luau Imp:placeholder) and
--- what Pen export writes back (Exp:unplace), so a layer made here round-trips
--- to Pen as a browser node, and an imported one goes live without conversion.
+-- A browser layer is a frame whose the file format stash holds a file format `browser` node:
+--   frame[KEY] = { node = { type = "browser", url, deviceId?, zoom?, scrollX?, scrollY? } }
+-- That is exactly what the file format import makes (engine/design_file.luau Imp:placeholder) and
+-- what the file format export writes back (Exp:unplace), so a layer made here round-trips
+-- to the file format as a browser node, and an imported one goes live without conversion.
 --
 -- Everything that decides what may load lives here so it can be tested
 -- without a window: address resolution, origin scope, per-preview visits,
@@ -14,18 +15,18 @@
 
 local M = {}
 
-M.STASH = "pen"
+M.STASH = SavedNames.KEY
 M.PROFILE = "design-lab-browser"
 M.PRIVATE_PROFILE = "ephemeral"
-M.RESPONSIVE_W = 1200 -- Pen's default responsive width (iT)
+M.RESPONSIVE_W = 1200 -- the format's default responsive width (iT)
 M.RESPONSIVE_H = 800
-M.GAP = 8 -- Pen's presentation inset and gap (X7)
+M.GAP = 8 -- the format's presentation inset and gap (X7)
 M.MAX_VISITS = 50
 M.MAX_RECENT = 12
 M.MAX_STATES = 64
 M.ZOOM_MAX = 1.5
 
--- Pen's three ids first (hn), so imported documents keep their device.
+-- the format's three ids first (hn), so imported documents keep their device.
 M.DEVICES = {
 	{ id = "responsive", label = "Responsive", platform = "desktop", mobile = false },
 	{ id = "phone", label = "Phone", w = 390, h = 844, platform = "ios", mobile = true, model = "iPhone" },
@@ -47,7 +48,7 @@ function M.fixed(d: any): boolean
 	return type(d) == "table" and type(d.w) == "number" and type(d.h) == "number"
 end
 
--- Pen's user agents (browser-import/device-user-agent.js), nil for desktop.
+-- the format's user agents (browser-import/device-user-agent.js), nil for desktop.
 function M.user_agent(d: any): string?
 	if not d or d.platform == "desktop" then
 		return nil
@@ -60,7 +61,7 @@ function M.user_agent(d: any): string?
 	return "Mozilla/5.0 (Linux; Android 16) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Mobile Safari/537.36"
 end
 
--- Pen clamps page zoom to 0.1 on a fixed device, 0.25 responsive, up to 1.5.
+-- the file format clamps page zoom to 0.1 on a fixed device, 0.25 responsive, up to 1.5.
 function M.clamp_zoom(device_id: any, z: any): number
 	local lo = if M.fixed(M.device(device_id)) then 0.1 else 0.25
 	local n = if type(z) == "number" and z == z then z else 1
@@ -433,7 +434,7 @@ function M.navigation(scope: Scope?, url: any): string
 	return "block"
 end
 
--- Pen's pop-up prompt (browser-popups.js): Open popup, Cancel, Open here,
+-- the format's pop-up prompt (browser-popups.js): Open popup, Cancel, Open here,
 -- and Open on canvas where there is a canvas.
 function M.popup_choices(url: any, can_canvas: boolean): { any }
 	local list = {
@@ -526,7 +527,7 @@ function M.page_state(url: any, scroll: any, zoom: any, at: number?): PageState?
 	}
 end
 
--- The scroll to restore when `url` loads: only for the same page (Pen's
+-- The scroll to restore when `url` loads: only for the same page (the format's
 -- loadBrowserPageState compares the src).
 function M.restore_for(state: any, url: any): PageState?
 	if type(state) ~= "table" or type(state.src) ~= "string" then
@@ -617,7 +618,7 @@ function M.browser_of(node: any): any
 	return nil
 end
 
--- The layer's size for a device at a page zoom, as Pen's setDevice: a fixed
+-- The layer's size for a device at a page zoom, as the format's setDevice: a fixed
 -- device makes the layer its size times the zoom; responsive keeps the width
 -- the layer had (or 1200 × zoom when it came from a fixed device).
 function M.size_for(device_id: any, zoom: any, was: { w: number, h: number }?, from_fixed: boolean?): (number, number)
@@ -644,7 +645,7 @@ end
 
 local STROKE = { fill = "#D1D5DB", thickness = 1, align = "inside" }
 
--- The stand-in drawn when the page isn't live: the same parts Pen import
+-- The stand-in drawn when the page isn't live: the same parts the file format import
 -- draws (bar, dots, address, globe, host), so frozen layers look alike.
 function M.standin(url: string?, device_id: string?): { any }
 	local dots = {}
@@ -695,7 +696,7 @@ end
 
 -- The update op's props for a change of url / device / zoom / scroll on a
 -- browser layer `node` (a full node with its stash). nil when nothing
--- changes. Unknown stash keys (Pen's own) are kept.
+-- changes. Unknown stash keys (the format's own) are kept.
 function M.change(node: any, changes: { [string]: any }): any?
 	local pn = M.browser_of(node)
 	if not pn then
@@ -744,7 +745,7 @@ function M.change(node: any, changes: { [string]: any }): any?
 end
 
 ------------------------------------------------------------------------------
--- Presentation (127, 155): Pen's vlt/ylt. Browsers side by side in `area`,
+-- Presentation (127, 155): the format's vlt/ylt. Browsers side by side in `area`,
 -- 8 points inset and apart; a fixed device fits (never past 100 %),
 -- responsive takes its actual size (no larger than the area) or fills.
 
@@ -832,8 +833,8 @@ function M.evict(order: { string }, max: number, keep: string?): string?
 	return nil
 end
 
--- Lab settings of a browser layer, beside Pen's node in the stash (never
--- exported to .pen): keepPreview (opt-in: a captured preview is saved into
+-- Lab settings of a browser layer, beside the format's node in the stash (never
+-- exported to design file): keepPreview (opt-in: a captured preview is saved into
 -- the Design), playLive (opt-in: Play may make the page live on a click),
 -- preview = { url = "media:…", w, h, page, at } (what was kept).
 function M.lab_of(node: any): any

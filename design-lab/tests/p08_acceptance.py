@@ -10,12 +10,12 @@ gets wrong (reports/08-acceptance.md).
 2. Runs lane 30's runner unchanged on it, `--only shapes_layout`, writing
    its JSON here in the scratch folder (lane 30's checkout is only read).
 3. Runs tests/p08_acceptance_fixture.luau at the plugin root: 043 through
-   the agent's `code` HTML and lane 22's SVG/PDF writer, 059 with Pen's
+   the agent's `code` HTML and lane 22's SVG/PDF writer, 059 with the format's
    property `layoutIncludeStroke` (lane 08's stroke arithmetic).
 4. Runs tests/p08_stroke059_test.luau there too, with lane 01's
    tests/review_support.luau beside it (a fake database for Designs): the
    Properties control, one undo step, undo/redo, unrelated edits, Remove
-   flex layout and Pen write/reopen.
+   flex layout and the file format write/reopen.
 Prints one line per ID. No engine, window or network.
 """
 import json
@@ -88,7 +88,7 @@ def main():
             print(f.stderr.strip())
             raise SystemExit("lane 08 fixture failed")
 
-        # 059 on Lab's side: the control, undo/redo, unrelated edits, Pen
+        # 059 on Lab's side: the control, undo/redo, unrelated edits, the file format
         # write and reopen, with Designs over lane 01's fake database
         shutil.copy2(combo.PEER01 / "tests/review_support.luau", root / "review_support.luau")
         shutil.copy2(HERE / "p08_stroke059_test.luau", root / "p08_stroke059_test.luau")

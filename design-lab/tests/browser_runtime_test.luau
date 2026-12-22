@@ -1,3 +1,4 @@
+local SavedNames = (function() for _, f in { function() return require("../overlay/engine/saved_names") end, function() return require("./saved_names") end, function() return require("./engine/saved_names") end, function() return require("../engine/saved_names") end, function() return require("../build/design-lab/engine/saved_names") end } do local ok, m = pcall(f) if ok then return m end end error("saved_names not found") end)()
 -- luau design-lab/tests/browser_runtime_test.luau (from the repo root)
 -- Lane 19 runtime: independent pages in a bounded pool, focus and input,
 -- per-session scope, the agent policy (present/Play closed, consent epochs),
@@ -435,7 +436,7 @@ local function layer_node()
 		id = "L",
 		type = "frame",
 		name = "localhost",
-		pen = { node = { type = "browser", url = "http://localhost:4000/" } },
+		[SavedNames.KEY] = { node = { type = "browser", url = "http://localhost:4000/" } },
 		children = {
 			{ id = "bar", type = "frame", name = "bar" },
 			{ id = "page", type = "frame", name = "page", children = { { id = "t1", type = "text" }, { id = "t2", type = "text" } } },
@@ -508,8 +509,8 @@ r = Ext.lab(d0, { id = "L", set = { keepPreview = true } }, tell0, deps0)
 check("opt in", r.error == nil, r.error)
 eq("one commit", #log0.commits, 1)
 eq("opt-in label", log0.commits[1].label, "Browser settings")
-eq("flag in the lab stash", node.pen.lab.keepPreview, true)
-eq("Pen's node untouched", node.pen.node.url, "http://localhost:4000/")
+eq("flag in the lab stash", node[SavedNames.KEY].lab.keepPreview, true)
+eq("the format's node untouched", node[SavedNames.KEY].node.url, "http://localhost:4000/")
 r = Ext.lab(d0, { id = "L", keep = { base64 = "iVBORw0K", w = 390, h = 844, url = "http://localhost:4000/?token=1", at = 5 } }, tell0, deps0)
 check("keep with opt-in", r.error == nil, r.error)
 eq("picture stored", log0.puts[1], "iVBORw0K")
@@ -517,8 +518,8 @@ eq("picture linked", log0.links[1][2], "media:p1-abc")
 eq("page shows it", node.children[2].fill and node.children[2].fill.url, "media:p1-abc")
 eq("stand-in text hidden 1", node.children[2].children[1].enabled, false)
 eq("stand-in text hidden 2", node.children[2].children[2].enabled, false)
-eq("kept preview recorded", node.pen.lab.preview.url, "media:p1-abc")
-eq("kept preview address stripped", node.pen.lab.preview.page, "http://localhost:4000/")
+eq("kept preview recorded", node[SavedNames.KEY].lab.preview.url, "media:p1-abc")
+eq("kept preview address stripped", node[SavedNames.KEY].lab.preview.page, "http://localhost:4000/")
 eq("keep label", log0.commits[#log0.commits].label, "Browser preview")
 check("window told", log0.told >= 2)
 local n_commits = #log0.commits
@@ -527,10 +528,10 @@ check("opt out", r.error == nil, r.error)
 eq("opt out is one commit", #log0.commits, n_commits + 1)
 eq("picture removed", node.children[2].fill, nil)
 eq("stand-in text back", node.children[2].children[1].enabled, nil)
-eq("record gone", node.pen.lab and node.pen.lab.preview, nil)
-eq("flag gone", node.pen.lab and node.pen.lab.keepPreview, nil)
+eq("record gone", node[SavedNames.KEY].lab and node[SavedNames.KEY].lab.preview, nil)
+eq("flag gone", node[SavedNames.KEY].lab and node[SavedNames.KEY].lab.keepPreview, nil)
 r = Ext.lab(d0, { id = "L", set = { playLive = true } }, tell0, deps0)
-eq("play flag", node.pen.lab.playLive, true)
+eq("play flag", node[SavedNames.KEY].lab.playLive, true)
 r = Ext.lab(d0, { id = "L", set = { playLive = true } }, tell0, deps0)
 eq("no change, no commit", r.unchanged, true)
 r = Ext.lab(d0, { id = "bar" }, tell0, deps0)
@@ -548,7 +549,7 @@ check("failed edit reported", r.error ~= nil)
 eq("failed edit rolled back", logf.rollbacks, 1)
 eq("lab_of on a plain node", next(B.lab_of({})), nil)
 check("lab_change on a non-browser node", B.lab_change({ id = "x" }, { playLive = true }) == nil)
-local ops = B.preview_ops({ id = "L", pen = { node = { type = "browser" } }, children = {} }, "media:x", {}, NULL)
+local ops = B.preview_ops({ id = "L", [SavedNames.KEY] = { node = { type = "browser" } }, children = {} }, "media:x", {}, NULL)
 check("no page part: refused", ops == nil)
 
 ------------------------------------------------------------------------------

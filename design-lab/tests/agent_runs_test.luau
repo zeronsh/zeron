@@ -1,5 +1,5 @@
 --!nonstrict
--- engine/agent_runs.luau (lane 24, Pen parity 168-176, 183): planning,
+-- engine/agent_runs.luau (lane 24, parity 168-176, 183): planning,
 -- briefs, exploration previews, worker states, leases, persistence, refs,
 -- chips, usage accounting and presence.
 -- Run from design-lab: luau tests/agent_runs_test.luau

@@ -10,7 +10,7 @@ a PASS line per check, and maps their named checks to each audit clause:
 
 Suites: tests/vector_edit_test.luau (pen, point editing and edits driven by
 pointer and key events through the real engine/edit, engine/ops,
-engine/vector_op and the Pen exporter), tests/vector_inspector_test.luau
+engine/vector_op and the file format exporter), tests/vector_inspector_test.luau
 (Vector section and palette rows against a ui stub that refuses userdata)
 and tests/vector_path_test.luau (the path model). A clause passes when
 every check mapped to it passed; "not run" means the output predates that
@@ -34,7 +34,7 @@ SCRATCH = Path(os.environ.get("DEVTMP", Path.home() / "Documents/dev/tmp"))
 E, I, P = "vector_edit", "vector_inspector", "vector_path"
 CLAUSES = {
     "045": [
-        ("Pen clicks add corner points; clicking the first point closes", E,
+        ("the file format clicks add corner points; clicking the first point closes", E,
          ["pen takes the press", "drafting", "closed and finished", "a path", "closed geometry"]),
         ("Enter or Esc finish an open path; a lone point is dropped", E,
          ["open path", "open path stroked, no fill", "single point dropped"]),
@@ -105,12 +105,12 @@ CLAUSES = {
     ],
     "051": [
         ("Nonzero and even-odd winding", E, ["even-odd", "nonzero clears"]),
-        ("Auto viewBox refits; fixed keeps it; Pen export keeps the choice", E,
-         ["auto refits", "fixed marked", "fixed keeps viewBox and box", "Pen export: auto viewBox",
-          "Pen export keeps a fixed viewBox"]),
+        ("Auto viewBox refits; fixed keeps it; the file format export keeps the choice", E,
+         ["auto refits", "fixed marked", "fixed keeps viewBox and box", "the file format export: auto viewBox",
+          "the file format export keeps a fixed viewBox"]),
         ("Rotated layers: other points stay on the board", E, ["rotated: moved point", "rotated: others stay"]),
         ("Rectangle, ellipse, polygon to path in place", E, ["converted in place", "shape keys gone"]),
-        ("Pen lines stay paths once their points change", E, ["edited line exports as a path", "untouched line exports as a line"]),
+        ("the file format lines stay paths once their points change", E, ["edited line exports as a path", "untouched line exports as a line"]),
         ("Icons to paths with their paint", E,
          ["icon converted", "icon colour strokes the path", "icon points stay on the board (rotated)",
           "converted icon exports as a path", "filled icon keeps its fill"]),

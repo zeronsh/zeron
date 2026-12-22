@@ -1,4 +1,4 @@
--- The Design canvas's camera extras (Pen 2.0.2 parity, lane 04): the
+-- The Design canvas's camera extras (version 2.0.2 parity, lane 04): the
 -- zoom tool held on Z (click zooms in at the pointer, Alt+click out, a drag
 -- zooms to the region) with a magnifier badge at the pointer, momentum after
 -- pans, the wheel preferences, eased zoom commands, the pixel grid, pixel
@@ -71,7 +71,7 @@ function M.nudge(big: boolean): number
 	return Prefs.peek(if big then "big_nudge" else "small_nudge")
 end
 
--- The toast the toggles show (Pen's "Pixel grid visible" etc.).
+-- The toast the toggles show (the format's "Pixel grid visible" etc.).
 local TOASTS = {
 	pixel_grid = { "Pixel grid visible", "Pixel grid hidden" },
 	snap_pixels = { "Snap to pixel grid enabled", "Snap to pixel grid disabled" },
@@ -116,7 +116,7 @@ function M.prefs_panel(): any
 	return panel_state
 end
 
--- The grid's strength at full fade (Pen's 15 %).
+-- The grid's strength at full fade (the format's 15 %).
 M.GRID_ALPHA = 0.15
 
 local function is_quote(k: any): boolean
@@ -200,7 +200,7 @@ function M.attach(o: any): any
 		cam.go(x, y, z, animate)
 	end
 
-	-- The wheel, per the preferences (Pen's input handler; cam_math).
+	-- The wheel, per the preferences (the format's input handler; cam_math).
 	function cam.on_wheel(e: any, wheel: (number, number, number) -> (), pan: (number, number) -> ())
 		glide.cancel()
 		local kind, a, b = CamMath.wheel_action(e, {
@@ -231,7 +231,7 @@ function M.attach(o: any): any
 	end
 
 	-- Keys: Z held is the zoom tool; Shift+' the pixel grid; Ctrl+Shift+'
-	-- snap to pixel grid (Pen's).
+	-- snap to pixel grid (the format's).
 	function cam.key(k: any): boolean
 		if k.editing then
 			return false
@@ -317,7 +317,7 @@ function M.attach(o: any): any
 	end
 
 	-- The pixel grid: whole-point lines over the content above 400 %, as
-	-- Pen's (its shader darkens light pixels by 15 % and lightens dark ones,
+	-- the format's (its shader darkens light pixels by 15 % and lightens dark ones,
 	-- and leaves the empty canvas clear). Without a shader: a dark and a
 	-- light stroke, so a line shows on white, on black and on colour alike,
 	-- cut to the top-level layers' bounds (`boxes()`, Canvas rects).

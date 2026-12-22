@@ -1,8 +1,8 @@
--- Lane 06 fixture (audit 054): a Pen document whose layers carry the metadata
--- pen.dev writes: a DOM import (source page, tag, id, relative link, data-*),
+-- Lane 06 fixture (audit 054): a design file whose layers carry the metadata
+-- the reference editor writes: a DOM import (source page, tag, id, relative link, data-*),
 -- a link that must never become one (javascript:), an Unsplash photo credit,
 -- a note with its source, and a placeholder holding only Vu's private part.
--- Read by tests/pen/test_p06_metadata.luau (through the Pen converter) and
+-- Read by tests/file_format/test_p06_metadata.luau (through the file format converter) and
 -- tests/p06_ext_test.luau (the inspector's Metadata section). Synthetic data.
 return [==[
 {

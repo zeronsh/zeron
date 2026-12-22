@@ -1,11 +1,11 @@
 --!strict
--- Nondestructive image crop for image fills (Pen 2.x `transform`).
+-- Nondestructive image crop for image fills (version 2.x `transform`).
 --
--- A Pen image fill may carry `transform = {a, b, c, d, tx, ty}`: it maps
+-- A file image fill may carry `transform = {a, b, c, d, tx, ty}`: it maps
 -- normalized image coordinates (0..1 across the picture) into the crop's 0..1
 -- box, so {2, 0, 0, 1, -1, 0} is the right half. The fill's mode then fits the
 -- crop into the shape as it would a whole picture. The stored pixels never
--- change: the crop is only this matrix, kept on the fill, written back to Pen
+-- change: the crop is only this matrix, kept on the fill, written back to the file format
 -- unchanged, and read by the board, PNG/PDF export and HTML export alike.
 --
 -- Here a crop is `{ x, y, w, h }` in normalized image coordinates (the part of
@@ -20,7 +20,7 @@ export type Crop = { x: number, y: number, w: number, h: number, m: { number }? 
 export type Rect = { x: number, y: number, w: number, h: number }
 
 local EPS = 1e-6
--- The smallest crop side, as a fraction of the picture (Pen's minimum handle
+-- The smallest crop side, as a fraction of the picture (the format's minimum handle
 -- distance is a pixel; a fraction keeps the math away from zero).
 M.MIN = 0.01
 
@@ -107,7 +107,7 @@ function M.is_full(crop: Crop?): boolean
 		or (math.abs(crop.x) < 1e-4 and math.abs(crop.y) < 1e-4 and math.abs(crop.w - 1) < 1e-4 and math.abs(crop.h - 1) < 1e-4)
 end
 
--- Kept inside the picture and at least M.MIN a side (the editor's rule; Pen's
+-- Kept inside the picture and at least M.MIN a side (the editor's rule; the format's
 -- cover mode keeps a crop inside the image too).
 function M.clamp(crop: Crop): Crop
 	local function n(v: any, default: number): number

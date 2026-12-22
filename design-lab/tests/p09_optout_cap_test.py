@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lane 09: font opt-outs wherever they sit in a .pen's list
+"""Lane 09: font opt-outs wherever they sit in a .the format's list
 (tests/p09_optout_cap_test.luau), on a private copy of the baseline with
 lanes 01 and 09 applied. Reuses p09_typography_test's synthetic fixtures;
 scratch goes under ~/Documents/dev/tmp (never /tmp) and is removed unless

@@ -1,6 +1,6 @@
 """Lane 07 Vector pen: Bezier authoring and point editing on the board.
 
-Audit 045-051: the pen draws cubic segments at subpixel positions (drag pulls
+Audit 045-051: the doc_file draws cubic segments at subpixel positions (drag pulls
 symmetric handles), Enter or a double-click edits the points of a path or a
 shape (rectangle, ellipse, polygon become a path in place), points, handles
 and segments move, insert, delete, join and cut, smooth and corner points,

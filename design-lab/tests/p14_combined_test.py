@@ -106,8 +106,8 @@ def main():
         for f in ("review_support.luau", "p02_service_test.luau", "p02_tab_test.luau", "components_test.luau"):
             if (t01 / f).is_file():
                 shutil.copy(t01 / f, lay / "tests" / f)
-        if (t01 / "pen").is_dir():
-            shutil.copytree(t01 / "pen", lay / "tests/pen")
+        if (t01 / "file_format").is_dir():
+            shutil.copytree(t01 / "file_format", lay / "tests/file_format")
 
         def long(text):
             return "[========[" + text + "]========]"

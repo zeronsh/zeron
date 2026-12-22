@@ -451,7 +451,7 @@ end
 do
 	local value = {}
 	Prefs.use({ get = function() return value end, peek = function() return value end, set = function(_, v) value = v end })
-	ok(Prefs.peek("pixel_grid") == true and Prefs.peek("wheel_zoom") == false and Prefs.peek("big_nudge") == 10, "Pen's defaults")
+	ok(Prefs.peek("pixel_grid") == true and Prefs.peek("wheel_zoom") == false and Prefs.peek("big_nudge") == 10, "the format's defaults")
 	ok(Prefs.set("big_nudge", 8.333) == 8.33 and Prefs.peek("big_nudge") == 8.33, "nudge in hundredths")
 	ok(Prefs.set("small_nudge", 0) == 0.01, "nudge has a floor")
 	ok(Prefs.set("small_nudge", 5000) == 1000, "and a ceiling")
@@ -725,7 +725,7 @@ do -- camera API (pages)
 	ok(#wheel_calls == 1 and near(wheel_calls[1][1], 1.5), "step eases to the next level")
 end
 
-do -- keys toggle the grid and pixel snapping, with Pen's toasts
+do -- keys toggle the grid and pixel snapping, with the format's toasts
 	toasts = {}
 	ok(cam.key({ key = '"', shift = true }) and Prefs.peek("pixel_grid") == false, "Shift+' hides the pixel grid")
 	ok(toasts[1] == "Pixel grid hidden", "toast")
@@ -743,7 +743,7 @@ do -- pixel grid layer
 	ok(#strokes == 2 and strokes[1].w == 1 and strokes[1].p == strokes[2].p, "one path stroked light then dark at 800 %")
 	ok(#strokes[1].p.ops == 2 * (100 + 75), "a line per point inside the panel: " .. #strokes[1].p.ops)
 	-- runtime: one theme colour (white in the dark theme) vanished on white
-	-- screens; Pen darkens light pixels and lightens dark ones
+	-- screens; the file format darkens light pixels and lightens dark ones
 	ok(strokes[1].color == "#ffffff26" and strokes[2].color == "#00000026", "light and dark at 15 %: " .. strokes[1].color .. " " .. strokes[2].color)
 	strokes = {}
 	cam.grid_layer(function() return { { 10, 10, 20, 5 } } end).draw(c, 800, 600)
@@ -869,7 +869,7 @@ do
 	ok(#rows == 0, "no camera rows on a selection")
 	Ext.context_menu(ctx, {}, add, function() end)
 	ok(#rows == 4 and rows[1].checked == true and rows[1].label == "Show pixel grid", "three checked toggles on the empty canvas")
-	ok(rows[4].label == "Canvas settings" and rows[4].checked == nil, "then Canvas settings (Pen's Settings row)")
+	ok(rows[4].label == "Canvas settings" and rows[4].checked == nil, "then Canvas settings (the format's Settings row)")
 	rows[3].fn()
 	ok(Prefs.peek("snap_objects") == false, "menu toggles snap to objects")
 	Prefs.reset()

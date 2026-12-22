@@ -1,7 +1,7 @@
 --!strict
 -- Lane 11: mesh gradient paints drawn with the canvas's own primitives.
 --
--- The mesh is cut into Pen's grid of small triangles (32 steps a patch
+-- The mesh is cut into the format's grid of small triangles (32 steps a patch
 -- side), each placed through the layer's full map (rotation and skew
 -- included) and filled natively: a linear gradient from one corner's colour
 -- to the next, and over it the third corner's colour fading in across the
@@ -28,7 +28,7 @@ local Mesh = require("./mesh_paint")
 
 local M = {}
 
-M.STEPS = 32 -- Pen's steps a patch side
+M.STEPS = 32 -- the format's steps a patch side
 M.FINAL_TRIS = 20000 -- most triangles in a final picture (large grids get fewer steps)
 M.BOARD_TRIS = 1600 -- the board's triangles while its bitmap is made
 M.GROW = 0.5 -- canvas units each opaque triangle is grown by (seams)
@@ -611,7 +611,7 @@ function M.fill(c: any, it: any, m: any, op: number, p: any, shape_path: any, ca
 		return true
 	end
 
-	-- A final picture: the triangles at Pen's grid, now.
+	-- A final picture: the triangles at the format's grid, now.
 	local isolate = opacity < 1 and feats ~= nil and feats.layer == true
 	if isolate or native_blend then
 		c:layer({ opacity = if isolate then opacity else nil, blend = if native_blend then mode else nil })

@@ -1,5 +1,6 @@
 --!nonstrict
--- Files (lane 03, reports/03-contract.md): a design as a .pen on disk.
+local SavedNames = require("../engine/saved_names")
+-- Files (lane 03, reports/03-contract.md): a design as a design file on disk.
 -- Save writes the linked file in place, Save As links a new one (optionally
 -- with its assets beside it), autosave follows edits, and a watch notices when
 -- another app changed the file. Every write is preceded by a recovery copy in
@@ -144,7 +145,7 @@ local function listen()
 				M.refresh(e.did)
 			end
 		end)
-		s:on("pen_check", function(e)
+		s:on("design_file_check", function(e)
 			if type(e) == "table" and type(e.did) == "string" then
 				rechecked[e.did] = true
 			end
@@ -291,12 +292,12 @@ local function write(source: any, file: any, prep: any, opts: any, done: (() -> 
 	end)
 end
 
--- Companions beside a picked .pen, one at a time (never overwriting).
+-- Companions beside a picked design file, one at a time (never overwriting).
 function M.companions(file: any, rows: { any }, done: (number, number, { string }) -> ())
 	local put_companion = native("write_companion")
 	local written, kept, failed = 0, 0, {}
 	if not put_companion then
-		done(0, 0, { "this Zeron build cannot write assets beside a file; use Export Pen project (.zip)" })
+		done(0, 0, { "this Zeron build cannot write assets beside a file; use Export design project (.zip)" })
 		return
 	end
 	local function step(i: number)
@@ -423,7 +424,7 @@ function M.save(source: any, opts: any?)
 			return
 		end
 		-- Re-grant after a restart: the save dialog, prefilled with the linked file.
-		ui.save_file({ title = `Confirm saving {link.name or Rules.basename(link.path)}`, directory = link.folder, name = link.name or Rules.basename(link.path), filters = { { "Pen document", { "pen" } } } }):after(function(f)
+		ui.save_file({ title = `Confirm saving {link.name or Rules.basename(link.path)}`, directory = link.folder, name = link.name or Rules.basename(link.path), filters = { { "design file", { SavedNames.KEY } } } }):after(function(f)
 			if not f then
 				return
 			end
@@ -471,7 +472,7 @@ function M.save(source: any, opts: any?)
 			write(source, file, prep, { expect = expect, quiet = opts.auto }, nil)
 		end, function(e)
 			set_busy(did, nil)
-			toast("Could not prepare the .pen", tostring(e), "danger")
+			toast("Could not prepare the design file", tostring(e), "danger")
 		end)
 	end
 	if opts.force then
@@ -506,8 +507,8 @@ end
 -- Writes this design to a newly chosen file and links it.
 function M.save_to(source: any, file: any, with_assets: boolean)
 	local did = source.did
-	if not Rules.is_pen(file.name or file.path) then
-		toast("Saved as a Pen document", "Pen opens files ending in .pen", nil)
+	if not Rules.is_design_file(file.name or file.path) then
+		toast("Saved as a design file", "the reference editor opens files ending in design file", nil)
 	end
 	set_busy(did, "save as")
 	call("file_prepare", { did = did, reason = "save as", assets = with_assets, path = file.path }, function(prep)
@@ -520,7 +521,7 @@ function M.save_to(source: any, file: any, with_assets: boolean)
 		write(source, file, prep, {}, nil)
 	end, function(e)
 		set_busy(did, nil)
-		toast("Could not prepare the .pen", tostring(e), "danger")
+		toast("Could not prepare the design file", tostring(e), "danger")
 	end)
 end
 
@@ -542,10 +543,10 @@ function M.save_as(source: any, with_assets: boolean?)
 	listen()
 	local st = M.status(source.did)
 	ui.save_file({
-		title = if with_assets then "Save .pen with its assets" else "Save as .pen",
-		name = Rules.pen_name(source.name or (st and st.name)),
+		title = if with_assets then "Save design file with its assets" else "Save as design file",
+		name = Rules.design_file_name(source.name or (st and st.name)),
 		directory = default_folder(st),
-		filters = { { "Pen document", { "pen" } } },
+		filters = { { "design file", { SavedNames.KEY } } },
 	}):after(function(f)
 		if not f then
 			return
@@ -558,11 +559,11 @@ function M.save_as(source: any, with_assets: boolean?)
 	end)
 end
 
--- A .pen copy elsewhere; this design stays linked where it was.
+-- A design file copy elsewhere; this design stays linked where it was.
 function M.save_copy(source: any)
 	listen()
 	local st = M.status(source.did)
-	ui.save_file({ title = "Save a copy", name = Rules.pen_name(`{source.name or "Design"} copy`), directory = default_folder(st), filters = { { "Pen document", { "pen" } } } }):after(function(f)
+	ui.save_file({ title = "Save a copy", name = Rules.design_file_name(`{source.name or "Design"} copy`), directory = default_folder(st), filters = { { "design file", { SavedNames.KEY } } } }):after(function(f)
 		if not f then
 			return
 		end
@@ -621,7 +622,7 @@ local function linked_file(source: any, need: string, done: (any) -> ())
 	local st = M.status(source.did)
 	local link = st and st.link
 	if not link then
-		toast("This design is a local copy", "Save it as a .pen first")
+		toast("This design is a local copy", "Save it as a design file first")
 		return
 	end
 	local file = M.grants[link.path]
@@ -629,7 +630,7 @@ local function linked_file(source: any, need: string, done: (any) -> ())
 		done(file)
 		return
 	end
-	ui.open_files({ title = `{need} {link.name or Rules.basename(link.path)}`, directory = link.folder, filters = { { "Pen document", { "pen" } } } }):after(function(files)
+	ui.open_files({ title = `{need} {link.name or Rules.basename(link.path)}`, directory = link.folder, filters = { { "design file", { SavedNames.KEY } } } }):after(function(files)
 		local f = files and files[1]
 		if not f then
 			return
@@ -663,7 +664,7 @@ function M.compare(source: any)
 	end)
 end
 
--- Upload the pictures a .pen links, then hand the rest to `done(assets)`.
+-- Upload the pictures a design file links, then hand the rest to `done(assets)`.
 local function upload(parts: { any }, done: ({ any }) -> ())
 	local assets = {}
 	local function step(i: number)
@@ -689,9 +690,9 @@ end
 M.upload = upload
 
 function M.companions_of(file: any, done: ({ any }) -> ())
-	local f = native("pen_assets")
-	if type(file.penAssets) == "table" then
-		done(file.penAssets)
+	local f = native(SavedNames.HOST_COMPANIONS)
+	if type(file[SavedNames.HOST_COMPANIONS_FIELD]) == "table" then
+		done(file[SavedNames.HOST_COMPANIONS_FIELD])
 		return
 	end
 	if not f then
@@ -830,7 +831,7 @@ end
 
 -- ── opening ─────────────────────────────────────────────────────────────
 
--- After an import from a picked file: a .pen becomes this design's file.
+-- After an import from a picked file: a design file becomes this design's file.
 function M.linked_open(made: any, file: any, text: string?)
 	if type(made) ~= "table" or not made.did or type(file) ~= "table" or type(file.path) ~= "string" then
 		return
@@ -838,7 +839,7 @@ function M.linked_open(made: any, file: any, text: string?)
 	listen()
 	M.grant(file)
 	M.last_folder = Rules.dirname(file.path)
-	if not Rules.is_pen(file.name or file.path) then
+	if not Rules.is_design_file(file.name or file.path) then
 		return
 	end
 	info_of(file, function(i)
@@ -871,7 +872,7 @@ function M.open_recent(panel: any, entry: any, open_design: ((string, string?) -
 		M.open_file(panel, file)
 		return
 	end
-	ui.open_files({ title = `Open {entry.name or Rules.basename(entry.path)}`, directory = Rules.dirname(entry.path), pen_assets = true }):after(function(files)
+	ui.open_files({ title = `Open {entry.name or Rules.basename(entry.path)}`, directory = Rules.dirname(entry.path), [SavedNames.HOST_COMPANIONS] = true }):after(function(files)
 		local f = files and files[1]
 		if f then
 			M.open_file(panel, f)
@@ -1008,7 +1009,7 @@ function M.drop(files: { any }, where: string, panel: any?, source: any?, edit: 
 		M.drop_image(f, source, edit)
 	end
 	if #refused > 0 then
-		toast(`{#refused} file{if #refused == 1 then "" else "s"} not supported here`, "Drop .pen, .zdesign, SVG, HTML or ZIP designs, images or fonts", "danger")
+		toast(`{#refused} file{if #refused == 1 then "" else "s"} not supported here`, "Drop design file, .zdesign, SVG, HTML or ZIP designs, images or fonts", "danger")
 	end
 end
 
@@ -1146,7 +1147,7 @@ function M.chip(source: any, Kit: any, L: any, Look: any): Node
 				table.insert(items, ui.column {
 					id = "lab-file-where", px = 8, py = 6, gap = 2,
 					text("Local copy", { weight = 600 }),
-					text("Kept in Design Lab. Save as .pen to work in a file.", { color = L.faint }),
+					text("Kept in Design Lab. Save as design file to work in a file.", { color = L.faint }),
 				})
 			end
 			if s.state == "paused" and link and type(link.paused) == "table" then
@@ -1161,7 +1162,7 @@ function M.chip(source: any, Kit: any, L: any, Look: any): Node
 				end, { disabled = s.busy ~= nil }))
 			end
 			table.insert(items, Kit.menu_sep(L))
-			table.insert(items, row(if link then "Save" else "Save as .pen…", M.KEYS.save, function()
+			table.insert(items, row(if link then "Save" else "Save as design file…", M.KEYS.save, function()
 				M.save(source)
 			end, { disabled = s.busy ~= nil }))
 			table.insert(items, row("Save as…", M.KEYS.save_as, function()
@@ -1205,8 +1206,8 @@ function M.chip(source: any, Kit: any, L: any, Look: any): Node
 				end))
 			end
 			table.insert(items, Kit.menu_sep(L))
-			table.insert(items, row("Export Pen project (.zip)…", nil, function()
-				require("./lab").save(source, "pen-project")
+			table.insert(items, row("Export design project (.zip)…", nil, function()
+				require("./lab").save(source, (SavedNames.KEY .. "-project"))
 			end))
 			return ui.column { id = "lab-file-menu", w_full = true, table.unpack(items) }
 		end
@@ -1293,22 +1294,22 @@ function M.chip(source: any, Kit: any, L: any, Look: any): Node
 					table.insert(rows, names(plan.missing, "Missing, references kept"))
 					table.insert(rows, names(plan.refused, "Skipped, outside the project folders"))
 					if not can then
-						table.insert(rows, text("This Zeron build cannot write assets beside a file. Use Export Pen project (.zip).", { color = L.danger }))
+						table.insert(rows, text("This Zeron build cannot write assets beside a file. Use Export design project (.zip).", { color = L.danger }))
 					end
 				end
 				table.insert(rows, names(check.issues, "Needs repair, references kept"))
 				table.insert(rows, names(check.losses, "Lost since this file was opened"))
 				local buttons = {}
 				if plan then
-					table.insert(buttons, { if can then `Save with {#plan.write} assets` else "Save .pen only", function() M.confirm_deps(source, v, can) end, "primary", "lab-file-deps-save" })
-					table.insert(buttons, { "Save .pen only", function() M.confirm_deps(source, v, false) end, "secondary" })
+					table.insert(buttons, { if can then `Save with {#plan.write} assets` else "Save design file only", function() M.confirm_deps(source, v, can) end, "primary", "lab-file-deps-save" })
+					table.insert(buttons, { "Save design file only", function() M.confirm_deps(source, v, false) end, "secondary" })
 				else
 					table.insert(buttons, { "Save anyway", function() M.confirm_deps(source, v, false) end, "primary", "lab-file-deps-save" })
 				end
 				table.insert(buttons, { "Cancel", close, "ghost" })
 				table.insert(rows, 1, text(v.file.path, { color = L.faint, truncate = true }))
 				table.insert(rows, actions(buttons))
-				return card("lab-file-deps", if plan then "Save with assets" elseif v.mode == "save" then "Save with problems?" else "Save as .pen with problems?", rows)
+				return card("lab-file-deps", if plan then "Save with assets" elseif v.mode == "save" then "Save with problems?" else "Save as design file with problems?", rows)
 			elseif v.kind == "recover" then
 				return M.recovery_view(L, Kit, Look, { did = did, close = close })
 			end
@@ -1331,7 +1332,7 @@ function M.chip(source: any, Kit: any, L: any, Look: any): Node
 				return `{s.state}|{s.busy or ""}`
 			end, function(key: string): Node
 				local state, b = string.match(key, "^([^|]*)|(.*)$")
-				local icon = if b ~= "" then "loader" elseif state == "local" then "cloud" elseif state == "saved" then "link" elseif state == "unsaved" then "pencil" else "alert"
+				local icon = if b ~= "" then "loader" elseif state == "local" then "cloud" elseif state == "saved" then "link" elseif state == "unsaved" then SavedNames.SCRIPT_GLOBAL else "alert"
 				local color = if state == "conflict" or state == "error" or state == "paused" then L.danger else L.faint
 				return ui.div { color = color, Kit.icon(icon, 14) }
 			end, { shrink = 0 }),
@@ -1508,7 +1509,7 @@ end
 function M.drop_zone(where: string, panel: any, source: any?, child: Node, edit: any?): Node
 	return component(function(): Node
 		local over = ui.use_state(false)
-		local label = if where == "home" then "Drop .pen, design files or fonts to open" else "Drop to open designs, add images or load fonts"
+		local label = if where == "home" then "Drop design file, design files or fonts to open" else "Drop to open designs, add images or load fonts"
 		local scrim = nil
 		local okd, DropOverlay = pcall(function() return require("@ds/drop_overlay") end)
 		if okd and type(DropOverlay) == "function" then

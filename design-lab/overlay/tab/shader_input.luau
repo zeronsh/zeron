@@ -1,15 +1,15 @@
 --!nonstrict
 -- Inputs for a project shader (engine/lab_shader.luau M.scene roles),
 -- captured once per scene revision with the reference drawing path:
---   object      the layer's own paints below the shader (pencil:object in a fill)
---   background  everything drawn before the layer, ancestors included (pencil:background)
---   content     the layer with its children, strokes and effects (pencil:object in an effect)
+--   object      the layer's own paints below the shader (@object in a fill)
+--   background  everything drawn before the layer, ancestors included (@background)
+--   content     the layer with its children, strokes and effects (@object in an effect)
 --   mask        the layer's shape or glyphs in white (@sdf, and live text coverage)
 -- All in the layer's box, at most 768 px a side; a turned layer is drawn
 -- turned back, in its own space (the worker turns the output again). Nothing outside the root is
 -- drawn. Pictures are loaded first so a pending one never becomes an input.
 local MAX_SIDE = 768
--- (an input with nothing in it: transparent, as Pen samples an empty layer)
+-- (an input with nothing in it: transparent, as the reference editor samples an empty layer)
 local EMPTY = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg=="
 
 local function region(it: any, text: boolean?): any
@@ -122,7 +122,7 @@ return function(ui: any, src: any, done: (png: string?) -> ())
 		end
 		local nodes = nodes_for(root, at, role, roles.layer or 1)
 		if not nodes or #nodes == 0 then
-			-- (nothing under the shader: a transparent input, as in Pen)
+			-- (nothing under the shader: a transparent input, as in the file format)
 			pngs[role] = EMPTY
 			return step(k + 1)
 		end

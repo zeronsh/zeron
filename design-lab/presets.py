@@ -162,7 +162,7 @@ def spent(blob):
 def prepare(doc, key, renders, blob):
     """Tag preset-made shader paints in ``doc`` and return (doc, {"preset/<id>-<n>": module key}).
 
-    doc: decoded examples list (e.g. aurora.pen.json). key: shader id without "shader/".
+    doc: decoded examples list (e.g. aurora[KEY].json). key: shader id without "shader/".
     renders: Path of the render.cjs --all output. blob: base64 text -> module key.
     The input is not modified; a tagged copy is returned. Missing or invalid posters, an absent
     presets/index.json, or an exhausted budget leave paints untagged.

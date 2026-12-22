@@ -1,4 +1,5 @@
 --!nonstrict
+local SavedNames = require("../../engine/saved_names")
 -- (design-lab vector pen, lane 07) The Vector section under Properties and
 -- the palette's point editing actions (reports/CONTRACT-01.md §3).
 --
@@ -291,7 +292,7 @@ local Section = function(p: { ctx: any, layer: string, t: string? }): Node
 		Kit.button(L, {
 			id = "vector-edit-points",
 			label = if editing then "Done" else "Edit points",
-			icon = if editing then "check" else "pen",
+			icon = if editing then "check" else SavedNames.KEY,
 			grow = 1,
 			on_click = function()
 				if editing then

@@ -1,9 +1,9 @@
 """Lane 13 Components (audit 085-091).
 
-Any drawable layer can be a Component (Pen's reusable shapes, text and
-icons, no frame wrapper), variant sets follow Pen's wildcard axes with
+Any drawable layer can be a Component (the format's reusable shapes, text and
+icons, no frame wrapper), variant sets follow the format's wildcard axes with
 duplicate, unreachable and coverage checks, instances swap their Component,
-named slots keep their content as live overrides (Pen's
+named slots keep their content as live overrides (the format's
 ``descendants[slot] = {children}``), and Go to main component keeps a back
 stack. New modules: engine/comp_variants, engine/comp_ops,
 engine/ext/p13_components (service), tab/comp_nav and tab/ext/p13_components
@@ -58,7 +58,7 @@ PROTO = [
      'local Resolve = require("./resolve")\nlocal CompV = require("./comp_variants") ' + MARK + '\n'),
     ('if n.type == "frame" and n.reusable == true and type(n.variant) == "table" and type(n.variant.set) == "string" and type(n.id) == "string" then',
      'if n.reusable == true and CompV.TYPES[n.type] and type(n.variant) == "table" and type(n.variant.set) == "string" and type(n.id) == "string" then'),
-    # Pen's lookup with wildcard axes (comp_variants.find)
+    # the format's lookup with wildcard axes (comp_variants.find)
     (("function M.variant_find(", "-- Lint (step 4): sets whose members"),
      "function M.variant_find(vs: any, set: string, want: any, base: any?): string? " + MARK + "\n"
      "\tlocal s = vs.sets[set]\n"
@@ -105,7 +105,7 @@ EDIT = [
      'if prefix ~= nil or (n.type ~= nil and not CompV.TYPES[n.type]) then\n'
      '\t\t\tself:fail(`{pre}variant goes on a Component (a layer with reusable = true)`)'),
     ('if n.type ~= "frame" or n.reusable ~= true or f.parent ~= nil then',
-     'if not CompV.is_component(n) or (f.parent ~= nil and type(f.parent.variantSet) ~= "string" and not (type(f.parent.pen) == "table" and f.parent.pen.type == "variants")) then'),
+     'if not CompV.is_component(n) or (f.parent ~= nil and type(f.parent.variantSet) ~= "string" and not (type(f.parent[SavedNames.KEY]) == "table" and f.parent[SavedNames.KEY].type == "variants")) then'),
     # editing what a slot holds edits its stored node
     ('\tlocal inst = f.node\n\tif type(inst.descendants) ~= "table" then\n\t\tinst.descendants = {}\n\tend',
      '\tdo ' + MARK + ' a slot\'s content\n'
@@ -132,7 +132,7 @@ AGENT = [
      '    env.Material = api("Material", require("./library").material)'),
 ]
 
-PEN = [
+DESIGN_FILE = [
     # no frame around reusable shapes, text and icons
     ('\tif t == "frame" or t == "group" or t == "variants" then\n\t\treturn false\n\tend\n'
      '\tif t == "ref" and n.children ~= nil then',
@@ -175,7 +175,7 @@ PEN = [
      '\t\t\t\to.children = kids\n'
      '\t\t\t\tv2 = o\n'
      '\t\t\telseif val.children ~= nil and found then\n\t\t\t\t-- a children override: the node, replaced'),
-    # export: a set's container is Pen's variants node
+    # export: a set's container is the format's variants node
     ('\t\telseif st.type == "variants" then\n\t\t\tptype_out = "variants"\n\t\t\tout.reusable = copy(st.axes)\n\t\tend',
      '\t\telseif st.type == "variants" or type(vn.variantSet) == "string" then ' + MARK + '\n'
      '\t\t\tptype_out = "variants"\n'
@@ -214,8 +214,8 @@ PEN = [
      '\t\tend\n'
      '\tend\n\tif type(st.inline) == "table" then'),
     # members of sets, for refs made in the Lab
-    ('\t\t\tif type(n.id) == "string" and self.to_pen[n.id] == nil then\n\t\t\t\tself.pen_used[n.id] = true\n\t\t\tend\n\t\t\tself:scan(n.children)',
-     '\t\t\tif type(n.id) == "string" and self.to_pen[n.id] == nil then\n\t\t\t\tself.pen_used[n.id] = true\n\t\t\tend\n'
+    ('\t\t\tif type(n.id) == "string" and self.to_design_file[n.id] == nil then\n\t\t\t\tself.design_file_used[n.id] = true\n\t\t\tend\n\t\t\tself:scan(n.children)',
+     '\t\t\tif type(n.id) == "string" and self.to_design_file[n.id] == nil then\n\t\t\t\tself.design_file_used[n.id] = true\n\t\t\tend\n'
      '\t\t\tif type(n.variantSet) == "string" or (type(st) == "table" and st.type == "variants") then ' + MARK + '\n'
      '\t\t\t\tself.members = self.members or {}\n'
      '\t\t\t\tfor _, c in list(n.children) do\n'
@@ -238,11 +238,11 @@ PEN = [
      '\t\t\t\t\tbreak\n'
      '\t\t\t\tend\n'
      '\t\t\tend\n'
-     '\t\t\tout.ref = self:pen_id(box.id)\n'
+     '\t\t\tout.ref = self:design_file_id(box.id)\n'
      '\t\t\tout.variant = pick or copy(s.props[vref])\n'
      '\t\tend\n'
      '\telseif st.variant ~= nil then\n\t\tout.variant = copy(st.variant)\n\tend\n\tif st.reusable == false then\n\t\tout.reusable = false\n\tend\n\tlocal vd'),
-    # a slot's content back to Pen nodes
+    # a slot's content back to the file format nodes
     ('\t\telseif type(val) == "table" then\n\t\t\tpv = copy(val)\n\t\t\tself:props(pv, nil, false)\n',
      '\t\telseif type(val) == "table" then\n\t\t\tpv = copy(val)\n\t\t\tself:props(pv, nil, false)\n'
      '\t\t\tif type(val.children) == "table" then ' + MARK + '\n'
@@ -305,7 +305,7 @@ def apply(root, patch):
     patch(root, "engine/edit", EDIT)
     patch(root, "engine/ops", OPS)
     patch(root, "engine/agent", AGENT)
-    patch(root, "engine/pen", PEN)
+    patch(root, "engine/design_file", DESIGN_FILE)
     patch(root, "tab/props", PROPS)
     patch(root, "tab/shell", SHELL)
     with parity_lib.manifest(root) as m:

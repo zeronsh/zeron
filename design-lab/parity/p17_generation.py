@@ -42,9 +42,9 @@ GENERATE_NEW = '''    env.Generate = api("Generate", function(id, prompt, kind, 
         table.insert(draft.generation, {layer=id, prompt=prompt, kind=kind or "image", opts=o})
     end)'''
 
-FORGET_OLD = 'require("./engine/pen_project").forget(did)'
+FORGET_OLD = 'require("./engine/design_project").forget(did)'
 FORGET_NEW = ('pcall(function() require("./engine/library").generation.jobs.forget(did) end)\n    '
-              'require("./engine/pen_project").forget(did)')
+              'require("./engine/design_project").forget(did)')
 
 
 def packed_guides(root):
