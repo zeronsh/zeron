@@ -500,18 +500,58 @@ impl Zeron {
             .to_owned())
     }
 
-    pub async fn queue_message(&self, chat_id: &str, text: &str) -> anyhow::Result<String> {
+    /// Queue a command once: a send whose message id the chat already holds
+    /// comes back as the earlier send's id, with `true`.
+    pub async fn queue_command_once(
+        &self,
+        chat_id: &str,
+        payload: &SessionCommandPayload,
+    ) -> anyhow::Result<(String, bool)> {
+        let command = serde_json::to_value(payload).context("serialize command")?;
         let reply = self
             .call(
-                methods::QUEUE_MESSAGE,
-                json!({ "chatId": chat_id, "text": text, "holdForTurnEnd": true }),
+                methods::QUEUE_COMMAND,
+                json!({ "chatId": chat_id, "command": command }),
             )
             .await?;
-        Ok(reply
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned())
+        Ok((
+            reply
+                .get("commandId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            reply.get("duplicate").and_then(Value::as_bool).unwrap_or(false),
+        ))
+    }
+
+    /// Where a sent command stands (`status`, `resolution`, `reason`, `expiresAt`).
+    pub async fn command_pickup(&self, chat_id: &str, command_id: &str) -> anyhow::Result<Value> {
+        self.call(
+            methods::COMMAND_PICKUP,
+            json!({ "chatId": chat_id, "commandId": command_id }),
+        )
+        .await
+    }
+
+    pub async fn queue_message(
+        &self,
+        chat_id: &str,
+        text: &str,
+        id: Option<&str>,
+    ) -> anyhow::Result<(String, bool)> {
+        let mut params = json!({ "chatId": chat_id, "text": text, "holdForTurnEnd": true });
+        if let Some(id) = id {
+            params["id"] = json!(id);
+        }
+        let reply = self.call(methods::QUEUE_MESSAGE, params).await?;
+        Ok((
+            reply
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            reply.get("duplicate").and_then(Value::as_bool).unwrap_or(false),
+        ))
     }
 
     pub async fn resolve_chat(&self, key: &str) -> anyhow::Result<Chat> {
