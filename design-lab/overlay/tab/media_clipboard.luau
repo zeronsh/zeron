@@ -400,8 +400,13 @@ end
 -- The open board, as canvas.luau last drew it: drops outside the board (on a
 -- panel, through lane 03's editor drop zone) still land on it.
 M.canvas = nil :: any
+local boards = require("./pointer").still_open.of(M)
 function M.attach(source: any, index: () -> any, view: any, selection: () -> { string })
-	M.canvas = { source = source, index = index, view = view, selection = selection }
+	boards.put("canvas", view, { source = source, index = index, view = view, selection = selection })
+end
+-- That board closed (`view` is its own, also beside another board of the same Design).
+function M.detach(view: any)
+	boards.drop("canvas", view)
 end
 
 -- The board's `on_file_drop` (canvas.luau builds it on every draw, which

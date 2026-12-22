@@ -71,6 +71,7 @@ end
 
 -- did → controller (the pin tool's save hook finds its board here)
 M.by_did = {} :: { [string]: any }
+local boards = require("./pointer").still_open.of(M.by_did)
 
 -- Decoded pictures by image key, shared by every board in the window.
 local pics: { [string]: any } = {}
@@ -150,7 +151,7 @@ function M.new(o: any): any
 	fb.board_draft = ui.state("lab.draft." .. did, "")
 	local loading = false
 	local again = false
-	M.by_did[did] = fb
+	boards.put(did, fb, fb)
 
 	function fb.load()
 		if loading then
@@ -640,9 +641,7 @@ function M.new(o: any): any
 				end
 			end)
 		end
-		if M.by_did[did] == fb then
-			M.by_did[did] = nil
-		end
+		boards.drop(did, fb) -- (another tab on this Design keeps its own)
 	end
 
 	fb.List = function(lo: any): Node

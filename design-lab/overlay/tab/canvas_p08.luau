@@ -234,6 +234,7 @@ function M.release(ctx: any)
 	end
 	editors[ctx] = nil
 	gone[ctx] = true
+	M.last_index = nil -- (it may be this editor's; an open board's next draw sets its own)
 	if pending_import and pending_import.editor == ctx then
 		pending_import = nil
 	end
@@ -406,8 +407,14 @@ M.invert = invert
 
 -- The selected ellipse whose handles show: one ellipse selected, outside an
 -- instance, at least 16 view pixels wide and high.
--- The board's latest index (palette checks read node types from it).
+-- The latest index a board drew, for an editor without a Canvas of its own.
 M.last_index = nil :: any
+-- This editor's own index (palette checks read node types from it).
+function M.index_of(ctx: any): any
+	local api = ctx and ctx.api and ctx.api()
+	local own = api and api.index and api.index:peek()
+	return own or M.last_index
+end
 
 function M.arc_target(index: any, sel: { string }, view: any): any
 	if index then

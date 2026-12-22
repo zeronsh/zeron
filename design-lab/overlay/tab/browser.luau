@@ -2096,6 +2096,7 @@ end
 -- selection): ends a presentation, else freezes this window's live board
 -- layer. False when there is neither, so Escape keeps its usual meaning.
 local esc_ctx: { [string]: any } = {}
+local editors = require("./pointer").still_open.of(esc_ctx)
 function M.escape(did: string?): boolean
 	local ctx = if did then esc_ctx[did] else nil
 	if M.presenting() and ctx then
@@ -2425,9 +2426,12 @@ end
 -- workspace, the presentation, plus the watches they need.
 
 function M.Overlay(ctx: any, which: string): any
-	esc_ctx[ctx.source.did] = ctx
+	editors.put(ctx.source.did, ctx, ctx)
 	if which == "board" then
 		return ui.component(function(): any
+			ui.on_cleanup(function()
+				editors.drop(ctx.source.did, ctx)
+			end)
 			ui.on_cleanup(M.watch(ctx.source.did))
 			local off = service():on("browser_preview", function(o: any)
 				if type(o) == "table" and type(o.url) == "string" and (o.did == nil or o.did == ctx.source.did) then

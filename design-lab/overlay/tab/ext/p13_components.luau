@@ -51,7 +51,7 @@ end
 local wired = false
 local function setup(ctx: any)
 	-- (this tab's canvas for its source; every tab shares this module)
-	Nav.bind(ctx.source, ctx.api)
+	Nav.bind(ctx.source, ctx.api, ctx)
 	if wired then
 		return
 	end

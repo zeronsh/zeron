@@ -186,7 +186,7 @@ local function pagesBody(L, props, r)
 				end),
 			},
 		}
-	end)
+	end)({})
 end
 
 local function reportBody(L, r)
@@ -245,7 +245,7 @@ function M.Sheet(props)
 		return "none"
 	end, function(key: string): any
 		if key == "none" then
-			return ui.div {}
+			return ui.div { absolute = true, w = 0, h = 0, pointer_events = "none" }
 		end
 		local r = request:peek()
 		local title = if r.mode == "report" then "Figma import" else "Import from Figma"

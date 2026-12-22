@@ -287,7 +287,7 @@ function M.inspector(ctx: any, ids: { string }): any
 			end
 			return ui.div { id = "p10-compositing", w_full = true, Kit.section(L, "Compositing", nil, body) }
 		end, { w_full = true })
-	end)
+	end)({})
 end
 
 return M

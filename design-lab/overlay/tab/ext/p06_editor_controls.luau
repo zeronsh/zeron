@@ -300,8 +300,12 @@ end
 
 function M.actions(ctx: any, add: (a: any) -> ())
 	-- a number field's refused expression says why (tab/p06_calc)
+	-- (only the toast, never `ctx`: this stays when the editor closes)
+	local say = ctx.toast
 	require("../p06_calc").on_refused = function(text: string, why: string)
-		toast(ctx, "Not a number", `{text}: {why}`, "danger")
+		if say then
+			say("Not a number", `{text}: {why}`, "danger")
+		end
 	end
 	local focused = C.focus(ctx.source):peek()
 	-- (the palette keeps its rows while it lives: one label for both ways)

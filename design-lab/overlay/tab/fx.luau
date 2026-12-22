@@ -210,8 +210,17 @@ end
 
 -- Plan ---------------------------------------------------------------------------
 
+-- (a plan never keeps its list, the weak key here: Luau would free neither. It has it only
+-- while `cur`.)
 local plans = setmetatable({}, { __mode = "k" })
 local cur: any = nil -- the plan of the root being drawn
+
+local function let_go()
+	if cur then
+		cur.nodes = nil
+	end
+	cur = nil
+end
 
 -- Native layers (reports/render-native.md) ----------------------------------------
 -- A host whose renderers draw isolated groups says so in `c:features()`: each
@@ -268,7 +277,7 @@ local function map_of(it: any): any
 end
 
 local function plan(nodes: { any }): any
-	local P = { nodes = nodes, parent = {}, op = {}, blur = {}, hidden = {}, any = false, by_id = {}, holes = {}, own_holes = {}, m = {}, b = {} }
+	local P = { nodes = nil :: any, parent = {}, op = {}, blur = {}, hidden = {}, any = false, by_id = {}, holes = {}, own_holes = {}, m = {}, b = {} }
 	local stack = {}
 	for i, it in nodes do
 		while #stack > 0 and stack[#stack].last < i do
@@ -346,8 +355,8 @@ end
 function M.begin(root: any)
 	M.stats.begins += 1
 	local nodes = root and root.nodes
+	let_go() -- (a draw that failed never got to `finish`)
 	if not nodes or not Draw then
-		cur = nil
 		return
 	end
 	local p = plans[nodes]
@@ -357,6 +366,7 @@ function M.begin(root: any)
 	end
 	cur = if p.any then p else nil
 	if cur then
+		cur.nodes = nodes
 		cur.open = {}
 		cur.layered = {}
 	end
@@ -365,7 +375,7 @@ end
 -- (tests) forget cached plans
 function M.reset()
 	plans = setmetatable({}, { __mode = "k" })
-	cur = nil
+	let_go()
 	nat_canvas, nat = nil, nil
 	M.stats = { begins = 0, planned = 0, regions = 0, holes = 0 }
 end
@@ -1133,7 +1143,7 @@ function M.finish(c: any)
 			close_entry(c, e)
 		end
 	end
-	cur = nil
+	let_go()
 	nat_canvas, nat = nil, nil
 end
 
@@ -1160,7 +1170,7 @@ function M.report(root: any): { any }
 			table.insert(out, { id = it.id, support = C.support(it, ctx) })
 		end
 	end
-	cur = nil
+	let_go()
 	return out
 end
 

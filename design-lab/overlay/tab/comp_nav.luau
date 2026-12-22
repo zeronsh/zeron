@@ -160,19 +160,45 @@ end
 -- Shows `id`: lane 02 switches to its page, waits for it on the board,
 -- selects it and fits its Screen at most 100%. Without pages: select it and
 -- fit it, again at most 100% (never the canvas's maximum zoom).
--- each tab's canvas, by its source (weak: a closed Design's source goes)
-local apis: { [any]: () -> any } = setmetatable({}, { __mode = "k" }) :: any
-function M.bind(source: any, api: (() -> any)?)
-	if type(source) == "table" then
-		apis[source] = api
+-- The canvases showing a source, the newest bound last (two tabs can show one Design). A canvas
+-- leads to its source, the weak key here, and Luau never frees such a pair: `forget` takes an
+-- editor's own canvas out, or a closed Design would stay in memory whole.
+local apis: { [any]: { () -> any } } = setmetatable({}, { __mode = "k" }) :: any
+local function unbind(source: any, api: any)
+	local list = if type(source) == "table" then apis[source] else nil
+	local i = list and table.find(list, api)
+	if i then
+		table.remove(list :: any, i)
+		if #(list :: any) == 0 then
+			apis[source] = nil
+		end
 	end
+end
+-- `editor`, when the canvas is one's: a closed one binds nothing any more.
+function M.bind(source: any, api: (() -> any)?, editor: any?)
+	if type(source) ~= "table" or (editor ~= nil and closed[editor]) then
+		return
+	end
+	if not api then
+		apis[source] = nil
+		return
+	end
+	local list = apis[source]
+	if list and list[#list] == api then
+		return
+	end
+	unbind(source, api)
+	list = apis[source] or {}
+	apis[source] = list
+	table.insert(list, api)
 end
 
 -- `via` (see the top) as (editor?, canvas getter?)
 local function resolve(source: any, via: any): (any?, (() -> any)?)
 	local editor = if type(via) == "table" then via else nil
 	local api = if editor then editor.api elseif type(via) == "function" then via else nil
-	api = api or (if type(source) == "table" then apis[source] else nil) or M.api
+	local bound = if type(source) == "table" then apis[source] else nil
+	api = api or (bound and bound[#bound]) or M.api
 	if editor and api then
 		-- (a forgotten editor's canvas is gone: late callbacks find none)
 		local inner = api
@@ -190,8 +216,8 @@ function M.api_for(source: any, via: any): (() -> any)?
 	return api
 end
 
--- The editor went (its tab closed): its stack and claims go, and anything
--- still on its way to it does nothing.
+-- The editor went (its tab closed): its stack, claims and canvas go, and
+-- anything still on its way to it does nothing.
 local claims: { [any]: { (string, any) -> () } } = setmetatable({}, { __mode = "k" }) :: any
 function M.forget(editor: any)
 	if type(editor) ~= "table" then
@@ -200,6 +226,7 @@ function M.forget(editor: any)
 	closed[editor] = true
 	ed_stacks[editor] = nil
 	claims[editor] = nil
+	unbind(editor.source, editor.api)
 	changed(editor)
 end
 function M.is_open(editor: any): boolean

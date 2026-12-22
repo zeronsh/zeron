@@ -244,8 +244,8 @@ local function summary(nd: any): any
 	}
 end
 
-local Section = function(p: { ctx: any, id: string, t: string? }): Node
-	local ctx, id = p.ctx, p.id
+local Section = function(p: { ctx: any, layer: string, t: string? }): Node
+	local ctx, id = p.ctx, p.layer
 	local L, Kit = ctx.L, ctx.Kit
 	local node = ui.use_state(nil :: any)
 	local _ = VE.panel and VE.panel:get()
@@ -507,7 +507,7 @@ return {
 		if not ok then
 			return nil
 		end
-		return ui.component(Section)({ ctx = ctx, id = id, t = t })
+		return ui.component(Section)({ ctx = ctx, layer = id, t = t })
 	end,
 	actions = function(ctx: any, add: any)
 		local function one(): (string?, string?)

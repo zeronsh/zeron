@@ -8,9 +8,9 @@ local ui = require("../pointer").ui
 local P08 = require("../canvas_p08")
 local Props = require("../shape_props_p08")
 
-local function kinds(ids: { string }): { string }
+local function kinds(ctx: any, ids: { string }): { string }
 	local out = {}
-	local index = P08.last_index
+	local index = P08.index_of(ctx)
 	for _, id in ids do
 		local n = index and index.by and index.by[id]
 		table.insert(out, if n and n.it then n.it.t else "")
@@ -18,11 +18,11 @@ local function kinds(ids: { string }): { string }
 	return out
 end
 
-local function all_of(ids: { string }, t: string): boolean
+local function all_of(ctx: any, ids: { string }, t: string): boolean
 	if #ids == 0 then
 		return false
 	end
-	for _, k in kinds(ids) do
+	for _, k in kinds(ctx, ids) do
 		if k ~= t then
 			return false
 		end
@@ -30,8 +30,8 @@ local function all_of(ids: { string }, t: string): boolean
 	return true
 end
 
-local function flex_frames(ids: { string }): boolean
-	local index = P08.last_index
+local function flex_frames(ctx: any, ids: { string }): boolean
+	local index = P08.index_of(ctx)
 	if #ids == 0 or not index or not index.by then
 		return false
 	end
@@ -77,7 +77,7 @@ end
 -- Pen's remove-layout: one unlayout op (frames keep their size, children
 -- stay put). False when no flex frame is selected.
 local function remove_flex(ctx: any, ids: { string }): boolean
-	if not flex_frames(ids) then
+	if not flex_frames(ctx, ids) then
 		return false
 	end
 	local nodes = {}
@@ -180,7 +180,7 @@ return {
 				label = `Ellipse: {a.label}`,
 				icon = "ellipse",
 				why = function(): string?
-					return if all_of(ctx.selection(), "ellipse") then nil else "Select ellipses"
+					return if all_of(ctx, ctx.selection(), "ellipse") then nil else "Select ellipses"
 				end,
 				run = function()
 					each(ctx, ctx.selection(), a.props, a.label)
@@ -192,7 +192,7 @@ return {
 			label = "Include stroke in layout",
 			icon = "layV",
 			why = function(): string?
-				return if flex_frames(ctx.selection()) then nil else "Select frames with flex layout"
+				return if flex_frames(ctx, ctx.selection()) then nil else "Select frames with flex layout"
 			end,
 			run = function()
 				toggle_include(ctx, ctx.selection())
@@ -204,7 +204,7 @@ return {
 			icon = "rows",
 			keys = { "⇧", "Alt", "A" },
 			why = function(): string?
-				return if flex_frames(ctx.selection()) then nil else "Select frames with flex layout"
+				return if flex_frames(ctx, ctx.selection()) then nil else "Select frames with flex layout"
 			end,
 			run = function()
 				remove_flex(ctx, ctx.selection())
@@ -218,7 +218,7 @@ return {
 		return false
 	end,
 	context_menu = function(ctx: any, ids: { string }, add: (label: string, shortcut: string?, fn: () -> (), o: any?) -> (), sep: () -> ())
-		if all_of(ids, "ellipse") then
+		if all_of(ctx, ids, "ellipse") then
 			sep()
 			add("Half ellipse", nil, function()
 				each(ctx, ids, ARCS[1].props, "Half ellipse")
@@ -229,7 +229,7 @@ return {
 			add("Reset arc", nil, function()
 				each(ctx, ids, ARCS[4].props, "Reset arc")
 			end)
-		elseif flex_frames(ids) then
+		elseif flex_frames(ctx, ids) then
 			sep()
 			add("Include stroke in layout", nil, function()
 				toggle_include(ctx, ids)
