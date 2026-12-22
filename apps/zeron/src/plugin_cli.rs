@@ -2,6 +2,68 @@ use serde_json::{Value, json};
 use zeron_cli::{PluginCommand, TemplateCommand};
 use zeron_rpc::methods;
 
+#[cfg(target_os = "linux")]
+include!("design_review_server.rs");
+include!("design_batch.rs");
+
+/// One Design Lab tool call. `Err` is a transport or plugin failure; a tool's own
+/// `{error}` result comes back in `Ok` for the caller to report.
+async fn design_tool(
+    client: &zeron_rpc::RpcClient,
+    tool: String,
+    args: Value,
+) -> Result<Value, String> {
+    let chat = std::env::var("ZERON_CHAT_ID")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let reply = client
+        .call(
+            methods::CALL_PLUGIN_TOOL,
+            json!({ "plugin": "design-lab", "tool": tool, "chatId": chat, "args": args }),
+        )
+        .await
+        .map_err(plain)?;
+    if reply["ok"] != true {
+        return Err(reply["message"]
+            .as_str()
+            .map_or_else(|| reply["message"].to_string(), str::to_owned));
+    }
+    Ok(reply["value"].clone())
+}
+
+async fn design_tools(client: &zeron_rpc::RpcClient) -> Result<Vec<String>, String> {
+    let reply = client
+        .call(
+            methods::CALL_PLUGIN_SERVICE,
+            json!({ "plugin": "design-lab", "method": "agent_tools", "args": {}, "timeout": 10 }),
+        )
+        .await
+        .map_err(plain)?;
+    if reply["ok"] != true {
+        return Err(reply["message"].to_string());
+    }
+    let value = &reply["value"];
+    let described = value["described"].as_array();
+    Ok(match described {
+        Some(list) => list
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}  {}",
+                    str_of(t, "name"),
+                    str_of(t, "description").lines().next().unwrap_or("")
+                )
+                .trim_end()
+                .to_owned()
+            })
+            .collect(),
+        None => value["tools"]
+            .as_array()
+            .map(|xs| xs.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default(),
+    })
+}
+
 pub(crate) async fn connect(
     ipc_port: u16,
     data_dir: &std::path::Path,
@@ -142,6 +204,162 @@ pub async fn run(
     let client = connect(ipc_port, data_dir).await?;
     let call = |method: &'static str, params: Value| call(&client, method, params);
     match command {
+        PluginCommand::DesignRenderer => {
+            use std::io::{BufRead, Write};
+            // No network listener or plugin-provided process/path. The local
+            // renderer initiates each exchange and can stop by closing stdin.
+            for line in std::io::stdin().lock().lines() {
+                let line = line?;
+                anyhow::ensure!(line.len() <= 22 * 1024 * 1024, "Image too large");
+                let args: Value = serde_json::from_str(&line)?;
+                let method = if args["ticket"].is_string() {
+                    "render_result"
+                } else {
+                    "render_next"
+                };
+                let response = call(
+                    methods::CALL_PLUGIN_SERVICE,
+                    json!({ "plugin": "design-lab", "method": method, "args": args, "timeout": 10 }),
+                )
+                .await?;
+                anyhow::ensure!(response["ok"] == true, "{}", response["message"]);
+                println!("{}", response["value"]);
+                std::io::stdout().flush()?;
+            }
+        }
+        PluginCommand::DesignReview { port } => {
+            review(&client, port).await?;
+        }
+        PluginCommand::DesignImage { did, path } => {
+            use base64::Engine;
+            use std::io::Read;
+
+            // Bytes go to the enabled plugin via the existing authenticated IPC.
+            // The plugin receives neither a filesystem path nor a file capability.
+            const LIMIT: u64 = 15 * 1024 * 1024;
+            anyhow::ensure!(path.is_file(), "Choose a regular image file");
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(LIMIT + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(bytes.len() as u64 <= LIMIT, "Image exceeds 15 MiB");
+            anyhow::ensure!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                    || bytes.starts_with(b"\xff\xd8\xff")
+                    || bytes.starts_with(b"GIF87a")
+                    || bytes.starts_with(b"GIF89a")
+                    || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")),
+                "Expected PNG, JPEG, GIF or WebP"
+            );
+            let image = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let response = call(
+                methods::CALL_PLUGIN_TOOL,
+                json!({ "plugin": "design-lab", "tool": "design_media",
+                        "args": { "did": did, "base64": image } }),
+            )
+            .await?;
+            anyhow::ensure!(response["ok"] == true, "{}", response["message"]);
+            let result = &response["value"];
+            anyhow::ensure!(result["fill"].is_object(), "{}", result["error"]);
+            println!("{}", result["fill"]);
+        }
+        PluginCommand::DesignBatch {
+            file,
+            out,
+            keep_going,
+        } => {
+            use std::io::Read;
+            let text = match &file {
+                Some(path) => {
+                    anyhow::ensure!(
+                        path.is_file() && path.metadata()?.len() <= 16 << 20,
+                        "Choose a steps file up to 16 MiB"
+                    );
+                    std::fs::read_to_string(path)?
+                }
+                None => {
+                    let mut text = String::new();
+                    std::io::stdin().take(16 << 20).read_to_string(&mut text)?;
+                    text
+                }
+            };
+            let steps = design_batch::parse(&text).map_err(anyhow::Error::msg)?;
+            let mut sink: Box<dyn std::io::Write> = match &out {
+                Some(path) => Box::new(std::fs::File::create(path)?),
+                None => Box::new(std::io::stdout().lock()),
+            };
+            let sum = design_batch::run(
+                &steps,
+                |tool, args| design_tool(&client, tool, args),
+                &design_batch::Options { keep_going },
+                &mut sink,
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+            drop(sink);
+            eprintln!(
+                "{} done, {} failed{}",
+                sum.ok,
+                sum.failed,
+                if sum.skipped > 0 {
+                    format!(", {} skipped", sum.skipped)
+                } else {
+                    String::new()
+                }
+            );
+            if sum.failed > 0 {
+                std::process::exit(1);
+            }
+        }
+        PluginCommand::DesignExport {
+            did,
+            format,
+            page,
+            nodes,
+            scale,
+            partial,
+            out,
+            force,
+        } => {
+            let args =
+                design_batch::export_args(&did, &format, page.as_deref(), &nodes, scale, partial)
+                    .map_err(anyhow::Error::msg)?;
+            let result = design_tool(&client, "design_export".into(), args)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            let export = design_batch::decode(&result).map_err(anyhow::Error::msg)?;
+            for warning in &export.warnings {
+                eprintln!("warning: {warning}");
+            }
+            if export.partial {
+                eprintln!("warning: the export is partial: some content is missing");
+            }
+            for path in design_batch::write(&out, &export, force).map_err(anyhow::Error::msg)? {
+                println!("{}", path.display());
+            }
+        }
+        PluginCommand::DesignTools => {
+            for line in design_tools(&client).await.map_err(anyhow::Error::msg)? {
+                println!("{line}");
+            }
+        }
+        PluginCommand::DesignShell => {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                eprintln!("{}", design_batch::HELP);
+            }
+            let sum = design_batch::shell(
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+                |tool, args| design_tool(&client, tool, args),
+                || design_tools(&client),
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+            if sum.failed > 0 && !std::io::stdin().is_terminal() {
+                std::process::exit(1);
+            }
+        }
         PluginCommand::New {
             id,
             name,
@@ -348,6 +566,197 @@ fn plain(error: zeron_rpc::RpcError) -> String {
         }
         other => other.to_string(),
     }
+}
+
+// Browser review links: a loopback-only listener started by the person. Each
+// request goes to the Design Lab service over the authenticated IPC, which
+// decides everything about access (design_review_server.rs checks host,
+// origin and size first). Requests are read in their own tasks, so a slow
+// client delays nobody, then forwarded one at a time. Only the method, path
+// and status are logged.
+async fn review_read(
+    stream: &mut tokio::net::TcpStream,
+    port: u16,
+) -> Result<(review_server::Head, Vec<u8>), review_server::Reject> {
+    use review_server::{self as rs, Reject};
+    use tokio::io::AsyncReadExt;
+    let failed = |message| Reject {
+        status: 400,
+        message,
+    };
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let end = loop {
+        if let Some(end) = rs::head_len(&buf) {
+            break end;
+        }
+        if buf.len() > rs::HEAD_MAX {
+            return Err(Reject {
+                status: 431,
+                message: "Request head too large",
+            });
+        }
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| failed("Read failed"))?;
+        if n == 0 {
+            return Err(failed("Incomplete request"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = rs::parse(&buf[..end], port)?;
+    let mut body = buf[end..].to_vec();
+    while body.len() < head.content_length {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|_| failed("Read failed"))?;
+        if n == 0 {
+            return Err(failed("Incomplete body"));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(head.content_length);
+    Ok((head, body))
+}
+
+async fn review(client: &zeron_rpc::RpcClient, port: u16) -> anyhow::Result<()> {
+    use self::review_server as rs;
+    use base64::Engine;
+    use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
+    use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+    type Read = Result<(rs::Head, Vec<u8>), rs::Reject>;
+    const READERS: usize = 64;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let port = listener.local_addr()?.port();
+    let origin = rs::origin(port);
+    let forward = |args: Value| async move {
+        let response = call(
+            client,
+            methods::CALL_PLUGIN_SERVICE,
+            json!({ "plugin": "design-lab", "method": "review_http", "args": args, "timeout": 60 }),
+        )
+        .await?;
+        anyhow::ensure!(response["ok"] == true, "{}", response["message"]);
+        Ok::<Value, anyhow::Error>(response["value"].clone())
+    };
+    let base = |method: &str, path: &str| -> anyhow::Result<Value> {
+        Ok(json!({ "method": method, "path": path, "origin": origin, "entropy": rs::entropy()? }))
+    };
+    forward(base("GET", "/__ping")?)
+        .await
+        .map_err(|e| anyhow::anyhow!("Design Lab is not reachable: {e}"))?;
+    println!("review {origin}");
+    eprintln!("Serving Design Lab review links on {origin} only. Press Ctrl+C to stop.");
+    // One permit per connection, held from accept until its response is
+    // written, so at most READERS connections are open at once.
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<(tokio::net::TcpStream, Read, OwnedSemaphorePermit)>(READERS);
+    let slots = Arc::new(Semaphore::new(READERS));
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(5));
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    loop {
+        let (mut stream, read, permit) = tokio::select! {
+            _ = &mut stop => break,
+            _ = ping.tick() => {
+                let _ = forward(base("GET", "/__ping")?).await;
+                continue;
+            }
+            accepted = listener.accept() => {
+                let Ok((mut stream, peer)) = accepted else { continue };
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    tokio::spawn(async move {
+                        let timeout = std::time::Duration::from_secs(1);
+                        let _ = tokio::time::timeout(timeout, stream.write_all(&rs::plain(503, "Busy"))).await;
+                    });
+                    continue;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let timeout = std::time::Duration::from_secs(rs::READ_TIMEOUT_SECS);
+                    let read = tokio::time::timeout(timeout, review_read(&mut stream, port))
+                        .await
+                        .unwrap_or(Err(rs::Reject { status: 408, message: "Request timeout" }));
+                    let _ = tx.send((stream, read, permit)).await;
+                });
+                continue;
+            }
+            Some(next) = rx.recv() => next,
+        };
+        let (status, bytes, line) = match read {
+            Err(r) => (r.status, rs::plain(r.status, r.message), String::new()),
+            Ok((head, body)) => match String::from_utf8(body) {
+                Err(_) => (400, rs::plain(400, "Expected a UTF-8 body"), String::new()),
+                Ok(body) => {
+                    let mut args = base(&head.method, &head.path)?;
+                    args["query"] = json!(head.query);
+                    args["auth"] = json!(head.auth);
+                    args["contentType"] = json!(head.content_type);
+                    args["body"] = json!(body);
+                    let head_only = head.method == "HEAD";
+                    let (status, bytes) = match forward(args).await {
+                        Err(_) => (502, rs::plain(502, "Design Lab is not reachable")),
+                        Ok(reply) => {
+                            let status = reply["status"]
+                                .as_u64()
+                                .and_then(|s| u16::try_from(s).ok())
+                                .unwrap_or(502);
+                            let headers: Vec<(String, String)> = reply["headers"]
+                                .as_object()
+                                .map(|m| {
+                                    m.iter()
+                                        .filter_map(|(k, v)| {
+                                            v.as_str().map(|v| (k.clone(), v.to_string()))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let text = reply["body"].as_str().unwrap_or("");
+                            let body = if reply["encoding"] == "base64" {
+                                base64::engine::general_purpose::STANDARD.decode(text).ok()
+                            } else {
+                                Some(text.as_bytes().to_vec())
+                            };
+                            match body {
+                                Some(body) => {
+                                    (status, rs::render(status, &headers, &body, head_only))
+                                }
+                                None => (502, rs::plain(502, "Bad reply from Design Lab")),
+                            }
+                        }
+                    };
+                    (
+                        status,
+                        bytes,
+                        rs::log_line(&head.method, &head.path, status),
+                    )
+                }
+            },
+        };
+        // Writing can be slow too: hand the bytes to a task of their own.
+        tokio::spawn(async move {
+            let timeout = std::time::Duration::from_secs(rs::READ_TIMEOUT_SECS);
+            let _ = tokio::time::timeout(timeout, async {
+                let _ = stream.write_all(&bytes).await;
+                let _ = stream.shutdown().await;
+            })
+            .await;
+            drop(permit);
+        });
+        if line.is_empty() {
+            eprintln!("refused {status}");
+        } else {
+            eprintln!("{line}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

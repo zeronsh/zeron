@@ -152,6 +152,13 @@ impl Item {
             grants,
         })
     }
+    /// Its window's heap, in bytes: what its manifest asks for its service
+    /// (`limits.memory_mb`, at most the engine's 512), its window too; none,
+    /// zgx's default for a plugin.
+    pub fn window_memory(&self) -> Option<usize> {
+        let mb = self.json["service_memory_mb"].as_u64().filter(|mb| *mb > 0)?;
+        Some((mb.min(512) as usize) << 20)
+    }
 
     /// One of Zeron's own, shipped inside this app: the engine lists it as
     /// a built-in by Zeron, from the folder `builtin/<id>` as this window
@@ -192,6 +199,16 @@ impl Item {
 pub struct Bundled {
     pub dir: PathBuf,
     pub modules: Vec<String>,
+}
+
+/// Each plugin's window heap as its manifest asks (`Item::window_memory`),
+/// after `set_plugins`, which forgets those set before.
+fn give_memory<'a>(host: &ScriptHost, items: impl IntoIterator<Item = &'a Item>) {
+    for item in items {
+        if let Some(bytes) = item.window_memory() {
+            host.plugin_memory(item.id(), bytes);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1309,7 +1326,11 @@ pub(crate) fn compose(asked: &Value) -> Value {
         ("text", words),
         ("replace", Value::from(matches!(asked.field("replace"), Some(Value::Bool(true))))),
     ];
-    if let Some(session) = asked.field("session").map(text).filter(|s| !s.is_empty()) {
+    // New Chat owns the empty key. A page can navigate and draft in one
+    // turn, before the composer has switched away from the previous chat.
+    if matches!(asked.field("newDraft"), Some(Value::Bool(true))) {
+        fields.push(("session", Value::from("")));
+    } else if let Some(session) = asked.field("session").map(text).filter(|s| !s.is_empty()) {
         fields.push(("session", Value::from(session.as_str())));
     }
     Value::record(fields)
@@ -2343,6 +2364,7 @@ impl Bridge {
         if *self.loaded.borrow() != want {
             *self.loaded.borrow_mut() = want.clone();
             self.host.set_plugins(want);
+            give_memory(&self.host, items.iter().filter(|i| loading.contains(i.id())));
             if reload && !self.first_load.get() {
                 self.publish_on();
                 self.reload();
@@ -4022,6 +4044,12 @@ impl Bridge {
                 { let allowed = crate::plugins::preview::refuse("plugins.remove"); async move { allowed?;
                     let (id, device) = remote::id_and_device(&arg);
                     let elsewhere = device.is_some();
+                    // (Its windows' connection to its database first: the engine deletes it.)
+                    if device.is_none()
+                        && let Some(db) = db::path(&id)
+                    {
+                        zeron_plugin_db::close(&db);
+                    }
                     call_on(&me, device, "RemovePlugin", json!({ "id": id })).await?;
                     if elsewhere {
                     } else if let Some(b) = me.upgrade() {
@@ -4449,6 +4477,16 @@ fn reveal(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_draft_never_targets_the_previous_chat() {
+        let request = Value::record([("text", Value::from("draw")), ("newDraft", Value::Bool(true))]);
+        let draft = compose(&request);
+        assert_eq!(draft.field("session").map(text).as_deref(), Some(""));
+        assert!(matches!(draft.field("replace"), Some(Value::Bool(false))));
+        let ordinary = Value::record([("text", Value::from("draw"))]);
+        assert!(compose(&ordinary).field("session").is_none());
+    }
 
     fn item(json: Json) -> Item {
         Item { json }

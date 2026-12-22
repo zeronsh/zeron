@@ -137,6 +137,54 @@ enum DaemonCommand {
 
 #[derive(Subcommand)]
 pub enum PluginCommand {
+    #[command(about = "Connect the optional local Design Lab renderer over standard input/output.")]
+    DesignRenderer,
+    #[command(about = "Attach a local image to a Design Lab document and print its image fill.")]
+    DesignImage {
+        #[arg(help = "The document ID returned by design_state.")]
+        did: String,
+        #[arg(value_parser = absolute_path)]
+        path: std::path::PathBuf,
+    },
+    #[command(
+        about = "Run Design Lab tool calls in order from a JSON file or standard input, one JSON result per line. Steps are {\"tool\", \"args\", \"label\"}; ${did}, ${version}, ${last.x} and ${label.x} reuse earlier results. Exits non-zero when a step fails."
+    )]
+    DesignBatch {
+        #[arg(value_parser = absolute_path, help = "Steps as a JSON array, {\"steps\": [...]} or JSON lines (standard input when left out).")]
+        file: Option<std::path::PathBuf>,
+        #[arg(long, value_parser = absolute_path, help = "Write the results here instead of standard output.")]
+        out: Option<std::path::PathBuf>,
+        #[arg(long, help = "Run every step even after one fails.")]
+        keep_going: bool,
+    },
+    #[command(about = "Export a Design Lab document, page or nodes to files: svg, pdf, png, html or zdesign.")]
+    DesignExport {
+        #[arg(help = "The document ID returned by design_state.")]
+        did: String,
+        #[arg(long, default_value = "svg")]
+        format: String,
+        #[arg(long, help = "Only this page.")]
+        page: Option<String>,
+        #[arg(long = "node", value_name = "ID", help = "Only this node (repeat for more).")]
+        nodes: Vec<String>,
+        #[arg(long, help = "Raster scale, 0.1 to 4.")]
+        scale: Option<f64>,
+        #[arg(long, help = "Accept an export with missing content, with its warnings.")]
+        partial: bool,
+        #[arg(long, value_parser = absolute_path, help = "A file for a one-file export, otherwise a folder.")]
+        out: std::path::PathBuf,
+        #[arg(long, help = "Replace files that exist.")]
+        force: bool,
+    },
+    #[command(about = "List Design Lab's agent tools.")]
+    DesignTools,
+    #[command(about = "Call Design Lab tools interactively: a tool name and JSON arguments per line, :tools, :help, :quit.")]
+    DesignShell,
+    #[command(about = "Serve Design Lab browser review links on 127.0.0.1 until stopped.")]
+    DesignReview {
+        #[arg(long, default_value_t = 0, help = "Loopback port (0 picks a free one).")]
+        port: u16,
+    },
     #[command(about = "Make a new plugin in Zeron's plugins folder, signed as you.")]
     New {
         #[arg(help = "Its id: lowercase letters, digits and dashes.")]

@@ -21,7 +21,7 @@ zgx = { git = "https://github.com/katulevskiy/zgx", rev = "58945210de38ce529a6fd
 zgx-desktop = { git = "https://github.com/katulevskiy/zgx", rev = "58945210de38ce529a6fd80b1e944b7f15edb2e9", features = ["mimalloc", "terminal", "webkitgtk"] }
 zgx-script = { git = "https://github.com/katulevskiy/zgx", rev = "58945210de38ce529a6fd80b1e944b7f15edb2e9", features = ["inspect", "i18n", "scene3d"] }
 zgx-gpu = { git = "https://github.com/katulevskiy/zgx", rev = "58945210de38ce529a6fd80b1e944b7f15edb2e9", default-features = false }
-rusqlite = { version = "0.32", features = ["bundled", "limits", "hooks"] }
+zeron-plugin-db = { path = "../../crates/plugin-db" }
 zgx-run = { git = "https://github.com/katulevskiy/zgx", rev = "58945210de38ce529a6fd80b1e944b7f15edb2e9", default-features = false, features = ["fetch"] }
 image = { version = "0.25.10", default-features = false, features = ["webp", "ico"] }
 ureq = { version = "2", features = ["json"] }

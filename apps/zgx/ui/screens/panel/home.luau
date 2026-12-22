@@ -1110,11 +1110,17 @@ M.Page = ui.component(function(props: Props): Node
 			fork(sid)
 		end })
 	end
+
+	local board = require("@app/screens/panel/board")
+	if board.available() then
+		table.insert(choices, 1, {id="panel-open-design",icon="palette",label="Designs",key="D",
+			run=function() board.gallery(props.key) end})
+	end
 	local letters: { [string]: () -> () } = {}
 	local rows: { Node } = {}
 	for _, c in choices do
 		letters[c.key] = c.run
-		table.insert(rows, PanelHome.Choice { id = c.id, icon = c.icon, label = locale.t(c.label), key = c.key, on_click = c.run })
+		table.insert(rows, PanelHome.Choice { id = c.id, icon = c.icon, label = if c.id == "panel-open-design" then c.label else locale.t(c.label), key = c.key, on_click = c.run })
 	end
 	local mine: Live = {
 		letters = letters,

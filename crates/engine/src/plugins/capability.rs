@@ -4,6 +4,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::manifest::Manifest;
+use super::service::DEFAULT_MEMORY_MB;
 use super::signing;
 
 const VERSION: u64 = 1;
@@ -18,6 +19,13 @@ pub const OUTSIDE_SANDBOX: &[&str] = &[
     "accounts.pin",
     "models.set",
     "messages.send",
+    // Writing any file in your chats' and projects' folders: code your
+    // agents and tools then run.
+    "files.write",
+    // Fonts its windows load reach every window, Zeron's own and the
+    // consent window's: a face in a family Zeron draws in changes what
+    // its text, a permission's words included, looks like.
+    "fonts",
 ];
 
 pub const ANY_HOST: &str = "*";
@@ -52,7 +60,7 @@ pub fn record(manifest: &Manifest) -> Value {
         .cloned()
         .collect();
     settings.sort_by_key(|s| signing::canonical_json(s));
-    json!({
+    let mut record = json!({
         "v": VERSION,
         "permissions": sorted_unique(&manifest.permissions),
         "commands": sorted_unique(&manifest.commands),
@@ -66,7 +74,16 @@ pub fn record(manifest: &Manifest) -> Value {
         "entry": manifest.entry,
         "network": hosts,
         "settings": settings,
-    })
+    });
+    if let Some(mb) = manifest.memory_mb {
+        record["memory_mb"] = json!(mb);
+    }
+    record
+}
+
+/// A record's `memory_mb`, in MB (null: the default).
+fn memory_mb(value: &Value) -> u64 {
+    value.as_u64().unwrap_or(u64::from(DEFAULT_MEMORY_MB))
 }
 
 pub fn empty() -> Value {
@@ -154,6 +171,8 @@ pub struct Diff {
     pub service_changed: Option<Before<Value>>,
     pub entry_changed: Option<Before<Value>>,
     pub network_added: Vec<String>,
+    /// Its service's memory in MB, when that changed (null: the default).
+    pub memory_changed: Option<Before<Value>>,
     pub settings_changed: bool,
 }
 
@@ -167,6 +186,10 @@ impl Diff {
             || !self.tools_changed.is_empty()
             || self.service_changed.as_ref().is_some_and(|c| c.before.is_null() && !c.after.is_null())
             || !self.network_added.is_empty()
+            || self
+                .memory_changed
+                .as_ref()
+                .is_some_and(|c| memory_mb(&c.after) > memory_mb(&c.before))
             || self.settings_changed
     }
 
@@ -226,6 +249,7 @@ pub fn diff(before: &Value, after: &Value) -> Diff {
                 .filter(|h| !any || h == ANY_HOST || zeron_plugin_guard::net::names_exactly(h) || zeron_plugin_guard::net::risky(h))
                 .collect()
         },
+        memory_changed: changed("memory_mb"),
         settings_changed,
     }
 }
@@ -240,6 +264,24 @@ mod tests {
             raw[k] = v.clone();
         }
         Manifest::from_value(raw).unwrap()
+    }
+
+    /// Writing files in your projects' folders (code your agents and tools
+    /// run) is always asked, even of your own plugin.
+    #[test]
+    fn plugins_capability_files_write_stays_outside_the_sandbox() {
+        let m = manifest(json!({ "permissions": ["ui.add", "service", "files.write"], "service": "service.luau" }));
+        assert_eq!(m.problem(), None);
+        assert_eq!(inside_sandbox(&record(&m))["permissions"], json!(["ui.add"]));
+    }
+
+    /// Fonts reach every window's text, the consent window's too: always
+    /// asked, even of your own plugin.
+    #[test]
+    fn plugins_capability_fonts_stays_outside_the_sandbox() {
+        let m = manifest(json!({ "permissions": ["ui.add", "fonts"] }));
+        assert_eq!(m.problem(), None);
+        assert_eq!(inside_sandbox(&record(&m))["permissions"], json!(["ui.add"]));
     }
 
     #[test]
@@ -322,6 +364,22 @@ mod tests {
         assert!(!d.grew() && d.removed_commands == ["gh"]);
         let d = grows(json!({ "tools": [] }));
         assert!(!d.grew() && d.tools_removed == ["count"]);
+    }
+
+    #[test]
+    fn plugins_capability_more_service_memory_grows() {
+        let service = |limits: Value| {
+            manifest(json!({ "permissions": ["service"], "service": "service.luau", "limits": limits }))
+        };
+        let default = record(&service(Value::Null));
+        assert!(default.get("memory_mb").is_none(), "not asked: the record is as before");
+        let more = record(&service(json!({ "memory_mb": 256 })));
+        let d = diff(&default, &more);
+        assert!(d.grew() && d.memory_changed.as_ref().unwrap().after == json!(256), "asking more asks");
+        assert!(diff(&more, &record(&service(json!({ "memory_mb": 512 })))).grew(), "and more again");
+        let d = diff(&more, &record(&service(json!({ "memory_mb": 128 }))));
+        assert!(!d.grew() && d.memory_changed.is_some(), "less doesn't ask, but is said");
+        assert!(!diff(&more, &default).grew(), "back to the default doesn't ask");
     }
 
     #[test]

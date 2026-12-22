@@ -324,7 +324,7 @@ impl Plugins {
             let replaced = replaced.map_err(failed)?;
             let record = capability::record(&package_for_task.manifest);
             if replaced.is_none() && !keep_storage {
-                super::forget_storage_in_pinned(&pinned_root, &id_for_task);
+                super::forget_storage_in_pinned(&this.inner.plugins_dir, &pinned_root, &id_for_task);
             }
             install::forget_found_in_pinned(&pinned_root, &id_for_task);
             this.try_update_state_in_pinned(&pinned_root, |state| {

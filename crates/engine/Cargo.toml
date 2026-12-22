@@ -20,6 +20,13 @@ zeron-update.workspace = true
 zeron-notify.workspace = true
 zeron-visual.workspace = true
 mlua = { version = "0.12", features = ["luau"] }
+# `zeron.measure_text` in services (plugins/service/vm/text.rs): zgx's own
+# shaper and font lookup, as a plugin window's canvas measures, with no
+# window. zgx-text is that alone, without zgx-gpu's renderer (no wgpu or
+# winit). Pinned, as apps/zgx is, to the zgx that makes it a crate
+# (zeronsh/zgx#2110), so the service and its windows measure alike.
+zgx = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c", default-features = false }
+zgx-text = { git = "https://github.com/zeronsh/zgx", rev = "72036e0f9f52f0042011cc0a363ab40b304dac0c" }
 loro.workspace = true
 tokio.workspace = true
 futures.workspace = true
@@ -49,6 +56,9 @@ bytes = "1"
 hyper = { version = "1", features = ["http1"] }
 http-body-util = "0.1"
 zeron-plugin-guard.workspace = true
+# A plugin's `zeron.db` in its service: the file its windows open too.
+zeron-plugin-db.workspace = true
+zeron-imgedit = { path = "../imgedit" }
 ignore.workspace = true
 fff-search.workspace = true
 

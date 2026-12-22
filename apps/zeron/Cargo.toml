@@ -18,6 +18,7 @@ name = "zeron-engine"
 path = "src/bin/zeron-engine.rs"
 
 [dependencies]
+base64 = "0.22"
 zeron-engine.workspace = true
 zeron-rpc.workspace = true
 zeron-proto.workspace = true

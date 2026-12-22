@@ -1,0 +1,12 @@
+[package]
+name = "zeron-imgedit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Plugin service image work off the VM's thread: decode (PNG, JPEG, GIF, WebP), analysis grids, resize, cutout and backdrop composition at full resolution, PNG out"
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64 = "0.22"
+serde_json = "1"

@@ -55,6 +55,17 @@ local PLUGINS: { [string]: any } = {
 		commands_anything = {},
 		commands_full_control = {},
 	},
+	writer = {
+		id = "writer",
+		name = "Exporter",
+		version = "0.1.0",
+		hash = "writer-1",
+		status = "pending",
+		author = { kind = "unknown" },
+		permissions = { "ui.add", "service", "files.write" },
+		allowed = {},
+		ask = { "ui.add", "service", "files.write" },
+	},
 	mixed = {
 		id = "mixed",
 		name = "Runner",
@@ -159,9 +170,9 @@ local PLUGINS: { [string]: any } = {
 		hash = "long-1",
 		status = "pending",
 		author = { kind = "unknown" },
-		permissions = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "draft", "network", "clipboard", "files", "web", "windows", "tools", "devices", "service", "commands", "native" },
+		permissions = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "draft", "network", "clipboard", "files", "web", "windows", "fonts", "tools", "devices", "service", "commands", "native" },
 		allowed = {},
-		ask = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "draft", "network", "clipboard", "files", "web", "windows", "tools", "devices", "service", "commands", "native" },
+		ask = { "ui.add", "ui.change", "profile.read", "sessions.read", "messages.read", "account.email", "files.read", "panel.tabs", "pages.add", "github", "github.write", "notifications", "links.open", "navigate", "compose", "draft", "network", "clipboard", "files", "web", "windows", "fonts", "tools", "devices", "service", "commands", "native" },
 		ui = { change = { "#shell" } },
 		commands = { "git" },
 		tools = { { name = "a", description = "First." } },
@@ -204,6 +215,7 @@ ui.command { id = "ping", title = "Show Ping", run = function() show("ping") end
 ui.command { id = "more", title = "Show Notes tool asking more", run = function() show("more") end }
 ui.command { id = "sync", title = "Show Checkout sync, here", run = function() show("sync") end }
 ui.command { id = "mixed", title = "Show Runner", run = function() show("mixed") end }
+ui.command { id = "writer", title = "Show Exporter", run = function() show("writer") end }
 ui.command { id = "hosts", title = "Show Reacher", run = function() show("hosts") end }
 ui.command { id = "wildcard_hosts", title = "Show Wide", run = function() show("wildcard_hosts") end }
 ui.command { id = "unknown_tool", title = "Show Tool", run = function() show("unknown_tool") end }

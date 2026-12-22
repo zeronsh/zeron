@@ -875,6 +875,15 @@ fn serve_with(
     } else {
         None
     };
+    // Only the standalone lab follows script-declared secondary windows.
+    // Keep the effect alive for exactly the lifetime of the main window.
+    if entry == "app.luau"
+        && std::env::var_os("ZERON_DESIGN_LAB_WINDOWS").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        let windows = zgx_run::follow_windows(&host, cx);
+        let keep = RefCell::new(Some(windows));
+        cx.on_closed(move || drop(keep.borrow_mut().take()));
+    }
     let commands = serve_commands(cx, &host, role);
     let reloading: Rc<RefCell<Option<ScriptHost>>> = Rc::new(RefCell::new(Some(host.clone())));
     let (slot, tasks, is_main_app) = (reloading.clone(), cx.tasks.clone(), entry == "app.luau");

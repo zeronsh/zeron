@@ -413,6 +413,14 @@ local function Composer(): Node
 			machine_size:set(size)
 		end
 	end)
+	local feedback = require("@app/screens/panel/feedback")
+	feedback.bind(function()
+		if session_id:peek() or where.blocked:peek() or not model:peek() then return nil end
+		return where.plan(), {
+			model=model:peek(), effort=effort:peek(), fast=fast:peek(), options=options:peek(),
+			access=access:peek(), plan=plan:peek(), checkout=checkout:peek(),
+		}
+	end)
 	local warm = Warm.bind {
 		session = function(): string?
 			return session_id:get()
@@ -800,6 +808,8 @@ local function Composer(): Node
 			ZeronCommands.run(zeron, session_id:peek())
 			return
 		end
+		local Board = require("@app/screens/panel/board")
+		local active_board = if not session_id:peek() then Board.foreground() else nil
 		local typed, carried, raw_draft, raw_atoms = shared.take()
 		local pack = Carried.pack(carried, typed, text)
 		local attachments = pack.attachments
@@ -934,6 +944,7 @@ local function Composer(): Node
 			store.open(chat_id)
 			slide_to = chat_id
 			route.open_session(chat_id)
+				Board.follow(active_board, chat_id)
 			-- On the size picked (Work in's Machine), the account's default
 			-- until another is; the next new chat starts on the default again.
 			local size = CloudMachine.size_for(cloud.machines(), machine_size:peek(), cloud.machine())
@@ -998,6 +1009,7 @@ local function Composer(): Node
 				store.open(id)
 				slide_to = id
 				route.open_session(id)
+				Board.follow(active_board, id)
 				store.send(req):after(function() end, function(e: any)
 					first_send_failed(id, e)
 				end)

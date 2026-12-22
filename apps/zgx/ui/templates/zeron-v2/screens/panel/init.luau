@@ -8,6 +8,7 @@ local FadeText = require("@ds/fade_text")
 local ContextMenu = require("@ds/context_menu")
 local IconButton = require("@ds/icon_button").IconButton
 local state = require("@app/screens/panel/state")
+local Board = require("@app/screens/panel/board")
 require("@app/screens/panel/lanes_seen")
 local Files = require("@app/screens/files")
 local FilePaths = require("@app/screens/files/paths")
@@ -406,10 +407,19 @@ end
 
 function M.open_plugin_tab(session: any, tab: { [string]: any })
 	local page = tab.page
+	if tab.plugin == "design-lab" and tab.kind == "design-feedback" then
+		Board.feedback(tab)
+		return
+	end
 	if type(page) == "table" and page.plugin ~= tab.plugin then
 		return
 	end
-	local k = state.key(session, nil, page)
+	local k = if tab.plugin == "design-lab" and page and page.id == "workspace"
+		then (route_key() or state.NO_PROJECT) else state.key(session, nil, page)
+	if tab.plugin == "design-lab" and type(tab.data) == "table" and tab.data.alongside then
+		Board.alongside(tab)
+		return
+	end
 	if not k then
 		return
 	end
@@ -1016,6 +1026,7 @@ M.Panel = ui.component(function(props: Props): Node
 			},
 		},
 		ui.show(new_pinned, ui.div { shrink = 0, ml = "$space.1", new_tab_button() }),
+		Board.controls(key, shell_view, CHIP_H),
 		if shell_view and shell_view.toggle_expanded
 			then ui.div {
 				shrink = 0,
@@ -1098,7 +1109,7 @@ M.Panel = ui.component(function(props: Props): Node
 			return ui.column {
 				grow = 1,
 				w_full = true,
-				provide = { tab = { kind = tab.plugin_kind, title = tab.title, data = tab.data } },
+				provide = Board.context(k, tab),
 				ui.column {
 					class = `plugin-tab plugin-{plugin}`,
 					grow = 1,

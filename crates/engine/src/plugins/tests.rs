@@ -9137,6 +9137,7 @@ fn plugins_annotate_discards_cached_update_when_source_changes_with_same_hash() 
         commands: Vec::new(),
         network_hosts: Vec::new(),
         service: None,
+        service_memory_mb: None,
         mcp: false,
         error: None,
         builtin: false,
