@@ -93,6 +93,8 @@ impl IntroWindows for HostWindows {
     }
     fn show_setup(&self) {
         if let Some(setup) = &*self.setup.borrow() {
+            #[cfg(target_os = "macos")]
+            crate::reopen_target(setup);
             setup.set_visible(true);
         }
     }
