@@ -269,6 +269,8 @@ def main():
         # Pen parity lanes: design-lab/parity/pNN_*.py, sorted, apply(root, patch)
         from parity.loader import apply_all
         apply_all(root, patch)
+        import repairs
+        repairs.apply_all(root, patch)
         paths = [f for f in root.rglob("*") if f.is_file()]
         size = sum(f.stat().st_size for f in paths)
         print(len(paths), "files,", round(size/1048576, 2), "MiB")

@@ -14,6 +14,134 @@ local Guard = require("./guard")
 
 local M = {}
 
+-- (tab/designs_list.luau, whole)
+M.designs_list = (function()
+--!strict
+-- The list of Designs, as the window asks the service for it. The service may still be starting, or its
+-- load may have failed (a busy machine): no list came then, which isn't an empty list. Asked again by
+-- itself, after 0.5, 1, 2, 4, 8 and then every 15 s, only while something shows the list.
+--   local list = DesignsList.new(ui, { name = "gallery", ask = fn, got = fn, shows = fn })
+--     name:     its own, for each list: the app keeps one state for a name, so two lists of one name would
+--               share `slow`
+--     ask():    the service's answer, something with :after(fine, failed)
+--     got(r):   the answer, as it came
+--     shows():  whether the list is on the screen now
+--   list.refresh()   asks now; not while one is out: one asked meanwhile runs once after
+--   list.again()     the person's "Try again": asks even beside one that is out (it may hang), never a third.
+--                    The first good answer is the list; what the other one brings later changes nothing
+--   list.stale()     asked for while nothing showed it, so not asked yet
+--   list.slow        a state: no answer since 10 s ago
+local M = {}
+
+M.PAUSES = { 500, 1000, 2000, 4000, 8000, 15000 }
+M.SLOW_MS = 10000
+
+type Options = { name: string, ask: () -> any, got: (r: any) -> (), shows: () -> boolean, log: ((text: string) -> ())? }
+
+function M.new(ui: any, o: Options): any
+	local log = o.log or print
+	assert(type(o.name) == "string" and o.name ~= "", "a list of Designs needs a name of its own")
+	local list: any = { slow = ui.state("designs-list-slow:" .. o.name, false) }
+	local asking, again, stale = false, false, true
+	local turn = 0 -- the newest ask (`asking`: it's out); an older one can only bring the list
+	local done = 0 -- the list came: asks up to this one don't count any more
+	local out = 0 -- asks without an end yet
+	local failed = 0 -- in a row
+	local wait: {}? = nil -- since the first ask that got no answer
+	local since, said = 0, nil :: string?
+
+	local function waits()
+		if wait then
+			return
+		end
+		local me = {}
+		wait, since = me, os.clock()
+		ui.after(M.SLOW_MS, function()
+			if wait ~= me then
+				return
+			elseif o.shows() then
+				list.slow:set(true)
+			else
+				wait = nil -- (counted anew when it's looked at again)
+			end
+		end)
+	end
+
+	local function ask()
+		asking, stale = true, false
+		turn += 1
+		out += 1
+		local mine = turn
+		local function ended()
+			out -= 1
+			if again and not asking then
+				again = false
+				list.refresh()
+			end
+		end
+		o.ask():after(function(r: any)
+			if mine > done then
+				if failed > 0 then
+					log(string.format("Design Lab: the list of Designs came after %d failed asks, %.1f s", failed, os.clock() - since))
+				end
+				done, asking = turn, false
+				failed, wait, said = 0, nil, nil
+				list.slow:set(false)
+				o.got(r)
+			end
+			ended()
+		end, function(why: any)
+			if mine == turn and mine > done then
+				asking = false
+				failed += 1
+				-- (each reason once, not each ask: the asks go on as long as the list shows)
+				local reason = if type(why) == "table" and why.message then tostring(why.message) else tostring(why)
+				if reason ~= said then
+					said = reason
+					log(`Design Lab: no list of Designs: {reason}`)
+				end
+				ui.after(M.PAUSES[math.min(failed, #M.PAUSES)], function()
+					if turn == mine and mine > done then
+						list.refresh()
+					end
+				end)
+			end
+			ended()
+		end)
+	end
+
+	function list.refresh()
+		if not o.shows() then
+			stale = true
+			return
+		end
+		waits() -- (also while one is out: it may have been closed and shown again since)
+		if asking then
+			again = true
+		else
+			ask()
+		end
+	end
+
+	function list.again()
+		wait, failed = nil, 0
+		list.slow:set(false)
+		waits()
+		if out < 2 then
+			ask()
+		end
+	end
+
+	function list.stale(): boolean
+		return stale
+	end
+
+	return list
+end
+
+return M
+end)()
+
 type Pick = { did: string, name: string? }
 
 -- The window's states, here so `M.open` works from any module that requires
@@ -27,6 +155,9 @@ local designs = ui.state("lab.window.designs", nil :: { any }?)
 
 local registered = false
 local refresh: () -> () = function() end
+-- No list for a while, and the person's "Try again" (set by `M.register`).
+local slow: any = nil
+local try_again: () -> () = function() end
 local toast: (text: string) -> () = function() end
 -- The window's content builds as the host opens it. A host that keeps
 -- plugins' `ui.window` closed never builds it: say so, don't fail silently.
@@ -54,8 +185,8 @@ function M.open(did: string?, name: string?)
 	else
 		picking:set(true)
 	end
-	refresh()
 	shown:set(true)
+	refresh()
 	check_opened()
 end
 
@@ -108,7 +239,10 @@ local function Chooser(L: any, back: Pick?): Node
 	end
 	local function hint(): string
 		local list = designs:get()
-		return if list == nil then "Loading…" elseif #list == 0 then "No designs yet" else "No match"
+		if list == nil then
+			return if slow and slow:get() then "Design Lab isn't answering" else "Loading designs…"
+		end
+		return if #list == 0 then "No designs yet" else "No match"
 	end
 	return ui.column {
 		id = "lab-window-chooser",
@@ -210,10 +344,17 @@ local function Chooser(L: any, back: Pick?): Node
 				}),
 				ui.show(function(): boolean
 					return #rows:get() == 0
-				end, ui.div {
+				end, ui.row {
 					px = 10,
 					py = 8,
+					gap = 8,
+					items = "center",
 					ui.text { hint, text_size = 12, color = L.muted, font = Look.UI },
+					ui.show(function(): boolean
+						return designs:get() == nil and slow ~= nil and slow:get()
+					end, Kit.button(L, { id = "lab-window-again", label = "Try again", kind = "ghost", on_click = function()
+						try_again()
+					end })),
 				}),
 			},
 		},
@@ -247,31 +388,21 @@ function M.register(
 			end
 		end
 
-	-- Asked while the window shows; never two at once.
-	local asking, again = false, false
-	refresh = function()
-		if asking then
-			again = true
-			return
-		end
-		asking = true
-		local function settle()
-			asking = false
-			if again then
-				again = false
-				refresh()
-			end
-		end
-		service:call("designs", {}):after(function(r: any)
+	-- Asked while the window shows (tab/designs_list.luau: asked again while the service gives none).
+	local list = M.designs_list.new(ui, {
+		name = "chooser",
+		ask = function()
+			return service:call("designs", {})
+		end,
+		got = function(r: any)
 			designs:set(if type(r) == "table" and type(r.designs) == "table" then r.designs else {})
-			settle()
-		end, function()
-			if designs:peek() == nil then
-				designs:set({})
-			end
-			settle()
-		end)
-	end
+		end,
+		shows = function()
+			return shown:peek()
+		end,
+	})
+	refresh = list.refresh
+	slow, try_again = list.slow, list.again
 	-- One listener for the plugin's life: new, renamed, deleted, imported.
 	pcall(function()
 		service:on("designs", function()

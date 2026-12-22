@@ -45,12 +45,16 @@ local function literal(spec, value)
 	return typ .. "f(" .. table.concat(args, ",") .. ")"
 end
 
-local function compile(key, name, preset, values)
+-- With `look` nothing is compiled: the second result says there is something to compile.
+local function compile(key, name, preset, values, look)
 	if programs[key] then
 		return programs[key]
 	end
 	if failed[key] or count >= 128 then
 		return
+	end
+	if look then
+		return nil, true
 	end
 	local spec = require("./gpu_src/" .. name)
 	local ok, shader = pcall(function()
@@ -79,8 +83,11 @@ end
 -- References belong to a scene revision, not to the shared shader program.
 -- A camera move never re-records the canvas. Keep the key weak so edits
 -- don't retain old scenes and their images.
-local function reference(cache, ready, root, at, layer, kind)
+local function reference(cache, ready, root, at, layer, kind, look)
 	local entries = cache.refs[root.nodes]
+	if look and (not entries or entries[at] == nil) then
+		return nil, true
+	end
 	if not entries then
 		entries = {}
 		cache.refs[root.nodes] = entries
@@ -102,7 +109,47 @@ local function reference(cache, ready, root, at, layer, kind)
 	return entries[at]
 end
 
-local function descriptor(id, cache, ready, root, at, layer)
+-- A shape's mask comes from the renderer, which may be starting, busy or gone: asked for until it comes
+-- or the board goes, each pause longer than the last. Only a mask that has come moves `ready` (the
+-- parts mount again for it), and only one the last plan used. One no
+-- layer uses any more (`cache.uses`, against the plan's `cache.round`) is let go at its next turn.
+-- The first time is left in `cache.due` for a timer of the stack's (G.board): a stack that goes before its
+-- timer has run takes the timer along, and the next one starts those still due.
+local MASK_PAUSES = { 1000, 2000, 5000, 15000, 30000, 60000 } -- ms; the last one from then on
+local function ask_mask(cache, ready, k, text, glyph)
+	local tries = 0
+	local function ask()
+		if not cache.alive then
+			return
+		end
+		if tries > 0 and cache.uses[k] ~= cache.round then
+			cache[k], cache.uses[k] = nil, nil
+			cache.n -= 1
+			return
+		end
+		Motion.mask(text, glyph, function(b, encoded, why)
+			if not cache.alive then
+				return
+			end
+			if b then
+				cache[k] = { bitmap = b, contour = encoded }
+				if cache.uses[k] == cache.round then
+					ready:set(ready:peek() + 1)
+				end
+				return
+			end
+			tries += 1
+			if tries == 1 then
+				print("design-lab: a shape's mask could not be made, asking again", tostring(why):sub(1, 200))
+			end
+			ui.after(MASK_PAUSES[math.min(tries, #MASK_PAUSES)], ask)
+		end)
+	end
+	cache.due[k] = ask
+end
+
+-- `look`: only what is there already, nothing compiled or asked for (see `plan`).
+local function descriptor(id, cache, ready, root, at, layer, look)
 	if id:sub(1, 4) == "gif/" then
 		local key = id:sub(5)
 		if not Draw.images[key] then
@@ -121,38 +168,32 @@ local function descriptor(id, cache, ready, root, at, layer)
 	if not available[name] or (glyph and available[name] ~= "Shape") then
 		return
 	end
-	local program = compile(base .. "\n" .. (values or ""), name, tonumber(preset), values)
+	local program, asks = compile(base .. "\n" .. (values or ""), name, tonumber(preset), values, look)
 	if not program then
-		return
+		return nil, asks
 	end
 	local bitmap, contour
 	if available[name] == "Image" then
 		local kind = require("./gpu_src/" .. name).reference
 		if kind then
-			bitmap = reference(cache, ready, root, at, layer, kind)
+			bitmap, asks = reference(cache, ready, root, at, layer, kind, look)
 			if not bitmap or bitmap == "failed" then
-				return
+				return nil, asks
 			end
 		end
 	elseif available[name] == "Shape" then
 		local k = (if glyph then "g:" else "m:") .. (text or "")
+		cache.uses[k] = cache.round
 		if cache[k] == nil then
 			if cache.n >= 16 then
 				return
 			end
+			if look then
+				return nil, true
+			end
 			cache.n += 1
 			cache[k] = false
-			ui.after(0, function()
-				Motion.mask(text, glyph, function(b, encoded)
-					if not cache.alive then
-						return
-					end
-					if b then
-						cache[k] = { bitmap = b, contour = encoded }
-						ready:set(ready:peek() + 1)
-					end
-				end)
-			end)
+			ask_mask(cache, ready, k, text, glyph)
 		end
 		local mask = cache[k]
 		if not mask then
@@ -253,26 +294,30 @@ local function visible_screens(list, spec)
 	local v, w, h = spec.view:get(), spec.w(), spec.h()
 	if not v or w <= 0 or h <= 0 then return nil, "" end
 	local selected, ids = {}, {}
-	for i, root in list do
+	for _, root in list do
 		local it = root.nodes and root.nodes[1]
 		local b = it and it.box
 		if not b or it.xf or not it.clip or
 			(b.x*v.zoom+v.x < w+32 and (b.x+b.w)*v.zoom+v.x > -32
 			and b.y*v.zoom+v.y < h+32 and (b.y+b.h)*v.zoom+v.y > -32) then
 			selected[root.id] = true
-			table.insert(ids, tostring(i))
+			table.insert(ids, root.id)
 		end
 	end
 	return selected, table.concat(ids, ",")
 end
 
-local function plan(list, cache, ready, speed, tracks, visible)
+-- What the board is cut into. `look`: for a board already mounted, from inside a draw too: it only
+-- reads, and its last result says that something has to be compiled or asked for, which the next stack does.
+-- An entry of `effects` holds everything its element is made from: `alike` compares the whole entry.
+local function plan(list, cache, ready, speed, tracks, visible, look)
 	local effects, ranges, active, skipped = {}, {}, {}, {}
+	local asks = false
 	local paints, groups = 0, 0
 	local streamed, moving = {}, {}
 	for _, root in list do
 		local parents = {}
-		local group
+		local group, group_last
 		local range = { root = root, first = #effects, slots = {}, before = {}, after = {}, moving = {} }
 		ranges[root.id] = range
 		for i, it in root.nodes or {} do
@@ -295,7 +340,8 @@ local function plan(list, cache, ready, speed, tracks, visible)
 					pivot = { x = cx, y = cy, w = 0, h = 0 }
 				end
 				group = { first = #effects + 1, start = it.id, box = pivot, clip = clip,
-					masks = up and up.masks, last = i + (it.n or 0) }
+					masks = up and up.masks }
+				group_last = i + (it.n or 0)
 				groups += 1
 				table.insert(effects, group)
 				clip = nil
@@ -334,7 +380,7 @@ local function plan(list, cache, ready, speed, tracks, visible)
 					continue
 				end
 				local area = intersection(b, clip)
-				local e
+				local e, new
 				if
 					not hidden
 					and not it.xf
@@ -347,7 +393,8 @@ local function plan(list, cache, ready, speed, tracks, visible)
 					and (not p.gif or speed == 1)
 				then
 					if paints < 8 or available[p.live:match('^shader/([%w_%-]+)')] == 'Procedural' then
-						e = descriptor(p.live, cache, ready, root, i, j)
+						e, new = descriptor(p.live, cache, ready, root, i, j, look)
+						asks = asks or new == true
 					end
 				end
 				if not e then
@@ -370,7 +417,7 @@ local function plan(list, cache, ready, speed, tracks, visible)
 				range.slots[i] = #effects
 			end
 			range.after[i] = #effects
-			if group and group.last == i then
+			if group and group_last == i then
 				range.groupPass = range.groupPass or {}
 				for at = group.first, #effects do
 					range.groupPass[at] = true
@@ -384,11 +431,100 @@ local function plan(list, cache, ready, speed, tracks, visible)
 	for id in skipped do
 		active[id] = nil
 	end
-	return effects, ranges, active, streamed, moving
+	return effects, ranges, active, streamed, moving, asks
+end
+
+-- The same value, or a table with the same in it. Nothing is listed by name, so nothing can be forgotten.
+local function alike(a, b)
+	if a == b then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" then
+		return false
+	end
+	for k, v in a do
+		if not alike(v, b[k]) then
+			return false
+		end
+	end
+	for k in b do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+
+-- Whether a stack made from one plan shows the other too: the same effects, every Screen in both at the
+-- same place among them (one not written since, cut at the same layers), and each part drawn the same way.
+local function same_cut(was, effects, ranges, whole)
+	if not was.effects or not effects then
+		return was.effects == effects
+	end
+	if not alike(was.effects, effects) or not alike(was.whole, whole) then
+		return false
+	end
+	for id, r in ranges do
+		local old = was.ranges[id]
+		if old and (old.first ~= r.first or old.last ~= r.last
+			or (old.root == r.root and not alike(old.slots, r.slots))) then
+			return false
+		end
+	end
+	return true
+end
+
+-- Whether what a drag or a preview shows of a Screen (`live`, tab/draw.luau) reaches one of its effects. An
+-- effect stands where the plan put it, at its own box in its parents' clip, so it wouldn't follow.
+local HELD = { hide = "over", maps = "over", boxes = "over", shapes = "over", paints = "at", texts = "at" }
+local function reaches(range, live)
+	if not range.over then
+		range.over, range.at = {}, {}
+		for i in range.slots do
+			range.at[range.root.nodes[i].id] = true
+			for k = 1, i do
+				local it = range.root.nodes[k]
+				if k + (it.n or 0) >= i then
+					range.over[it.id] = true
+					if it.mk then -- (the mask beside it that cuts it)
+						range.over[it.mk] = true
+					end
+				end
+			end
+		end
+	end
+	for k, of in live do
+		if k == "v" then
+			continue
+		end
+		if not HELD[k] then
+			return true
+		end
+		for id in of do
+			if range[HELD[k]][id] then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- The parts drawn in one go. On a small board with streamed fills that is every part without one, so a
+-- stream's frame draws only the parts that show it. Large documents keep per-root draws to stay inside
+-- the script's per-call limit.
+local function whole_parts(effects, streamed, large)
+	local whole = {}
+	if effects and #effects > 0 and not large and next(streamed) then
+		for pass = 0, #effects do
+			whole[pass] = not streamed[pass]
+		end
+	end
+	return whole
 end
 
 -- Preserve ancestor clip and opacity stack across a break in paint order.
 -- Descendants and the strokes over them go onto the following canvas.
+-- The second result: the layers drawn here whose own fill or stroke belongs to another part (see `picked`).
 local function segment(root, range, pass)
 	if not range or pass < range.first or pass > range.last then
 		return
@@ -399,6 +535,7 @@ local function segment(root, range, pass)
 	local part = table.clone(root)
 	local moving = range.moving
 	part.nodes = {}
+	local bare = {}
 	for i, it in root.nodes do
 		local cut = range.slots[i]
 		local slot = range.before[i]
@@ -432,9 +569,38 @@ local function segment(root, range, pass)
 				out.clip = nil
 			end
 		end
+		if not out.hidden and (cut or slot ~= pass or last ~= pass) then
+			bare[it.id] = { fill = cut or slot ~= pass, stroke = last ~= pass }
+		end
 		part.nodes[i] = out
 	end
-	return part
+	return part, bare
+end
+
+-- What a drag or a preview shows in a part: a picked fill or stroke only where the layer's own is drawn (`bare` from
+-- `segment`). Draw puts it on every copy of the layer, and a later part would paint it over the parts under it.
+local function picked(live, bare)
+	local paints
+	for id, look in live and bare and live.paints or {} do
+		local no = bare[id]
+		if no then
+			paints = paints or table.clone(live.paints)
+			local mine = table.clone(look)
+			if no.fill then
+				mine.fill, mine.icon = nil, nil
+			end
+			if no.stroke then
+				mine.stroke = nil
+			end
+			paints[id] = mine
+		end
+	end
+	if not paints then
+		return live
+	end
+	live = table.clone(live)
+	live.paints = paints
+	return live
 end
 
 -- ZGX applies transform properties after layout. Keep the original canvas
@@ -523,7 +689,7 @@ local function animated(group, children, view, position)
 end
 
 function G.board(spec, roots, native, did)
-	local cache = { n = 0, alive = true, refs = setmetatable({}, { __mode = "k" }) }
+	local cache = { n = 0, alive = true, round = 0, uses = {}, due = {}, refs = setmetatable({}, { __mode = "k" }) }
 	local ready = ui.use_state(0)
 	local timeline, revision, position = Timeline.signals()
 	local st = ui.use_state(Motion.playing)
@@ -542,16 +708,68 @@ function G.board(spec, roots, native, did)
 			table.remove(Draw.listeners, i)
 		end
 	end)
-	-- Membership is valid only for this exact layout. A streamed
-	-- bitmap (including a static material) alone never splits a root.
-	local unsplit = setmetatable({}, { __mode = "k" })
+	local visible
+	-- The plan of the stack on screen (nil: one drawing, or a stack on its way out), and how often the
+	-- cutting has changed. An edit that leaves the cutting alone goes into that plan and the stack stays:
+	-- a new canvas has nothing to show until it is drawn, so a new stack is a blank board for a frame.
+	local mounted
+	local cut = 0
+	local latest = {} -- the ranges of the last plan made, mounted or not
+	-- What the streamed fills' clock and a drag have to know of a plan.
+	local function tell(effects, active, moving, editing)
+		table.clear(native)
+		native.moving = if not effects then editing else moving
+		if not effects or #effects == 0 then
+			return
+		end
+		native.retained = editing
+		for id in active do
+			native[id] = true
+		end
+	end
+	local function look(list, editing, only)
+		local speed = if st:peek() then sp:peek() else 0
+		local doc = editing and Timeline.session.doc
+		cache.round += 1
+		return plan(list, cache, ready, speed, doc and doc.tracks, visible, only)
+	end
+	-- The mounted plan brought up to the roots as they are. Asked for by whoever comes first, the key or a
+	-- Screen's draw (roots.luau writes the item, which draws it, before it wakes the key), so it sets no
+	-- state: a changed cutting is a number the key reads after it.
+	local function sync()
+		local m = mounted
+		if not m or (m.rev == roots.rev and m.ready == ready:peek()) then
+			return
+		end
+		m.rev, m.ready = roots.rev, ready:peek()
+		-- (for the stack as it was made: opening or closing the timeline is the key's to see, and it
+		-- may not be open any more when the key runs)
+		local editing = m.editing
+		local list = roots:peek()
+		local effects, ranges, active, streamed, moving, asks = look(list, editing, true)
+		local whole = whole_parts(effects, streamed, Speed.large(list))
+		latest = ranges or {}
+		if asks or not same_cut(m, effects, ranges, whole) then
+			cut += 1
+			mounted = nil
+			return
+		end
+		m.ranges = ranges
+		for _, parts in m.parts do
+			for id in parts do
+				if not ranges[id] then
+					parts[id] = nil
+				end
+			end
+		end
+		tell(effects, active, moving, editing)
+	end
 	-- While pages arrive one retained drawing owns the whole board.
 	-- Keep that drawing behind the native layers during their first tile
 	-- upload, then unmount it. Ordinary edits never go through this path.
 	local opening = roots.opening == true
 	local cover = ui.use_state(opening)
 	local handoff = false
-	local visible
 	local function key()
 		local list = roots:get()
 		-- Keep the retained canvas alive as screens arrive. Build the
@@ -562,49 +780,67 @@ function G.board(spec, roots, native, did)
 			-- Ordinary boards can keep the original canvas and all its tiles.
 			return if opening and not handoff then "opening" else "plain"
 		end
-		-- A drag can move a subtree, hide it or resize its clip. Use the
-		-- editor's transformed drawing until the new layout is committed.
-		-- An ordinary, unsplit screen can stay in its retained pass
-		-- during edits. Reverting the entire board to one canvas tears
-		-- down every material and its tile cache on the first drag.
+		ready:get()
+		sync()
+		-- A drag can move a subtree, hide it or resize its clip. With an effect in there, use the
+		-- editor's transformed drawing until the new layout is committed. Any other drag stays in the
+		-- parts: going to one canvas and back tears down every material and its tile cache, and shows
+		-- a blank board both times. With the timeline open a drag always goes there.
 		for i, item in roots.items:get() do
-			if item.live and (editing or not unsplit[list[i]]) then
-				return "plain"
+			if item.live then
+				local range = latest[item.id]
+				if editing or not range or range.root ~= list[i] or reaches(range, item.live) then
+					return "plain"
+				end
 			end
 		end
 		local membership = ""
 		if editing then visible, membership = visible_screens(list, spec) else visible = nil end
 		return (if editing then tostring(revision:get()) .. ":" .. membership else "-")
 			.. "/"
-			.. tostring(roots.rev)
-			.. "/"
-			.. ready:get()
+			.. cut
 			.. "/"
 			.. tostring(st:get())
 			.. "/"
 			.. sp:get()
 	end
 	local stackNode = ui.presence(key, function(tag)
+		mounted = nil
 		table.clear(native)
 		if tag == "opening" then
 			return ui.div({})
 		end
 		if tag == "plain" then
 			native.moving = true
+			if not Motion.has_live(roots:peek()) then
+				cache.round += 1 -- (no plan is made: no layer uses a mask)
+			end
 			return if opening and not handoff then ui.div({}) else ui.canvas(spec)
 		end
 		local speed = if st:peek() then sp:peek() else 0
 		local editing = timeline:peek() == did
-		local doc = editing and Timeline.session.doc
-		local snapshot = roots:peek()
-		local effects, ranges, active, streamed, moving = plan(snapshot, cache, ready, speed, doc and doc.tracks, visible)
-		native.moving = if not effects then editing else moving
+		local list = roots:peek()
+		-- (before the plan: a picture that fails at once counts as news)
+		local now = { rev = roots.rev, ready = ready:peek(), editing = editing, parts = {} }
+		local effects, ranges, active, streamed, moving = look(list, editing)
+		now.effects, now.ranges, now.whole = effects, ranges, whole_parts(effects, streamed, Speed.large(list))
+		mounted, latest = now, ranges or {}
+		tell(effects, active, moving, editing)
+		if next(cache.due) then
+			ui.after(0, function()
+				local due = cache.due
+				cache.due = {}
+				for _, ask in due do
+					ask()
+				end
+			end)
+		end
 		if not effects or #effects == 0 then
 			-- A pending mask or reference can leave the first plan empty.
 			-- Keep its tiles until a real replacement stack is assembled.
 			return if opening and not handoff then ui.div({}) else ui.canvas(spec)
 		end
-		if opening and not handoff then
+		if opening and cover:peek() then
 			handoff = true
 			-- Start the grace period after the first stack build gets a
 			-- chance to paint. Compiling the GPU effects can take a frame.
@@ -616,22 +852,20 @@ function G.board(spec, roots, native, did)
 				end
 			end)
 		end
-		-- On mixed boards only passes containing a streamed fill
-		-- should follow per-frame updates to roots.items. Large documents
-		-- keep per-root draws to stay inside the script's per-call limit.
-		local large = Speed.large(snapshot)
-		table.clear(unsplit)
-		if large and not editing then
-			for _, range in ranges do
-				if range.first == range.last then
-					unsplit[range.root] = true
+		-- What drags show, for the parts drawn in one go: those don't follow the items, which change at
+		-- every frame of a stream.
+		local lives = next(now.whole) and ui.computed(function()
+			local out = {}
+			for _, item in roots.items:get() do
+				if item.live then
+					out[item.id] = item.live
 				end
 			end
-		end
+			return out
+		end)
 		local elapsed = Motion.elapsed()
 		local kids = container()
 		local stack, group = kids, nil
-		native.retained = editing
 		for pass = 0, #effects do
 			local e = effects[pass]
 			if e then
@@ -647,38 +881,50 @@ function G.board(spec, roots, native, did)
 			local layer = table.clone(spec)
 			layer.id = spec.id .. "-part-" .. pass
 			layer.pointer_events = "none"
-			-- Do not clone the scene again each time a streamed fill
-			-- changes. The presence key invalidates parts on root edits.
+			-- Do not clone the scene again each time a streamed fill changes: a
+			-- Screen's part is kept until the Screen is another table. One entry a
+			-- Screen, by its id: the stack outlives many edits.
 			local parts = {}
+			table.insert(now.parts, parts)
+			local function part_of(root)
+				-- (a stack on its way out goes on showing its own Screens)
+				local range = now.ranges[root.id]
+				if not range then
+					return nil
+				end
+				local kept = parts[root.id]
+				if not kept or kept.root ~= range.root then
+					local part, bare = segment(range.root, range, pass)
+					kept = { root = range.root, part = part or false, bare = bare }
+					parts[root.id] = kept
+				end
+				return kept.part, kept.bare
+			end
 			layer.draw_item = function(c, item)
 				local root = roots:full(item)
-				if not root or (ranges[root.id] and ranges[root.id].root ~= root) then
+				if not root then
 					return
 				end
-				local part = parts[root]
-				if part == nil then
-					part = segment(root, ranges[root.id], pass) or false
-					parts[root] = part
-				end
+				sync()
+				local part, bare = part_of(root)
 				if part then
-					Motion.board(Draw.draw_root, c, part, item.live or false)
+					Motion.board(Draw.draw_root, c, part, picked(item.live or false, bare))
 				end
 			end
-			if next(streamed) and not streamed[pass] and not large then
+			if now.whole[pass] then
 				layer.each, layer.draw_item = nil, nil
 				layer.draw = function(c)
-					for _, root in snapshot do
-						local part = segment(root, ranges[root.id], pass)
+					local list, live = roots:get(), lives:get()
+					sync()
+					for _, root in list do
+						local part, bare = part_of(root)
 						if part then
-							Motion.board(Draw.draw_root, c, part, false)
+							Motion.board(Draw.draw_root, c, part, picked(live[root.id] or false, bare))
 						end
 					end
 				end
 			end
 			table.insert(stack, ui.canvas(layer))
-		end
-		for id in active do
-			native[id] = true
 		end
 		return ui.div(kids)
 	end, { absolute = true, left = 0, top = 0, w_full = true, h_full = true, pointer_events = "none" })
