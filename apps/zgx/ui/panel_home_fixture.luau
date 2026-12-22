@@ -47,14 +47,25 @@ local children = {
 }
 local online = true
 local box_project = false
+local tears_down = true
+local worktree_mate = false
+local where = "/proj"
+local created = NOW - 3600
 local extra_devices: { any } = {}
 local function publish()
 	local devs = {
-		{ id = "d", name = "work-laptop", platform = "macos", here = true, online = true },
+		{ id = "d", name = "work-laptop", platform = "macos", here = true, online = true, worktree_teardown = tears_down },
 		{ id = "box", name = "devbox", platform = "linux", here = false, online = online },
 	}
 	for _, dev in extra_devices do
 		table.insert(devs, dev)
+	end
+	local chats: { any } = {
+		{ id = "chat-1", title = "Parent", project = "p1", device = "d", branch = "zeron/panel-home", cwd = where, status = "idle", updated = NOW, created = created, side_chats = #children },
+		{ id = "chat-2", title = "On the devbox", device = "box", branch = "main", cwd = "/srv", updated = NOW, created = NOW - 3600 },
+	}
+	if worktree_mate then
+		table.insert(chats, { id = "chat-3", title = "In the same worktree", project = "p1", device = "d", branch = "zeron/panel-home", cwd = "/proj", updated = NOW, created = NOW - 3600 })
 	end
 	sessions.now:set({
 		state = "ready",
@@ -66,10 +77,7 @@ local function publish()
 				{ id = "p2", name = "comet-native", device = "box", path = "/srv/comet-native", git = true },
 			}
 			else { { id = "p1", name = "comet-native", device = "d", path = "/Users/me/comet-native", git = true } },
-		chats = {
-			{ id = "chat-1", title = "Parent", project = "p1", device = "d", branch = "zeron/panel-home", cwd = "/proj", status = "idle", updated = NOW, created = NOW - 3600, side_chats = #children },
-			{ id = "chat-2", title = "On the devbox", device = "box", branch = "main", cwd = "/srv", updated = NOW, created = NOW - 3600 },
-		},
+		chats = chats,
 		archived = {},
 		children = { ["chat-1"] = table.clone(children) },
 		places = { pinned = {}, sections = {} },
@@ -130,19 +138,19 @@ home_api.actions = function(space: string, device: string?): any
 	return settled(true, table.clone(snapshot))
 end
 home_api.save_action = function(space: string, _device: string?, draft: any): any
-	note(`save:{space}:{draft.id or "new"}:{draft.name}:{draft.command}:{draft.icon}:{tostring(draft.setup)}`)
+	note(`save:{space}:{draft.id or "new"}:{draft.name}:{draft.command}:{draft.icon}:{tostring(draft.setup)}:{tostring(draft.teardown)}`)
 	local next_actions = {}
 	local found = false
 	for _, a in snapshot.actions do
 		if draft.id and a.id == draft.id then
-			table.insert(next_actions, { id = a.id, name = draft.name, command = draft.command, icon = draft.icon, setup = draft.setup })
+			table.insert(next_actions, { id = a.id, name = draft.name, command = draft.command, icon = draft.icon, setup = draft.setup, teardown = draft.teardown })
 			found = true
 		else
 			table.insert(next_actions, a)
 		end
 	end
 	if not found then
-		table.insert(next_actions, { id = `a{#next_actions + 1}`, name = draft.name, command = draft.command, icon = draft.icon, setup = draft.setup })
+		table.insert(next_actions, { id = `a{#next_actions + 1}`, name = draft.name, command = draft.command, icon = draft.icon, setup = draft.setup, teardown = draft.teardown })
 	end
 	snapshot = { actions = next_actions, importable = snapshot.importable }
 	return settled(true, table.clone(snapshot))
@@ -158,6 +166,63 @@ home_api.delete_action = function(space: string, _device: string?, id: string): 
 	snapshot = { actions = next_actions, importable = snapshot.importable }
 	return settled(true, table.clone(snapshot))
 end
+local teardown_fails = false
+local delete_refused = false
+local delete_waits = false
+local finish_delete: (() -> ())? = nil
+home_api.delete_worktree = function(at: any, skip: boolean): any
+	note(`delete_worktree:{at.space}:{at.device}:{at.repo}:{at.worktree}:{tostring(skip)}`)
+	if delete_waits then
+		return {
+			after = function(_self: any, done: (any) -> ())
+				finish_delete = function()
+					done({ ok = true })
+				end
+			end,
+		}
+	elseif delete_refused then
+		return settled(false, { message = "A session is still working in this worktree. Stop it first." })
+	elseif teardown_fails and not skip then
+		return settled(true, {
+			ok = false,
+			failure = { name = "Stop services", reason = "exit", code = 1, output = "$ docker compose down --volumes\n Container panel-home-db-1  Stopping\nError response from daemon: cannot stop container: permission denied\n" },
+		})
+	end
+	return settled(true, { ok = true })
+end
+ui.command { id = "teardown_action", title = "A teardown action", run = function()
+	table.insert(snapshot.actions, { id = "a9", name = "Stop services", command = "docker compose down --volumes", icon = "configure", setup = false, teardown = true } :: any)
+end }
+ui.command { id = "teardown_fails", title = "The teardown fails", run = function()
+	teardown_fails = true
+end }
+ui.command { id = "delete_refused", title = "The deletion is refused", run = function()
+	delete_refused = true
+end }
+ui.command { id = "delete_waits", title = "The deletion takes its time", run = function()
+	delete_waits = true
+end }
+ui.command { id = "delete_finishes", title = "The deletion finishes", run = function()
+	if finish_delete then
+		finish_delete()
+	end
+end }
+ui.command { id = "worktree_mate", title = "Another session in the worktree", run = function()
+	worktree_mate = true
+	publish()
+end }
+ui.command { id = "own_folder", title = "The session in the project's own folder", run = function()
+	where = "/Users/me/comet-native"
+	publish()
+end }
+ui.command { id = "same_path_again", title = "A later session in a new worktree at the same path", run = function()
+	created = os.time() + 60
+	publish()
+end }
+ui.command { id = "older_engine", title = "An engine from before teardown", run = function()
+	tears_down = false
+	publish()
+end }
 home_api.run_action = function(space: string, chat: string, device: string?, id: string): any
 	note(`run:{space}:{chat}:{device or ""}:{id}`)
 	return settled(true, "term-action")

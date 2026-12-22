@@ -30,6 +30,7 @@ async fn manual_and_setup_actions_preserve_long_multiline_commands() {
                     command,
                     icon: ProjectActionIcon::Test,
                     run_on_worktree_create: setup,
+                    run_on_worktree_delete: None,
                 },
             )
             .unwrap();
@@ -89,6 +90,7 @@ async fn actions_mark_what_they_start_with_their_terminal() {
                 command: "printf '%s' \"$ZERON_ORIGIN\" > origin".into(),
                 icon: ProjectActionIcon::Test,
                 run_on_worktree_create: false,
+                run_on_worktree_delete: None,
             },
         )
         .unwrap();

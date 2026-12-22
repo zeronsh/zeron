@@ -1065,6 +1065,7 @@ impl Sessions {
                     ("cloud", Value::Bool(is_cloud(d))),
                     ("here", Value::Bool(here.as_deref() == Some(id))),
                     ("online", Value::Bool(online)),
+                    ("worktree_teardown", Value::Bool(tears_down_worktrees(d))),
                 ];
                 if let Some(at) = seen.filter(|_| !online) {
                     fields.push(("seen", Value::Num(at as f64)));
@@ -1388,6 +1389,12 @@ pub(crate) fn is_cloud(d: &Json) -> bool {
         || d["capabilities"]
             .as_array()
             .is_some_and(|c| c.iter().any(|c| matches!(c.as_str(), Some("cloud-session" | "cloud-account"))))
+}
+
+fn tears_down_worktrees(d: &Json) -> bool {
+    d["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|c| c.as_str() == Some(zeron_proto::capabilities::WORKTREE_TEARDOWN_V1)))
 }
 
 fn removal_refused(error: &str) -> Outcome {
@@ -2221,6 +2228,13 @@ mod tests {
         s.heard.set(true);
         s.heard(super::Slot::Chats, chats);
         assert_eq!(s.due.get(), None);
+    }
+
+    #[test]
+    fn a_device_says_whether_it_runs_worktree_teardowns() {
+        assert!(tears_down_worktrees(&json!({ "id": "a", "capabilities": ["worktree-teardown-v1"] })));
+        assert!(!tears_down_worktrees(&json!({ "id": "b", "capabilities": ["other-v1"] })));
+        assert!(!tears_down_worktrees(&json!({ "id": "c" })));
     }
 
     #[test]

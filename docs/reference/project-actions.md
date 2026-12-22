@@ -1,12 +1,12 @@
 # Project Actions
 
-Project Actions are named shell commands attached to a project. They can be run from the selected chat's title bar, and one saved Action can optionally run when Zeron creates a new worktree.
+Project Actions are named shell commands attached to a project. They can be run from the selected chat's title bar, one saved Action can optionally run when Zeron creates a new worktree (setup), and one can optionally run before Zeron deletes a worktree (teardown).
 
 ## Trust and storage
 
 Actions are private configuration on the device that owns the project. Zeron stores them in the active engine profile's `project-actions.json`; they are not written to the workspace registry, session documents, or the edge service.
 
-Opening a repository never authorizes a command. A repository may offer Actions through `zeron.json`, but each candidate must be explicitly imported before it can be run or selected as setup.
+Opening a repository never authorizes a command. A repository may offer Actions through `zeron.json`, but each candidate must be explicitly imported before it can be run or selected as setup or teardown.
 
 For a remote project, list, edit, delete, and run requests are sent to the owning device through `targetDeviceId`. The viewing device never resolves the remote path or falls back to running the command locally when the owner is offline.
 
@@ -22,6 +22,12 @@ Place `zeron.json` at the exact project root to offer version-controlled imports
       "command": "pnpm dev",
       "icon": "play",
       "runOnWorktreeCreate": false
+    },
+    {
+      "name": "Stop services",
+      "command": "docker compose down --volumes",
+      "icon": "configure",
+      "runOnWorktreeDelete": true
     }
   ]
 }
@@ -29,11 +35,13 @@ Place `zeron.json` at the exact project root to offer version-controlled imports
 
 The supported icons are `play`, `test`, `lint`, `configure`, `build`, and `debug`. Unknown fields, malformed JSON, invalid Actions, or more than 50 entries invalidate the whole file. An import is hidden when a saved Action has the same exact command or the same case-insensitive name.
 
+`runOnWorktreeDelete` is optional and defaults to `false`. An engine from before teardown treats it as an unknown field and offers nothing from a file that has it.
+
 ## Limits and normalization
 
 A project can store at most 50 Actions. Names are trimmed, must be non-empty, and may contain at most 80 Unicode characters. Commands are trimmed, must be non-empty, and may contain at most 16 KiB of UTF-8 data.
 
-The owning engine generates a stable slug id of at most 96 bytes and adds a deterministic numeric suffix on collision. Saving an Action with `runOnWorktreeCreate` enabled atomically disables that flag on every other Action in the project.
+The owning engine generates a stable slug id of at most 96 bytes and adds a deterministic numeric suffix on collision. Saving an Action with `runOnWorktreeCreate` enabled atomically disables that flag on every other Action in the project. `runOnWorktreeDelete` follows the same rule on its own: a project has at most one setup and one teardown Action, and they can be the same Action. A client that omits `runOnWorktreeDelete` when it edits an Action leaves the saved value as it is.
 
 ## Execution
 
@@ -48,7 +56,7 @@ ZERON_WORKTREE_PATH=<canonical chat worktree, only outside the main checkout>
 
 The terminal output is replayable, so output produced before the desktop subscribes is still displayed. Subscribe, resize, write, and close requests retain the terminal's owning `targetDeviceId`.
 
-The main title-bar segment remembers the last successfully started Action for that project in viewport-local UI settings. If it no longer exists, Zeron chooses the first non-setup Action and then the first Action as a final fallback.
+The main title-bar segment remembers the last successfully started Action for that project in viewport-local UI settings. If it no longer exists, Zeron chooses the first Action that is neither setup nor teardown, and then the first Action as a final fallback.
 
 ## Worktree setup
 
@@ -65,6 +73,39 @@ Desktop attaches the returned terminal to the bottom terminal drawer of the newl
 A failure to open or initialize the setup terminal is returned as `setupError`. The worktree remains available and the first agent turn continues; desktop presents the error as a non-blocking notice.
 
 `CreateWorktree` and `RunRequest.worktree` remain additive and wire-compatible across versions. Callers that omit `spaceId` receive worktree creation without setup, legacy clients ignore optional fields, and desktop silently skips the handoff when connected to an older host.
+
+## Worktree teardown
+
+**Delete worktree**, in the session info of a chat whose worktree Zeron created, removes the worktree and its `zeron/` branch through `DeleteWorktree`. When the request names the project (`spaceId`), the owning engine first runs the project's teardown Action and removes the worktree only if it succeeds.
+
+Teardown is not a terminal. It runs captured on the owning device, in the user's shell as a non-login shell with the login shell's `PATH`, with stdin closed and the worktree as its cwd. It receives:
+
+```text
+ZERON_PROJECT_ROOT=<canonical project root>
+ZERON_WORKTREE_PATH=<canonical worktree>
+ZERON_WORKTREE_BRANCH=<the worktree's branch, HEAD when detached>
+GIT_TERMINAL_PROMPT=0
+```
+
+It has 120 seconds. When they run out, Zeron ends its whole process group.
+
+A non-zero exit, a timeout, or a command that cannot start refuses the deletion before anything is removed. `DeleteWorktree` then answers `ok: false` with `teardownFailure`: the Action's name, the reason (`exit`, `timeout`, or `error`), the exit code when there is one, and the output, cut in the middle when it is long. Standard output and standard error are read separately, so lines written to both at the same moment may swap places. Desktop shows it with **Cancel** and **Delete anyway**, which repeats the request with `skipTeardown: true`.
+
+Teardown does not run when the worktree's folder is already gone; the deletion only clears what git still records. It also does not run for a caller that omits `spaceId`, such as a client from before teardown. Chats that ran in a deleted worktree keep their history.
+
+### What is never deleted
+
+These refuse the deletion before teardown runs, and `skipTeardown` does not get past them:
+
+- the project's main checkout, or a folder that is not one of its worktrees
+- a worktree locked with `git worktree lock`, or one that contains another worktree
+- a worktree that is open as a project of its own
+- a worktree where any chat's agent is working, or a background command or a terminal command is running (Windows cannot tell whether a terminal is busy, so it is treated as idle)
+- a worktree that is already being deleted
+
+Work in progress is checked again after teardown. Idle terminals and agents between turns are ended just before the worktree is removed.
+
+Desktop offers the deletion and the teardown option only for devices that advertise the `worktree-teardown-v1` capability, so an older engine is never asked to delete a worktree whose teardown it would skip.
 
 ## Out of scope
 

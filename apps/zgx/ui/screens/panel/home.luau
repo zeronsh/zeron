@@ -14,6 +14,7 @@ local Dock = require("@app/screens/chat/dock")
 local api = require("@app/screens/panel/home_api")
 local Previews = require("@app/screens/panel/previews")
 local lanes_seen = require("@app/screens/panel/lanes_seen")
+local worktree = require("@app/screens/panel/worktree")
 
 local M = {}
 
@@ -248,6 +249,22 @@ local function info(sid: string): Node
 				ui.slot("zeron.panel.details", { w_full = true }),
 			},
 		}),
+		worktree.Delete {
+			chat = chat,
+			target = function(): worktree.Target?
+				return worktree.target(chat(), project(), device())
+			end,
+			teardown = function(): string?
+				local c = chat()
+				local known = if c then actions_by:get()[`{c.device}|{c.project}`] else nil
+				for _, a in (if known and known.snapshot then known.snapshot.actions or {} else {}) do
+					if a.teardown then
+						return a.name
+					end
+				end
+				return nil
+			end,
+		},
 	}
 end
 
@@ -304,6 +321,12 @@ local function actions(props: Props, sid: string): Node
 	local command = ui.use_state("")
 	local icon = ui.use_state("play")
 	local setup = ui.use_state(false)
+	local teardown = ui.use_state(false)
+	local function tears_down(): boolean
+		local c = context()
+		local d = if c then device_of(c.device) else nil
+		return d ~= nil and d.worktree_teardown == true
+	end
 	local problem = ui.use_state(nil :: string?)
 	local saving = ui.use_state(false)
 	local function edit(a: any?)
@@ -312,6 +335,7 @@ local function actions(props: Props, sid: string): Node
 		command:set(if a then a.command or "" else "")
 		icon:set(if a and a.icon then a.icon else "play")
 		setup:set(a ~= nil and a.setup == true)
+		teardown:set(a ~= nil and a.teardown == true)
 		problem:set(nil)
 		saving:set(false)
 		editing:set(true)
@@ -338,7 +362,8 @@ local function actions(props: Props, sid: string): Node
 		end
 		saving:set(true)
 		problem:set(nil)
-		api.save_action(c.space, c.device, { id = edit_id:peek(), name = n, command = cmd, icon = icon:peek(), setup = setup:peek() }):after(function(snapshot: any)
+		local draft = { id = edit_id:peek(), name = n, command = cmd, icon = icon:peek(), setup = setup:peek(), teardown = if tears_down() then teardown:peek() else nil }
+		api.save_action(c.space, c.device, draft):after(function(snapshot: any)
 			actions_by:set_key(c.slot, { state = "ready", snapshot = snapshot })
 			saving:set(false)
 			editing:set(false)
@@ -442,7 +467,8 @@ local function actions(props: Props, sid: string): Node
 			ui.text {
 				function(): string
 					local now_a = a:get()
-					return if now_a.setup then locale.s("panel.home.setup_suffix", { name = now_a.name }) else now_a.name
+					local when = if now_a.setup and now_a.teardown then "setup_teardown" elseif now_a.setup then "setup" elseif now_a.teardown then "teardown" else nil
+					return if when then locale.s(`panel.home.{when}_suffix`, { name = now_a.name }) else now_a.name
 				end,
 				literal = true,
 				grow = 1,
@@ -495,11 +521,11 @@ local function actions(props: Props, sid: string): Node
 			hover = { bg = "$hover" },
 			focus = require("@ds/control").ring,
 			on_click = function()
-				edit({ name = d:peek().name, command = d:peek().command, icon = d:peek().icon, setup = d:peek().setup })
+				edit({ name = d:peek().name, command = d:peek().command, icon = d:peek().icon, setup = d:peek().setup, teardown = d:peek().teardown })
 			end,
 			on_key = function(e: any): boolean?
 				if (e.key == "Enter" or e.key == " ") and not (e.cmd or e.ctrl or e.alt) then
-					edit({ name = d:peek().name, command = d:peek().command, icon = d:peek().icon, setup = d:peek().setup })
+					edit({ name = d:peek().name, command = d:peek().command, icon = d:peek().icon, setup = d:peek().setup, teardown = d:peek().teardown })
 					return true
 				end
 				return nil
@@ -601,6 +627,7 @@ local function actions(props: Props, sid: string): Node
 			ui.row { id = "panel-home-icons", role = "radiogroup", label = locale.t("panel.home.editor.icon"), gap = "$space.1", table.unpack(icons) },
 		},
 		ds.Checkbox { value = setup, label = locale.t("panel.home.editor.setup") },
+		ui.show(tears_down, ds.Checkbox { value = teardown, label = locale.t("panel.home.editor.teardown") }),
 		ui.show(function(): boolean
 			return problem:get() ~= nil
 		end, ui.text {

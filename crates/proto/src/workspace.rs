@@ -19,6 +19,7 @@ pub mod capabilities {
     pub const ATTACHMENT_STORE_V1: &str = "attachment-store-v1";
 
     pub const ASYNC_DELEGATION_V1: &str = "async-delegation-v1";
+    pub const WORKTREE_TEARDOWN_V1: &str = "worktree-teardown-v1";
 
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
@@ -36,6 +37,7 @@ pub mod capabilities {
         UPDATE_ABILITY_V1,
         ATTACHMENT_STORE_V1,
         ASYNC_DELEGATION_V1,
+        WORKTREE_TEARDOWN_V1,
         crate::voice::remote::CAPABILITY,
     ];
 
@@ -172,6 +174,7 @@ mod tests {
                     "update-ability-v1",
                     "attachment-store-v1",
                     "async-delegation-v1",
+                    "worktree-teardown-v1",
                     "voice-client-media-v1"
                 ],
             })

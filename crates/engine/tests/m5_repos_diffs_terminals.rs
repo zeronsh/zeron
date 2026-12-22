@@ -1960,6 +1960,7 @@ async fn project_actions_run_in_fresh_host_resolved_terminals() {
                 .into(),
                 icon: ProjectActionIcon::Debug,
                 run_on_worktree_create: false,
+                run_on_worktree_delete: None,
             },
         )
         .expect("save Action");
@@ -2244,6 +2245,7 @@ async fn rpc_dispatch_for_m5_methods() {
                 .into(),
                 icon: ProjectActionIcon::Configure,
                 run_on_worktree_create: true,
+                run_on_worktree_delete: None,
             },
         )
         .expect("save setup Action");

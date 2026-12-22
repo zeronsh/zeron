@@ -8,14 +8,17 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeron_proto::{
     ProjectAction, ProjectActionDraft, ProjectActionIcon, ProjectActionRun, ProjectActionsSnapshot,
+    WorktreeTeardownFailure, WorktreeTeardownReason,
 };
 
+use crate::commands::Commands;
 use crate::{EngineError, Terminals};
 
 pub const MAX_PROJECT_ACTIONS: usize = 50;
 pub const MAX_PROJECT_ACTION_NAME_CHARS: usize = 80;
 pub const MAX_PROJECT_ACTION_COMMAND_BYTES: usize = 16 * 1024;
 pub const MAX_PROJECT_ACTION_ID_BYTES: usize = 96;
+pub const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 
 const STORE_FILE: &str = "project-actions.json";
 const STORE_VERSION: u32 = 1;
@@ -162,6 +165,17 @@ impl ProjectActionsStore {
                     action.run_on_worktree_create = false;
                 }
             }
+            let run_on_worktree_delete = draft.run_on_worktree_delete.unwrap_or_else(|| {
+                project
+                    .actions
+                    .get(index)
+                    .is_some_and(|action| action.run_on_worktree_delete)
+            });
+            if run_on_worktree_delete {
+                for action in &mut project.actions {
+                    action.run_on_worktree_delete = false;
+                }
+            }
 
             let id = action_id
                 .map(str::to_string)
@@ -172,6 +186,7 @@ impl ProjectActionsStore {
                 command: draft.command,
                 icon: draft.icon,
                 run_on_worktree_create: draft.run_on_worktree_create,
+                run_on_worktree_delete,
             };
             if index == project.actions.len() {
                 project.actions.push(action);
@@ -236,6 +251,17 @@ impl ProjectActionsStore {
             .find(|action| action.run_on_worktree_create))
     }
 
+    pub fn teardown_action(
+        &self,
+        space_id: &str,
+        project_root: &Path,
+    ) -> Result<Option<ProjectAction>, EngineError> {
+        Ok(self
+            .actions(space_id, project_root)?
+            .into_iter()
+            .find(|action| action.run_on_worktree_delete))
+    }
+
     pub fn complete_setup_handoff(
         &self,
         command_id: &str,
@@ -278,7 +304,11 @@ pub fn preferred_action<'a>(
 ) -> Option<&'a ProjectAction> {
     preferred_id
         .and_then(|id| actions.iter().find(|action| action.id == id))
-        .or_else(|| actions.iter().find(|action| !action.run_on_worktree_create))
+        .or_else(|| {
+            actions
+                .iter()
+                .find(|action| !action.run_on_worktree_create && !action.run_on_worktree_delete)
+        })
         .or_else(|| actions.first())
 }
 
@@ -310,6 +340,47 @@ pub fn launch_project_setup_action(
         rows,
         true,
     )
+}
+
+/// Runs the teardown to its end in `worktree`, a canonical path. Anything but exit code 0 is a failure.
+pub async fn run_project_teardown_action(
+    commands: &Commands,
+    action: &ProjectAction,
+    project_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    timeout: Duration,
+) -> Result<(), WorktreeTeardownFailure> {
+    let failure = |reason, exit_code, output| WorktreeTeardownFailure {
+        action_name: Some(action.name.clone()),
+        reason,
+        exit_code,
+        output,
+    };
+    let ran = commands
+        .run_with_env(
+            &crate::repos::folder_browser_path(worktree),
+            &action.command,
+            timeout,
+            &[
+                ("ZERON_PROJECT_ROOT", &root_string(project_root)),
+                ("ZERON_WORKTREE_PATH", &root_string(worktree)),
+                ("ZERON_WORKTREE_BRANCH", branch),
+            ],
+        )
+        .await
+        .map_err(|error| failure(WorktreeTeardownReason::Error, None, error))?;
+    if ran.timed_out {
+        return Err(failure(WorktreeTeardownReason::Timeout, None, ran.output));
+    }
+    if ran.exit_code != Some(0) {
+        return Err(failure(
+            WorktreeTeardownReason::Exit,
+            ran.exit_code,
+            ran.output,
+        ));
+    }
+    Ok(())
 }
 
 fn launch_project_action_with_environment(
@@ -392,6 +463,7 @@ fn normalize_draft(draft: ProjectActionDraft) -> Result<ProjectActionDraft, Engi
         command,
         icon: draft.icon,
         run_on_worktree_create: draft.run_on_worktree_create,
+        run_on_worktree_delete: draft.run_on_worktree_delete,
     })
 }
 
@@ -484,6 +556,8 @@ struct ProjectFileAction {
     icon: ProjectActionIcon,
     #[serde(default)]
     run_on_worktree_create: bool,
+    #[serde(default)]
+    run_on_worktree_delete: bool,
 }
 
 fn snapshot_from_actions(
@@ -533,6 +607,7 @@ fn read_project_file(project_root: &Path) -> (Vec<ProjectActionDraft>, Option<St
             command: action.command,
             icon: action.icon,
             run_on_worktree_create: action.run_on_worktree_create,
+            run_on_worktree_delete: Some(action.run_on_worktree_delete),
         };
         match normalize_draft(draft) {
             Ok(draft) => actions.push(draft),
@@ -609,6 +684,7 @@ mod tests {
             command: command.into(),
             icon: ProjectActionIcon::Play,
             run_on_worktree_create: false,
+            run_on_worktree_delete: None,
         }
     }
 
@@ -759,6 +835,86 @@ mod tests {
             1
         );
         assert_eq!(snapshot.actions[0].id, first_id);
+    }
+
+    #[test]
+    fn teardown_is_one_action_apart_from_setup_and_survives_older_clients() {
+        let (_temp, store_root, project_root) = roots();
+        let store = ProjectActionsStore::open(&store_root).unwrap();
+        let mut both = draft("Both", "make both");
+        both.run_on_worktree_create = true;
+        both.run_on_worktree_delete = Some(true);
+        let saved = store.upsert("space", &project_root, None, both).unwrap();
+        assert!(saved.actions[0].run_on_worktree_create && saved.actions[0].run_on_worktree_delete);
+        let teardown = |store: &ProjectActionsStore| {
+            store
+                .teardown_action("space", &project_root)
+                .unwrap()
+                .map(|action| action.id)
+        };
+
+        let mut drop_db = draft("Drop db", "make drop");
+        drop_db.run_on_worktree_delete = Some(true);
+        let saved = store.upsert("space", &project_root, None, drop_db).unwrap();
+        assert!(
+            saved.actions[0].run_on_worktree_create && !saved.actions[0].run_on_worktree_delete
+        );
+        assert_eq!(teardown(&store).as_deref(), Some("drop-db"));
+
+        let from_older_client: ProjectActionDraft = serde_json::from_value(serde_json::json!({
+            "name": "Drop database", "command": "make drop", "icon": "play",
+        }))
+        .unwrap();
+        store
+            .upsert("space", &project_root, Some("drop-db"), from_older_client)
+            .unwrap();
+        let reopened = ProjectActionsStore::open(&store_root).unwrap();
+        assert_eq!(teardown(&reopened).as_deref(), Some("drop-db"));
+
+        let mut off = draft("Drop database", "make drop");
+        off.run_on_worktree_delete = Some(false);
+        store
+            .upsert("space", &project_root, Some("drop-db"), off)
+            .unwrap();
+        assert_eq!(teardown(&store), None);
+    }
+
+    #[test]
+    fn a_store_and_project_file_from_before_teardown_still_load() {
+        let (_temp, store_root, project_root) = roots();
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(
+            store_root.join(STORE_FILE),
+            serde_json::json!({
+                "version": 1,
+                "projects": { "space": {
+                    "projectRoot": project_root,
+                    "actions": [{ "id": "dev", "name": "Dev", "command": "pnpm dev", "icon": "play", "runOnWorktreeCreate": true }],
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join(PROJECT_FILE),
+            r#"{"actions":[
+                {"name":"Lint","command":"pnpm lint","icon":"lint"},
+                {"name":"Teardown","command":"make drop","icon":"configure","runOnWorktreeDelete":true}
+            ]}"#,
+        )
+        .unwrap();
+        let store = ProjectActionsStore::open(&store_root).unwrap();
+        let listed = store.snapshot("space", &project_root).unwrap();
+        assert!(listed.actions[0].run_on_worktree_create);
+        assert!(!listed.actions[0].run_on_worktree_delete);
+        assert_eq!(
+            listed
+                .importable_actions
+                .iter()
+                .map(|draft| draft.run_on_worktree_delete)
+                .collect::<Vec<_>>(),
+            [Some(false), Some(true)]
+        );
     }
 
     #[test]
@@ -1058,6 +1214,15 @@ mod tests {
             command: "setup".into(),
             icon: ProjectActionIcon::Configure,
             run_on_worktree_create: true,
+            run_on_worktree_delete: false,
+        };
+        let teardown = ProjectAction {
+            id: "teardown".into(),
+            name: "Teardown".into(),
+            command: "teardown".into(),
+            icon: ProjectActionIcon::Configure,
+            run_on_worktree_create: false,
+            run_on_worktree_delete: true,
         };
         let run = ProjectAction {
             id: "run".into(),
@@ -1065,8 +1230,9 @@ mod tests {
             command: "run".into(),
             icon: ProjectActionIcon::Play,
             run_on_worktree_create: false,
+            run_on_worktree_delete: false,
         };
-        let actions = [setup, run];
+        let actions = [setup, teardown, run];
         assert_eq!(preferred_action(&actions, None).unwrap().id, "run");
         assert_eq!(
             preferred_action(&actions, Some("setup")).unwrap().id,

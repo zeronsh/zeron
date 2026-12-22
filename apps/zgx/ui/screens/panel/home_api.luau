@@ -34,4 +34,9 @@ function M.run_action(space: string, chat: string, device: string?, id: string):
 	return call("home.run_action", { space = space, chat = chat, device = device, id = id })
 end
 
+-- `skip` deletes without the teardown action. Answers `{ ok, failure? = { name?, reason, code?, output } }`.
+function M.delete_worktree(at: { space: string, repo: string, device: string, worktree: string }, skip: boolean): any
+	return call("home.delete_worktree", { space = at.space, repo = at.repo, device = at.device, worktree = at.worktree, skip = skip })
+end
+
 return M

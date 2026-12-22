@@ -51,6 +51,7 @@ pub const BLOCKED: &[&str] = &[
     "acp_registry.add",
     "acp_registry.add_own",
     "acp_registry.env_set",
+    "home.delete_worktree",
     "home.run_action",
     "home.save_action",
     "sessions.delete",

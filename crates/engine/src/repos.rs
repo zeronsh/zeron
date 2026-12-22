@@ -119,6 +119,24 @@ struct ReposInner {
     github_avatar_pages: std::sync::Mutex<HashSet<String>>,
     workspace_search: WorkspaceSearch,
     trunk_roots: std::sync::Mutex<HashMap<String, String>>,
+    deleting: std::sync::Mutex<HashSet<PathBuf>>,
+}
+
+/// Holds a worktree's deletion, so a second request for it is refused until this one ends.
+pub(crate) struct WorktreeDeletion {
+    repos: Repos,
+    worktree: PathBuf,
+}
+
+impl Drop for WorktreeDeletion {
+    fn drop(&mut self) {
+        self.repos
+            .inner
+            .deleting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.worktree);
+    }
 }
 
 #[derive(Clone)]
@@ -178,6 +196,7 @@ impl Repos {
                 trunk_roots: std::sync::Mutex::new(HashMap::new()),
                 github_avatar_pages: std::sync::Mutex::new(HashSet::new()),
                 workspace_search: WorkspaceSearch::new(),
+                deleting: std::sync::Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -1151,6 +1170,19 @@ impl Repos {
     }
 
     async fn worktree_paths(&self, repo_path: &Path) -> Result<Vec<PathBuf>, EngineError> {
+        Ok(self
+            .worktree_entries(repo_path)
+            .await?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect())
+    }
+
+    /// Every worktree, the main one first, and whether `git worktree lock` holds it.
+    async fn worktree_entries(
+        &self,
+        repo_path: &Path,
+    ) -> Result<Vec<(PathBuf, bool)>, EngineError> {
         let out = match self
             .git(&["worktree", "list", "--porcelain", "-z"], Some(repo_path))
             .await
@@ -1161,11 +1193,17 @@ impl Repos {
                 .await?
                 .replace('\n', "\0"),
         };
-        Ok(out
-            .split('\0')
-            .filter_map(|line| line.strip_prefix("worktree "))
-            .map(PathBuf::from)
-            .collect())
+        let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+        for line in out.split('\0') {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                entries.push((PathBuf::from(path), false));
+            } else if (line == "locked" || line.starts_with("locked "))
+                && let Some(entry) = entries.last_mut()
+            {
+                entry.1 = true;
+            }
+        }
+        Ok(entries)
     }
 
     pub async fn workspace_checkout(&self, repo_path: &Path, candidate: &Path) -> Option<PathBuf> {
@@ -1449,17 +1487,95 @@ impl Repos {
         self.current_branch(worktree_path).await
     }
 
+    /// The canonical path of a linked worktree of `repo_path`, or None when its folder is gone.
+    /// The main checkout, the project's own folder, a locked worktree, one with another worktree
+    /// inside it and every other folder are refused.
+    pub async fn deletable_worktree(
+        &self,
+        repo_path: &Path,
+        worktree_path: &Path,
+    ) -> Result<Option<PathBuf>, EngineError> {
+        let target = match tokio::fs::canonicalize(worktree_path).await {
+            Ok(target) => target,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let listed = self.worktree_entries(repo_path).await?;
+        let repo_path = repo_path.to_path_buf();
+        disposable_worker("worktree-delete-check", move || {
+            let refused = |why: &str| Err(EngineError::Other(why.into()));
+            let listed: Vec<(Option<PathBuf>, bool)> = listed
+                .into_iter()
+                .map(|(path, locked)| (std::fs::canonicalize(path).ok(), locked))
+                .collect();
+            let is_main = listed
+                .first()
+                .is_some_and(|(main, _)| main.as_ref() == Some(&target));
+            if is_main || is_within(&repo_path, &target) {
+                return refused(
+                    "This is the project's own checkout, not a worktree Zeron can delete",
+                );
+            }
+            let Some((_, locked)) = listed
+                .iter()
+                .find(|(path, _)| path.as_ref() == Some(&target))
+            else {
+                return refused("This folder is not a worktree of this project");
+            };
+            if *locked {
+                return refused(
+                    "This worktree is locked by Git. Run git worktree unlock on it first.",
+                );
+            }
+            if listed
+                .iter()
+                .flat_map(|(path, _)| path)
+                .any(|path| *path != target && path.starts_with(&target))
+            {
+                return refused("Another worktree is inside this one. Delete that one first.");
+            }
+            Ok(Some(target))
+        })
+        .await
+        .unwrap_or_else(|| Err(EngineError::Other("worktree check worker exited".into())))
+    }
+
+    pub(crate) fn begin_worktree_deletion(
+        &self,
+        worktree: &Path,
+    ) -> Result<WorktreeDeletion, EngineError> {
+        let added = self
+            .inner
+            .deleting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(worktree.to_path_buf());
+        if !added {
+            return Err(EngineError::Other(
+                "This worktree is already being deleted".into(),
+            ));
+        }
+        Ok(WorktreeDeletion {
+            repos: self.clone(),
+            worktree: worktree.to_path_buf(),
+        })
+    }
+
     pub async fn delete_worktree(
         &self,
         repo_path: &Path,
         worktree_path: &Path,
     ) -> Result<(), EngineError> {
-        let branch = if worktree_path.exists() {
+        let exists = self
+            .deletable_worktree(repo_path, worktree_path)
+            .await?
+            .is_some();
+        let branch = if exists {
             self.current_branch(worktree_path).await.unwrap_or_default()
         } else {
             String::new()
         };
-        if worktree_path.exists() {
+        if exists {
             let removed = self
                 .git(
                     &[
@@ -1471,8 +1587,14 @@ impl Repos {
                     Some(repo_path),
                 )
                 .await;
-            if removed.is_err() {
-                let _ = std::fs::remove_dir_all(worktree_path);
+            if removed.is_err()
+                && let Err(error) = std::fs::remove_dir_all(worktree_path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(EngineError::Other(format!(
+                    "Could not delete {}: {error}",
+                    worktree_path.display()
+                )));
             }
         }
         let _ = self.git(&["worktree", "prune"], Some(repo_path)).await;
@@ -1568,6 +1690,11 @@ impl Repos {
             )),
         }
     }
+}
+
+/// Whether `path` is `root`, a canonical path, or inside it.
+pub(crate) fn is_within(path: &Path, root: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|path| path.starts_with(root))
 }
 
 async fn disposable_worker<T: Send + 'static>(
@@ -2071,7 +2198,7 @@ fn search_folders_under(
     })
 }
 
-fn folder_browser_path(path: &Path) -> String {
+pub(crate) fn folder_browser_path(path: &Path) -> String {
     #[cfg(windows)]
     let path = dunce::simplified(path);
     path.to_string_lossy().into_owned()

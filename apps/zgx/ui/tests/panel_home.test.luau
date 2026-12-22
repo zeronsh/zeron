@@ -279,12 +279,13 @@ test("Add action asks for a name and a command, then adds it; an import comes fi
 	app:type('role:textbox "Command"', "cargo clippy")
 	app:click('role:radio "Lint"')
 	app:click('role:checkbox "Run automatically on worktree creation"')
+	app:click('role:checkbox "Run automatically on worktree deletion"')
 	app:click('role:button "Save action"')
 	expect(eventually(app, function(): boolean
 		return app:has('role:button "Run Lint (setup)"') or app:has('role:button "Run Lint"')
 	end)).to_be(true)
-	expect(calls(app)).to_contain("save:p1:new:Lint:cargo clippy:lint:true")
-	expect(app:has('#panel-home-actions >> "Lint (setup)"')).to_be(true)
+	expect(calls(app)).to_contain("save:p1:new:Lint:cargo clippy:lint:true:true")
+	expect(app:has('#panel-home-actions >> "Lint (setup, teardown)"')).to_be(true)
 	expect(eventually(app, function(): boolean
 		return closed(app, "Add action")
 	end)).to_be(true)
@@ -293,7 +294,7 @@ test("Add action asks for a name and a command, then adds it; an import comes fi
 	app:frames(30)
 	app:click('role:button "Save action"')
 	expect(eventually(app, function(): boolean
-		return calls(app):find("save:p1:new:Tests:cargo test:test:false", 1, true) ~= nil
+		return calls(app):find("save:p1:new:Tests:cargo test:test:false:false", 1, true) ~= nil
 	end)).to_be(true)
 end)
 
@@ -322,7 +323,7 @@ test("an action's gear edits it; Delete asks first, then it's gone", function()
 	expect(eventually(app, function(): boolean
 		return app:has('role:button "Run Dev server 2"')
 	end)).to_be(true)
-	expect(calls(app)).to_contain("save:p1:a1:Dev server 2:npm run dev:play:false")
+	expect(calls(app)).to_contain("save:p1:a1:Dev server 2:npm run dev:play:false:false")
 	expect(eventually(app, function(): boolean
 		return closed(app, "Edit action")
 	end)).to_be(true)
@@ -339,6 +340,115 @@ test("an action's gear edits it; Delete asks first, then it's gone", function()
 		return not app:has('role:button "Run Dev server 2"')
 	end)).to_be(true)
 	expect(calls(app)).to_contain("delete:p1:a1")
+end)
+
+local function ask_to_delete(app: any)
+	expect(app:wait('role:button "Delete worktree"', { timeout_ms = 15000 })).to_be(true)
+	app:click("#panel-home-delete-worktree")
+	expect(app:wait('role:dialog >> "Delete worktree?"', { timeout_ms = 15000 })).to_be(true)
+	app:frames(30)
+end
+
+test("Delete worktree says what goes, asks first, then the row is gone, until a later session has a worktree there", function()
+	local app = home()
+	app:command("teardown_action")
+	app:command("worktree_mate")
+	ask_to_delete(app)
+	expect(app:has('role:dialog >> "/proj"')).to_be(true)
+	expect(app:tree()).to_contain("zeron/panel-home")
+	expect(app:tree()).to_contain("1 other session also works in it.")
+	expect(calls(app)).never.to_contain("delete_worktree:")
+	app:click('role:dialog >> role:button "Cancel"')
+	expect(eventually(app, function(): boolean
+		return closed(app, "Delete worktree?")
+	end)).to_be(true)
+	expect(calls(app)).never.to_contain("delete_worktree:")
+	ask_to_delete(app)
+	app:click('role:dialog >> role:button "Delete worktree"')
+	expect(eventually(app, function(): boolean
+		return not app:has("#panel-home-delete-worktree") and closed(app, "Delete worktree?")
+	end)).to_be(true)
+	expect(calls(app)).to_contain("delete_worktree:p1:d:/Users/me/comet-native:/proj:false")
+	app:command("same_path_again")
+	expect(app:wait("#panel-home-delete-worktree", { timeout_ms = 15000 })).to_be(true)
+	expect(app:error()).to_be_nil()
+end)
+
+test("a failed teardown keeps the worktree and shows its output; Cancel leaves it, Delete anyway skips the teardown", function()
+	local app = home()
+	app:command("teardown_fails")
+	for _, choice in { "Cancel", "Delete anyway" } do
+		ask_to_delete(app)
+		app:click('role:dialog >> role:button "Delete worktree"')
+		expect(app:wait('role:dialog >> "Teardown failed"', { timeout_ms = 15000 })).to_be(true)
+		app:frames(30)
+		expect(app:tree()).to_contain("“Stop services” ended with exit code 1.")
+		expect(app:text("#panel-worktree-output")).to_contain("permission denied")
+		expect(app:has("#panel-home-delete-worktree")).to_be(true)
+		expect(calls(app)).never.to_contain("/proj:true")
+		app:click(`role:dialog >> role:button "{choice}"`)
+		expect(eventually(app, function(): boolean
+			return closed(app, "Teardown failed")
+		end)).to_be(true)
+	end
+	expect(calls(app)).to_contain("delete_worktree:p1:d:/Users/me/comet-native:/proj:true")
+	expect(app:has("#panel-home-delete-worktree")).to_be(false)
+	expect(app:error()).to_be_nil()
+end)
+
+test("a deletion under way can't be cancelled, closed or asked for twice", function()
+	local app = home()
+	app:command("delete_waits")
+	ask_to_delete(app)
+	app:click('role:dialog >> role:button "Delete worktree"')
+	app:frames(5)
+	expect(app:tree('role:dialog >> role:button "Cancel"')).to_contain("disabled")
+	app:click('role:dialog >> role:button "Cancel"')
+	app:key("Escape")
+	app:click('role:dialog >> role:button "Delete worktree"')
+	app:frames(30)
+	expect(closed(app, "Delete worktree?")).to_be(false)
+	local _, asked = calls(app):gsub("delete_worktree:", "")
+	expect(asked).to_be(1)
+	app:command("delete_finishes")
+	expect(eventually(app, function(): boolean
+		return closed(app, "Delete worktree?") and not app:has("#panel-home-delete-worktree")
+	end)).to_be(true)
+end)
+
+test("a deletion the engine refuses says why and keeps the dialog", function()
+	local app = home()
+	app:command("delete_refused")
+	ask_to_delete(app)
+	app:click('role:dialog >> role:button "Delete worktree"')
+	expect(app:wait('#panel-worktree-problem >> "A session is still working in this worktree. Stop it first."', { timeout_ms = 15000 })).to_be(true)
+	expect(app:has("#panel-home-delete-worktree")).to_be(true)
+end)
+
+test("an engine from before teardown is offered neither the deletion nor the action's option, and its flag isn't touched", function()
+	local app = home()
+	app:command("older_engine")
+	expect(eventually(app, function(): boolean
+		return not app:has("#panel-home-delete-worktree")
+	end)).to_be(true)
+	expect(app:wait('role:button "Import Tests"', { timeout_ms = 15000 })).to_be(true)
+	app:click('role:button "Import Tests"')
+	expect(app:wait('role:dialog >> "Add action"', { timeout_ms = 15000 })).to_be(true)
+	app:frames(30)
+	expect(app:has('role:checkbox "Run automatically on worktree deletion"')).to_be(false)
+	app:click('role:button "Save action"')
+	expect(eventually(app, function(): boolean
+		return calls(app):find("save:p1:new:Tests:cargo test:test:false:nil", 1, true) ~= nil
+	end)).to_be(true)
+end)
+
+test("a session in the project's own folder has no worktree to delete", function()
+	local app = home()
+	expect(app:has("#panel-home-delete-worktree")).to_be(true)
+	app:command("own_folder")
+	expect(eventually(app, function(): boolean
+		return not app:has("#panel-home-delete-worktree")
+	end)).to_be(true)
 end)
 
 test("actions that couldn't load say why, and Retry loads them", function()
@@ -567,6 +677,8 @@ end
 
 test("the home stands a little over the panel's middle as its parts open, close and grow", function()
 	local app = home()
+	app:resize(1000, 1000)
+	app:frames(10)
 	local py, ph = span_of(app, "#panel-empty")
 	local by, bh = span_of(app, "#panel-home-block")
 	local lift = (py + ph - by - bh) - (by - py)
