@@ -35,6 +35,7 @@ pub mod change_requests;
 mod chat2_checkpoint;
 pub mod chat2_host;
 mod chat_persistence;
+pub mod claude_import;
 mod cloud_accounts;
 pub mod cloud_client;
 pub mod cloud_disk;
@@ -188,6 +189,8 @@ pub struct EngineCore {
     pub local_import: Option<local_import::LocalImporter>,
     pub plugins: plugins::Plugins,
     pub mcp_servers: Arc<mcp_servers::McpServers>,
+    /// Imports Claude Code's own transcripts into chats.
+    pub claude_import: claude_import::ClaudeImporter,
     workspace_scope: WorkspaceScope,
     auth: std::sync::Mutex<Option<Auth>>,
     links: std::sync::Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
@@ -409,6 +412,12 @@ impl EngineCore {
                 uploads.clone(),
             )
         });
+        let claude_import = claude_import::ClaudeImporter::new(
+            agent_accounts_config.claude_config_dir.clone(),
+            &device_id,
+            workspace.clone(),
+            doc_host.clone(),
+        );
         let agent_accounts =
             AgentAccounts::with_callback_routes(agent_accounts_config, previews.callback_routes());
         registry.set_account_environment(Arc::new(agent_accounts::PinRunEnvironment(
@@ -473,6 +482,7 @@ impl EngineCore {
             local_import,
             plugins,
             mcp_servers,
+            claude_import,
             workspace_scope: profile.scope(),
             auth: std::sync::Mutex::new(None),
             links: std::sync::Mutex::new(None),
@@ -640,6 +650,7 @@ impl EngineCore {
         if let Some(broker) = self.credentials() {
             rpc = rpc.with_credentials(broker);
         }
+        rpc = rpc.with_claude_import(self.claude_import.clone());
         Arc::new(rpc)
     }
 

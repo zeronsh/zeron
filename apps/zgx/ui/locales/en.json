@@ -2909,7 +2909,17 @@
       "reload_interface": "Reload interface",
       "commands": "Commands",
       "run": "Run",
-      "default_interface": "Use Zeron v3"
+      "default_interface": "Use Zeron v3",
+      "import_claude": "Import Claude Code session…",
+      "import_search": "Search Claude Code sessions…",
+      "import_listing": "Reading transcripts…",
+      "import_none": "No Claude Code sessions",
+      "import_none_hint": "Sessions run in the Claude Code CLI on this device appear here",
+      "import_sessions": "Claude Code sessions",
+      "import_all": "Import all new sessions ({n})",
+      "import": "Import",
+      "import_done": "{n, plural, =0 {Nothing new to import} one {Imported # session} other {Imported # sessions}}",
+      "import_failed": "Import failed"
     },
     "add_project": {
       "something_went_wrong": "Something went wrong",

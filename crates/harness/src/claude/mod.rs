@@ -6,6 +6,7 @@ mod mcp_config;
 pub use mcp_config::configured_mcp_servers;
 mod normalize;
 pub mod refresh_lock;
+pub mod transcript;
 mod wire;
 
 use std::path::PathBuf;
