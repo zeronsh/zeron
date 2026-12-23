@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.net.Uri
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -24,18 +26,20 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-class StagedImage(val id: String, val name: String, val bytes: ByteArray, val thumb: ImageBitmap) {
-    val outgoing get() = OutgoingAttachment(name, "image/jpeg", bytes)
+class StagedAttachment(val id: String, val name: String, val mime: String, val bytes: ByteArray, val thumb: ImageBitmap?) {
+    val outgoing get() = OutgoingAttachment(name, mime, bytes)
 }
+
+class StagingException(message: String) : Exception(message)
 
 @Stable
 class ComposerModel(initial: String = "") {
     var value by mutableStateOf(TextFieldValue(initial, TextRange(initial.length)))
-    val images = mutableStateListOf<StagedImage>()
+    val attachments = mutableStateListOf<StagedAttachment>()
     private val tokens = LinkedHashMap<String, FileMatch>()
 
     val text: String get() = value.text
-    val hasContent: Boolean get() = value.text.isNotBlank() || images.isNotEmpty()
+    val hasContent: Boolean get() = value.text.isNotBlank() || attachments.isNotEmpty()
 
     fun setText(s: String) {
         value = TextFieldValue(s, TextRange(s.length))
@@ -43,7 +47,7 @@ class ComposerModel(initial: String = "") {
 
     fun clear() {
         setText("")
-        images.clear()
+        attachments.clear()
         tokens.clear()
     }
 
@@ -87,25 +91,54 @@ class ComposerModel(initial: String = "") {
 }
 
 object Staging {
-    const val MAX_IMAGES = 8
+    const val MAX_ATTACHMENTS = 8
     private const val MAX_SIDE = 2560
-    private const val MAX_BYTES = 24 * 1024 * 1024
+    const val MAX_BYTES = 24 * 1024 * 1024
+    const val MAX_TOTAL_BYTES = 64 * 1024 * 1024
 
-    suspend fun stage(context: Context, uri: Uri): StagedImage? = withContext(Dispatchers.IO) {
+    suspend fun stage(context: Context, uri: Uri): StagedAttachment = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        var name: String? = null
+        var size = -1L
         runCatching {
-            val source = ImageDecoder.createSource(context.contentResolver, uri)
-            val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                val w = info.size.width
-                val h = info.size.height
-                val scale = min(1f, MAX_SIDE.toFloat() / max(w, h))
-                if (scale < 1f) decoder.setTargetSize((w * scale).roundToInt(), (h * scale).roundToInt())
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    name = c.getString(0)
+                    if (!c.isNull(1)) size = c.getLong(1)
+                }
             }
-            stage(bitmap)
-        }.getOrNull()
+        }
+        val label = name?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+        val mime = resolver.getType(uri)?.takeIf { it != "application/octet-stream" }
+            ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(label.substringAfterLast('.', "").lowercase())
+            ?: "application/octet-stream"
+        if (size > MAX_BYTES) throw StagingException("$label is larger than ${MAX_BYTES / 1024 / 1024} MB")
+        if (mime.startsWith("image/") && mime != "image/gif" && mime != "image/svg+xml") {
+            val image = runCatching { stageImage(context, uri, label) }.getOrNull()
+            if (image != null) return@withContext image
+        }
+        val bytes = try {
+            resolver.openInputStream(uri)?.use { it.readBounded(MAX_BYTES) }
+        } catch (e: java.io.IOException) {
+            null
+        } ?: throw StagingException("Couldn't read $label")
+        if (bytes.size > MAX_BYTES) throw StagingException("$label is larger than ${MAX_BYTES / 1024 / 1024} MB")
+        StagedAttachment(UUID.randomUUID().toString(), label, mime, bytes, null)
     }
 
-    fun stage(bitmap: Bitmap): StagedImage? {
+    private fun stageImage(context: Context, uri: Uri, label: String): StagedAttachment? {
+        val source = ImageDecoder.createSource(context.contentResolver, uri)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            val w = info.size.width
+            val h = info.size.height
+            val scale = min(1f, MAX_SIDE.toFloat() / max(w, h))
+            if (scale < 1f) decoder.setTargetSize((w * scale).roundToInt(), (h * scale).roundToInt())
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        return stage(bitmap, label.substringBeforeLast('.').ifBlank { null }?.let { "$it.jpg" })
+    }
+
+    fun stage(bitmap: Bitmap, fileName: String? = null): StagedAttachment? {
         val out = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
         val bytes = out.toByteArray()
@@ -113,6 +146,17 @@ object Staging {
         val t = 180f / max(bitmap.width, bitmap.height)
         val thumb = if (t < 1f) Bitmap.createScaledBitmap(bitmap, (bitmap.width * t).roundToInt(), (bitmap.height * t).roundToInt(), true) else bitmap
         val id = UUID.randomUUID().toString()
-        return StagedImage(id, "image-${id.take(8)}.jpg", bytes, thumb.asImageBitmap())
+        return StagedAttachment(id, fileName ?: "image-${id.take(8)}.jpg", "image/jpeg", bytes, thumb.asImageBitmap())
+    }
+
+    private fun java.io.InputStream.readBounded(limit: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(64 * 1024)
+        while (out.size() <= limit) {
+            val n = read(buffer, 0, minOf(buffer.size, limit + 1 - out.size()))
+            if (n < 0) break
+            out.write(buffer, 0, n)
+        }
+        return out.toByteArray()
     }
 }
