@@ -169,6 +169,12 @@ private fun MainNav(model: AppModel) {
             if (nav.currentDestination?.route != Routes.VOICE) nav.navigate(Routes.VOICE) { launchSingleTop = true }
         }
     }
+    LaunchedEffect(Unit) {
+        model.openRequests.collect { chat ->
+            sh.zeron.android.core.AgentNotifications.opened(context, chat)
+            if (wide) shell.select(chat) else nav.navigate(Routes.chat(chat)) { launchSingleTop = true }
+        }
+    }
     var companionPending by rememberSaveable { mutableStateOf(model.launch.companion) }
     var sendPending by rememberSaveable { mutableStateOf(model.launch.sendOnOpen) }
 
