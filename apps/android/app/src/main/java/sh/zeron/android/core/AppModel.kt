@@ -419,6 +419,9 @@ class AppModel(private val app: Application) {
         val client = _client.value ?: return
         _workspace.value = client.workspace()
         sweepFreshSideChats()
+        // Android 12+ refuses a foreground-service start once the app is
+        // backgrounded, so the watcher must begin while runs do.
+        if (!isDemo && AgentWatchService.wanted(_workspace.value)) AgentWatchService.start(app)
     }
 
     private var inForeground = true
@@ -434,7 +437,6 @@ class AppModel(private val app: Application) {
         inForeground = true
         main.removeCallbacks(rest)
         endDeliveryHold()
-        AgentWatchService.stop(app)
         _client.value?.onForeground()
         refreshWorkspace()
     }
@@ -455,9 +457,6 @@ class AppModel(private val app: Application) {
         } == true
         if (_client.value != null && !isDemo && (recent || pending)) DeliveryService.hold(app, 25_000)
         _client.value?.onBackground()
-        if (_client.value != null && !isDemo && AgentWatchService.wanted(_workspace.value)) {
-            AgentWatchService.start(app)
-        }
         main.removeCallbacks(rest)
         main.postDelayed(rest, REST_AFTER_MS)
     }

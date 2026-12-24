@@ -21,6 +21,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -153,32 +156,25 @@ object AgentNotifications {
     private fun id(chatId: String) = 7200 + (chatId.hashCode() and 0x3FFFFF)
 }
 
-/// Foreground hold while agents run in the background: keeps the relay client
-/// connected so indicator changes still arrive, turns them into notifications,
-/// and shows a quiet summary of what is still moving.
-class AgentWatchService : Service() {
+/// Watches agent activity so the user can leave: started (as a plain service)
+/// while the app is still visible, because Android 12+ refuses a foreground
+/// start from the background. When the app backgrounds it promotes itself to
+/// a foreground hold — the allowance was captured at start — keeps the relay
+/// client connected, and turns indicator changes into notifications.
+class AgentWatchService : Service(), DefaultLifecycleObserver {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var watcher: Job? = null
     private var last: Map<String, ChatIndicator>? = null
+    private var held = false
+    private var background = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val model = (application as ZeronApplication).model
-        try {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                summary(0, 0),
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } catch (e: Exception) {
-            Log.w("Zeron", "agent watch refused", e)
-            stopSelf()
-            return START_NOT_STICKY
-        }
         running = true
         if (watcher == null) {
+            ProcessLifecycleOwner.get().lifecycle.addObserver(this)
             watcher = scope.launch {
                 model.workspace.collect { ws -> ws?.let { observe(it) } }
             }
@@ -202,7 +198,37 @@ class AgentWatchService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onStart(owner: LifecycleOwner) {
+        background = false
+        // Seen on screen again: the quiet hold can go, the watcher stays.
+        if (held) {
+            held = false
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+    }
+
+    override fun onStop(owner: LifecycleOwner) {
+        background = true
+        last = null
+        try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                summary(0, 0),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+            held = true
+            (application as? ZeronApplication)?.model?.workspace?.value?.let { update(watchRows(it)) }
+        } catch (e: Exception) {
+            Log.w("Zeron", "agent watch hold refused", e)
+            stopSelf()
+        }
+    }
+
     private fun observe(ws: WorkspaceSnapshot) {
+        // On screen the UI already shows every change; only the background
+        // watcher speaks up.
+        if (!background) return
         val rows = watchRows(ws)
         val prev = last
         last = rows.associate { it.id to it.indicator }
@@ -232,6 +258,7 @@ class AgentWatchService : Service() {
     }
 
     private fun update(rows: List<SessionRow>) {
+        if (!held) return
         val working = rows.count { it.indicator == ChatIndicator.WORKING || it.indicator == ChatIndicator.WAITING }
         val needsYou = rows.count { it.indicator == ChatIndicator.AWAITING_INPUT }
         runCatching {
@@ -275,9 +302,10 @@ class AgentWatchService : Service() {
 
     override fun onDestroy() {
         running = false
+        ProcessLifecycleOwner.get().lifecycle.removeObserver(this)
         scope.cancel()
         (application as? ZeronApplication)?.model?.agentWatchEnded()
-        super.onDestroy()
+        super<Service>.onDestroy()
     }
 
     companion object {
@@ -302,15 +330,15 @@ class AgentWatchService : Service() {
         }
 
         fun start(context: Context) {
+            if (running) return
+            // A plain start: the foreground promotion waits for the app to
+            // background, which Android only allows because the service began
+            // while the app was visible.
             try {
-                context.startForegroundService(Intent(context, AgentWatchService::class.java))
+                context.startService(Intent(context, AgentWatchService::class.java))
             } catch (e: Exception) {
                 Log.w("Zeron", "agent watch refused", e)
             }
-        }
-
-        fun stop(context: Context) {
-            context.stopService(Intent(context, AgentWatchService::class.java))
         }
     }
 }
