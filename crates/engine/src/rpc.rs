@@ -704,6 +704,13 @@ struct CloudHost {
     row_written: bool,
 }
 
+/// Which Claude Code transcripts to import; empty imports every new one.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ImportClaudeParams {
+    session_ids: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum MutateParams {
@@ -827,6 +834,7 @@ pub struct EngineRpc {
     viewport_focus: crate::desktop_notify::ViewportFocus,
     plugins: Option<crate::plugins::Plugins>,
     mcp_servers: Option<std::sync::Arc<crate::mcp_servers::McpServers>>,
+    claude_import: Option<crate::claude_import::ClaudeImporter>,
     engine_info: EngineInfo,
 }
 
@@ -890,6 +898,7 @@ impl EngineRpc {
             viewport_focus: Default::default(),
             plugins: None,
             mcp_servers: None,
+            claude_import: None,
             engine_info,
         }
     }
@@ -961,6 +970,12 @@ impl EngineRpc {
     #[cfg(test)]
     pub(crate) fn with_github(mut self, github: GitHubCli) -> Self {
         self.github = github;
+        self
+    }
+
+    /// Attach the Claude Code transcript importer.
+    pub fn with_claude_import(mut self, importer: crate::claude_import::ClaudeImporter) -> Self {
+        self.claude_import = Some(importer);
         self
     }
 
@@ -1381,6 +1396,12 @@ impl EngineRpc {
             ));
         }
         Ok(space)
+    }
+
+    fn claude_importer(&self) -> Result<&crate::claude_import::ClaudeImporter, RpcError> {
+        self.claude_import
+            .as_ref()
+            .ok_or_else(|| RpcError::Failed("claude import unavailable".into()))
     }
 
     async fn file_search_root(&self, p: &FileSearchParams) -> Result<std::path::PathBuf, RpcError> {
@@ -4387,6 +4408,39 @@ impl RpcService for EngineRpc {
                             "errors": [format!("{err}")],
                         }));
                     }
+                });
+                Ok(RpcReply::Stream(Box::pin(futures::stream::poll_fn(
+                    move |cx| rx.poll_recv(cx),
+                ))))
+            }
+            methods::LIST_CLAUDE_SESSIONS => {
+                let importer = self.claude_importer()?.clone();
+                let sessions = tokio::task::spawn_blocking(move || importer.list())
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "sessions": sessions }))
+            }
+            methods::IMPORT_CLAUDE_SESSIONS => {
+                let params: ImportClaudeParams = parse_params(params)?;
+                let importer = self.claude_importer()?.clone();
+                // Unbounded like the profile import: reading transcripts is
+                // blocking fs work that must never wedge on a slow viewer.
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+                tokio::task::spawn_blocking(move || {
+                    let emit = |event: crate::claude_import::ClaudeImportEvent| {
+                        if let Ok(item) = serde_json::to_value(&event) {
+                            let _ = tx.send(item);
+                        }
+                    };
+                    if let Err(err) = importer.run(&params.session_ids, emit) {
+                        tracing::error!(error = %err, "claude transcript import failed");
+                        let _ = tx.send(serde_json::json!({
+                            "kind": "summary",
+                            "imported": 0, "skipped": 0, "messages": 0,
+                            "errors": [format!("{err}")],
+                        }));
+                    }
+                    // tx drops here — the stream ends after the summary item.
                 });
                 Ok(RpcReply::Stream(Box::pin(futures::stream::poll_fn(
                     move |cx| rx.poll_recv(cx),
