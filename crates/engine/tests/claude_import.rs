@@ -20,10 +20,13 @@ fn assemble(data_dir: &Path) -> EngineCore {
 fn write_transcript(config_dir: &Path, cwd: &str) {
     let projects = config_dir.join("projects").join("-w-proj");
     std::fs::create_dir_all(&projects).expect("projects dir");
+    // JSON-encode the cwd: on Windows a temp path holds backslashes, which
+    // would otherwise be invalid escapes inside the handwritten record.
+    let cwd = serde_json::to_string(cwd).expect("encode cwd");
     let lines = [
         r#"{"type":"mode","mode":"default"}"#.to_string(),
         format!(
-            r#"{{"type":"user","promptSource":"typed","cwd":"{cwd}","gitBranch":"main","timestamp":"2026-09-16T20:27:13.490Z","message":{{"role":"user","content":"make the tests pass"}}}}"#
+            r#"{{"type":"user","promptSource":"typed","cwd":{cwd},"gitBranch":"main","timestamp":"2026-09-16T20:27:13.490Z","message":{{"role":"user","content":"make the tests pass"}}}}"#
         ),
         r#"{"type":"assistant","timestamp":"2026-09-16T20:27:20.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"weighing it","signature":"s"},{"type":"text","text":"Running them now."},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}"#.to_string(),
         r#"{"type":"user","timestamp":"2026-09-16T20:27:25.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":false,"content":"ok"}]}}"#.to_string(),
