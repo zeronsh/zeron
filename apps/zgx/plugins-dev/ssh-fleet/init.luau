@@ -52,6 +52,7 @@ local function ssh_args(h: any, command: string): { string }
 		table.insert(args, "-p")
 		table.insert(args, tostring(h.port))
 	end
+	table.insert(args, "--")
 	table.insert(args, host_address(h))
 	table.insert(args, command)
 	return args
@@ -129,14 +130,17 @@ local function with_agent_key(fn: (string) -> ())
 			zeron.toast("No key in your ssh-agent — run ssh-add on this machine first")
 			return
 		end
-		fn(key)
+		fn((string.gsub(key, "'", "")))
 	end, function(err)
 		zeron.toast(`ssh-add: {tostring(err)}`)
 	end)
 end
 
+-- No $ or double quotes: this also runs inside the double quotes of the
+-- key-install command, where the person's own shell would expand them.
 local function posix_setup(key: string): string
-	return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && (grep -qxF '{key}' ~/.ssh/authorized_keys 2>/dev/null || echo '{key}' >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys`
+	local file = "~/.ssh/authorized_keys"
+	return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && (tail -c1 {file} 2>/dev/null | grep -q . && echo >> {file}; grep -qxF '{key}' {file} 2>/dev/null || echo '{key}' >> {file}) && chmod 600 {file}`
 end
 
 local function copy_setup_posix()
@@ -146,11 +150,84 @@ local function copy_setup_posix()
 	end)
 end
 
+-- Wrapped in & { } so a pasted copy runs as one command.
+local WINDOWS_SETUP = [=[
+& {
+$ErrorActionPreference = 'Stop'
+$key = '__KEY__'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+if (-not ([Security.Principal.WindowsPrincipal]$me).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host 'Open PowerShell with "Run as administrator" and paste this again.' -ForegroundColor Red
+    return
+}
+$login = $me.Name.ToLower()
+$local = "$env:COMPUTERNAME\".ToLower()
+if ($login.StartsWith($local)) { $login = $login.Substring($local.Length) }
+$utf8 = New-Object Text.UTF8Encoding $false
+$cfg = "$env:ProgramData\ssh\sshd_config"
+$rule = 'ssh-fleet-in'
+function Edit-Config([string]$Text, [string]$Login, [bool]$KeysOnly) {
+    if ($KeysOnly) {
+        $Text = $Text -replace '(?m)^[ \t]*#?[ \t]*PasswordAuthentication[ \t]+\S+[ \t]*(\r?\n|\z)', ''
+        $Text = "PasswordAuthentication no`n" + $Text
+    }
+    $block = "# SSH Fleet: a key for this account only`nMatch User `"$Login`"`n    AuthorizedKeysFile .ssh/authorized_keys __PROGRAMDATA__/ssh/administrators_authorized_keys`n"
+    if ($Text.Contains($block)) { return $Text }
+    $first = [regex]::Match($Text, '(?m)^[ \t]*Match[ \t]')
+    if ($first.Success) { return $Text.Insert($first.Index, "$block`n") }
+    $Text.TrimEnd() + "`n`n$block"
+}
+# A server this script installs takes keys only, from the tailnet and the
+# local network. One that was already here keeps its own rules.
+if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+    Write-Host 'Installing OpenSSH Server (this can take a minute)...'
+    if (-not (Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name $rule -DisplayName 'OpenSSH Server (SSH Fleet)' -Enabled False -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -RemoteAddress '100.64.0.0/10', 'LocalSubnet' | Out-Null
+    }
+    Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1 | ForEach-Object { Add-WindowsCapability -Online -Name $_.Name | Out-Null }
+}
+$ours = [bool](Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue)
+if ($ours) { Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule }
+if (-not (Test-Path $cfg)) {
+    Start-Service sshd
+    for ($i = 0; $i -lt 20 -and -not (Test-Path $cfg); $i++) { Start-Sleep -Milliseconds 500 }
+}
+$dir = "$env:USERPROFILE\.ssh"
+$file = "$dir\authorized_keys"
+New-Item -ItemType Directory -Force $dir | Out-Null
+$have = @()
+if (Test-Path $file) { $have = @([IO.File]::ReadAllLines($file) | Where-Object { $_.Trim() -and $_ -cne $key }) }
+[IO.File]::WriteAllText($file, (($have + $key) -join "`n") + "`n", $utf8)
+icacls $file /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' /grant "*$($me.User.Value):F" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "could not set permissions on $file" }
+$old = [IO.File]::ReadAllText($cfg)
+$new = Edit-Config $old $login $ours
+if ($new -cne $old) {
+    [IO.File]::WriteAllText("$cfg.before-ssh-fleet", $old, $utf8)
+    [IO.File]::WriteAllText($cfg, $new, $utf8)
+    $sshd = (Get-CimInstance Win32_Service -Filter "Name='sshd'").PathName -replace '^"?(.+?\.exe)"?.*$', '$1'
+    $ErrorActionPreference = 'Continue'
+    $why = & $sshd -t -f $cfg 2>&1 | Out-String
+    $bad = $LASTEXITCODE -ne 0
+    $ErrorActionPreference = 'Stop'
+    if ($bad) {
+        [IO.File]::WriteAllText($cfg, $old, $utf8)
+        throw "The SSH server rejected the new settings, so the old ones were put back: $why"
+    }
+}
+Set-Service sshd -StartupType Automatic
+Restart-Service sshd
+if ($ours) { Enable-NetFirewallRule -Name $rule }
+Write-Host "Ready. In SSH Fleet, use the username: $login" -ForegroundColor Green
+}]=]
+
 local function copy_setup_windows()
 	with_agent_key(function(key)
-		local cmd = `$k='{key}'; mkdir -Force "$env:USERPROFILE\\.ssh" | Out-Null; Add-Content "$env:USERPROFILE\\.ssh\\authorized_keys" $k; if (Test-Path C:\\ProgramData\\ssh) \{ Add-Content C:\\ProgramData\\ssh\\administrators_authorized_keys $k -ErrorAction SilentlyContinue; icacls C:\\ProgramData\\ssh\\administrators_authorized_keys /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null \}`
+		local cmd = string.gsub(WINDOWS_SETUP, "__KEY__", function()
+			return key
+		end)
 		ui.clipboard.write(cmd)
-		zeron.toast("Copied — run it in PowerShell on the new Windows machine")
+		zeron.toast("Copied — run it in PowerShell as administrator on the new Windows machine")
 	end)
 end
 
@@ -179,49 +256,26 @@ local function import_ssh_config()
 		end
 		return false
 	end
-	local current: { string } = {}
-	local props: any = {}
-	local function flush()
-		for _, alias in current do
-			local name = string.lower(alias)
-			if not string.match(alias, "[%*%?]") and not known(name) then
-				table.insert(hosts, {
-					name = name,
-					user = props.user,
-					host = props.hostname or alias,
-					port = props.port,
-					tags = { "ssh-config" },
-					notes = "",
-					added_at = os.time(),
-				})
-				added += 1
-			end
-		end
-		current = {}
-		props = {}
-	end
+	-- Saved by alias alone: ssh then applies the whole entry from the config,
+	-- its user, port, key and jump host included.
 	for line in string.gmatch(text, "[^\r\n]+") do
-		local l = trim(line)
-		if l ~= "" and not string.match(l, "^#") then
-			local kw, rest = string.match(l, "^(%S+)%s+(.+)$")
-			if kw and rest then
-				kw = string.lower(kw)
-				if kw == "host" then
-					flush()
-					for alias in string.gmatch(rest, "%S+") do
-						table.insert(current, alias)
-					end
-				elseif kw == "hostname" then
-					props.hostname = trim(rest)
-				elseif kw == "user" then
-					props.user = trim(rest)
-				elseif kw == "port" then
-					props.port = tonumber(trim(rest))
+		local kw, rest = string.match(trim(line), "^(%S+)%s+(.+)$")
+		if kw and rest and string.lower(kw) == "host" then
+			for alias in string.gmatch(rest, "%S+") do
+				local name = string.lower(alias)
+				if string.match(alias, "^[%w][%w%.%-_]*$") and not known(name) then
+					table.insert(hosts, {
+						name = name,
+						host = alias,
+						tags = { "ssh-config" },
+						notes = "",
+						added_at = os.time(),
+					})
+					added += 1
 				end
 			end
 		end
 	end
-	flush()
 	if added == 0 then
 		zeron.toast("No new hosts found in the copied config")
 		return
@@ -362,6 +416,7 @@ local function probe_and_add(user: string)
 				"-o", "BatchMode=yes",
 				"-o", "ConnectTimeout=4",
 				"-o", "StrictHostKeyChecking=accept-new",
+				"--",
 				addr,
 				"echo zeron-ok",
 			}
@@ -408,7 +463,7 @@ local function scan_tailnet(scanning: any, silent: boolean?, user: string?)
 					name = string.lower(host),
 					address = ip,
 					os = string.lower(os_name or ""),
-					online = not string.match(rest or "", "^offline"),
+					online = not string.find(rest or "", "offline", 1, true),
 				})
 			end
 		end
