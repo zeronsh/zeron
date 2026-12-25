@@ -29,7 +29,7 @@ jobs:
       ios: ${{ steps.paths.outputs.ios }}
       android: ${{ steps.paths.outputs.android }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -81,7 +81,7 @@ jobs:
       NEXTEST_PROFILE: ci
       ZERON_STRESS_ROUNDS: '14'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./.github/actions/linux-ci
@@ -103,7 +103,7 @@ jobs:
       - name: Compiler cache stats
         if: always() && needs.scope.outputs.engine == 'true'
         run: sccache --show-stats || true
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         if: needs.scope.outputs.edge == 'true'
         with:
           node-version: '24'
@@ -142,11 +142,11 @@ jobs:
       LUAU_CXXFLAGS: -DNDEBUG
       ZERON_STRESS_ROUNDS: '35'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Restore apt packages
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/apt-debs/*.deb
           key: apt-debs-v2-desktop-${{ hashFiles('scripts/ci/apt-install.sh') }}
@@ -161,7 +161,7 @@ jobs:
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
           fi
       - uses: ./.github/actions/setup-sccache
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: zgx-tests-zgx-linux
           add-job-id-key: false
@@ -206,7 +206,7 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
         if: runner.os == 'Windows'
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Rust toolchain
@@ -226,13 +226,13 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: bash scripts/ci/ghostty-cache.sh restore
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: runner.os == 'macOS' && steps.ghostty-r2.outputs.hit != 'true'
         with:
           path: ~/Library/Caches/zgx-ghostty
           key: zgx-ghostty-${{ hashFiles('apps/zgx/Cargo.lock') }}
           restore-keys: zgx-ghostty-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ runner.os == 'macOS' && 'zgx-tests-zgx-macos' || 'windows' }}
           add-job-id-key: false
