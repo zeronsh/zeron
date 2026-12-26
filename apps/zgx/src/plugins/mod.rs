@@ -3692,8 +3692,10 @@ impl Bridge {
     }
 
     fn github_start(self: &Rc<Self>, plugin: &str, session: &str, key: &str) {
-        let due = |b: &Bridge| b.gh.borrow().get(plugin).and_then(|gh| gh.watches.due(session, key));
-        if due(self).is_none() {
+        let sessions = |b: &Bridge| b.host.shared("sessions", Value::Nil).signal().with_untracked(Value::clone);
+        let list = sessions(self);
+        let due = self.gh.borrow_mut().get_mut(plugin).and_then(|gh| gh.watches.due(session, key, |d| device_online(&list, d)));
+        if due.is_none() {
             return;
         }
         let me = Rc::downgrade(self);
@@ -3706,9 +3708,10 @@ impl Bridge {
                 return;
             };
             let Some(b) = me.upgrade() else { return };
+            let list = sessions(&b);
             let mut all = b.gh.borrow_mut();
             let Some(gh) = all.get_mut(&plugin) else { return };
-            let Some(params) = gh.watches.due(&session, &key) else { return };
+            let Some(params) = gh.watches.due(&session, &key, |d| device_online(&list, d)) else { return };
             let watch = Self::pr_watch(&b, &rpc, &plugin, &session, &key, &params);
             gh.watches.started(&session, &key, watch);
         });
@@ -3727,15 +3730,7 @@ impl Bridge {
                     let chat = chats.iter().find(|c| c.field("id").map(text).as_deref() == Some(id))?;
                     github::watch_params(&value_json(chat))
                 };
-                let online = |device: &str| -> Option<bool> {
-                    let devices = sessions.field("devices")?.list();
-                    let found = devices.iter().find(|d| d.field("id").map(text).as_deref() == Some(device))?;
-                    match found.field("online") {
-                        Some(Value::Bool(online)) => Some(*online),
-                        _ => None,
-                    }
-                };
-                for (session, key, _) in gh.watches.wake(params, online) {
+                for (session, key, _) in gh.watches.wake(params, |d| device_online(sessions, d)) {
                     start.push((plugin.clone(), session, key));
                 }
             }
@@ -4349,6 +4344,16 @@ async fn call_on(me: &Weak<Bridge>, device: Option<String>, method: &str, params
 }
 
 const MAX_PAGES: usize = 8;
+
+fn device_online(sessions: &Value, device: &str) -> Option<bool> {
+    let devices = sessions.field("devices")?.list();
+    let found = devices.iter().find(|d| d.field("id").map(text).as_deref() == Some(device))?;
+    match found.field("online") {
+        Some(Value::Bool(online)) => Some(*online),
+        _ => None,
+    }
+}
+
 const MAX_WATCHED: usize = 200;
 const MAX_KEPT_PRS: usize = 512;
 const SNAPSHOT_WIDTH: u32 = 2400;
