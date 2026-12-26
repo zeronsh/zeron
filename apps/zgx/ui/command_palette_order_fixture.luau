@@ -21,6 +21,12 @@ local function items(): { CommandPalette.Item }
 end
 
 local open = ui.state("test_palette_open", true)
-local root: CommandPalette.Page = { id = "root", title = "Zeron", items = items }
+local searches = ui.state("test_palette_searches", {} :: { string })
+local function search(query: string): any
+	searches:push(query)
+	return nil
+end
+local root: CommandPalette.Page = { id = "root", title = "Zeron", items = items, search = search }
+local recent = ui.state("test_palette_recent", {} :: { string })
 
-return CommandPalette { open = open, root = root, recent = ui.state("test_palette_recent", {} :: { string }) }
+return CommandPalette { open = open, root = root, recent = recent :: any }
