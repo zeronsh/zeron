@@ -103,6 +103,14 @@ class AppModel(private val app: Application) {
     private val _sessionEvents = MutableSharedFlow<String>(extraBufferCapacity = 256)
     val sessionEvents: SharedFlow<String> = _sessionEvents
 
+    // Chats asked open from outside the UI: a notification tap on a running app.
+    private val _openRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val openRequests: SharedFlow<String> = _openRequests
+
+    fun requestOpen(chatId: String) {
+        _openRequests.tryEmit(chatId)
+    }
+
     val orgChoice = MutableStateFlow<Pair<List<AuthOrg>, CompletableDeferred<AuthOrg?>>?>(null)
     val signInError = MutableStateFlow<String?>(null)
 
@@ -411,6 +419,9 @@ class AppModel(private val app: Application) {
         val client = _client.value ?: return
         _workspace.value = client.workspace()
         sweepFreshSideChats()
+        // Android 12+ refuses a foreground-service start once the app is
+        // backgrounded, so the watcher must begin while runs do.
+        if (!isDemo && AgentWatchService.wanted(_workspace.value)) AgentWatchService.start(app)
     }
 
     private var inForeground = true
@@ -418,7 +429,7 @@ class AppModel(private val app: Application) {
     private val rest = object : Runnable {
         override fun run() {
             if (inForeground) return
-            if (voice.live) main.postDelayed(this, REST_RECHECK_MS) else _client.value?.onBackgroundIdle()
+            if (voice.live || AgentWatchService.running) main.postDelayed(this, REST_RECHECK_MS) else _client.value?.onBackgroundIdle()
         }
     }
 
@@ -446,6 +457,14 @@ class AppModel(private val app: Application) {
         } == true
         if (_client.value != null && !isDemo && (recent || pending)) DeliveryService.hold(app, 25_000)
         _client.value?.onBackground()
+        main.removeCallbacks(rest)
+        main.postDelayed(rest, REST_AFTER_MS)
+    }
+
+    /// The watch service ended with the app still backgrounded: let the
+    /// client rest on the usual clock.
+    fun agentWatchEnded() {
+        if (inForeground) return
         main.removeCallbacks(rest)
         main.postDelayed(rest, REST_AFTER_MS)
     }
