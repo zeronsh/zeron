@@ -29,6 +29,9 @@ end
 function M.clone(device: string, url: string, parent: string): any
 	return ui.call("projects.clone", with(device, { url = url, parent = parent }))
 end
+function M.create_folder(device: string, parent: string, name: string): any
+	return ui.call("projects.create_folder", with(device, { parent = parent, name = name }))
+end
 function M.create(device: string, path: string, git: boolean, repo: string?): any
 	return ui.call("projects.create", { device = device, path = path, git = git, repo = repo })
 end

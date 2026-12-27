@@ -49,6 +49,12 @@ pub fn install(host: &ScriptHost) {
         let repo = call("CloneRepo", json!({ "url": url, "parent": parent }), &arg).await?;
         Ok(value(&json!({ "path": repo["path"], "name": repo["name"] })))
     } });
+    host.async_action("projects.create_folder", |arg| { let allowed = crate::plugins::preview::refuse("projects.create_folder"); async move { allowed?;
+        let parent = field(&arg, "parent").ok_or("Choose where to create it")?;
+        let name = field(&arg, "name").ok_or("Type the folder's name")?;
+        let made = call("CreateFolder", json!({ "parent": parent, "name": name }), &arg).await?;
+        Ok(value(&json!({ "path": made["path"] })))
+    } });
     host.async_action("projects.create", |arg| async move {
         let device = field(&arg, "device").ok_or("Choose a device")?;
         let path = field(&arg, "path").ok_or("Choose a folder")?;

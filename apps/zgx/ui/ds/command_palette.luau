@@ -48,6 +48,7 @@ export type Item = {
 	page: (() -> Page)?,
 	checked: (() -> boolean)?,
 	pinned: boolean?,
+	last: boolean?,
 	run: (() -> ())?,
 	verb: string?,
 	alt: Alt?,
@@ -62,6 +63,7 @@ export type Page = {
 	loading: Note?,
 	empty: Note?,
 	search: ((query: string) -> any)?,
+	search_from: number?,
 	path: (() -> string?)?,
 	typed: ((query: string) -> Page?)?,
 	complete: ((query: string) -> string?)?,
@@ -591,7 +593,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		end
 		local ask = on.search
 		local wanted = string.match(q, "^%s*(.-)%s*$") or ""
-		if not ask or (wanted ~= "" and #wanted < SEARCH_MIN) then
+		if not ask or (wanted ~= "" and #wanted < (on.search_from or SEARCH_MIN)) then
 			searching:set(false)
 			if #found_far.items > 0 then
 				found("", {})
@@ -702,7 +704,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				n_all += 1
 				n_kind[kind] = (n_kind[kind] or 0) + 1
 				if sc == "all" or kind == sc then
-					local fs = 150 - i * 0.01
+					local fs = if item.last then 0 else 150 - i * 0.01
 					local order = if #terms == 0 then -1e6 + i else 1e6 + i
 					table.insert(found, { item = item, score = fs, order = order, rank = math.floor(fs * 100) * 1e10 })
 				end

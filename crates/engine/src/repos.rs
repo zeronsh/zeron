@@ -1487,6 +1487,21 @@ impl Repos {
             .await
     }
 
+    pub async fn create_folder(&self, parent: &str, name: &str) -> Result<String, EngineError> {
+        let parent = PathBuf::from(parent);
+        let name = name.trim().to_string();
+        let worker = disposable_worker("folder-create", move || {
+            create_folder_blocking(&parent, &name)
+        });
+        match tokio::time::timeout(FOLDER_LIST_TIMEOUT, worker).await {
+            Ok(Some(result)) => result,
+            Ok(None) => Err(EngineError::Other("folder creation worker exited".into())),
+            Err(_) => Err(EngineError::Other(
+                "folder creation timed out on the device".into(),
+            )),
+        }
+    }
+
     pub async fn search_home_folders(
         &self,
         query: String,
@@ -1617,6 +1632,41 @@ fn list_folders_blocking(target: &Path) -> Result<FolderListing, EngineError> {
         entries,
         truncated,
     })
+}
+
+fn create_folder_blocking(parent: &Path, name: &str) -> Result<String, EngineError> {
+    use std::path::Component;
+    let mut parts = Path::new(name).components();
+    let one_name = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    );
+    if !one_name {
+        return Err(EngineError::Other(format!("Invalid folder name: {name}")));
+    }
+    if !parent.is_absolute() {
+        return Err(EngineError::Other(format!(
+            "Not an absolute path: {}",
+            parent.display()
+        )));
+    }
+    if !parent.is_dir() {
+        return Err(EngineError::Other(format!(
+            "No such folder: {}",
+            parent.display()
+        )));
+    }
+    let target = parent.join(name);
+    std::fs::create_dir(&target).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            EngineError::Other(format!("Already exists: {}", target.display()))
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            EngineError::Other("Zeron doesn't have access to this folder on the device.".into())
+        }
+        _ => EngineError::Other(format!("could not create that folder: {e}")),
+    })?;
+    Ok(folder_browser_path(&target))
 }
 
 fn list_drives_blocking() -> Vec<DriveEntry> {
@@ -2669,6 +2719,51 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No such folder"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_folder_makes_one_new_folder_where_the_user_is() {
+        let root = tempfile::tempdir().unwrap();
+        let repos = Repos::new(&root.path().join("data"), "device-1");
+        let code = root.path().join("code");
+        std::fs::create_dir(&code).unwrap();
+        let parent = code.to_str().unwrap();
+
+        for name in ["rocket", "Città nuova", ".dotfiles"] {
+            let made = repos.create_folder(parent, name).await.unwrap();
+            assert_eq!(Path::new(&made), code.join(name));
+            assert!(code.join(name).is_dir());
+        }
+
+        std::fs::write(code.join("rocket/keep.txt"), "kept").unwrap();
+        std::fs::write(code.join("notes"), "a file").unwrap();
+        for name in ["rocket", "notes"] {
+            let err = repos.create_folder(parent, name).await.unwrap_err();
+            assert!(err.to_string().contains("Already exists"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(code.join("rocket/keep.txt")).unwrap(),
+            "kept"
+        );
+
+        for name in ["", "  ", ".", "..", "../out", "a/b", "a/", "/abs"] {
+            let err = repos.create_folder(parent, name).await.unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid folder name"),
+                "{name}: {err}"
+            );
+        }
+        assert!(!root.path().join("out").exists());
+
+        let gone = root.path().join("gone");
+        let err = repos
+            .create_folder(gone.to_str().unwrap(), "app")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("No such folder"), "{err}");
+        assert!(!gone.exists(), "the parent isn't made");
+        let err = repos.create_folder("code", "app").await.unwrap_err();
+        assert!(err.to_string().contains("Not an absolute path"), "{err}");
     }
 
     #[test]
