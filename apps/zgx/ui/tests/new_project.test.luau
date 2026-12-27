@@ -127,6 +127,12 @@ test("a git address typed in a folder is cloned there, then added", function()
 	expect(calls(app)).to_contain("create:mac:/Users/me/rocket:true")
 end)
 
+local function clear(app: any)
+	app:key("Escape")
+	app:frames(10)
+	expect(app:text('role:textbox "Search"')).to_be("")
+end
+
 test("a name no folder here has creates that folder, on that device, and adds it", function()
 	for _, at in { { device = "MacBook Pro", id = "mac", home = "/Users/me" }, { device = "devbox", id = "box", home = "/home/me" } } do
 		local app = open()
@@ -143,6 +149,33 @@ test("a name no folder here has creates that folder, on that device, and adds it
 		expect(shown(app)).to_be(false)
 		expect(app:state("shell_project")).to_be("new1")
 	end
+end)
+
+test("New folder… is there before anything's typed: it asks for a name, creates the folder and adds it", function()
+	local app = open()
+	app:command("shell.new_project")
+	app:frames(20)
+	choose(app, "MacBook Pro")
+	choose(app, "Home")
+	choose(app, "code")
+	expect(app:wait(`{LIST} >> role:option ~"Add this folder"`, { timeout_ms = 2000 })).to_be(true)
+	choose(app, "New folder…")
+	expect(app:wait('~"NAME THE NEW FOLDER"', { timeout_ms = 2000 })).to_be(true)
+	app:type('role:textbox "Search"', "zephyr")
+	expect(app:wait('~"Already here"', { timeout_ms = 2000 })).to_be(true)
+	expect(app:has(`{LIST} >> role:option "zephyr"`)).to_be(true)
+	expect(app:has(`{LIST} >> role:option ~"Create folder"`)).to_be(false)
+	clear(app)
+	app:type('role:textbox "Search"', "x")
+	expect(app:wait(`{LIST} >> role:option "Create folder “x”"`, { timeout_ms = 2000 })).to_be(true)
+	clear(app)
+	app:type('role:textbox "Search"', "rocket")
+	expect(app:wait(`{LIST} >> role:option "Create folder “rocket”"`, { timeout_ms = 2000 })).to_be(true)
+	app:key("Enter")
+	expect(app:wait(`#shell-sidebar >> ~"rocket"`, { timeout_ms = 2000 })).to_be(true)
+	expect(calls(app)).to_contain("create_folder:mac:/Users/me/code:rocket")
+	expect(calls(app)).to_contain("create:mac:/Users/me/code/rocket:false")
+	expect(shown(app)).to_be(false)
 end)
 
 test("a folder is created in a drive's folder too, and one that can't be says why", function()
@@ -168,9 +201,7 @@ test("creating isn't offered for a name taken here, a path or a git address", fu
 		app:type('role:textbox "Search"', typed)
 		app:frames(60)
 		expect(app:has(`{LIST} >> role:option ~"Create folder"`)).to_be(false)
-		app:key("cmd+a")
-		app:key("Backspace")
-		app:frames(10)
+		clear(app)
 	end
 end)
 

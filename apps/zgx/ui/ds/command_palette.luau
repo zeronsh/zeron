@@ -63,6 +63,7 @@ export type Page = {
 	loading: Note?,
 	empty: Note?,
 	search: ((query: string) -> any)?,
+	search_from: number?,
 	path: (() -> string?)?,
 	typed: ((query: string) -> Page?)?,
 	complete: ((query: string) -> string?)?,
@@ -592,7 +593,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 		end
 		local ask = on.search
 		local wanted = string.match(q, "^%s*(.-)%s*$") or ""
-		if not ask or (wanted ~= "" and #wanted < SEARCH_MIN) then
+		if not ask or (wanted ~= "" and #wanted < (on.search_from or SEARCH_MIN)) then
 			searching:set(false)
 			if #found_far.items > 0 then
 				found("", {})
