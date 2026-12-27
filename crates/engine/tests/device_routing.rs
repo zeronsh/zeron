@@ -886,6 +886,22 @@ async fn target_device_id_routes_over_the_relay() {
         names.contains(&"project-x"),
         "remote folder listing must come from B's filesystem: {names:?}"
     );
+    let made = client
+        .call(
+            methods::CREATE_FOLDER,
+            serde_json::json!({
+                "parent": browse_dir.to_string_lossy(),
+                "name": "project-y",
+                "targetDeviceId": "device-b",
+            }),
+        )
+        .await
+        .expect("remote CreateFolder");
+    assert_eq!(
+        made["path"].as_str().map(std::path::Path::new),
+        Some(browse_dir.join("project-y").as_path())
+    );
+    assert!(browse_dir.join("project-y").is_dir());
 
     let a_settings = core_a.repos.worktree_settings();
     let custom_worktrees = dirs.path().join("b-custom-worktrees");

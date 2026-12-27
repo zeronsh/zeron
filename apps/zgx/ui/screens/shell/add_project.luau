@@ -528,6 +528,38 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 		end
 		return out
 	end
+	local function create_here(query: string): Item?
+		local parent = here
+		local name = string.match(query, "^%s*(.-)%s*$") or ""
+		if not parent or name == "" or name == "." or name == ".." or string.find(name, "[/\\]") then
+			return nil
+		end
+		for _, taken in { dirs, others } do
+			for _, d in taken do
+				if string.lower(d.name) == string.lower(name) then
+					return nil
+				end
+			end
+		end
+		return {
+			id = `create:{name}`,
+			label = locale.s("shell.add_project.create_here", { name = name }),
+			section = locale.s("shell.add_project.create_section"),
+			icon = "plus",
+			keywords = query,
+			last = true,
+			verb = locale.s("shell.add_project.create"),
+			run = function()
+				projects.create_folder(device, parent :: string, name):after(function(made: any)
+					if type(made) == "table" and type(made.path) == "string" then
+						M.add(device, made.path, false)
+					end
+				end, function(err: any)
+					toast.show { title = locale.s("shell.add_project.couldnt_create", { name = name }), body = says(err), tone = "danger" }
+				end)
+			end,
+		}
+	end
 	page.search = function(query: string): any
 		local repo = git_url(query)
 		if not repo then
@@ -536,9 +568,14 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 				return offer(go_to(device, query))
 			end
 			local github = from_github(query)
+			local create = create_here(query)
 			local found = if home then in_home(query) else nil
 			if not found then
-				return if #github > 0 then offer_all(github) else nil
+				local all = table.clone(github)
+				if create then
+					table.insert(all, create)
+				end
+				return if #all > 0 then offer_all(all) else nil
 			end
 			return {
 				after = function(_, ok: (any) -> ())
@@ -549,6 +586,9 @@ folder_page = function(device: string, path: string?, title: string, git: boolea
 						local all = table.clone(list or {})
 						for _, g in github do
 							table.insert(all, g)
+						end
+						if create then
+							table.insert(all, create)
 						end
 						ok(all)
 					end)

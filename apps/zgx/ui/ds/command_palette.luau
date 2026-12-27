@@ -48,6 +48,7 @@ export type Item = {
 	page: (() -> Page)?,
 	checked: (() -> boolean)?,
 	pinned: boolean?,
+	last: boolean?,
 	run: (() -> ())?,
 	verb: string?,
 	alt: Alt?,
@@ -702,7 +703,7 @@ local Body = ui.component(function(props: Props & { recent_state: State<{ string
 				n_all += 1
 				n_kind[kind] = (n_kind[kind] or 0) + 1
 				if sc == "all" or kind == sc then
-					local fs = 150 - i * 0.01
+					local fs = if item.last then 0 else 150 - i * 0.01
 					local order = if #terms == 0 then -1e6 + i else 1e6 + i
 					table.insert(found, { item = item, score = fs, order = order, rank = math.floor(fs * 100) * 1e10 })
 				end

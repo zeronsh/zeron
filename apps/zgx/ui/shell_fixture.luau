@@ -607,6 +607,13 @@ projects_stub.clone = function(device: string, url: string, parent: string): any
 	local name = string.match(url, "([^/]+)%.git$") or string.match(url, "([^/]+)$") or "repo"
 	return answer({ path = `{parent}/{name}`, name = name })
 end
+projects_stub.create_folder = function(device: string, parent: string, name: string): any
+	note(`create_folder:{device}:{parent}:{name}`)
+	if name == "locked" then
+		return answer({ refused = "Zeron doesn't have access to this folder on the device." })
+	end
+	return answer({ path = `{parent}/{name}` })
+end
 local made = 0
 projects_stub.create = function(device: string, path: string, git: boolean, repo: string?): any
 	note(`create:{device}:{path}:{tostring(git)}{if repo then `:{repo}` else ""}`)
