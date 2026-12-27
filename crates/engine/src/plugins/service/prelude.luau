@@ -301,7 +301,7 @@ local function service(id: string): any
 		return agents("send_message", s)
 	end
 
-	function M.new_chat(s: { prompt: string, device: string?, project: string?, harness: string?, model: string?, effort: string?, cwd: string? }): any
+	function M.new_chat(s: { prompt: string, device: string?, project: string?, harness: string?, model: string?, effort: string?, cwd: string?, access: string? }): any
 		return agents("new_chat", s)
 	end
 

@@ -171,6 +171,13 @@ impl AgentHost for Host {
         Some(HarnessId::ClaudeCode)
     }
 
+    fn access_modes(&self, harness: HarnessId) -> Vec<AccessMode> {
+        match harness {
+            HarnessId::ClaudeCode => AccessMode::WITH_AUTO.to_vec(),
+            _ => vec![AccessMode::FullAccess],
+        }
+    }
+
     fn pin_mechanism(&self, account: &AgentAccount) -> Option<&'static str> {
         lock(&self.mechanisms).get(&account.harness).copied().filter(|_| account.auth_kind != Some(zeron_proto::AgentAuthKind::ApiKey))
     }
@@ -838,6 +845,33 @@ async fn messages_a_new_chat_is_made_and_sent_its_first_message() {
     ] {
         assert_eq!(f.op("p", args.clone()).await.unwrap_err().reason, why, "{args}");
     }
+}
+
+#[tokio::test]
+async fn messages_a_new_chat_runs_with_the_access_it_asks_for() {
+    let f = Fixture::new();
+    f.grant("p", &[MESSAGES_SEND]);
+    for (args, access) in [
+        (json!({ "op": "new_chat", "prompt": "x" }), AccessMode::FullAccess),
+        (json!({ "op": "new_chat", "prompt": "x", "access": null }), AccessMode::FullAccess),
+        (json!({ "op": "new_chat", "prompt": "x", "access": "supervised" }), AccessMode::Supervised),
+        (json!({ "op": "new_chat", "prompt": "x", "access": "auto-accept-edits" }), AccessMode::AutoAcceptEdits),
+        (json!({ "op": "new_chat", "prompt": "x", "access": "auto" }), AccessMode::Auto),
+        (json!({ "op": "new_chat", "prompt": "x", "harness": "codex", "access": "full-access" }), AccessMode::FullAccess),
+    ] {
+        f.op("p", args.clone()).await.unwrap();
+        assert_eq!(lock(&f.host.created).last().unwrap().config.access, access, "{args}");
+    }
+    let made = lock(&f.host.created).len();
+    for (args, why) in [
+        (json!({ "op": "new_chat", "prompt": "x", "access": "read-only" }), reason::BAD_CALL),
+        (json!({ "op": "new_chat", "prompt": "x", "access": "" }), reason::BAD_CALL),
+        (json!({ "op": "new_chat", "prompt": "x", "access": true }), reason::BAD_CALL),
+        (json!({ "op": "new_chat", "prompt": "x", "harness": "codex", "access": "supervised" }), reason::NOT_FOUND),
+    ] {
+        assert_eq!(f.op("p", args.clone()).await.unwrap_err().reason, why, "{args}");
+    }
+    assert_eq!(lock(&f.host.created).len(), made, "a refused call makes no chat");
 }
 
 #[tokio::test]
