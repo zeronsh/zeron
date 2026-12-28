@@ -361,11 +361,15 @@ struct AddProjectParams {
     name: Option<String>,
     #[serde(default)]
     created_by_chat_id: Option<String>,
+    #[serde(default)]
+    anywhere: bool,
 }
 
+// The app tells these refusals apart by their words (apps/zgx/src/projects.rs `refusal`).
 fn resolve_project_folder(
     raw: &str,
     home: &std::path::Path,
+    anywhere: bool,
 ) -> Result<std::path::PathBuf, String> {
     const ASK: &str = "Agents only add folders inside it: ask the person to add this one from Zeron";
     let raw = raw.trim();
@@ -403,10 +407,16 @@ fn resolve_project_folder(
     let canonical_home = crate::repos::canonical_folder(home)
         .map_err(|e| format!("That device's home folder can't be opened: {e}"))?;
     match folder.strip_prefix(&canonical_home) {
+        Ok(inside) if inside.as_os_str().is_empty() && anywhere => Ok(home.to_path_buf()),
         Ok(inside) if inside.as_os_str().is_empty() => {
             Err(format!("{raw} is that device's home folder itself. {ASK}"))
         }
         Ok(inside) => Ok(home.join(inside)),
+        Err(_) if anywhere => {
+            // As the person spells it: a mapped drive or a link stays one.
+            let climbs = path.components().any(|c| c == std::path::Component::ParentDir);
+            Ok(if climbs { folder } else { path.components().collect() })
+        }
         Err(_) => Err(format!(
             "{raw} is outside that device's home folder ({}). {ASK}",
             home.display()
@@ -5370,11 +5380,13 @@ impl RpcService for EngineRpc {
                     ));
                 }
                 let p: AddProjectParams = parse_params(params)?;
+                // An asking engine that doesn't know `anywhere` can't have taken it out of an agent's call.
+                let anywhere = p.anywhere && p.created_by_chat_id.is_none();
                 let home = session_home_dir().map_err(|e| RpcError::Failed(e.into()))?;
                 let workspace = self.workspace.clone();
                 let (space, created) = tokio::task::spawn_blocking(move || {
                     let folder =
-                        resolve_project_folder(&p.path, &home).map_err(RpcError::Failed)?;
+                        resolve_project_folder(&p.path, &home, anywhere).map_err(RpcError::Failed)?;
                     workspace
                         .add_local_project(&folder, p.name, p.created_by_chat_id)
                         .map_err(|e| RpcError::Failed(e.to_string()))
@@ -7119,13 +7131,16 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(home.join("notes.txt"), "").unwrap();
         let resolves = |raw: String| {
-            assert_eq!(resolve_project_folder(&raw, &home), Ok(project.clone()), "{raw}");
+            for anywhere in [false, true] {
+                let resolved = resolve_project_folder(&raw, &home, anywhere);
+                assert_eq!(resolved, Ok(project.clone()), "{raw} {anywhere}");
+            }
         };
         resolves(" ~/code/comet ".into());
         resolves(format!("{}/", project.display()));
         resolves(format!("{}/code/../code/comet", home.display()));
         let refuses = |raw: String, why: &str| {
-            let error = resolve_project_folder(&raw, &home).unwrap_err();
+            let error = resolve_project_folder(&raw, &home, false).unwrap_err();
             assert!(error.contains(why), "{raw}: {error}");
         };
         refuses(" ".into(), "empty");
@@ -7149,10 +7164,41 @@ mod tests {
             let linked_home = root.path().join("linked-home");
             symlink(&home, &linked_home).unwrap();
             assert_eq!(
-                resolve_project_folder(&project.display().to_string(), &linked_home),
+                resolve_project_folder(&project.display().to_string(), &linked_home, false),
                 Ok(linked_home.join("code").join("comet")),
                 "spelled as the app's picker spells it"
             );
+        }
+    }
+
+    #[test]
+    fn a_person_adds_any_folder_there_is() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let outside = root.join("elsewhere");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("notes.txt"), "").unwrap();
+        let anywhere = |raw: String| resolve_project_folder(&raw, &home, true);
+        assert_eq!(anywhere("~".into()), Ok(home.clone()));
+        assert_eq!(anywhere(format!("{}/", home.display())), Ok(home.clone()));
+        assert_eq!(anywhere(outside.display().to_string()), Ok(outside.clone()));
+        assert_eq!(anywhere(format!("{}/./", outside.display())), Ok(outside.clone()));
+        assert_eq!(anywhere("~/../elsewhere".into()), Ok(outside.clone()));
+        for (raw, why) in [
+            (outside.join("missing").display().to_string(), "doesn't exist on that device"),
+            (outside.join("notes.txt").display().to_string(), "is a file, not a folder"),
+            ("elsewhere".into(), "relative path"),
+        ] {
+            let error = anywhere(raw).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+        #[cfg(unix)]
+        {
+            let link = home.join("way-out");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(anywhere("~/way-out/".into()), Ok(link), "as they spell it");
         }
     }
 

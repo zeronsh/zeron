@@ -2616,6 +2616,82 @@ async fn an_agent_adds_another_devices_folder_as_a_project_and_works_in_it() {
     relay.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folders_own_device_decides_whoever_adds_it() {
+    use serde_json::json;
+
+    let (relay_url, relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().unwrap();
+    let a = asker(&dirs.path().join("a"), &relay_url);
+    let b = assemble(&dirs.path().join("b"), "device-b");
+    let registry = zeron_sync::registry::mock_server::MockRegistryServer::start().await;
+    a.workspace.connect_registry_url(&registry.url());
+    b.workspace.connect_registry_url(&registry.url());
+    let host = b.start_host_relay(&relay_url);
+    a.workspace
+        .create_chat("coordinator", None, Some("asking-device"), None, None)
+        .unwrap();
+    let person = zeron_rpc::memory_client(a.rpc_service());
+    let agent = zeron_rpc::memory_client(zeron_rpc::agent_service(a.rpc_service(), "coordinator".into()));
+    wait_for_link(&person, "device-b").await;
+    let on_b = |path: &std::path::Path| json!({ "path": path, "anywhere": true, "targetDeviceId": "device-b" });
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").or(std::env::var_os("USERPROFILE")).unwrap());
+    let refused = agent.call(methods::ADD_PROJECT, on_b(&home)).await.unwrap_err();
+    assert!(refused.to_string().contains("home folder itself"), "{refused}");
+    assert!(b.workspace.read_spaces().unwrap().is_empty());
+    let added = person.call(methods::ADD_PROJECT, on_b(&home)).await.unwrap();
+    assert_eq!(added["created"], true);
+    assert_eq!(added["space"]["deviceId"], "device-b");
+    assert!(added["space"].get("createdByChatId").is_none(), "no chat added it: {added}");
+    let again = person.call(methods::ADD_PROJECT, on_b(&home)).await.unwrap();
+    assert_eq!((&again["created"], &again["space"]["id"]), (&json!(false), &added["space"]["id"]));
+
+    let elsewhere = dirs.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    if !elsewhere.starts_with(&home) {
+        let refused = agent.call(methods::ADD_PROJECT, on_b(&elsewhere)).await.unwrap_err();
+        assert!(refused.to_string().contains("outside that device's home"), "{refused}");
+    }
+    let added = person.call(methods::ADD_PROJECT, on_b(&elsewhere)).await.unwrap();
+    assert_eq!(added["space"]["path"], elsewhere.to_str().unwrap());
+
+    let in_home = tempfile::tempdir_in(&home).unwrap();
+    let both = futures::future::join_all((0..8).map(|i| {
+        let by = if i % 2 == 0 { &person } else { &agent };
+        by.call(methods::ADD_PROJECT, on_b(in_home.path()))
+    }))
+    .await;
+    let both: Vec<_> = both.into_iter().map(Result::unwrap).collect();
+    assert_eq!(both.iter().filter(|r| r["created"] == true).count(), 1, "{both:?}");
+    assert!(both.iter().all(|r| r["space"]["id"] == both[0]["space"]["id"]), "{both:?}");
+    assert_eq!(b.workspace.read_spaces().unwrap().len(), 3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while a.workspace.read_spaces().unwrap() != b.workspace.read_spaces().unwrap() {
+        assert!(tokio::time::Instant::now() < deadline, "B's projects never reached A");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    a.shutdown().await;
+    b.shutdown().await;
+    drop(host);
+    relay.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_zeron_says_it_has_no_add_project() {
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().unwrap();
+    let a = asker(&dirs.path().join("a"), &relay_url);
+    let _peer = spawn_stats_peer(&relay_url, "old-device", false);
+    let client = zeron_rpc::memory_client(a.rpc_service());
+    wait_for_link(&client, "old-device").await;
+    let params = serde_json::json!({ "path": dirs.path(), "anywhere": true, "targetDeviceId": "old-device" });
+    let error = client.call(methods::ADD_PROJECT, params).await.unwrap_err();
+    assert!(matches!(&error, RpcError::UnknownMethod(method) if method == methods::ADD_PROJECT), "{error}");
+    assert_eq!(error.to_string(), "unknown method: AddProject", "the words the app falls back on");
+}
+
 struct OneStatus(&'static str);
 
 #[async_trait]

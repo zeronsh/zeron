@@ -2916,6 +2916,8 @@
       "not_connected": "Device is not connected",
       "no_folder_at": "No folder at {path}",
       "not_a_folder": "{path} isn't a folder",
+      "no_access": "Zeron can't open {path}. Allow it on {device}, then try again.",
+      "home_only": "Zeron on {device} only adds folders inside Home. Update it there, then try again.",
       "couldnt_add": "Couldn't add the project",
       "go_to": "Go to",
       "open": "Open",
