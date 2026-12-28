@@ -333,6 +333,14 @@ chat and an Undo. Cloud machines are refused: their projects come from GitHub
 repositories. The other device needs a Zeron with `AddProject`; `find_folders`
 also works with earlier ones.
 
+The app adds folders with the same `AddProject`, so the owning device settles
+which project a folder is whoever asks first. It passes `anywhere: true`, which
+lets a person add the home itself or a folder outside it; the engine takes that
+field out of every agent's call, also one to another device. For a device whose
+Zeron doesn't have `AddProject`, the app writes the row with `createSpace`. One
+that has `AddProject` but not `anywhere` keeps the home limit, and the app asks
+the person to update Zeron there.
+
 For creation, project alone determines the host. Device alone creates a session
 without a project on that device. With both, the project is resolved **within**
 the selected device, and a project id belonging to another device is rejected.
