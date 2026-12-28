@@ -2965,6 +2965,13 @@
       "from_github": "From GitHub",
       "add_cloud_project": "Add project"
     },
+    "project_notices": {
+      "added": "Added {name}",
+      "added_on": "Added {name} on {device}",
+      "by": "By “{chat}”",
+      "undo": "Undo",
+      "couldnt_undo": "Couldn't remove the project"
+    },
     "updates": {
       "available": "Update available",
       "button": "{n, plural, one {# update} other {# updates}}",

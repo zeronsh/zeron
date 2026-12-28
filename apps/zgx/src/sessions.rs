@@ -294,6 +294,23 @@ fn place_of(chat: &Json) -> Place {
     }
 }
 
+fn unlisted(chats: &[Json]) -> Value {
+    fn project(c: &Json) -> Option<&str> {
+        c["spaceId"].as_str().filter(|s| !s.is_empty())
+    }
+    let on_cloud = |c: &&Json| c["deviceId"].as_str().unwrap_or_default().starts_with("cloud-");
+    let cloud: HashMap<&str, &str> =
+        chats.iter().filter(on_cloud).filter_map(|c| Some((c["id"].as_str()?, project(c)?))).collect();
+    let mut counts: std::collections::BTreeMap<&str, u32> = Default::default();
+    for c in chats.iter().filter(|c| c["id"].is_string() && place_of(c) == Place::Hidden) {
+        let of_parent = || cloud.get(Some(c).filter(on_cloud)?["parentChatId"].as_str()?).copied();
+        if let Some(project) = project(c).or_else(of_parent) {
+            *counts.entry(project).or_default() += 1;
+        }
+    }
+    Value::record(counts.into_iter().map(|(project, n)| (project, Value::from(n as f64))))
+}
+
 fn deleted_with(chats: &[Json], root: &str) -> (u32, u32) {
     let on_cloud = |c: &Json| c["deviceId"].as_str().unwrap_or_default().starts_with("cloud-");
     let root_cloud = chats.iter().find(|c| c["id"].as_str() == Some(root)).is_some_and(on_cloud);
@@ -359,6 +376,7 @@ struct Layout {
     chats: Value,
     children: Value,
     archived: Value,
+    unlisted: Value,
 }
 
 impl Layout {
@@ -389,6 +407,7 @@ impl Layout {
             chats: Value::Nil,
             children: Value::Nil,
             archived: Value::Nil,
+            unlisted: Value::Nil,
         };
         for c in all {
             let Some(id) = c["id"].as_str() else { continue };
@@ -411,6 +430,7 @@ impl Layout {
             kids.sort(rows);
         }
         layout.children = layout.children_value();
+        layout.unlisted = unlisted(all);
         let counts = |layout: &Layout, id: &str| layout.parent_at.get(id).map_or((0, 0), |&i| (layout.kids[i].ids.len(), layout.kids[i].working));
         let mut gone: Vec<(i64, &Json)> = Vec::new();
         for c in all {
@@ -443,8 +463,8 @@ impl Layout {
         Value::record(self.parents.iter().zip(&self.kids).map(|(parent, kids)| (parent.as_str(), kids.value.clone())))
     }
 
-    fn values(&self) -> (Value, Value, Value) {
-        (self.chats.clone(), self.children.clone(), self.archived.clone())
+    fn values(&self) -> (Value, Value, Value, Value) {
+        (self.chats.clone(), self.children.clone(), self.archived.clone(), self.unlisted.clone())
     }
 }
 
@@ -489,6 +509,7 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str, 
         ("harness", opt(harness)),
         ("agent", harness.and_then(crate::agents::glyph).map_or(Value::Nil, |g| Value::from(g.as_str()))),
         ("agent_icon", with.agent_icon.as_deref().map_or(Value::Nil, Value::from)),
+        ("project", opt(c["spaceId"].as_str())),
         ("child_kind", opt(c["childKind"].as_str())),
         ("harness_name", opt(harness.map(crate::chat::known_harness_name))),
         ("model", opt(c["config"]["model"].as_str())),
@@ -1026,6 +1047,9 @@ impl Sessions {
                 }
             }
         }
+        if let Some(l) = layout.as_mut() {
+            l.unlisted = unlisted(rows);
+        }
         self.dirty_rows.borrow_mut().extend(touched.iter().map(|c| c.to_string()));
         drop(layout);
         if !at.covers(rows) {
@@ -1107,10 +1131,11 @@ impl Sessions {
                     ("repository", p["repositoryId"].as_str().filter(|r| !r.is_empty()).map_or(Value::Nil, Value::from)),
                     ("created", p["createdAt"].as_str().and_then(unix_seconds).map_or(Value::Nil, |at| Value::from(at as f64))),
                     ("icon", project_icon(&p["icon"])),
+                    ("by", p["createdByChatId"].as_str().filter(|c| !c.is_empty()).map_or(Value::Nil, Value::from)),
                 ]))
             })
             .collect();
-        let (chats, children, archived) = self.chat_lists(now, &known_spaces);
+        let (chats, children, archived, unlisted) = self.chat_lists(now, &known_spaces);
         let places = self.expected.borrow();
         let ids = |list: &[String]| Value::List(list.iter().map(|id| Value::from(id.as_str())).collect());
         let sections: Vec<Value> = places
@@ -1130,9 +1155,11 @@ impl Sessions {
             ("here", here.as_deref().map_or(Value::Nil, Value::from)),
             ("devices", devices),
             ("projects", Value::List(projects.into())),
+            ("projects_ready", Value::Bool(spaces.is_array())),
             ("chats", chats),
             ("children", children),
             ("archived", archived),
+            ("unlisted", unlisted),
             (
                 "places",
                 Value::record([("pinned", ids(&places.pinned)), ("sections", Value::List(sections.into()))]),
@@ -1144,7 +1171,7 @@ impl Sessions {
         value
     }
 
-    fn chat_lists(&self, now: i64, known: &HashSet<&str>) -> (Value, Value, Value) {
+    fn chat_lists(&self, now: i64, known: &HashSet<&str>) -> (Value, Value, Value, Value) {
         let at = chrono::DateTime::from_timestamp(now, 0).unwrap_or_default();
         let live_rows = self.live_rows.borrow();
         let live = |id: &str| live_rows.winner(id, at);
@@ -2156,6 +2183,33 @@ mod tests {
         assert_eq!(p.field("side_chats").and_then(|n| n.as_f64()), Some(2.));
         assert_eq!(p.field("working_side_chats").and_then(|n| n.as_f64()), Some(1.));
         assert_eq!(p.field("running_subagents").and_then(|n| n.as_f64()), Some(2.));
+    }
+
+    #[test]
+    fn a_project_says_who_added_it_and_every_chat_that_goes_with_it_is_counted() {
+        let s = super::Sessions::default();
+        let field = |v: &zgx_script::Value, key: &str| v.field(key).map(crate::auth::text).filter(|t| !t.is_empty());
+        assert_eq!(s.value().field("projects_ready").map(zgx_script::Value::truthy), Some(false));
+        *s.spaces.borrow_mut() = serde_json::json!([
+            { "id": "mine", "deviceId": "d", "path": "/work/mine" },
+            { "id": "agents", "deviceId": "d", "path": "/work/agents", "createdByChatId": "p" },
+        ]);
+        s.set_chats(serde_json::json!([
+            { "id": "p", "spaceId": "mine", "deviceId": "d" },
+            { "id": "sub", "spaceId": "agents", "parentChatId": "p", "childKind": "subagent", "deviceId": "d" },
+            { "id": "old-sub", "spaceId": "agents", "parentChatId": "p", "childKind": "subagent", "archived": true, "deviceId": "d" },
+            { "id": "c", "spaceId": "mine", "deviceId": "cloud-1" },
+            { "id": "c-old", "parentChatId": "c", "archived": true, "deviceId": "cloud-1" },
+            { "id": "p-old", "parentChatId": "p", "archived": true, "deviceId": "d" },
+        ]));
+        let v = s.value();
+        assert_eq!(v.field("projects_ready").map(zgx_script::Value::truthy), Some(true));
+        let projects = v.field("projects").unwrap().list();
+        assert_eq!((field(&projects[0], "by"), field(&projects[1], "by")), (None, Some("p".into())));
+        let kids = v.field("children").unwrap().field("p").unwrap().list();
+        assert_eq!(field(&kids[0], "project").as_deref(), Some("agents"));
+        let unlisted = |project: &str| v.field("unlisted").unwrap().field(project).and_then(|n| n.as_f64());
+        assert_eq!((unlisted("agents"), unlisted("mine")), (Some(1.), Some(1.)));
     }
 
     #[test]

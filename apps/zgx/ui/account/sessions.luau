@@ -34,6 +34,7 @@ export type Child = {
 	status: string?,
 	updated: number,
 	created: number,
+	project: string?,
 	harness: string?,
 	agent: string?,
 	child_kind: string?,
@@ -42,7 +43,7 @@ export type Child = {
 	since: number?,
 }
 export type ProjectIcon = { emoji: string?, image: string?, hue: string? }
-export type Project = { id: string, name: string, device: string, path: string, git: boolean, github: string?, repository: string?, created: number?, icon: ProjectIcon? }
+export type Project = { id: string, name: string, device: string, path: string, git: boolean, github: string?, repository: string?, created: number?, icon: ProjectIcon?, by: string? }
 export type Device = { id: string, name: string, platform: string, here: boolean, online: boolean?, seen: number?, version: string?, cloud: boolean? }
 export type Section = { id: string, name: string, sessions: { string }, collapsed: boolean? }
 export type Places = { pinned: { string }, sections: { Section } }
@@ -51,9 +52,11 @@ export type Now = {
 	here: string?,
 	devices: { Device },
 	projects: { Project },
+	projects_ready: boolean?,
 	chats: { Chat },
 	archived: { Chat },
 	children: { [string]: { Child } }?,
+	unlisted: { [string]: number }?,
 	places: Places,
 	places_ready: boolean,
 	connection: string?,
@@ -90,6 +93,56 @@ end)
 M.connection = ui.computed(function(): string?
 	return M.now:get().connection
 end)
+
+local RUNNING: { [string]: boolean } = { working = true, waiting = true, input = true }
+
+local function is_cloud(device: string?): boolean
+	return device ~= nil and string.sub(device, 1, 6) == "cloud-"
+end
+
+export type InProject = { count: number, running: { string } }
+-- Every chat a project's removal deletes: its own, archived, delegated, and those of its Cloud chats.
+local in_projects = ui.computed(function(): { [string]: InProject }
+	local out: { [string]: InProject } = {}
+	local now = M.now:get()
+	local function at(project: string): InProject
+		local found = out[project] or { count = 0, running = {} }
+		out[project] = found
+		return found
+	end
+	local function add(project: string?, id: string, status: string?)
+		if not project then
+			return
+		end
+		local into = at(project)
+		into.count += 1
+		if status and RUNNING[status] then
+			table.insert(into.running, id)
+		end
+	end
+	local on_cloud: { [string]: string? } = {}
+	for _, list in { now.chats, now.archived or {} } do
+		for _, c in list do
+			add(c.project, c.id, c.status)
+			if is_cloud(c.device) then
+				on_cloud[c.id] = c.project
+			end
+		end
+	end
+	for parent, list in now.children or {} do
+		for _, c in list do
+			add(c.project or (if is_cloud(c.device) then on_cloud[parent] else nil), c.id, c.status)
+		end
+	end
+	for project, n in now.unlisted or {} do
+		at(project).count += n
+	end
+	return out
+end)
+
+function M.in_project(id: string): InProject
+	return in_projects:get()[id] or { count = 0, running = {} }
+end
 
 local function quietly(): (any) -> ()
 	return function() end
