@@ -159,6 +159,8 @@ name (default: the local engine's device).
 | `whoami`           | `LocalDevice`, `EngineInfo`, origin chat summary          |
 | `list_devices`     | `WatchDevices` snapshot                                   |
 | `list_projects`    | `WatchSpaces` snapshot                                    |
+| `find_folders`     | `SearchHomeFolders {query, limit, targetDeviceId?}` until that device's index is ready (10 s at most) + `WatchSpaces` snapshot |
+| `add_project`      | `AddProject {path, name?, createdByChatId?, targetDeviceId?}`, then `WatchSpaces` until another device's project syncs here (5 s at most) |
 | `list_harnesses`   | `ListHarnesses` + `ListAgentAccounts` (`targetDeviceId?`) |
 | `list_models`      | `ListModels {harness, targetDeviceId?}`                                    |
 | `list_chats`       | `WatchChats` + `WatchSessions` snapshots (status merged)  |
@@ -306,6 +308,30 @@ an agent about that: the tool description and server instructions name only
 it lists all projects. `list_harnesses {device?}` and
 `list_models {harness, device?}` query the selected host with `targetDeviceId`;
 without `device` they retain the local engine catalogs.
+
+A folder that isn't a project yet is found and added first, on the local engine
+or on any other online device:
+
+```text
+find_folders { query: "comet", device: "<device-id>" }
+add_project { path: "<path from find_folders>", device: "<device-id>" }
+create_chat { kind: "chat", project: "<project.id>", prompt: "..." }
+```
+
+`find_folders` searches folder names inside that device's home folder with the
+index the app's folder picker uses. `projectId` names the project a folder
+already is; `indexing: true` means the index wasn't ready in time.
+
+`add_project` is checked by the device that owns the folder, on its own disk:
+after `~`, `..` and symlinks are resolved, it must be a folder inside that
+device's home and not the home itself. A folder that's already a project comes
+back unchanged with `created: false`. `ready: false` means the row hasn't synced
+to the local engine yet; wait until `list_projects` shows it. A chat with a
+parent can't add projects. The engine records the calling chat as the project's
+`createdByChatId`, whatever the call says, and the app shows a notice with that
+chat and an Undo. Cloud machines are refused: their projects come from GitHub
+repositories. The other device needs a Zeron with `AddProject`; `find_folders`
+also works with earlier ones.
 
 For creation, project alone determines the host. Device alone creates a session
 without a project on that device. With both, the project is resolved **within**

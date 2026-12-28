@@ -2965,6 +2965,13 @@
       "from_github": "来自 GitHub",
       "add_cloud_project": "添加项目"
     },
+    "project_notices": {
+      "added": "已添加 {name}",
+      "added_on": "已在 {device} 上添加 {name}",
+      "by": "由“{chat}”添加",
+      "undo": "撤销",
+      "couldnt_undo": "无法移除项目"
+    },
     "updates": {
       "available": "有可用更新",
       "button": "{n, plural, other {# 个更新}}",

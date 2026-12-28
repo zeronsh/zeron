@@ -24,6 +24,7 @@ for _, module in {
 	"@app/screens/shell/title_bar",
 	"@app/screens/shell/palette",
 	"@app/screens/shell/add_project",
+	"@app/screens/shell/project_notices",
 	"@app/screens/shell/settings",
 	"@app/screens/settings",
 	"@app/screens/chat",

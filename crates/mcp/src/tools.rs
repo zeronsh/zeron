@@ -18,6 +18,7 @@ mod commands;
 mod delegation;
 mod mcp_servers;
 mod plugins;
+mod projects;
 mod themes;
 pub use plugins::ListedTool;
 pub(crate) use plugins::is_plugin_tool_name;
@@ -369,6 +370,7 @@ fn catalog() -> Vec<ToolDef> {
     tools.extend(plugins::catalog());
     tools.extend(themes::catalog());
     tools.extend(commands::catalog());
+    tools.extend(projects::catalog());
     tools.extend(mcp_servers::catalog());
     tools
 }
@@ -1255,6 +1257,9 @@ impl Tools {
             command if commands::NAMES.contains(&command) => {
                 return self.commands(command, args).await;
             }
+            project if projects::NAMES.contains(&project) => {
+                return self.projects(project, args).await;
+            }
             theme if themes::NAMES.contains(&theme) => {
                 return self.themes(theme, args).await;
             }
@@ -1539,16 +1544,8 @@ impl Tools {
             let device = self.zeron.resolve_device_id(Some(device)).await?;
             spaces.retain(|s| s.device_id == device);
         }
-        let device_name = |id: &str| devices.iter().find(|d| d.id == id).map(|d| d.name.clone());
         Ok(json!({
-            "projects": spaces.iter().map(|s| json!({
-                "id": s.id,
-                "name": s.display_name(),
-                "path": s.path,
-                "deviceId": s.device_id,
-                "deviceName": device_name(&s.device_id),
-                "git": s.git_detected,
-            })).collect::<Vec<_>>()
+            "projects": spaces.iter().map(|s| projects::summarize(s, &devices)).collect::<Vec<_>>()
         }))
     }
 

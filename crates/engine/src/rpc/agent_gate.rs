@@ -41,10 +41,44 @@ impl EngineRpc {
         }
     }
 
+    fn agent_project(
+        &self,
+        chat: Option<String>,
+        chats: &[Chat],
+        mut params: Value,
+    ) -> Result<Value, RpcError> {
+        if let Some(id) = chat.as_deref().filter(|id| !zeron_proto::voice::is_orchestrator_chat(id)) {
+            match chats.iter().find(|c| c.id == id) {
+                Some(chat) if chat.parent_chat_id.is_some() => {
+                    return Err(refused(
+                        "A delegated chat can't add projects: ask the chat that started you to add it",
+                    ));
+                }
+                Some(_) if !self.workspace.parent_unknown(id) => {}
+                _ => {
+                    return Err(refused(
+                        "This chat isn't fully synced to this device yet, so it can't add projects: try again in a moment",
+                    ));
+                }
+            }
+        }
+        if let Some(params) = params.as_object_mut() {
+            params.remove("createdByChatId");
+            if let Some(chat) = chat {
+                params.insert("createdByChatId".into(), json!(chat));
+            }
+        }
+        Ok(params)
+    }
+
     pub(super) fn agent_gate(&self, method: &str, mut params: Value) -> Result<Value, RpcError> {
         let Caller::Agent { chat } = zeron_rpc::caller() else {
             return Ok(params);
         };
+        // Serde also reads a struct from an array, whose fields the checks below wouldn't see.
+        if !params.is_object() && !params.is_null() {
+            return Err(RpcError::BadParams(format!("{method}: expected named fields")));
+        }
         if matches!(
             method,
             methods::AWAIT_BACKGROUND
@@ -63,10 +97,18 @@ impl EngineRpc {
             method,
             methods::RUN_COMMAND | methods::READ_COMMAND_OUTPUT | methods::STOP_COMMAND | methods::LIST_BACKGROUND_COMMANDS
         );
-        if !command && !matches!(method, methods::MUTATE | methods::QUEUE_MESSAGE | methods::QUEUE_COMMAND) {
+        if !command
+            && !matches!(
+                method,
+                methods::MUTATE | methods::QUEUE_MESSAGE | methods::QUEUE_COMMAND | methods::ADD_PROJECT
+            )
+        {
             return Ok(params);
         }
         let chats = self.workspace.read_chats().unwrap_or_default();
+        if method == methods::ADD_PROJECT {
+            return self.agent_project(chat, &chats, params);
+        }
         let calling = chat.as_deref().map(|id| self.calling(id, &chats));
         let attributed = |target: &str, text: &str| {
             let delegated = calling.as_ref().is_some_and(|c| {
@@ -546,6 +588,129 @@ mod tests {
         .unwrap();
         assert!(agent_messages::agent_message_sender(gated["text"].as_str().unwrap()).is_none());
         let _: Value = gated;
+        core.sessions.shutdown().await;
+    }
+
+    fn home_folder() -> tempfile::TempDir {
+        tempfile::tempdir_in(crate::repos::session_home_dir().unwrap()).unwrap()
+    }
+
+    fn reply(reply: zeron_rpc::RpcReply) -> Value {
+        match reply {
+            zeron_rpc::RpcReply::Value(value) => value,
+            zeron_rpc::RpcReply::Stream(_) => panic!("a stream"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_project_is_credited_to_the_chat_that_adds_it() {
+        let (_temp, core) = core().await;
+        chat(&core, "careful", "Careful", "read-only", "supervised").await;
+        let rpc = core.rpc_service();
+        let added_by = |caller: Caller| {
+            let folder = home_folder();
+            let rpc = rpc.clone();
+            async move {
+                let added = with_caller(
+                    caller,
+                    rpc.handle(
+                        methods::ADD_PROJECT,
+                        json!({"path": folder.path(), "createdByChatId": "someone-else"}),
+                    ),
+                )
+                .await
+                .map(reply)
+                .unwrap();
+                assert_eq!(added["created"], true);
+                added["space"]["createdByChatId"].clone()
+            }
+        };
+        assert_eq!(added_by(agent("careful")).await, "careful");
+        assert_eq!(added_by(Caller::Agent { chat: None }).await, Value::Null);
+        assert_eq!(
+            added_by(Caller::Peer { device: Some("laptop".into()) }).await,
+            "someone-else",
+            "the asking device's engine already set it"
+        );
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_agents_params_name_their_fields() {
+        let (_temp, core) = core().await;
+        chat(&core, "main", "Main", "danger-full-access", "full-access").await;
+        let rpc = core.rpc_service();
+        let folder = home_folder();
+        for params in [json!([folder.path()]), json!([folder.path(), null, "someone-else"])] {
+            let refused = with_caller(agent("main"), rpc.handle(methods::ADD_PROJECT, params)).await;
+            assert!(
+                matches!(&refused, Err(zeron_rpc::RpcError::BadParams(_))),
+                "by position the author would go unset: {:?}",
+                refused.err()
+            );
+        }
+        assert!(core.workspace.read_spaces().unwrap().is_empty());
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_delegated_chat_adds_no_projects() {
+        let (_temp, core) = core().await;
+        chat(&core, "main", "Main", "danger-full-access", "full-access").await;
+        let rpc = core.rpc_service();
+        for (id, kind) in [("sub", "subagent"), ("side", "side")] {
+            rpc.handle(
+                methods::MUTATE,
+                json!({"op":"createChat", "chatId":id, "deviceId":core.device_id, "parentChatId":"main",
+                    "childKind":kind, "config":{"harness":"codex","sandbox":"danger-full-access","access":"full-access"}}),
+            )
+            .await
+            .unwrap();
+        }
+        core.workspace.claim_chat("claimed", None).unwrap();
+        let folder = home_folder();
+        for (who, why) in [
+            ("sub", "ask the chat that started you"),
+            ("side", "ask the chat that started you"),
+            ("claimed", "isn't fully synced"),
+            ("nowhere", "isn't fully synced"),
+        ] {
+            for target in [json!({}), json!({"targetDeviceId": "laptop"})] {
+                let mut params = json!({"path": folder.path()});
+                params.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+                let refused = with_caller(agent(who), rpc.handle(methods::ADD_PROJECT, params)).await;
+                assert!(
+                    matches!(&refused, Err(zeron_rpc::RpcError::Failed(m)) if m.contains(why)),
+                    "{who}: {:?}",
+                    refused.err()
+                );
+            }
+        }
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_finds_home_folders_but_neither_lists_the_disk_nor_writes_projects() {
+        let (_temp, core) = core().await;
+        chat(&core, "main", "Main", "danger-full-access", "full-access").await;
+        let agent = zeron_rpc::agent_service(core.rpc_service(), "main".into());
+        let searched = agent
+            .handle(methods::SEARCH_HOME_FOLDERS, json!({"query": "x".repeat(257)}))
+            .await;
+        assert!(
+            matches!(&searched, Err(zeron_rpc::RpcError::BadParams(m)) if m.contains("256 characters")),
+            "it reaches the search itself"
+        );
+        for (method, params) in [
+            (methods::LIST_FOLDERS, json!({})),
+            (
+                methods::MUTATE,
+                json!({"op":"createSpace", "spaceId":"s", "deviceId":core.device_id, "path":"/tmp"}),
+            ),
+        ] {
+            assert!(agent.handle(method, params).await.is_err(), "{method}");
+        }
+        assert!(core.workspace.space("s").unwrap().is_none());
         core.sessions.shutdown().await;
     }
 

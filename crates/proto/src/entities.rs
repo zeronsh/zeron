@@ -100,6 +100,8 @@ pub struct Space {
     pub github_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<SpaceIcon>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_chat_id: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

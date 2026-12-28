@@ -55,6 +55,7 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         repository_id: None,
         github_repo: None,
         icon: None,
+        created_by_chat_id: None,
         created_at: now,
     };
     let chat = Chat {

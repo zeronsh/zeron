@@ -1237,25 +1237,11 @@ local function project_dialogs(): Node
 		end
 		return locale.s("shell.sidebar.project.its_device")
 	end
-	local function chats_in(id: string): number
-		local n = 0
-		for _, c in sessions.now:peek().chats do
-			if c.project == id then
-				n += 1
-			end
-		end
-		return n
-	end
 	local function removing(): string
 		local id = project_acting:get()
 		local p = project_of(id)
 		local name = if p then p.name else locale.s("shell.sidebar.project.this_project")
-		local n = 0
-		for _, c in sessions.now:get().chats do
-			if c.project == id then
-				n += 1
-			end
-		end
+		local n = if id then sessions.in_project(id).count else 0
 		local device = locale.s("shell.sidebar.project.its_device")
 		for _, d in sessions.devices:get() do
 			if p and d.id == p.device then
@@ -1327,7 +1313,7 @@ local function project_dialogs(): Node
 					ui.each(ui.computed(acting_checkouts), function(q: any): Node
 						return ds.Checkbox {
 							label = device_of(q),
-							description = locale.s("shell.sidebar.project.checkout", { n = chats_in(q.id), path = q.path }),
+							description = locale.s("shell.sidebar.project.checkout", { n = sessions.in_project(q.id).count, path = q.path }),
 							value = function(): boolean
 								return project_remove_chosen:get()[q.id] == true
 							end,

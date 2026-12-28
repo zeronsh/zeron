@@ -33,8 +33,6 @@ local said_last = ""
 local removing_open = ui.state("settings_project_removing_open", false)
 local removing_busy = ui.state("settings_project_removing_busy", false)
 
-local RUNNING: { [string]: boolean } = { working = true, waiting = true, input = true }
-
 local function trimmed(s: string): string
 	return string.match(s, "^%s*(.-)%s*$") or ""
 end
@@ -63,36 +61,6 @@ ui.effect(function()
 			set_pending(id, nil)
 		end
 	end
-end)
-
-local function sessions_in(id: string): ({ sessions.Chat }, { sessions.Chat })
-	local all: { sessions.Chat } = {}
-	local running: { sessions.Chat } = {}
-	local now = sessions.now:get()
-	for _, list in { now.chats, now.archived or {} } do
-		for _, c in list do
-			if c.project == id then
-				table.insert(all, c)
-				if c.status and RUNNING[c.status] then
-					table.insert(running, c)
-				end
-			end
-		end
-	end
-	return all, running
-end
-
-local counts = ui.computed(function(): { [string]: number }
-	local out: { [string]: number } = {}
-	local now = sessions.now:get()
-	for _, list in { now.chats, now.archived or {} } do
-		for _, c in list do
-			if c.project then
-				out[c.project] = (out[c.project] or 0) + 1
-			end
-		end
-	end
-	return out
 end)
 
 local function is_cloud(device: string): boolean
@@ -223,15 +191,15 @@ local function why(err: any): string
 	return ui.t("settings.devices.try_later"):get()
 end
 
-local function sessions_of(members: { sessions.Project }): ({ sessions.Chat }, { sessions.Chat })
-	local all: { sessions.Chat } = {}
-	local running: { sessions.Chat } = {}
+local function sessions_of(members: { sessions.Project }): (number, { string })
+	local count = 0
+	local running: { string } = {}
 	for _, m in members do
-		local a, r = sessions_in(m.id)
-		table.move(a, 1, #a, #all + 1, all)
-		table.move(r, 1, #r, #running + 1, running)
+		local found = sessions.in_project(m.id)
+		count += found.count
+		table.move(found.running, 1, #found.running, #running + 1, running)
 	end
-	return all, running
+	return count, running
 end
 
 local function save_rename(key: string)
@@ -302,8 +270,8 @@ local function remove()
 		go()
 		return
 	end
-	for _, c in running do
-		sessions.stop(c.id):after(function()
+	for _, id in running do
+		sessions.stop(id):after(function()
 			left -= 1
 			if left == 0 then
 				go()
@@ -322,14 +290,14 @@ local function removal_words(): string
 	if not p then
 		return said_last
 	end
-	local all, running = sessions_of(members)
+	local count, running = sessions_of(members)
 	local parts = {
-		if #all == 0 then ui.t("settings.projects.remove_none"):get() else ui.t("settings.projects.remove_sessions", { n = #all }):get(),
+		if count == 0 then ui.t("settings.projects.remove_none"):get() else ui.t("settings.projects.remove_sessions", { n = count }):get(),
 	}
 	if #running > 0 then
 		table.insert(
 			parts,
-			if #all == 1 then ui.t("settings.projects.remove_running_only"):get() else ui.t("settings.projects.remove_running", { n = #running }):get()
+			if count == 1 then ui.t("settings.projects.remove_running_only"):get() else ui.t("settings.projects.remove_running", { n = #running }):get()
 		)
 	end
 	local where: string? = nil
@@ -345,6 +313,19 @@ local function removal_words(): string
 	end
 	said_last = table.concat(parts, " ")
 	return said_last
+end
+
+local function ask_remove(id: string, name: string)
+	removing:set(id)
+	removing_name:set(name)
+	removing_open:set(true)
+end
+
+function M.ask_remove(id: string)
+	local p = project(id)
+	if p then
+		ask_remove(id, name_of(p))
+	end
 end
 
 local function project_row(_p: Row, _i: number, p: State<Row>): Node
@@ -468,9 +449,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 				danger = true,
 				on_click = function()
 					menu_open:set(false)
-					removing:set(id)
-					removing_name:set(name_of(p:peek()))
-					removing_open:set(true)
+					ask_remove(id, name_of(p:peek()))
 				end,
 			},
 		},
@@ -482,11 +461,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 			end,
 			description = function(): string
 				local now = p:get()
-				local n = 0
-				local all = counts:get()
-				for _, m in now.members or { now } do
-					n += all[m.id] or 0
-				end
+				local n = sessions_of(now.members or { now })
 				local count = if n == 0 then ui.t("settings.projects.no_sessions"):get() else ui.t("settings.projects.sessions", { n = n }):get()
 				local where = if now.members or is_cloud(now.device) then (now.github or now.path) else now.path
 				return if where and where ~= "" then `{count} · {where}` else count
