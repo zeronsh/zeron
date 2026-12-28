@@ -281,6 +281,7 @@ mod project_tests {
             repository_id: repository.map(str::to_string),
             github_repo: None,
             icon: None,
+            created_by_chat_id: None,
             created_at: DateTime::<Utc>::UNIX_EPOCH + chrono::TimeDelta::minutes(minutes),
         }
     }

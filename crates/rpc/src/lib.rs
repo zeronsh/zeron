@@ -130,6 +130,7 @@ pub mod methods {
     pub const LIST_DRIVES: &str = "ListDrives";
     pub const SEARCH_HOME_FOLDERS: &str = "SearchHomeFolders";
     pub const RELEASE_HOME_FOLDER_SEARCH: &str = "ReleaseHomeFolderSearch";
+    pub const ADD_PROJECT: &str = "AddProject";
     pub const SEARCH_FILES: &str = "SearchFiles";
     pub const LIST_WORKSPACE_DIRECTORY: &str = "ListWorkspaceDirectory";
     pub const SEARCH_WORKSPACE_FILES: &str = "SearchWorkspaceFiles";
@@ -402,6 +403,8 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::LIST_HARNESSES
             | methods::LIST_MODELS
             | methods::LIST_AGENT_ACCOUNTS
+            | methods::SEARCH_HOME_FOLDERS
+            | methods::ADD_PROJECT
             | methods::MUTATE
             | methods::QUEUE_MESSAGE
             | methods::QUEUE_COMMAND
@@ -1043,6 +1046,8 @@ mod tests {
             methods::WRITE_WORKSPACE_FILE,
             methods::WATCH_THEMES,
             methods::READ_TOOL_OUTPUT,
+            methods::LIST_FOLDERS,
+            methods::RELEASE_HOME_FOLDER_SEARCH,
         ] {
             assert!(!agent_allowed(method), "{method}");
             match agent.call(method, serde_json::json!({})).await {

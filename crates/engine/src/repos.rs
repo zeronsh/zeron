@@ -2077,6 +2077,13 @@ fn folder_browser_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+pub(crate) fn canonical_folder(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    let path = dunce::simplified(&path).to_path_buf();
+    Ok(path)
+}
+
 fn rank_home_folders(query: &str, candidates: Vec<(String, bool)>) -> Vec<(String, bool)> {
     let query = query.trim().to_lowercase();
     let segments: Vec<&str> = query.split('/').filter(|s| !s.is_empty()).collect();

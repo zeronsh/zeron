@@ -355,6 +355,67 @@ struct ListFoldersParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AddProjectParams {
+    path: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    created_by_chat_id: Option<String>,
+}
+
+fn resolve_project_folder(
+    raw: &str,
+    home: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    const ASK: &str = "Agents only add folders inside it: ask the person to add this one from Zeron";
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("path is empty: name the folder to add".into());
+    }
+    let in_home = raw
+        .strip_prefix("~/")
+        .or_else(|| raw.strip_prefix("~\\").filter(|_| cfg!(windows)));
+    let path = match in_home {
+        Some(rest) => home.join(rest),
+        None if raw == "~" => home.to_path_buf(),
+        None => std::path::PathBuf::from(raw),
+    };
+    if !path.is_absolute() {
+        return Err(format!(
+            "{raw} is a relative path: give the folder's full path, or one that starts with ~/"
+        ));
+    }
+    let folder = crate::repos::canonical_folder(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!(
+            "{raw} doesn't exist on that device: check the path, or look the folder up with find_folders"
+        ),
+        std::io::ErrorKind::PermissionDenied => {
+            format!("Zeron doesn't have access to {raw} on that device: the person has to allow it there")
+        }
+        _ => format!("{raw} can't be opened on that device: {e}"),
+    })?;
+    if !folder.is_dir() {
+        return Err(format!("{raw} is a file, not a folder: give the folder that holds it"));
+    }
+    if folder.to_str().is_none() {
+        return Err(format!("{raw} isn't valid UTF-8: rename the folder first"));
+    }
+    let canonical_home = crate::repos::canonical_folder(home)
+        .map_err(|e| format!("That device's home folder can't be opened: {e}"))?;
+    match folder.strip_prefix(&canonical_home) {
+        Ok(inside) if inside.as_os_str().is_empty() => {
+            Err(format!("{raw} is that device's home folder itself. {ASK}"))
+        }
+        Ok(inside) => Ok(home.join(inside)),
+        Err(_) => Err(format!(
+            "{raw} is outside that device's home folder ({}). {ASK}",
+            home.display()
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FileSearchParams {
     query: String,
     #[serde(default)]
@@ -2557,6 +2618,7 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_DRIVES
             | methods::SEARCH_HOME_FOLDERS
             | methods::RELEASE_HOME_FOLDER_SEARCH
+            | methods::ADD_PROJECT
             | methods::SEARCH_FILES
             | methods::LIST_WORKSPACE_DIRECTORY
             | methods::SEARCH_WORKSPACE_FILES
@@ -5300,6 +5362,27 @@ impl RpcService for EngineRpc {
                 self.repos.release_home_folder_search();
                 RpcReply::value(&serde_json::json!({}))
             }
+            methods::ADD_PROJECT => {
+                if crate::runner::is_cloud_platform() {
+                    return Err(RpcError::Failed(
+                        "A Cloud machine's projects come from a GitHub repository: the person adds them in Zeron"
+                            .into(),
+                    ));
+                }
+                let p: AddProjectParams = parse_params(params)?;
+                let home = session_home_dir().map_err(|e| RpcError::Failed(e.into()))?;
+                let workspace = self.workspace.clone();
+                let (space, created) = tokio::task::spawn_blocking(move || {
+                    let folder =
+                        resolve_project_folder(&p.path, &home).map_err(RpcError::Failed)?;
+                    workspace
+                        .add_local_project(&folder, p.name, p.created_by_chat_id)
+                        .map_err(|e| RpcError::Failed(e.to_string()))
+                })
+                .await
+                .map_err(|e| RpcError::Failed(e.to_string()))??;
+                RpcReply::value(&serde_json::json!({ "space": space, "created": created }))
+            }
             methods::LIST_DRIVES => {
                 let drives = self
                     .repos
@@ -6866,6 +6949,7 @@ mod tests {
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(forwardable(methods::SEARCH_HOME_FOLDERS));
         assert!(forwardable(methods::RELEASE_HOME_FOLDER_SEARCH));
+        assert!(forwardable(methods::ADD_PROJECT));
         assert!(!is_stream_method(methods::READ_WORKSPACE_FILE));
         assert!(!is_stream_method(methods::WRITE_WORKSPACE_FILE));
         assert!(is_stream_method(methods::WATCH_WORKSPACE_FILES));
@@ -7023,6 +7107,53 @@ mod tests {
             assert!(error.contains(why), "{cwd:?}: {error}");
         }
         assert!(!scratch_root.join("2026-10-25-zzzz9999").exists());
+    }
+
+    #[test]
+    fn an_added_folder_resolves_to_one_spelling_inside_the_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let project = home.join("code").join("comet");
+        let outside = root.path().join("elsewhere");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(home.join("notes.txt"), "").unwrap();
+        let resolves = |raw: String| {
+            assert_eq!(resolve_project_folder(&raw, &home), Ok(project.clone()), "{raw}");
+        };
+        resolves(" ~/code/comet ".into());
+        resolves(format!("{}/", project.display()));
+        resolves(format!("{}/code/../code/comet", home.display()));
+        let refuses = |raw: String, why: &str| {
+            let error = resolve_project_folder(&raw, &home).unwrap_err();
+            assert!(error.contains(why), "{raw}: {error}");
+        };
+        refuses(" ".into(), "empty");
+        refuses("code/comet".into(), "relative path");
+        refuses("~other/comet".into(), "relative path");
+        refuses("~/missing".into(), "doesn't exist");
+        refuses("~/notes.txt".into(), "is a file");
+        refuses("~".into(), "home folder itself");
+        refuses(format!("{}/code/..", home.display()), "home folder itself");
+        refuses("~/../elsewhere".into(), "outside that device's home");
+        refuses(root.path().display().to_string(), "outside that device's home");
+        refuses(outside.display().to_string(), "ask the person");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&project, home.join("shortcut")).unwrap();
+            resolves("~/shortcut".into());
+            symlink(&outside, home.join("way-out")).unwrap();
+            refuses("~/way-out".into(), "outside that device's home");
+
+            let linked_home = root.path().join("linked-home");
+            symlink(&home, &linked_home).unwrap();
+            assert_eq!(
+                resolve_project_folder(&project.display().to_string(), &linked_home),
+                Ok(linked_home.join("code").join("comet")),
+                "spelled as the app's picker spells it"
+            );
+        }
     }
 
     #[test]

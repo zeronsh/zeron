@@ -284,6 +284,7 @@ fn space(id: &str, device_id: &str, path: &str) -> Space {
         repository_id: None,
         github_repo: None,
         icon: None,
+        created_by_chat_id: None,
         created_at: ts(1_500),
     }
 }
@@ -1335,9 +1336,9 @@ fn sidebar_concurrent_moves_of_one_pin_converge_by_clock_in_either_order() {
 fn migration_seeds_pending_upserts_that_lose_to_live_writes() {
     let legacy = crate::workspace::WorkspaceDoc::new();
     legacy.upsert_device(&device("dev-a", "laptop")).unwrap();
-    legacy
-        .upsert_space(&space("sp-1", "dev-a", "/tmp/one"))
-        .unwrap();
+    let mut legacy_space = space("sp-1", "dev-a", "/tmp/one");
+    legacy_space.created_by_chat_id = Some("chat-1".into());
+    legacy.upsert_space(&legacy_space).unwrap();
     let mut legacy_chat = chat("chat-1", "dev-a");
     legacy_chat.space_id = Some("sp-1".into());
     legacy_chat.title = Some("migrated title".into());
@@ -1354,6 +1355,7 @@ fn migration_seeds_pending_upserts_that_lose_to_live_writes() {
     assert_eq!(seeded, 4);
     let state = doc.read_all().unwrap();
     assert_eq!(state, legacy.read_all().unwrap());
+    assert_eq!(state.spaces, vec![legacy_space]);
 
     let mut other = RegistryDoc::new("dev-b");
     other
