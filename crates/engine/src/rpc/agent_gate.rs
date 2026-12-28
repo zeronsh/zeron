@@ -75,6 +75,10 @@ impl EngineRpc {
         let Caller::Agent { chat } = zeron_rpc::caller() else {
             return Ok(params);
         };
+        // Serde also reads a struct from an array, whose fields the checks below wouldn't see.
+        if !params.is_object() && !params.is_null() {
+            return Err(RpcError::BadParams(format!("{method}: expected named fields")));
+        }
         if matches!(
             method,
             methods::AWAIT_BACKGROUND
@@ -628,6 +632,24 @@ mod tests {
             "someone-else",
             "the asking device's engine already set it"
         );
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_agents_params_name_their_fields() {
+        let (_temp, core) = core().await;
+        chat(&core, "main", "Main", "danger-full-access", "full-access").await;
+        let rpc = core.rpc_service();
+        let folder = home_folder();
+        for params in [json!([folder.path()]), json!([folder.path(), null, "someone-else"])] {
+            let refused = with_caller(agent("main"), rpc.handle(methods::ADD_PROJECT, params)).await;
+            assert!(
+                matches!(&refused, Err(zeron_rpc::RpcError::BadParams(_))),
+                "by position the author would go unset: {:?}",
+                refused.err()
+            );
+        }
+        assert!(core.workspace.read_spaces().unwrap().is_empty());
         core.sessions.shutdown().await;
     }
 
