@@ -2512,6 +2512,110 @@ async fn mcp_standalone_session_executes_on_the_selected_device() {
     relay.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_adds_another_devices_folder_as_a_project_and_works_in_it() {
+    use serde_json::json;
+    use zeron_mcp::{Origin, Tools, Zeron};
+
+    let (relay_url, relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().unwrap();
+    let a = assemble(&dirs.path().join("a"), "device-a");
+    let remote_dir = dirs.path().join("b");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    std::fs::write(remote_dir.join("device-id"), "device-b").unwrap();
+    let b = EngineCore::assemble_with_profile(
+        zeron_engine::EngineProfile::development(&remote_dir, "dev-org", "dev-user"),
+        registry_for(HarnessId::Codex),
+        HarnessId::Codex,
+        None,
+    )
+    .unwrap();
+    let registry = zeron_sync::registry::mock_server::MockRegistryServer::start().await;
+    a.workspace.connect_registry_url(&registry.url());
+    b.workspace.connect_registry_url(&registry.url());
+    let host = b.start_host_relay(&relay_url);
+    let mut config = LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
+    config.probe_timeout = Duration::from_secs(5);
+    a.set_links(LinkCache::new(config));
+    a.workspace
+        .create_chat("coordinator", None, Some("device-a"), None, None)
+        .unwrap();
+    let tools = Tools::new(Arc::new(Zeron::with_client(
+        zeron_rpc::memory_client(zeron_rpc::agent_service(a.rpc_service(), "coordinator".into())),
+        Origin {
+            chat_id: Some("coordinator".into()),
+            device_id: Some("device-a".into()),
+            ..Default::default()
+        },
+    )));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tools
+        .call("list_harnesses", json!({ "device": "device-b" }))
+        .await
+        .is_err()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "B never answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").or(std::env::var_os("USERPROFILE")).unwrap());
+    let in_home = tempfile::tempdir_in(&home).unwrap();
+    let folder = in_home.path().join("comet");
+    std::fs::create_dir_all(&folder).unwrap();
+    let asked = format!("~/{}/comet/", in_home.path().file_name().unwrap().to_str().unwrap());
+    let added = tools
+        .call("add_project", json!({ "path": asked, "device": "device-b" }))
+        .await
+        .unwrap();
+    assert_eq!((&added["created"], &added["ready"]), (&json!(true), &json!(true)), "{added}");
+    assert_eq!(added["project"]["deviceId"], "device-b");
+    assert_eq!(added["project"]["path"], folder.to_str().unwrap());
+    let project = added["project"]["id"].as_str().unwrap();
+    for core in [&a, &b] {
+        let space = core.workspace.space(project).unwrap().expect("on both devices");
+        assert_eq!(space.device_id, "device-b");
+        assert_eq!(space.created_by_chat_id.as_deref(), Some("coordinator"));
+    }
+    let again = tools
+        .call("add_project", json!({ "path": folder, "device": "device-b", "name": "Other" }))
+        .await
+        .unwrap();
+    assert_eq!(again["created"], false);
+    assert_eq!(again["project"], added["project"]);
+
+    for (path, why) in [
+        (in_home.path().join("only-on-a"), "doesn't exist on that device"),
+        (home.clone(), "home folder itself"),
+    ] {
+        let error = tools
+            .call("add_project", json!({ "path": path, "device": "device-b" }))
+            .await
+            .unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+
+    let created = tools
+        .call(
+            "create_chat",
+            json!({
+                "kind": "chat", "device": "device-b", "project": project, "harness": "codex",
+                "prompt": "execute on B", "wait": true, "timeout_secs": 30
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["turn"]["outcome"], "completed", "{created}");
+    let chat = created["chatId"].as_str().unwrap();
+    let row = b.workspace.chat(chat).unwrap().unwrap();
+    assert_eq!(row.space_id.as_deref(), Some(project));
+    assert!(b.sessions.session_status(chat).is_some(), "B ran it");
+    assert!(a.sessions.session_status(chat).is_none(), "A didn't");
+    a.shutdown().await;
+    b.shutdown().await;
+    drop(host);
+    relay.abort();
+}
+
 struct OneStatus(&'static str);
 
 #[async_trait]
