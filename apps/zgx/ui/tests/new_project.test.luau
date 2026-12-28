@@ -227,6 +227,37 @@ test("⌘↵ on a path typed adds that folder", function()
 	expect(calls(app)).to_contain("create:mac:/Users/me/code/zephyr:false")
 end)
 
+test("a folder its device knows as a project already, by another path, opens that one", function()
+	local app = open()
+	at_home(app, "devbox")
+	app:type('role:textbox "Search"', "/srv/link-to-borealis")
+	expect(app:wait(`{LIST} >> role:option "/srv/link-to-borealis"`, { timeout_ms = 2000 })).to_be(true)
+	app:key("cmd+Enter")
+	app:frames(60)
+	expect(calls(app)).to_contain("create:box:/srv/link-to-borealis:false")
+	expect(app:state("shell_project")).to_be("borealis")
+	expect(app:has('#shell-sidebar >> ~"link-to-borealis"')).to_be(false)
+end)
+
+test("a folder its device refuses says why to the person, and adds nothing", function()
+	for path, why in {
+		["/srv/old"] = "No folder at /srv/old",
+		["/srv/notes.txt"] = "/srv/notes.txt isn't a folder",
+		["/mnt/photos"] = "Zeron can't open /mnt/photos. Allow it on devbox, then try again.",
+		["/mnt/archive/comet"] = "Zeron on devbox only adds folders inside Home. Update it there, then try again.",
+		["/srv/asleep"] = "Device is not connected",
+	} do
+		local app = open()
+		at_home(app, "devbox")
+		app:type('role:textbox "Search"', path)
+		expect(app:wait(`{LIST} >> role:option "{path}"`, { timeout_ms = 2000 })).to_be(true)
+		app:key("cmd+Enter")
+		expect(app:wait('role:alert >> "Couldn\'t add the project"', { timeout_ms = 2000 })).to_be(true)
+		expect(app:has(`role:alert >> "{why}"`)).to_be(true)
+		expect(calls(app)).to_contain(`create:box:{path}:`)
+	end
+end)
+
 test("a path that isn't there says so", function()
 	local app = open()
 	at_home(app, "MacBook Pro")

@@ -608,8 +608,20 @@ projects_stub.clone = function(device: string, url: string, parent: string): any
 	return answer({ path = `{parent}/{name}`, name = name })
 end
 local made = 0
+local REFUSED = {
+	["/srv/old"] = "missing",
+	["/srv/notes.txt"] = "not_folder",
+	["/mnt/photos"] = "no_access",
+	["/mnt/archive/comet"] = "home_only",
+	["/srv/asleep"] = "offline",
+}
 projects_stub.create = function(device: string, path: string, git: boolean, repo: string?): any
 	note(`create:{device}:{path}:{tostring(git)}{if repo then `:{repo}` else ""}`)
+	if REFUSED[path] then
+		return answer({ refused = REFUSED[path] })
+	elseif path == "/srv/link-to-borealis" then
+		return answer("borealis")
+	end
 	made += 1
 	local id = `new{made}`
 	ui.after(0, function()

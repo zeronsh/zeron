@@ -2916,6 +2916,8 @@
       "not_connected": "设备未连接",
       "no_folder_at": "{path} 处没有文件夹",
       "not_a_folder": "{path} 不是文件夹",
+      "no_access": "Zeron 无法打开 {path}。请在 {device} 上允许访问，然后重试。",
+      "home_only": "{device} 上的 Zeron 只能添加个人文件夹中的文件夹。请在该设备上更新 Zeron，然后重试。",
       "couldnt_add": "无法添加项目",
       "go_to": "前往",
       "open": "打开",
