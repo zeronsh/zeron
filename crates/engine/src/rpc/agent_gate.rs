@@ -64,6 +64,7 @@ impl EngineRpc {
         }
         if let Some(params) = params.as_object_mut() {
             params.remove("createdByChatId");
+            params.remove("anywhere");
             if let Some(chat) = chat {
                 params.insert("createdByChatId".into(), json!(chat));
             }
@@ -628,6 +629,60 @@ mod tests {
             "someone-else",
             "the asking device's engine already set it"
         );
+        core.sessions.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_person_adds_a_folder_outside_the_home() {
+        let (_temp, core) = core().await;
+        chat(&core, "main", "Main", "danger-full-access", "full-access").await;
+        let rpc = core.rpc_service();
+        let outside = tempfile::tempdir().unwrap();
+        let home = crate::repos::session_home_dir().unwrap();
+        let add = |caller: Caller, params: Value| with_caller(caller, rpc.handle(methods::ADD_PROJECT, params));
+        let mut beyond = vec![(home.as_path(), "home folder itself")];
+        // Windows keeps its temp dir in the home.
+        if !outside.path().starts_with(&home) {
+            beyond.push((outside.path(), "outside that device's home"));
+        }
+        for (path, why) in beyond {
+            for caller in [
+                agent("main"),
+                Caller::Agent { chat: None },
+                Caller::Agent { chat: Some(format!("{}1", zeron_proto::voice::ORCHESTRATOR_CHAT_PREFIX)) },
+            ] {
+                let refused = add(caller.clone(), json!({"path": path, "anywhere": true})).await;
+                assert!(
+                    matches!(&refused, Err(zeron_rpc::RpcError::Failed(m)) if m.contains(why)),
+                    "{caller:?}: {:?}",
+                    refused.err()
+                );
+                let sent = with_caller(caller, async {
+                    rpc.agent_gate(
+                        methods::ADD_PROJECT,
+                        json!({"path": path, "anywhere": true, "targetDeviceId": "laptop"}),
+                    )
+                })
+                .await
+                .unwrap();
+                assert!(sent.get("anywhere").is_none(), "nor on another device: {sent}");
+                assert_eq!(sent["targetDeviceId"], "laptop");
+            }
+            let peer = Caller::Peer { device: Some("laptop".into()) };
+            let refused = add(peer, json!({"path": path, "anywhere": true, "createdByChatId": "theirs"})).await;
+            assert!(refused.is_err(), "a chat's, from an engine that let the field through");
+            assert!(add(Caller::Local, json!({"path": path})).await.is_err(), "the limit is the default");
+        }
+        assert!(core.workspace.read_spaces().unwrap().is_empty());
+
+        let own = json!({"path": outside.path(), "anywhere": true, "targetDeviceId": core.device_id});
+        let added = add(Caller::Local, own).await.map(reply).unwrap();
+        assert_eq!(added["created"], true);
+        assert_eq!(added["space"]["path"], outside.path().to_str().unwrap());
+        assert_eq!(added["space"]["createdByChatId"], Value::Null);
+        let peer = Caller::Peer { device: Some("laptop".into()) };
+        let again = add(peer, json!({"path": outside.path(), "anywhere": true})).await.map(reply).unwrap();
+        assert_eq!((&again["created"], &again["space"]["id"]), (&json!(false), &added["space"]["id"]));
         core.sessions.shutdown().await;
     }
 
