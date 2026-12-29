@@ -94,10 +94,19 @@ pub fn api_key_options(harness: HarnessId) -> Vec<ApiKeyOption> {
     let key = |provider, label| ApiKeyOption { provider, label };
     match harness {
         HarnessId::ClaudeCode => vec![key("anthropic", "Anthropic")],
-        HarnessId::Pi | HarnessId::Opencode => vec![
+        HarnessId::Pi => vec![
             key("anthropic", "Anthropic"),
             key("openai", "OpenAI"),
             key("openrouter", "OpenRouter"),
+            key("google", "Google Gemini"),
+            key("xai", "xAI"),
+            key("deepseek", "DeepSeek"),
+        ],
+        HarnessId::Opencode => vec![
+            key("anthropic", "Anthropic"),
+            key("openai", "OpenAI"),
+            key("openrouter", "OpenRouter"),
+            key("trustedrouter", "TrustedRouter"),
             key("google", "Google Gemini"),
             key("xai", "xAI"),
             key("deepseek", "DeepSeek"),
@@ -150,6 +159,7 @@ pub fn account_group_label(harness: HarnessId, provider: &str) -> String {
         "nous" => "Nous Portal",
         "xai" | "xai-oauth" => "xAI",
         "openrouter" => "OpenRouter",
+        "trustedrouter" => "TrustedRouter",
         "google" | "gemini" => "Google Gemini",
         "google-gemini-cli" => "Gemini",
         "groq" => "Groq",
@@ -503,6 +513,13 @@ mod tests {
         assert_eq!(add_key_label(openrouter, true), "Add API key");
         assert!(api_key_option(HarnessId::Hermes, "openai").is_none());
         assert!(api_key_option(HarnessId::Hermes, "openai-api").is_some());
+        let trustedrouter = api_key_option(HarnessId::Opencode, "trustedrouter").unwrap();
+        assert_eq!(
+            add_key_label(trustedrouter, false),
+            "Add TrustedRouter API key"
+        );
+        assert!(api_key_option(HarnessId::Pi, "trustedrouter").is_none());
+        assert!(api_key_option(HarnessId::Hermes, "trustedrouter").is_none());
     }
 
     #[test]
@@ -512,6 +529,10 @@ mod tests {
             "ChatGPT"
         );
         assert_eq!(account_group_label(HarnessId::Opencode, "openai"), "OpenAI");
+        assert_eq!(
+            account_group_label(HarnessId::Opencode, "trustedrouter"),
+            "TrustedRouter"
+        );
         assert_eq!(account_group_label(HarnessId::Pi, "anthropic"), "Anthropic");
         assert_eq!(
             account_group_label(HarnessId::Hermes, "github-copilot"),
