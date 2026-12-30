@@ -439,6 +439,42 @@ impl RunJournal {
         self.tool_exchange_impl(chat_id, tool_id, Some(execution_key))
     }
 
+    /// Resolve each (tool id, execution key) at its newest call, in one pass.
+    pub(crate) fn any_latest_tool_call(
+        &self,
+        chat_id: &str,
+        mut pending: std::collections::HashSet<(String, String)>,
+        matches: impl Fn(&ToolCall) -> bool,
+    ) -> Result<bool, JournalError> {
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let path = self.path_for(chat_id)?;
+        self.flush(chat_id);
+        let mut events = RevEvents::open(&path)?;
+        while let Some(record) = events.next_record() {
+            let record = record?;
+            let Some(key) = record.execution_key else {
+                continue;
+            };
+            let mut event = record.event;
+            while let AgentEvent::Subagent { event: inner, .. } = event {
+                event = *inner;
+            }
+            if let AgentEvent::ToolCall { id, call } = event
+                && pending.remove(&(id, key))
+            {
+                if matches(&call) {
+                    return Ok(true);
+                }
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn tool_exchange_impl(
         &self,
         chat_id: &str,
@@ -688,6 +724,11 @@ fn scan_tail(path: &Path) -> Result<(u64, bool), JournalError> {
 
 const TAIL_CHUNK: usize = 64 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REVERSE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct RevLines {
     file: File,
     pos: u64,
@@ -697,6 +738,8 @@ struct RevLines {
 
 impl RevLines {
     fn open(path: &Path) -> std::io::Result<Option<Self>> {
+        #[cfg(test)]
+        REVERSE_OPENS.set(REVERSE_OPENS.get() + 1);
         let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -765,12 +808,8 @@ impl RevEvents {
             lines,
         }
     }
-}
 
-impl Iterator for RevEvents {
-    type Item = Result<(u64, AgentEvent), JournalError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    fn next_record(&mut self) -> Option<Result<JournalLine, JournalError>> {
         loop {
             let raw = match self.lines.as_mut()?.next_line() {
                 Ok(Some(raw)) => raw,
@@ -787,10 +826,19 @@ impl Iterator for RevEvents {
                 tracing::warn!(path = %self.path.display(), "journal: skipping non-UTF-8 line");
                 continue;
             };
-            if let Some(parsed) = parse_line(&self.path, line) {
+            if let Some(parsed) = parse_journal_line(&self.path, line) {
                 return Some(Ok(parsed));
             }
         }
+    }
+}
+
+impl Iterator for RevEvents {
+    type Item = Result<(u64, AgentEvent), JournalError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_record()
+            .map(|record| record.map(|line| (line.seq, line.event)))
     }
 }
 
