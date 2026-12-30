@@ -96,6 +96,9 @@ static BEFORE_EXISTING_WRITE_COMMIT: Mutex<Option<Box<dyn FnOnce() -> bool + Sen
 #[cfg(test)]
 static CREATE_NEW_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(all(test, target_os = "macos"))]
+static SECURITY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone)]
 enum IdentityLookup {
     Known(String, SlotProfile, Option<String>),
@@ -4569,6 +4572,7 @@ impl AgentAccounts {
                             )));
                         }
                         keychain::WriteExistingResult::Failed(err) => {
+                            tracing::warn!(reason = %err, "macOS Keychain could not update the Claude Code login");
                             return Err(StoreWriteError::Failed(EngineError::Other(format!(
                                 "macOS Keychain wouldn't update the Claude Code login, so it can't \
                                  be switched here. Run `claude` in a terminal and sign in with \
@@ -5268,51 +5272,29 @@ async fn run_stdin_helper(
     args: &[&str],
     stdin_bytes: &[u8],
     timeout: Duration,
-) -> (Option<i32>, String, bool) {
-    let mut child = match tokio::process::Command::new(bin)
+) -> (Option<i32>, bool) {
+    // security can echo the credentials on failure. Only collect its exit status.
+    let Ok(mut child) = tokio::process::Command::new(bin)
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
-    {
-        Ok(child) => child,
-        Err(err) => return (None, err.to_string(), false),
+    else {
+        return (None, false);
     };
-    let stdin = child.stdin.take();
-    let stderr = child.stderr.take();
-    let payload = stdin_bytes.to_vec();
-    let write_in = async move {
-        if let Some(mut pipe) = stdin {
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut pipe, &payload).await;
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut pipe).await;
+    let run = async {
+        if let Some(mut pipe) = child.stdin.take() {
+            tokio::io::AsyncWriteExt::write_all(&mut pipe, stdin_bytes).await?;
         }
+        child.wait().await
     };
-    let read_err = async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
-        }
-        buf
-    };
-    let outcome = {
-        let run = async { tokio::join!(write_in, child.wait(), read_err) };
-        tokio::time::timeout(timeout, run).await.ok()
-    };
-    match outcome {
-        Some(((), Ok(status), err)) => (
-            status.code(),
-            String::from_utf8_lossy(&err).to_string(),
-            false,
-        ),
-        Some(((), Err(err), _)) => {
+    match tokio::time::timeout(timeout, run).await {
+        Ok(Ok(status)) => (status.code(), false),
+        outcome => {
             let _ = child.kill().await;
-            (None, err.to_string(), false)
-        }
-        None => {
-            let _ = child.kill().await;
-            (None, "Keychain update helper timed out".into(), true)
+            (None, outcome.is_err())
         }
     }
 }
@@ -5703,11 +5685,16 @@ mod keychain {
     // Reserve the NUL terminator and count the final newline in the command.
     const MAX_UPDATE_LINE: usize = 4095;
 
+    pub(super) enum UpdateCommand {
+        Stdin(String),
+        DirectHex(String),
+    }
+
     pub(super) fn update_command(
         service: &str,
         target: &KeychainItemTarget,
         json: &str,
-    ) -> Result<String, &'static str> {
+    ) -> Result<UpdateCommand, &'static str> {
         let quoted = |value: &str| {
             if value.is_empty() || value.contains(['"', '\\', '\n', '\r', '\0']) {
                 return Err("unsupported Keychain account, service or path");
@@ -5715,19 +5702,28 @@ mod keychain {
             Ok(format!("\"{value}\""))
         };
         let prefix = format!(
-            "add-generic-password -U -a {} -s {} -X ",
+            "add-generic-password -U -a {} -s {}",
             quoted(&target.account)?,
             quoted(service)?,
         );
         let suffix = format!(" {}\n", quoted(&target.keychain)?);
-        let size = (prefix.len() + suffix.len()).saturating_add(json.len().saturating_mul(2));
-        if size > MAX_UPDATE_LINE {
-            return Err("Claude Code login is too large for a safe Keychain update");
+        let room = MAX_UPDATE_LINE
+            .checked_sub(prefix.len() + " -X ".len() + suffix.len())
+            .ok_or("Keychain account, service or path too long")?;
+        if json.len() <= room / 2 {
+            let hex = crate::repos::hex(json.as_bytes());
+            return Ok(UpdateCommand::Stdin(format!("{prefix} -X {hex}{suffix}")));
         }
-        let mut command = prefix;
-        command.push_str(&crate::repos::hex(json.as_bytes()));
-        command.push_str(&suffix);
-        Ok(command)
+        // Keep medium-sized logins off argv too. Inside single quotes security
+        // still consumes backslash escapes. Count bytes after escaping.
+        if json.len() + 2 <= room && !json.contains(['\n', '\r', '\0']) {
+            let escaped = json.replace('\\', "\\\\").replace('\'', "\\'");
+            let line = format!("{prefix} -w '{escaped}'{suffix}");
+            if line.len() <= MAX_UPDATE_LINE {
+                return Ok(UpdateCommand::Stdin(line));
+            }
+        }
+        Ok(UpdateCommand::DirectHex(crate::repos::hex(json.as_bytes())))
     }
 
     pub(super) async fn write_credentials(
@@ -5750,13 +5746,30 @@ mod keychain {
         if let Some(hook) = UPDATE_EXISTING_OVERRIDE.lock().unwrap().clone() {
             return hook(service, target, json);
         }
-        let command = match update_command(service, target, json) {
-            Ok(command) => command,
+        // Keep /usr/bin/security as the writer so Claude Code can still read
+        // the item under the apple-tool: partition without repeated prompts.
+        let (code, timed_out) = match update_command(service, target, json) {
+            Ok(UpdateCommand::Stdin(line)) => {
+                run_stdin_helper(&security_bin(), &["-i"], line.as_bytes(), EXEC_TIMEOUT).await
+            }
+            // Match Claude Code's fallback only when a single line cannot fit.
+            // Hex is reversible and process monitors can see these arguments.
+            Ok(UpdateCommand::DirectHex(hex)) => {
+                let args = [
+                    "add-generic-password",
+                    "-U",
+                    "-a",
+                    &target.account,
+                    "-s",
+                    service,
+                    "-X",
+                    &hex,
+                    &target.keychain,
+                ];
+                run_stdin_helper(&security_bin(), &args, &[], EXEC_TIMEOUT).await
+            }
             Err(reason) => return WriteExistingResult::Failed(reason.into()),
         };
-        // security can repeat input on stderr. Never include it in a user-facing error.
-        let (code, _, timed_out) =
-            run_stdin_helper(&security_bin(), &["-i"], command.as_bytes(), EXEC_TIMEOUT).await;
         if timed_out {
             let expected = serde_json::from_str::<serde_json::Value>(json)
                 .ok()
@@ -5778,7 +5791,8 @@ mod keychain {
         match code {
             Some(0) => WriteExistingResult::Updated,
             Some(ITEM_NOT_FOUND) => WriteExistingResult::Missing,
-            _ => WriteExistingResult::Failed("Keychain update helper failed".into()),
+            Some(code) => WriteExistingResult::Failed(format!("security exited with code {code}")),
+            None => WriteExistingResult::Failed("Keychain update helper failed".into()),
         }
     }
 
@@ -8953,9 +8967,6 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    static SECURITY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn claude_login_falls_back_to_the_file_when_the_keychain_refuses() {
         use std::os::unix::fs::PermissionsExt;
@@ -9197,27 +9208,47 @@ mod tests {
             account: "user".into(),
             keychain: "/tmp/login.keychain-db".into(),
         };
-        assert_eq!(
-            keychain::update_command("Claude Code-credentials", &target, "{}").as_deref(),
-            Ok("add-generic-password -U -a \"user\" -s \"Claude Code-credentials\" -X 7b7d \"/tmp/login.keychain-db\"\n"),
-        );
+        assert!(keychain::update_command("bad\0service", &target, &"x".repeat(6000)).is_err());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn claude_keychain_update_fits_one_security_input_line() {
+    fn claude_keychain_prefers_stdin_without_splitting_a_security_command() {
+        use keychain::UpdateCommand::{DirectHex, Stdin};
+
         let target = KeychainItemTarget {
             account: "test user".into(),
             keychain: "/tmp/🔑.keychain-db".into(),
         };
-        let command = |json: &str| keychain::update_command("Claude Code-credentials", &target, json);
-        let overhead = command("").unwrap().len();
-        let max = (4095 - overhead) / 2;
-        let allowed = command(&"x".repeat(max)).unwrap();
-        assert!(allowed.len() <= 4095 && allowed.ends_with('\n'));
-        assert!(command(&"x".repeat(max + 1)).is_err());
-        assert!(command(&"é".repeat(max)).is_err());
-        assert!(keychain::update_command("bad\0service", &target, "{}").is_err());
+        let command = |json: &str| {
+            keychain::update_command("Claude Code-credentials", &target, json).unwrap()
+        };
+        let prefix = "add-generic-password -U -a \"test user\" -s \"Claude Code-credentials\"";
+        let suffix = " \"/tmp/🔑.keychain-db\"\n";
+        let room = 4095 - prefix.len() - suffix.len();
+        let hex_max = (room - " -X ".len()) / 2;
+        let raw_max = room - " -w ''".len();
+        assert!(
+            matches!(command(&"x".repeat(hex_max)), Stdin(s) if s.contains(" -X ") && s.len() <= 4095)
+        );
+        let fits = "x".repeat(raw_max);
+        assert!(matches!(command(&fits), Stdin(s) if s == format!("{prefix} -w '{fits}'{suffix}")));
+        for over in [
+            format!("{fits}x"),
+            format!("{}'", &fits[1..]),
+            "é".repeat(hex_max),
+        ] {
+            assert!(
+                matches!(command(&over), DirectHex(hex) if hex == crate::repos::hex(over.as_bytes()))
+            );
+        }
+
+        let pad = "x".repeat(hex_max);
+        let json = format!(r#"{{"key":"{pad}'\\test\n"}}"#);
+        let escaped = format!(r#"{{"key":"{pad}\'\\\\test\\n"}}"#);
+        assert!(
+            matches!(command(&json), Stdin(s) if s == format!("{prefix} -w '{escaped}'{suffix}"))
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -11366,6 +11397,78 @@ mod login_tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_keychain_switch_keeps_large_live_mcp_logins() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = SECURITY_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let security = root.join("security");
+        let live = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "old" },
+            "mcpOAuth": { "server": { "refreshToken": "m".repeat(5700) } },
+            "pluginSecrets": { "plugin": "keep" },
+        });
+        write(&root.join("live"), &live.to_string());
+        write(
+            &security,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+    find-generic-password)
+        if [ "$2" = -a ] && [ "$3" != "legacy user" ]; then exit 44; fi
+        if [ "$6" = -w ]; then cat live; exit 0; fi
+        printf 'keychain: "/tmp/custom login.keychain-db"\n    "acct"<blob>="legacy user"\n' ;;
+    add-generic-password)
+        if [ ! -f attempted ]; then
+            : > attempted
+            echo "denied $*" >&2
+            exit 1
+        fi
+        printf '%s\n' "$@" >> args ;;
+    *) exit 1 ;;
+esac
+"#,
+        );
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cfg = config(root);
+        let service = "Claude Code-credentials-test";
+        cfg.claude_keychain_service = Some(service.into());
+        let accounts = AgentAccounts::new(cfg.clone());
+        let mut slot = claude_slot("next", "next@example.com", "next-refresh", 999999);
+        slot.credentials["mcpOAuth"] = serde_json::json!({ "stale": true });
+        let original = serde_json::json!({ "oauthAccount": { "accountUuid": "original" } });
+        write(&cfg.claude_config_file, &original.to_string());
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
+        let rejected = accounts.activate_claude(&slot).await;
+        let after_rejection = read_json(&cfg.claude_config_file);
+        let result = accounts.activate_claude(&slot).await;
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
+
+        let mut expected = live;
+        expected["claudeAiOauth"] = slot.credentials["claudeAiOauth"].clone();
+        let hex = crate::repos::hex(expected.to_string().as_bytes());
+        let error = rejected.unwrap_err().to_string();
+        assert!(error.contains("security exited with code 1"));
+        assert!(!error.contains("denied") && !error.contains(&hex[..32]));
+        assert_eq!(after_rejection, Some(original));
+
+        result.expect("switch with a large existing Keychain item");
+        assert_eq!(
+            std::fs::read_to_string(root.join("args")).unwrap(),
+            format!(
+                "add-generic-password\n-U\n-a\nlegacy user\n-s\n{service}\n-X\n{hex}\n/tmp/custom login.keychain-db\n"
+            )
+        );
+        assert!(!cfg.claude_creds_file().exists());
+        assert_eq!(
+            read_json(&cfg.claude_config_file).unwrap()["oauthAccount"]["accountUuid"],
+            "next"
+        );
+    }
+
     #[test]
     fn an_older_claude_rotation_is_recognised() {
         let pair = |refresh: &str, expires: serde_json::Value| serde_json::json!({ "claudeAiOauth": { "refreshToken": refresh, "expiresAt": expires } });
@@ -13224,7 +13327,7 @@ mod snapshot_watch_tests {
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let secret_payload = br#"{"secret":"top-secret-token"}"#;
-        let (code, _, timed_out) =
+        let (code, timed_out) =
             run_stdin_helper(&helper, &["ok"], secret_payload, Duration::from_secs(2)).await;
         assert_eq!(code, Some(0));
         assert!(!timed_out);
@@ -13235,13 +13338,18 @@ mod snapshot_watch_tests {
                 .contains("top-secret-token")
         );
 
-        let (code, _, timed_out) =
-            run_stdin_helper(&helper, &["missing"], secret_payload, Duration::from_secs(2)).await;
+        let (code, timed_out) = run_stdin_helper(
+            &helper,
+            &["missing"],
+            secret_payload,
+            Duration::from_secs(2),
+        )
+        .await;
         assert_eq!(code, Some(44));
         assert!(!timed_out);
 
         let started = Instant::now();
-        let (code, _, timed_out) = run_stdin_helper(
+        let (code, timed_out) = run_stdin_helper(
             &helper,
             &["hang"],
             secret_payload,
