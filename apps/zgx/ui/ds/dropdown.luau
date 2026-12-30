@@ -161,7 +161,7 @@ local function tile(item: Item): Node
 		items = "center",
 		justify = "center",
 		ui.text {
-			string.upper(string.sub(label, 1, 1)),
+			control.initial(label),
 			font = "$font.mono",
 			text_size = "$font.size.xs",
 			weight = "$font.weight.semibold",

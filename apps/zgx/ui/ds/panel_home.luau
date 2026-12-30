@@ -666,7 +666,7 @@ function M.Lanes(props: LanesProps): Node
 					lead = function(badge: () -> any): Node
 						if g.kind == "project" then
 							return SessionRow.tile(ui.text {
-								string.upper(string.sub(g.name, 1, 1)),
+								control.initial(g.name),
 								text_size = "$font.size.xs",
 								weight = "$font.weight.semibold",
 							}, badge, g.hue or "gray", g.src, g.emoji, g.project)

@@ -44,6 +44,7 @@ mod settings;
 #[cfg(target_os = "macos")]
 mod system_sound;
 mod terminal;
+mod text;
 mod tool_details;
 mod themes;
 mod transparency;
@@ -667,6 +668,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         )
     });
     transparency::install(cx, &host);
+    text::install(&host);
     math::install(&host);
     mermaid::install(&host);
     haptics::install(&host);

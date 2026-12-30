@@ -6,6 +6,7 @@ local FadeText = require("@self/fade_text")
 local island = require("@self/island")
 local TitleBar = require("@self/title_bar")
 local Tile = require("@self/tile")
+local control = require("@self/control")
 local Surface = require("@self/surface")
 local Avatar = require("@self/avatar")
 local Switch = require("@self/switch")
@@ -1718,7 +1719,7 @@ return ui.component(function(props: Props): Node
 									return hue() or "gray"
 								end,
 								ui.text {
-									string.upper(string.sub(p.name, 1, 1)),
+									control.initial(p.name),
 									text_size = "$font.size.xs",
 									weight = "$font.weight.semibold",
 								},
@@ -3998,7 +3999,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 								QUIET,
 								ui.text {
 									function(): string
-										return string.upper(string.sub(name(), 1, 1))
+										return control.initial(name())
 									end,
 									text_size = "$font.size.xs",
 									weight = "$font.weight.semibold",

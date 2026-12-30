@@ -110,6 +110,16 @@ function M.text(v: unknown): string?
 	return if now == nil then nil else tostring(now)
 end
 
+function M.initial(text: string): string
+	if ui and ui.call_sync then
+		local ok, initial = pcall(ui.call_sync, "text.initial", text)
+		if ok and type(initial) == "string" then
+			return initial
+		end
+	end
+	return string.upper(string.match(text, "^" .. utf8.charpattern) or "")
+end
+
 function M.read(v: Props_error): string?
 	return M.text(v)
 end

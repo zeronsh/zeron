@@ -22,7 +22,7 @@ local function mark(name: string): Node
 		justify = "center",
 		rounded = ui.raw(MARK * 0.25, "a mark tile's radius scales with it"),
 		bg = "$zeron.secondary.bg",
-		ui.text { string.upper(string.sub(name, 1, 1)), text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.secondary" },
+		ui.text { control.initial(name), text_size = "$font.size.md", weight = "$font.weight.medium", color = "$text.secondary" },
 	}
 end
 

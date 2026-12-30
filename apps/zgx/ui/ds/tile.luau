@@ -91,9 +91,7 @@ local function tile(props: Props): Node
 	local function hued(): Node
 		local hue = props.hue
 		local function initial(): string
-			local name = control.text(props.label) or ""
-			local first = string.match(name, "^" .. utf8.charpattern) or ""
-			return string.upper(first)
+			return control.initial(control.text(props.label) or "")
 		end
 		return ui.div {
 			w = size,

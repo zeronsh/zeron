@@ -28,6 +28,7 @@ ureq = { version = "2", features = ["json"] }
 png = "0.18"
 fontdb = "0.23"
 ttf-parser = "0.25"
+unicode-segmentation = "1"
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
 usvg = { version = "0.46", default-features = false, features = ["text", "system-fonts"] }
 resvg = { version = "0.46", default-features = false, features = ["text"] }
