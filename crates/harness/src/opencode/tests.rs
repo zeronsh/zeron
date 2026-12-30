@@ -1994,6 +1994,13 @@ fn permission_questions_name_what_is_asked() {
     );
     assert_eq!(
         question(
+            json!({"action": "shell", "resources": ["touch hello.txt"]}),
+            None
+        ),
+        "OpenCode wants to run `touch hello.txt`. Allow it?"
+    );
+    assert_eq!(
+        question(
             json!({"permission": "external_directory", "patterns": ["/etc/*"],
                    "metadata": {"filepath": "/etc/hosts", "parentDir": "/etc"}}),
             Some("/work"),
@@ -2154,43 +2161,127 @@ fn access_config_asks_through_opencode_permission_rules() {
         v1(Some(r#"{"permission": "deny"}"#), AccessMode::Supervised)["permission"]["*"],
         "deny"
     );
-    let v2: Value = serde_json::from_str(
-        &access_config(
-            Some(r#"{"permissions": [{"action": "read", "resource": "*", "effect": "allow"}]}"#),
-            AccessMode::Supervised,
-            Protocol::V2,
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let v2 = |inherited: Option<&str>, access| -> Value {
+        serde_json::from_str(&access_config(inherited, access, Protocol::V2).unwrap()).unwrap()
+    };
     let rule = |action: &str, resource: &str, effect: &str| -> Value {
         json!({"action": action, "resource": resource, "effect": effect})
     };
-    assert_eq!(
-        v2["permissions"],
-        json!([
+    let expected_v2 = |supervised: bool, trailing: Vec<Value>| -> Value {
+        let mut rules = vec![
+            rule("*", "*", "ask"),
             rule("read", "*", "allow"),
-            rule("bash", "*", "ask"),
-            rule("webfetch", "*", "ask"),
-            rule("websearch", "*", "ask"),
-            rule("edit", "*", "ask"),
+            rule("glob", "*", "allow"),
+            rule("grep", "*", "allow"),
+            rule("todowrite", "*", "allow"),
+            rule("question", "*", "allow"),
+            rule("skill", "*", "allow"),
+            rule("subagent", "*", "allow"),
+            rule("read", "*.env", "ask"),
+            rule("read", "*.env.*", "ask"),
+            rule("read", "*.env.example", "allow"),
+        ];
+        if !supervised {
+            rules.push(rule("edit", "*", "allow"));
+        }
+        rules.push(rule("shell", "*", "ask"));
+        rules.push(rule("webfetch", "*", "ask"));
+        rules.push(rule("websearch", "*", "ask"));
+        if supervised {
+            rules.push(rule("edit", "*", "ask"));
+        }
+        rules.extend(trailing);
+        Value::Array(rules)
+    };
+    let expected_v2_plan = |effect: &str| -> Value {
+        json!([
+            rule("edit", "*", "deny"),
+            rule("edit", PLAN_FILES, effect),
+            rule("edit", V2_PLAN_FILES, effect),
         ])
+    };
+    let v2_empty_supervised = v2(None, AccessMode::Supervised);
+    assert_eq!(
+        v2_empty_supervised["permissions"],
+        expected_v2(true, vec![])
     );
     assert_eq!(
-        v2["agents"]["plan"]["permissions"],
-        json!([rule("edit", "*", "deny"), rule("edit", PLAN_FILES, "ask")])
+        v2_empty_supervised["agents"]["plan"]["permissions"],
+        expected_v2_plan("ask")
+    );
+    let v2_empty_edits = v2(None, AccessMode::AutoAcceptEdits);
+    assert_eq!(v2_empty_edits["permissions"], expected_v2(false, vec![]));
+    assert_eq!(
+        v2_empty_edits["agents"]["plan"]["permissions"],
+        expected_v2_plan("allow")
+    );
+    let v2_inherited = v2(
+        Some(
+            r#"{"model": "keep", "permissions": [
+                {"action": "*", "resource": "*", "effect": "allow"},
+                {"action": "read", "resource": "*", "effect": "allow"},
+                {"action": "shell", "resource": "rm *", "effect": "deny"},
+                {"action": "read", "resource": "secrets/*", "effect": "deny"}
+            ]}"#,
+        ),
+        AccessMode::Supervised,
+    );
+    assert_eq!(v2_inherited["model"], "keep");
+    assert_eq!(
+        v2_inherited["permissions"],
+        expected_v2(
+            true,
+            vec![
+                rule("shell", "rm *", "deny"),
+                rule("read", "secrets/*", "deny"),
+            ]
+        )
+    );
+    assert_eq!(
+        v2_inherited["agents"]["plan"]["permissions"],
+        expected_v2_plan("ask")
+    );
+    let v2_mixed_object = v2(
+        Some(
+            r#"{"tools": {"read": false, "glob": true},
+                "permission": {"bash": "deny", "task": "allow", "read": {"secrets/*": "deny"}},
+                "permissions": [{"action": "edit", "resource": "*.lock", "effect": "deny"}]}"#,
+        ),
+        AccessMode::AutoAcceptEdits,
+    );
+    assert_eq!(
+        v2_mixed_object["permissions"],
+        expected_v2(
+            false,
+            vec![
+                rule("read", "*", "deny"),
+                rule("shell", "*", "deny"),
+                rule("read", "secrets/*", "deny"),
+                rule("edit", "*.lock", "deny"),
+            ]
+        )
+    );
+    let v2_mixed_string_deny = v2(
+        Some(
+            r#"{"permission": "deny", "permissions": [{"action": "read", "resource": "*", "effect": "allow"}]}"#,
+        ),
+        AccessMode::Supervised,
+    );
+    assert_eq!(
+        v2_mixed_string_deny["permissions"],
+        expected_v2(true, vec![rule("*", "*", "deny")])
+    );
+    let v2_mixed_string_allow = v2(Some(r#"{"permission": "allow"}"#), AccessMode::Supervised);
+    assert_eq!(
+        v2_mixed_string_allow["permissions"],
+        expected_v2(true, vec![])
     );
     for invalid in [r#"{"permission": 1}"#, r#"{"agent": []}"#] {
         assert!(access_config(Some(invalid), AccessMode::Supervised, Protocol::V1).is_err());
     }
-    assert!(
-        access_config(
-            Some(r#"{"permissions": {}}"#),
-            AccessMode::Supervised,
-            Protocol::V2
-        )
-        .is_err()
-    );
+    for invalid in [r#"{"permissions": {}}"#, r#"{"agents": []}"#] {
+        assert!(access_config(Some(invalid), AccessMode::Supervised, Protocol::V2).is_err());
+    }
 }
 
 #[tokio::test]

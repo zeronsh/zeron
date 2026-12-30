@@ -4063,7 +4063,7 @@ fn permission_question(props: &Value, dir: Option<&str>) -> UserInputQuestion {
             .and_then(Value::as_str)
     };
     match permission {
-        "bash" => crate::approval::command(
+        "bash" | "shell" => crate::approval::command(
             AGENT,
             &metadata("command").map_or_else(|| patterns.join(" && "), str::to_owned),
         ),
@@ -5081,7 +5081,71 @@ const UNASKED_PERMISSIONS: [&str; 10] = [
     "read", "glob", "grep", "list", "lsp", "todoread", "todowrite", "question", "task", "skill",
 ];
 
+const V2_ASKED_PERMISSIONS: [&str; 3] = ["shell", "webfetch", "websearch"];
+
+const V2_UNASKED_PERMISSIONS: [&str; 7] = [
+    "read",
+    "glob",
+    "grep",
+    "todowrite",
+    "question",
+    "skill",
+    "subagent",
+];
+
 const PLAN_FILES: &str = "*opencode/plans/*.md";
+const V2_PLAN_FILES: &str = "~/.opencode/plan/*";
+
+fn v2_permission_rule(action: &str, resource: &str, effect: &str) -> Value {
+    json!({"action": action, "resource": resource, "effect": effect})
+}
+
+fn legacy_v2_action(action: &str) -> &str {
+    match action {
+        "bash" => "shell",
+        "task" => "subagent",
+        "write" | "patch" | "apply_patch" => "edit",
+        "experimental_image_generate" => "generate_image",
+        "experimental_video_generate" => "generate_video",
+        other => other,
+    }
+}
+
+fn legacy_v2_deny_rules(tools: Option<&Value>, permission: Option<&Value>) -> Vec<Value> {
+    let mut denies = Vec::new();
+    if let Some(Value::Object(map)) = tools {
+        for (action, enabled) in map {
+            if enabled.as_bool() == Some(false) {
+                denies.push(v2_permission_rule(legacy_v2_action(action), "*", "deny"));
+            }
+        }
+    }
+    match permission {
+        Some(Value::String(effect)) if effect == "deny" => {
+            denies.push(v2_permission_rule("*", "*", "deny"));
+        }
+        Some(Value::Object(map)) => {
+            for (action, raw) in map {
+                let action = legacy_v2_action(action);
+                match raw {
+                    Value::String(effect) if effect == "deny" => {
+                        denies.push(v2_permission_rule(action, "*", "deny"));
+                    }
+                    Value::Object(resources) => {
+                        for (resource, effect) in resources {
+                            if effect.as_str() == Some("deny") {
+                                denies.push(v2_permission_rule(action, resource, "deny"));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    denies
+}
 
 fn access_config(
     inherited: Option<&str>,
@@ -5090,13 +5154,13 @@ fn access_config(
 ) -> Result<String, HarnessError> {
     let mut config = inline_config(inherited)?;
     let supervised = access == AccessMode::Supervised;
-    let mut asked: Vec<&str> = ASKED_PERMISSIONS.to_vec();
-    if supervised {
-        asked.push("edit");
-    }
     let object = config.as_object_mut().expect("inline config is an object");
     match protocol {
         Protocol::V1 => {
+            let mut asked: Vec<&str> = ASKED_PERMISSIONS.to_vec();
+            if supervised {
+                asked.push("edit");
+            }
             let rules = permission_object(object, "permission", "OPENCODE_CONFIG_CONTENT")?;
             let inherited = std::mem::take(rules);
             let deny = json!("deny");
@@ -5142,30 +5206,63 @@ fn access_config(
             }
         }
         Protocol::V2 => {
-            let rule = |action: &str, resource: &str, effect: &str| -> Value {
-                json!({"action": action, "resource": resource, "effect": effect})
-            };
-            permission_list(object, "OPENCODE_CONFIG_CONTENT")?
-                .extend(asked.into_iter().map(|action| rule(action, "*", "ask")));
-            if supervised {
-                let plan = object
-                    .entry("agents")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .and_then(|agents| {
-                        agents
-                            .entry("plan")
-                            .or_insert_with(|| json!({}))
-                            .as_object_mut()
-                    })
-                    .ok_or_else(|| {
-                        HarnessError::Protocol(
-                            "OPENCODE_CONFIG_CONTENT.agents.plan must be an object".into(),
-                        )
-                    })?;
-                permission_list(plan, "OPENCODE_CONFIG_CONTENT.agents.plan")?
-                    .extend([rule("edit", "*", "deny"), rule("edit", PLAN_FILES, "ask")]);
+            let mut denies = legacy_v2_deny_rules(object.get("tools"), object.get("permission"));
+            let list = permission_list(object, "OPENCODE_CONFIG_CONTENT")?;
+            let inherited = std::mem::take(list);
+            denies.extend(
+                inherited
+                    .into_iter()
+                    .filter(|entry| entry.get("effect").and_then(Value::as_str) == Some("deny")),
+            );
+            list.push(v2_permission_rule("*", "*", "ask"));
+            list.extend(
+                V2_UNASKED_PERMISSIONS
+                    .into_iter()
+                    .map(|action| v2_permission_rule(action, "*", "allow")),
+            );
+            // OpenCode 2's broad `read` allow overrides its built-in `.env` ask rules;
+            // re-emit them immediately after `read` allow.
+            list.extend([
+                v2_permission_rule("read", "*.env", "ask"),
+                v2_permission_rule("read", "*.env.*", "ask"),
+                v2_permission_rule("read", "*.env.example", "allow"),
+            ]);
+            if !supervised {
+                list.push(v2_permission_rule("edit", "*", "allow"));
             }
+            list.extend(
+                V2_ASKED_PERMISSIONS
+                    .into_iter()
+                    .map(|action| v2_permission_rule(action, "*", "ask")),
+            );
+            if supervised {
+                list.push(v2_permission_rule("edit", "*", "ask"));
+            }
+            list.extend(denies);
+            // OpenCode 2 appends top-level `permissions` onto every built-in agent, so in
+            // AutoAcceptEdits the top-level `edit` allow would override the `plan` agent's
+            // built-in `edit` deny unless re-applied here.
+            let plan = object
+                .entry("agents")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .and_then(|agents| {
+                    agents
+                        .entry("plan")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                })
+                .ok_or_else(|| {
+                    HarnessError::Protocol(
+                        "OPENCODE_CONFIG_CONTENT.agents.plan must be an object".into(),
+                    )
+                })?;
+            let plan_effect = if supervised { "ask" } else { "allow" };
+            permission_list(plan, "OPENCODE_CONFIG_CONTENT.agents.plan")?.extend([
+                v2_permission_rule("edit", "*", "deny"),
+                v2_permission_rule("edit", PLAN_FILES, plan_effect),
+                v2_permission_rule("edit", V2_PLAN_FILES, plan_effect),
+            ]);
         }
     }
     Ok(config.to_string())
