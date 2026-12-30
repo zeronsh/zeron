@@ -1,17 +1,7 @@
--- Settings → Themes and Settings → Appearance, mounted on their own with
--- themes made up here (no host in a test): the pages
--- tests/themes_in_place.test.luau drives. What src/themes.rs would publish
--- is set here (`themes.library`: a few of Zeron's built-in themes, a
--- template's own, and what you import), and what the pages ask of it is
--- stubbed to change this data as the host does (its Rust tests run the real
--- thing). Settings' route picks the page: Themes, or Appearance for any
--- other.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local palettes = require("@ds/palettes")
--- (No window chrome to restyle in a test host: the scheme is the theme's.)
 local actions = require("@app/screens/onboarding/actions");
 (actions :: any).apply_scheme = function(mode: string)
 	ui.theme.follow_system(false)
@@ -32,7 +22,6 @@ local function publish()
 	palettes.library():set({ state = "ready", list = table.clone(model.list), entries = table.clone(model.entries), chosen = table.clone(model.chosen) })
 end
 
--- Two templates: the default in use, and Ledger, which brings a dark theme.
 templates.now:set({
 	state = "ready",
 	active = "zeron",
@@ -42,7 +31,6 @@ templates.now:set({
 	},
 } :: any)
 
--- A promise settled at once, as a host's does later.
 local function settled(ok: boolean, value: any): any
 	return {
 		after = function(_self: any, done: (any) -> (), failed: ((any) -> ())?)
@@ -127,9 +115,6 @@ end }
 ui.command { id = "drop_harbor", title = "Drop Harbor Night on the page", run = function()
 	page.dropped({ { path = "/Downloads/Harbor Night.json", name = "Harbor Night.json", size = 1012, type = "application/json" } })
 end }
--- What an agent's theme tools do while the window runs: the files change,
--- the engine says so (WatchThemes), and the host publishes the list again.
--- Here: Harbor Night's window turned plum, and a theme made, "Ink".
 ui.command { id = "agent_edits", title = "Change the themes from outside", run = function()
 	for _, p in model.list do
 		if p.id == data.HARBOR.id then
@@ -148,12 +133,30 @@ end }
 ui.command { id = "appearance", title = "Open Appearance", run = function()
 	route.settings("appearance")
 end }
--- What the window wears now: the theme showing, its window colour, and the
--- palette each scheme wears with Ledger's own theme as the template's.
 ui.command { id = "read", title = "Read what's worn", run = function()
 	local slots = palettes.slots(data.LEDGER_FILE :: any)
 	worn:set(`{ui.theme.current:peek()} {ui.theme.get("zeron.window")}`)
 	slots_said:set(`{if slots.light then slots.light.id else "zeron"} {if slots.dark then slots.dark.id or "ledger" else "zeron"}`)
+end }
+
+local shape_said = ui.state("shape", "")
+for _, which in { "none", "good", "bad" } do
+	ui.command { id = `wear_shape_{which}`, title = `Wear the template's values: {which}`, run = function()
+		local own = if which == "good" then data.LEDGER_SHAPE elseif which == "bad" then data.BAD_SHAPE else nil
+		palettes.wear(palettes.slots(data.LEDGER_FILE :: any), palettes.template_tokens(own))
+		ui.theme.follow_system(false)
+		ui.theme.current:set(palettes.scheme.dark)
+	end }
+end
+ui.command { id = "choose_dracula", title = "Choose Dracula for dark", run = function()
+	model.chosen.dark = "dracula"
+	publish()
+end }
+ui.command { id = "read_shape", title = "Read the template's values", run = function()
+	local same = function(a: string, b: string): string
+		return tostring(ui.theme.get(a) == ui.theme.get(b))
+	end
+	shape_said:set(`{ui.theme.get("zeron.menu.blur")} {ui.theme.get("font.size.xl")} {ui.theme.get("zeron.window")} {same("zeron.dropdown.chip.ink", "text.tertiary")}{same("zeron.dropdown.chip.ink_hover", "text.secondary")}{same("zeron.dropdown.chip.detail", "text.disabled")}`)
 end }
 
 publish()

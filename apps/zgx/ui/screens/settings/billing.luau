@@ -1,12 +1,4 @@
--- Settings → Billing: the credits that run Cloud chats, the shipping app's
--- Settings → Billing (crates/ui settings/billing.rs) in this design. What's
--- left (this period's plan credits and extra credits that never expire), the
--- monthly plans, and packs of extra credits. Buying and changing a plan
--- happen on Stripe's own pages in the browser; while one is open the page
--- reads the balance again every few seconds until the change lands, then
--- says what changed.
---
--- Listed only while the account has Cloud (screens/settings/init.luau).
+-- Settings → Billing: the credits that run Cloud chats, the shipping app's Settings → Billing (crates/ui settings/billing.rs) in this design.
 
 local ds = require("@ds")
 local billing = require("@account/billing")
@@ -29,17 +21,12 @@ M.ROWS = {
 }
 M.TERMS = ui.t("settings.billing.terms")
 
--- How often an open Stripe page is checked on, and for how long.
 local POLL_EVERY = 3000
 local POLL_FOR = 10 * 60
-
--- (Indexed for the search by screens/settings/init.luau, while the
--- account has Cloud.)
 
 local group = cloud_page.group
 local credits_of = cloud_page.credits
 
--- "$20" whole dollars, "$12.50" otherwise.
 function M.price(cents: number): string
 	cents = math.floor(cents + 0.5)
 	if cents % 100 == 0 then
@@ -48,12 +35,10 @@ function M.price(cents: number): string
 	return string.format("$%d.%02d", cents // 100, cents % 100)
 end
 
--- "about 750 small-machine hours": a credit is a minute of a small machine.
 function M.hours(credits: number): string
 	return ui.t("settings.billing.hours", { n = group(math.floor(credits / 60 + 0.5)) }):get()
 end
 
--- "Nov 5", in this Mac's calendar.
 function M.date(at: number?): string
 	if not at then
 		return ""
@@ -61,7 +46,6 @@ function M.date(at: number?): string
 	return locale.month_day(at)
 end
 
--- What a Stripe page changed, in a sentence, or nil when nothing worth one.
 type Snapshot = { total: number, extra: number, plan: string?, cancel: boolean }
 
 function M.snapshot(s: billing.Status): Snapshot
@@ -90,7 +74,6 @@ function M.changed(before: Snapshot, now: Snapshot, s: billing.Status): string?
 	return nil
 end
 
--- What the plan's row says under its name.
 function M.plan_line(p: billing.Current): (string, string?)
 	if p.status == "past_due" then
 		return ui.t("settings.billing.plan_line.past_due"):get(), "warning"
@@ -120,9 +103,7 @@ end
 function M.view(): Node
 	local status = ui.state("settings_billing_status", nil :: billing.Status?)
 	local failed = ui.state("settings_billing_failed", nil :: string?)
-	-- Which button waits on the engine ("plan:<id>", "credits", "portal").
 	local busy = ui.state("settings_billing_busy", nil :: string?)
-	-- A Stripe page is open: what it may change, as it was, and since when.
 	local pending = ui.state("settings_billing_pending", nil :: any)
 	local packs = ui.state("settings_billing_packs", 1)
 
@@ -139,7 +120,6 @@ function M.view(): Node
 						toast.show { title = said, tone = "success" }
 					end
 					pending:set(nil)
-					-- (The composer's Cloud choice reads the credits from Cloud.)
 					cloud.load()
 				end
 			end
@@ -149,9 +129,6 @@ function M.view(): Node
 		end)
 	end
 	load()
-	-- While a Stripe page is open, the balance is read again until the
-	-- change lands, or for ten minutes. (The tick belongs to the effect's
-	-- run, so it stops with it.)
 	ui.effect(function()
 		local p = pending:get()
 		if not p then
@@ -194,8 +171,6 @@ function M.view(): Node
 		return s ~= nil and s.available and busy:get() == nil
 	end
 
-	-- The balance: one number and the time it buys, a bar split into plan
-	-- and extra credits, then a row for each kind.
 	local function credits(): Node
 		local function c(): billing.Credits
 			local s = status:get()
@@ -249,7 +224,6 @@ function M.view(): Node
 				},
 				quiet(figure_line),
 			},
-			-- Plan credits, then extra, on one track.
 			ui.show(function(): boolean
 				return share("monthly") + share("extra") > 0
 			end, ui.row {
@@ -315,8 +289,6 @@ function M.view(): Node
 		}
 	end
 
-	-- The plans side by side, the one you're on marked; on a plan, switching
-	-- and cancelling go through Stripe's portal.
 	local function plan_card(p: billing.Plan, i: number): Node
 		local function current(): boolean
 			local s = status:get()
@@ -471,7 +443,6 @@ function M.view(): Node
 		}
 	end
 
-	-- Packs of extra credits: how many, then Buy.
 	local function extra(): Node
 		local function pack(): any
 			local s = status:get()

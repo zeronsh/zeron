@@ -1,4 +1,3 @@
-//! Exercise the actual manual/setup runner with commands at the supported limit.
 #![cfg(unix)]
 
 use std::time::Duration;
@@ -75,9 +74,6 @@ async fn manual_and_setup_actions_preserve_long_multiline_commands() {
     }
 }
 
-/// Everything an action (any engine terminal) starts carries the terminal's
-/// origin, and the terminal's chat is remembered after it closes, so preview
-/// discovery still lists a server it left running.
 #[tokio::test]
 async fn actions_mark_what_they_start_with_their_terminal() {
     let root = tempfile::tempdir().unwrap();

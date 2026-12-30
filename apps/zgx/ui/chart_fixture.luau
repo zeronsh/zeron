@@ -1,8 +1,3 @@
--- Charts as a visual lays them in a reply (ds/chart, the axes as the host
--- gives them), a heading over each and the reply's words under it, for
--- ds/chart's tests and pictures. `only_<name>` shows one alone; `width_<n>`
--- narrows the column; `theme_dark` and `theme_light` wear either.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -24,7 +19,6 @@ end
 
 local MONTHS = { "Jan", "Feb", "Mar", "Apr", "May", "Jun" }
 local CHARTS: { { name: string, title: string, data: any } } = {
-	-- Wing's: one series across, as a reply comparing builds draws it.
 	{
 		name = "across",
 		title = "Engine CPU per reply (seconds)",
@@ -114,8 +108,6 @@ local CHARTS: { { name: string, title: string, data: any } } = {
 			xaxis = axis(12, 4),
 		},
 	},
-	-- Five long names in a narrow column: the legend wraps at rest, and the
-	-- pointer's values would wrap it once more.
 	{
 		name = "crowded",
 		title = "Five services",

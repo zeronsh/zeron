@@ -1,20 +1,3 @@
--- Someone's avatar, before they have a picture: a wavy gradient of their
--- own, from their id. Three of the palette's hues (neighbours on the wheel,
--- so they blend rather than clash) wash through each other in bands that
--- bend; the hues, the bands' angles, how tightly they wave and where are all
--- drawn from a hash of the id, so a person is always the same one and two
--- people almost never alike. Still: it costs no frames.
---
--- `Avatar { seed = user.id, size = 20, label = user.name }`. `cut`: a circle
--- taken out of it (another face over it, and the gap round that face), so
--- what is behind shows through the gap, glass or not: `{ x, r }` in points,
--- its centre `x` along the avatar's middle.
---
--- `src`: their own photo (a file's path, or a function of one; nil or ""
--- for none): shown in the circle once it loads, the waves standing in while
--- it does and if it can't. (A photo is a swap of its own: a new one
--- crossfades in.)
-
 local palette = require("@self/palette")
 
 export type Props = {
@@ -25,17 +8,12 @@ export type Props = {
 	src: (string | () -> string?)?,
 }
 
--- The hues it draws from, round the wheel (no gray), and the steps it takes
--- them at: a light, a middle and a deep, so the waves have depth.
 local WHEEL = {
 	"red", "orange", "amber", "yellow", "lime", "green", "emerald", "teal",
 	"cyan", "sky", "blue", "indigo", "violet", "purple", "fuchsia", "pink", "rose",
 }
 local STEPS = { "300", "500", "600" }
 
--- params[0..2]: its three colours (their alphas, the cut: its centre and
--- radius as fractions of the width, and whether there is one); [3]: the
--- bands' angle and tightness, and their phases (its seed, as numbers).
 local WAVES = ui.shader([[
 fn fill(input:FillInput)->vec4<f32> {
  let uv=input.p/max(input.size,vec2(1.))-.5;
@@ -54,20 +32,15 @@ fn fill(input:FillInput)->vec4<f32> {
 }
 ]])
 
--- FNV-1a over the id's bytes, then a little generator off it.
 local function hash(s: string): number
 	local h = 2166136261
 	for i = 1, #s do
 		h = bit32.bxor(h, string.byte(s, i))
-		-- × 16777619 (2^24 + 403), mod 2^32, exactly (a plain multiply would
-		-- pass 2^53 and round).
 		h = (bit32.lshift(h, 24) + h * 403) % 4294967296
 	end
 	return h
 end
 
--- One channel of a "#rrggbb", 0 to 1 (the palette's own colours: a bad
--- one is an error, as ever).
 local function channel(hex: string, at: number): number
 	local n = tonumber(string.sub(hex, at, at + 1), 16)
 	assert(n, "not a #rrggbb colour")
@@ -85,7 +58,6 @@ local function waves(props: Props): Node
 		state = (state * 1664525 + 1013904223) % 4294967296
 		return state / 4294967296
 	end
-	-- A base hue, and its neighbours either side.
 	local base = math.floor(next() * #WHEEL)
 	local function hue(offset: number): string
 		return WHEEL[(base + offset) % #WHEEL + 1]
@@ -95,7 +67,6 @@ local function waves(props: Props): Node
 		rgb((palette :: any)[hue(1)][STEPS[2]]),
 		rgb((palette :: any)[hue(-1)][STEPS[3]]),
 	}
-	-- (The cut rides in the colours' alphas, which the waves don't use.)
 	local cut = props.cut
 	colors[1][4] = if cut then cut.x / size else 0
 	colors[2][4] = if cut then cut.r / size else 0
@@ -139,8 +110,6 @@ return function(props: Props): Node
 				h_full = true,
 				fit = "cover",
 				aria_hidden = true,
-				-- (While a face from the web comes, or one that can't be
-				-- drawn: its waves.)
 				fallback = waves({ seed = props.seed, size = size }),
 			},
 		}

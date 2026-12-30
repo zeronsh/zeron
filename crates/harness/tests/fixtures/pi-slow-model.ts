@@ -1,6 +1,3 @@
-// Load in an isolated Pi agent directory for real_acp_lifecycle.rs.
-// Delay actual model requests AFTER completed tools, not their tool results
-// or the ACP response. This recreates #296 with a genuinely active prompt.
 export default function (pi) {
   let toolCompleted = false;
   pi.on('tool_execution_end', () => { toolCompleted = true; });

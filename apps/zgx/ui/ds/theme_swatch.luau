@@ -1,15 +1,3 @@
--- A theme's preview, drawn in its own colours (no picture needed): a
--- window's shape a row's tile high, one half for each scheme it has, side by
--- side (light, then dark), or one alone across the whole tile. Each half
--- wears that scheme's theme (a registered theme's name) and draws its
--- window, a raised bar, its text's two inks, and its accent and code's
--- colours as dots. The Templates page's rows (a template's colours) and the
--- Themes page's (a theme's) both lead with one.
---
---   ThemeSwatch { themes = function() return { "light-name", "dark-name" } end, class = "theme-swatch" }
---
--- (Each half is `<class>-half`, for a test to count.)
-
 local M = {}
 
 M.W = 48
@@ -33,7 +21,6 @@ local function half(props: Props, i: number): Node
 			theme = function(): string
 				return props.themes()[i] or "zeron-dark"
 			end,
-			-- (Inside the box's 1pt edge, the halves sharing it.)
 			w = function(): number
 				return (M.W - 2) / math.max(#props.themes(), 1)
 			end,

@@ -1,7 +1,3 @@
--- ⇧Tab from the composer up through the replies' tool rows: each focused
--- row comes into view clear of `scroll_padding.top` (the list's top 38 +
--- 32 = 70). On zgx 2e22d99d3 step 6 rests at y -255, above the view, no
--- script writing the offset meanwhile. Each frame of each step is logged.
 local function fy(app: any): number?
 	for line in app:tree("#transcript"):gmatch("[^\n]+") do
 		if line:find(" focused", 1, true) then

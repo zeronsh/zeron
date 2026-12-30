@@ -1,4 +1,3 @@
-//! Inline feedback is a separate, doubly paginated GitHub connection.
 use super::*;
 use serde_json::{Value, json};
 use zeron_proto::{ChangeRequestComment, ChangeRequestReviewThread};
@@ -35,7 +34,6 @@ impl GitHubCli {
         if value.get("errors").is_some() {
             return Err(ChangeRequestError::Decode);
         }
-        // Deleted actors and nullable locations use the protocol defaults.
         remove_nulls(&mut value);
         Ok(value)
     }
@@ -56,7 +54,6 @@ impl GitHubCli {
         let mut threads = Vec::new();
         let mut cursor = None;
         let mut seen = std::collections::HashSet::new();
-        // Bound aggregate memory; never present a partial result as complete.
         let mut budget = 8 * GITHUB_OUTPUT_LIMIT;
         loop {
             let value = self

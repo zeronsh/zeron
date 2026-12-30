@@ -1,8 +1,4 @@
--- A transcript's `turn_state` for a session (screens/chat/turn_state, the
--- rules): what its host is (its Cloud session, the device it's on) read here,
--- the rules over there.
---
---   T.Transcript { turn_state = TurnGlue.of(function() return store.session:get() end, store.messages), … }
+-- A transcript's `turn_state` for a session (screens/chat/turn_state, the rules): what its host is (its Cloud session, the device it's on) read here, the rules ov
 
 local cloud = require("@account/cloud")
 local sessions = require("@account/sessions")
@@ -10,10 +6,9 @@ local TurnState = require("@app/screens/chat/turn_state")
 
 local M = {}
 
--- Moved once a just-begun reply's grace is over, so it's judged again then;
--- nothing ticks otherwise.
 local TICK = ui.state("chat_turn_tick", 0)
 local due: { [number]: boolean } = {}
+local stepped: { [string]: TurnState.State } = {}
 
 local function judge_again_at(at: number)
 	local key = math.ceil(at)
@@ -27,7 +22,6 @@ local function judge_again_at(at: number)
 	end)
 end
 
--- Whether anything in the chat's transcript is a reply.
 local function answered(messages: any): boolean
 	for i = messages:len(), 1, -1 do
 		if messages:at(i).role == "assistant" then
@@ -37,7 +31,6 @@ local function answered(messages: any): boolean
 	return false
 end
 
--- (`messages`: the chat's transcript, to tell a new chat on Cloud.)
 function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) -> TurnState.State?
 	return function(m: any, sending: boolean): TurnState.State?
 		local s = session()
@@ -50,17 +43,11 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 		if started and now - started < TurnState.GRACE then
 			judge_again_at(started + TurnState.GRACE)
 		end
-		-- (A new chat on Cloud, before Cloud has made it: its machine to come.)
 		local on_cloud = cloud.on_device(s.device) or s.cloud == true
 		local machine: any = if on_cloud then cloud.session_for(s.id, s.device) else nil
-		-- On its way to a Cloud machine: what the machine says of itself is
-		-- read closely a while (a woken one may update before it answers).
 		if sending and on_cloud and m.id then
 			cloud.sending(m.id)
 		end
-		-- On Cloud, its machine not known yet, in a chat nothing has answered
-		-- (a new chat's, before the sessions are read again): its first send
-		-- starts one.
 		if sending and on_cloud and not machine and messages and not answered(messages) then
 			machine = { state = "provisioning", unknown = true }
 		end
@@ -77,7 +64,7 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 				end
 			end
 		end
-		return TurnState.of {
+		local turn: TurnState.Turn = {
 			streaming = true,
 			sending = sending,
 			live = s.running == true,
@@ -90,6 +77,16 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 			host_unreachable = unreachable,
 			host = host,
 		}
+		local said = TurnState.of(turn)
+		if type(m.id) == "string" then
+			if sending then
+				said = TurnState.keep_step(stepped[m.id], said, turn)
+				stepped[m.id] = if said and said.step then said else nil
+			else
+				stepped[m.id] = nil
+			end
+		end
+		return said
 	end
 end
 

@@ -1,7 +1,3 @@
--- Zeron's light theme on its solid window: muted text darkens to stay legible
--- there, glass keeps its own tones, and the dark theme is untouched. Driven
--- through Settings on the shell in ui/shell_fixture.luau.
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
 
@@ -19,10 +15,14 @@ local function appearance(scheme: string): any
 	return app
 end
 
-local function muted(app: any): (string?, string?)
+local function read(app: any): { [string]: any }
 	app:command("settings_stub.read_theme")
 	app:frames(2)
-	local t = app:state("settings_stub_window_theme") or {}
+	return app:state("settings_stub_window_theme") or {}
+end
+
+local function muted(app: any): (string?, string?)
+	local t = read(app)
 	return t.secondary, t.tertiary
 end
 
@@ -34,6 +34,9 @@ test("light: muted text is the solid window's when opaque, and glass's when fros
 	local secondary, tertiary = muted(app)
 	expect(secondary).to_be("$zeron.solid.secondary")
 	expect(tertiary).to_be("$zeron.solid.tertiary")
+	local t = read(app)
+	expect(t.page_bg).to_be(nil)
+	expect(t.page_edge).to_be(nil)
 	app:click(`{PAGE} >> role:switch "Frosted glass"`)
 	app:frames(10)
 	expect(muted(app)).to_be(nil)
@@ -44,4 +47,7 @@ test("dark: muted text keeps the theme's own when opaque", function()
 	app:click(`{PAGE} >> role:switch "Frosted glass"`)
 	app:frames(10)
 	expect(muted(app)).to_be(nil)
+	local t = read(app)
+	expect(t.page_bg).to_be(nil)
+	expect(t.page_edge).to_be(nil)
 end)

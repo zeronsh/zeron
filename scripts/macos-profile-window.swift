@@ -1,5 +1,3 @@
-// Foreground/window validation for the native resource replay. Fails closed
-// on a locked display so suspended rendering cannot look like a CPU win.
 import Cocoa
 import ApplicationServices
 
@@ -24,8 +22,6 @@ if CommandLine.arguments.dropFirst(2).first == "--submit" {
           AXIsProcessTrusted(), app.isActive else {
         fail("Composer submission requires a prompt file and the focused profiled app")
     }
-    // Target this process explicitly and retain the foreground guard for
-    // every event. Unicode key events leave the user's clipboard untouched.
     for character in prompt {
         guard app.isActive else { fail("App lost focus during composer submission") }
         let units = Array(String(character).utf16)

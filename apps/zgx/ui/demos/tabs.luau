@@ -1,5 +1,3 @@
--- Tabs, underline and pill.
-
 local Tabs = require("@ds/tabs")
 local kit = require("@demos/kit")
 

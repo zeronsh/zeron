@@ -1,16 +1,9 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Original low-density orb concepts: focus, gyroscope, and memory echoes.
-//!
-//! These modes deliberately reuse the engine's existing count/radius knobs and
-//! emit dots only, keeping them on the cheapest GPUI paint path.
-
 use crate::engine::{
     core::{Dot, Frame, frac, make_proj, radius_scale, with_unit_circle},
     profiles::{MAX_LANES, MAX_PARTICLES, MAX_SEGS, ModeOpts, count_usize},
 };
 use std::f32::consts::PI;
 
-/// Iris-like streams converge on a small, steady focal core.
 pub fn draw_focus_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let center = size / 2.0;
     let extent = size * 0.38 * o.spread.unwrap_or(1.0);
@@ -23,9 +16,6 @@ pub fn draw_focus_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let total = lanes.saturating_mul(segs).saturating_add(core_n);
     out.dots.reserve(total);
 
-    // Close and reopen a six-blade aperture without collapsing the samples
-    // into a star. Every blade keeps a continuous curved silhouette; only its
-    // inner edge moves, so the concept remains readable in a frozen frame.
     let openness = 0.5 + 0.5 * (t * 0.9).sin();
     let inner = 0.12 + 0.2 * openness;
     let rotation = t * 0.11;
@@ -56,7 +46,6 @@ pub fn draw_focus_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
         }
     });
 
-    // A tiny breathing nucleus makes the destination legible at inline size.
     let core_radius = size * (0.035 + 0.004 * (t * 1.5).sin());
     with_unit_circle(core_n, |circle| {
         for p in circle {
@@ -71,7 +60,6 @@ pub fn draw_focus_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     });
 }
 
-/// Three inference loops carry thoughts in alternating directions.
 pub fn draw_gyroscope_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let center = size / 2.0;
     let radius = size * 0.385 * o.spread.unwrap_or(1.0);
@@ -118,8 +106,6 @@ pub fn draw_gyroscope_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
                 );
             }
 
-            // A leading thought and a softer echo make direction and velocity
-            // legible without turning the complete track into visual noise.
             let travel =
                 t * (0.72 + ring as f32 * 0.08) * direction + ring as f32 * 2.0 * PI / rings as f32;
             for (trail, offset) in [0.0, -0.22 * direction].into_iter().enumerate() {
@@ -143,7 +129,6 @@ pub fn draw_gyroscope_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     });
 }
 
-/// Concentric echoes emerge from a stable core and dissolve at the boundary.
 pub fn draw_echo_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let center = size / 2.0;
     let extent = size * 0.4 * o.spread.unwrap_or(1.0);

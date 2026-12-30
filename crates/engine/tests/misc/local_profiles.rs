@@ -1,5 +1,3 @@
-//! Integrated regressions for local-first profile privacy and lifecycle boundaries.
-
 use std::path::Path;
 use std::sync::{Arc, Barrier, Mutex};
 

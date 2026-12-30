@@ -1,18 +1,7 @@
-//! What plugins add to Zeron beyond a node in place: tabs in a chat's panel
-//! (`panel.tabs`) and pages of their own in the sidebar (`pages.add`), each
-//! drawn by Zeron as an empty placeholder (`.plugin-tab.plugin-<id>`,
-//! `.plugin-page.plugin-<id>`) that the plugin fills by selector; and what an
-//! agent is told of where a plugin's nodes landed (`plugin_status`): the
-//! places they matched, and a picture of the window cut to them.
-//!
-//! The checks here are the host's: a plugin's actions carry what it asked,
-//! and nothing it sends is trusted further than these limits.
-
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
 
-/// A tab kind, page id or icon name: short, plain.
 fn name(value: &Json, max: usize) -> Option<String> {
     let s = value.as_str()?.trim();
     let ok = !s.is_empty()
@@ -21,18 +10,13 @@ fn name(value: &Json, max: usize) -> Option<String> {
     ok.then(|| s.to_string())
 }
 
-/// A title as a person reads it: one line, at most `max` characters.
 fn title(value: &Json, max: usize) -> Option<String> {
     let s: String = value.as_str()?.lines().next()?.trim().chars().take(max).collect();
     (!s.is_empty()).then_some(s)
 }
 
-/// What a tab or page may carry of its own (`data`): JSON, at most this.
 pub const DATA_BYTES: usize = 16 * 1024;
 
-/// `open_tab { session | page, kind, title, icon?, data? }` as the host
-/// takes it, or why not: in a session's panel, or a plugin's page's
-/// (`page = { plugin, id }`, which the bridge holds to the plugin's own).
 pub fn tab(asked: &Json) -> Result<Json, String> {
     let session = asked["session"].as_str().filter(|s| !s.is_empty());
     let page = match (name(&asked["page"]["plugin"], 40), name(&asked["page"]["id"], 40)) {
@@ -58,7 +42,6 @@ pub fn tab(asked: &Json) -> Result<Json, String> {
     Ok(out)
 }
 
-/// `add_page { id, title, icon? }` as the host takes it, or why not.
 pub fn page(asked: &Json) -> Result<Json, String> {
     let id = name(&asked["id"], 40).ok_or("add_page needs an `id`: letters, digits, - and _")?;
     let title = title(&asked["title"], 60).ok_or("add_page needs a `title`")?;
@@ -80,8 +63,6 @@ fn data(value: &Json) -> Result<Json, String> {
     Ok(value.clone())
 }
 
-/// A web link a plugin may open: `http:` or `https:`, with a host, no
-/// spaces or control characters, at most 2,000 characters.
 pub fn web_link(url: &str) -> bool {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
     url.len() <= 2000
@@ -89,8 +70,6 @@ pub fn web_link(url: &str) -> bool {
         && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// What building a plugin's nodes may cost: each build of a node at a place
-/// (a row's badge), and all of a plugin's builds in one frame.
 pub const BUDGET_PER_BUILD_MS: f64 = 1.0;
 pub const BUDGET_PER_FRAME_MS: f64 = 8.0;
 
@@ -98,9 +77,6 @@ fn ms(v: f64) -> String {
     if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") }
 }
 
-/// What a plugin's costs (its SDK's report: `{ places = { { at, builds,
-/// mean_ms, max_ms } }, frame_ms }`) say past the budget, in words: "Slow:
-/// 4.2 ms per row", or nothing within it.
 pub fn cost_words(cost: &Json) -> Option<String> {
     let worst = cost["places"]
         .as_array()
@@ -116,7 +92,6 @@ pub fn cost_words(cost: &Json) -> Option<String> {
     (frame > BUDGET_PER_FRAME_MS).then(|| format!("Slow: {} ms in one frame (keep it under {} ms)", ms(frame), ms(BUDGET_PER_FRAME_MS)))
 }
 
-/// A box in the window, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
     pub x: f32,
@@ -125,8 +100,6 @@ pub struct Region {
     pub h: f32,
 }
 
-/// Each region a plugin's placements report (`{ placements = { { regions =
-/// { { x, y, w, h } } } } }`), those with a size.
 pub fn regions(placements: &Json) -> Vec<Region> {
     let mut out = Vec::new();
     for p in placements.as_array().into_iter().flatten() {
@@ -141,8 +114,6 @@ pub fn regions(placements: &Json) -> Vec<Region> {
     out
 }
 
-/// The box around all of `regions`, `pad` points wider each way, within a
-/// window `width` × `height`; `None` with none.
 pub fn around(regions: &[Region], pad: f32, width: f32, height: f32) -> Option<Region> {
     let first = regions.first()?;
     let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.w, first.y + first.h);
@@ -157,8 +128,6 @@ pub fn around(regions: &[Region], pad: f32, width: f32, height: f32) -> Option<R
     (x1 > x0 && y1 > y0).then_some(Region { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
 }
 
-/// `rgba` (`width` × `height` pixels) cut to `region`, in points at `scale`
-/// pixels each: the cut's size and pixels.
 pub fn crop(rgba: &[u8], width: u32, height: u32, region: Region, scale: f32) -> (u32, u32, Vec<u8>) {
     let px = |v: f32, max: u32| ((v * scale).round().max(0.) as u32).min(max);
     let (x0, y0) = (px(region.x, width), px(region.y, height));
@@ -175,7 +144,6 @@ pub fn crop(rgba: &[u8], width: u32, height: u32, region: Region, scale: f32) ->
     (w, h, out)
 }
 
-/// `rgba` as a PNG at `path`.
 pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -199,7 +167,6 @@ mod tests {
         let t = tab(&json!({ "session": "s1", "kind": "pr", "title": "PR #12\nmore", "icon": "pull-request", "data": { "n": 12 } })).unwrap();
         assert_eq!(t, json!({ "session": "s1", "kind": "pr", "title": "PR #12", "icon": "pull-request", "data": { "n": 12 } }));
         assert!(tab(&json!({ "kind": "pr", "title": "x" })).unwrap_err().contains("session"));
-        // Or a plugin's page's panel.
         let on_page = tab(&json!({ "page": { "plugin": "github", "id": "pulls" }, "kind": "pr", "title": "x" })).unwrap();
         assert_eq!((on_page["page"]["plugin"].as_str(), on_page["page"]["id"].as_str(), on_page.get("session")), (Some("github"), Some("pulls"), None));
         assert!(tab(&json!({ "page": { "plugin": "../x", "id": "p" }, "kind": "pr", "title": "x" })).is_err());
@@ -248,7 +215,6 @@ mod tests {
         let r = around(&rs, 4., 100., 100.).unwrap();
         assert_eq!(r, Region { x: 6., y: 16., w: 38., h: 38. });
         assert_eq!(around(&[], 4., 100., 100.), None);
-        // A 4×2-pixel image at 2 pixels a point, cut to its right half.
         let rgba: Vec<u8> = (0..32).collect();
         let (w, h, px) = crop(&rgba, 4, 2, Region { x: 1., y: 0., w: 1., h: 1. }, 2.);
         assert_eq!((w, h), (2, 2));

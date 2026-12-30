@@ -1,61 +1,5 @@
-//! Mends half-streamed inline markdown for display (after streamdown's
-//! `remend`, ported to zeron's incremental parser).
-//!
-//! While a block is streaming, an unclosed `**bold`, `*em`, `` `code ``,
-//! `~~strike` or `[link](partial-url` parses as literal text; the closing
-//! marker's arrival makes the marker characters vanish and restyles the run,
-//! so wrap points shift and the paragraph's tail visibly reflows. Appending
-//! synthetic closers to the *display* parse keeps styling stable from the
-//! moment content follows an opener. Only the display tree sees mended text
-//! ([`crate::parser::IncrementalParser::display_tree`]); the canonical tree is
-//! untouched, so a marker that genuinely never closes settles honestly — one
-//! flip when the row completes — instead of jittering throughout.
-//!
-//! Repairs, in the spirit of remend's handler set (its html/comparison
-//! handlers don't apply here — zeron renders raw HTML literally):
-//! - emphasis parity: `**a`→`**a**`, `*a`→`*a*`, `_a`/`__a`, `~~a`, nested
-//!   closers innermost-first (`**a *b` → `**a *b***`), half-streamed closers
-//!   completed (`**a*` → `**a**`);
-//! - inline code backtick parity (fence-shaped tails never reach here — the
-//!   parser gates mending on the last block not being a code block);
-//! - math (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) shields its TeX like a code
-//!   span — `a_1` or `x^*` inside never opens emphasis — but an unclosed
-//!   formula is *not* closed: half a formula would render broken, so it stays
-//!   literal until its own closer streams in. Only a half-streamed display
-//!   closer (`$$x$`) is completed. A display formula also ends any emphasis
-//!   or link text opened before it (closing across it would fold the formula
-//!   inline). A lone `$` before a digit is a price and one before a shell
-//!   variable (`$HOME/bin`) is prose, not openers, and an unclosed inline
-//!   formula with no closer ahead shields only its own line;
-//! - links/images: the URL never renders — `[text](partial` and a bare
-//!   `[text` both mend to `[text](`[`PENDING_LINK_URL`]`)`, so the link text
-//!   shows styled immediately and the settling URL can't collapse the line;
-//! - a last line of just `-`/`--`/`=`/`==` after text gets a zero-width space
-//!   so a streaming list item is never misread as a setext underline (the
-//!   paragraph-flashes-to-heading flicker).
-//!
-//! The scanner is deliberately approximate (streamdown ships the same
-//! trade-off): it prefers "stable and close to the final parse" over exact
-//! CommonMark delimiter resolution, because any mid-stream misjudgment is
-//! repaired by the very next append or by the settle. Known accepted quirks:
-//! intraword `**` closes (`2**3` briefly bolds the `3`), and whitespace-only
-//! or marker-only content after an opener leaves the opener literal for a
-//! chunk until real content arrives.
-//!
-//! Cost: one pass over the text plus the returned allocation, and `None`
-//! (zero further work) whenever nothing hangs. Callers feed it only the last
-//! top-level block of the stream, so per-append work stays O(tail) — the same
-//! bound as the incremental reparse itself. remend re-scans the entire
-//! accumulated message every delta; feeding just the tail is what makes the
-//! port fit zeron's parser.
-
-/// Sentinel destination for a link whose URL is still streaming. The renderer
-/// styles it like any link but must not register it as clickable.
 pub const PENDING_LINK_URL: &str = "zeron:pending-link";
 
-/// The open delimiter runs, innermost last, with each character's runs
-/// indexed so a closer finds its opener without scanning the others (a
-/// block of `_a ` openers then `a* ` closers stays linear).
 #[derive(Default)]
 struct Delims {
     list: Vec<OpenDelim>,
@@ -93,34 +37,22 @@ impl Delims {
         self.truncate(0);
     }
 
-    /// Drop the runs opened at or after char index `pos`.
     fn retain_before(&mut self, pos: usize) {
         let keep = self.list.partition_point(|d| d.pos < pos);
         self.truncate(keep);
     }
 }
 
-/// One unclosed emphasis-family delimiter run (`*`, `_`, or `~~`).
 struct OpenDelim {
     ch: char,
     len: usize,
-    /// Char index just past the run: nesting order for closers, and the
-    /// content-must-follow guard.
     pos: usize,
 }
 
-/// Repair hanging inline markers in a streaming block's source. Returns
-/// `None` when the text needs no repair (the overwhelmingly common case).
 pub fn close_hanging(text: &str) -> Option<String> {
     mend(text, false).0
 }
 
-/// [`close_hanging`] that also keeps a trailing lone `$` literal: `None`
-/// unless the text ends in one that closes no formula this scan opened
-/// (`$5 to $`, `**$5** to **$`, `$HOME and $`) — the parse could still pair
-/// it with an earlier dollar and flash the prose between as a formula until
-/// the next character shows it's a price. The caller keeps it only where
-/// that `$` really closes a formula in the parse.
 pub fn close_hanging_dollar(text: &str) -> Option<String> {
     if !text.ends_with('$') {
         return None;
@@ -131,50 +63,30 @@ pub fn close_hanging_dollar(text: &str) -> Option<String> {
     }
 }
 
-/// The mended text (`None` when nothing changes), and whether the text ends
-/// in an ambiguous lone `$` (escaped in the result when `escape_dollar`).
 fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
     let cs: Vec<(usize, char)> = text.char_indices().collect();
     let n = cs.len();
     let at = |i: usize| cs.get(i).map(|&(_, c)| c);
 
     let mut delims = Delims::default();
-    // Char indices of unmatched `[`.
     let mut brackets: Vec<usize> = Vec::new();
-    // Open inline code span: (backtick run length, content char index).
     let mut code: Option<(usize, usize)> = None;
-    // Char index of the last substantive character — content that justifies
-    // closing an opener (not whitespace, not a bare marker).
     let mut last_content: Option<usize> = None;
-    // Char index of the `]` of a `](…` whose URL runs off the end.
     let mut pending_url: Option<usize> = None;
-    // Open math: (dollar run length, 1 inline or 2 display; content char
-    // index). Shields its content and is never closed synthetically.
     let mut math: Option<(usize, usize)> = None;
-    // Char index of a lone `$` ending open display math — the first half of
-    // its closing `$$`.
     let mut half_closer: Option<usize> = None;
-    // Open `\(…` or `\[…` formula: the char that closes it after a `\`.
-    // Shields like `math`, and is never closed either.
     let mut latex: Option<char> = None;
-    // Char index of the `$` that last closed an inline formula.
     let mut inline_closed: Option<usize> = None;
-    // The last places an inline formula could still close: an unclosed one
-    // with no closer ahead shields only its own line.
     let last_dollar = cs
         .iter()
         .enumerate()
         .rposition(|(j, &(_, c))| c == '$' && j > 0 && !cs[j - 1].1.is_whitespace());
     let last_paren = cs.windows(2).rposition(|w| w[0].1 == '\\' && w[1].1 == ')');
     let last_bracket = cs.windows(2).rposition(|w| w[0].1 == '\\' && w[1].1 == ']');
-    // Whether TeX syntax follows each char: an unclosed `\[` streams a
-    // display formula only if what follows reads as one.
     let mut tex_after = vec![false; n + 1];
     for j in (0..n).rev() {
         tex_after[j] = tex_after[j + 1] || matches!(cs[j].1, '\\' | '^' | '_' | '{' | '}' | '=');
     }
-    // Whether the word (since the last whitespace) up to each char holds a
-    // `/`: the parser reads an opener inside a URL or path as an escape.
     let mut slash = false;
     let word_slash: Vec<bool> = cs
         .iter()
@@ -200,22 +112,16 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
             } else if math.is_none()
                 && matches!(next, Some('(' | '['))
                 && !i.checked_sub(1).is_some_and(|p| glued_to_word(cs[p].1, word_slash[p]))
-                // A `\[` with no `\]` ahead and no TeX after it is an
-                // escape (`Escape \[ in regex`), not a formula still
-                // streaming.
                 && (next == Some('(')
                     || last_bracket.is_some_and(|last| last > i)
                     || tex_after[(i + 2).min(n)])
             {
-                // The parser reads `\(…\)` / `\[…\]` as math (and a
-                // display formula ends emphasis opened before it, like `$$`).
                 if next == Some('[') {
                     delims.clear();
                     brackets.clear();
                 }
                 latex = Some(if next == Some('(') { ')' } else { ']' });
             }
-            // Escaped char: both literal; the escapee still counts as content.
             if i + 1 < n {
                 last_content = Some(i + 1);
             }
@@ -240,8 +146,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
             }
             if c == '$' {
                 let run = run_len(&cs, i);
-                // Inline math closes on a `$` glued to its content; display
-                // math on `$$` wherever it falls.
                 let glued = i > 0 && !cs[i - 1].1.is_whitespace();
                 if run >= open && (open == 2 || glued) {
                     math = None;
@@ -265,7 +169,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
         if c == '`' {
             let run = run_len(&cs, i);
             match code {
-                // A span closes only on a run of the opening length.
                 Some((open, _)) if run == open => code = None,
                 Some(_) => last_content = Some(i + run - 1),
                 None => code = Some((run, i + run)),
@@ -283,8 +186,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
                 let run = run_len(&cs, i);
                 let next = at(i + run);
                 if run >= 2 {
-                    // Emphasis and link text opened before a display formula
-                    // don't reach past it.
                     delims.clear();
                     brackets.clear();
                     math = Some((2, i + run));
@@ -307,12 +208,8 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
             }
             ']' => {
                 if let Some(open) = brackets.pop() {
-                    // Emphasis opened inside a completed `[…]` and never
-                    // closed there stays literal — as the final parse will
-                    // decide too.
                     delims.retain_before(open);
                     if at(i + 1) == Some('(') {
-                        // Consume the URL through its balanced `)`.
                         let mut j = i + 2;
                         let mut depth = 0usize;
                         loop {
@@ -347,7 +244,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
         }
     }
 
-    // Text ends inside a link/image URL: drop the partial URL, keep the text.
     if let Some(close) = pending_url {
         let byte = cs[close].0;
         return (
@@ -356,9 +252,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
         );
     }
 
-    // Collect closers innermost-first (descending open position). A `[` open
-    // splits the emphasis closers naturally: delimiters opened inside the
-    // link text close before the `](…)`, ones opened before it close after.
     let mut pending: Vec<(usize, String)> = Vec::new();
     if let (Some((2, mpos)), Some(_)) = (math, half_closer) {
         pending.push((mpos, "$".into()));
@@ -381,9 +274,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
     pending.sort_by_key(|b| std::cmp::Reverse(b.0));
     let closers: String = pending.into_iter().map(|(_, s)| s).collect();
 
-    // A lone `$` ending the stream that closes no formula this scan opened
-    // (see [`close_hanging_dollar`]). A formula that does close there (`$x$`)
-    // renders at once.
     let trailing_dollar = n > 0
         && cs[n - 1].1 == '$'
         && (n < 2 || cs[n - 2].1 != '$')
@@ -407,17 +297,12 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
     };
     let text = text.as_ref();
 
-    // A trailing line of only `-`/`--`/`=`/`==` under text is a setext
-    // underline (or hr) to the parser but almost always a streaming list
-    // item; a zero-width space breaks the reading invisibly until the next
-    // characters decide. (Streamdown's setext handler, verbatim trick.)
     let setext = setext_partial(text);
 
     if closers.is_empty() && !setext {
         return (escape.then(|| text.to_owned()), trailing_dollar);
     }
     if setext {
-        // Closers belong to the paragraph content above the underline line.
         let nl = text.rfind('\n');
         let mended = match (nl, closers.is_empty()) {
             (Some(nl), false) => {
@@ -427,9 +312,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
         };
         return (Some(mended), trailing_dollar);
     }
-    // Insert before trailing whitespace: a closer after a trailing space is
-    // not right-flanking and would not close (remend trims the space for the
-    // same reason).
     let end = text.trim_end().len();
     (
         Some(format!("{}{closers}{}", &text[..end], &text[end..])),
@@ -437,9 +319,6 @@ fn mend(text: &str, escape_dollar: bool) -> (Option<String>, bool) {
     )
 }
 
-/// Whether the text after a `$` spells a shell variable rather than a
-/// formula: an all-caps name (`$HOME`, `$PATH_2`) that ends the text or runs
-/// into a space or a joining character, where `$ABC$` would close a formula.
 fn shell_variable(after: &[(usize, char)]) -> bool {
     let name = after
         .iter()
@@ -452,10 +331,6 @@ fn shell_variable(after: &[(usize, char)]) -> bool {
         })
 }
 
-/// A character an escaped `\(` or `\[` glued to is markdown escaping, not
-/// math (mirrors the parser's rewrite).
-/// Whether a `\(` after `c` is glued to it, as the parser decides: after a
-/// word character, or any non-space inside a URL or path (`in_path`).
 fn glued_to_word(c: char, in_path: bool) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || (in_path && !c.is_whitespace())
 }
@@ -465,10 +340,6 @@ fn run_len(cs: &[(usize, char)], i: usize) -> usize {
     cs[i..].iter().take_while(|&&(_, x)| x == c).count()
 }
 
-/// Match or open one delimiter run. Closes against the innermost same-char
-/// opener (partially, for half-streamed closers like `**a*`); delimiters
-/// opened after a consumed opener were inside the closed span and stay
-/// literal, exactly as the final parse treats them.
 fn delim(
     delims: &mut Delims,
     cs: &[(usize, char)],
@@ -478,9 +349,6 @@ fn delim(
     last_content: &mut Option<usize>,
 ) {
     let end = i + run;
-    // GFM strikethrough is `~~` only; longer tilde runs are literal. A run of
-    // one may still be the half-streamed first tilde of a closing `~~`, so it
-    // proceeds to the matcher (but never opens).
     if c == '~' && run > 2 {
         *last_content = Some(end - 1);
         return;
@@ -488,8 +356,6 @@ fn delim(
     let prev = i.checked_sub(1).map(|p| cs[p].1);
     let next = cs.get(end).map(|&(_, c)| c);
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    // Intraword `_` never delimits (CommonMark); intraword single `*` is
-    // treated the same, conservatively — `2*3` must not flash italic.
     if word(prev) && word(next) && (c == '_' || (c == '*' && run == 1)) {
         *last_content = Some(end - 1);
         return;
@@ -505,8 +371,6 @@ fn delim(
         delims.truncate(keep);
     }
     if rest > 0 {
-        // A lone `~` never opens; `~` entries of len 1 exist only as the
-        // remainder of a half-streamed closer.
         if can_open && (c != '~' || rest == 2) {
             delims.push(OpenDelim {
                 ch: c,
@@ -519,8 +383,6 @@ fn delim(
     }
 }
 
-/// Last line is only 1–2 `-` or `=` (no trailing whitespace) under a
-/// non-empty line — the incomplete-setext ambiguity.
 fn setext_partial(text: &str) -> bool {
     let Some(nl) = text.rfind('\n') else {
         return false;
@@ -593,8 +455,6 @@ mod tests {
 
     #[test]
     fn closers_insert_before_trailing_whitespace() {
-        // `**bold **` would be left-flanking only — it must mend to
-        // `**bold** ` to actually close.
         mends("**bold ", "**bold** ");
         mends("*em\n", "*em*\n");
     }
@@ -617,37 +477,31 @@ mod tests {
     #[test]
     fn strikethrough_closes() {
         mends("~~gone", "~~gone~~");
-        stays("~single~x"); // run of 1 is literal
+        stays("~single~x");
     }
 
     #[test]
     fn inline_code_closes_and_shields_markers() {
         mends("`code", "`code`");
         mends("call `a ** b", "call `a ** b`");
-        mends("``a`", "``a```"); // shorter run is span content, not a closer
+        mends("``a`", "``a```");
         stays("`done` after");
     }
 
     #[test]
     fn math_shields_markers_and_is_never_closed() {
-        // Unclosed formulas stay literal: no synthetic `$`.
         stays("so $x_{1} + b");
         stays("so $$\\sum_{i} x_i^*");
-        // Markers inside a closed formula don't open anything.
         stays("so $a_1 * b_2$ done");
         stays("$$x_*$$ and $y_1$");
-        // Emphasis after a formula still mends.
         mends("$a_1$ then **bo", "$a_1$ then **bo**");
-        // Escaped dollars and dollars in code are not math.
         mends("\\$5 **bo", "\\$5 **bo**");
         mends("`$x` **bo", "`$x` **bo**");
     }
 
     #[test]
     fn math_prices_and_half_display_closers() {
-        // A lone `$` before a digit reads as a price and shields nothing.
         mends("costs $5 and **bo", "costs $5 and **bo**");
-        // `$$x$` is a display formula whose closer is half streamed.
         mends("$$x^2$", "$$x^2$$");
         mends("$$\nx_1\n$", "$$\nx_1\n$$");
         stays("$$x$$");
@@ -661,7 +515,6 @@ mod tests {
         );
         mends("echo $PATH:$HOME/bin **bo", "echo $PATH:$HOME/bin **bo**");
         mends("'$USER@$HOST' then *em", "'$USER@$HOST' then *em*");
-        // All-caps formulas still shield.
         stays("so $ABC_*");
         stays("so $X_1$ and $A_i *b");
     }
@@ -669,11 +522,9 @@ mod tests {
     #[test]
     fn unclosed_inline_math_shields_only_its_line() {
         mends("cost $x_1\n**bold", "cost $x_1\n**bold**");
-        // A closer further down keeps the formula open across the line.
         stays("so $x\n_1$ done");
         stays("so \\(x\n_1\\) done");
         mends("so \\(x_1\nthen **bo", "so \\(x_1\nthen **bo**");
-        // Display math stays shielded to the end.
         stays("$$\nx_1 *\ny");
     }
 
@@ -683,17 +534,13 @@ mod tests {
         mends("\\[x_*\\] then *em", "\\[x_*\\] then *em*");
         stays("so \\(a_1 * b");
         stays("so \\[\\sum_{i} x_i^*");
-        // A display formula ends emphasis opened before it.
         stays("**a \\[x\\] b");
-        // Escapes glued to a word are not math.
         mends("f\\(x\\) **bo", "f\\(x\\) **bo**");
         mends("arr\\[0\\] *em", "arr\\[0\\] *em*");
-        // An unclosed `\[` before prose is an escape: emphasis still mends.
         mends(
             "Escape \\[ in regex, **bold",
             "Escape \\[ in regex, **bold**",
         );
-        // Glued as the parser glues: after an operator it opens a formula.
         mends("x=\\(*a\\) **bold", "x=\\(*a\\) **bold**");
     }
 
@@ -710,7 +557,7 @@ mod tests {
         mends("see [do", "see [do](zeron:pending-link)");
         mends("![alt](https://x/i.p", "![alt](zeron:pending-link)");
         stays("see [");
-        stays("[x] task-like"); // completed bracket, no url
+        stays("[x] task-like");
     }
 
     #[test]
@@ -735,9 +582,9 @@ mod tests {
         mends("para\n-", "para\n-\u{200B}");
         mends("para\n--", "para\n--\u{200B}");
         mends("para\n=", "para\n=\u{200B}");
-        stays("para\n---"); // real hr / settled setext
-        stays("-"); // no line above
-        stays("\n-"); // empty line above
-        mends("**b\n-", "**b**\n-\u{200B}"); // closers go above the underline
+        stays("para\n---");
+        stays("-");
+        stays("\n-");
+        mends("**b\n-", "**b**\n-\u{200B}");
     }
 }

@@ -1,16 +1,8 @@
 import UIKit
 
-/// What a subagent is doing (or did): its own transcript, read-only, live
-/// while it runs. A glass bar at the bottom says how it's going — working
-/// and for how long, done, or failed — and that it runs on its own (it
-/// takes no messages). Subagents it spawns open the same way, one level in.
 final class SubagentViewController: UIViewController {
     private let app: AppModel
-    /// The chat whose transcript spawned it (a chat, or a parent subagent's
-    /// doc for a nested spawn).
     let parentId: String
-    /// The root chat (whose host runs it, and whose spawn list says how it's
-    /// doing).
     let rootChatId: String
     let docId: String
     private let titleText: String
@@ -92,7 +84,6 @@ final class SubagentViewController: UIViewController {
         }
         sessionToken = app.observeSession(rootChatId) { [weak self] in self?.syncStatus() }
         syncStatus()
-        // Nothing arrives (host offline, doc gone): say so instead of spinning.
         DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self, !self.seenRows else { return }
             self.showUnavailable()
@@ -114,7 +105,6 @@ final class SubagentViewController: UIViewController {
         if isMovingFromParent || navigationController == nil { engine.close() }
     }
 
-    /// Removed while off screen (a pop-to-root under it): stop following.
     override func didMove(toParent parent: UIViewController?) {
         super.didMove(toParent: parent)
         if parent == nil { engine.close() }
@@ -137,7 +127,6 @@ final class SubagentViewController: UIViewController {
         bar.configure(.unavailable, model: nil, since: nil)
     }
 
-    /// Its spawn on the parent transcript says how it's doing.
     private func syncStatus() {
         let spawn = app.sessionSubagents(rootChatId).first { $0.docId == docId }
         if let spawn {
@@ -158,14 +147,12 @@ final class SubagentViewController: UIViewController {
 }
 
 enum SubagentFormat {
-    /// `claude-haiku-5` → "Haiku 5"; Claude's bare aliases capitalized.
     static func model(_ id: String) -> String {
         let lower = id.lowercased()
         if ["haiku", "sonnet", "opus"].contains(lower) { return lower.capitalized }
         let harness = lower.hasPrefix("claude") ? "claude-code" : lower.hasPrefix("gpt") ? "codex" : ""
         let label = modelLabel(harness: harness, model: id)
         guard label == id, lower.hasPrefix("claude-") else { return label }
-        // An id the catalog doesn't know yet: `claude-haiku-5` → "Haiku 5".
         let words = lower.dropFirst("claude-".count).split(separator: "-")
         guard let family = words.first else { return label }
         let version = words.dropFirst().prefix { $0.count <= 2 && $0.allSatisfy(\.isNumber) }.joined(separator: ".")
@@ -177,7 +164,6 @@ enum SubagentFormat {
     }
 }
 
-/// The subagent screen's bottom bar: status glyph, what it's doing, how long.
 final class SubagentStatusBar: UIView {
     enum State { case working, done, failed, unavailable }
 

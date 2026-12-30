@@ -1,4 +1,3 @@
-// Types for pages.mjs, for the edge worker's typecheck.
 export interface PublicBadge { readonly id: string; readonly name: string; readonly icon: string | null }
 export interface PublicCardLike {
   readonly username: string;

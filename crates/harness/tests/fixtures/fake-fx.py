@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""ACP contract fixture: saved policy differs from reported ask mode."""
 import json
 import sys
 

@@ -1,11 +1,3 @@
-//! vendor code-signature checks for archives that zeron installs without a
-//! digest pinned in its own source (a registry release newer than the pin).
-//!
-//! every extracted file must carry a valid signature chaining to the vendor's
-//! platform identity: google's apple developer id team on macOS, and an
-//! authenticode leaf certificate issued to google llc on windows. linux builds are unsigned,
-//! so there the pinned digest remains the only accepted proof.
-
 use std::path::{Path, PathBuf};
 
 use crate::HarnessError;
@@ -13,14 +5,11 @@ use crate::HarnessError;
 #[cfg(any(target_os = "macos", windows))]
 const VERIFY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// google llc's apple developer id team.
 #[cfg(target_os = "macos")]
 const GOOGLE_APPLE_TEAM: &str = "EQHXZ8M8AV";
 
-/// whether this platform can prove a download's origin without a pinned digest.
 pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
-/// verify that every file under `dir` is signed by google.
 pub async fn verify_google_signed(dir: &Path) -> Result<(), HarnessError> {
     let files = regular_files(dir)?;
     if files.is_empty() {
@@ -61,7 +50,6 @@ fn unsigned(detail: &str) -> HarnessError {
 
 #[cfg(target_os = "macos")]
 async fn verify_file(file: &Path) -> Result<(), HarnessError> {
-    // developer id leaf and intermediate, issued by apple, to google's team.
     let requirement = format!(
         "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
          and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
@@ -149,8 +137,6 @@ mod authenticode {
 
     use super::Signer;
 
-    /// the embedded authenticode signer of `file`, once windows has verified
-    /// the signature and its chain to a trusted root.
     pub(super) fn signer(file: &Path) -> Result<Signer, String> {
         let path: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut file_info = WINTRUST_FILE_INFO {
@@ -158,9 +144,6 @@ mod authenticode {
             pcwszFilePath: path.as_ptr(),
             ..Default::default()
         };
-        // revocation stays offline, as for get-authenticodesignature: a
-        // network stall must not hang an update, and the archive itself
-        // arrived over tls from google.
         let mut data = WINTRUST_DATA {
             cbStruct: size_of::<WINTRUST_DATA>() as u32,
             dwUIChoice: WTD_UI_NONE,
@@ -174,13 +157,9 @@ mod authenticode {
             ..Default::default()
         };
         let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-        // SAFETY: `data` and `file_info` outlive both calls; the state is
-        // released by the close action below whatever the verdict.
         let status =
             unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, (&raw mut data).cast()) };
         let signer = if status == 0 {
-            // SAFETY: a successful verify leaves provider state describing
-            // the primary signer, whose chain starts with its leaf.
             unsafe { leaf_signer(&data) }
         } else {
             Err(format!(
@@ -188,7 +167,6 @@ mod authenticode {
             ))
         };
         data.dwStateAction = WTD_STATEACTION_CLOSE;
-        // SAFETY: closes the state opened by the verify call above.
         unsafe { WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, (&raw mut data).cast()) };
         signer
     }
@@ -296,7 +274,6 @@ mod tests {
         assert!(verify_google_signed(dir.path()).await.is_err());
     }
 
-    /// apple's own binaries are signed, but not by google's team.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn binaries_from_another_team_are_rejected() {
@@ -309,13 +286,11 @@ mod tests {
         );
     }
 
-    /// windows ships its own binaries signed by microsoft, not google.
     #[cfg(windows)]
     #[tokio::test]
     async fn binaries_from_another_publisher_are_rejected() {
         let system = std::env::var_os("SystemRoot").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        // embedded-signed, unlike catalog-signed tools such as notepad
         std::fs::copy(
             Path::new(&system).join("System32").join("ntoskrnl.exe"),
             dir.path().join("ntoskrnl.exe"),
@@ -325,7 +300,6 @@ mod tests {
         assert!(error.to_string().contains("code signature"), "{error}");
     }
 
-    /// github's windows runners ship chrome, which google signs.
     #[cfg(windows)]
     #[tokio::test]
     async fn google_signed_binary_is_accepted() {
@@ -338,7 +312,6 @@ mod tests {
         verify_google_signed(dir.path()).await.unwrap();
     }
 
-    /// set `ZERON_TEST_GOOGLE_SIGNED_DIR` to an extracted antigravity archive.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn google_signed_archive_is_accepted() {

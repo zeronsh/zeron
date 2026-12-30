@@ -12,9 +12,6 @@ enum Endpoints {
     static let callbackScheme = "zeron"
 
     #if DEBUG
-    /// A launch argument that sticks: `-edge <url>` / `-workos <client>` point
-    /// the app at another stack (staging) and are remembered, so reopening it
-    /// from the home screen stays there. `-edge prod` goes back.
     static func debugOverride(_ flag: String, key: String) -> String? {
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: flag), i + 1 < args.count {
@@ -43,8 +40,6 @@ enum Endpoints {
     }
 }
 
-/// Signed out: the welcome page, as on the desktop — the mark, a line, and
-/// "Get started" into the first steps (a look, then logging in).
 final class SignInViewController: UIViewController {
     private let app: AppModel
 
@@ -106,7 +101,6 @@ final class SignInViewController: UIViewController {
     }
 
     private func getStarted() {
-        // The look is this phone's: picked once, then straight to logging in.
         let seen = UserDefaults.standard.bool(forKey: OnboardingViewController.appearanceSeenKey)
         let onboarding = OnboardingViewController(app: app, step: seen ? .sync : .appearance)
         onboarding.modalTransitionStyle = .crossDissolve
@@ -114,14 +108,11 @@ final class SignInViewController: UIViewController {
     }
 }
 
-/// Sign in with WorkOS (system web auth sheet), then pick an organization
-/// when there are several.
 @MainActor
 final class WorkOSSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
     private weak var host: UIViewController?
 
-    /// Signs in; returns why it didn't (nil on success or cancel).
     func run(app: AppModel, from host: UIViewController) async -> String? {
         self.host = host
         let state = UUID().uuidString
@@ -151,7 +142,6 @@ final class WorkOSSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
         }
     }
 
-    /// Several organizations: let the user pick (nil = cancelled).
     private func pickOrg(_ orgs: [AuthOrg]) async -> AuthOrg? {
         guard let host else { return nil }
         return await withCheckedContinuation { cont in

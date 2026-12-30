@@ -1,36 +1,17 @@
-//! A Cloud machine's disk (docs/design/cloud-device.md, "Disk"): what it
-//! reports with each heartbeat, and the rebuildable caches it clears before a
-//! sleep, so that a machine can still fit its size when it comes back.
-//!
-//! The cleanup deletes from an allow-list and nothing else: Cargo's own
-//! `incremental` and `deps` under a directory Cargo marked as its target,
-//! named package-manager download caches in the home directory, and Codex's
-//! own downloads in the managed `CODEX_HOME` (every sleep: they cost every
-//! wake, and Codex fetches them again itself). It never reads
-//! a tracked file, untracked source, a login (`~/.claude`, whose
-//! `.oauth_refresh.lock` a parked Claude child may hold) or any process. It is
-//! bounded by a deadline, and whatever goes wrong the sleep carries on.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-/// Mirrors `DISK_WARN` (edge/src/cloud/policy.ts).
 const WARN_SHARE: f64 = 0.8;
 
-/// A cleanup's whole budget: inside the 60 s the edge gives `zeron quiesce`.
 pub const CLEANUP_BUDGET: Duration = Duration::from_secs(25);
 
-/// How deep under the checkout a Cargo target directory is looked for.
 const TARGET_SEARCH_DEPTH: usize = 4;
 
-/// What a rename leaves until its deletion finishes (it may run out of time).
 const REMOVING_SUFFIX: &str = ".zeron-removing";
 
-/// Download caches, relative to the home directory: everything in them is
-/// fetched again on demand, and none holds anything built here.
 const PACKAGE_CACHES: &[&str] = &[
     ".cargo/registry/cache",
     ".cargo/registry/src",
@@ -44,30 +25,19 @@ const PACKAGE_CACHES: &[&str] = &[
     ".bun/install/cache",
 ];
 
-/// Codex's own downloads, relative to the managed `CODEX_HOME`
-/// (`credentials::managed_codex_home`): the plugin catalog (about 60 MB), the
-/// account's plugin bundles (about 30 MB) and the apps tool list. Every byte
-/// on the disk is copied back in on every wake, beside the engine that's
-/// starting; Codex fetches these again itself, in the background, once it
-/// runs. None holds a login (`auth.json` sits beside them), a session, a
-/// database or a setting.
 const CODEX_CACHES: &[&str] = &["cache", "plugins/cache"];
 
-/// Disk space, as `df` reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskUsage {
     pub used_bytes: u64,
     pub total_bytes: u64,
 }
 
-/// Disk space of the filesystem holding `path`.
 #[cfg(unix)]
 pub fn usage_of(path: &Path) -> Option<DiskUsage> {
     use std::os::unix::ffi::OsStrExt as _;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and outlives the call; `stat` is only
-    // read after statvfs reports it filled.
     let stat = unsafe {
         if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
             return None;
@@ -88,7 +58,6 @@ pub fn usage_of(_path: &Path) -> Option<DiskUsage> {
     None
 }
 
-/// This machine's disk: of its checkout when that exists yet, else its home.
 pub fn machine_usage() -> Option<DiskUsage> {
     let checkout = crate::runner::session().and_then(|session| session.path.clone());
     checkout
@@ -102,11 +71,8 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// What this machine's size holds, as the edge last said (GiB, as `f64` bits;
-/// 0 = not told yet).
 static CAPACITY_GIB: AtomicU64 = AtomicU64::new(0);
 
-/// The edge's answer to a heartbeat.
 pub fn set_capacity_gib(capacity: f64) {
     if capacity.is_finite() && capacity > 0.0 {
         CAPACITY_GIB.store(capacity.to_bits(), Ordering::Relaxed);
@@ -118,28 +84,20 @@ fn capacity_bytes() -> Option<f64> {
     (bits != 0).then(|| f64::from_bits(bits) * GIB)
 }
 
-/// At or past the level the edge warns at: of what the size holds when it has
-/// said, else of the disk itself. A resumed disk reads low until it is fully
-/// copied in, so right after a wake this says no, and only the always-safe
-/// tier runs.
 fn over_warn(usage: DiskUsage, capacity: Option<f64>) -> bool {
     let limit = capacity.unwrap_or(usage.total_bytes as f64);
     limit > 0.0 && usage.used_bytes as f64 >= limit * WARN_SHARE
 }
 
-/// What a cleanup did, for the log.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CleanupReport {
     pub removed: Vec<PathBuf>,
-    /// The budget ran out first.
     pub timed_out: bool,
 }
 
-/// Before a sleep: clear caches in this machine's checkout and home. Never
-/// fails, and returns by the deadline even if the filesystem doesn't.
 pub async fn pre_sleep_cleanup(data_dir: &Path) {
     let Some(session) = crate::runner::session() else {
-        return; // only ever on a Cloud machine
+        return;
     };
     let checkout = session.path.as_ref().map(PathBuf::from);
     let home = home_dir();
@@ -148,8 +106,6 @@ pub async fn pre_sleep_cleanup(data_dir: &Path) {
     let probe = machine_usage;
     let cleaning = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        // What's copied back in on every wake and never needed for one: a
-        // machine installed before Cloud stopped unpacking these still has them.
         zeron_update::strip_cloud_unused_installed(&app_root);
         let mut report = clean_codex_caches(&codex_home, CLEANUP_BUDGET);
         let rest = clean(
@@ -162,7 +118,6 @@ pub async fn pre_sleep_cleanup(data_dir: &Path) {
         report.timed_out |= rest.timed_out;
         report
     });
-    // A little past the budget: one stuck syscall can't hold up the sleep.
     match tokio::time::timeout(CLEANUP_BUDGET + Duration::from_secs(5), cleaning).await {
         Ok(Ok(report)) => {
             tracing::info!(
@@ -176,8 +131,6 @@ pub async fn pre_sleep_cleanup(data_dir: &Path) {
     }
 }
 
-/// Codex's downloads under `codex_home` ([`CODEX_CACHES`]), every sleep, full
-/// or not: they cost every wake. Renamed before they're deleted, like the rest.
 pub fn clean_codex_caches(codex_home: &Path, budget: Duration) -> CleanupReport {
     let deadline = Instant::now() + budget;
     let mut report = CleanupReport::default();
@@ -194,8 +147,6 @@ pub fn clean_codex_caches(codex_home: &Path, budget: Duration) -> CleanupReport 
     report
 }
 
-/// The cleanup itself. `still_full`: whether the disk is still past the warning
-/// level, asked again before each thing the second tier removes.
 pub fn clean(
     checkout: Option<&Path>,
     home: Option<&Path>,
@@ -206,8 +157,6 @@ pub fn clean(
     let mut report = CleanupReport::default();
     let targets = checkout.map(cargo_targets).unwrap_or_default();
 
-    // Whatever a cut-off cleanup left behind, then incremental caches, which
-    // cost the least to lose.
     for target in &targets {
         for leftover in removing_leftovers(target) {
             remove(&leftover, deadline, &mut report);
@@ -225,7 +174,6 @@ pub fn clean(
         }
     }
 
-    // Only if it's still over: compiled dependencies, then downloads.
     for target in &targets {
         for profile in target_profiles(target) {
             if !still_full() || report.timed_out {
@@ -245,8 +193,6 @@ pub fn clean(
     report
 }
 
-/// Remove `path` if it is a real directory. Renamed first, so a deletion the
-/// deadline cuts off leaves no half-emptied cache behind for a build to trust.
 fn remove(path: &Path, deadline: Instant, report: &mut CleanupReport) {
     if !is_real_dir(path) {
         return;
@@ -274,11 +220,9 @@ fn remove(path: &Path, deadline: Instant, report: &mut CleanupReport) {
     }
 }
 
-/// Delete a directory tree, never following a symlink out of it. `false` once
-/// the deadline passes.
 fn remove_tree(path: &Path, deadline: Instant) -> bool {
     let Ok(entries) = std::fs::read_dir(path) else {
-        return true; // gone, or unreadable: nothing more to do here
+        return true;
     };
     for entry in entries.flatten() {
         if Instant::now() >= deadline {
@@ -302,9 +246,6 @@ fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
-/// Directories Cargo made as its build output under `checkout`: named `target`,
-/// marked as Cargo's, and with nothing in them that git tracks. Never a
-/// `target` someone else's tool or the project itself keeps.
 fn cargo_targets(checkout: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut frontier = vec![(checkout.to_path_buf(), 0usize)];
@@ -335,14 +276,12 @@ fn cargo_targets(checkout: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Cargo writes both markers into every target directory it makes.
 fn is_cargo_target(path: &Path) -> bool {
     path.join(".rustc_info.json").is_file()
         && std::fs::read_to_string(path.join("CACHEDIR.TAG"))
             .is_ok_and(|tag| tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"))
 }
 
-/// When in doubt (no repository, git failing): yes.
 fn git_tracks_anything_in(checkout: &Path, dir: &Path) -> bool {
     let listed = std::process::Command::new("git")
         .arg("-C")
@@ -356,8 +295,6 @@ fn git_tracks_anything_in(checkout: &Path, dir: &Path) -> bool {
     }
 }
 
-/// `target/<profile>` and `target/<triple>/<profile>`: every directory Cargo
-/// builds into. A profile holds the `.cargo-lock` Cargo builds under.
 fn target_profiles(target: &Path) -> Vec<PathBuf> {
     let mut profiles = Vec::new();
     for child in real_child_dirs(target) {
@@ -385,7 +322,6 @@ fn real_child_dirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// What an earlier, cut-off cleanup renamed but didn't finish deleting.
 fn removing_leftovers(target: &Path) -> Vec<PathBuf> {
     target_profiles(target)
         .iter()
@@ -415,8 +351,6 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// A repository with a Cargo target, tracked source, untracked source, and
-    /// the things beside them that must survive.
     fn machine() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("home/user/app");
@@ -470,8 +404,6 @@ mod tests {
         }
     }
 
-    /// Codex's downloads go every sleep; its login, sessions, databases and
-    /// settings never do.
     #[test]
     fn codex_s_downloads_go_and_its_login_and_state_stay() {
         let root = tempfile::tempdir().unwrap();
@@ -479,7 +411,6 @@ mod tests {
         write(&codex.join("cache/remote_plugin_catalog/c981.json"), "60 MB");
         write(&codex.join("cache/codex_apps_tools/6b7d.json"), "tools");
         write(&codex.join("plugins/cache/openai-curated-remote/t/0.1.1/skills/x/a.pptx"), "bundle");
-        // A cleanup a deadline cut off.
         write(&codex.join("cache.zeron-removing/old.json"), "half gone");
         let kept = [
             "auth.json",
@@ -505,7 +436,6 @@ mod tests {
         for file in kept {
             assert!(codex.join(file).exists(), "{file} must survive");
         }
-        // Nothing there: nothing to do, and no harm.
         assert!(clean_codex_caches(&root.path().join("nowhere"), CLEANUP_BUDGET).removed.is_empty());
     }
 
@@ -551,7 +481,6 @@ mod tests {
     #[test]
     fn it_stops_as_soon_as_the_disk_is_back_under_the_warning_level() {
         let (_root, repo, home) = machine();
-        // Full for the first check only: one profile's deps, and nothing more.
         let checks = Cell::new(0);
         clean(
             Some(&repo),
@@ -576,7 +505,6 @@ mod tests {
     #[test]
     fn a_target_cargo_did_not_make_is_never_touched() {
         let (_root, repo, home) = machine();
-        // A project's own directory that merely has the name.
         write(&repo.join("web/target/debug/deps/data.json"), "mine");
         write(&repo.join("web/target/debug/incremental/plan.md"), "mine");
         write(&repo.join("web/target/debug/.cargo-lock"), "");
@@ -620,7 +548,6 @@ mod tests {
         let precious = root.path().join("precious");
         write(&precious.join("file"), "mine");
         std::os::unix::fs::symlink(&precious, repo.join("target/debug/incremental/link")).unwrap();
-        // And a cache that is itself a link is left alone.
         let outside = root.path().join("outside");
         write(&outside.join("file"), "mine");
         std::fs::remove_dir_all(repo.join("target/debug/deps")).unwrap();
@@ -639,10 +566,8 @@ mod tests {
         }
         let report = clean(Some(&repo), Some(&home), || true, Duration::ZERO);
         assert!(report.timed_out);
-        // What it started is out of a build's way, whole or not.
         assert!(!repo.join("target/debug/incremental").exists());
         everything_kept(&repo, &home);
-        // The next sleep's cleanup clears what it left.
         let report = clean(Some(&repo), Some(&home), || false, CLEANUP_BUDGET);
         assert!(!report.timed_out);
         let leftovers = real_child_dirs(&repo.join("target/debug"));
@@ -673,7 +598,6 @@ mod tests {
             used_bytes: 41 * (1u64 << 30),
             total_bytes: 200 * (1u64 << 30),
         };
-        // 41 of the 200 the disk has, but 80% of the 51 the size holds.
         assert!(over_warn(usage, Some(51.0 * GIB)));
         assert!(!over_warn(usage, None));
         assert!(!over_warn(usage, Some(111.8 * GIB)));

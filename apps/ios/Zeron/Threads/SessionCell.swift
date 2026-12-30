@@ -1,6 +1,5 @@
 import UIKit
 
-/// What a session row shows. Built from the core's front-page snapshot.
 struct SessionRowVM: Hashable {
     enum Status: Hashable {
         case idle
@@ -8,8 +7,6 @@ struct SessionRowVM: Hashable {
         case working
         case awaiting
         case errored
-        /// Activity's: woken from sleep and not looked at since. Set only
-        /// while Activity is on (`ActivityList.decorate`).
         case woke
     }
 
@@ -20,7 +17,6 @@ struct SessionRowVM: Hashable {
     let id: String
     var title: String
     var projectName: String
-    /// False for project-less sessions (the tile reads "H" for Home, like desktop).
     var hasProject: Bool
     var colorIndex: Int
     var harness: String?
@@ -32,20 +28,15 @@ struct SessionRowVM: Hashable {
     var unseen: Bool
     var pinned: Bool
     var sendFailed: Bool
-    /// Waiting on background work that will wake its agent (drawn as
-    /// Working: `status` reads `.working`).
     var waiting = false
-    /// …on a process its agent said it waits on: Stop Waiting is offered.
     var canStopWaiting = false
-    /// Asleep until then (Activity's Asleep).
+    var waitingOn: String?
+    var waitingMore = 0
     var sleepUntil: Date?
-    /// Woke from sleep then, and not seen since.
     var wokeAt: Date?
-    /// Its last move (the recency sort key).
     var lastActivity = Date(timeIntervalSince1970: 0)
 }
 
-/// Folder row ("Pinned 2 ›", "P0 3 ›").
 struct FolderRowVM: Hashable {
     let id: String
     var name: String
@@ -53,12 +44,6 @@ struct FolderRowVM: Hashable {
     var symbol: String
 }
 
-/// Two-line session row, laid out by hand: fixed height, no Auto Layout
-/// solving per cell, no text measurement beyond single-line labels. Status
-/// and PR badge follow the desktop sidebar.
-///
-///   [mark]  Title of the session ··········· ⠿ Working
-///           [P] project  branch ············· ⎇ 412
 final class SessionCell: UICollectionViewListCell {
     static var height: CGFloat { (62 * TypeScale.factor).rounded() }
 
@@ -68,8 +53,8 @@ final class SessionCell: UICollectionViewListCell {
     private let time = UILabel()
     private let status = StatusGlyph()
     private let prBadge = PRBadgeView()
+    private let more = UILabel()
     private var vm: SessionRowVM?
-    /// The session open beside the sidebar (iPad): a quiet fill.
     var isCurrent = false { didSet { if isCurrent != oldValue { setNeedsUpdateConfiguration() } } }
 
     override init(frame: CGRect) {
@@ -78,11 +63,11 @@ final class SessionCell: UICollectionViewListCell {
         time.textAlignment = .right
         harness.contentMode = .scaleAspectFit
         harness.tintColor = Palette.text
-        for v in [harness, title, meta, time, status, prBadge] as [UIView] { contentView.addSubview(v) }
+        more.textAlignment = .right
+        for v in [harness, title, meta, time, status, prBadge, more] as [UIView] { contentView.addSubview(v) }
         var bg = UIBackgroundConfiguration.listCell()
         bg.backgroundColor = .clear
         backgroundConfiguration = bg
-        // The project tile is a rasterized attachment: redraw it in the new tone.
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (cell: SessionCell, _) in
             if let vm = cell.vm { cell.configure(vm) }
         }
@@ -98,14 +83,11 @@ final class SessionCell: UICollectionViewListCell {
         backgroundConfiguration = bg
     }
 
-    /// Fixed height: skip Auto Layout self-sizing entirely.
     override func preferredLayoutAttributesFitting(_ attrs: UICollectionViewLayoutAttributes) -> UICollectionViewLayoutAttributes {
         attrs.size.height = Self.height
         return attrs
     }
 
-    /// Desktop precedence: a failed send beats everything; then the live
-    /// state; unseen-and-finished reads "Done"; otherwise the time.
     static func corner(_ vm: SessionRowVM) -> (word: String, color: UIColor, glyph: StatusGlyph.Kind)? {
         if vm.sendFailed { return ("Failed", Palette.danger, .dot(Palette.danger)) }
         switch vm.status {
@@ -124,17 +106,17 @@ final class SessionCell: UICollectionViewListCell {
         title.text = vm.title
         title.font = Fonts.ui(vm.unseen ? .sansSemibold : .sansMedium, TypeScale.size(16.5))
         title.textColor = vm.unseen || vm.status != .idle ? Palette.text : Palette.text.withAlphaComponent(0.88)
-        // The project tile rides the meta line as an attachment, so the text
-        // system itself centers it on the name's x-height and starts it at
-        // the title's leading edge (a separately framed tile drifted high).
         let metaFont = Fonts.ui(.sans, TypeScale.size(13.5))
         let tileSide = (14 * TypeScale.factor).rounded()
         let tile = NSTextAttachment(image: ProjectTile.image(name: vm.hasProject ? vm.projectName : "Home", colorIndex: vm.colorIndex, side: tileSide))
         tile.bounds = CGRect(x: 0, y: (metaFont.xHeight - tileSide) / 2, width: tileSide, height: tileSide)
         let metaText = NSMutableAttributedString(attachment: tile)
-        metaText.append(NSAttributedString(string: "  " + vm.projectName, attributes: [.font: metaFont, .foregroundColor: Palette.secondary]))
-        if let b = vm.branch, !b.isEmpty, let icon = BranchIcon.image?.withTintColor(Palette.subline, renderingMode: .alwaysOriginal) {
-            // Desktop line 3: git-branch icon + branch in the subline tone.
+        if let waitingOn = vm.waitingOn {
+            metaText.append(NSAttributedString(string: "  Waiting on " + waitingOn, attributes: [.font: metaFont, .foregroundColor: Palette.secondary]))
+        } else {
+            metaText.append(NSAttributedString(string: "  " + vm.projectName, attributes: [.font: metaFont, .foregroundColor: Palette.secondary]))
+        }
+        if vm.waitingOn == nil, let b = vm.branch, !b.isEmpty, let icon = BranchIcon.image?.withTintColor(Palette.subline, renderingMode: .alwaysOriginal) {
             let font = Fonts.ui(.sans, TypeScale.size(12.5))
             let side = (12 * TypeScale.factor).rounded()
             let attach = NSTextAttachment(image: icon)
@@ -150,6 +132,10 @@ final class SessionCell: UICollectionViewListCell {
         } else {
             prBadge.isHidden = true
         }
+        more.isHidden = vm.waitingOn == nil || vm.waitingMore == 0 || !prBadge.isHidden
+        more.text = "+\(vm.waitingMore) more"
+        more.font = Fonts.ui(.sansMedium, TypeScale.size(12.5))
+        more.textColor = StatusTone.time
         let corner = Self.corner(vm)
         if let corner {
             time.text = corner.word
@@ -179,9 +165,6 @@ final class SessionCell: UICollectionViewListCell {
         let titleH = (22 * k).rounded()
         let metaY = (35 * k).rounded()
         let metaH = (18 * k).rounded()
-        // The mark centers on the title's x-height (font metrics, not the
-        // line box): titles are mostly lowercase, and centering on the
-        // capitals left the mark riding high — the project tile's rule too.
         let mark = Self.markSide
         let titleFont = title.font ?? Fonts.ui(.sansMedium, TypeScale.size(16.5))
         let baseline = titleY + (titleH - titleFont.lineHeight) / 2 + titleFont.ascender
@@ -201,15 +184,17 @@ final class SessionCell: UICollectionViewListCell {
             let size = prBadge.intrinsicContentSize
             prBadge.frame = CGRect(x: b.width - right - size.width, y: metaY + (metaH - size.height) / 2, width: size.width, height: size.height)
             metaRight = prBadge.frame.minX - 10
+        } else if !more.isHidden {
+            let w = ceil(more.sizeThatFits(CGSize(width: 120, height: metaH)).width)
+            more.frame = CGRect(x: b.width - right - w, y: metaY, width: w, height: metaH)
+            metaRight = more.frame.minX - 10
         }
         meta.frame = CGRect(x: x, y: metaY, width: max(0, metaRight - x), height: metaH)
     }
 
-    /// Harness mark side.
     static let markSide: CGFloat = 20
 }
 
-/// Folder row: icon, name, count, chevron.
 final class FolderCell: UICollectionViewListCell {
     static var height: CGFloat { (46 * TypeScale.factor).rounded() }
 
@@ -244,8 +229,6 @@ final class FolderCell: UICollectionViewListCell {
     }
 }
 
-/// Foldable section header (desktop sidebar style): name, count, a live
-/// glyph when something inside is working, and a disclosure chevron.
 final class SectionHeaderCell: UICollectionViewListCell {
     struct State: Equatable {
         let id: String

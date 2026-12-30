@@ -1,9 +1,3 @@
-//! MCP elicitations (`mcpServer/elicitation/request`): an MCP server asking
-//! the person for input in the middle of its tool call, whatever the
-//! approval policy. A flat form of choices, yes/no and short text becomes
-//! questions for the input bridge; any other shape is declined — a valid
-//! answer the server handles, where a JSON-RPC error failed its tool call.
-
 use serde_json::{Map, Value, json};
 use zeron_proto::{UserInputAnswer, UserInputQuestion};
 
@@ -13,12 +7,10 @@ enum Kind {
         integer: bool,
     },
     Boolean,
-    /// One of `values`, shown as the matching `labels`.
     Choice {
         values: Vec<String>,
         labels: Vec<String>,
     },
-    /// Any of them.
     Choices {
         values: Vec<String>,
         labels: Vec<String>,
@@ -33,12 +25,9 @@ struct Field {
     question_id: String,
 }
 
-/// A form the input bridge can ask; [`Form::response`] turns the answers
-/// into the elicitation's reply.
 pub(super) struct Form {
     fields: Vec<Field>,
     pub(super) questions: Vec<UserInputQuestion>,
-    /// An empty form: a plain confirmation, asked as Accept / Decline.
     confirm_id: Option<String>,
 }
 
@@ -46,8 +35,6 @@ pub(super) fn decline() -> Value {
     json!({ "action": "decline" })
 }
 
-/// `None` for anything but a flat `form` of supported fields (URL and
-/// device-verification modes, nested or free-form schemas).
 pub(super) fn form(params: &Value) -> Option<Form> {
     match params.get("mode").and_then(Value::as_str) {
         Some("form") | None => {}
@@ -80,6 +67,7 @@ pub(super) fn form(params: &Value) -> Option<Form> {
 
     if properties.is_empty() {
         let question = UserInputQuestion {
+            note: None,
             id: super::new_message_id(),
             header,
             question: if message.is_empty() {
@@ -124,6 +112,7 @@ pub(super) fn form(params: &Value) -> Option<Form> {
             Kind::Text | Kind::Number { .. } => (Vec::new(), false),
         };
         let question = UserInputQuestion {
+            note: None,
             id: super::new_message_id(),
             header: header.clone(),
             question: text,
@@ -211,8 +200,6 @@ fn kind(field: &Value) -> Option<Kind> {
 }
 
 impl Form {
-    /// The elicitation reply for `answers`. No answer at all (the person
-    /// went away), a missing required field or an unreadable one declines.
     pub(super) fn response(&self, answers: &[UserInputAnswer]) -> Value {
         let labels = |id: &str| -> Option<&[String]> {
             answers
@@ -317,7 +304,6 @@ mod tests {
         });
         let form = form(&params).expect("supported form");
         assert_eq!(form.questions.len(), 5);
-        // The server's message leads the first question.
         assert!(form.questions[0].question.starts_with("Pick a target\n\n"));
         assert!(
             form.questions[1..]
@@ -355,12 +341,10 @@ mod tests {
                 "env": "dev", "count": 3, "force": true, "tags": ["a", "b"], "note": "none"
             }})
         );
-        // A required field left empty, or an unreadable number, declines.
         assert_eq!(form.response(&answers[..1]), decline());
         let mut bad = answers.clone();
         bad[1].labels = vec!["three".into()];
         assert_eq!(form.response(&bad), decline());
-        // Nobody answered.
         assert_eq!(form.response(&[]), decline());
     }
 

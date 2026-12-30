@@ -1,23 +1,16 @@
 import UIKit
 
-/// A glass capsule that floats above the bottom chrome for a few seconds,
-/// with an optional button ("Archived · Undo"). One at a time.
 final class Toast: UIView {
     private static weak var current: Toast?
     private let glass = Glass.surface()
     private var dismissWork: DispatchWorkItem?
 
-    /// `above`: a view of the screen's own (the composer) to float over
-    /// instead of the tab chrome.
     static func show(_ text: String, action: String? = nil, in window: UIWindow?, above anchor: UIView? = nil, handler: (() -> Void)? = nil) {
         guard let window else { return }
         current?.dismiss(animated: false)
         let toast = Toast(text: text, action: action, handler: handler)
         toast.translatesAutoresizingMaskIntoConstraints = false
         window.addSubview(toast)
-        // Sit just above the bottom chrome actually on screen (the "New
-        // session" accessory or the tab bar — expanded or minimized), not at a
-        // fixed height that floats over list rows.
         let gap: CGFloat = 12
         var top = chromeTop(in: window)
         if let anchor, anchor.window === window {
@@ -32,7 +25,6 @@ final class Toast: UIView {
         toast.present()
     }
 
-    /// Top edge of the bottom chrome in window coordinates.
     private static func chromeTop(in window: UIWindow) -> CGFloat {
         var top = window.bounds.height - window.safeAreaInsets.bottom
         var shell = window.rootViewController as? MainTabController
@@ -42,8 +34,6 @@ final class Toast: UIView {
         if let bar = shell?.bottomBarFrame(in: window) {
             top = min(top, bar.minY)
         }
-        // A pushed screen's own bottom bar (e.g. the composer) isn't tab
-        // chrome; keep clear of the keyboard / home indicator either way.
         return top
     }
 
@@ -60,7 +50,6 @@ final class Toast: UIView {
         stack.spacing = 14
         stack.alignment = .center
         if let action {
-            // A small filled capsule in the text color, like the desktop's.
             var c = UIButton.Configuration.filled()
             c.title = action
             c.baseBackgroundColor = Palette.text

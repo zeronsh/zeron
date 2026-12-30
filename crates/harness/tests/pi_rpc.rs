@@ -7,7 +7,6 @@ use zeron_proto::{AgentEvent, DoneStatus, RunRequest, SandboxLevel};
 fn harness() -> PiHarness {
     PiHarness::new()
         .with_executable(env!("CARGO_BIN_EXE_harness-pi-fixture"))
-        // Never consult the developer's own Pi settings.
         .with_agent_dir(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("pi-rpc-agent"))
         .with_graces(Duration::from_millis(100), Duration::from_millis(100))
 }
@@ -23,12 +22,16 @@ fn request(cwd: &std::path::Path, prompt: &str) -> RunRequest {
         auto_approve: true,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         resume: None,
         attachments: vec![],
         worktree: None,
         mcp: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
@@ -107,7 +110,6 @@ async fn terminal_contract_handles_normal_errors_retries_compaction_and_consumed
 #[tokio::test]
 async fn nested_agent_environment_is_not_inherited() {
     if std::env::var_os("CLAUDECODE").is_none() {
-        // Re-run in a private environment; never mutate this process's env.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -169,8 +171,6 @@ async fn resumes_the_same_session_after_process_shutdown() {
 
 #[tokio::test]
 async fn unrestorable_session_starts_fresh_with_a_visible_notice() {
-    // The engine resumes a chat's stored id on every dispatch, so a hard error
-    // here would leave the chat unusable for good.
     let dir = tempfile::tempdir().unwrap();
     let (c, tx, _) = controls();
     drop(tx);
@@ -319,7 +319,6 @@ async fn steering_mode_is_selected_only_while_unconfigured() {
             ),
             "{events:?}"
         );
-        // Pi persists set_steering_mode globally: an explicit choice must survive.
         assert_eq!(
             std::fs::read_to_string(dir.path().join("steering-mode")).ok(),
             configured.is_none().then(|| "all".to_string()),
@@ -503,12 +502,9 @@ async fn steering_burst_reaches_one_model_step_and_confirms_each_message_on_cons
         })
         .await
         .unwrap();
-        // Exceed the engine mailbox size and include duplicate text. Delivery
-        // receipts must still be one per original message, in the original order.
         let prompts: Vec<_> = (0..40)
             .map(|i| {
                 if i == 20 {
-                    // A command name without '/' is still ordinary user text.
                     "noop".into()
                 } else {
                     format!("redirect {}", i / 2)
@@ -765,8 +761,6 @@ async fn late_extension_notifications_do_not_reopen_completed_turns() {
     );
 }
 
-/// A model or thinking switch reaches the live process before the message
-/// it was sent with: no new process, no lost session.
 #[tokio::test]
 async fn a_model_switch_applies_to_the_live_process() {
     let dir = tempfile::tempdir().unwrap();
@@ -824,8 +818,6 @@ async fn compaction_after_the_settle_barrier_still_ends_the_turn() {
     assert_eq!(dones, [DoneStatus::Completed], "{events:?}");
 }
 
-/// Pi idle with input it never starts has no settle event coming: the turn
-/// settles at the bound instead of staying Working.
 #[tokio::test]
 async fn idle_with_queued_input_settles_at_the_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -885,7 +877,6 @@ async fn extension_errors_and_stdout_noise_do_not_fail_the_turn() {
     }
 }
 
-/// Pi refusing a steer fails that message, not the turn it was sent into.
 #[tokio::test]
 async fn a_rejected_steer_reports_and_the_turn_goes_on() {
     let dir = tempfile::tempdir().unwrap();

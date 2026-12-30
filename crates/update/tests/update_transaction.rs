@@ -1,11 +1,3 @@
-//! An update's failure paths, with real processes: this test binary, copied
-//! into a real `app/<version>/` layout, plays both the old and the new engine. It
-//! really replaces itself with the new binary, really gets killed by the watchdog,
-//! and really crashes (`abort`) at each step. The test plays the service manager,
-//! starting `app/current/zeron` until the update has settled.
-//!
-//! The databases here are plain files, since only their bytes matter to the backup.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -20,7 +12,6 @@ fn this_version() -> String {
     let exe = std::env::current_exe().unwrap();
     let exe = std::fs::canonicalize(exe).unwrap();
     let dir = exe.parent().unwrap();
-    // On Windows: a trial is told where it's installed; once there, a file says.
     #[cfg(windows)]
     {
         if std::env::var_os(zeron_update::INSTALLED_AT_ENV).is_some() {
@@ -28,7 +19,6 @@ fn this_version() -> String {
         }
         std::fs::read_to_string(dir.join("zeron-version")).unwrap_or_else(|_| "1.0.0".into())
     }
-    // A macOS bundle says in its Info.plist; a versioned folder is its name.
     #[cfg(unix)]
     {
         if dir.ends_with("Contents/MacOS") {
@@ -48,15 +38,12 @@ fn migrate(data: &Path) {
     std::fs::write(docs(data).with_file_name("docs.sqlite3-wal"), "a new wal").unwrap();
 }
 
-/// The engine: settle what's outstanding; on trial, do what this version's
-/// `behavior` file says; otherwise note that it's up, as a normal start would be.
 #[test]
 fn fake_engine() {
     let Some(data) = std::env::var_os(DATA_ENV).map(PathBuf::from) else {
         return;
     };
     let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-    // Before anything can move this executable (a commit does).
     let version = this_version();
     let options = BootOptions {
         watchdog_args: ["--exact", "fake_watchdog", "--test-threads=1", "--nocapture"]
@@ -70,8 +57,6 @@ fn fake_engine() {
         std::process::exit(4);
     }
     if transaction::in_trial() {
-        // Beside the exe, or for Windows beside the exe's folder (the commit moves
-        // the exe away from it).
         let behavior = std::fs::read_to_string(exe.with_file_name("behavior")).unwrap();
         match behavior.trim() {
             "ok" => {
@@ -84,14 +69,11 @@ fn fake_engine() {
                 migrate(&data);
                 std::process::exit(1);
             }
-            // What the engine does on SIGTERM during its trial: says so, and
-            // drains like any stop.
             "interrupted" => {
                 migrate(&data);
                 transaction::note_trial_interrupted();
                 std::process::exit(0);
             }
-            // What the panic hook does during a trial.
             "panics" => {
                 migrate(&data);
                 transaction::note_trial_panicked("index out of bounds: the len is 0 but the index is 3");
@@ -104,8 +86,6 @@ fn fake_engine() {
             }
             "hang" => {
                 migrate(&data);
-                // Long past any deadline here, but finite: if the watchdog ever
-                // stops working this fails rather than holding the suite up.
                 std::thread::sleep(Duration::from_secs(45));
                 std::process::exit(0);
             }
@@ -126,14 +106,8 @@ fn fake_engine() {
     std::process::exit(0);
 }
 
-/// Set for an engine that, like the app's background engine, keeps running
-/// after it's up and carries out the next update asked of it itself.
 const STAYS_ENV: &str = "FAKE_ENGINE_STAYS";
 
-/// What `run_managed` does for `ApplyUpdate` with no app and no service
-/// manager: refuse unless this process will start the trial (`starts_here`),
-/// else stop and run `boot` again, which becomes the new version in place.
-/// Waits for a `next` file in the data directory; a `done` file ends it.
 fn stay_for_the_next_update(data: &Path, options: &BootOptions) {
     let note = |what: &str| {
         use std::io::Write as _;
@@ -150,7 +124,6 @@ fn stay_for_the_next_update(data: &Path, options: &BootOptions) {
                 note("refused");
                 continue;
             }
-            // Doesn't return when it hands over.
             let booted = transaction::boot(data, options, || -> anyhow::Result<()> { Ok(()) });
             note(&format!("stranded {booted:?}"));
             std::process::exit(3);
@@ -172,11 +145,8 @@ struct Rig {
     _dir: tempfile::TempDir,
     data: PathBuf,
     app: PathBuf,
-    /// A macOS app install instead of a versioned one.
     mac: Option<MacRig>,
-    /// A Windows install: its folder and the new exe's.
     windows: Option<(PathBuf, PathBuf)>,
-    /// `ZERON_DEVICE_PLATFORM` for the engine's starts.
     platform: Option<&'static str>,
 }
 
@@ -219,8 +189,6 @@ impl Rig {
         rig
     }
 
-    /// The same, as a Windows install: `zeron.exe`, and the new one in a folder of
-    /// its own inside the installation's.
     #[cfg(windows)]
     fn new_windows(behavior: &str) -> Self {
         let mut rig = Self::new(behavior);
@@ -236,7 +204,6 @@ impl Rig {
         rig
     }
 
-    /// The same, as a macOS app: the installed bundle, and the new one beside it.
     fn new_mac(behavior: &str) -> Self {
         let mut rig = Self::new(behavior);
         let applications = rig.data.parent().unwrap().join("Applications");
@@ -271,8 +238,6 @@ impl Rig {
         let dir = self.app.join(version);
         std::fs::create_dir_all(&dir).unwrap();
         let exe = std::env::current_exe().unwrap();
-        // A copy, not a hard link: which name a process's image goes by decides
-        // things here, and links to one file across installs muddle that.
         std::fs::copy(&exe, dir.join("zeron")).unwrap();
         std::fs::write(dir.join("behavior"), behavior).unwrap();
     }
@@ -286,7 +251,6 @@ impl Rig {
     fn request(&self, restart: RestartMode, deadline_secs: u64) -> String {
         let requested =
             transaction::request(&self.data, self.layout(), "1.0.0", "2.0.0", restart).unwrap();
-        // The real deadline is minutes; these tests have seconds.
         let mut record = requested.clone();
         record.deadline_secs = deadline_secs;
         std::fs::write(
@@ -301,8 +265,6 @@ impl Rig {
         RestartMode::Service { unit: "no-such-unit-for-this-test.service".into() }
     }
 
-    /// One start of the service, as a service manager makes it: whatever
-    /// `current` is at that moment.
     fn start(&self, crash_at: Option<&str>) -> std::process::ExitStatus {
         let installed = match (&self.mac, &self.windows) {
             (Some(mac), _) => mac.bundle.join("Contents/MacOS/zeron"),
@@ -327,8 +289,6 @@ impl Rig {
         status
     }
 
-    /// Keep restarting, as a service manager would, until the update is settled
-    /// and a normal start has happened.
     fn run_until_settled(&self) {
         for _ in 0..8 {
             self.start(None);
@@ -379,7 +339,6 @@ impl Rig {
         self.assert_no_bundles_left();
     }
 
-    /// Set aside or half-installed bundles go once nothing runs from them.
     #[track_caller]
     fn assert_no_bundles_left(&self) {
         let Some(mac) = &self.mac else { return };
@@ -391,8 +350,6 @@ impl Rig {
                 .filter(|name| name != "Zeron.app")
                 .collect()
         };
-        // What the engine does a moment after committing: at the commit itself
-        // the old version's watchdog is still on its way out of the old bundle.
         let waited = Instant::now();
         while !left().is_empty() && waited.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
@@ -443,7 +400,6 @@ mod versioned {
     }
 
     impl Rig {
-        /// Versions installed long ago, never run here.
         fn install_old(&self, versions: &[&str]) {
             for version in versions {
                 std::fs::create_dir_all(self.app.join(version)).unwrap();
@@ -451,8 +407,6 @@ mod versioned {
             }
         }
 
-        /// What `app/` holds once a moment after the commit has passed (the old
-        /// version's watchdog runs from its folder until then).
         fn app_settles_to(&self, expected: &[&str]) {
             let left = || -> Vec<String> {
                 let mut names: Vec<String> = std::fs::read_dir(&self.app)
@@ -463,7 +417,6 @@ mod versioned {
                 names.sort();
                 names
             };
-            // The engine's own later tidy, as this platform has it.
             let kept = if self.platform == Some("cloud") { 0 } else { 1 };
             let record = self.record();
             let abandoned = matches!(record.phase, Phase::RolledBack | Phase::Failed)
@@ -477,9 +430,6 @@ mod versioned {
         }
     }
 
-    /// Every version a machine ever ran used to stay on its disk. A Cloud machine's
-    /// disk is copied back in on every wake, with all of it read in beside the
-    /// engine that's starting, so each one kept slowed every wake after.
     #[test]
     fn a_settled_update_keeps_the_version_before_except_on_cloud() {
         for (platform, expected) in [
@@ -489,7 +439,6 @@ mod versioned {
             let mut rig = Rig::new("ok");
             rig.platform = platform;
             rig.install_old(&["0.8.0", "0.9.0"]);
-            // The engine `zeron headless` runs, as the release ships it.
             for version in ["1.0.0", "2.0.0"] {
                 std::fs::write(rig.app.join(version).join("zeron-engine"), "desktop").unwrap();
             }
@@ -497,8 +446,6 @@ mod versioned {
             rig.run_until_settled();
             rig.assert_updated(&id);
             rig.app_settles_to(expected);
-            // Kept everywhere, Cloud too: `zeron headless` runs it (a Cloud
-            // machine once left it out, and never came online).
             assert!(rig.app.join("2.0.0/zeron-engine").exists(), "platform {platform:?}");
         }
     }
@@ -513,7 +460,6 @@ mod versioned {
         rig.app_settles_to(&["1.0.0", "current"]);
     }
 
-    /// Machines that piled versions up before this get tidied on their next start.
     #[test]
     fn a_start_after_a_settled_update_removes_what_piled_up() {
         let mut rig = Rig::new("ok");
@@ -527,9 +473,6 @@ mod versioned {
         rig.app_settles_to(&["2.0.0", "current"]);
     }
 
-    /// A wake updates before it answers. A bad release's rollback has to end with
-    /// the old version up and answering, and with that boot not trying it again,
-    /// or a machine would go round for as long as the release stayed out.
     #[test]
     fn a_boot_doesnt_try_again_a_release_it_went_back_from() {
         for (behavior, deadline) in [("exit-1", 60), ("gives-up", 60), ("hang", 2)] {
@@ -541,14 +484,10 @@ mod versioned {
             rig.run_until_settled();
             rig.assert_back_on_the_old_version(&id, Phase::RolledBack);
             assert_eq!(reason("2.0.0"), Some(zeron_update::BootSkipReason::WentBack), "{behavior}");
-            // The next release is a new chance.
             assert_eq!(reason("2.0.1"), None, "{behavior}");
         }
     }
 
-    /// The machine going to sleep (or the service restarting) mid-trial isn't the
-    /// release's fault: back on the old version for now, saying so, and the next
-    /// boot tries the release again instead of leaving it for good.
     #[test]
     fn a_trial_stopped_from_outside_goes_back_and_is_tried_again() {
         let rig = Rig::new("interrupted");
@@ -561,12 +500,9 @@ mod versioned {
         assert!(reason.starts_with("Zeron was stopped while it was trying the new version"), "{reason}");
         assert!(reason.ends_with("will try 2.0.0 again."), "{reason}");
         assert_eq!(zeron_update::boot_skip_reason(&rig.data, "2.0.0", "1.0.0"), None);
-        // Kept for the next try, unlike a release it gave up on.
         assert!(rig.app.join("2.0.0").join("zeron").exists());
     }
 
-    /// A trial that crashes says what it said, so a rollback found later can be
-    /// explained without its log.
     #[test]
     fn a_trial_that_panics_goes_back_saying_why() {
         let rig = Rig::new("panics");
@@ -610,7 +546,6 @@ mod versioned {
         assert_eq!(rig.record().report().state, zeron_update::UpdateState::RolledBack);
     }
 
-    /// A clean exit is still a failed trial, whatever a service manager makes of it.
     #[test]
     fn a_new_binary_that_exits_cleanly_goes_back() {
         let rig = Rig::new("exit-0");
@@ -641,8 +576,6 @@ mod versioned {
         assert!(reason.contains("went back to 1.0.0"), "{reason}");
     }
 
-    /// The hang: only the watchdog can end it. It's a sibling of the real process,
-    /// from the old version, and it kills the new one at the deadline.
     #[test]
     fn a_new_binary_that_hangs_is_stopped_at_the_deadline_and_goes_back() {
         let rig = Rig::new("hang");
@@ -660,12 +593,9 @@ mod versioned {
         assert!(reason.contains("didn't finish starting"), "{reason}");
     }
 
-    /// The desktop app starts its engine when the port goes quiet. Doing that during
-    /// a trial must not be taken for the trial having failed.
     #[test]
     fn a_second_start_during_a_trial_leaves_the_trial_alone() {
         let rig = Rig::new("hang");
-        // Long enough that a slow machine's second start still lands inside it.
         let id = rig.request(Rig::service(), 8);
         std::thread::scope(|scope| {
             let trial = scope.spawn(|| rig.start(None));
@@ -688,8 +618,6 @@ mod versioned {
         9
     }
 
-    /// With nothing to restart it (the desktop app closed), the watchdog itself
-    /// starts the old version. This test starts nothing after the first start.
     #[test]
     fn with_no_service_manager_the_watchdog_brings_the_old_version_back() {
         for (behavior, deadline) in [("exit-1", 60), ("exit-0", 60), ("hang", 2)] {
@@ -705,10 +633,6 @@ mod versioned {
         }
     }
 
-    /// A crash at each step of a good update. Up to the point where the new version
-    /// has been started, starting again simply carries on; once it has, the old
-    /// version can't know how far it got and goes back; from the moment `current`
-    /// moves, it's done.
     #[test]
     fn a_crash_at_any_step_of_a_good_update_lands_somewhere_whole() {
         enum Lands {
@@ -736,8 +660,6 @@ mod versioned {
         }
     }
 
-    /// A crash at each step of going back: the restore finishes before anything
-    /// opens the databases, and the record ends up true.
     #[test]
     fn a_crash_at_any_step_of_going_back_still_gets_back() {
         for step in ["restore-marked", "restore-partial", "restored", "rollback-recorded"] {
@@ -754,8 +676,6 @@ mod versioned {
         }
     }
 
-    /// `current` is what boots, so the new version can't be run by mistake while the
-    /// old one has a restore to finish.
     #[test]
     fn the_new_version_refuses_to_start_during_a_restore() {
         let rig = Rig::new("migrate-then-exit");
@@ -781,8 +701,6 @@ mod versioned {
         assert_eq!(rig.record().report().state, zeron_update::UpdateState::Failed);
     }
 
-    /// A binary that can't even be started: it never ran, so nothing was restored
-    /// and there's no second start to wait for.
     #[test]
     fn a_new_binary_that_cannot_be_started_leaves_it_on_the_old_version() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -797,8 +715,6 @@ mod versioned {
         rig.assert_back_on_the_old_version(&id, Phase::Failed);
     }
 
-    /// Someone ran the installer mid-update: that version owns the data now, and
-    /// restoring over it could lose what it wrote.
     #[test]
     fn a_third_version_installed_meanwhile_is_left_alone() {
         let rig = Rig::new("migrate-then-exit");
@@ -816,9 +732,6 @@ mod versioned {
 
 }
 
-/// Windows: no replacing a process, so the old one starts the new exe and stays on
-/// as the watchdog (the test plays the app, which starts the engine again). A
-/// running exe can be renamed, and that's the commit.
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -867,8 +780,6 @@ mod windows {
     }
 }
 
-/// A macOS app: the same rule with the bundle in `current`'s place. The bundle
-/// only changes at the commit, in one atomic swap.
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;
@@ -928,8 +839,6 @@ mod mac {
         }
     }
 
-    /// An engine that stays up, started once with no app and no service
-    /// manager: nothing else ever starts an engine, as on m1-laptop.
     fn start_headless(rig: &Rig) -> std::process::Child {
         Command::new(rig.mac.as_ref().unwrap().bundle.join("Contents/MacOS/zeron"))
             .args(["--exact", "fake_engine", "--test-threads=1", "--nocapture"])
@@ -941,7 +850,6 @@ mod mac {
             .unwrap()
     }
 
-    /// The 3.0.0 release, and an update to it asked of the running engine.
     fn ask_for_the_next_update(rig: &Rig, behavior: &str) -> String {
         let mac = rig.mac.as_ref().unwrap();
         let incoming = mac.bundle.with_file_name(".Zeron.app.new-next");
@@ -954,11 +862,6 @@ mod mac {
         id
     }
 
-    /// m1-laptop, Nov 11. The background engine had become 0.2.138 as an
-    /// update's trial, so it ran from `.Zeron.app.new-<id>`, which its commit
-    /// renamed to `Zeron.app`. Asked from another device for the next update,
-    /// with the app closed, it stopped, didn't recognise its own installation,
-    /// and nothing started again. Now it becomes the new version itself.
     #[test]
     fn a_headless_engine_from_an_earlier_update_carries_out_the_next() {
         let rig = Rig::new_mac("ok");
@@ -966,7 +869,6 @@ mod mac {
         let mut engine = start_headless(&rig);
         wait_until(&rig, "2.0.0");
         rig.assert_updated(&first);
-        // Still running, from a path that's gone.
         assert!(engine.try_wait().unwrap().is_none(), "the engine stopped");
         assert!(!rig.mac.as_ref().unwrap().incoming.exists());
 
@@ -975,15 +877,11 @@ mod mac {
         let record = rig.record();
         assert_eq!((record.id.as_str(), record.phase), (second.as_str(), Phase::Updated));
         assert_eq!(rig.current(), "3.0.0");
-        // The same process throughout: what macOS attributes to the app.
         assert!(engine.try_wait().unwrap().is_none(), "the engine stopped");
         std::fs::write(rig.data.join("done"), "").unwrap();
         engine.wait().unwrap();
     }
 
-    /// The same engine, and a next release that dies on trial: the watchdog
-    /// (started from the installed bundle: this engine's own path is gone)
-    /// puts the data back and starts the installed version again.
     #[test]
     fn a_failed_trial_from_a_headless_engine_rolls_back_and_comes_back_up() {
         let rig = Rig::new_mac("ok");
@@ -993,7 +891,6 @@ mod mac {
 
         let second = ask_for_the_next_update(&rig, "migrate-then-exit");
         let _ = engine.wait();
-        // Not ours to start: the watchdog relaunches the installed engine.
         let waited = Instant::now();
         while !(rig.record().id == second && rig.record().phase_finished()
             && rig.last_ran().as_deref() == Some("2.0.0")
@@ -1036,8 +933,6 @@ mod mac {
         }
     }
 
-    /// #1037: a bundle something runs from isn't deleted, however finished with
-    /// it the update is, and goes once nothing does.
     #[test]
     fn a_bundle_in_use_is_kept_until_nothing_runs_from_it() {
         let dir = tempfile::tempdir().unwrap();

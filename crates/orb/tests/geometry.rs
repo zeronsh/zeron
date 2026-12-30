@@ -1,6 +1,3 @@
-// MIT: extracted with the orb; see THIRD_PARTY_NOTICES.md.
-//! Smoke tests for the mode painters (moved from zeron-ui, which re-exports this crate).
-
 use zeron_orb::{
     ModeKey, OrbSize, OrbState,
     engine::{MAX_ICON_D, MAX_MORPH_DOTS, MAX_NODE_N, ModeOpts, draw_mode, sanitize_mode_opts},
@@ -50,20 +47,12 @@ fn reduced_motion_frame_is_deterministic() {
 
 #[test]
 fn solve_cycle_survives_float_boundary_move_counts() {
-    // `move_count` is a public `ModeOpts` knob. Certain values put the slot
-    // boundary exactly on a float rounding edge, where `tc / slot_dur` reaches
-    // `2 * count` even though the `tc < 2 * count * slot_dur` guard passed —
-    // which used to underflow `2*count-1-slot` to `usize::MAX` and panic.
-    //
-    // Sweep enough move counts and adjacent float values to exercise rounding
-    // at both forward and reverse slot boundaries.
     const SLOT_DUR: f32 = 0.58;
     let resolved = resolve_preset(OrbState::Solving, OrbSize::Avatar);
     for count in 1..40u32 {
         let mut opts = resolved.opts.clone();
         opts.move_count = Some(count as f32);
         for c in 1..=count {
-            // Step onto the largest float strictly below each slot boundary.
             let boundary = 2.0 * c as f32 * SLOT_DUR;
             for t in [
                 f32::from_bits(boundary.to_bits() - 1),
@@ -162,11 +151,6 @@ fn legacy_all_constant_keeps_its_original_array_shape() {
     assert_eq!(original_nine.len(), 9);
     assert_eq!(OrbState::ALL_STATES.len(), 12);
 }
-/// Strokes are painted at their exact colour, one `Path` per segment. Batching
-/// them into shared paths was tried and reverted for visibly brightening the
-/// web (see `paint.rs`), so what matters now is that every alpha the engine
-/// emits is in range and finite — a stroke painter has no clamping to hide
-/// behind.
 #[test]
 fn stroke_colours_are_paintable() {
     let resolved = resolve_preset(OrbState::Connecting, OrbSize::Avatar);
@@ -195,8 +179,6 @@ fn stroke_colours_are_paintable() {
 
 #[test]
 fn adversarial_mode_opts_stay_bounded_and_finite() {
-    // Power-user knobs used to accept Inf / huge finites and OOM or NaN.
-    // draw_mode_into sanitizes first; geometry must stay finite and small.
     let cases: &[(ModeKey, ModeOpts)] = &[
         (
             ModeKey::Web,
@@ -291,16 +273,14 @@ fn adversarial_mode_opts_stay_bounded_and_finite() {
             o.node_n = Some(MAX_NODE_N * 10.0);
         }),
     );
-    // node_n capped → dots include nodes + a few signal packets
     assert!(web.dots.len() < MAX_NODE_N as usize + 100);
 
-    // The base mode is irrelevant here: the sanitizer is what is on trial.
     let clean = sanitize_mode_opts(&ModeOpts::fill(ModeKey::Web, |o| {
         o.node_n = Some(f32::INFINITY);
         o.lat_rings = Some(-3.0);
         o.icon_d = Some(f32::NAN);
     }));
-    assert_eq!(clean.node_n, None); // non-finite → dropped
-    assert_eq!(clean.lat_rings, Some(1.0)); // clamped up
+    assert_eq!(clean.node_n, None);
+    assert_eq!(clean.lat_rings, Some(1.0));
     assert_eq!(clean.icon_d, None);
 }

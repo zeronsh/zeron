@@ -1,14 +1,3 @@
-/**
- * The relay layer's offline queue (docs/design/relay-layer.md): updates from a
- * device to a chat's host, held until the host has saved them, then deleted.
- *
- * A separate table from `rows` on purpose. Deleting from the middle of `rows`
- * would leave holes in the seq space, and older clients redial forever on a
- * hole. This table can't affect them, and its deletes can't touch stored rows.
- *
- * Created on first use, so a room with the layer off never has one.
- */
-
 import { appendRow, MAX_ROW_BYTES } from "./chat-log";
 
 export interface QueueRow {
@@ -27,8 +16,6 @@ export const ensureRelayQueue = (sql: SqlStorage): void => {
   );
 };
 
-/** Hold one update. A replay of a batch still queued writes nothing. A replay
- * of one already delivered is stored again, and importing it is a no-op. */
 export const enqueueRow = (
   sql: SqlStorage,
   device: string,
@@ -62,26 +49,18 @@ export function* queueRows(sql: SqlStorage): Generator<QueueRow> {
   }
 }
 
-/** Delete rows the chat's host has saved. Named by batch id, never by position,
- * so a late or repeated `delivered` can't delete a newer row. The caller has
- * checked that this device hosts the chat. */
 export const markDelivered = (sql: SqlStorage, batchIds: string[]): void => {
   for (const batchId of batchIds) {
     sql.exec("DELETE FROM relay_queue WHERE batch_id = ?", batchId);
   }
 };
 
-/** With no registry to ask, the one thing still knowable: a device can't confirm
- * its own message, which would drop it with the host never having seen it. */
 export const markDeliveredByOthers = (sql: SqlStorage, device: string, batchIds: string[]): void => {
   for (const batchId of batchIds) {
     sql.exec("DELETE FROM relay_queue WHERE batch_id = ? AND device != ?", batchId, device);
   }
 };
 
-/** A Loro version vector as `VersionVector::encode` writes it (a postcard map of
- * peer id to counter), or null if it isn't one. Read only to compare versions:
- * the room still never parses an update. */
 export const decodeVersion = (bytes: Uint8Array): Map<bigint, number> | null => {
   let at = 0;
   const varint = (): bigint | null => {
@@ -106,7 +85,6 @@ export const decodeVersion = (bytes: Uint8Array): Map<bigint, number> | null => 
   return at === bytes.byteLength ? version : null;
 };
 
-/** `next` holds everything `previous` does. */
 export const versionIncludes = (next: Map<bigint, number>, previous: Map<bigint, number>): boolean => {
   for (const [peer, counter] of previous) {
     if ((next.get(peer) ?? 0) < counter) return false;
@@ -114,13 +92,9 @@ export const versionIncludes = (next: Map<bigint, number>, previous: Map<bigint,
   return true;
 };
 
-/** Whether this room ever held a queue. */
 export const hasRelayQueue = (sql: SqlStorage): boolean =>
   [...sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relay_queue'")].length > 0;
 
-/** Move every queued row into the stored log: a reader that can't use the queue
- * is here, or the layer has been turned off. Rows and deletes commit together,
- * so an acked message is always in one or the other. Returns what was stored. */
 export const drainQueueIntoRows = (
   sql: SqlStorage,
   receivedAt: number

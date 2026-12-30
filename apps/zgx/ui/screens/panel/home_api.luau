@@ -1,17 +1,7 @@
--- The panel home's host calls (src/session_home.rs), one place, so a
--- fixture stands in for them. Each a promise; a refusal's message is the
--- engine's words, or "unsupported" from an engine before run actions.
---
---   api.actions(space, device?)                 { actions, importable, issue? }
---   api.save_action(space, device?, draft)      the same, after: `draft` is
---                                               { id?, name, command, icon, setup }
---   api.delete_action(space, device?, id)       the same, after
---   api.run_action(space, chat, device?, id)    its terminal's id
+-- The panel home's host calls (src/session_home.rs), one place, so a fixture stands in for them.
 
 local M = {}
 
--- A host without the call (one from before them, a fixture's) refuses it
--- as an engine from before run actions does: "unsupported".
 local function call(name: string, arg: any): any
 	local ok, promise = pcall(ui.call, name, arg)
 	if ok then

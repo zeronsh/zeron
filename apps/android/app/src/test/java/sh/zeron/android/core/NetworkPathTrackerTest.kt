@@ -53,7 +53,6 @@ class NetworkPathTrackerTest {
         tracker.seed("100/1")
         tracker.update(null)
         tracker.update("101/0!")
-        // The core treats coming back online as a path change itself.
         assertEquals(listOf("offline", "online"), calls)
     }
 
@@ -65,7 +64,6 @@ class NetworkPathTrackerTest {
         tracker.update("100/1!")
         tracker.setBlocked(false)
         assertTrue(tracker.online)
-        // Nothing can be torn down twice: moving while cut off is covered by coming back.
         assertEquals(listOf("offline", "online"), calls)
     }
 
@@ -92,7 +90,6 @@ class NetworkPathTrackerTest {
     fun a_new_client_gets_the_state_read_at_launch() {
         tracker.seed("100/1")
         tracker.setBlocked(true)
-        // AppModel.start() passes this straight to a client that defaults to online.
         assertFalse(tracker.online)
     }
 }

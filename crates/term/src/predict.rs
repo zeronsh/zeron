@@ -1,38 +1,9 @@
-//! Local echo prediction for terminals on other devices.
-//!
-//! A keystroke to a remote shell can't show until its echo crosses the
-//! network twice. The predictor paints typed characters at the cursor right
-//! away and lets the host's echo confirm them, so typing feels local while the
-//! screen stays the host's truth:
-//!
-//! - **Trust is earned per run of typing.** A run starts after Enter, a
-//!   control key or a misprediction, and only once the host has drawn
-//!   something since. Its first character is held back until the host echoes
-//!   it — the right character in the predicted cell, with the cursor moved
-//!   past it (a blank cell "matching" a space proves nothing) — and only then
-//!   are the run's characters painted ahead of their echo. A password prompt
-//!   never echoes, so nothing typed into one is ever painted.
-//! - **Trust is lost the moment the host stops echoing.** Output that
-//!   confirms none of the run's pending characters (a `Passphrase:` prompt
-//!   appearing mid-run), or a cursor that left the run's row, ends it.
-//! - **The host always wins.** Each output batch checks every prediction
-//!   against the cell it claimed: a match retires it, a different character
-//!   past its echo deadline wipes every prediction and starts a new run.
-//! - **Only where it's safe.** The panel predicts on the primary screen with
-//!   the view at the live bottom and a visible cursor; full-screen programs
-//!   draw what they like, so they get no predictions.
-//! - **Only when it helps.** Predictions show once the measured echo time is
-//!   long enough to notice (with hysteresis), never on a fast link.
-
 use std::time::{Duration, Instant};
 
 use crate::emulator::{CursorSnapshot, Emulator};
 
-/// Echo time above which predictions start showing…
 const SHOW_ABOVE: Duration = Duration::from_millis(30);
-/// …and below which they stop.
 const HIDE_BELOW: Duration = Duration::from_millis(15);
-/// An echo this much later than expected means the prediction was wrong.
 const ECHO_SLACK: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,23 +18,15 @@ struct Prediction {
 #[derive(Debug, Default)]
 pub struct Predictor {
     pending: Vec<Prediction>,
-    /// Current run of typing.
     run: u64,
-    /// The host confirmed a prediction of the current run.
     trusted: bool,
-    /// Smoothed keystroke → output time.
     srtt: Option<Duration>,
-    /// Earliest write still waiting for any output.
     awaiting_since: Option<Instant>,
     showing: bool,
-    /// A run was interrupted and the host hasn't drawn anything since: the
-    /// cursor we'd predict from may still be on the old line.
     awaiting_redraw: bool,
 }
 
 impl Predictor {
-    /// Typed text is about to be written. `cursor` is the host's cursor as
-    /// last drawn; predictions continue from the last pending one.
     pub fn typed(&mut self, text: &str, cursor: CursorSnapshot, cols: usize, now: Instant) {
         if self.awaiting_redraw {
             self.interrupt();
@@ -78,7 +41,6 @@ impl Predictor {
                 Some(last) => (last.row, last.col + 1),
                 None => (cursor.row, cursor.col),
             };
-            // The shell decides how a line wraps; stop at the edge.
             if col + 1 >= cols {
                 return;
             }
@@ -92,8 +54,6 @@ impl Predictor {
         }
     }
 
-    /// Backspace: retract this run's newest unconfirmed character. With
-    /// nothing of ours to take back, what it erases is the shell's business.
     pub fn backspace(&mut self) {
         let run = self.run;
         if let Some(ix) = self.pending.iter().rposition(|p| p.run == run) {
@@ -103,26 +63,21 @@ impl Predictor {
         }
     }
 
-    /// Any other key (Enter, control keys, arrows): the line or the program
-    /// may change under us, so the next run must earn trust again.
     pub fn interrupt(&mut self) {
         self.run += 1;
         self.trusted = false;
         self.awaiting_redraw = true;
     }
 
-    /// Forget everything (resize, screen switch, tab detach).
     pub fn reset(&mut self) {
         self.pending.clear();
         self.interrupt();
     }
 
-    /// A write left for the host.
     pub fn sent(&mut self, now: Instant) {
         self.awaiting_since.get_or_insert(now);
     }
 
-    /// Host output landed in `emulator`: measure, then confirm or refute.
     pub fn output(&mut self, emulator: &Emulator, now: Instant) {
         if let Some(sent) = self.awaiting_since.take() {
             let sample = now.saturating_duration_since(sent);
@@ -148,8 +103,6 @@ impl Predictor {
             .find(|p| p.run == run)
             .is_some_and(|first| cursor.row != first.row)
         {
-            // The host moved to another line (a prompt, a redraw): whatever
-            // we predicted for this one no longer applies.
             self.reset();
             return;
         }
@@ -162,7 +115,6 @@ impl Predictor {
             if echoed {
                 if p.run == run {
                     confirmed_current = true;
-                    // A space over a blank cell would match without any echo.
                     if p.ch != ' ' {
                         trusted = true;
                     }
@@ -174,23 +126,17 @@ impl Predictor {
             }
             true
         });
-        // Output that echoes none of what we're waiting on: the host may have
-        // stopped echoing (a passphrase prompt mid-run). Stop painting ahead
-        // until it confirms again.
         self.trusted = trusted && (confirmed_current || !had_current);
         if wrong {
             self.reset();
         }
     }
 
-    /// When the oldest pending prediction is due, so a silent host still
-    /// gets its stale predictions withdrawn.
     pub fn next_deadline(&self) -> Option<Instant> {
         let deadline = self.echo_deadline();
         self.pending.iter().map(|p| p.at + deadline).min()
     }
 
-    /// Withdraw predictions past their deadline without new output.
     pub fn expire(&mut self, now: Instant) -> bool {
         let deadline = self.echo_deadline();
         if self
@@ -208,7 +154,6 @@ impl Predictor {
         self.srtt.unwrap_or(SHOW_ABOVE) * 2 + ECHO_SLACK
     }
 
-    /// Cells to paint over the host's screen, and where the cursor goes.
     pub fn overlay(&self) -> (Vec<(usize, usize, char)>, Option<CursorSnapshot>) {
         if !self.showing || !self.trusted {
             return (Vec::new(), None);
@@ -225,7 +170,6 @@ impl Predictor {
         (cells, cursor)
     }
 
-    /// Smoothed keystroke → output time, once measured.
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
     }
@@ -237,7 +181,6 @@ mod tests {
 
     const RTT: Duration = Duration::from_millis(80);
 
-    /// A host 80 ms away whose shell echoes what it is sent.
     struct Remote {
         emulator: Emulator,
         predictor: Predictor,
@@ -296,7 +239,7 @@ mod tests {
         r.type_text("x");
         r.host_writes(b"x");
         r.type_text("\r");
-        r.predictor.interrupt(); // Enter
+        r.predictor.interrupt();
         r.host_writes(b"\r\nPassword: ");
         for ch in ["h", "u", "n", "t", "e", "r", "2"] {
             r.type_text(ch);
@@ -317,7 +260,6 @@ mod tests {
         r.host_writes(b"a");
         r.type_text("bc");
         assert_eq!(r.shown(), "bc");
-        // The host draws something else where "b" was predicted, late.
         r.now += Duration::from_secs(1);
         r.host_writes(b"Z");
         assert_eq!(r.shown(), "");
@@ -334,7 +276,7 @@ mod tests {
         r.predictor.backspace();
         assert_eq!(r.shown(), "b");
         r.host_writes(b"b");
-        r.predictor.backspace(); // erases host text: not ours to predict
+        r.predictor.backspace();
         r.type_text("x");
         assert_eq!(r.shown(), "", "a new run after an unpredicted erase");
     }
@@ -359,8 +301,6 @@ mod tests {
         r.host_writes(b"g");
         r.type_text("i");
         assert_eq!(r.shown(), "i");
-        // Output that echoes nothing we typed (a passphrase prompt redraws
-        // the line): painting stops before the next key.
         r.host_writes(b"\r\x1b[KPassphrase: ");
         r.type_text("s");
         assert_eq!(r.shown(), "", "untrusted after a non-echo");
@@ -371,7 +311,7 @@ mod tests {
         let mut r = Remote::new();
         r.type_text("a");
         r.host_writes(b"a");
-        r.predictor.interrupt(); // Enter, prompt not drawn yet
+        r.predictor.interrupt();
         r.type_text(" ");
         r.type_text("x");
         assert!(
@@ -383,8 +323,6 @@ mod tests {
     #[test]
     fn a_space_over_a_blank_cell_is_not_an_echo() {
         let mut r = Remote::new();
-        // The cell after the prompt is blank: a predicted space "matches" it
-        // with no echo, and the cursor never moved past it.
         r.type_text(" ");
         r.now += RTT;
         let emulator = std::mem::replace(&mut r.emulator, Emulator::new(1, 1));

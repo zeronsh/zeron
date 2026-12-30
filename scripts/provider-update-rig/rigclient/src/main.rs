@@ -1,6 +1,3 @@
-//! rigclient call <port> <data_dir> <method> <json>
-//! rigclient watch <port> <data_dir> <method> <json> <seconds>
-//! rigclient applywatch <port> <data_dir> <harness> <seconds>   (watch while applying)
 use std::time::{Duration, Instant};
 
 #[tokio::main]

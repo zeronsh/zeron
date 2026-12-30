@@ -1,8 +1,3 @@
-// What the player costs: every response a cold load of /@u/player fetches
-// (bytes on the wire, uncompressed and gzip-compressed as a host would
-// send them), the time to the first drawn frame, and frame times while the
-// pointer moves over the card. `node tools/weigh.mjs [username] [--mobile]
-// [--swiftshader]`.
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { launch, settle } from "./browser.mjs";
@@ -21,7 +16,7 @@ page.on("response", async (r) => {
   try {
     const buf = await r.buffer();
     responses.push({ url: new URL(r.url()).pathname, status: r.status(), bytes: buf.length, gzip: gzipSync(buf).length, type: r.headers()["content-type"] || "" });
-  } catch { /* a 404 or a cancelled body */ }
+  } catch { }
 });
 const t0 = performance.now();
 await page.goto(`${url}/@${encodeURIComponent(member)}/player?arrive=0`, { waitUntil: "load" });
@@ -31,7 +26,6 @@ const timing = await page.evaluate(() => {
   const n = performance.getEntriesByType("navigation")[0];
   return { domContentLoaded: Math.round(n.domContentLoadedEventEnd), load: Math.round(n.loadEventEnd) };
 });
-// The pointer over the card for two seconds: tilt, parallax and foil moving.
 const box = await page.evaluate(() => { const s = window.__card.state; return { x: s.origin.x, y: s.origin.y, z: s.z, w: 300, h: 420 }; });
 await page.mouse.move(box.x + box.w * box.z * 0.2, box.y + box.h * box.z * 0.2);
 for (let i = 0; i < 48; i++) {

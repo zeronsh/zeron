@@ -1,6 +1,3 @@
--- Keep going's window: says what its service did, in a toast. The work is
--- the service's (service.luau), which runs with no window open.
-
 local zeron = require("./zeron")("keep-going")
 
 zeron.service():on("continued", function(e)

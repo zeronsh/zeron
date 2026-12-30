@@ -1,12 +1,9 @@
 import SafariServices
 import UIKit
 
-/// How transcripts show LaTeX math, local to this phone: rendered (in one of
-/// the core's bundled math faces) or as its TeX source.
 enum MathSettings {
     static let didChange = Notification.Name("ZeronMathSettingsChanged")
 
-    /// Off shows `$…$` as an inline code chip and `$$…$$` as a code block.
     static var render: Bool {
         get { UserDefaults.standard.object(forKey: "mathRender") as? Bool ?? true }
         set {
@@ -15,7 +12,6 @@ enum MathSettings {
         }
     }
 
-    /// Stored by `key`; anything unknown reads as Fira Math.
     static var face: MathFace {
         get {
             let stored = UserDefaults.standard.string(forKey: "mathFont")
@@ -40,8 +36,6 @@ enum MathSettings {
         }
     }
 
-    /// Formula size as a percent of the text around it (the desktop's
-    /// options; Rust clamps to 75–200).
     static var size: Int {
         get { UserDefaults.standard.object(forKey: "mathSize") as? Int ?? 100 }
         set {
@@ -79,10 +73,6 @@ enum MathSettings {
     }
 }
 
-/// Virtualized transcript host. Rust owns geometry: each `LayoutFrame` gives
-/// exact row offsets, so this view only (1) asks which rows intersect the
-/// viewport, (2) positions reusable `RowView`s there, and (3) keeps the user's
-/// place across frames (anchor or follow-the-tail).
 final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDelegate {
     let engine: TranscriptView
     let fonts = StyleFonts()
@@ -90,8 +80,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     private var visible: [UInt64: RowView] = [:]
     private var pool: [RowView] = []
     private var cache: [ModelKey: RowModel] = [:]
-    /// Agent visuals by id: one live view each, moved between reused rows so
-    /// its painted state survives row reconfigures.
     private var visuals: [String: VisualView] = [:]
     private var memoryObserver: NSObjectProtocol?
     private var mathObserver: NSObjectProtocol?
@@ -105,10 +93,8 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     private var inflight = Set<ModelKey>()
     private let prefetchQueue = DispatchQueue(label: "sh.zeron.transcript.prefetch", qos: .userInitiated)
 
-    /// Rows are realized this far beyond the viewport (and prefetched further).
     var overscan: CGFloat = 700
 
-    /// Attachment upload progress: rings on pending thumbnails.
     var uploadProgress: Double? {
         didSet {
             guard uploadProgress != oldValue else { return }
@@ -116,43 +102,23 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
     }
 
-    /// Following the tail: new content keeps the bottom in view.
     private(set) var following = true
     var onFollowChange: ((Bool) -> Void)?
-    /// A row's button was tapped (`sign-in` on an error card).
     var onAction: ((String) -> Void)?
-    /// A subagent card was tapped (doc id, title, still running).
     var onSubagent: ((String, String, Bool) -> Void)?
-    /// An agent message's sender caption was tapped (the sending chat's id).
     var onOpenChat: ((String) -> Void)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
     var imageLoader: ((String, UIImageView) -> Void)?
-    /// An attachment's picture, for an image chip opened full size.
     var imageFetcher: ((String) async -> UIImage?)?
 
-    // MARK: Runway (desktop transcript.rs `OwnTurnAnchor`)
-    //
-    // On an immediate send the prompt glides to the top of the viewport and
-    // the content is held at least one viewport tall below it, so the reply
-    // streams into reserved space without the view moving on every token.
-    // The reply consumes the reservation; once it fills it, the runway retires
-    // and the normal follow-the-tail spring takes over. A drag releases the
-    // hold (the reservation stays as plain scroll room); coming back to the
-    // bottom — or Jump to latest — glides back to the held position.
     private struct OwnTurn {
-        /// The prompt row, once its (optimistic) echo is laid out.
         var key: UInt64?
-        /// User rows that existed at send time (the new one is the prompt).
         var before: Set<UInt64>
     }
     private var ownTurn: OwnTurn?
-    /// Content height the runway holds (nil: the frame's own height).
     private var runwayHeight: CGFloat?
-    /// Desktop OWN_SEND_GLIDE_RETAIN: 15% of the remaining glide per 60 fps
-    /// frame (~90% in ~230 ms), ease-out.
     private static let glideRetain: Double = 0.85
 
-    /// User rows near the tail right now (a new one after this is ours).
     private func recentUserKeys() -> Set<UInt64> {
         var keys = Set<UInt64>()
         if let frame = current {
@@ -164,31 +130,23 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         return keys
     }
 
-    /// Reserve the reply's space below the prompt about to be sent (every
-    /// immediate send; queued sends keep the live turn's runway).
     func beginOwnTurn() {
         queuedTurn = nil
         ownTurn = OwnTurn(key: nil, before: recentUserKeys())
         setFollowing(true)
     }
 
-    /// A message queued behind the live turn: it gets the runway once its
-    /// bubble materializes in the transcript (desktop
-    /// `promote_materialized_queued_turn`), not before — the live turn keeps
-    /// its own until then.
     func expectQueuedTurn() {
         if queuedTurn == nil { queuedTurn = recentUserKeys() }
     }
     private var queuedTurn: Set<UInt64>?
 
-    /// Resolve the prompt row and the height the runway holds for `frame`.
     private func contentHeight(for frame: LayoutFrame) -> CGFloat {
         let natural = CGFloat(frame.totalHeight())
         if let before = queuedTurn {
             let n = Int(frame.rowCount())
             for i in stride(from: n - 1, through: max(0, n - 12), by: -1) {
                 if let p = frame.placement(index: UInt32(i)), p.kind == .user, !before.contains(p.key) {
-                    // The queued prompt landed: promote it to own the runway.
                     queuedTurn = nil
                     ownTurn = OwnTurn(key: p.key, before: before)
                     setFollowing(true)
@@ -211,18 +169,11 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             ownTurn = turn
         }
         guard let key = turn.key, let i = frame.indexOf(key: key), let p = frame.placement(index: i) else {
-            // Echo not laid out yet: hold still (desktop returns early too).
             return max(natural, runwayHeight ?? 0)
         }
-        // Hold offset puts the prompt row (its turn gap included) at the top of
-        // the visible area; the reservation makes that the max offset.
         let hold = CGFloat(p.y) - adjustedContentInset.top
         let minimum = hold + bounds.height - adjustedContentInset.bottom
         if natural >= minimum - 0.5 {
-            // Filled: the ordinary tail follow takes over. The anchor stays for
-            // the turn, so if the viewport grows past the reply again (the
-            // keyboard going away) the space is reserved again instead of the
-            // prompt dropping back down.
             runwayHeight = nil
             return natural
         }
@@ -230,14 +181,10 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         return minimum
     }
 
-    /// The composer's inset changes with the keyboard: resize the runway in
-    /// the same pass, so "the bottom" stays the held position (otherwise the
-    /// prompt dipped and glided back).
     override var contentInset: UIEdgeInsets {
         didSet { if contentInset != oldValue { refreshRunway() } }
     }
 
-    /// Insets / viewport changed (keyboard, rotation): re-size the runway.
     private func refreshRunway() {
         guard ownTurn != nil, let frame = current else { return }
         let height = contentHeight(for: frame)
@@ -247,10 +194,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
     }
 
-    /// A disclosure the user just toggled: its next height change tweens with
-    /// the desktop fold (140 ms ease-out).
     private var pendingFold: UInt64?
-    /// Row frames animate during this apply (fold / tool-row arrival).
     private var frameAnimation: UIViewPropertyAnimator?
 
     private var spring: CADisplayLink?
@@ -278,14 +222,12 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         addInteraction(UIContextMenuInteraction(delegate: self))
         panGestureRecognizer.addTarget(self, action: #selector(panned(_:)))
         delegate = self
-        // Display models are a pure cache (rebuilt from the frame on demand).
         memoryObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
             self?.cache.removeAll()
             self?.cacheOrder.removeAll()
             self?.pool.forEach { $0.removeFromSuperview() }
             self?.pool.removeAll()
         }
-        // Rebuilt rows get new versions, so stale models just stop matching.
         MathSettings.apply(to: engine)
         mathObserver = NotificationCenter.default.addObserver(forName: MathSettings.didChange, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -295,11 +237,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
 
     required init?(coder: NSCoder) { fatalError() }
 
-    // MARK: Viewport
-
-    /// The width between the side insets. They needn't match (landscape,
-    /// the iPhone Duo's camera edge); the adjusted inset already shifts the
-    /// content past the leading one, so rows span only what's left.
     private var layoutWidth: CGFloat {
         max(0, bounds.width - adjustedContentInset.left - adjustedContentInset.right)
     }
@@ -330,10 +267,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
 
     private var lastReportedY: CGFloat = 0
 
-    /// Follow re-engages only when the user *returns* to the tail: momentum
-    /// carrying the list down into the last 70pt. Never while the finger is
-    /// down — a drag that starts at the bottom would otherwise re-latch
-    /// immediately and spring back down on release.
     private func reportDistance() {
         let distance = distanceFromBottom
         onDistanceFromBottom?(distance)
@@ -351,30 +284,24 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         if !value { stopSpring() }
     }
 
-    /// A drag hands control to the user. Releasing within 70pt of the tail
-    /// while not flinging away from it hands control back.
     @objc private func panned(_ pan: UIPanGestureRecognizer) {
         switch pan.state {
         case .began:
             setFollowing(false)
         case .ended, .cancelled:
-            // Finger moving up (negative y) scrolls toward the tail.
             if distanceFromBottom < 70, pan.velocity(in: self).y <= 50 { setFollowing(true) }
         default:
             break
         }
     }
 
-    /// Status-bar tap: the user is going to the top, not the tail.
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         setFollowing(false)
         return true
     }
 
-    /// Stop following the tail (programmatic scrolling, benchmarks).
     func releaseFollow() { setFollowing(false) }
 
-    /// Jump (or glide) to the newest content and resume following.
     func scrollToBottom(animated: Bool) {
         setFollowing(true)
         if animated {
@@ -385,16 +312,12 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
     }
 
-    /// The system scroll-edge effect only engages after an on-screen scroll;
-    /// the first frame positions us mid-transition, so settle once visible.
     func settleEdgeEffect() {
         guard current != nil else { return }
         let target = following ? maxOffsetY : contentOffset.y
         contentOffset.y = target - 1
         contentOffset.y = target
     }
-
-    // MARK: Frames
 
     func apply(_ frame: LayoutFrame) {
         let state = Signposts.transcript.beginInterval("apply-frame")
@@ -415,7 +338,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         let old = current
         current = frame
         if old == nil || old?.rowCount() == 0 {
-            // Groups present when the transcript attaches never animate.
             ToolRailView.quietUntil = CACurrentMediaTime() + 0.8
         }
         let animation = rowAnimation(old: old, new: frame)
@@ -427,9 +349,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             for i in 0..<frame.rowCount() { if let p = frame.placement(index: i) { knownKeys.insert(p.key) } }
             contentOffset.y = maxOffsetY
         } else if following {
-            // A reflow for a new width (rotation, iPhone Duo folding) lands
-            // on the tail at once; the follow spring visibly glided there
-            // under the system's fold animation.
             if let old, old.width() != frame.width() {
                 stopSpring()
                 contentOffset.y = maxOffsetY
@@ -439,15 +358,12 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         } else if let anchor, let i = frame.indexOf(key: anchor.key), let p = frame.placement(index: i) {
             let target = CGFloat(p.y) + anchor.delta
             if abs(target - contentOffset.y) > 0.5 {
-                // Shift bounds (not contentOffset) so momentum survives.
                 bounds.origin.y = target
             }
         }
         layoutRows(animation: animation)
     }
 
-    /// Fold toggles tween 140 ms ease-out; a visible tool group that grew
-    /// (a new call arrived) reveals over 360 ms expo — desktop timings.
     private func rowAnimation(old: LayoutFrame?, new: LayoutFrame) -> UIViewPropertyAnimator? {
         guard let old, !UIAccessibility.isReduceMotionEnabled else { return nil }
         func height(_ f: LayoutFrame, _ key: UInt64) -> Float? {
@@ -492,8 +408,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             let stale = view.model == nil || view.version != p.version || view.model?.display.width != width || view.key != p.key
             if stale, view.key == p.key, view.model?.display.width == width,
                cache[ModelKey(key: p.key, version: p.version, width: width)] == nil {
-                // Same row, new content (a streaming tail): keep painting the
-                // current model and build the new one off the main thread.
                 upgradeAsync(p, frame: frame)
             } else if stale {
                 view.configure(model(for: p, frame: frame), kind: p.kind)
@@ -506,7 +420,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             }
             let rect = CGRect(x: 0, y: CGFloat(p.y), width: layoutWidth, height: CGFloat(p.height))
             if view.frame != rect {
-                // Existing rows tween with the animation; new ones just land.
                 if animation != nil, !view.frame.isEmpty, !stale || view.key == p.key {
                     moves.append((view, rect))
                 } else {
@@ -570,7 +483,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
                 guard let self else { return }
                 self.inflight.remove(k)
                 self.store(model, for: k)
-                // Apply only if this is still the newest version on screen.
                 if let view = self.visible[p.key], let current = self.current,
                    let i = current.indexOf(key: p.key), current.placement(index: i)?.version == p.version {
                     view.configure(model, kind: p.kind)
@@ -580,8 +492,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
     }
 
-    /// Build display models for rows just beyond the realized band off-main,
-    /// in the direction of travel first.
     private func prefetch(frame: LayoutFrame, around band: ClosedRange<CGFloat>) {
         let ahead = bounds.height * 1.5
         let down = panGestureRecognizer.velocity(in: self).y <= 0
@@ -615,8 +525,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
     }
 
-    // MARK: Follow spring
-
     private func startSpring() {
         guard spring == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(springTick(_:)))
@@ -643,16 +551,13 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             return stopSpring()
         }
         if runwayHeight != nil {
-            // Runway glide: the desktop's frame-rate-independent ease-out.
             let frames = min(8, dt / (1.0 / 60))
             contentOffset.y += delta * CGFloat(1 - pow(Self.glideRetain, frames))
         } else {
-            // Critically damped approach: feels like the tail "settles" into place.
             contentOffset.y += delta * CGFloat(1 - exp(-dt * 16))
         }
     }
 
-    /// The first user message bubble currently laid out (handoff target).
     func firstUserBubble(in target: UIView) -> CGRect? {
         let rows = visible.values.filter { $0.kind == .user && !$0.isHidden }.sorted { $0.frame.minY < $1.frame.minY }
         for row in rows {
@@ -664,8 +569,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
         return nil
     }
-
-    // MARK: Interaction
 
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
         let point = tap.location(in: self)
@@ -696,7 +599,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
 
     func rowView(_ view: RowView, open url: URL) {
         guard let vc = findViewController() else { return }
-        // An image chip opens its upload full size, as its thumbnail did.
         if url.scheme == "zeron-preview" {
             guard let reference = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "ref" })?.value
@@ -707,7 +609,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             }
             return
         }
-        // A sender caption opens the chat that sent the message.
         if url.scheme == "zeron-chat" {
             guard let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "id" })?.value
@@ -799,7 +700,6 @@ extension UIView {
     }
 }
 
-/// Full-text selection for a message (the transcript itself is paint-only).
 final class SelectTextViewController: UIViewController {
     private let text: String
     private let mono: Bool

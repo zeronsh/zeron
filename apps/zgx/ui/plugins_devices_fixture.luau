@@ -1,16 +1,7 @@
--- Settings → Plugins with more than one computer, mounted on its own (no
--- engine in a test host): what tests/plugins_devices.test.luau drives.
--- Three computers: this computer, a devbox that's online, and a laptop that's
--- away. What the host would publish is set here (`plugins` for this computer,
--- `plugins.remote` for the device shown); what the page asks of it is
--- stubbed to note which device each call names (`calls`), and to change
--- the device's list as its engine would.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local sessions = require("@account/sessions")
--- (No window chrome to restyle in a test host, as shell_fixture says.)
 local actions = require("@app/screens/onboarding/actions");
 (actions :: any).apply_scheme = function() end
 local state = require("@app/screens/plugins/state")
@@ -35,7 +26,6 @@ local function plugin(id: string, name: string, status: string, extra: { [string
 	return p
 end
 
--- What each computer has.
 local HERE = {
 	plugin("focus", "Focus", "on"),
 	plugin("compact-sidebar", "Compact sidebar", "off", { author = { kind = "you" }, own = true }),
@@ -72,7 +62,6 @@ local function note(what: string)
 	calls:set(table.concat(said, ","))
 end
 
--- The devbox, reachable or not (`unreachable`: its engine doesn't answer).
 local reachable = true
 
 local function find(list: { any }, id: string): any
@@ -178,7 +167,6 @@ ui.command {
 	end,
 }
 
--- Light, for pictures of it.
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 
 return ui.scroll {

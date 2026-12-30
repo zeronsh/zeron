@@ -1,9 +1,3 @@
--- Settings → Providers offers Cloud as one more choice after the computers,
--- while Cloud is on: its agents' accounts (the vault's, every Cloud machine
--- uses them), with no switch, no settings and nothing to install, and API
--- keys to save for it. Without Cloud, no such choice. On the shell in
--- ui/shell_fixture.luau, Cloud from ui/cloud_stub.luau.
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
 
@@ -35,7 +29,7 @@ local function open(with_cloud: boolean): any
 	return app
 end
 
-test("with Cloud on, Providers offers Cloud: its agents' accounts, no switch or settings, and its API keys", function()
+test("with Cloud on, Providers offers Cloud: its agents' accounts, no switch or settings, keys added on each card", function()
 	local app = open(true)
 	app:click(`{PAGE} >> role:button "Device"`)
 	app:frames(10)
@@ -46,27 +40,59 @@ test("with Cloud on, Providers offers Cloud: its agents' accounts, no switch or 
 	expect(shows(app, PAGE, "Claude Code")).to_be(true)
 	expect(shows(app, PAGE, "Codex")).to_be(true)
 	expect(shows(app, PAGE, "ada@example.com")).to_be(true)
-	-- Nothing to switch, set or install: its accounts alone.
 	expect(app:has(`{PAGE} >> role:switch "Codex on"`)).to_be(false)
-	expect(app:has(`{PAGE} >> role:button "Codex settings"`)).to_be(false)
 	expect(shows(app, PAGE, "Add another agent")).to_be(false)
-	-- Its API keys, saved for Cloud.
-	expect(shows(app, PAGE, "Anthropic API key")).to_be(true)
-	expect(shows(app, PAGE, "OpenAI API key")).to_be(true)
-	app:type(`{PAGE} >> role:textbox "OpenAI API key"`, "sk-test-123")
-	app:frames(5)
-	app:click(`{PAGE} >> role:button "Save" [2]`)
+	app:click(`{PAGE} >> role:button "Codex settings"`)
+	app:frames(30)
+	local dialog = 'role:dialog "Agent settings"'
+	expect(shows(app, dialog, "For every Cloud chat")).to_be(true)
+	expect(shows(app, dialog, "Updates")).to_be(false)
+	app:click(`{dialog} >> role:switch "Only Zeron's MCP servers"`)
 	app:frames(10)
-	expect(asked(app, "agents.cloud_key")).to_be(true)
+	expect(asked(app, "settings.engine:SetZeronMcpOnly:codex:cloud")).to_be(true)
+	app:click(`{dialog} >> role:button "Done"`)
+	app:frames(30)
+	expect(shows(app, PAGE, "Add Muse Code account")).to_be(true)
+	expect(shows(app, PAGE, "Add Claude Code account")).to_be(true)
+	expect(shows(app, PAGE, "Anthropic API key")).to_be(false)
+	app:click(`{PAGE} >> "Add API key" [1]`)
+	app:frames(20)
+	expect(app:has('role:dialog "Add API key"')).to_be(true)
+	expect(app:has('role:dialog "Add API key" >> role:textbox "Name (optional)"')).to_be(true)
+	app:type('role:dialog "Add API key" >> role:textbox "Base URL (optional)"', "https://gateway.example/claude")
+	app:type('role:dialog "Add API key" >> role:textbox "API key"', "sk-ant-test-123")
+	app:type('role:dialog "Add API key" >> role:textbox "Name (optional)"', "Gateway")
+	app:frames(5)
+	app:click('role:dialog "Add API key" >> role:button "Save"')
+	app:frames(20)
+	expect(asked(app, "agents.add_key:claude-code:anthropic:Gateway")).to_be(true)
 	expect(app:error()).to_be_nil()
-	-- Back to this computer: its agents as they were, with their switches.
 	app:click(`{PAGE} >> role:button "Device"`)
 	app:frames(10)
 	app:click('role:menuitem "MacBook Pro"')
 	app:frames(30)
 	expect(asked(app, "agents.target:")).to_be(true)
 	expect(app:has(`{PAGE} >> role:switch "Claude Code on"`)).to_be(true)
-	expect(shows(app, PAGE, "Anthropic API key")).to_be(false)
+end)
+
+test("an agent's settings are ruled between the rows that show, never under the last, here and on Cloud", function()
+	local app = open(true)
+	local dialog = 'role:dialog "Agent settings"'
+	local function ruled(agent: string, rows: number)
+		app:click(`{PAGE} >> role:button "{agent} settings"`)
+		app:frames(30)
+		expect(app:count(`{dialog} >> .settings-rule`)).to_be(rows - 1)
+		app:click(`{dialog} >> role:button "Done"`)
+		app:wait('"never shown, only waited past"', { timeout_ms = 400 })
+		app:frames(4)
+	end
+	ruled("Claude Code", 5)
+	app:click(`{PAGE} >> role:button "Device"`)
+	app:frames(10)
+	app:click('role:menuitem "Cloud"')
+	app:frames(30)
+	ruled("Claude Code", 4)
+	ruled("Codex", 5)
 end)
 
 test("without Cloud, Providers offers no Cloud", function()

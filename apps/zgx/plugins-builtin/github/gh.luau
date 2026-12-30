@@ -1,29 +1,10 @@
 --!strict
--- GitHub, through its CLI (gh) as you're signed in to it on this Mac: the
--- plugin runs it (`zeron.run`, "commands": ["gh"]) and asks GitHub's own API,
--- REST and GraphQL. Nothing of Zeron's stands between: what GitHub can do,
--- this can. What it reads is kept in the plugin's database (`zeron.db`), so a
--- pull request opens at once and is asked again behind it.
---
---   gh.graphql(query, variables, { background })
---                                     a task of the answer's `data`
---   gh.rest(method, path, body?)      a task of the answer, decoded
---   gh.text(path, accept)             a task of the answer as text (a diff),
---                                     asked again only if it changed (ETag)
---   gh.cached(key, ok)                what's kept for `key` (nil, or the value
---                                     and when it was kept), then `ok`
---   gh.keep(key, value)               keeps it
---
--- A task is GitHub's answer to come: `task:after(ok, failed)`, `failed`
--- told what went wrong in words a person can act on.
 
 export type Task = { after: (self: Task, ok: (value: any) -> (), failed: ((why: string) -> ())?) -> Task }
 
 return function(zeron: any)
 	local M = {}
 
-	-- A value to come: `start(resolve, reject)` runs at once; whoever asks
-	-- after it settles hears straight away.
 	local function task(start: (resolve: (value: any) -> (), reject: (why: string) -> ()) -> ()): Task
 		local settled, ok, value = false, false, nil :: any
 		local waiting: { { ok: (value: any) -> (), failed: ((why: string) -> ())? } } = {}
@@ -61,8 +42,6 @@ return function(zeron: any)
 	end
 	M.task = task
 
-	-- What went wrong, in words to act on: gh missing, not signed in, or
-	-- GitHub's own message.
 	local function plain(why: string): string
 		local text = string.gsub(why, "^%s+", "")
 		text = string.gsub(text, "%s+$", "")
@@ -75,23 +54,14 @@ return function(zeron: any)
 		elseif string.find(text, "rate limit", 1, true) then
 			return zeron.s("gh.rate_limit")
 		end
-		-- gh's own prefix off: GitHub's words.
 		text = string.gsub(text, "^gh: ", "")
 		return if text ~= "" then text else zeron.s("gh.no_answer")
 	end
 
-	-- GitHub's rate limits are tight, so as Zeron's own GitHub code does
-	-- (crates/engine/src/source_control.rs): once GitHub says its limit is
-	-- reached, nothing is asked for 15 minutes (every ask fails at once,
-	-- saying so); and the same read asked again while it's on its way is
-	-- that one ask, not another.
 	local RATE_LIMIT_PAUSE = 15 * 60
 	local limited_until = 0
 	local in_flight: { [string]: Task } = {}
 
-	-- gh runs two at a time at most: one machine's GitHub, and GitHub's
-	-- own advice (no concurrent requests). What you asked for goes ahead
-	-- of what the plugin asks on its own (`background`: the badges' watch).
 	local MAX_RUNNING = 2
 	local running = 0
 	local waiting: { { start: () -> (), background: boolean } } = {}
@@ -117,7 +87,6 @@ return function(zeron: any)
 		if background then
 			table.insert(waiting, entry)
 		else
-			-- (Ahead of the background ones, behind what you asked before.)
 			local at = #waiting + 1
 			for i, w in waiting do
 				if w.background then
@@ -135,9 +104,6 @@ return function(zeron: any)
 		return string.find(lower, "rate limit", 1, true) ~= nil or string.find(lower, "secondary rate", 1, true) ~= nil
 	end
 
-	-- gh with `args` (and `stdin`): a task of what it printed. `share`: a
-	-- read, joined by the same read asked meanwhile. `background`: asked
-	-- by the plugin on its own, after what you asked.
 	local function run(args: { string }, stdin: string?, share: boolean?, background: boolean?): Task
 		if os.time() < limited_until then
 			local at = os.date("%H:%M", limited_until)
@@ -198,7 +164,6 @@ return function(zeron: any)
 					reject(zeron.s("gh.unreadable"))
 				elseif answer.data == nil and answer.errors and answer.errors[1] then
 					local message = tostring(answer.errors[1].message or zeron.s("gh.said_no"))
-					-- (GraphQL's limit comes as an answer, not a failure.)
 					if limited(message) or answer.errors[1].type == "RATE_LIMITED" then
 						limited_until = os.time() + RATE_LIMIT_PAUSE
 					end
@@ -207,7 +172,6 @@ return function(zeron: any)
 					resolve(answer.data or {})
 				end
 			end, function(why: string)
-				-- (GraphQL errors arrive as JSON on stdout too.)
 				local answer = decoded(why)
 				if type(answer) == "table" and answer.errors and answer.errors[1] then
 					reject(plain(tostring(answer.errors[1].message)))
@@ -236,15 +200,10 @@ return function(zeron: any)
 		end)
 	end
 
-	-- REST reads asked before: each one's ETag and answer. Asked again with
-	-- `If-None-Match`, an unchanged one is GitHub's 304, which costs none of
-	-- the hour's quota, and the answer kept is the answer. (A few at most:
-	-- a diff can be large.)
 	local MAX_TAGGED = 16
 	local tagged: { [string]: { etag: string, body: string } } = {}
 	local tagged_order: { string } = {}
 
-	-- `gh api -i`'s output: its status, its headers (lower-case), its body.
 	local function with_headers(out: string): (number?, { [string]: string }, string)
 		local head, body = string.match(out, "^(.-)\r?\n\r?\n(.*)$")
 		if not head then
@@ -291,7 +250,6 @@ return function(zeron: any)
 				end
 				resolve(body)
 			end, function(why: string)
-				-- (gh may call GitHub's 304 a failure: unchanged, all the same.)
 				if known and string.find(why, "304", 1, true) then
 					resolve(known.body)
 				else
@@ -301,7 +259,6 @@ return function(zeron: any)
 		end)
 	end
 
-	-- The cache: one table, made once; every read and write waits for it.
 	local ready = task(function(resolve, reject)
 		zeron.db.exec("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, at INTEGER NOT NULL)"):after(function()
 			resolve(true)
@@ -310,8 +267,6 @@ return function(zeron: any)
 		end)
 	end)
 
-	-- What's been read or kept this run, by key: told at once, so what was
-	-- open a moment ago opens again without a beat on the database.
 	local memory: { [string]: { value: any, at: number } } = {}
 
 	function M.cached(key: string, ok: (value: any?, at: number?) -> ())

@@ -1,7 +1,5 @@
 import UIKit
 
-/// Composer-facing state of a session (the transcript itself flows Rust→Rust
-/// into the layout engine and never crosses FFI as rows).
 struct SessionChrome: Equatable {
     enum Banner: Equatable {
         case none
@@ -24,8 +22,6 @@ struct SessionChrome: Equatable {
         var multiline: Bool = false
     }
 
-    /// Attachment upload progress (0…1) while images are escorted to the
-    /// host — drawn as a ring on the pending thumbnails, not a banner.
     var uploadProgress: Double?
 
     struct QueuedItem: Equatable {
@@ -45,10 +41,8 @@ struct SessionChrome: Equatable {
     var questions: (requestId: String, items: [Question])?
     var queue: [QueuedItem] = []
     var error: String?
-    /// What to say in place of an empty transcript, if anything.
     var emptyNotice: EmptyNotice?
 
-    /// A chat this device has nothing of. Anything it has stored always shows.
     enum EmptyNotice: Equatable {
         case syncing
         case reconnecting
@@ -64,8 +58,6 @@ struct SessionChrome: Equatable {
             }
         }
 
-        /// Waiting on something this app is doing. Otherwise a spinner would promise
-        /// progress that isn't happening, and it gets the dot the composer uses.
         var isWorking: Bool { self == .syncing || self == .reconnecting }
     }
 
@@ -77,37 +69,25 @@ struct SessionChrome: Equatable {
     }
 }
 
-/// A session's data + commands, independent of where it comes from.
 protocol SessionSource: AnyObject {
     var chrome: SessionChrome { get }
     var onChange: (() -> Void)? { get set }
-    /// Bind the Rust layout engine to this session's transcript.
     func attach(_ engine: TranscriptView)
     func detach()
-    /// The session's screen is showing again (another copy may have detached).
     func reattach()
-    /// False when the message wasn't taken (it stays in the composer).
     @discardableResult
     func send(text: String, images: [StagedImage], mode: DeliveryMode) -> Bool
     func stop()
     func answer(requestId: String, answers: [(questionId: String, labels: [String])])
     func queueAction(_ id: String, _ action: QueueAction)
     func retryDelivery()
-    /// Lease a queued message for editing; returns its text when acquired.
     func beginEdit(_ id: String) async -> String?
-    /// Commit (text) or cancel (nil) the active edit.
     func finishEdit(text: String?) async
-    /// Menu for a composer chip (model, effort, branch…), or nil.
     func chipMenu(_ id: String) -> UIMenu?
-    /// The model picker sheet, when this source has one (else the model
-    /// chip's menu).
     func modelPicker() -> UIViewController?
-    /// Where this chat's provider signs in (an error card's "Log in").
     func signInTarget() -> AgentAccountsViewController.Target?
     func loadImage(_ reference: String, into view: UIImageView)
-    /// An attachment's picture, for opening it full size (an image chip).
     func image(_ reference: String) async -> UIImage?
-    /// Workspace files for `@` mentions.
     func searchFiles(_ query: String) async -> [FileMatch]
 }
 
@@ -119,8 +99,6 @@ enum QueueAction {
     case remove
 }
 
-/// Scripted source over fixture markdown (lab + UI tests until the core's
-/// demo session lands).
 final class FixtureSessionSource: SessionSource {
     private(set) var chrome = SessionChrome()
     var onChange: (() -> Void)?
@@ -263,7 +241,6 @@ final class FixtureSessionSource: SessionSource {
 }
 
 extension SessionSource {
-    /// Nothing was ever sent or queued here.
     var isUnused: Bool { false }
     func modelPicker() -> UIViewController? { nil }
     func signInTarget() -> AgentAccountsViewController.Target? { nil }

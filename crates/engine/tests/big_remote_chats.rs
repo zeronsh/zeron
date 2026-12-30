@@ -1,10 +1,3 @@
-//! Chats messaging a very long chat on another device, through real engines
-//! and the real MCP tools over a relay that behaves as the edge's does: it
-//! delivers each message as one frame, and past 32 MiB in one message it closes
-//! the host's socket (measured on workerd). A transcript used to be one message,
-//! which ended the link: `WatchDocMessages: stream ended before the transcript
-//! arrived`, for every send to that chat since a send read the transcript first.
-
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -36,8 +29,6 @@ use zeron_rpc::{
     encode_device_frame,
 };
 
-/// What workerd does with a message from a socket, measured: past this it
-/// closes that socket.
 const ROOM_MESSAGE_CAP: usize = 32 << 20;
 
 #[derive(Default)]
@@ -202,11 +193,8 @@ fn assemble(dir: &std::path::Path, device: &str) -> EngineCore {
 
 const CHAT: &str = "whale";
 const MESSAGES: usize = 20_000;
-/// 20,000 of these is 40 MiB of transcript: past the room's cap and any frame's.
 const MESSAGE_BYTES: usize = 2 * 1024;
 
-/// A chat with its harness set, like any chat that has run: sending to it
-/// needs nothing from its host.
 fn config() -> zeron_proto::ChatConfig {
     serde_json::from_value(
         json!({"harness": "mock", "model": null, "reasoning": null, "sandbox": "workspace-write"}),
@@ -255,8 +243,6 @@ async fn agents_reach_a_huge_chat_on_another_device() {
     seed(&host);
     let _relay_host = host.start_host_relay(&relay);
 
-    // The reader knows the chat from the registry, not the doc: it holds none
-    // of the transcript.
     let reader = assemble(&dirs.path().join("a"), "device-a");
     reader
         .workspace
@@ -273,9 +259,6 @@ async fn agents_reach_a_huge_chat_on_another_device() {
     ));
     let tools = Tools::new(zeron.clone());
 
-    // read_chat limit 1 asks for one message, however long the chat. The
-    // first read opens the doc and builds the host's mirror; the second is
-    // what a repeat costs.
     let read_one = || tools.call("read_chat", json!({"chat": CHAT, "limit": 1}));
     let started = Instant::now();
     let first = loop {
@@ -306,12 +289,9 @@ async fn agents_reach_a_huge_chat_on_another_device() {
         "{window_message} bytes for one message"
     );
 
-    // get_chat: the count without the transcript.
     let summary = tools.call("get_chat", json!({"chat": CHAT})).await.unwrap();
     assert_eq!(summary["messageCount"], MESSAGES);
 
-    // send_message returns success at once, and what it wrote is the command
-    // that will reach the host.
     let started = Instant::now();
     let sent = tools
         .call(
@@ -335,8 +315,6 @@ async fn agents_reach_a_huge_chat_on_another_device() {
         .payload
         .clone();
 
-    // The doc syncs across the chat room (not in this rig): hand the command
-    // to the host as that would, and let it run the turn.
     let baseline: Session = serde_json::from_value(json!({
         "chatId": CHAT, "deviceId": "device-b", "status": "working",
         "updatedAt": chrono::Utc::now(),
@@ -345,7 +323,6 @@ async fn agents_reach_a_huge_chat_on_another_device() {
     reader.workspace.record_session(&baseline);
     host.doc_host.queue_command(CHAT, command).unwrap();
 
-    // The registry syncs too: the row turns idle when the host's turn ends.
     let row_reader = reader.workspace.clone();
     let host_sessions = host.workspace.clone();
     tokio::spawn(async move {
@@ -378,11 +355,9 @@ async fn agents_reach_a_huge_chat_on_another_device() {
     assert_eq!(replies[0]["text"], "the whale answers");
     assert_eq!(waited["turn"].get("transcriptError"), None);
 
-    // All of that without ever putting a transcript on the wire.
     let largest = counters.largest_host_message.load(Ordering::SeqCst);
     assert!(largest < 64 << 10, "{largest} bytes for a bounded read");
 
-    // And a full read of all of it: over 32 MiB, whole, on the same sockets.
     let hosts_before = counters.host_sockets.load(Ordering::SeqCst);
     let clients_before = counters.client_sockets.load(Ordering::SeqCst);
     let started = Instant::now();

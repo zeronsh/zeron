@@ -1,9 +1,3 @@
--- Focus: a button placed after the title bar's actions ("ui.add", at
--- #titlebar-actions), and, while it's on, the sidebar filtered to the
--- sessions working or waiting for you ("ui.change" on #sidebar, which is
--- how a plugin may set the sidebar's filter: it's one virtual list). Plugins can't reach Zeron's design system's modules,
--- so the button is built from zgx's own pieces in Zeron's theme tokens.
-
 local zeron = require("./zeron")("focus")
 local filter = ui.shared("sidebar.filter", nil :: any)
 

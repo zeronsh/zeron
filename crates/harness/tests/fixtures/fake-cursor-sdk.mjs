@@ -1,5 +1,3 @@
-// Persistent hostile SDK fixture: failures deliberately leave activeRunId set.
-// Recovery must use the public store API, retain checkpoints, and not replay.
 import fs from 'node:fs';
 import path from 'node:path';
 function isUncheckpointed(prompt) {
@@ -18,7 +16,6 @@ export class JsonlLocalAgentStore {
       return fs.existsSync(log)?fs.readFileSync(log,'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).filter(p=>!isUncheckpointed(p)):[];
     };
     this.logPrompt=(prompt)=>fs.appendFileSync(path.join(dir,'prompts.ndjson'),JSON.stringify(prompt)+'\n');
-    // Sends that named a model (a model switch on the live agent).
     this.logModel=(prompt,model)=>fs.appendFileSync(path.join(dir,'models.ndjson'),JSON.stringify({prompt,model})+'\n');
     this.agents={
       get:async()=>read().agent,
@@ -40,9 +37,7 @@ function instance(store) {
     async send(message,{onDelta,model,local}) {
       const prompt=typeof message==='string'?message:message.text;
       store.logPrompt(prompt);
-      // A send that never comes back, with no update ever.
       if(prompt==='silent-send') return new Promise(()=>{});
-      // Silent past the bound, then the send comes back and streams anyway.
       if(prompt==='silent-late') return new Promise((resolve)=>setTimeout(()=>{
         onDelta({update:{type:'text-delta',text:'late'}});
         resolve({runId:'run-late',cancel:async()=>{},wait:()=>new Promise(()=>{})});
@@ -50,7 +45,6 @@ function instance(store) {
       if(model) store.logModel(prompt,model.id);
       const doc=await store.agents.get({});
       if(doc.activeRunId) throw new Error('Agent already has active run');
-      // A persisted run left active by a dead process; `force` expires it.
       if(prompt==='stale-active'&&!local?.force) throw new Error('Agent agent-fixture already has active run');
       const runId='run-'+Date.now();
       const run={runId,agentId:doc.agentId,status:'running',latestCheckpointRef:checkpoint};

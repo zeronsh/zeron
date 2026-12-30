@@ -1,17 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { pickLiveHost } from "./device-room";
 
-// The bug this guards: a host whose uplink died silently leaves a socket the
-// runtime still lists (no close event ever fires, and the supersede `close()`
-// never completes either). Routing to the FIRST host socket pinned the room to
-// that corpse — client frames vanished into it while the live host, which had
-// reconnected and sat later in the list, received nothing. A non-empty host
-// list also suppressed the `host_offline` bounce, so clients hung instead of
-// failing fast.
 describe("device-room host selection", () => {
   const NOW = 1_000_000_000_000;
-  const fresh = NOW - 10_000; // pinged 10s ago
-  const corpse = NOW - 10 * 60_000; // silent for 10 minutes
+  const fresh = NOW - 10_000;
+  const corpse = NOW - 10 * 60_000;
 
   it("prefers the live host over an older corpse listed first", () => {
     expect(
@@ -74,9 +67,6 @@ describe("device-room host selection", () => {
     expect(pickLiveHost([], NOW)).toBeUndefined();
   });
 
-  // The runtime still lists a socket while its close is being handled. Counting
-  // it as live made `webSocketClose` skip the broadcast, so clients were never
-  // told their host had left and sat on a link that would never answer again.
   it("skips the socket whose close is being handled", () => {
     expect(
       pickLiveHost([{ ws: "leaving", lastSeenAt: fresh }], NOW, "leaving")

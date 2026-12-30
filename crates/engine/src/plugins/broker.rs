@@ -1,8 +1,3 @@
-//! The app-facing pipes: tool calls (`ServePluginTools` / `CallPluginTool` /
-//! `PluginToolResult`) and the device channel (`WatchPluginChannel`). Each
-//! has one subscriber at a time: the latest wins and an older one's stream
-//! ends.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +13,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// One subscriber slot, latest wins.
 #[derive(Default)]
 pub struct Slot {
     current: Mutex<Option<(u64, mpsc::UnboundedSender<serde_json::Value>)>>,
@@ -32,22 +26,18 @@ impl Slot {
             .is_some_and(|(_, tx)| !tx.is_closed())
     }
 
-    /// Push to the subscriber; false when there's none.
     pub fn push(&self, value: serde_json::Value) -> bool {
         lock(&self.current)
             .as_ref()
             .is_some_and(|(_, tx)| tx.send(value).is_ok())
     }
 
-    /// A new subscriber's stream. `on_close` runs when it drops while still
-    /// the current one (not when a newer subscriber replaced it).
     pub fn subscribe(
         self: &Arc<Self>,
         on_close: impl Fn() + Send + Sync + 'static,
     ) -> BoxStream<'static, serde_json::Value> {
         let (tx, rx) = mpsc::unbounded_channel();
         let generation = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        // Replacing drops the older sender: its stream ends.
         *lock(&self.current) = Some((generation, tx));
         struct Guard {
             slot: Arc<Slot>,
@@ -64,7 +54,6 @@ impl Slot {
                     }
                     mine
                 };
-                // A replaced subscriber leaves the newer one's state alone.
                 if was_current {
                     (self.on_close)();
                 }
@@ -82,7 +71,6 @@ impl Slot {
     }
 }
 
-/// What the app answered for one call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToolAnswer {
     Ok(serde_json::Value),
@@ -91,13 +79,11 @@ pub enum ToolAnswer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallError {
-    /// Nobody serving, or the server went away mid-call.
     NotOpen,
     TimedOut,
     Failed(String),
 }
 
-/// Calls waiting for the app's answer.
 #[derive(Default)]
 pub struct ToolBroker {
     pub serve: Arc<Slot>,
@@ -105,8 +91,6 @@ pub struct ToolBroker {
 }
 
 impl ToolBroker {
-    /// The server went away: every waiting call fails now rather than at its
-    /// timeout.
     pub fn drop_pending(&self) {
         lock(&self.pending).clear();
     }
@@ -144,7 +128,6 @@ impl ToolBroker {
         }
     }
 
-    /// The app's answer; an unknown (late, finished) call id is ignored.
     pub fn answer(&self, call_id: &str, answer: ToolAnswer) -> bool {
         match lock(&self.pending).remove(call_id) {
             Some(tx) => tx.send(answer).is_ok(),
@@ -160,7 +143,6 @@ mod tests {
     #[tokio::test]
     async fn plugins_broker_round_trip_timeout_and_latest_server_wins() {
         let broker = Arc::new(ToolBroker::default());
-        // Nobody serving.
         assert_eq!(
             broker
                 .call("focus", "count", serde_json::json!({}), None, TOOL_TIMEOUT)
@@ -180,7 +162,6 @@ mod tests {
             let call = server.next().await.unwrap();
             let id = call["callId"].as_str().unwrap().to_owned();
             answering.answer(&id, ToolAnswer::Err("no text".into()));
-            // Third call: never answered.
             let _ = server.next().await.unwrap();
             server
         });

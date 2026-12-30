@@ -1,9 +1,6 @@
 import UIKit
 
-/// The pieces every Cloud screen is built from, in the app's own language:
-/// the sign-in screen's capsule buttons, Settings' grouped rows, brand marks.
 enum CloudUI {
-    /// The filled capsule (text color on background): the one way forward.
     static func primaryButton(_ title: String, symbol: String? = nil, action: @escaping () -> Void) -> UIButton {
         var c = UIButton.Configuration.filled()
         c.title = title
@@ -23,7 +20,6 @@ enum CloudUI {
         return UIButton(configuration: c, primaryAction: UIAction { _ in action() })
     }
 
-    /// A quiet glass capsule beside or under the primary one.
     static func secondaryButton(_ title: String, symbol: String? = nil, action: @escaping () -> Void) -> UIButton {
         var c = UIButton.Configuration.glass()
         c.title = title
@@ -42,7 +38,6 @@ enum CloudUI {
         return UIButton(configuration: c, primaryAction: UIAction { _ in action() })
     }
 
-    /// A text-only button ("Skip for now").
     static func plainButton(_ title: String, action: @escaping () -> Void) -> UIButton {
         var c = UIButton.Configuration.plain()
         c.title = title
@@ -55,7 +50,6 @@ enum CloudUI {
         return UIButton(configuration: c, primaryAction: UIAction { _ in action() })
     }
 
-    /// A rounded tile holding a glyph (brand mark or symbol).
     static func tile(image: UIImage?, side: CGFloat = 40, tint: UIColor = Palette.text) -> UIView {
         let box = UIView()
         box.backgroundColor = Palette.controlFill
@@ -90,7 +84,6 @@ enum CloudUI {
         UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: weight))
     }
 
-    /// Title + body, the way every onboarding and Cloud page opens.
     static func header(_ title: String, _ body: String, alignment: NSTextAlignment = .natural) -> UIStackView {
         let t = UILabel()
         t.text = title
@@ -110,7 +103,6 @@ enum CloudUI {
         return stack
     }
 
-    /// "41,250".
     static func credits(_ value: Double) -> String {
         let f = NumberFormatter()
         f.numberStyle = .decimal
@@ -118,7 +110,6 @@ enum CloudUI {
         return f.string(from: NSNumber(value: value.rounded(.down))) ?? "\(Int(value))"
     }
 
-    /// "$20" / "$12.50".
     static func price(_ cents: UInt32) -> String {
         cents % 100 == 0 ? "$\(cents / 100)" : String(format: "$%.2f", Double(cents) / 100)
     }
@@ -130,8 +121,6 @@ enum CloudUI {
     }
 }
 
-/// One row of an onboarding or Cloud card: a tile, a title over a muted
-/// line, and an accessory (button, check, spinner) on the trailing edge.
 final class CloudRow: UIView {
     let titleLabel = UILabel()
     let detailLabel = UILabel()
@@ -167,12 +156,10 @@ final class CloudRow: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Swap the trailing accessory.
     func setAccessory(_ view: UIView?) {
         accessoryHost.subviews.forEach { $0.removeFromSuperview() }
         guard let view else { return }
         view.translatesAutoresizingMaskIntoConstraints = false
-        // Its own size, never the row's spare width (the text takes that).
         view.setContentHuggingPriority(.required, for: .horizontal)
         view.setContentCompressionResistancePriority(.required, for: .horizontal)
         accessoryHost.addSubview(view)
@@ -184,7 +171,6 @@ final class CloudRow: UIView {
         ])
     }
 
-    /// A compact capsule for a row ("Sign in", "Connect").
     static func rowButton(_ title: String, prominent: Bool = true, action: @escaping () -> Void) -> UIButton {
         var c: UIButton.Configuration = prominent ? .filled() : .glass()
         c.title = title
@@ -213,7 +199,6 @@ final class CloudRow: UIView {
     }
 }
 
-/// A card of rows separated by hairlines (onboarding pages).
 final class CloudCard: UIView {
     private let stack = UIStackView()
 
@@ -260,7 +245,6 @@ final class CloudCard: UIView {
 }
 
 extension UIFont {
-    /// Figures that don't shift as they change.
     func withMonospacedDigits() -> UIFont {
         let descriptor = fontDescriptor.addingAttributes([
             .featureSettings: [[UIFontDescriptor.FeatureKey.type: kNumberSpacingType, UIFontDescriptor.FeatureKey.selector: kMonospacedNumbersSelector]],
@@ -270,7 +254,6 @@ extension UIFont {
 }
 
 extension UIImage {
-    /// The image, fainter (a dimmed row's mark).
     func withAlpha(_ alpha: CGFloat) -> UIImage? {
         UIGraphicsImageRenderer(size: size, format: imageRendererFormat).image { _ in
             draw(at: .zero, blendMode: .normal, alpha: alpha)

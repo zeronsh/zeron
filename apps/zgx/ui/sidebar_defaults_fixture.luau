@@ -1,5 +1,3 @@
--- The sidebar's view options as the app opens with them, untouched: what
--- tests/sidebar_defaults.test.luau reads.
 local ds = require("@ds")
 ds.setup()
 local activity = require("@app/screens/shell/activity")

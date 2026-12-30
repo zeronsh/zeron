@@ -1,18 +1,9 @@
--- The session page's right panel, mounted on its own over the made-up disk
--- of ui/files_stub.luau: the panel tests/panel_in_place.test.luau drives.
--- `test_panel_session` is the session open; moving `test_panel_generation`
--- makes the panel again as a reload of the scripts does (its modules' own
--- tables gone, their states kept). Here, beside app.luau, as a mounted
--- script loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local stub = require("@app/files_stub")
 local settle = stub.settle
 
--- The terminal's host and zgx's terminal, stood in for: an engine terminal
--- a number, its session a table, its view a column saying which.
 local tapi = require("@app/screens/panel/terminal_api") :: any
 local term_said: { string } = {}
 local term_calls = ui.state("test_term_calls", "")
@@ -23,20 +14,55 @@ end
 local busy = ui.state("test_term_busy", false)
 local opened = 0
 local sessions: { [string]: any } = {}
--- A new one: its bridge opens it (term-N), its id claimed after.
 tapi.start = function(_target: any): any
 	opened += 1
 	term_note(`open:term-{opened}`)
 	return settle({ command = `bridge term-{opened}`, claim = `claim-{opened}` })
 end
+local claim_ready = ui.state("test_term_claim_ready", true)
 tapi.claimed = function(claim: string): any
-	return settle(`term-{string.match(claim, "%d+")}`)
+	local id = `term-{string.match(claim, "%d+")}`
+	if claim_ready:peek() then
+		return settle(id)
+	end
+	return {
+		after = function(_, done: (string) -> ())
+			ui.every(16, function(): boolean
+				if not claim_ready:peek() then
+					return true
+				end
+				done(id)
+				return false
+			end)
+		end,
+	}
 end
 tapi.command = function(id: string, _device: string?): any
 	return settle(`bridge {id}`)
 end
+local defer_status = ui.state("test_defer_term_status", false)
+local reply_status: (() -> ())? = nil
+ui.command {
+	id = "test.reply_term_status",
+	title = "Reply to Terminal Status",
+	run = function()
+		local reply = reply_status
+		reply_status = nil
+		if reply then
+			reply()
+		end
+	end,
+}
 tapi.status = function(_id: string, _device: string?): any
-	return settle({ busy = busy:peek(), exited = false })
+	local status = { busy = busy:peek(), exited = false }
+	if defer_status:peek() then
+		return { after = function(_, done: (any) -> ())
+			reply_status = function()
+				done(status)
+			end
+		end }
+	end
+	return settle(status)
 end
 tapi.close = function(id: string, _device: string?): any
 	term_note(`close:{id}`)
@@ -53,7 +79,6 @@ tapi.term = function(key: string, options: any?): any
 				sessions[key] = nil
 			end,
 		}
-		-- (The keyboard to its view, as zgx's terminal takes it.)
 		s.focus = function(self: any)
 			local el = if self.node then self.node:peek() else nil
 			if el then
@@ -64,8 +89,6 @@ tapi.term = function(key: string, options: any?): any
 	end
 	return s
 end
--- Its view: what it's called, and each key it gets (`key:<key>`, with the
--- calls), as typed into its shell.
 tapi.view = function(props: any): Node
 	local r = ui.ref()
 	if props.term then
@@ -88,11 +111,6 @@ tapi.view = function(props: any): Node
 	}
 end
 
--- The browser's host and zgx's web page, stood in for: a page whose fields
--- are states (read as the tab reads zgx's), loading what it's told at
--- once, keeping the scripts run in it; its view a column saying which. What
--- the page would post (a pick, the pick's end) comes from the test
--- (`test.web_message`, with `test_web_message` as JSON-shaped Luau).
 local bapi = require("@app/screens/panel/browser_api") :: any
 local web_said: { string } = {}
 local web_calls = ui.state("test_web_calls", "")
@@ -136,7 +154,6 @@ local function fake_web(id: string): any
 		end,
 		focus = function() end,
 		blur = function() end,
-		-- (The page's zoom, as a percentage: `zoom:125`.)
 		zoom = function(_self: any, z: number)
 			web_note(`zoom:{math.floor(z * 100 + 0.5)}`)
 		end,
@@ -144,12 +161,10 @@ local function fake_web(id: string): any
 			web_note("devtools")
 		end,
 		run = function(_self: any, js: string)
-			-- (The picker's whole script, or a call into it: its first word.)
 			if string.find(js, "__zeronFind", 1, true) then
 				web_note("find:clear")
 			elseif string.find(js, "__zeronAnnotator.start", 1, true) then
 				web_note("run:start")
-				-- (The pick's nonce, for the test to post with.)
 				web_nonce:set(tonumber(string.match(js, "__zeronAnnotator%.start%((%d+)") or "0") or 0)
 			elseif string.find(js, ".stop()", 1, true) then
 				web_note("run:stop")
@@ -167,8 +182,6 @@ local function fake_web(id: string): any
 			web_note(`close:{id}`)
 			pages[id] = nil
 		end,
-		-- A script asked for its answer: the find's (three matches, the
-		-- first current; a step moves it), else nothing.
 		eval = function(_self: any, js: string, reply: ((value: any, err: string?) -> ())?)
 			if string.find(js, "__zeronFind", 1, true) then
 				local q = string.match(js, "%.find%((%b\"\")") or string.match(js, "%.find%(('[^']*')")
@@ -210,7 +223,6 @@ bapi.web = function(id: string, _options: any?): any
 	if not w then
 		w = fake_web(id)
 		pages[id] = w
-		-- (Its id, for a test to reach its fields: `test_web_error_<id>`.)
 		ui.state("test_web_last_id", ""):set(id)
 	end
 	return w
@@ -230,8 +242,6 @@ end
 bapi.open_externally = function(url: string)
 	web_note(`external:{url}`)
 end
--- The page asking for a window (a popup, target=_blank): `test_web_window`
--- to the view shown.
 local web_window = ui.state("test_web_window", "")
 ui.command {
 	id = "test.web_new_window",
@@ -244,8 +254,6 @@ ui.command {
 		end
 	end,
 }
--- A chip taken off as the composer's × does (`test_remove_cargo`, its id):
--- the rest renumbered.
 local remove_id = ui.state("test_remove_cargo", "")
 ui.command {
 	id = "test.remove_cargo",
@@ -255,9 +263,6 @@ ui.command {
 		shared.remove_cargo(remove_id:peek())
 	end,
 }
--- A download the page starts (`test_web_download_mode`: "save" picks
--- /tmp/report.pdf, then 50 of 100 bytes, then done; "cancel" closes the
--- dialog; "fail" saves and fails), to the view shown.
 local web_download_mode = ui.state("test_web_download_mode", "save")
 local web_download_step = ui.state("test_web_download_step", 0)
 local download_opts: any = nil
@@ -291,7 +296,6 @@ ui.command {
 		end
 	end,
 }
--- The download's next step: its bytes half there, then its end (as mode).
 ui.command {
 	id = "test.web_download_step",
 	title = "Web Download Step",
@@ -309,8 +313,6 @@ ui.command {
 		end
 	end,
 }
--- The page moving on (`test_web_nav_kind`: "started", "committed",
--- "finished"), to the view shown.
 local web_nav_kind = ui.state("test_web_nav_kind", "committed")
 ui.command {
 	id = "test.web_navigate",
@@ -323,8 +325,6 @@ ui.command {
 		end
 	end,
 }
--- The page posting to the tab: what `test_web_message` holds, to the view
--- shown.
 local web_message = ui.state("test_web_message", nil :: any)
 ui.command {
 	id = "test.web_message",
@@ -343,9 +343,7 @@ local Workspace = require("@app/screens/files/workspace")
 
 local session = ui.state("test_panel_session", { id = "chat-1", cwd = "/proj" } :: any)
 local generation = ui.state("test_panel_generation", 1)
--- How many times closing the last tab closed the panel.
 local panel_closed = ui.state("test_panel_closed", 0)
--- The app's ⌘W, as the shell calls it: what the panel answered.
 local visible = ui.state("test_panel_visible", true)
 local closed = ui.state("test_panel_closed_focused", "")
 ui.command {
@@ -362,7 +360,14 @@ ui.command {
 		closed:set(tostring(Panel.close_active_tab()))
 	end,
 }
--- ⌃Tab as the shell calls it: what the panel answered.
+ui.command {
+	id = "test.close_and_switch_chat",
+	title = "Close Tab and Switch Chat",
+	run = function()
+		Panel.close_active_tab()
+		session:set({ id = "chat-2", cwd = "/proj" })
+	end,
+}
 local stepped = ui.state("test_panel_stepped", "")
 ui.command {
 	id = "test.step_tab",
@@ -371,7 +376,6 @@ ui.command {
 		stepped:set(tostring(Panel.step_tab(1)))
 	end,
 }
--- ⌘J as the shell calls it (Panel.toggle_terminal).
 ui.command {
 	id = "test.toggle_terminal",
 	title = "Terminal",
@@ -379,7 +383,6 @@ ui.command {
 		Panel.toggle_terminal()
 	end,
 }
--- `/files` and `/terminal` as the chat page calls them.
 ui.command {
 	id = "test.show_files",
 	title = "Files",
@@ -394,16 +397,17 @@ ui.command {
 		Panel.show_terminal()
 	end,
 }
--- The app's ⌘F, as the shell calls it: what the panel answered.
 local found = ui.state("test_find_in_browser", "")
+local function find_in_browser(): boolean
+	local handled = Panel.find_in_browser()
+	found:set(tostring(handled))
+	return handled
+end
 ui.command {
 	id = "test.find",
 	title = "Find",
-	run = function()
-		found:set(tostring(Panel.find_in_browser()))
-	end,
+	run = find_in_browser,
 }
--- A web link from a chat, opened in its session's panel (Panel.open_url).
 local open_url = ui.state("test_open_url", "")
 ui.command {
 	id = "test.open_url",
@@ -412,10 +416,7 @@ ui.command {
 		Panel.open_url(session:peek(), open_url:peek())
 	end,
 }
--- A file mentioned in a chat, opened in its session's panel (Panel.open_file).
 local open_path = ui.state("test_open_path", "")
--- (And where in it, as a link to `path:line` gives it: `{ line, column?,
--- end_line? }`, or nil.)
 local open_at = ui.state("test_open_at", nil :: any)
 ui.command {
 	id = "test.open_file",
@@ -424,17 +425,13 @@ ui.command {
 		Panel.open_file(session:peek(), open_path:peek(), nil, open_at:peek())
 	end,
 }
--- A plugin's tab (the Git plugin's, from ZERON_ZGX_DEV_PLUGINS), opened as
--- its own rows open it (Panel.open_plugin_tab): for captures beside the
--- panel's own tabs.
--- Git's Changes and History, each its own kind of tab, as the plugin asks
--- for them (plugins-builtin/git repo.luau `open_tab`).
+local git_session = ui.state("test_git_session", nil :: string?)
 ui.command {
 	id = "test.open_git",
 	title = "Open Git's Changes",
 	run = function()
-		local s = session:peek()
-		Panel.open_plugin_tab(s.id, { plugin = "git", kind = "git-changes", title = "Changes", icon = "file-diff", data = { session = s.id } })
+		local id = git_session:peek() or session:peek().id
+		Panel.open_plugin_tab(id, { plugin = "git", kind = "git-changes", title = "Changes", icon = "file-diff", data = { session = id } })
 	end,
 }
 ui.command {
@@ -445,8 +442,6 @@ ui.command {
 		Panel.open_plugin_tab(s.id, { plugin = "git", kind = "git-history", title = "History", icon = "git-commit", data = { session = s.id } })
 	end,
 }
--- Two commits whose subjects are the same, each in a tab of its own: the
--- panel tells them apart by `data.key`.
 for _, which in { "a", "b" } do
 	ui.command {
 		id = `test.open_commit_{which}`,
@@ -462,12 +457,17 @@ local built = generation:peek()
 return ui.column {
 	w_full = true,
 	h_full = true,
-	-- (As the shell's root: every focus reaches it, after the panel.)
 	on_focus = function()
 		Panel.focus_moved()
 	end,
-	-- (As the shell's root: a key nothing took, the panel home's letter.)
 	on_key = function(e): boolean
+		if e.cmd and string.lower(e.key) == "f" then
+			return find_in_browser()
+		end
+		if e.ctrl and string.lower(e.key) == "tab" then
+			stepped:set(tostring(Panel.step_tab(if e.shift then -1 else 1)))
+			return stepped:peek() == "true"
+		end
 		return Panel.home_key(e)
 	end,
 	ui.presence(function(): string
@@ -483,14 +483,13 @@ return ui.column {
 			end,
 			session = session,
 			project = { id = "p1", path = "/proj", name = "proj" },
-			-- (As the shell closes the panel: here, how many times.)
 			on_last_closed = function()
 				panel_closed:set(panel_closed:peek() + 1)
+				require("@app/screens/shell/view").set_files(false)
 			end,
 			w_full = true,
 			h_full = true,
 		}
 	end, { w_full = true, grow = 1, min_h = 0 }),
-	-- Something outside the panel that takes the keyboard (the chat's).
 	ui.div { id = "outside", label = "Outside", role = "button", focusable = true, h = 4, w_full = true },
 }

@@ -1,14 +1,3 @@
-//! On-disk copy of the pull request board, so it opens instantly — across
-//! launches too — while a fresh page loads behind it.
-//!
-//! Pull requests are stored once each, per GitHub account, and a board query
-//! (account, repository, filter) stores only which of them it returned, in
-//! order, beside its total and cursor. A pull request seen through any query
-//! therefore reads the same everywhere: the newest copy wins, so refreshing
-//! one filter updates the others. Keyed by the `gh` account so switching
-//! accounts never shows another account's results. Local data only; the
-//! board's own refresh always reaches GitHub and writes back here.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -17,12 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use zeron_proto::{ChangeRequestFilter, ChangeRequestListItem, ChangeRequestPage};
 
 const FILE_NAME: &str = "pull-requests.sqlite3";
-/// The schema below; older files are rebuilt (it's a cache).
 const SCHEMA_VERSION: i64 = 3;
-/// Queries older than this are dropped on write.
 const MAX_AGE_DAYS: i64 = 30;
-/// At most this many queries are kept, most recently fetched first. Pull
-/// requests no remaining query returned go with them.
 const MAX_QUERIES: i64 = 200;
 
 #[derive(Clone)]
@@ -32,8 +17,6 @@ pub(crate) struct ChangeRequestStore {
 
 struct Inner {
     path: PathBuf,
-    /// Opened on first use: the board is optional, and boot shouldn't pay
-    /// for it.
     conn: Mutex<Option<Connection>>,
 }
 
@@ -47,8 +30,6 @@ impl ChangeRequestStore {
         }
     }
 
-    /// The stored first page for this query, its pull requests at their
-    /// newest stored state, and when the query was fetched.
     pub(crate) async fn load(
         &self,
         account: &str,
@@ -96,8 +77,6 @@ impl ChangeRequestStore {
         .flatten()
         .flatten()
         .and_then(|(fetched_at, next_cursor, total_count, items)| {
-            // A row this build can't read makes the whole page a miss: the
-            // board then loads from GitHub rather than show a partial list.
             let items = items
                 .iter()
                 .map(|item| serde_json::from_str::<ChangeRequestListItem>(item).ok())
@@ -111,9 +90,6 @@ impl ChangeRequestStore {
         })
     }
 
-    /// Keep `page` as this query's latest first page. Each pull request in
-    /// it replaces the stored copy unless that copy is newer, whichever
-    /// query fetched it. Then prune what has aged out.
     pub(crate) async fn save(
         &self,
         account: &str,
@@ -129,7 +105,6 @@ impl ChangeRequestStore {
         else {
             return;
         };
-        // Milliseconds, so a stored page reports the exact fetch time.
         let fetched_at = page.fetched_at.unwrap_or_else(Utc::now).timestamp_millis();
         let next_cursor = page.next_cursor.clone();
         let total_count = page.total_count.and_then(|count| i64::try_from(count).ok());
@@ -149,8 +124,6 @@ impl ChangeRequestStore {
                         params![account, url, fetched_at, item],
                     )?;
                 }
-                // The query's membership is replaced whole, unless a newer
-                // read of it already landed.
                 let newer: Option<i64> = tx
                     .query_row(
                         "SELECT fetched_at FROM queries
@@ -202,8 +175,6 @@ impl ChangeRequestStore {
     }
 }
 
-/// Drop aged-out and excess queries, their results, and every pull request
-/// no remaining query returned.
 fn prune(conn: &Connection) -> rusqlite::Result<()> {
     let cutoff = Utc::now().timestamp_millis() - MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
     conn.execute("DELETE FROM queries WHERE fetched_at < ?1", params![cutoff])?;
@@ -230,9 +201,6 @@ fn prune(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 impl Inner {
-    /// Run `f` on the open database, opening and migrating it first. `None`
-    /// when the database can't be opened or `f` fails; the board then simply
-    /// loads from GitHub.
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
         self.with_conn_mut(|conn| f(conn))
     }
@@ -263,7 +231,6 @@ fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.busy_timeout(std::time::Duration::from_secs(2))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version != SCHEMA_VERSION {
-        // A cache: rebuild rather than migrate.
         conn.execute_batch(
             "DROP TABLE IF EXISTS change_request_pages;
              DROP TABLE IF EXISTS query_results;
@@ -373,7 +340,6 @@ mod tests {
         assert_eq!(loaded.next_cursor.as_deref(), Some("Y3Vyc29yOjUw"));
         assert_eq!(loaded.total_count, Some(2));
         assert_eq!(loaded.fetched_at.unwrap().timestamp(), now.timestamp());
-        // Another account, filter or repository never sees it.
         for (account, repository, filter) in [
             ("other", "acme/zeron", all),
             ("me", "acme/zeron", ChangeRequestFilter::Authored),
@@ -381,7 +347,6 @@ mod tests {
         ] {
             assert!(store.load(account, repository, filter).await.is_none());
         }
-        // It persists across instances (a relaunch).
         let reopened = ChangeRequestStore::new(dir.path());
         let loaded = reopened.load("me", "acme/zeron", all).await.unwrap();
         assert_eq!(titles(&loaded), ["two", "one"]);
@@ -401,7 +366,6 @@ mod tests {
                 &page(vec![item(1, "CI running")], earlier),
             )
             .await;
-        // Refreshing All later updates #1 for Authored too.
         store
             .save(
                 "me",
@@ -415,12 +379,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(titles(&authored), ["CI passed"]);
-        // The Authored query still carries its own (older) fetch time.
         assert_eq!(
             authored.fetched_at.unwrap().timestamp(),
             earlier.timestamp()
         );
-        // An older read never overwrites a newer copy.
         store
             .save(
                 "me",
@@ -453,7 +415,6 @@ mod tests {
                 &page(vec![item(1, "one"), item(2, "two")], now),
             )
             .await;
-        // #2 merged: the next read no longer returns it.
         store
             .save(
                 "me",
@@ -466,7 +427,6 @@ mod tests {
             titles(&store.load("me", "acme/zeron", all).await.unwrap()),
             ["one"]
         );
-        // An older read of the same query never replaces a newer one.
         store
             .save(
                 "me",

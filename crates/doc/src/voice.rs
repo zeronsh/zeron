@@ -1,5 +1,3 @@
-//! Canonical final text reducer. Call from the engine's serialized document
-//! owner; this never submits a command and never accepts PCM or partial text.
 use crate::{DocError, MessagePart, MessageRole, MessageStatus, SessionDoc, SessionMessageEntry};
 use zeron_proto::voice::{MAX_TRANSCRIPT_BYTES, VoiceRole, VoiceTranscript};
 
@@ -22,8 +20,6 @@ pub fn commit_voice_transcript(
     if final_text.text.trim().is_empty() {
         return Ok(None);
     }
-    // Length-prefixing prevents collisions if a provider id contains ':';
-    // identity is unrelated to text, so two identical phrases stay two items.
     let id = format!(
         "voice:{}:{}:{}",
         final_text.session_id.len(),
@@ -35,8 +31,6 @@ pub fn commit_voice_transcript(
         return Ok(None);
     }
     if let Some(promoted) = &final_text.promoted_message_id {
-        // Promotion must point to an existing native record. Never silently
-        // create a duplicate when it arrives out of order; retry after routing.
         return if entries.iter().any(|entry| &entry.id == promoted) {
             Ok(None)
         } else {

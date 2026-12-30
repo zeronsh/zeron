@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Bounded, read-only native Codex voice probe. Never starts inference/audio."""
 import asyncio
 import json
 import shutil
@@ -47,8 +46,6 @@ async def probe():
                 message = await asyncio.wait_for(future, timeout=8)
             finally:
                 pending.pop(identifier, None)
-            # Expose only successful method support and account type. Never
-            # print raw errors, account identifiers, balances, tokens or audio.
             result[method] = {"supported": "result" in message}
             if method == "account/read":
                 account = (message.get("result") or {}).get("account") or {}

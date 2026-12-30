@@ -4,10 +4,6 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
-/// The orchestrator call outside the app. The Dynamic Island keeps the orb
-/// and the call clock beside the camera; expanded, and on the Lock Screen, it
-/// adds what Codex is doing, the host and the stage's mute and end controls.
-/// Tapping it returns to the full-screen stage.
 struct VoiceLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: VoiceActivityAttributes.self) { context in
@@ -78,8 +74,6 @@ private enum Stage {
     static let url = URL(string: "zeron://voice")
 }
 
-// MARK: Lock Screen
-
 private struct LockScreenCall: View {
     let host: String
     let state: VoiceActivityAttributes.ContentState
@@ -109,10 +103,6 @@ private struct LockScreenCall: View {
     }
 }
 
-// MARK: Pieces
-
-/// The desktop orb's drawing for this state, in the surrounding ink. Waiting
-/// on an answer it takes the stage's warning tone; muted it rests dimmer.
 private struct OrbGlyph: View {
     let orb: VoiceActivityOrb
     let large: Bool
@@ -144,7 +134,6 @@ private struct Status: View {
     }
 }
 
-/// Elapsed call time, ticking on its own between updates.
 private struct CallClock: View {
     let since: Date?
 
@@ -160,7 +149,6 @@ private struct CallClock: View {
     }
 }
 
-/// The stage's mute toggle: a quiet disc, filled with ink while muted.
 private struct MuteControl: View {
     let muted: Bool
     let labeled: Bool
@@ -168,8 +156,6 @@ private struct MuteControl: View {
     var body: some View {
         Button(intent: ToggleVoiceMuteIntent()) {
             ControlFace(symbol: muted ? "mic.slash.fill" : "mic.fill", label: labeled ? (muted ? "Unmute" : "Mute") : nil)
-                // Plain colors: hierarchical styles turn vibrant on the Lock
-                // Screen material, and the muted disc would lose its ink.
                 .foregroundStyle(muted ? Color(uiColor: .systemBackground) : Color.primary)
                 .background(muted ? Color.primary : Color.primary.opacity(0.14), in: Capsule())
         }
@@ -178,7 +164,6 @@ private struct MuteControl: View {
     }
 }
 
-/// Hang up, in the stage's red.
 private struct EndControl: View {
     let labeled: Bool
 
@@ -212,15 +197,11 @@ private struct ControlFace: View {
     }
 }
 
-// MARK: Style
-
-/// The app's faces (Geist), bundled with the extension.
 private enum Face {
     static func sans(_ size: CGFloat) -> Font { .custom("Geist-Medium", size: size) }
     static func mono(_ size: CGFloat) -> Font { .custom("GeistMono-Medium", size: size) }
 }
 
-/// Zeron Dark/Light accents (`Palette`), as the app paints them.
 private enum Tone {
     static let accent = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0x8B7CF6) : UIColor(hex: 0x5B43E8) })
     static let warning = Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(hex: 0xFACC15) : UIColor(hex: 0xA16207) })

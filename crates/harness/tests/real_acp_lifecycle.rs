@@ -1,8 +1,3 @@
-//! Real Pi RPC + model regression for #296. Requires an authenticated Pi and
-//! fixtures/pi-slow-model.ts loaded as a Pi extension (35s delay by default).
-//! PI_EXECUTABLE can select an isolated Pi installation.
-//! cargo test -p zeron-harness --test real_acp_lifecycle -- --ignored --nocapture
-
 use futures::StreamExt;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -32,9 +27,13 @@ async fn live_run(cancel: bool) {
         model_options: serde_json::Map::new(), cwd: cwd.path().display().to_string(),
         sandbox: SandboxLevel::WorkspaceWrite, auto_approve: true,
         access: Default::default(), plan: false,
+ code_mode: false,
+ zeron_mcp_only: false,
         attachments: Vec::new(), worktree: None, resume: None,
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     };
     let mut stream = zeron_harness::PiHarness::new()
         .run(request, controls)
@@ -60,8 +59,6 @@ async fn live_run(cancel: bool) {
             match event {
                 AgentEvent::ToolResult { .. } if tool_at.is_none() => {
                     tool_at = Some(tokio::time::Instant::now());
-                    // Both messages must queue until the slow original prompt
-                    // responds. The real adapter rejects overlapping prompts.
                     for word in ["SECOND-DONE", "THIRD-DONE"] {
                         steer.send(SteerMessage { prompt: format!("Do not call tools. Reply exactly {word}."), message_id: None, attachments: Vec::new(), config: None }).await.unwrap();
                     }

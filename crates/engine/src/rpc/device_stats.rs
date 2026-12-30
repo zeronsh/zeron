@@ -1,10 +1,3 @@
-//! `DeviceStats {targetDeviceId?}`: this machine's report, or another of the
-//! account's devices' through its relay ([`crate::device_stats`]).
-//!
-//! Only a device in this account's device list is asked (the relay itself
-//! only lets the account's own devices in), and the whole ask is bounded by
-//! [`REMOTE_DEADLINE`]: a device that's away says so instead of hanging.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,7 +8,6 @@ use zeron_rpc::{RpcError, RpcReply};
 use super::EngineRpc;
 use crate::device_stats::{self, Places};
 
-/// The most a remote report may take, dial included.
 pub(crate) const REMOTE_DEADLINE: Duration = Duration::from_secs(5);
 
 impl EngineRpc {
@@ -56,7 +48,6 @@ impl EngineRpc {
             ))),
             Ok(Err(error)) => Err(remote_error(device, error, Utc::now())),
             Err(_) => {
-                // A link that doesn't answer may be a zombie: redial next time.
                 if let Some(links) = &self.links {
                     links.invalidate(target);
                 }
@@ -82,7 +73,6 @@ impl EngineRpc {
     }
 }
 
-/// What a failed remote ask says, in the device's own name.
 pub(crate) fn remote_error(device: &Device, error: RpcError, now: DateTime<Utc>) -> RpcError {
     let said = error.to_string();
     let lower = said.to_ascii_lowercase();
@@ -117,7 +107,6 @@ pub(crate) fn remote_error(device: &Device, error: RpcError, now: DateTime<Utc>)
     RpcError::Failed(format!("{}: {said}", device.name))
 }
 
-/// "last seen 2026-11-10T09:00:00Z, 3 h ago", or "never seen".
 pub(crate) fn last_seen(device: &Device, now: DateTime<Utc>) -> String {
     let Some(at) = device.last_seen_at else {
         return "never seen".into();
@@ -187,7 +176,6 @@ mod tests {
         }
         let said = remote_error(&device(None, None), RpcError::Closed, now).to_string();
         assert_eq!(said, "devbox is offline (never seen)");
-        // Anything else keeps its words, under the device's name.
         let said = remote_error(
             &device(None, None),
             RpcError::Failed("disk on fire".into()),

@@ -42,7 +42,6 @@ import androidx.compose.ui.unit.dp
 import sh.zeron.android.design.ZIcon
 import sh.zeron.android.design.ZIcons
 
-/** A round tonal icon button whose shape morphs on press. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun TonalCircleButton(
@@ -62,7 +61,6 @@ fun TonalCircleButton(
     ) { ZIcon(icon, contentDescription, Modifier.size(22.dp)) }
 }
 
-/** The big expressive page title with a status line and round actions. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ScreenHeader(title: String, subtitle: String?, modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}) {
@@ -81,7 +79,6 @@ fun ScreenHeader(title: String, subtitle: String?, modifier: Modifier = Modifier
     }
 }
 
-/** A filter pill: filled when selected, tonal otherwise, with an optional count. */
 @Composable
 fun Pill(label: String, selected: Boolean, onClick: () -> Unit, count: Int? = null, @DrawableRes icon: Int? = null) {
     val container by animateColorAsState(
@@ -114,7 +111,6 @@ fun Pill(label: String, selected: Boolean, onClick: () -> Unit, count: Int? = nu
 
 class NavItem(val label: String, @DrawableRes val icon: Int, val selected: Boolean, val onClick: () -> Unit)
 
-/** Bottom navigation as a floating capsule, inset from the screen edges. */
 @Composable
 fun FloatingNavBar(items: List<NavItem>, modifier: Modifier = Modifier, trailing: (@Composable () -> Unit)? = null) {
     Row(modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -155,19 +151,13 @@ fun FloatingNavBar(items: List<NavItem>, modifier: Modifier = Modifier, trailing
     }
 }
 
-/**
- * "New session" — the always-there primary action above the nav (the iOS
- * accessory bar), with the live summary of what needs attention.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun NewSessionBar(
     summary: String?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    /** A call is up: the voice strip takes the label's place. */
     voiceLive: Boolean = false,
-    /** Voice at the trailing end (idle button, or the live call strip with `Modifier.weight(1f)`). */
     voice: (@Composable RowScope.() -> Unit)? = null,
 ) {
     Surface(
@@ -198,12 +188,9 @@ fun NewSessionBar(
 
 val FloatingChromePadding = PaddingValues(bottom = 176.dp)
 
-/** The page tone behind the status bar once `list` scrolls content under it. */
 @Composable
 fun BoxScope.StatusBarScrim(list: LazyListState) {
-    // Derived: a raw scroll-offset read would recompose the calling screen on every scroll frame.
     val scrolled by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 } }
-    // Fades from the page tone at zero alpha: Color.Transparent is black, so mid-fade is a grey band.
     val background = MaterialTheme.colorScheme.background
     val color by animateColorAsState(
         if (scrolled) background else background.copy(alpha = 0f),

@@ -1,8 +1,3 @@
--- The command palette over a root whose items are made fresh on every
--- call (as the app's are: sessions come and go), for
--- tests/command_palette_order.test.luau. Narrowing a search keeps the
--- previous hits, which then are not in the new list.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

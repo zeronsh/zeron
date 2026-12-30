@@ -1,11 +1,3 @@
--- The gallery's Syntax highlighting page: a sample of every language in an
--- editable, highlighted textarea (type in it: only the edited line and those
--- whose state it changes are coloured again), the same sample drawn
--- read-only from `Syntax.lines`, and a file of 10,000 lines to type in, with
--- what colouring all of it costs. The lexing checks run as it opens; what
--- they found shows at the top right. A page is { id, title, about, demo }:
--- `demo` builds what the page shows.
-
 local Syntax = require("@ds/syntax")
 local SelectionMenu = require("@ds/selection_menu")
 local Dropdown = require("@ds/dropdown")
@@ -17,7 +9,6 @@ local tests = require("@demos/syntax_tests")
 local language = ui.state("syntax_language", "rust" :: string?)
 local view = ui.state("syntax_view", "edit")
 
--- The editors' height: room for a sample whole.
 local EDITOR_H = 560
 local STRESS_LINES = 10000
 
@@ -26,8 +17,6 @@ for _, l in Syntax.languages() do
 	table.insert(items, { value = l.id, label = l.name })
 end
 
--- A long Rust file: the sample over and over, each copy its own module, so
--- it has a real file's mix of comments, strings and code.
 local function large(): string
 	local parts = {}
 	local lines = 0
@@ -43,10 +32,6 @@ local function large(): string
 	return table.concat(parts)
 end
 
--- What colouring every line of `text` costs, from the first line to the
--- last, carrying each line's state to the next (what opening the file
--- costs if every line were in view; the editor colours only those that
--- are).
 local function measure(text: string, id: string): { total: number, per: number, lines: number }
 	local h = Syntax.highlighter(id)
 	local start = os.clock()
@@ -70,11 +55,9 @@ local function editor(id: string, value: State<string>): Node
 		highlight = Syntax.highlighter(id),
 		line_numbers = true,
 		font = "$font.mono",
-		-- The textarea takes its type size as a number, not a token.
-		text_size = ui.theme.get("zeron.prose.code.size") :: number,
+		text_size = "$zeron.prose.code.size",
 		tab = "    ",
 		current_line = "$hover",
-		-- No inset on the scrolling sides: a textarea clips inside its padding.
 		py = 0,
 		pr = 0,
 		line_height = "$zeron.editor.line",
@@ -85,8 +68,6 @@ local function editor(id: string, value: State<string>): Node
 	}
 end
 
--- The sample drawn as text, line by line, from Syntax.lines: what Files
--- shows a file with, and markdown a code block.
 local function reading(id: string): Node
 	local rows = {}
 	for _, line in Syntax.lines(samples[id] or "", id) do
@@ -116,8 +97,6 @@ local function reading(id: string): Node
 end
 
 local stress_text = ui.state("syntax_stress", "")
--- What colouring the whole file cost, measured in a call of its own once
--- the page shows (a script call has 50 ms; building the page takes some).
 local stress_cost = ui.state("syntax_stress_cost", "")
 
 local function stress(): Node
@@ -156,7 +135,6 @@ local function content(key: string): Node
 	return editor(id :: string, value)
 end
 
--- The checks, run once as the page opens.
 local result = tests.run()
 local verdict = if #result.failed == 0
 	then `{result.passed} lexing checks pass`

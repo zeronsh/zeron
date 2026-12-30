@@ -1,9 +1,4 @@
--- What a chat's reply draws a link as (ds/markdown `link_chip`), rather
--- than as a link: one of its agent's skills (a link to its SKILL.md,
--- wherever the agent keeps it: `…/skills/<name>/SKILL.md`, the skill in the
--- chat's list), or a file of its folder. Nil: a link.
---
---   transcript { link_chip = LinkChips(function() return store.session:peek() end) }
+-- What a chat's reply draws a link as (ds/markdown `link_chip`), rather than as a link: one of its agent's skills (a link to its SKILL.md, wherever the agent keep
 
 local FileLinks = require("@app/screens/chat/file_links")
 local Invocations = require("@app/screens/chat/invocations")

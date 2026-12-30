@@ -1,11 +1,3 @@
--- The window's top right mirrors its top left: Expand stands off the title
--- bar's panel toggle by the left cluster's gap between the sidebar toggle and
--- Back, level with them, in each state of the panel and the sidebar, and in a
--- panel split into groups (its top right group's Expand). The strip's tabs
--- are on the same line. Expand's arrows reach less far up and down than the
--- toggle's frame, centred in its button: open arrows look taller than a closed
--- frame of the same height. On the shell in ui/shell_fixture.luau.
-
 type Box = { x: number, y: number, w: number, h: number }
 
 local function eventually(app: any, ok: () -> boolean): boolean
@@ -18,8 +10,6 @@ local function eventually(app: any, ok: () -> boolean): boolean
 	return ok()
 end
 
--- The first node showing in `scope` whose line holds `name`, where it stands.
--- (The one panel's strip stays mounted, of no width, while it's in groups.)
 local function box(app: any, scope: string, name: string): Box?
 	for line in app:tree(scope):gmatch("[^\n]+") do
 		if line:find(name, 1, true) then
@@ -44,13 +34,9 @@ local function gap(a: Box, b: Box): number
 	return b.x - (a.x + a.w)
 end
 
--- How tall the toggle's frame is drawn: its 16pt glyph's 17.75 of 24 units
--- (ds/sidebar_icon), stroke included.
 local FRAME_INK = 16 * 17.75 / 24
--- The heaviest glyph stroke, in points (light's, ds/themes/zeron-light.json).
 local HEAVIEST_STROKE = 1.45
 
--- The glyph drawn in the button `button` (the node after it in `scope`'s tree).
 local function glyph_in(app: any, scope: string, name: string, button: Box): Box
 	local past = false
 	for line in app:tree(scope, { all = true }):gmatch("[^\n]+") do
@@ -65,7 +51,6 @@ local function glyph_in(app: any, scope: string, name: string, button: Box): Box
 	error(`no glyph in {name}`)
 end
 
--- The two sides mirrored, with `expand` (its name as it stands now) in `scope`.
 local function expect_mirrored(app: any, scope: string, expand: string)
 	local toggle = must(app, "#titlebar", '"Toggle sidebar"')
 	local back = must(app, "#titlebar", '"Back"')
@@ -76,15 +61,12 @@ local function expect_mirrored(app: any, scope: string, expand: string)
 	expect(arrows.y).to_be(toggle.y)
 	expect(arrows.w).to_be(panel.w)
 	expect(arrows.h).to_be(panel.h)
-	-- (The arrows' ink: the site's 16 of 24 units, and the stroke, the same
-	-- points at any size.)
 	local glyph = glyph_in(app, scope, expand, arrows)
 	expect(glyph.h * 16 / 24 + HEAVIEST_STROKE < FRAME_INK).to_be(true)
 	expect(glyph.x + glyph.w / 2).to_be(arrows.x + arrows.w / 2)
 	expect(glyph.y + glyph.h / 2).to_be(arrows.y + arrows.h / 2)
 end
 
--- Eased all the way: Expand has stopped moving.
 local function settled(app: any)
 	local last = ""
 	expect(eventually(app, function(): boolean

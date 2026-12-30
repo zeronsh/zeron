@@ -1,6 +1,3 @@
-//! A stretch left behind: drop into crates/zgx/tests/ and `cargo test
-//! --test stranded_stretch`. Fails on zgx aaa304eb2: the vertical view stays
-//! translated by its stretch for good.
 use std::time::{Duration, Instant};
 use zgx::{
     compose::prelude::*,
@@ -22,7 +19,6 @@ fn phase(ui: &mut Ui, phase: ScrollGesture) {
 fn a_stretch_springs_back_when_another_view_stretches_meanwhile() {
     let mut ui = Ui::new(400., 200.);
     ui.set_elastic_scrolling(true);
-    // A list (100 tall over 400) beside a strip that scrolls across.
     let (list, strip) = (ui.signal(0.), ui.signal(0.));
     let view = ui.mount(
         row()
@@ -37,14 +33,12 @@ fn a_stretch_springs_back_when_another_view_stretches_meanwhile() {
     };
     let shift = |ui: &Ui| ui.scene.borrow().transform(content).y + list.get();
 
-    // Pull the list past its end and let go: it springs back...
     list.set(300.);
     ui.prepare_frame();
     phase(&mut ui, ScrollGesture::Began);
     scroll_at(&mut ui, 50., 50., 0., 200.);
     phase(&mut ui, ScrollGesture::Ended);
     assert!(shift(&ui) < -10., "stretched");
-    // ...but before it is back, a gesture pulls the strip past its start.
     phase(&mut ui, ScrollGesture::Began);
     scroll_at(&mut ui, 200., 50., -40., 0.);
     phase(&mut ui, ScrollGesture::Ended);
@@ -54,7 +48,5 @@ fn a_stretch_springs_back_when_another_view_stretches_meanwhile() {
         ui.advance_interactions(now).unwrap();
         ui.prepare_frame();
     }
-    // The strip springs back; the list stays stretched for good. Once it
-    // fits (a taller window), nothing ever picks it again.
     assert_eq!(shift(&ui), 0., "the list is back (stranded at {})", shift(&ui));
 }

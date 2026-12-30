@@ -1,16 +1,9 @@
--- The sidebar, open (#wide) and as its rail (#rail), sharing one set of
--- places, for tests/sidebar_in_place.test.luau: sessions pinned, moved
--- into a section and a section renamed leave the tiles and headers the
--- same nodes. Here, beside app.luau, as a mounted script loads modules
--- from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 
 local places = ui.state("test_sidebar_places", { pinned = {}, sections = {} } :: any)
 local selected = ui.state("test_sidebar_selected", nil :: string?)
--- How both group (tests/sidebar_tree: both levels, the rail's tiles).
 local organize = ui.state("test_sidebar_organize", { "project" } :: any)
 
 local projects = {

@@ -1,8 +1,3 @@
-//! Offline VS Code theme normalization and conversion.
-//!
-//! Conversion is intentionally deterministic and report-producing. Its output
-//! is a curation draft, never a runtime dependency on a VSIX or remote source.
-
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,13 +43,9 @@ pub struct ImportReport {
     pub fallbacks: Vec<String>,
     pub dropped: Vec<String>,
     pub warnings: Vec<String>,
-    /// Deterministic repairs made after mapping so the compiled Zeron roles
-    /// remain usable without erasing the source theme's syntax identity.
     #[serde(default)]
     pub adjustments: Vec<ImportAdjustment>,
     pub accent_candidates: Vec<AccentCandidate>,
-    /// Resolved-palette checks run after mapping and hardening. Structural
-    /// errors block install; contrast findings remain reviewable.
     #[serde(default)]
     pub validation: Vec<ValidationIssue>,
 }
@@ -139,9 +130,6 @@ pub struct SourceCompilation {
     pub failures: Vec<VariantFailure>,
 }
 
-/// Detect and compile either a single VS Code theme file or an extension
-/// package. Package variants are isolated: one bad variant is reported without
-/// hiding the valid variants that the user can still choose to import.
 pub fn compile_source(path: &Path, options: CompileOptions) -> Result<SourceCompilation> {
     let path = path
         .canonicalize()
@@ -338,8 +326,6 @@ fn detect_appearance(
         match ui_theme.to_ascii_lowercase().as_str() {
             "vs" | "hc-light" => return Appearance::Light,
             "vs-dark" | "hc-black" => return Appearance::Dark,
-            // Future or third-party values still get the more reliable
-            // explicit-type/background inference below.
             _ => {}
         }
     }
@@ -632,8 +618,6 @@ fn convert(theme: NormalizedTheme, options: ImportOptions) -> Result<ImportResul
     output.family_id = options.family_id;
     output.name = options.name;
     output.appearance = options.appearance;
-    // VS Code themes are authored against a solid editor/workbench background.
-    // Keep that as their recommendation; users can independently force frost.
     output.recommended_surface_treatment = SurfaceTreatment::Opaque;
 
     let mut report = ImportReport {

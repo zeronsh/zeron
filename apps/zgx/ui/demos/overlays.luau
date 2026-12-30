@@ -1,5 +1,3 @@
--- Dialogs and sheets.
-
 local dialog = require("@ds/dialog")
 local Button = require("@ds/button")
 local TextField = require("@ds/text_field")

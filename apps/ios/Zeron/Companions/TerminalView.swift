@@ -1,13 +1,6 @@
 import CoreText
 import UIKit
 
-/// A terminal grid on screen. The emulator lives in Rust (`TerminalSession`);
-/// this paints its frames on a monospace grid and turns touches and keys
-/// into input.
-///
-/// It is a scroll view so scrollback feels native — momentum, rubber band,
-/// the indicator — while the painted grid stays put: the content height is
-/// the scrollback, and the offset picks how far back the grid shows.
 final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollViewDelegate, UIEditMenuInteractionDelegate {
     let tab: TerminalTab
     private var session: TerminalSession { tab.session }
@@ -15,10 +8,8 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
     private let cursor = CALayer()
     private var token: AnyObject?
     private(set) var frameModel: TerminalFrame?
-    /// Sticky modifiers from the key bar, applied to the next key.
     var modifiers: () -> KeyModifiers = { KeyModifiers(ctrl: false, alt: false, shift: false) }
     var consumeModifiers: () -> Void = {}
-    /// Selected text to put in the chat's draft.
     var onAddToMessage: ((String) -> Void)?
     var onFirstResponderChange: ((Bool) -> Void)?
     private lazy var editMenu = UIEditMenuInteraction(delegate: self)
@@ -31,7 +22,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
     }()
 
     private var metrics = TerminalMetrics(size: 12)
-    /// Grid insets inside the view.
     static let inset = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 8)
 
     init(tab: TerminalTab) {
@@ -81,8 +71,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         if window != nil { session.setDark(dark: traitCollection.userInterfaceStyle == .dark) }
     }
 
-    // MARK: Frames
-
     private var followingBottom = true
 
     private func refresh() {
@@ -95,12 +83,8 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         placeCursor(frame)
     }
 
-    /// Content height = scrollback + viewport; the offset mirrors how far
-    /// back the grid shows. On the alternate screen there's nothing to
-    /// scroll back to (the wheel is the program's).
     private func syncScroll(_ frame: TerminalFrame) {
         let lineH = metrics.lineHeight
-        // A full-screen program (or one tracking the pointer) owns the wheel.
         let programWheel = frame.altScreen || frame.mouse
         if altPan.isEnabled != programWheel {
             altPan.isEnabled = programWheel
@@ -121,17 +105,13 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
     private var applying = false
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        // The grid stays in the viewport; only what it shows changes.
         canvas.frame = CGRect(origin: CGPoint(x: 0, y: contentOffset.y), size: bounds.size)
         guard !applying, let frame = frameModel, !frame.altScreen else { return }
-        // By the pixel: the core keeps the fraction of a row, and the grid
-        // paints that much lower with the revealed row above.
         let history = CGFloat(frame.history)
         let back = max(0, min(history, history - contentOffset.y / metrics.lineHeight))
         session.scrollToPosition(back: Float(back))
     }
 
-    /// One-finger drags on a full-screen program become its wheel.
     private let altPan = UIPanGestureRecognizer()
     private var altScrolled: CGFloat = 0
 
@@ -140,7 +120,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         case .began:
             altScrolled = 0
         case .changed:
-            // Rows as a fraction: the core owes the program whole ones.
             let rows = g.translation(in: self).y / metrics.lineHeight
             let c = cell(at: g.location(in: self))
             _ = session.wheel(rows: Float(rows - altScrolled), row: c.row, col: c.col)
@@ -160,8 +139,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         }
     }
 
-    // MARK: Grid size
-
     private var resizeWork: DispatchWorkItem?
     private var lastGrid: (UInt16, UInt16)?
 
@@ -171,8 +148,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         return (UInt16(max(20, floor(w / metrics.cellWidth))), UInt16(max(4, floor(h / metrics.lineHeight))))
     }
 
-    /// The host follows the view's size once it settles (a keyboard sliding
-    /// in mustn't resize the PTY a dozen times).
     private func scheduleResize() {
         guard bounds.width > 40, bounds.height > 40 else { return }
         let g = grid
@@ -187,8 +162,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         resizeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + (lastGrid == nil ? 0 : 0.08), execute: work)
     }
-
-    // MARK: Cursor
 
     private func placeCursor(_ frame: TerminalFrame) {
         guard let c = frame.cursor, frame.displayOffset == 0 else {
@@ -217,8 +190,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
                 cursor.borderWidth = 1
             }
         }
-        // The blink rests after a while without typing (an idle terminal
-        // schedules no frames); the next key resumes it.
         let resting = Date().timeIntervalSince(lastKey) > Self.blinkIdle
         let blink = focused && frame.cursorBlinks && !resting && !UIAccessibility.isReduceMotionEnabled
         if blink, cursor.animation(forKey: "blink") == nil {
@@ -231,7 +202,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         } else if !blink {
             cursor.removeAnimation(forKey: "blink")
         }
-        // Typing restarts the blink in its visible phase.
         if blink, typedRecently {
             cursor.removeAnimation(forKey: "blink")
             typedRecently = false
@@ -256,16 +226,12 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.blinkIdle + 0.1, execute: work)
     }
 
-    // MARK: Gestures
-
     @objc private func tapped(_ g: UITapGestureRecognizer) {
         if session.selection() != nil {
             session.clearSelection()
             editMenu.dismissMenu()
             return
         }
-        // A program tracking the pointer (htop, vim with the mouse on) gets
-        // the tap as a click.
         if frameModel?.mouse == true {
             let c = cell(at: g.location(in: self))
             _ = session.click(row: c.row, col: c.col)
@@ -328,7 +294,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         return UIMenu(children: actions)
     }
 
-    /// The copy flash (the desktop's): the selection brightens, then lets go.
     private func flashSelection() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         canvas.selectionBoost = 1
@@ -365,9 +330,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         setNeedsLayout()
     }
 
-    // MARK: Keyboard (UIKeyInput)
-
-    /// The key bar, above the software keyboard.
     var accessory: UIView?
     override var inputAccessoryView: UIView? { accessory }
 
@@ -431,7 +393,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         UIPasteboard.general.string = session.selection()?.text
     }
 
-    // Plain text, no autocorrect: a terminal wants exactly what was typed.
     var autocorrectionType: UITextAutocorrectionType = .no
     var autocapitalizationType: UITextAutocapitalizationType = .none
     var spellCheckingType: UITextSpellCheckingType = .no
@@ -442,8 +403,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
     var keyboardAppearance: UIKeyboardAppearance = .default
     var returnKeyType: UIReturnKeyType = .default
     var inlinePredictionType: UITextInlinePredictionType = .no
-
-    // MARK: Hardware keyboard
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         var unhandled = Set<UIPress>()
@@ -456,8 +415,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
 
-    /// Keys the text system wouldn't deliver as text (arrows, Esc, Ctrl/Alt
-    /// combos). Plain characters fall through to `insertText`.
     private func handle(_ key: UIKey) -> Bool {
         let flags = key.modifierFlags
         if flags.contains(.command) { return false }
@@ -491,7 +448,6 @@ final class TerminalView: UIScrollView, UIKeyInput, UITextInputTraits, UIScrollV
     }
 }
 
-/// Cell geometry for one font size (Geist Mono's advance, a roomy line).
 struct TerminalMetrics {
     let size: CGFloat
     let regular: CTFont
@@ -507,14 +463,11 @@ struct TerminalMetrics {
         bold = Fonts.ctFont(.monoSemibold, size: Float(size))
         italic = Fonts.ctFont(.monoItalic, size: Float(size))
         var glyph = CGGlyph()
-        var ch: UniChar = 0x4D // "M"
+        var ch: UniChar = 0x4D
         CTFontGetGlyphsForCharacters(regular, &ch, &glyph, 1)
         var advance = CGSize.zero
         CTFontGetAdvancesForGlyphs(regular, .horizontal, &glyph, &advance, 1)
         let scale = UIScreen.main.scale
-        // The font's exact advance: runs start at `col × cellWidth` while
-        // their glyphs advance by the font's own width, so a rounded cell
-        // drifted every colored run off its column.
         cellWidth = advance.width
         let natural = CTFontGetAscent(regular) + CTFontGetDescent(regular)
         lineHeight = ((natural * 1.22) * scale).rounded() / scale
@@ -522,11 +475,9 @@ struct TerminalMetrics {
     }
 }
 
-/// Paints one terminal frame: backgrounds, the selection wash, then text.
 final class TerminalCanvas: UIView {
     var frameModel: TerminalFrame?
     var metrics = TerminalMetrics(size: 12)
-    /// 1 at the moment of a copy (a brighter selection wash).
     var selectionBoost: CGFloat = 0
 
     override init(frame: CGRect) {
@@ -546,7 +497,6 @@ final class TerminalCanvas: UIView {
         )
     }
 
-    /// The scalar `TerminalGlyphs` paints for `ch`, if it does.
     private static func drawn(_ ch: Character) -> Unicode.Scalar? {
         guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first, TerminalGlyphs.draws(scalar) else { return nil }
         return scalar
@@ -558,7 +508,6 @@ final class TerminalCanvas: UIView {
         let inset = TerminalView.inset
         let fg = Palette.text.resolvedColor(with: traitCollection)
         let selection = Palette.accent.resolvedColor(with: traitCollection).withAlphaComponent(0.28 + 0.3 * selectionBoost)
-        // A partial scroll: rows sit `dy` lower, the revealed row above them.
         let dy = CGFloat(frame.scrollFrac) * m.lineHeight
         let rows: [(Int, TerminalLine)] = (frame.above.map { [(-1, $0)] } ?? []) + frame.lines.enumerated().map { ($0.offset, $0.element) }
         for (r, line) in rows {
@@ -577,7 +526,6 @@ final class TerminalCanvas: UIView {
                 }
             }
         }
-        // Box drawing, blocks and the bullet: painted into their cells.
         let scale = traitCollection.displayScale
         let xHeight = CTFontGetXHeight(m.regular)
         for (r, line) in rows {
@@ -608,8 +556,6 @@ final class TerminalCanvas: UIView {
                 let color = run.fg == 0 ? fg : Self.color(run.fg)
                 var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
                 if run.underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
-                // Typed ahead of the host's echo: a faint underline owns that
-                // it's provisional.
                 if run.predicted {
                     attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                     attrs[.underlineColor] = color.withAlphaComponent(0.45)
@@ -620,8 +566,6 @@ final class TerminalCanvas: UIView {
                     ctx.textPosition = CGPoint(x: x, y: baseline)
                     CTLineDraw(line, ctx)
                 } else {
-                    // Fallback glyphs (CJK, symbols, emoji) don't share the
-                    // mono advance: place each on its own cell(s), centered.
                     var col = x
                     for ch in run.text {
                         let span = (run.wide ? 2 : 1) * m.cellWidth
@@ -629,8 +573,6 @@ final class TerminalCanvas: UIView {
                             col += span
                             continue
                         }
-                        // A one-cell symbol that also has an emoji form (`⏵`,
-                        // `☐`): ask for the text glyph, not the color emoji.
                         let emojiCapable = ch.unicodeScalars.count == 1 && ch.unicodeScalars.first!.properties.isEmoji
                         let glyph = !run.wide && emojiCapable ? "\(ch)\u{FE0E}" : String(ch)
                         let line = CTLineCreateWithAttributedString(NSAttributedString(string: glyph, attributes: attrs))

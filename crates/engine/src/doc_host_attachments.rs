@@ -1,20 +1,3 @@
-//! Attachment bytes through the edge's store, for chats hosted on Cloud
-//! (docs/design/cloud-attachments.md).
-//!
-//! A peer link can't reach a sleeping machine, and a sender may be gone by the
-//! time the machine wakes. So:
-//!
-//! - **Sender** ([`DocHost::hold_if_needed`], [`DocHost::run_held_sends`]): the
-//!   send waits in a durable outbox while its bytes go up to the store; only
-//!   then does the message enter the chat, so the host never sees a message
-//!   whose bytes aren't safe. Sends of one chat leave in order.
-//! - **Host** ([`DocHost::fetch_from_store`]): a Cloud machine holding a message
-//!   whose bytes aren't on its disk looks in the store. Once they are, the same
-//!   re-drain an `UploadCommit` does runs the message, and the object is deleted.
-//!
-//! Everything else keeps the peer path: chats on a user's own computers, hosts
-//! too old to look in the store, edges too old to have one.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,33 +16,21 @@ use super::{
 };
 use crate::uploads::AttachmentTransfer;
 
-/// How recent a "nothing stored" answer must be for the wait cap to rely on it.
-/// Shorter than the drain's 30 s re-check, so each re-check asks afresh.
 const STORE_ANSWER_FRESH_MS: i64 = 20_000;
 
-/// Where a host's look in the store stands, per `pending://` ref.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoreLook {
-    /// Downloading, or asking.
     Asking,
-    /// The edge said nothing's there (at this time).
     Absent { at_ms: i64 },
 }
 
-/// How a chat's attachment bytes reach its host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttachmentRoute {
-    /// Over a peer link, after the message (the original flow).
     Peer,
-    /// Through the store, before the message. `also_peer`: the host's version
-    /// isn't known, so push over the link as well in case it's too old to look.
     Store { also_peer: bool },
 }
 
 impl DocHost {
-    /// How long a command to this chat may wait before it expires: a week for a
-    /// Cloud machine, which may be asleep or waiting on its person for days, a
-    /// day elsewhere.
     pub(super) fn command_ttl(&self, chat_id: &str) -> i64 {
         let cloud = self
             .workspace()
@@ -68,8 +39,6 @@ impl DocHost {
         zeron_doc::command_ttl_ms(cloud)
     }
 
-    /// A chat's messages not yet taken by its agent: unresolved runs and steers
-    /// in its doc, then what this device still holds for it.
     pub fn waiting_messages(&self, chat_id: &str) -> Result<Vec<WaitingMessage>, EngineError> {
         let handle = self.open(chat_id)?;
         let pending: Vec<_> = handle
@@ -78,9 +47,6 @@ impl DocHost {
             .into_iter()
             .filter(|c| c.status == SessionCommandStatus::Pending)
             .collect();
-        // (Read on every change to the chat while it's open: the
-        // transcript's ids only when a command waits, and shared, not
-        // copied. A long chat's every entry was copied here per commit.)
         let landed: std::collections::HashSet<String> = if pending.is_empty() {
             Default::default()
         } else {
@@ -147,8 +113,6 @@ impl DocHost {
         Ok(waiting)
     }
 
-    /// [`Self::waiting_messages`], again on every change to the chat's doc or
-    /// to this device's outbox.
     pub fn watch_waiting_messages(
         &self,
         chat_id: &str,
@@ -180,7 +144,6 @@ impl DocHost {
             .flatten()
             .find(|device| device.id == target);
         match device {
-            // A machine that has reported in says what it can do.
             Some(device) if device.version.is_some() => {
                 if device.supports(zeron_proto::capabilities::ATTACHMENT_STORE_V1) {
                     AttachmentRoute::Store { also_peer: false }
@@ -188,14 +151,10 @@ impl DocHost {
                     AttachmentRoute::Peer
                 }
             }
-            // A machine not yet booted has said nothing.
             _ => AttachmentRoute::Store { also_peer: true },
         }
     }
 
-    /// Hold this send when its bytes must reach the store first, or when an
-    /// earlier send of the chat is still held (it mustn't be overtaken).
-    /// `Some(id)` = held; the caller writes nothing to the chat.
     pub(super) fn hold_if_needed(
         &self,
         chat_id: &str,
@@ -223,8 +182,6 @@ impl DocHost {
         Ok(Some(id))
     }
 
-    /// A queue row waits like a command does: for its own bytes, and behind an
-    /// earlier held send, so it keeps its place. `true` = held.
     pub(super) fn hold_row_if_needed(
         &self,
         chat_id: &str,
@@ -249,7 +206,6 @@ impl DocHost {
         Ok(true)
     }
 
-    /// A row's bytes over the peer link, once the row is in the chat.
     pub(super) fn spawn_row_transfers(&self, chat_id: &str, transfers: Vec<AttachmentTransfer>) {
         if transfers.is_empty() {
             return;
@@ -293,8 +249,6 @@ impl DocHost {
         Ok(())
     }
 
-    /// Engine start: pick up what was still on its way. A failed send stays,
-    /// however old, until its person retries or removes it.
     pub(super) fn resume_held_sends(&self) {
         let sends = match self.inner.store.held_sends() {
             Ok(sends) => sends,
@@ -313,8 +267,6 @@ impl DocHost {
         }
     }
 
-    /// The user's retry: failed sends try again, and anything backing off
-    /// tries now.
     pub(super) fn retry_held_sends(&self, chat_id: &str) -> Result<(), EngineError> {
         let revived = self.inner.store.retry_held_sends(chat_id, now_ms())?;
         if revived > 0 {
@@ -325,9 +277,6 @@ impl DocHost {
         Ok(())
     }
 
-    /// Its person removed a send from the outbox, failed or still uploading:
-    /// it never goes out, and what it stored at the edge goes too. `false` when
-    /// it had already gone out (or been removed).
     pub fn remove_held_send(&self, chat_id: &str, id: &str) -> Result<bool, EngineError> {
         let send = {
             let _gate = lock(&self.inner.held_gate);
@@ -348,8 +297,6 @@ impl DocHost {
         Ok(true)
     }
 
-    /// Best effort: the edge's copies of a send that won't go out. (The
-    /// lifecycle rule takes whatever this misses.)
     fn forget_stored(&self, send: &HeldSend) {
         let (Some(edge), Ok(runtime)) = (
             self.inner.config.edge.clone(),
@@ -375,8 +322,6 @@ impl DocHost {
         });
     }
 
-    /// Message ids still waiting in this chat's outbox (a retry mustn't mint
-    /// a second attempt for one).
     pub(super) fn held_message_ids(&self, chat_id: &str) -> Vec<String> {
         self.inner
             .store
@@ -387,9 +332,6 @@ impl DocHost {
             .collect()
     }
 
-    /// A retried command whose host never got the bytes goes through the store
-    /// again, when this device still has them. (`false`: they were sent from
-    /// elsewhere, or this chat doesn't use the store; carry on as before.)
     pub(super) fn hold_reissue(
         &self,
         chat_id: &str,
@@ -421,13 +363,10 @@ impl DocHost {
         Ok(true)
     }
 
-    /// Whether a retry's peer escort should carry this chat's bytes: not when
-    /// the host fetches them from the store on its own.
     pub(super) fn peer_transfers_needed(&self, chat_id: &str) -> bool {
         self.attachment_route(chat_id) != AttachmentRoute::Store { also_peer: false }
     }
 
-    /// The outbox as the local interface shows it (`WatchHeldSends`).
     pub fn watch_held_sends(&self) -> tokio::sync::watch::Receiver<Vec<HeldSendStatus>> {
         self.inner.held_status.subscribe()
     }
@@ -444,8 +383,6 @@ impl DocHost {
             sends
                 .iter()
                 .map(|send| {
-                    // A row's id becomes its message's, and its attachment
-                    // trailer is only added when it's dispatched.
                     let (message_id, prompt, queue_row) = match &send.payload.body {
                         HeldBody::Row { item } => (
                             Some(item.id.clone()),
@@ -472,10 +409,9 @@ impl DocHost {
         );
     }
 
-    /// Drain a chat's outbox; one worker per chat.
     fn spawn_held_sends(&self, chat_id: &str) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return; // bare sync callers (unit tests); the next start resumes it
+            return;
         };
         if !lock(&self.inner.held_active).insert(chat_id.to_string()) {
             return;
@@ -486,8 +422,6 @@ impl DocHost {
             loop {
                 host.run_held_sends(&chat).await;
                 lock(&host.inner.held_active).remove(&chat);
-                // A send held between the last look and the line above found
-                // this worker still marked running, and left it to us.
                 let more = host
                     .inner
                     .store
@@ -513,8 +447,6 @@ impl DocHost {
                     return;
                 }
             };
-            // Never given up on: only its person removes it. Every try uploads
-            // all its files again, so none ages out at the edge meanwhile.
             let outcome = self.store_uploads(&send).await;
             let cap = attachment_store::held_backoff_cap(
                 now_ms().saturating_sub(send.created_at),
@@ -523,8 +455,6 @@ impl DocHost {
             match outcome {
                 Ok(peer) => {
                     if let Err(err) = self.release_held(&send, peer) {
-                        // The doc write failed: the row stays, and so does the
-                        // message. Retries are all that can help.
                         tracing::warn!(chat = %chat, send = %send.id, %err, "held send not released");
                     } else {
                         backoff = TRANSFER_BACKOFF_BASE;
@@ -540,7 +470,6 @@ impl DocHost {
                     self.publish_held_sends();
                     continue;
                 }
-                // `store_uploads` turns this one into the peer path itself.
                 Err(PutError::Unsupported) => {}
                 Err(PutError::Transient(why)) => {
                     tracing::warn!(chat = %chat, send = %send.id, %why,
@@ -559,12 +488,10 @@ impl DocHost {
         }
     }
 
-    /// Put the send's files in the store, as far as its route asks. Answers
-    /// whether the bytes must also travel the peer link.
     async fn store_uploads(&self, send: &HeldSend) -> Result<bool, PutError> {
         let route = self.attachment_route(&send.chat_id);
         let AttachmentRoute::Store { also_peer } = route else {
-            return Ok(true); // The chat moved off Cloud while this waited.
+            return Ok(true);
         };
         let Some(edge) = self.inner.config.edge.as_ref() else {
             return Ok(true);
@@ -573,7 +500,6 @@ impl DocHost {
             return Ok(true);
         };
         for upload in &send.payload.uploads {
-            // From the staging jail only, by upload identity.
             let source = uploads.pending_target(&upload.upload_id, &upload.file_name);
             let bytes = tokio::fs::read(&source).await.map_err(|err| {
                 tracing::warn!(send = %send.id, %err, "staged attachment unreadable");
@@ -613,13 +539,9 @@ impl DocHost {
         Ok(also_peer || send.payload.also_peer)
     }
 
-    /// The bytes are safe: the message enters the chat, and that's what the
-    /// host sees and wakes for. Safe to repeat after a crash between the two
-    /// writes: the doc write checks for its own id.
     fn release_held(&self, send: &HeldSend, peer: bool) -> Result<(), EngineError> {
         let gate = lock(&self.inner.held_gate);
         if self.inner.store.held_send(&send.id)?.is_none() {
-            // Removed while it uploaded: it never goes out.
             drop(gate);
             self.forget_stored(send);
             return Ok(());
@@ -651,7 +573,6 @@ impl DocHost {
                         id: send.id.clone(),
                         payload: payload.clone(),
                         issued_by: self.inner.config.device_id.clone(),
-                        // The clock of a message starts when it goes out.
                         issued_at: now,
                         based_on,
                         expires_at: Some(now + self.command_ttl(&send.chat_id)),
@@ -683,16 +604,11 @@ impl DocHost {
         Ok(())
     }
 
-    // ---- the host's side ----
-
     fn fetches_from_store(&self) -> bool {
         self.inner.config.edge.is_some()
             && zeron_proto::is_cloud_device(&self.inner.config.device_id, "")
     }
 
-    /// A Cloud machine is missing these refs' bytes: look in the store, once
-    /// per ref at a time. A found file re-drains; so does a fresh "not there",
-    /// in case the wait cap was only waiting for that answer.
     pub(super) fn fetch_from_store(&self, chat_id: &str, refs: &[String]) {
         if !self.fetches_from_store() {
             return;
@@ -724,9 +640,6 @@ impl DocHost {
         }
     }
 
-    /// Whether a message missing these bytes should keep waiting past the cap.
-    /// The cap is for bytes that aren't coming: while the store has them (or
-    /// it can't be asked yet), they are.
     pub(super) fn bytes_on_their_way(&self, refs: &[String]) -> bool {
         if !self.fetches_from_store() {
             return false;
@@ -736,7 +649,6 @@ impl DocHost {
             .any(|r| !matches!(looks.get(r), Some(StoreLook::Absent { .. })))
     }
 
-    /// The wait is over for these refs: forget what the store said.
     pub(super) fn forget_store_looks(&self, refs: &[String]) {
         let mut looks = lock(&self.inner.store_looks);
         for reference in refs {
@@ -786,7 +698,6 @@ impl DocHost {
                             tracing::info!(chat = %chat, upload = %upload_id, bytes = total, %path,
                                 "attachment fetched from the store");
                             lock(&self.inner.store_looks).remove(reference);
-                            // Its copy is on disk: the store's has done its job.
                             if let Err(err) =
                                 attachment_store::delete(&self.inner.http, &url, &bearer).await
                             {
@@ -834,18 +745,12 @@ impl DocHost {
         }
     }
 
-    /// A queued row's bytes aren't coming: a Cloud machine past the wait cap,
-    /// and the store says it has nothing (it expired, or was never sent).
     pub(super) fn row_bytes_lost(&self, row: &QueuedMessage, missing: &[String]) -> bool {
         self.fetches_from_store()
             && now_ms().saturating_sub(row.issued_at) >= super::ATTACHMENT_WAIT_MAX_MS
             && !self.bytes_on_their_way(missing)
     }
 
-    /// Take the row out of the queue and leave its message as a failed send
-    /// of its sender's, which offers a retry: the retry uploads the files again
-    /// from the sender's own copy. `false` when it couldn't be written (the row
-    /// then stays queued).
     pub(super) fn fail_queued_row(&self, handle: &Arc<ChatDocHandle>, row: &QueuedMessage) -> bool {
         let prompt = super::queued_message_prompt(&row.text, &row.attachments);
         let Some(mut request) = self.request_from_chat_row(&handle.chat_id, &prompt) else {
@@ -866,9 +771,6 @@ impl DocHost {
             status: SessionCommandStatus::Rejected,
             resolution: Some("attachments never arrived".into()),
         };
-        // The command first: were the take to fail, the row is still queued
-        // and nothing is lost; the other way round, it could be.
-        // (The doc's command write keeps no resolution: it's set after.)
         let recorded = handle.doc.queue_command(&entry).and_then(|()| {
             handle.doc.set_command_status(
                 &entry.id,

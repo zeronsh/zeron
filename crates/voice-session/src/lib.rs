@@ -1,4 +1,3 @@
-//! Shared call lifecycle. Platforms own media; the execution host owns Codex.
 mod view;
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
@@ -13,14 +12,11 @@ use zeron_rpc::{RpcClient, methods};
 
 #[async_trait]
 pub trait VoiceMediaEndpoint: Send + Sync {
-    /// Platform permission and media runtime only; capture stays muted.
     async fn prepare(&self) -> Result<(), VoiceRejection>;
     async fn offer(&self) -> Result<wire::Sdp, VoiceRejection>;
-    /// Return only when the local transport is ready. Devices remain muted.
     async fn apply_answer(&self, answer: wire::Sdp) -> Result<(), VoiceRejection>;
     async fn set_muted(&self, muted: bool) -> Result<(), VoiceRejection>;
     async fn levels(&self) -> Result<(u16, u16), VoiceRejection>;
-    /// Must stop local capture without awaiting any RPC or pending media call.
     fn close(&self);
 }
 #[async_trait]
@@ -36,7 +32,6 @@ pub trait VoiceControlTransport: Send + Sync {
         lease: &wire::Lease,
     ) -> Result<BoxStream<'static, Result<VoiceEvent, VoiceRejection>>, VoiceRejection>;
 }
-/// Uses ephemeral RPC only. No offline ledger, nudge or implicit side-effect retry.
 pub struct RpcTransport {
     pub client: Arc<RpcClient>,
     pub host: String,
@@ -163,7 +158,6 @@ impl Drop for Scope {
     }
 }
 
-/// Runs once. Reconnection requires a new explicit call and fresh attempt key.
 pub async fn run(
     control: Arc<dyn VoiceControlTransport>,
     media: Arc<dyn VoiceMediaEndpoint>,
@@ -385,8 +379,6 @@ pub async fn run(
                 changed=muted.changed()=>{changed.map_err(|_|VoiceRejection::Protocol)?;let value=*muted.borrow_and_update();media.set_muted(value).await?;},
                 _=tick.tick()=>{
                     let (microphone,speaker)=media.levels().await?;
-                    // Visual samples are lossy and leave headroom: a slow consumer
-                    // must drop meters, never overflow on owner finals/controls.
                     if events.capacity()>events.max_capacity()/4{
                         let _=events.try_send(VoiceEvent::Levels{generation:prepared.lease.voice.generation,microphone,speaker});
                     }

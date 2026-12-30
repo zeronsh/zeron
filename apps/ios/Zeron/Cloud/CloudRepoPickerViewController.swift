@@ -1,8 +1,5 @@
 import UIKit
 
-/// New Cloud Project: the GitHub repositories Cloud reaches. Picking one
-/// makes it a project that lives on Cloud alone — every session in it runs
-/// on its own Cloud machine, cloning the repository.
 final class CloudRepoPickerViewController: UITableViewController, UISearchResultsUpdating {
     private let app: AppModel
     var onCreated: ((String) -> Void)?
@@ -10,7 +7,6 @@ final class CloudRepoPickerViewController: UITableViewController, UISearchResult
     private var query = ""
     private var creating: String?
     private var token: AnyObject?
-    /// The repository read is in flight (`cloud.repos` stays nil on failure).
     private var loading = false
 
     init(app: AppModel) {
@@ -61,7 +57,6 @@ final class CloudRepoPickerViewController: UITableViewController, UISearchResult
 
     private func emptyView() -> UIView {
         if cloud.repos == nil {
-            // Still reading, or the read failed: say which, never a blank page.
             if loading {
                 let spinner = UIActivityIndicatorView(style: .medium)
                 spinner.startAnimating()

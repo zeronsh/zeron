@@ -1,9 +1,3 @@
-//! Postmortem inspector: print a chat doc's command entries + processed-ledger
-//! state straight from a data dir's docs store (no engine, no lock contention
-//! beyond sqlite's own).
-//!
-//!   cargo run -p zeron-engine --example doc_inspect -- <store-root> <chat-id>
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let root = args.next().expect("store root");

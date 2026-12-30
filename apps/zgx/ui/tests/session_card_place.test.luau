@@ -1,8 +1,4 @@
--- A session's card going as another comes (screens/shell/init): what leaves stays
--- beside its own row while it fades, wherever the new one stands.
-
 local function place(app: any, title: string): (number?, number?)
-	-- (The card's: the last of what's so named, the row's being first.)
 	local x, y = nil, nil
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(`"{title}"`, 1, true) then

@@ -1,5 +1,3 @@
--- Callouts, banners and toasts.
-
 local banner = require("@ds/banner")
 local toast = require("@ds/toast")
 local Button = require("@ds/button")
@@ -11,7 +9,6 @@ return {
 	id = "notices",
 	title = "Callouts, banners, toasts",
 	about = "A tone says how much it matters. Callouts sit in the flow, banners across a page, toasts in its corner.",
-	-- It fills the window, so the toasts' stack sits in its corner.
 	fill = true,
 	demo = function()
 		return ui.overlay { w_full = true, h_full = true, min_w = 0, ui.scroll { w_full = true, h_full = true, min_w = 0, fade = { 16, 16 }, fade_overflow = true, kit.page(
@@ -20,12 +17,9 @@ return {
 				ui.column {
 					gap = "$space.2",
 					w_full = true,
-					-- Across a window or panel, edge to edge (`edge`): square, a
-					-- hairline under it.
 					banner.Banner { edge = true, tone = "danger", title = "Can't reach GitHub.", body = "Pull requests and checks are from 4 minutes ago.", action = { label = "Retry" } },
 					banner.Banner { edge = true, tone = "warning", title = "This branch is 12 commits behind main.", action = { label = "Update branch" }, on_dismiss = function() end },
 					banner.Banner { edge = true, tone = "info", title = "Zeron 0.3 is ready.", body = "Restart to update.", actions = { { label = "Restart", primary = true }, { label = "Later" } } },
-					-- Inside a page, among its cards: the same line, rounded.
 					banner.Banner { tone = "danger", title = "Tests failed", body = "2 of 318. Fix them on the branch and the check runs again.", action = { label = "See what failed" } },
 				}
 			),

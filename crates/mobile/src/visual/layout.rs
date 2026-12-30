@@ -1,8 +1,3 @@
-//! Lays a visual's node tree out at a width: the desktop's stack, grid and
-//! table rules (`crates/ui/src/visuals.rs`) as arithmetic, so the platform
-//! only paints. Controls are drawn here too (one look on every platform);
-//! the platform puts touch targets over them.
-
 use zeron_visual::{Align, Axis, HandlerId, Justify, Node, NodeKind, TextSize, Weight};
 
 use super::chart;
@@ -10,7 +5,6 @@ use super::paint::{Face, Mark, Paint, Para, TextCtx};
 use super::palette::Palette;
 use super::{ControlKind, SurfaceGesture, VisualControl};
 
-/// Control metrics, in points.
 pub(crate) mod metrics {
     pub const BUTTON_H: f32 = 32.0;
     pub const BUTTON_PAD: f32 = 14.0;
@@ -27,7 +21,6 @@ pub(crate) mod metrics {
 }
 use metrics::*;
 
-/// What a surface draws (every frame it changes).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SurfaceNode {
     Canvas(zeron_visual::Canvas),
@@ -35,14 +28,12 @@ pub(crate) enum SurfaceNode {
     Shader(zeron_visual::ShaderNode),
     Chart {
         chart: Box<zeron_visual::Chart>,
-        /// Height of the legend band above the plot.
         legend: f32,
     },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SurfaceSpec {
-    /// Stable across renders (node key or tree path).
     pub id: u64,
     pub rect: [f32; 4],
     pub node: SurfaceNode,
@@ -65,7 +56,6 @@ pub(crate) enum ActionArg {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     Call(HandlerId, ActionArg),
-    /// Opened by the platform.
     Link,
 }
 
@@ -75,7 +65,6 @@ pub(crate) struct ControlSpec {
     pub action: Action,
 }
 
-/// A tree laid out at one width.
 #[derive(Default)]
 pub(crate) struct Laid {
     pub height: f32,
@@ -100,7 +89,6 @@ impl Laid {
         }
     }
 
-    /// Move everything added between two marks.
     fn shift(&mut self, from: LaidMark, to: LaidMark, dx: f32, dy: f32) {
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -120,7 +108,6 @@ impl Laid {
     }
 }
 
-/// Stable 64-bit id for a node path (FNV-1a).
 pub(crate) fn stable_id(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
@@ -137,7 +124,6 @@ fn node_key(node: &Node, path: &str) -> String {
     }
 }
 
-/// Lay `tree` out at `width`.
 pub(crate) fn lay_out(ctx: &mut TextCtx, palette: &Palette, tree: &Node, width: f32) -> Laid {
     let mut layouter = Layouter {
         ctx,
@@ -184,7 +170,6 @@ impl Layouter<'_, '_> {
             })
             .collect();
         if parts.iter().all(|(s, _, _)| s.is_empty()) {
-            // An empty text still holds its line.
             let face = Face::new(text.size, text.weight);
             return self.ctx.para(&[("", face, base)]);
         }
@@ -195,7 +180,6 @@ impl Layouter<'_, '_> {
         self.ctx.line(text, Face::new(size, weight), color)
     }
 
-    /// Width a node takes unstretched; `None` fills what it's given.
     fn natural(&mut self, node: &Node) -> Option<f32> {
         if let Some(width) = node.width {
             return Some(width);
@@ -276,7 +260,6 @@ impl Layouter<'_, '_> {
             + TAB_PAD * 2.0
     }
 
-    /// Place `node` with its top-left at (x, y) in `width`; returns its height.
     fn place(&mut self, node: &Node, path: &str, x: f32, y: f32, width: f32) -> f32 {
         let key = node_key(node, path);
         match &node.kind {
@@ -458,8 +441,6 @@ impl Layouter<'_, '_> {
         y: f32,
         width: f32,
     ) -> f32 {
-        // A tappable stack's target goes under its children's (controls
-        // stack in order), so a button inside it still gets its taps.
         let slot = self.out.controls.len();
         let height = match stack.axis {
             Axis::Vertical => self.column(stack, path, x, y, width),
@@ -493,8 +474,6 @@ impl Layouter<'_, '_> {
             if ix > 0 {
                 top += stack.gap;
             }
-            // Controls keep their own width; content stretches unless the
-            // stack centers or ends it.
             let intrinsic = matches!(
                 child.kind,
                 NodeKind::Button { .. }
@@ -533,8 +512,6 @@ impl Layouter<'_, '_> {
             .collect()
     }
 
-    /// Place a line of children at their widths, aligned across the line;
-    /// returns the line's height.
     fn line(
         &mut self,
         stack: &zeron_visual::Stack,
@@ -560,7 +537,6 @@ impl Layouter<'_, '_> {
         tallest
     }
 
-    /// Lefts for `widths` from x, with justify spreading `leftover`.
     fn justify(stack: &zeron_visual::Stack, x: f32, widths: &[f32], leftover: f32) -> Vec<f32> {
         let n = widths.len();
         let (mut at, between) = match stack.justify {
@@ -688,7 +664,6 @@ impl Layouter<'_, '_> {
         top - y
     }
 
-    /// A headline figure over a short label: plain type, no tile.
     fn stat(
         &mut self,
         value: &str,
@@ -700,8 +675,6 @@ impl Layouter<'_, '_> {
     ) -> f32 {
         let tone = tone.map(|c| self.palette.color(c));
         let delta = delta.filter(|d| !d.is_empty());
-        // A tone marks the change, not the figure; a figure with no change
-        // takes the tone itself.
         let value_color = tone
             .filter(|_| delta.is_none())
             .unwrap_or(self.palette.text);
@@ -723,7 +696,6 @@ impl Layouter<'_, '_> {
                 Weight::Regular,
                 tone.unwrap_or(self.palette.muted),
             );
-            // Baseline-aligned with the figure.
             let top = y + figure.base - change.base;
             self.out.paint.para(
                 self.ctx,
@@ -751,8 +723,6 @@ impl Layouter<'_, '_> {
         height
     }
 
-    /// The markdown table's frameless treatment: a bold header and hairlines
-    /// between rows, no outer box or fills.
     fn table(
         &mut self,
         table: &zeron_visual::TableNode,
@@ -789,7 +759,6 @@ impl Layouter<'_, '_> {
             .collect();
         let hairline = self.palette.text.alpha(0.10);
         let mut top = y;
-        // One row: each cell's content aligned in its padded box.
         let row = |this: &mut Self,
                    top: f32,
                    cells: &mut dyn FnMut(&mut Self, usize, f32, f32, f32) -> f32|
@@ -1086,7 +1055,6 @@ fn align_offset(align: Align, room: f32, w: f32) -> f32 {
     }
 }
 
-/// How a surface takes touches (canvas pointer use is learned by drawing).
 pub(crate) fn gesture(node: &SurfaceNode, reads_pointer: bool) -> SurfaceGesture {
     match node {
         SurfaceNode::Scene(scene) if scene.orbit => SurfaceGesture::Drag,

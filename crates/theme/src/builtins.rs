@@ -159,9 +159,6 @@ fn variant(seed: Seeds<'_>) -> ThemeVariant {
         },
         source: seed.source,
     };
-    // Hash the checked-in resolved definition itself (with the hash field
-    // blanked), not merely its source URL. This makes provenance sensitive to
-    // curation edits as well as upstream revision changes.
     variant.source.asset_hash.clear();
     let encoded = serde_json::to_vec(&variant).expect("built-in theme serializes");
     variant.source.asset_hash = format!("sha256:{:x}", Sha256::digest(encoded));

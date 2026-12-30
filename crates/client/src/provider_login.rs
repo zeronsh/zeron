@@ -1,22 +1,3 @@
-//! Agent sign-ins from a device with no agent CLIs (the phone), straight
-//! into Cloud's vault.
-//!
-//! The same flows the desktop engine drives itself
-//! (`crates/engine/src/agent_accounts.rs`, `agent_accounts/oauth.rs`):
-//!
-//! - **Claude**: Claude Code's automatic login — PKCE against claude.com with
-//!   a loopback redirect on a free port, redeemed at platform.claude.com, the
-//!   account read from Anthropic's profile endpoint.
-//! - **ChatGPT** (Codex): OpenAI's PKCE flow with the Codex CLI's public
-//!   client, whose registered redirect is fixed at `localhost:1455`; the
-//!   result is written in Codex's own `auth.json` shape.
-//!
-//! The browser lands on our loopback listener; we answer it with a redirect
-//! to the platform's `done_url` (a custom scheme its auth sheet waits for, so
-//! the sheet closes by itself), then redeem the code and store the login in
-//! the vault for the logical Cloud device — the material the desktop uploads
-//! after the same sign-in. No token stays on the phone.
-
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -32,7 +13,6 @@ use zeron_proto::{VaultAccountProfile, VaultProvider};
 use crate::Client;
 use crate::error::{ClientError, Result};
 
-/// Claude Code's public OAuth client (PKCE carries the proof; no secret).
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
 const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
@@ -40,16 +20,13 @@ const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CLAUDE_SCOPES: &str = "org:create_api_key user:profile user:inference \
      user:sessions:claude_code user:mcp_servers user:file_upload user:plugins";
 
-/// The Codex CLI's public OpenAI client, and its fixed redirect port.
 const OPENAI_AUTH: &str = "https://auth.openai.com";
 const OPENAI_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const OPENAI_PORT: u16 = 1455;
 const OPENAI_SCOPES: &str = "openid profile email offline_access";
 
-/// How long a sign-in waits on the browser.
 const LOGIN_WAIT: Duration = Duration::from_secs(10 * 60);
 
-/// A subscription whose login Cloud keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginProvider {
     Claude,
@@ -65,9 +42,6 @@ impl LoginProvider {
     }
 }
 
-/// A sign-in under way: open `url` in an auth sheet waiting for the scheme
-/// of the `done_url` it was started with, then await
-/// [`Client::provider_login_finish`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderLoginStart {
     pub login_id: String,
@@ -85,8 +59,6 @@ fn flows() -> &'static Mutex<HashMap<String, Flow>> {
 }
 
 impl Client {
-    /// Start a sign-in. `done_url` is where the browser goes once the
-    /// provider hands back its code (`zeron://signed-in` on iOS).
     pub async fn provider_login_start(
         &self,
         provider: LoginProvider,
@@ -97,12 +69,10 @@ impl Client {
                 "Signing in isn't available in the demo.".into(),
             ));
         }
-        // Fail before any browser opens: the login has nowhere to go.
         self.cloud_device_id().await?;
         let port = match provider {
             LoginProvider::Claude => 0,
             LoginProvider::Codex => {
-                // One ChatGPT sign-in at a time holds 1455.
                 cancel_all();
                 OPENAI_PORT
             }
@@ -155,8 +125,6 @@ impl Client {
             let outcome = tokio::time::timeout(LOGIN_WAIT, async {
                 let (code, mut browser) = await_callback(&listener, path, &state, provider).await;
                 drop(listener);
-                // Back to the app at once; the redeem finishes behind the
-                // "Signing in…" it shows.
                 let _ = browser
                     .write_all(
                         http_response("302 Found", &[("Location", &done_url)], "").as_bytes(),
@@ -187,7 +155,6 @@ impl Client {
         Ok(ProviderLoginStart { login_id, url })
     }
 
-    /// Wait for a started sign-in to land in the vault.
     pub async fn provider_login_finish(&self, login_id: &str) -> Result<()> {
         let receiver = crate::lock(flows())
             .get_mut(login_id)
@@ -200,15 +167,12 @@ impl Client {
         result
     }
 
-    /// Give up on a sign-in (its sheet was dismissed).
     pub fn provider_login_cancel(&self, login_id: &str) {
         if let Some(flow) = crate::lock(flows()).remove(login_id) {
             flow.task.abort();
         }
     }
 
-    /// Redeem Claude's code and store the login (Claude Code's credential
-    /// blob, `claudeAiOauth`) with the account it belongs to.
     async fn redeem_claude(
         &self,
         code: &str,
@@ -232,7 +196,6 @@ impl Client {
             .await
             .map_err(|e| ClientError::Network(format!("Couldn't reach Anthropic: {e}")))?;
         if !response.status().is_success() {
-            // Never echo the body: odd errors can carry token material.
             return Err(ClientError::HostError(format!(
                 "Anthropic rejected the sign-in ({}) — try again.",
                 response.status()
@@ -318,8 +281,6 @@ impl Client {
         .await
     }
 
-    /// Redeem ChatGPT's code and store it as Codex's `auth.json` (the id
-    /// token names the account).
     async fn redeem_codex(&self, code: &str, verifier: &str, redirect: &str) -> Result<()> {
         let response = crate::auth::http()
             .post(format!("{OPENAI_AUTH}/oauth/token"))
@@ -354,7 +315,6 @@ impl Client {
     }
 }
 
-/// Codex's `auth.json` from a ChatGPT token reply.
 fn codex_auth_json(tokens: &serde_json::Value, now: &str) -> Result<serde_json::Value> {
     let (Some(access), Some(refresh), Some(id_token)) = (
         str_field(tokens, "access_token"),
@@ -386,7 +346,6 @@ fn codex_auth_json(tokens: &serde_json::Value, now: &str) -> Result<serde_json::
     }))
 }
 
-/// Serve `path` until a request carries our `state`.
 async fn await_callback(
     listener: &TcpListener,
     path: &str,
@@ -432,7 +391,6 @@ async fn await_callback(
     }
 }
 
-/// The request target of a browser's `GET` (headers read and discarded).
 pub(crate) async fn read_request_target(socket: &mut TcpStream) -> Option<String> {
     let mut head = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -470,7 +428,6 @@ pub(crate) fn http_response(status: &str, headers: &[(&str, &str)], body: &str) 
     response
 }
 
-/// Every sign-in still waiting (a new ChatGPT one needs port 1455 back).
 fn cancel_all() {
     for (_, flow) in crate::lock(flows()).drain() {
         flow.task.abort();
@@ -494,7 +451,6 @@ fn jwt_claims(jwt: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// 32 random bytes, URL-safe (Anthropic rejects a shorter `state`).
 fn random_url_token() -> String {
     let raw: Vec<u8> = uuid::Uuid::new_v4()
         .as_bytes()
@@ -505,14 +461,12 @@ fn random_url_token() -> String {
     BASE64_URL.encode(&raw)
 }
 
-/// PKCE: a verifier and its S256 challenge.
 fn pkce_pair() -> (String, String) {
     let verifier = random_url_token();
     let challenge = BASE64_URL.encode(Sha256::digest(verifier.as_bytes()));
     (verifier, challenge)
 }
 
-/// Percent-encoding for OAuth query values (`encodeURIComponent`).
 fn urlencode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 3);
     for byte in input.bytes() {
@@ -526,7 +480,6 @@ fn urlencode(input: &str) -> String {
     out
 }
 
-/// "Max 20×" from Claude's organization type and rate-limit tier.
 fn claude_plan(org_type: Option<&str>, tier: Option<&str>) -> Option<String> {
     let base = match org_type {
         Some("claude_max") => "Max",
@@ -617,7 +570,6 @@ mod tests {
                     .unwrap();
                 let mut reply = Vec::new();
                 if target.contains("ours") {
-                    // Ours is answered by the caller below.
                     return s;
                 }
                 let _ = s.read_to_end(&mut reply).await;

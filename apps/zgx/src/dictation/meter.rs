@@ -1,20 +1,8 @@
-//! Live input level for the voice bar's waveform (the old app's
-//! crates/ui/src/dictation/meter.rs): only a loudness envelope, one
-//! normalised amplitude per fixed time slot, never audio.
-//!
-//! Slots sit on a fixed clock from the moment capture goes live, so bars stay
-//! evenly spaced however irregularly the host polls. The composer draws the
-//! newest [`BARS`] of them (`dictation_levels`), one per slot.
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// One bar per slot.
 pub(crate) const STEP: Duration = Duration::from_millis(60);
-/// What's kept and published, as many as ds/voice_wave draws (3 pt bars,
-/// 3 pt gaps); older bars have scrolled away.
 pub(crate) const BARS: usize = 128;
-/// A bar never drops below its neighbour faster than this, so syllables
-/// leave a short tail instead of flickering between loud and silent.
 const RELEASE: f32 = 0.62;
 
 #[derive(Debug, Default, Clone)]
@@ -26,8 +14,6 @@ pub(crate) struct Meter {
     pending: f32,
 }
 
-/// Maps microphone RMS onto a perceptual 0–1 scale: −50 dBFS is silence and
-/// −12 dBFS, a close, raised voice, fills the bar.
 pub(crate) fn normalize(rms: f32) -> f32 {
     if !rms.is_finite() || rms <= 1e-6 {
         return 0.0;
@@ -36,7 +22,6 @@ pub(crate) fn normalize(rms: f32) -> f32 {
 }
 
 impl Meter {
-    /// The microphone is live: slots start from `now`.
     pub fn start(&mut self, now: Instant) {
         *self = Self {
             started: Some(now),
@@ -48,7 +33,6 @@ impl Meter {
         *self = Self::default();
     }
 
-    /// Capture ended: the bars hold still.
     pub fn freeze(&mut self, now: Instant) {
         if self.started.is_some() && self.frozen.is_none() {
             self.frozen = Some(now);
@@ -59,8 +43,6 @@ impl Meter {
         self.started.filter(|_| self.frozen.is_none())
     }
 
-    /// Folds in the loudest RMS since the previous call. True when a new
-    /// slot was filled (what's drawn changed).
     pub fn record(&mut self, now: Instant, rms: f32) -> bool {
         let Some(started) = self.running() else {
             return false;
@@ -82,14 +64,12 @@ impl Meter {
         true
     }
 
-    /// How long until the next slot is due (none: not running).
     pub fn until_next(&self, now: Instant) -> Option<Duration> {
         let started = self.running()?;
         let next = started + STEP * self.filled as u32;
         Some(next.saturating_duration_since(now))
     }
 
-    /// The bars, newest first.
     pub fn newest(&self) -> Vec<f32> {
         self.slots.iter().rev().copied().collect()
     }
@@ -122,11 +102,9 @@ mod tests {
         meter.start(t0);
         assert!(meter.record(t0 + ms(5), 0.1));
         assert!(!meter.record(t0 + ms(30), 0.0));
-        // A late poll fills every slot it skipped.
         assert!(meter.record(t0 + STEP * 3 + ms(1), 0.0));
         let bars = meter.newest();
         assert_eq!(bars.len(), 4);
-        // The loud slot decays into its neighbours instead of dropping to zero.
         let loud = normalize(0.1);
         assert_eq!(bars[3], loud);
         assert!((bars[2] - loud * RELEASE).abs() < 1e-6);

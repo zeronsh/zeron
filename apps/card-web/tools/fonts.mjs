@@ -1,11 +1,3 @@
-// Subsets the card's four Geist faces (apps/zgx/fonts, the faces the native
-// host registers) to the characters a card can show and writes them as WOFF2
-// into site/fonts. Run from anywhere: `node tools/fonts.mjs`.
-//
-// The card sets its name in Geist SemiBold, its mark in Geist Bold, its
-// number, date, tagline and caption in Geist Mono, and its badges in Geist
-// Mono Medium. The subset keeps Basic Latin, Latin-1, Latin Extended-A and
-// the general punctuation block (the caption's em dash and middle dot).
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Stateful ACP peer: reject overlapping prompts and expose real error.data."""
 import json
 import select
 import sys
@@ -22,7 +21,6 @@ def error(request, data):
     emit({"id": request["id"], "error": {"code": -32600, "message": "Invalid request", "data": data}})
 
 
-# Unbuffered reads keep select honest, including multiple queued frames.
 buffer = b""
 
 
@@ -74,8 +72,6 @@ while True:
             update({"sessionUpdate": "usage_update", "used": 100, "size": 10000, "cost": {"amount": 0.01, "currency": "USD"}})
         if scenario == "reasoning":
             update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}})
-        # Three retired quiet windows. Any ordinary prompt during this gap
-        # must fail, just like a real ACP agent that is awaiting its model.
         deadline = time.monotonic() + 3.6
         cancelled = False
         while time.monotonic() < deadline or scenario in ("cancel", "wedge"):

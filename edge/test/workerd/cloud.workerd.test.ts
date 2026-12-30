@@ -36,7 +36,6 @@ const accountStub = (u: { orgId: string; userId: string }) =>
 const vaultCalls = async (method: string) => (await env.VAULT.calls()).filter((c) => c.method === method);
 
 type SessionInternals = Record<string, number | string | boolean | undefined>;
-/** Mutate one session's in-memory record inside its account DO. */
 const withSession = (u: TestUser, chatId: string, fn: (s: SessionInternals) => void) =>
   runInDurableObject(accountStub(u), (instance) => {
     fn((instance as unknown as { sessions: Map<string, SessionInternals> }).sessions.get(chatId)!);
@@ -50,7 +49,7 @@ const registryRows = async (u: TestUser) =>
 describe("account", () => {
   it("reports off + available for a new user and refuses another org", async () => {
     const u = newUser();
-    expect(await status(u)).toEqual({ state: "off", awakeSessions: 0, maxAwakeSessions: 2, available: true, credits: 0, machines: MACHINES, machine: "default" });
+    expect(await status(u)).toEqual({ state: "off", awakeSessions: 0, maxAwakeSessions: 2, available: true, credits: 0, machines: MACHINES, machine: "default", reach: "devices" });
     expect((await call("GET", "/cloud/other-org", userBearer(u))).status).toBe(403);
     expect((await call("GET", "/cloud/org1")).status).toBe(401);
   });
@@ -62,9 +61,7 @@ describe("account", () => {
     expect(first.deviceId).toMatch(/^cloud-[0-9a-f-]{36}$/);
     const second = (await (await call("POST", "/cloud/org1/enable", userBearer(u), {})).json()) as { deviceId: string };
     expect(second.deviceId).toBe(first.deviceId);
-    // Enabling provisions nothing: machines are per session.
     expect((await boatState()).sandboxes.some((s) => s.env.ZERON_RUNNER_ENROLL?.includes(u.userId))).toBe(false);
-    // Cloud is a checkout option, not a device: no registry row.
     expect((await registryRows(u)).some((r) => r.kind === "devices" && r.id === first.deviceId)).toBe(false);
   });
 
@@ -147,12 +144,9 @@ describe("sessions get their own machines", () => {
     const u = newUser();
     const { spaceId } = await enableCloud(u);
     const session = (await (await createSession(u, "chat-early", spaceId)).json()) as SessionView;
-    // No engine has connected yet: the nudge must still queue (it replays
-    // when the runner joins), not 404 on an unclaimed room.
     const nudge = await call("POST", `/device/${session.deviceId}/nudge`, userBearer(u), { chatId: "chat-early" });
     expect(nudge.status).toBe(200);
     expect(await nudge.json()).toEqual({ delivered: false, queued: true });
-    // The room is this user's: nobody else can queue into it.
     const other = newUser();
     expect((await call("POST", `/device/${session.deviceId}/nudge`, userBearer(other), { chatId: "chat-early" })).status).toBe(403);
   });
@@ -177,9 +171,7 @@ describe("sessions get their own machines", () => {
       return (create?.body as { type?: string } | undefined)?.type;
     };
     expect(await sizeOf(big, "chat-big")).toBe("xlarge");
-    // Everyone else keeps the server's size.
     expect(await sizeOf(other, "chat-other")).toBe("default");
-    // Cleared: back to the server's size for new sessions.
     expect(await (await setSize(big, null)).json()).toEqual({ machine: null });
     expect(await sizeOf(big, "chat-big-2")).toBe("default");
   });
@@ -199,7 +191,6 @@ describe("sessions get their own machines", () => {
     const b = await readySession(u, "chat-b", project);
     expect(b.deviceId).not.toBe(a.deviceId);
     expect(b.sandboxId).not.toBe(a.sandboxId);
-    // Each runner can only mint tokens for its own device.
     expect((await requestToken(u, b.deviceId, a.key)).status).toBe(401);
     const tokenA = await runnerToken(u, a.deviceId, a.key);
     const ws = { upgrade: "websocket" };
@@ -208,14 +199,11 @@ describe("sessions get their own machines", () => {
     expect(own.status).toBe(101);
     own.webSocket!.accept();
     own.webSocket!.close();
-    // Sleeping one leaves the other running.
     expect((await call("POST", "/cloud/org1/sessions/chat-a/sleep", userBearer(u), {})).status).toBe(200);
     await waitForSession(u, "chat-a", "sleeping");
     expect((await session(u, "chat-b"))?.state).toBe("ready");
     const boat = await boatState();
     expect(boat.sandboxes.find((s) => s.id === b.sandboxId)?.state).not.toBe("archived");
-    // Its engine quiesced, then stopped, before the sandbox did: nothing it
-    // starts or accepts after the provider's snapshot can be lost.
     const calls = boat.calls.filter((c) => c.sandboxId === a.sandboxId && c.method === "POST");
     const quiesce = calls.findIndex((c) => c.path.endsWith("/commands") && c.body?.command === QUIESCE_ENGINE_COMMAND);
     const stopEngine = calls.findIndex((c) => c.path.endsWith("/commands") && c.body?.command === STOP_ENGINE_COMMAND);
@@ -228,7 +216,7 @@ describe("sessions get their own machines", () => {
   it("keeps a machine awake when its engine is busy, and sleeps it once idle", async () => {
     const u = newUser();
     const { sandboxId } = await readySession(u, "chat-busy", await enableCloud(u));
-    await boatControl("__set", { sandboxId, quiesceExit: 75 }); // a turn in flight
+    await boatControl("__set", { sandboxId, quiesceExit: 75 });
     expect((await call("POST", "/cloud/org1/sessions/chat-busy/sleep", userBearer(u), {})).status).toBe(200);
     await waitForSession(u, "chat-busy", "ready");
     const posts = async () => (await boatState()).calls.filter((c) => c.sandboxId === sandboxId && c.method === "POST");
@@ -251,8 +239,7 @@ describe("credits", () => {
   it("starts with the starting credits, and refuses new sessions and wakes at zero", async () => {
     const u = newUser();
     const project = await enableCloud(u);
-    expect((await status(u)).credits).toBe(1000); // CLOUD_STARTING_CREDITS
-    // Turning Cloud off and on again never re-grants them.
+    expect((await status(u)).credits).toBe(1000);
     expect((await call("DELETE", "/cloud/org1", userBearer(u))).status).toBe(200);
     await waitForState(u, "off");
     await enableCloud(u, project.spaceId);
@@ -285,10 +272,9 @@ describe("credits", () => {
 
   it("runs out at the new rate, but not before the cutover day", async () => {
     const u = newUser();
-    const project = await enableCloud(u); // 1000 starting credits
+    const project = await enableCloud(u);
     const today = dayKey(Date.now());
     await readySession(u, "chat-rate", project);
-    // Earlier today: 600 credits at 60 seconds a credit, 1200 at 30.
     await runInDurableObject(accountStub(u), (_instance, state) =>
       upsertUsage(state.storage.sql, {
         day: today,
@@ -346,9 +332,7 @@ describe("credits", () => {
         s.awakeSince = midnight + half;
         return self.balance(midnight + half) - after;
       });
-    // A default machine: half an hour at 60 seconds a credit, then at 30.
     expect(await spent(dayKey(midnight))).toBeCloseTo(90);
-    // Unchanged with the cutover ahead or unset.
     expect(await spent(dayKey(midnight + 86_400_000))).toBeCloseTo(60);
     expect(await spent("SET-AT-DEPLOY")).toBeCloseTo(60);
   });
@@ -366,7 +350,6 @@ describe("credits", () => {
     expect(refused.status).toBe(429);
     expect(await refused.json()).toMatchObject({ error: "too_many_sessions" });
 
-    // An operator lifts this account's caps; `null` puts the server's back.
     const admin = "Bearer test-admin-token";
     const limits = (body: Record<string, unknown>) =>
       call("POST", "/admin/cloud/limits", admin, { orgId: u.orgId, userId: u.userId, ...body });
@@ -374,7 +357,6 @@ describe("credits", () => {
     expect((await limits({ maxAwake: "lots" })).status).toBe(400);
     expect(await (await limits({ maxAwake: "unlimited", maxSessions: "unlimited" })).json()).toEqual({ maxAwake: 1000, maxSessions: 1000 });
     expect((await createSession(u, "chat-cap-50", spaceId)).status).toBeLessThan(300);
-    // Back to the server's caps (this test env runs CLOUD_MAX_AWAKE=2).
     expect(await (await limits({ maxAwake: null, maxSessions: null })).json()).toEqual({ maxAwake: 2, maxSessions: 50 });
     expect((await createSession(u, "chat-cap-51", spaceId)).status).toBe(429);
   });
@@ -417,12 +399,10 @@ describe("previews from a Cloud machine", () => {
     const laptop = await join(userBearer(u), "laptop");
     await laptop.send(JSON.stringify({ type: "catalog", services: [] }));
     const heard = next(laptop);
-    const machine = await join(`Bearer ${await runnerToken(u, deviceId, key)}`, "laptop"); // claims the laptop: ignored
-    // The laptop hears of the machine (as itself), the machine of no one.
+    const machine = await join(`Bearer ${await runnerToken(u, deviceId, key)}`, "laptop");
     expect(await heard).toMatchObject({ type: "catalog", device: deviceId });
     expect(await silent(machine)).toBe(true);
 
-    // The laptop starts a pairing; the machine may answer it.
     const toMachine = next(machine);
     laptop.send(JSON.stringify({ type: "signal", to: deviceId, signal: { kind: "connect", session: "s1" } }));
     expect(await toMachine).toMatchObject({ type: "signal", from: "laptop" });
@@ -430,7 +410,6 @@ describe("previews from a Cloud machine", () => {
     machine.send(JSON.stringify({ type: "signal", to: "laptop", signal: { kind: "offer", session: "s1", sdp: sdp("offer") } }));
     expect(await toLaptop).toMatchObject({ type: "signal", from: deviceId, signal: { kind: "offer" } });
 
-    // It never starts one.
     const closed = new Promise<number>((resolve) => machine.addEventListener("close", (e) => resolve(e.code), { once: true }));
     machine.send(JSON.stringify({ type: "signal", to: "laptop", signal: { kind: "connect", session: "s2" } }));
     expect(await closed).toBe(1008);
@@ -452,7 +431,7 @@ describe("runner enrollment", () => {
     expect(await bad.json()).toMatchObject({ error: "bad_code" });
     expect((await enroll(u, deviceId, code, "too-short")).status).toBe(400);
     expect((await enroll(newUser(), deviceId, code, key.publicKey)).status).toBe(404);
-    expect((await enroll(u, accountDeviceId, code, key.publicKey)).status).toBe(404); // the logical device has no machine
+    expect((await enroll(u, accountDeviceId, code, key.publicKey)).status).toBe(404);
 
     expect((await enroll(u, deviceId, code, key.publicKey)).status).toBe(200);
     await waitForSession(u, "chat-e", "ready");
@@ -511,7 +490,7 @@ describe("runner tokens", () => {
     expect((await call("POST", "/runner/token", undefined, { ...u, deviceId, ts: "now", sig: "x" })).status).toBe(400);
   });
 
-  it("is refused on /cloud and vault admin, but grants for itself and reads its project's space", async () => {
+  it("is refused on /cloud and vault admin, but grants for itself and reads the person's projects", async () => {
     const u = newUser();
     const { deviceId, spaceId, accountDeviceId, key } = await readySession(u);
     const bearer = `Bearer ${await runnerToken(u, deviceId, key)}`;
@@ -528,15 +507,11 @@ describe("runner tokens", () => {
     expect((await call("POST", "/vault/org1/grant", bearer, grant)).status).toBe(200);
     expect((await call("POST", "/vault/org1/grant", bearer, { ...grant, deviceId: "laptop-1" })).status).toBe(403);
     expect((await vaultCalls("grant")).at(-1)!.args[0]).toEqual({ userId: u.userId, orgId: "org1", kind: "runner", deviceId });
-    // GitHub: only its own chat's repository (acme/app), whatever else the
-    // user's GitHub reaches.
     const github = { provider: "github", deviceId, ts: Date.now(), sig: "c2ln" };
     expect((await call("POST", "/vault/org1/grant", bearer, { ...github, repo: "ACME/app" })).status).toBe(200);
     expect((await call("POST", "/vault/org1/grant", bearer, { ...github, repo: "acme/other" })).status).toBe(403);
     expect((await call("POST", "/vault/org1/grant", bearer, github)).status).toBe(403);
 
-    // The chat it hosts belongs to a laptop's project: the session reads
-    // that project's row, but not the laptop's other projects.
     const hlc = (n: number) => `${String(Date.now()).padStart(13, "0")}-${String(n).padStart(6, "0")}-laptop`;
     const pushed = await call("POST", "/registry/org1/push?device=laptop", userBearer(u), {
       batch: `b-${crypto.randomUUID()}`,
@@ -549,7 +524,7 @@ describe("runner tokens", () => {
     expect(pushed.status).toBe(200);
     const seen = ((await (await call("GET", "/registry/org1/rows", bearer)).json()) as { rows: { kind: string; id: string }[] }).rows;
     expect(seen.some((r) => r.kind === "spaces" && r.id === spaceId)).toBe(true);
-    expect(seen.some((r) => r.kind === "spaces" && r.id === "laptop-space")).toBe(false);
+    expect(seen.some((r) => r.kind === "spaces" && r.id === "laptop-space")).toBe(true);
     expect(seen.some((r) => r.kind === "devices" && r.id === accountDeviceId)).toBe(false);
 
     const orgs = await handleAuthRoute(
@@ -587,9 +562,8 @@ describe("idle sleep, waking on sends and the awake cap", () => {
       });
     await backdate();
     await runDurableObjectAlarm(accountStub(u));
-    expect((await session(u, chatId))?.state).toBe("ready"); // busy
+    expect((await session(u, chatId))?.state).toBe("ready");
 
-    // A parked chat's subagents still running hold it awake too.
     expect((await call("POST", "/runner/heartbeat", bearer, { activeRuns: 0, clients: 0, backgroundRuns: 1 })).status).toBe(200);
     await backdate();
     await runDurableObjectAlarm(accountStub(u));
@@ -601,25 +575,20 @@ describe("idle sleep, waking on sends and the awake cap", () => {
     await waitForSession(u, chatId, "sleeping");
     expect((await boatState()).sandboxes.find((s) => s.id === sandboxId)?.state).toBe("archived");
 
-    // Viewing (a client dial) never wakes a session.
     await call("GET", `/device/${deviceId}/ws?role=client`, userBearer(u), undefined, { upgrade: "websocket" });
     await new Promise((r) => setTimeout(r, 200));
     expect((await session(u, chatId))?.state).toBe("sleeping");
-    // Another user's send to this device id wakes nothing.
     const stranger = newUser();
     await call("POST", `/device/${deviceId}/nudge`, userBearer(stranger), { chatId });
     await new Promise((r) => setTimeout(r, 200));
     expect((await session(u, chatId))?.state).toBe("sleeping");
 
-    // The owner's send does; the runner's first token after resume completes it.
     await call("POST", `/device/${deviceId}/nudge`, userBearer(u), { chatId });
     await waitForSession(u, chatId, "starting");
     await expect
       .poll(async () => (await boatState()).calls.some((c) => c.path.endsWith("/resume") && c.sandboxId === sandboxId))
       .toBe(true);
     expect((await boatState()).calls.find((c) => c.path.endsWith("/resume") && c.sandboxId === sandboxId)!.body).toEqual({ ttlSeconds: 7200 });
-    // The engine is started right after the resume, not left to the unit:
-    // the sleep stopped it before the snapshot.
     await expect
       .poll(async () => {
         const calls = (await boatState()).calls.filter((c) => c.sandboxId === sandboxId);
@@ -633,20 +602,18 @@ describe("idle sleep, waking on sends and the awake cap", () => {
   });
 
   it("caps awake sessions: evicts the least recently active idle one, refuses when all are busy", async () => {
-    const u = newUser(); // CLOUD_MAX_AWAKE is 2 in the test config
+    const u = newUser();
     const project = await enableCloud(u);
     const a = await readySession(u, "chat-1", project);
     const b = await readySession(u, "chat-2", project);
     const beat = async (s: { deviceId: string; key: Awaited<ReturnType<typeof runnerKey>> }, activeRuns: number) =>
       call("POST", "/runner/heartbeat", `Bearer ${await runnerToken(u, s.deviceId, s.key)}`, { activeRuns, clients: 0 });
-    // Both busy: a third session can't start.
     await beat(a, 1);
     await beat(b, 1);
     const refused = await createSession(u, "chat-3", project.spaceId);
     expect(refused.status).toBe(409);
     expect(await refused.json()).toMatchObject({ error: "too_many_awake" });
     expect(await session(u, "chat-3")).toBeUndefined();
-    // chat-1 goes idle (and is the least recently active): it makes room.
     await beat(a, 0);
     await withSession(u, "chat-1", (s) => {
       s.lastActiveAt = Date.now() - 60 * 60_000;
@@ -692,20 +659,17 @@ describe("idle sleep, waking on sends and the awake cap", () => {
       }
       expect(up!.at.firstOutput).toBeUndefined();
 
-      // Only the machine's own runner reports, and only sensible times.
       expect((await call("POST", "/runner/wake-timing", userBearer(u), { token: 1 })).status).toBe(403);
       expect((await call("POST", "/runner/wake-timing", bearer, { token: "soon" })).status).toBe(400);
 
       const reported = up!.requestedAt + 4_000;
       expect((await call("POST", "/runner/wake-timing", bearer, { sent: up!.requestedAt - 100, firstOutput: reported, bogus: 1 })).status).toBe(200);
       const wakes = await wakesOf(u);
-      expect(wakes).toHaveLength(1); // the fuller entry replaces the first
+      expect(wakes).toHaveLength(1);
       expect(wakes[0]!.at).toMatchObject({ sent: -100, firstOutput: 4_000 });
       expect(wakes[0]!.spans.sentToFirstOutput).toBe(4_100);
       expect(wakes[0]!.at).not.toHaveProperty("bogus");
 
-      // A wake is reported once: a second report (a runner's own, or a stolen
-      // token's) writes nothing.
       expect((await call("POST", "/runner/wake-timing", bearer, { firstOutput: reported + 1 })).status).toBe(200);
       expect((await wakesOf(u))[0]!.at.firstOutput).toBe(4_000);
     });
@@ -714,7 +678,6 @@ describe("idle sleep, waking on sends and the awake cap", () => {
       const u = newUser();
       const { chatId, deviceId, key } = await readySession(u);
       await sleepThenSend(u, chatId, deviceId);
-      // No token yet, so the workflow is still waiting on the engine.
       const runner = { orgId: u.orgId, userId: u.userId, deviceId };
       await accountStub(u).wakeTimingReport(runner, { firstOutput: Date.now() + 5_000 });
       await runnerToken(u, deviceId, key);
@@ -738,7 +701,6 @@ describe("idle sleep, waking on sends and the awake cap", () => {
       expect((await call("POST", "/runner/wake-stage", bearer, { stage: "updating" })).status).toBe(200);
       expect(((await session(u, chatId)) as unknown as { stage?: string }).stage).toBe("updating");
 
-      // One nobody clears (the engine died mid-update) stops showing.
       await withSession(u, chatId, (s) => {
         (s as unknown as { wakeStage: { at: number } }).wakeStage.at = Date.now() - 11 * 60_000;
       });
@@ -793,7 +755,6 @@ describe("idle sleep, waking on sends and the awake cap", () => {
       await boatControl("__fail", { sandboxId, op: "commands", status: 403, code: "api_key_action_forbidden", action: "exec", times: 1 });
       expect((await call("POST", `/cloud/org1/sessions/${chatId}/sleep`, userBearer(u), {})).status).toBe(200);
       await waitForSession(u, chatId, "sleeping");
-      // (The injected refusal was the sleep's quiesce; inject another for the wake.)
       await boatControl("__fail", { sandboxId, op: "commands", status: 403, code: "api_key_action_forbidden", action: "exec", times: 1 });
       await call("POST", `/device/${deviceId}/nudge`, userBearer(u), { chatId });
       await waitForSession(u, chatId, "starting");
@@ -836,9 +797,7 @@ describe("delete", () => {
     await deletes.modifyAll(async (m) => {
       await m.disableSleeps();
     });
-    await boatControl("__set", { sandboxId, runningReads: 1 }); // meter lag right after the stop
-    // Session engines' own device rows, as they write them at boot — plus a
-    // machine deleted before deletes cleaned up after themselves.
+    await boatControl("__set", { sandboxId, runningReads: 1 });
     const hlc = `${String(Date.now()).padStart(13, "0")}-000001-laptop`;
     const sessionRow = (id: string) => ({
       kind: "devices",
@@ -883,8 +842,6 @@ describe("delete", () => {
       expect(ledger).toEqual(expect.arrayContaining(["create", "ready", "delete"]));
     });
     expect((await vaultCalls("revokeDevice")).some((c) => c.args[1] === deviceId)).toBe(true);
-    // Its device left the registry (so did the older ghost): nothing lists or
-    // dials them again. Live sessions' devices and laptops stay.
     const devices = (await registryRows(u)).filter((r) => r.kind === "devices");
     const deleted = (id: string) => devices.find((r) => r.id === id)?.deleted;
     expect(deleted(deviceId)).toBe(true);
@@ -912,7 +869,6 @@ describe("delete", () => {
   it("turning Cloud on again keeps its connections: they move to the new Cloud", async () => {
     const u = newUser("rebind");
     const { accountDeviceId: first } = await enableCloud(u);
-    // Connected for this Cloud (GitHub and a Claude login) and for a laptop.
     const user = { userId: u.userId, orgId: u.orgId, kind: "user" };
     await env.VAULT.authorize(user, "github", [first]);
     await env.VAULT.authorize(user, "claude", [first, "laptop-1"]);
@@ -926,7 +882,7 @@ describe("delete", () => {
       status.value.connections.find((c) => c.provider === provider)?.authorizedDevices;
     expect(devices("github")).toEqual([second]);
     expect(devices("claude")).toEqual([second, "laptop-1"]);
-    expect(devices("codex")).toEqual(["laptop-1"]); // never Cloud's: untouched
+    expect(devices("codex")).toEqual(["laptop-1"]);
   });
 
   it("turning Cloud off deletes every session and revokes the account", async () => {
@@ -944,7 +900,6 @@ describe("delete", () => {
     expect(sandboxes.find((s) => s.id === a.sandboxId)?.deleted).toBe(true);
     expect(sandboxes.find((s) => s.id === b.sandboxId)?.deleted).toBe(true);
     expect((await vaultCalls("revokeDevice")).some((c) => c.args[1] === a.accountDeviceId)).toBe(true);
-    // Enabling again is a brand-new logical device.
     const again = (await (await call("POST", "/cloud/org1/enable", userBearer(u), {})).json()) as { deviceId: string };
     expect(again.deviceId).not.toBe(a.accountDeviceId);
   });

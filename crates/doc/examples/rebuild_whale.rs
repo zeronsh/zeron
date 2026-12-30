@@ -1,6 +1,3 @@
-//! Run the M1 thin rebuild against a REAL whale snapshot (read-only: loads a
-//! snapshot file, rebuilds, reports accounting — writes nothing anywhere).
-//! Usage: cargo run -p zeron-doc --example rebuild_whale -- <snapshot.bin>
 use loro::LoroDoc;
 use zeron_doc::rebuild::{doc_epoch, rebuild_thin_doc};
 use zeron_doc::schema::SessionDoc;
@@ -22,7 +19,6 @@ fn main() {
     let elapsed = start.elapsed();
     let thin_snapshot = rebuilt.doc.export_snapshot().expect("export");
 
-    // Idempotence probe: rebuilding the REBUILT doc owes the sidecar nothing.
     let again = rebuild_thin_doc(&rebuilt.doc).expect("re-rebuild");
 
     if let Some(out_prefix) = std::env::args().nth(2) {

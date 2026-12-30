@@ -1,14 +1,4 @@
--- Find in page, run in a page by the browser tab's find bar
--- (screens/panel/browser): every match of the words lit with the CSS
--- Highlight API (Safari 17.2+, so WebKit's), the current one in the accent,
--- scrolled into view; nothing of the page's markup is touched.
---
---   window.__zeronFind.find(query, { wash, accent, ink })   { count, current }
---   window.__zeronFind.step(by)                              the next (1) or previous (-1)
---   window.__zeronFind.clear()                               every light out
---
--- A page is untrusted: the script answers with two numbers and nothing else
--- comes back.
+-- Find in page, run in a page by the browser tab's find bar (screens/panel/browser): every match of the words lit with the CSS Highlight API (Safari 17.2+, so Web
 
 return [==[
 (() => {

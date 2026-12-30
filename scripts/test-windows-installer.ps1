@@ -1,7 +1,3 @@
-# Install, inspect, and uninstall the packaged per-user installer
-# (dist/windows/zeron.iss) silently. Registers and removes the real per-user
-# uninstall entry and zeron:// handler, so it refuses to run outside CI unless
-# -Force is given.
 param(
     [string]$Setup,
     [switch]$Force
@@ -46,7 +42,6 @@ foreach ($file in @('zeron.exe', 'zeron-update.json', 'LICENSE', 'THIRD_PARTY_NO
 }
 Write-Output 'PASS: installed files'
 
-# The update marker makes the in-app updater manage this install.
 $config = Get-Content -Raw -LiteralPath (Join-Path $dir 'zeron-update.json') | ConvertFrom-Json
 if (-not $config.releases_url.StartsWith('https://')) { throw "Unexpected update feed: $($config.releases_url)" }
 Write-Output 'PASS: update-managed install'
@@ -79,13 +74,10 @@ if ($command -ne "`"$exe`" `"%1`"") { throw "zeron:// handler is '$command'" }
 if (-not (Test-Path -LiteralPath $shortcut)) { throw "Start menu shortcut missing: $shortcut" }
 Write-Output 'PASS: uninstall entry, zeron:// handler, Start menu shortcut'
 
-# Leftovers an in-app update can leave behind must go with the uninstall.
 Set-Content -LiteralPath (Join-Path $dir 'zeron.exe.old') -Value 'previous image'
 New-Item -ItemType Directory -Path (Join-Path $dir '.zeron-update-test') | Out-Null
 Set-Content -LiteralPath (Join-Path $dir '.zeron-update-test/zeron.exe') -Value 'staged'
 
-# The uninstaller re-launches itself from a temporary copy and returns early;
-# wait for its effects rather than for the process.
 Invoke-Checked (Join-Path $dir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 'Uninstall'
 Wait-Until { -not (Test-Path -LiteralPath $uninstallKey) } 'the uninstall entry to disappear'
 Wait-Until { -not (Test-Path -LiteralPath $exe) } 'zeron.exe to be removed'

@@ -34,7 +34,6 @@ describe("/onboarding", () => {
     for (const at of Object.values(first.done)) expect(new Date(at).toISOString()).toBe(at);
     expect(await done(userId)).toEqual(first);
 
-    // Another user's pages are their own.
     expect(await done(newUserId())).toEqual({ done: {} });
   });
 
@@ -46,7 +45,6 @@ describe("/onboarding", () => {
     expect(again.done.welcome).toBe(first.done.welcome);
     expect(Object.keys(again.done).sort()).toEqual(["welcome", "whats-new-0-3"]);
     expect(await done(userId, { done: ["welcome"] })).toEqual(again);
-    // Nothing to record still answers the shape.
     expect(await done(userId, { done: [] })).toEqual(again);
   });
 
@@ -74,7 +72,6 @@ describe("/onboarding", () => {
     });
     expect(bad.status).toBe(400);
     expect(await done(userId)).toEqual({ done: {} });
-    // The longest id and the most a request may carry are fine.
     expect(Object.keys((await done(userId, { done: ["a".repeat(64), ...pages(49, "q")] })).done)).toHaveLength(50);
   });
 
@@ -82,7 +79,6 @@ describe("/onboarding", () => {
     const userId = newUserId();
     for (let i = 0; i < MAX_ONBOARDING_PAGES / 50; i++) await done(userId, { done: pages(50, `batch${i}`) });
     expect(Object.keys((await done(userId)).done)).toHaveLength(MAX_ONBOARDING_PAGES);
-    // Pages already done still go through; one more doesn't, and nothing in its batch lands.
     expect(Object.keys((await done(userId, { done: ["batch0-0"] })).done)).toHaveLength(MAX_ONBOARDING_PAGES);
     const res = await onboarding(userId, { done: ["batch0-1", "one-more"] });
     expect(res.status).toBe(400);

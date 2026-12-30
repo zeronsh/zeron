@@ -1,24 +1,16 @@
 --!strict
--- Why something failed, in plain words: a refusal of Zeron's (the device
--- offline, the plugin not allowed there, another version) or the service's
--- own code (the push rejected, a change in the way), as a title and a
--- line. Where nothing better fits, git's own words are the line.
 
 return function(zeron: any)
-	-- The device a session's checkout is on, by name when it's known.
 	local function device_name(status: any?): string
 		local name = status and status.device
 		return if type(name) == "string" and name ~= "" then name else zeron.s("device.unknown")
 	end
 
-	-- `{ title, body }` for `p` (repo.luau's Problem), the checkout's last
-	-- status giving the device's name and the branch.
 	return function(p: any, status: any?): { title: string, body: string, retry: boolean }
 		local device = device_name(status)
 		local args = { device = device, branch = (status and status.branch) or "", remote = (status and status.remote) or "origin", words = p.words or "" }
 		local reason = p.reason
 		if reason ~= "failed" then
-			-- Zeron's refusals: the device, the plugin there.
 			local known = {
 				offline = true,
 				timeout = true,
@@ -72,13 +64,8 @@ return function(zeron: any)
 				retry = codes[code] :: boolean,
 			}
 		end
-		-- git's own words, its first line (the service cleans it), and what
-		-- can be done; never the bare "git couldn't do it".
 		local said = zeron.s("code.git.title", args)
 		if type(p.words) == "string" then
-			-- (Its first line that says something, without "fatal:", a
-			-- capital to start: as the service cleans it, for words that
-			-- came another way.)
 			for line in string.gmatch(p.words .. "\n", "([^\n]*)\n") do
 				local l = string.gsub(string.gsub(line, "^%s+", ""), "%s+$", "")
 				if l ~= "" and not string.match(l, "^hint:") then

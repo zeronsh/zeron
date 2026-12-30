@@ -1,10 +1,3 @@
--- The template consent sheet says plainly that a template is Zeron's own
--- code with all its powers, who signed it, that its signature checks out,
--- and which files it may not replace; Install and Not now answer with
--- exactly what was shown (its hash); an unknown signer says so, and the
--- sheet follows once Zeron has looked them up. On the sheet in
--- ui/template_consent_fixture.luau.
-
 local function open(): any
 	local app = mount("template_consent_fixture.luau")
 	app:resize(460, 540)

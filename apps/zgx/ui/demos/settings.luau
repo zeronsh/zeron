@@ -1,6 +1,3 @@
--- Settings: a page, sections, groups and rows, built from the other
--- primitives.
-
 local Settings = require("@ds/settings")
 local Switch = require("@ds/switch")
 local Select = require("@ds/select")

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline app-server peer; any realtime start is a test failure."""
 import json
 import pathlib
 import sys
@@ -12,7 +11,17 @@ for line in sys.stdin:
         continue
     result = {}
     if method == 'config/read':
-        result = {'config': {}}
+        seeded = pathlib.Path('config-read.json')
+        result = json.loads(seeded.read_text()) if seeded.exists() else {'config': {}}
+    elif method == 'plugin/installed':
+        seeded = pathlib.Path('plugins-installed.json')
+        result = json.loads(seeded.read_text()) if seeded.exists() else {'marketplaces': []}
+    elif method == 'plugin/read':
+        seeded = pathlib.Path(f"plugin-{frame['params']['pluginName']}.json")
+        detail = json.loads(seeded.read_text()) if seeded.exists() else {'mcpServers': []}
+        if detail.get('silent'):
+            continue
+        result = {'plugin': detail}
     elif method in ('thread/start', 'thread/resume'):
         result = {'thread': {'id': 'idle-thread', 'turns': []}}
     elif method == 'turn/start':

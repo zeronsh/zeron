@@ -1,12 +1,3 @@
--- A reply's pictures (ds/reply_picture through ds/markdown, read by
--- screens/chat/reply_images; ui/reply_images_fixture.luau): each draws at
--- its own shape within the reading column and 420 tall; a click opens it in the
--- lightbox among its reply's others; one that can't be read says so (why,
--- on hover); a URL,
--- a home path are never read (the links they were stay), a GIF is read as
--- any picture; and the
--- reply made again (as a reload makes it) reads nothing again.
-
 local function open_reply(): any
 	local app = mount("reply_images_fixture.luau")
 	app:resize(800, 1400)
@@ -40,19 +31,16 @@ test("a reply's pictures read once each, from the chat's folder; a URL and a hom
 	expect(table.concat(got, ",")).to_be("/work/assets/composer/shell.png,/work/assets/composer/transcript.png,/work/assets/pictures/blink.gif,/work/captures/settings.png,/work/pruned.png")
 	expect(app:has('"A URL"')).to_be(true)
 	expect(app:has('"Home"')).to_be(true)
-	-- (A GIF: a picture like any, which plays.)
 	expect(app:has('"Open A GIF"')).to_be(true)
 end)
 
 test("a picture draws at its own shape, within the column and 420 tall, and opens in the lightbox among its reply's", function()
 	local app = open_reply()
-	-- 868 by 617 in a 568-point column: as wide as the column, its shape kept.
 	local w, h = box(app, "Open The shell")
 	expect(w).to_be(568)
 	expect(math.abs(h - 617 * 568 / 868) < 1.5).to_be(true)
 	app:click('"Open The transcript"')
 	app:frames(60)
-	-- (Among the shell, the transcript and the GIF: the ones shown.)
 	expect(app:has('"2 of 3"')).to_be(true)
 	expect(app:state("ds/lightbox.luau::lifted")).to_be("reply:r1:./assets/composer/transcript.png")
 	app:key("ArrowLeft")
@@ -61,7 +49,6 @@ test("a picture draws at its own shape, within the column and 420 tall, and open
 	app:key("Escape")
 	app:frames(60)
 	expect(app:state("ds/lightbox.luau::open")).to_be_nil()
-	-- Focus back on the picture it closed into (the one shown last).
 	local focused = ""
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find("focused", 1, true) then

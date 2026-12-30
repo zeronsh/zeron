@@ -1,8 +1,3 @@
-//! On a user's computer, a side chat of a Cloud chat runs on that chat's
-//! machine, with or without a project. Written on the computer instead, it
-//! would make the computer a delegate host its Cloud parent may dial.
-//! Its own test binary: no Cloud session (this is a computer's engine).
-
 use std::sync::Arc;
 
 use zeron_engine::{EngineCore, HarnessId, default_registry};
@@ -27,8 +22,6 @@ async fn a_side_chat_of_a_cloud_chat_runs_on_its_machine_without_a_project() {
         )
         .unwrap();
     let client = memory_client(core.rpc_service());
-    // An agent here asks for a side chat naming this computer (the MCP tools
-    // do when there's no project).
     let created: serde_json::Value = client
         .call_as(
             methods::MUTATE,

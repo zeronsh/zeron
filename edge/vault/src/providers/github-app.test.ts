@@ -16,11 +16,9 @@ describe("GitHub App keys", () => {
   it("wraps GitHub's PKCS#1 download into the exact PKCS#8 WebCrypto exports, and passes PKCS#8 through", async () => {
     const pair = await rsaPair();
     const pkcs8 = new Uint8Array((await crypto.subtle.exportKey("pkcs8", pair.privateKey)) as ArrayBuffer);
-    // PrivateKeyInfo = 30 82 LL LL | 02 01 00 | AlgorithmIdentifier (15) | 04 82 LL LL | RSAPrivateKey
     const pkcs1 = pkcs8.subarray(26);
     expect(pkcs8Der(pem("RSA PRIVATE KEY", pkcs1))).toEqual(pkcs8);
     expect(pkcs8Der(pem("PRIVATE KEY", pkcs8))).toEqual(pkcs8);
-    // Squeezed onto one env-file line with literal \n escapes.
     expect(pkcs8Der(pem("RSA PRIVATE KEY", pkcs1).replace(/\n/g, "\\n"))).toEqual(pkcs8);
     expect(() => pkcs8Der(pem("EC PRIVATE KEY", pkcs1))).toThrow();
   });

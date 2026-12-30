@@ -1,15 +1,3 @@
--- Every state of a reply's pictures in one transcript, for
--- tests/reply_pictures.test.luau and for captures: one picture after a line
--- of text, a run of them, a very wide, a very tall and a tiny one, one
--- still coming, one that can't be read, ones never read (a URL, a home
--- path), a GIF (it plays: src/gif_tests.rs), and the pictures an agent shows (`show_image`, a generated
--- image: image parts). Reads come from a stub: `assets/…` reads at once
--- (or after `fixture_delay` ms), `slow/…` never lands, anything else isn't
--- in the chat's folder. `fixture_width` narrows the page; the commands
--- switch the theme and stream a reply that shows a picture.
---
---   ./target/release/zeron-zgx fixture=reply_pictures_fixture.luau --inspect
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -20,11 +8,8 @@ local ReplyImages = require("@app/screens/chat/reply_images")
 local reads = ui.state("fixture_reads", "")
 local delay = ui.state("fixture_delay", 0)
 local width = ui.state("fixture_width", 820)
--- Whether the chat is on this computer (a picture's file is here: Show in Finder).
 local here = ui.state("fixture_here", true)
 
--- A read: `assets/…` lands (at once, or after the delay), `slow/…` never
--- does, anything else isn't there.
 local function stub(prefix: string): (target: any, path: string) -> any
 	return function(_target: any, path: string): any
 		reads:set(reads:peek() .. path .. "\n")
@@ -142,7 +127,6 @@ ui.command { id = "theme_dark", title = "Dark theme", run = function()
 	ui.theme.follow_system(false)
 	ui.theme.current:set("zeron-dark")
 end }
--- A reply written word by word that shows a picture partway.
 ui.command { id = "stream", title = "Stream a reply with a picture", run = function()
 	local list = table.clone(messages:peek())
 	table.insert(list, { id = "u9", role = "user", text = "One more?" })
@@ -180,7 +164,6 @@ local Page = ui.component(function(): Node
 			},
 		},
 		Lightbox.Host(),
-		-- What's said for a moment, as the shell has it (ds/toast).
 		ds.toast.Host {},
 	}
 end)

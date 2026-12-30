@@ -84,7 +84,6 @@ fun SettingsScreen(
         }
         item { ScreenHeader("Settings", null) }
         item {
-            // Account: a tonal hero card with a shaped monogram.
             Surface(
                 shape = RoundedCornerShape(32.dp),
                 color = MaterialTheme.colorScheme.primaryContainer,
@@ -105,8 +104,6 @@ fun SettingsScreen(
                 }
             }
         }
-        // Agents and where they run, as the desktop groups them: Providers,
-        // then Cloud and Billing when this account is offered Cloud.
         section("Agents")
         item {
             val cloud = model.cloud
@@ -189,7 +186,6 @@ fun SettingsScreen(
             }
         }
         item {
-            // Voice: once any registered host can run it (iOS More → Voice).
             if (sh.zeron.android.voice.rememberVoiceVisible(model.voice)) {
                 val style by model.voice.selectedStyle.collectAsState()
                 Column {
@@ -300,7 +296,6 @@ private fun LazyListScope.section(title: String) {
     }
 }
 
-/** A leading glyph on a tonal rounded tile. */
 @Composable
 fun IconTile(
     icon: Int,
@@ -312,7 +307,6 @@ fun IconTile(
     }
 }
 
-/** Wallpaper: shown behind new sessions and the sessions list (iOS parity). */
 @Composable
 private fun WallpaperSettings(model: AppModel) {
     val store = model.wallpaper

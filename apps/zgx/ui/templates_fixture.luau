@@ -1,23 +1,13 @@
--- Settings → Templates, mounted on its own with templates made up here (no
--- engine in a test host): the page tests/templates_in_place.test.luau
--- drives. What the host would publish is set here; what the page asks is
--- stubbed to change this data as the host would, and `ui.command`s change it
--- as an agent's work would (a template made, one breaking).
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local state = require("@app/screens/templates/state")
 local page = require("@app/screens/templates/page")
--- The command palette too, whose Templates rows use them (shell/palette).
--- (No window chrome to restyle in a test host, as shell_fixture says.)
 local actions = require("@app/screens/onboarding/actions");
 (actions :: any).apply_scheme = function() end
 local Palette = require("@app/screens/shell/palette")
 local view = require("@app/screens/shell/view")
 
--- A template's own theme files (the hot pink one's, both; the night one's,
--- only dark).
 local function theme(scheme: string, accent: string, window: string, text: string): state.Scheme
 	return { theme = { type = scheme, extends = `zgx-{scheme}`, tokens = { accent = accent, text = { primary = text }, zeron = { window = window } } } }
 end
@@ -38,7 +28,6 @@ local function find(id: string): state.Template
 	error(`no template {id} in the fixture`)
 end
 
--- Packages waiting for you (someone else's, brought in).
 local waiting: { state.Pending } = {}
 
 local function publish()
@@ -96,9 +85,6 @@ stub.review = function(name: string)
 	note(`review:{name}`)
 end
 
--- Installing and updating take a while, as from a link: each answers a
--- promise the commands below settle (`settled_*`), so the page's busy
--- dialog and row show meanwhile.
 local open_promise: any = nil
 local function later(): any
 	return {
@@ -273,12 +259,26 @@ ui.command {
 	end,
 }
 
--- The themes registered (the previews' among them), for the tests.
 local theme_names = ui.state("theme_names", "")
 ui.command { id = "theme_names", title = "List the themes", run = function() theme_names:set(table.concat(ui.theme.names(), ",")) end }
 
--- Light, for pictures of it (src/audit_shots.rs: `!theme_light`).
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
+
+local SHAPE = { zeron = { menu = { blur = 9 } }, ["font.size.xl"] = 33 }
+ui.command { id = "add_shaped", title = "Add templates with values of their own", run = function()
+	table.insert(model, { id = "shaped", name = "Shaped", author = "you", version = "1.0.0", builtin = false, active = false, status = "ok", look = { stamp = "s1", light = { tokens = SHAPE }, dark = { tokens = SHAPE } } })
+	local inked = theme("dark", "#22ccaa", "#000000", "#e8fff9")
+	inked.tokens = SHAPE
+	table.insert(model, { id = "inked", name = "Inked", author = "you", version = "1.0.0", builtin = false, active = false, status = "ok", look = { stamp = "i1", dark = inked } })
+	publish()
+end }
+for _, id in { "shaped", "inked" } do
+	ui.command { id = `wear_{id}`, title = `Wear {id}'s preview`, run = function() ui.theme.follow_system(false); ui.theme.current:set(`preview-{id}-dark`) end }
+end
+local worn_values = ui.state("worn_values", "")
+ui.command { id = "read_values", title = "Read the worn values", run = function()
+	worn_values:set(`{ui.theme.get("zeron.menu.blur")} {ui.theme.get("font.size.xl")} {ui.theme.get("zeron.window")}`)
+end }
 
 return ui.div {
 	w_full = true,

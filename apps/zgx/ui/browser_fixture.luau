@@ -1,10 +1,3 @@
--- The session page's right panel mounted on its own with a real web page
--- (no stubs), for looking at the browser tab and its annotation mode
--- without the main window and its engine: `ZGX_CHECK=0 zgx run
--- ui/browser_fixture.luau [url]`. Its tabs are kept under a session of its
--- own; the composer's cargo (screens/chat/shared) is real, so picks show
--- in the chips strip under the panel here.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -14,21 +7,13 @@ local state = require("@app/screens/panel/state")
 local shared = require("@app/screens/chat/shared")
 local Cargo = require("@ds/composer_cargo")
 
--- The session the panel is for: a made-up one, or (`fixture.seed`) a real
--- chat in a project on the engine this fixture runs against, so the start
--- page's dev servers come from the engine's own discovery.
 local session = ui.state("fixture_session", { id = "browser-fixture", cwd = "/" } :: any)
 local key = state.key(session:peek(), nil) :: string
--- Opened once with a browser tab (on the address given, else the start
--- page); a reload finds it.
 if #state.of(key).tabs == 0 then
 	local url = ui.args[1]
 	state.open(key, "browser", { url = url })
 end
 
--- Picking without a pointer (from devtools): `fixture.pick` picks what
--- `fixture_pick` names in the tab's page, once annotation mode has run its
--- picker (⌘⇧I, or the bar's cursor).
 local api = require("@app/screens/panel/browser_api")
 local wanted = ui.state("fixture_pick", "h1")
 ui.command {
@@ -44,8 +29,6 @@ ui.command {
 	end,
 }
 
--- And a look into the page: `fixture.eval` runs `fixture_js` there, its
--- answer (or error) in `fixture_result`.
 local js = ui.state("fixture_js", "typeof window.__zeronAnnotator")
 local result = ui.state("fixture_result", "" :: any)
 ui.command {
@@ -62,8 +45,6 @@ ui.command {
 	end,
 }
 
--- The theme: `fixture.dark` and `fixture.light` set the scripts' (the
--- root's `theme`, as the shell's) and the window's own chrome.
 local dark = ui.state("fixture_dark", true)
 ui.effect(function()
 	ui.invoke("appearance", dark:get())
@@ -83,9 +64,6 @@ ui.command {
 	end,
 }
 
--- A project on this device at `fixture_seed_path`, and a chat in it, on
--- the engine; the panel then shows that chat (`fixture_seeded` says which,
--- or what went wrong).
 local seed_path = ui.state("fixture_seed_path", "")
 local seeded = ui.state("fixture_seeded", "")
 ui.command {
@@ -116,7 +94,6 @@ ui.command {
 	end,
 }
 
--- The app's ⌘F, as the shell asks the panel.
 ui.command {
 	id = "fixture.find",
 	title = "Find in Page",
@@ -125,8 +102,6 @@ ui.command {
 	end,
 }
 
--- The window shown again on the space in use (a capture rig's: a window
--- left on another space can't be captured from this one).
 ui.command {
 	id = "fixture.reshow",
 	title = "Show Again",
@@ -138,8 +113,6 @@ ui.command {
 	end,
 }
 
--- The prompt the picks would go out as (`fixture.token` writes it to
--- `fixture_token`), for checking against the engine's parser.
 local Annotation = require("@ds/annotation")
 local token = ui.state("fixture_token", "")
 local token_parts = ui.state("fixture_token_parts", 0)
@@ -159,8 +132,6 @@ ui.command {
 		end
 		local text = Annotation.with_annotations("Make these read better.", picks)
 		token:set(text)
-		-- (And in pieces devtools can read whole: `fixture_token_parts` of
-		-- them, `fixture_token_1`, `fixture_token_2`, …)
 		local n = 0
 		for i = 1, #text, 800 do
 			n += 1
@@ -190,7 +161,6 @@ return ui.column {
 		grow = 1,
 		min_h = 0,
 	},
-	-- What the picks carry, as the composer's strip shows them.
 	ui.column {
 		id = "fixture-cargo",
 		w_full = true,

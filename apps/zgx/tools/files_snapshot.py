@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""The Files demo's checkout: this worktree's files as git lists them, their
-status, the sizes of images, and the text of a selection of files, written
-as a Luau module (ui/demos/files_snapshot.luau).
-
-A script reads only files the user picks, so the gallery can't walk the
-checkout itself; this takes it once. Run it again to refresh:
-
-    python3 apps/zgx/tools/files_snapshot.py
-"""
 
 import os
 import re
@@ -18,22 +9,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ZGX = os.path.dirname(HERE)
 ROOT = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=ZGX, text=True).strip()
 OUT = os.path.join(ZGX, "ui", "demos", "files_snapshot.luau")
-# Where the demo says the checkout lives: no one's real home folder.
 SHOWN_ROOT = "~/code/zeron"
 
-# Whose text comes along. Every file is listed (path, size, status), but only
-# some carry their text, so the demo stays small: the files the page is built
-# around (CURATED, whatever their size up to TEXT_MAX), then a sample spread
-# evenly over the rest of TEXT_GLOBS's files, each at most SAMPLE_MAX, until
-# TEXT_COUNT files or TEXT_BUDGET bytes. Any other file opens to "not in this
-# demo" (ui/demos/files.luau).
 CURATED = [
     "README.md",
     "Cargo.toml",
     ".gitignore",
     "apps/zgx/README.md",
     "apps/zgx/Cargo.toml",
-    # One big file to open: Zeron's preview.rs, 5,000 lines.
     "crates/ui/src/files/preview.rs",
     "crates/ui/src/files/tree.rs",
     "apps/zgx/src/files.rs",
@@ -52,16 +35,12 @@ TEXT_GLOBS = [
     r"^edge/[^/]+\.(json|toml|md)$",
     r"^scripts/[^/]+\.sh$",
 ]
-# Docs that stay out of the demo: listed in the tree, their text not embedded.
 TEXT_LEFT_OUT = {
     "docs/PARITY.md",
     "docs/chat2-sync.md",
     "docs/performance-workspace-search.md",
     "docs/mobile-polish.md",
 }
-# Security-sensitive sources never carry their text: plugin and template
-# consent (the files src/plugins/grants.rs lets decide or sign), and any file
-# naming what it guards, so the snapshot never holds that code either.
 GUARDED_NAMES = {
     "consent.rs",
     "consent.luau",
@@ -105,7 +84,6 @@ def main():
             status[path] = "renamed"
         elif "M" in xy:
             status[path] = "modified"
-    # What git ignores, as folders with what's directly in them.
     ignored = []
     for line in git("status", "--porcelain=v1", "--ignored", "-z").split("\0"):
         if line.startswith("!! "):
@@ -139,7 +117,6 @@ def main():
             h = re.search(r"pixelHeight: (\d+)", out)
             if w and h:
                 images[path] = (int(w.group(1)), int(h.group(1)))
-    # The curated files, then an even spread over the candidates.
     budget = TEXT_BUDGET
 
     def take(path, cap):
@@ -179,14 +156,12 @@ def main():
         while f"]{'=' * level}]" in s:
             level += 1
         eq = "=" * level
-        # A leading newline is dropped by Luau's long strings: keep it.
         return f"[{eq}[\n{s}]{eq}]"
 
     with open(OUT, "w", encoding="utf-8") as f:
         f.write("-- Written by tools/files_snapshot.py: this checkout's files, as the Files\n")
         f.write("-- demo shows them. Don't edit; run the script again.\n\n")
         f.write("return {\n")
-        # A neutral root, not this machine's: the demo only shows it.
         f.write(f'\troot = "{SHOWN_ROOT}",\n')
         f.write(f'\tname = "{os.path.basename(SHOWN_ROOT)}",\n')
         f.write("\t-- A line a file: its path, its size in bytes, its git status.\n")

@@ -1,5 +1,3 @@
-//! Renderer-agnostic orb playback: the continuous clock, audio-driven speed
-//! and state crossfades. Hosts decide when to tick and paint the frames.
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -16,7 +14,6 @@ struct StateTransition {
     started: f64,
 }
 
-/// Blend two frames by opacity with a smoothstep weight.
 pub fn crossfade(from: &Frame, to: &Frame, progress: f32, out: &mut Frame) {
     out.clear();
     let progress = progress.clamp(0.0, 1.0);
@@ -35,13 +32,9 @@ pub fn crossfade(from: &Frame, to: &Frame, progress: f32, out: &mut Frame) {
     }
 }
 
-/// One orb's animation state. The engine takes continuous, unbounded time —
-/// its modes mix incommensurate frequencies, so there is no seamless wrap
-/// point — and this owns that clock.
 pub struct OrbAnimator {
     state: OrbState,
     size: OrbSize,
-    /// Multiplier on top of the preset's baked speed.
     speed: f32,
     clock: AnimationClock,
     audio: Option<AudioResponse>,
@@ -68,7 +61,6 @@ impl OrbAnimator {
         }
     }
 
-    /// Crossfade state geometry without restarting the clock.
     pub fn with_transition(mut self, duration: Duration) -> Self {
         self.set_transition(duration);
         self
@@ -90,12 +82,10 @@ impl OrbAnimator {
         self.speed
     }
 
-    /// Logical edge length of the preset's artwork.
     pub fn pixels(&self) -> f32 {
         self.size.pixels()
     }
 
-    /// Smallest painted dot radius for the current preset.
     pub fn r_min(&self) -> f32 {
         self.resolved.opts.r_min.unwrap_or(0.3)
     }
@@ -108,8 +98,6 @@ impl OrbAnimator {
         self.transition.is_some()
     }
 
-    /// Change state. `visible` is the frame on screen now: an interrupted
-    /// fade continues from its visible composite instead of jumping back.
     pub fn set_state(&mut self, state: OrbState, visible: &Frame) -> bool {
         if self.state == state {
             return false;
@@ -119,7 +107,6 @@ impl OrbAnimator {
             && (!visible.dots.is_empty() || !visible.lines.is_empty()))
         .then(|| StateTransition {
             from: visible.clone(),
-            // Animate the outgoing form, unless it is itself mid-fade.
             source: self.transition.is_none().then(|| self.resolved.clone()),
             started: self.clock.active_seconds,
         });
@@ -148,15 +135,12 @@ impl OrbAnimator {
         changed
     }
 
-    /// Audio affects only visual motion, with independent microphone and
-    /// speaker envelopes.
     pub fn set_audio_levels(&mut self, microphone: f32, speaker: f32, now: Instant) -> bool {
         self.audio
             .get_or_insert_with(|| AudioResponse::new(now))
             .set(microphone, speaker, now)
     }
 
-    /// Freeze accumulated time (paused, hidden or reduced motion).
     pub fn stop(&mut self, now: Instant) {
         self.clock.stop(now);
     }
@@ -165,7 +149,6 @@ impl OrbAnimator {
         self.transition = None;
     }
 
-    /// Advance the clock to `now`. Time only accumulates while `animating`.
     pub fn tick(&mut self, now: Instant, animating: bool, reduced: bool) {
         let audio_speed = self.audio.as_ref().map_or(1.0, |audio| audio.speed(now));
         let rate = f64::from(self.resolved.speed) * f64::from(self.speed) * audio_speed;
@@ -180,7 +163,6 @@ impl OrbAnimator {
         }
     }
 
-    /// Geometry at the last tick, in the preset's logical pixels.
     pub fn draw(&mut self, out: &mut Frame) {
         let progress = self.transition.as_ref().map_or(1.0, |transition| {
             ((self.clock.active_seconds - transition.started)
@@ -191,7 +173,6 @@ impl OrbAnimator {
         }
         let size = self.size.pixels();
         let Some(transition) = &mut self.transition else {
-            // The allocation-free path outside a fade.
             draw_mode_into_resolved(self.resolved.mode, size, self.t, &self.resolved.opts, out);
             return;
         };
@@ -271,7 +252,6 @@ mod tests {
         orb.set_state(OrbState::Composing, &visible);
         let transition = orb.transition.as_ref().unwrap();
         assert_eq!(transition.from.dots[0].a, 0.2);
-        // A fade from a fade keeps the composite rather than redrawing it.
         assert!(transition.source.is_none());
         orb.tick(now + Duration::from_millis(16), false, true);
         assert!(orb.transition.is_none());

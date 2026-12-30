@@ -4,9 +4,6 @@ import { handleAuthRoute } from "../../src/auth-routes";
 import type { Env } from "../../src/env";
 import { ORG_CLAIM_STALE_MS, type UserDirectory } from "../../src/user-directory";
 
-// WorkOS is the fake in workos-fake.ts (outbound host api.workos.com), shared
-// by every test here: each test uses its own user.
-
 const edgeEnv = { ...(env as unknown as Env), WORKOS_API_KEY: "sk_test" };
 
 const directory = () => env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("users1"));
@@ -34,7 +31,6 @@ interface WorkOsState {
 
 const workos = async (): Promise<WorkOsState> => (await fetch("https://api.workos.com/__state")).json();
 
-/** Orgs the fake WorkOS made `userId` admin of. */
 const adminOrgs = async (userId: string) =>
   (await workos()).memberships.filter((m) => m.user_id === userId && m.role === "admin").map((m) => m.organization_id);
 
@@ -86,7 +82,6 @@ describe("POST /auth/orgs: one created org per user", () => {
     await workosControl("__memberships", { user_id: userId, organization_id: "org_legacy1", role: "admin" });
     expect(await createOrg(userId)).toEqual({ status: 409, body: { error: "org_exists", organizationId: "org_legacy1" } });
     expect(await adminOrgs(userId)).toEqual(["org_legacy1"]);
-    // Nothing is held: the answer comes from WorkOS each time.
     expect(await createOrg(userId)).toEqual({ status: 409, body: { error: "org_exists", organizationId: "org_legacy1" } });
   });
 
@@ -108,10 +103,8 @@ describe("POST /auth/orgs: one created org per user", () => {
     const userId = newUserId();
     const claim = await directory().claimOrgCreation(userId);
     expect(claim).toEqual({ claimId: expect.any(String) });
-    // Another request is creating right now.
     expect(await createOrg(userId)).toEqual({ status: 409, body: { error: "org_exists", organizationId: null } });
 
-    // That request died: once its claim is stale, the next one creates.
     await runInDurableObject(directory(), (_instance: UserDirectory, state) => {
       state.storage.sql.exec(
         "UPDATE org_creations SET claimed_at = ? WHERE user_id = ?",
@@ -121,7 +114,6 @@ describe("POST /auth/orgs: one created org per user", () => {
     });
     const created = await createOrg(userId);
     expect(created.status).toBe(200);
-    // The dead request can't record over the new claim.
     await directory().finishOrgCreation(userId, (claim as { claimId: string }).claimId, "org_dead");
     expect(await createOrg(userId)).toEqual({
       status: 409,

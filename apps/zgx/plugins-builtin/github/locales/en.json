@@ -62,7 +62,7 @@
       "choose_title": "Choose a project",
       "choose_body": "Choose a project to see its pull requests.",
       "norepo_title": "No repository on GitHub",
-      "norepo_body": "No GitHub repository was found for this project's folder on this Mac."
+      "norepo_body": "No GitHub repository was found for this project's folder on this computer."
     },
     "failed_title": "Couldn't load pull requests",
     "try_again": "Try again",
@@ -229,8 +229,8 @@
     "details": "Details"
   },
   "gh": {
-    "no_cli": "GitHub's CLI isn't on this Mac: install gh, then sign in with `gh auth login`.",
-    "sign_in": "Sign in to GitHub on this Mac with `gh auth login`.",
+    "no_cli": "GitHub's CLI isn't on this computer: install gh, then sign in with `gh auth login`.",
+    "sign_in": "Sign in to GitHub on this computer with `gh auth login`.",
     "not_found": "GitHub can't find it, or your account can't see it.",
     "rate_limit": "GitHub's rate limit was reached. Try again in a few minutes.",
     "rate_limit_until": "GitHub's rate limit was reached. Zeron asks again at {at}.",
@@ -242,7 +242,7 @@
     "not_pr": "That isn't a pull request on GitHub.",
     "not_found": "GitHub can't find this pull request, or your account can't see it.",
     "not_merged": "GitHub didn't merge it.",
-    "no_folder": "This project's folder isn't on this Mac.",
+    "no_folder": "This project's folder isn't on this computer.",
     "no_repo": "No GitHub repository was found for this folder."
   },
   "git_slot": {

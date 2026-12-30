@@ -1,28 +1,15 @@
--- A token field: a list of short things typed one at a time (emails to
--- invite, labels), each turning into a chip as it is finished: Enter, a
--- comma, a space or leaving the field. Backspace in an empty field takes the
--- last one back to edit. A pasted list splits into chips. `valid` says
--- whether a chip is good; one that isn't reads in the danger's ink, and stays
--- so it can be fixed. The field's frame, label, hint and error are a text
--- field's.
---
--- `TokenField { value = emails, label = "Invite by email", placeholder = "name@company.com",
---   valid = function(s) return string.find(s, "@", 1, true) ~= nil end }`
-
 local Tag = require("@self/badge").Tag
 local control = require("@self/control")
 local field = require("@self/field")
 
 export type Props = {
 	value: State<{ string }>,
-	-- (Each takes a message, `ui.t`.)
 	label: Label?,
 	placeholder: (string | Message)?,
 	hint: Label?,
 	error: Props_error,
 	valid: ((s: string) -> boolean)?,
 	size: control.Size?,
-	-- Its accessible name when it has no label.
 	name: (string | Message)?,
 	disabled: boolean?,
 	w: number?,
@@ -30,7 +17,6 @@ export type Props = {
 	autofocus: boolean?,
 }
 
--- Where a list breaks into chips.
 local BREAK = "[,;%s]+"
 
 return ui.component(function(props: Props): Node
@@ -64,7 +50,6 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- The chips and, last among them, the input, so it wraps with them.
 	local items = ui.computed(function(): { string }
 		local out = table.clone(value:get())
 		table.insert(out, "\0input")
@@ -101,21 +86,8 @@ return ui.component(function(props: Props): Node
 		end,
 	}, size, focused))
 
-	-- One row of chips is a single-line field: the chips' height (a Tag's),
-	-- the frame's (a control's) and the inset between them are one sum, the
-	-- inset being what is left of the frame's height past its edge and a
-	-- chip, halved. A chip's gap from the next is that inset too, so the
-	-- chips sit in the frame as evenly as they sit beside each other. The
-	-- frame grows only once the chips really wrap.
 	local CHIP = if size == "sm" then 20 else 24
 	local INSET = ui.raw((control.H[size] - 2 - CHIP) / 2, "the frame's height less its edge and a chip, halved")
-	-- The chips and, last among them, the input, which asks for as much
-	-- room as what is being typed (a hidden copy of the draft, measured) and
-	-- a caret's worth more, a few characters' worth at least, and grows into
-	-- whatever its line has left. So the caret stays on the chips' line
-	-- until the typing truly runs out of room there, then takes a line of
-	-- its own; a bare input would ask for its 240 whatever it held and wrap
-	-- at once.
 	local AT_LEAST, CARET = 32, 12
 	local ghost = ui.ref()
 	local box = field.frame {

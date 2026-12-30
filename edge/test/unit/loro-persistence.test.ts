@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { LoroDoc } from "loro-crdt";
-// Test-only pin: rolling upgrades must still interoperate with old readers.
 import { LoroDoc as LegacyDoc } from "loro-crdt-legacy";
 
 const fixture = (name: string) => readFileSync(new URL(
@@ -26,8 +25,6 @@ describe("Loro persistence across the 1.13.7 → 1.17 upgrade", () => {
         const expected = updated();
         expected.metadata.modern = true;
         expect(modern.toJSON()).toEqual(expected);
-        // A downgraded client reads the new snapshot, edits, and persists it;
-        // the upgraded client must still restore and replay idempotently.
         legacy.import(modern.export({ mode: "snapshot" }));
         expect(legacy.toJSON()).toEqual(expected);
         legacy.getMap("metadata").set("afterRestart", true);

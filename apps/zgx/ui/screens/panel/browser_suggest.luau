@@ -1,37 +1,4 @@
--- The address bar's suggestions: as an address or words are typed, a list
--- under the field of where Enter could go, and the field finishing the
--- likeliest site as you type (a browser's inline completion).
---
--- What's offered, top down:
---   1. What Enter does now: the site the field has finished ("github.com",
---      the rest of it selected), else the address typed ("Go to
---      example.com"), else a search for the words on the engine chosen.
---   2. The project's dev servers whose name, port or address match (the
---      start page's previews: the pages a chat is most likely after).
---   3. Pages from history (this account's: browser_data), ranked first by
---      how they match (the address starts with it, a part of the site's
---      name does, each word typed starts a word of the address or title;
---      letters inside a word never match), then by how often and how
---      lately they were visited. What matched is lit, at word starts only.
---
--- Keys, as in a browser: ↓ ↑ move through the list, the field showing the
--- row lit; Enter goes; Tab takes the finished site; Escape puts back what
--- was typed and closes the list (again, the field's own: the page's
--- address); Backspace takes the finished part away without finishing it
--- again; Shift-Backspace (or the row's ×) lets a page out of history. The
--- list opens only as you type (never as the field takes the keyboard), and
--- closes as the field is left or a row is taken.
---
---   local s = suggest.use { value = address, input = address_ref, profile = …,
---     engine = …, previews = …, choose = function(url, text) … end, id = tab_id }
---   ds.TextField { …, on_key = s.keys, on_focus_change = s.on_focus_change,
---     role = "combobox", expanded = s.open, active_descendant = s.descendant }
---   ds.TextField { …, joined = s.open }    -- the field opens into the list
---   s.list(field_box_ref, tab_root_ref, corner)    -- last in the tab's (relative) column
---   s.quiet(text)   before the browser sets the field itself (not typing)
---
--- The ranking, the finishing and the matched runs are plain functions
--- (`rank`, `inline`, `runs`), for tests.
+-- The address bar's suggestions: as an address or words are typed, a list under the field of where Enter could go, and the field finishing the likeliest site as y
 
 local ds = require("@ds")
 local Icon = require("@ds/icon")
@@ -43,33 +10,21 @@ local motion = require("@ds/motion")
 
 local M = {}
 
--- Most rows shown, and their height (a menu row's, a little taller: a
--- title and its address side by side, a 16-point tile).
 local MOST = 8
 local ROW = 32
--- A row's wash: the joined shape's corner (the field's, a pill's half
--- height at the small size: 14) less the rows' 4 inset.
 local ROW_RADIUS = 10
 
 export type Row = {
-	-- Its identity in the list (kept across keystrokes: a row that stays
-	-- is the same row).
 	key: string,
 	kind: "complete" | "go" | "search" | "preview" | "visit",
-	-- Where taking it goes.
 	url: string,
-	-- What the field shows while it's lit (from the keys).
 	fill: string,
 	title: string,
 	detail: string?,
-	-- A site's icon file, and the name its initial is taken from.
 	icon: string?,
 	site: string?,
-	-- A page from history: it can be let go.
 	visit: boolean?,
 }
-
--- Matching -----------------------------------------------------------------
 
 local function trim(s: string): string
 	return string.match(s, "^%s*(.-)%s*$") or s
@@ -91,9 +46,6 @@ local function starts(s: string, p: string): boolean
 	return string.sub(s, 1, #p) == p
 end
 
--- Whether `w` starts a word of `hay` (its start, or after anything not a
--- letter or digit: "re" starts "react.dev/reference" twice, never
--- "datastore"), as a browser's address bar matches.
 local function starts_a_word(hay: string, w: string): boolean
 	local from = 1
 	while true do
@@ -108,10 +60,6 @@ local function starts_a_word(hay: string, w: string): boolean
 	end
 end
 
--- How a visit matches: 3 its address starts with what's typed, 2 a part of
--- its site's name does ("apple" in developer.apple.com), 1 each word typed
--- starts a word of its address or title, 0 not at all (letters inside a
--- word don't count: a short query would light half of history).
 local function match_class(v: data.Visit, q: string, words: { string }): number
 	local short = string.lower(data.short(v.url))
 	if starts(short, q) then
@@ -134,14 +82,12 @@ local function match_class(v: data.Visit, q: string, words: { string }): number
 	return 1
 end
 
--- How much a visit counts: visited more, and lately.
 local function frecency(v: data.Visit, now: number): number
 	local age = now - v.at
 	local lately = if age < 86400 then 1 elseif age < 7 * 86400 then 0.7 elseif age < 30 * 86400 then 0.5 else 0.3
 	return (1 + math.log(v.count or 1, 2)) * lately
 end
 
--- The visits matching `text`, the best first, at most `n`.
 function M.rank(visits: { data.Visit }, text: string, n: number, now: number?): { data.Visit }
 	local q = string.lower(trim(text))
 	if q == "" then
@@ -155,7 +101,6 @@ function M.rank(visits: { data.Visit }, text: string, n: number, now: number?): 
 	for _, v in visits do
 		local class = match_class(v, q, words)
 		if class > 0 then
-			-- (The match decides; how often and how lately order within it.)
 			table.insert(scored, { v = v, s = class * 10 + frecency(v, t) })
 		end
 	end
@@ -172,9 +117,6 @@ function M.rank(visits: { data.Visit }, text: string, n: number, now: number?): 
 	return out
 end
 
--- The site (or, with a `/` typed, the page) the field would finish `typed`
--- as: what to add after it, and where it goes. Nil when nothing visited
--- starts with it, or with words, a scheme, or nothing typed.
 function M.inline(visits: { data.Visit }, typed: string, now: number?): (string?, string?)
 	if typed == "" or string.find(typed, "%s") or string.find(typed, "://", 1, true) then
 		return nil, nil
@@ -190,7 +132,6 @@ function M.inline(visits: { data.Visit }, typed: string, now: number?): (string?
 	end
 	local t = now or os.time()
 	local path = string.find(q, "/", 1, true) ~= nil
-	-- Each site (or page) that starts with it, by how much its visits count.
 	local best: string? = nil
 	local best_s = -1
 	local best_url: string? = nil
@@ -225,8 +166,6 @@ function M.inline(visits: { data.Visit }, typed: string, now: number?): (string?
 	return string.sub(best, #q + 1), best_url
 end
 
--- `text` cut into runs, each matched or not by the words of `q` (bytes,
--- whole characters: the words are typed text).
 export type Run = { text: string, on: boolean }
 function M.runs(text: string, q: string): { Run }
 	local lower = string.lower(text)
@@ -238,7 +177,6 @@ function M.runs(text: string, q: string): { Run }
 			if not s then
 				break
 			end
-			-- (Only where it starts a word, as it matched.)
 			if s == 1 or not string.match(string.sub(lower, s - 1, s - 1), "[%w]") then
 				for i = s, e do
 					mark[i] = true
@@ -264,7 +202,6 @@ function M.runs(text: string, q: string): { Run }
 	return out
 end
 
--- The engine's name, for "Search … for".
 local function engine_name(): string
 	local id = data.engine:peek()
 	if id == "custom" then
@@ -279,7 +216,6 @@ local function engine_name(): string
 	return data.ENGINES[1].name
 end
 
--- The rows for what's typed (and the site the field finished, if it did).
 function M.rows(opts: { typed: string, done: string?, done_url: string?, profile: string, previews: { any } }): { Row }
 	local typed = trim(opts.typed)
 	local out: { Row } = {}
@@ -294,7 +230,6 @@ function M.rows(opts: { typed: string, done: string?, done_url: string?, profile
 		end
 	end
 	local history = data.history(opts.profile)
-	-- 1. What Enter does.
 	if opts.done and opts.done_url then
 		local full = opts.typed .. opts.done
 		local host = host_of(opts.done_url)
@@ -332,7 +267,6 @@ function M.rows(opts: { typed: string, done: string?, done_url: string?, profile
 			})
 		end
 	end
-	-- 2. The project's dev servers.
 	local words = words_of(typed)
 	for _, sv in opts.previews do
 		local hay = string.lower(`{sv.name or ""} {sv.url or ""} :{sv.port or ""} localhost`)
@@ -354,7 +288,6 @@ function M.rows(opts: { typed: string, done: string?, done_url: string?, profile
 			})
 		end
 	end
-	-- 3. History.
 	for _, v in M.rank(history, typed, MOST) do
 		add({
 			key = `visit:{v.url}`,
@@ -371,8 +304,6 @@ function M.rows(opts: { typed: string, done: string?, done_url: string?, profile
 	return out
 end
 
--- Text that fades at its end where it doesn't fit (ds/fade_text's way),
--- its matched runs in the full ink a weight up.
 local MATCH_WEIGHT = 560
 local Matched = ui.component(function(props: { runs: { Run }, ink: string, size: string, grow: number?, shrink: number? }): Node
 	local clip, text = ui.ref(), ui.ref()
@@ -409,23 +340,16 @@ export type Options = {
 	input: Ref,
 	profile: string,
 	previews: () -> { any },
-	-- Taking a row: where it goes, and what the field shows meanwhile.
 	choose: (url: string, shown: string) -> (),
 	id: string,
 }
 
 function M.use(opts: Options): { [string]: any }
 	local value = opts.value
-	-- What was typed, the list for it, the row lit (0: none), and whether
-	-- the list is out.
 	local typed = ui.use_state("")
 	local shown = ui.use_state({} :: { Row })
 	local active = ui.use_state(1)
 	local out = ui.use_state(false)
-	-- The field's last words not typed: ours (a finish, a row lit) or the
-	-- browser's (a page's address arriving, Escape's), told by `quiet`.
-	-- Every other change while the field has the keyboard is typing (text
-	-- comes in as text, not always as keys). Whether the last key erased.
 	local ours: string? = nil
 	local erasing = false
 	local focused = false
@@ -433,19 +357,12 @@ function M.use(opts: Options): { [string]: any }
 	local function el(): any
 		return opts.input:peek()
 	end
-	-- The field's words set by us (a finish, a row lit, what was typed put
-	-- back), through the input itself as typing would, and its selection
-	-- with them in the same breath: set through the state, the input took
-	-- the words a frame later and put the caret at their end, after the
-	-- selection was made, and Backspace then ate a letter of the finish.
 	local function set_field(text: string, from: number?, to: number?)
 		ours = text
 		local n = utf8.len(text) or #text
 		local e = el()
 		if e and e:select_all() and e:replace_selection(text) then
 			e:set_selection(from or n, to or n)
-			-- (The state follows the input; set too, for a host whose input
-			-- doesn't write back at once.)
 			if value:peek() ~= text then
 				value:set(text)
 			end
@@ -465,8 +382,6 @@ function M.use(opts: Options): { [string]: any }
 		end
 	end
 
-	-- What's typed, read again: the rows, and the site finished in the field
-	-- when the caret is at its end and a character was just added.
 	local function refresh(text: string, finish: boolean)
 		typed:set(text)
 		local done, done_url = nil, nil
@@ -483,8 +398,6 @@ function M.use(opts: Options): { [string]: any }
 		end
 	end
 
-	-- The field's words changing: typed, or not (ours, the browser's, or
-	-- with the keyboard elsewhere: the list stays shut).
 	ui.effect(function()
 		local now = value:get()
 		if now == ours then
@@ -496,8 +409,6 @@ function M.use(opts: Options): { [string]: any }
 		end
 		local finish = not erasing
 		erasing = false
-		-- (Only with the caret at the end: a word mended mid-address isn't
-		-- finished from the end.)
 		local e = el()
 		if finish and e then
 			local _, at = e:selection()
@@ -517,7 +428,6 @@ function M.use(opts: Options): { [string]: any }
 		i = math.clamp(i, 1, #rows)
 		active:set(i)
 		local r = rows[i]
-		-- (The first row puts back what was typed, finished as it was.)
 		if i == 1 and r.kind == "complete" then
 			local t = typed:peek()
 			local n = utf8.len(t) or #t
@@ -587,14 +497,10 @@ function M.use(opts: Options): { [string]: any }
 		if k == "ArrowDown" or k == "ArrowUp" or k == "ArrowLeft" or k == "ArrowRight" or k == "Home" or k == "End" or k == "Enter" or k == "Escape" or k == "Tab" then
 			return nil
 		end
-		-- (A key that edits: whether it erases decides if what's typed is
-		-- finished again.)
 		erasing = k == "Backspace" or k == "Delete" or (e.cmd and k == "x")
 		return nil
 	end
 
-	-- The browser setting the field itself (a page's address, Escape's):
-	-- not typing.
 	local function quiet(text: string)
 		ours = text
 		erasing = false
@@ -603,7 +509,6 @@ function M.use(opts: Options): { [string]: any }
 	local function on_focus_change(now: boolean)
 		focused = now
 		if not now then
-			-- (A beat later: a row taken with the pointer still lands.)
 			ui.after(150, function()
 				if not focused then
 					close()
@@ -647,8 +552,6 @@ function M.use(opts: Options): { [string]: any }
 				end,
 			}
 		end
-		-- The title with what's typed in it lit, and the address beside it
-		-- (each fading where it runs out: the title keeps its room first).
 		local words = ui.presence(function(): string
 			local x = it()
 			return `{x.title}\0{x.detail or ""}\0{typed:get()}`
@@ -671,8 +574,6 @@ function M.use(opts: Options): { [string]: any }
 				detail,
 			}
 		end, { grow = 1, min_w = 0 })
-		-- At its end: the dev server's word, a page's × while pointed at, and
-		-- ↵ on the row Enter takes.
 		local tail = ui.row {
 			shrink = 0,
 			items = "center",
@@ -703,7 +604,6 @@ function M.use(opts: Options): { [string]: any }
 			id = `browser-suggest-{opts.id}-{r.key}`,
 			class = "browser-suggestion",
 			role = "option",
-			-- (A row keeps its key as what's typed changes: its words follow.)
 			label = function(): string
 				return it().title
 			end,
@@ -714,11 +614,8 @@ function M.use(opts: Options): { [string]: any }
 			pr = "$space.1",
 			gap = "$space.2",
 			items = "center",
-			-- (Concentric: the shape's corner less the inset round the rows.)
 			rounded = ROW_RADIUS,
 			cursor = "pointer",
-			-- (Lit from the keys and pointed at wash alike: one row's at a
-			-- time, the pointer's lighting it.)
 			bg = function(): string
 				return if lit() or over:get() then "$hover" else "#00000000"
 			end,
@@ -737,16 +634,6 @@ function M.use(opts: Options): { [string]: any }
 		return Line { row = r, now = now }
 	end
 
-	-- The list, for the end of the tab's own column (`relative`, `root`):
-	-- the field's lower half while it's out. It hangs flush from the field
-	-- (`box`), exactly as wide, on the same solid surface and inside the
-	-- same edge (the field squares its bottom corners and drops its bottom
-	-- edge as it's `joined`), its bottom corners the field's (`radius`), a
-	-- hairline inset between the words typed and the rows; it unrolls
-	-- downward out of the field and grows or shrinks with its rows. (Drawn
-	-- in the tab, over the page, not as a popover: zgx's take the keyboard
-	-- from the field unless they follow the caret, zgx-asks/
-	-- popover-keep-focus.)
 	local function list(box: Ref, root: Ref, radius: number): Node
 		local PAD = 4
 		local GAP = (ui.theme.get("zeron.list.gap") :: number?) or 2
@@ -755,12 +642,9 @@ function M.use(opts: Options): { [string]: any }
 				return r.key
 			end,
 			direction = "column",
-			-- (The token itself, as GAP reads it for the height below.)
 			gap = "$zeron.list.gap",
 			w_full = true,
 		})
-		-- Its height: the hairline, the rows and the inset round them, the
-		-- bottom edge.
 		local tall = ui.computed(function(): number
 			local n = #shown:get()
 			return 1 + PAD + n * ROW + math.max(0, n - 1) * GAP + PAD + 1
@@ -774,8 +658,6 @@ function M.use(opts: Options): { [string]: any }
 		end
 		return ui.show(is_open, ui.component(function(): Node
 			local left, top, wide = geometry()
-			-- Its height: nothing as it mounts, its rows' the moment after (the
-			-- unroll), then theirs as they change.
 			local unrolled = ui.use_state(false)
 			local target = ui.computed(function(): number
 				return if unrolled:get() then tall:get() else 0
@@ -789,7 +671,6 @@ function M.use(opts: Options): { [string]: any }
 				left = left,
 				top = top,
 				w = wide,
-				-- (Unrolled from nothing as it opens, then following its rows.)
 				h = motion.tween(target, { duration = 160, ease = "outCubic" }),
 				overflow = "hidden",
 				bg = "$zeron.menu.solid",
@@ -803,8 +684,6 @@ function M.use(opts: Options): { [string]: any }
 				shadow = "$zeron.menu.shadow",
 				role = "listbox",
 				label = ui.t("panel.browser.suggest.label"),
-				-- The hairline: inset to the rows' wash, where the field's
-				-- words end and the rows begin.
 				ui.div { h = 1, shrink = 0, mx = PAD + 8, bg = "$border.subtle", aria_hidden = true },
 				ui.column {
 					w_full = true,

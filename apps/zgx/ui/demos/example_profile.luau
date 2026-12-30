@@ -1,19 +1,3 @@
--- Settings: a profile. Who you are to your team, with your member card
--- beside the fields as the live preview of it: the fields at the left, and
--- at the right the card as it will be, your name on it changing as you
--- type it (one composed object: the card, and the ways to share it in a
--- quiet pill of glyphs under it, as wide as the card; no name or number
--- beside it that the card already says). Live: it tilts and shines under
--- the pointer. Where the
--- window is too narrow for two columns, the card stands centred over the
--- fields instead. Someone with no card yet sees the card's outline in the
--- same place, and the way to one.
---
--- The groups that aren't about how you appear (your preferences, where
--- you're signed in, the way out) stay in the fields' column under the
--- identity group: one column of groups keeps the page's rhythm, and the
--- card's column stays the object's own.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 
@@ -23,22 +7,15 @@ local zone = ui.state("ex_pr_zone", "lisbon")
 local digest = ui.state("ex_pr_digest", true)
 local shown = ui.state("ex_pr_state", "ready")
 local deleting = ui.state("ex_pr_deleting", false)
--- The card's own state: shared, copied, or neither (the control sets it).
 local card_state = ui.state("ex_pr_card", "ready")
--- The window's width (the demo's switch): settings' own, or one too narrow
--- for the list of pages, which goes, and for two columns.
 local width = ui.state("ex_pr_width", "full")
 local function narrow(): boolean
 	return width:get() == "narrow"
 end
 local FULL, NARROW = 900, 560
 
--- Your card, as the directory has it: the next number on the day the
--- account was made (there were 1,373 members on Oct 28, 2026), and the
--- badges given since (none yet). Its name is the display name's, as typed.
 local YOU = {
 	number = 1378,
-	-- The username: the card's address (zeron.sh/c/mara), chosen once.
 	username = "mara",
 	since = "Oct 30, 2026",
 	layers = {
@@ -51,14 +28,10 @@ local YOU = {
 	badges = {} :: { ds.CardBadge },
 }
 
--- The card beside the fields: a card's 300 by 420 at this, the column it
--- stands in as wide as it.
 local ZOOM = 0.6
 local W, H = 300, 420
 local CARD_W = W * ZOOM
 
--- A card's outline where a card would be, for someone without one yet: a
--- dashed hairline on the card's own shape, the mark faint in its corner.
 local function outline(): Node
 	return ui.div {
 		w = CARD_W,
@@ -84,8 +57,6 @@ return {
 		local function has_card(): boolean
 			return shown:get() ~= "nocard"
 		end
-		-- The card as it will be, your name on it as you type it; under it,
-		-- the ways to share it, glyphs alone, the card's width.
 		local function preview(): Node
 			return ui.column {
 				w = CARD_W,
@@ -107,14 +78,10 @@ return {
 						badges = if #YOU.badges > 0 then YOU.badges else nil,
 					},
 				},
-				-- Its address, the username: where the card lives, what the
-				-- ways under it share.
 				ui.text { `zeron.sh/c/{YOU.username}`, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary" },
 				ds.CardActions { state = card_state, form = "glyphs", w = CARD_W },
 			}
 		end
-		-- No card yet (no username chosen, or no account): its outline in the
-		-- same place, and the way to one, which is a username.
 		local function missing(): Node
 			return ui.column {
 				w = CARD_W,
@@ -161,7 +128,6 @@ return {
 			},
 			kit.settings {
 				page = "profile",
-				-- (Built again as the width switches: the aside moves.)
 				ui.presence(narrow, function(is_narrow: boolean): Node
 					return ds.Settings.Page {
 						title = "Profile",
@@ -172,7 +138,6 @@ return {
 						ui.show(function()
 							return shown:get() == "failed"
 						end, ds.Callout { tone = "danger", title = "Couldn't save your profile", body = "Your changes are still here. Check your connection and try again.", action = { label = "Try again", on_click = function() shown:set("ready") end } }),
-						-- Who you are: what the card beside it previews.
 						ds.Settings.Section {
 							ds.Settings.Group {
 								ds.Settings.Row {
@@ -193,8 +158,6 @@ return {
 									stacked = true,
 									control = ds.TextField { value = title, name = "Title", placeholder = "What you do", w_full = true },
 								},
-								-- The username: chosen once, so no control; what it is,
-								-- or that it isn't yet (the card's column offers it).
 								ds.Settings.Row {
 									label = "Username",
 									description = function()

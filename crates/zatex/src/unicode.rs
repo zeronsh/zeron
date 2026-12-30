@@ -1,11 +1,5 @@
-//! Math alphanumeric styles: `\mathbf`, `\mathbb`, `\mathcal`, … are plain
-//! Unicode code points (U+1D400 block plus the older Letterlike holes), which
-//! every OpenType math font covers to some degree.
-
-/// A math alphabet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Variant {
-    /// TeX's default: Latin and lowercase Greek italic, the rest upright.
     #[default]
     Normal,
     Upright,
@@ -20,7 +14,6 @@ pub(crate) enum Variant {
     Mono,
 }
 
-/// Starts of the Latin capital / small runs, per alphabet.
 fn latin(v: Variant) -> Option<(u32, u32)> {
     Some(match v {
         Variant::Bold => (0x1D400, 0x1D41A),
@@ -36,7 +29,6 @@ fn latin(v: Variant) -> Option<(u32, u32)> {
     })
 }
 
-/// Letters that predate the math block and live in Letterlike Symbols.
 fn hole(ch: char, v: Variant) -> Option<char> {
     Some(match (v, ch) {
         (Variant::Italic | Variant::Normal, 'h') => 'ℎ',
@@ -78,8 +70,6 @@ fn digits(v: Variant) -> Option<u32> {
     })
 }
 
-/// Start of a 58-slot Greek run: 25 capitals (with ϴ in the U+03A2 hole),
-/// ∇, then 25 smalls (with ς), ∂ ϵ ϑ ϰ ϕ ϱ ϖ.
 fn greek(v: Variant) -> Option<u32> {
     Some(match v {
         Variant::Bold => 0x1D6A8,
@@ -108,7 +98,6 @@ fn greek_slot(ch: char) -> Option<(bool, u32)> {
     })
 }
 
-/// `ch` in alphabet `v`, or `ch` itself when the alphabet has no such letter.
 pub(crate) fn styled(ch: char, v: Variant) -> char {
     let mapped = match ch {
         'A'..='Z' | 'a'..='z' => hole(ch, v).or_else(|| {
@@ -124,7 +113,6 @@ pub(crate) fn styled(ch: char, v: Variant) -> char {
         'ı' if matches!(v, Variant::Normal | Variant::Italic) => Some('𝚤'),
         'ȷ' if matches!(v, Variant::Normal | Variant::Italic) => Some('𝚥'),
         _ => greek_slot(ch).and_then(|(upper, slot)| {
-            // TeX convention: lowercase Greek is italic by default, capitals upright.
             let v = match v {
                 Variant::Normal if !upper && ch != '∂' => Variant::Italic,
                 v => v,

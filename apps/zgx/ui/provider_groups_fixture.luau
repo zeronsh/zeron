@@ -1,25 +1,7 @@
--- Settings → Providers with agents that keep a login per model provider,
--- mounted on its own with agents made up here (no engine in a test host):
--- what tests/provider_groups.test.luau drives. Pi has two ChatGPT accounts
--- and a Claude one (signed in by Pi's own /login: Zeron can't add those)
--- and no Copilot yet; Hermes lists its own pool, read-only; Claude Code
--- keeps one login, as ever. The groups are published as the host words
--- them (src/agents.rs `provider_groups`), and account/agents' calls are
--- answered as it would: `sign_in_to` starts that provider's sign-in,
--- `switch` moves the one in use within its provider's group alone,
--- `add_key` takes a key starting "sk-good" and refuses any other. What
--- was asked, in order, is `groups_calls`. Here, beside app.luau, as a
--- mounted script loads modules from its own directory down.
---
---   groups.copilot_lands   the Copilot sign-in under way lands: its account
---   groups.remote          the page shows another device's agents
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
--- Addresses plain to start: the tests read them.
 ds.PrivateText.hidden:set(false)
--- Settings' host calls (the page's settings dialog, its toasts).
 require("./settings_stub")
 local agents = require("@account/agents")
 local registry = require("@account/registry") :: any
@@ -39,7 +21,6 @@ local function account(id: string, email: string, plan: string, provider: string
 	}
 end
 
--- An API key's row: no plan, no windows.
 local function key_account(a: any): any
 	a.key = true
 	a.session = 0
@@ -62,10 +43,6 @@ local function agent(id: string, name: string, mark: string, accounts: { any }):
 	}
 end
 
--- Each per-provider agent's providers, in the host's order (src/agents.rs
--- `provider_groups`): who Zeron signs you in to for each (`login`), who
--- issues the key it adds (`key`), and how the agent adds one where Zeron
--- can do neither (`hint`).
 type Provider = { id: string, name: string, login: string?, key: string?, hint: string? }
 local PROVIDERS: { [string]: { Provider } } = {
 	pi = {
@@ -92,7 +69,6 @@ local PROVIDERS: { [string]: { Provider } } = {
 	},
 }
 
--- (Who each provider is, as the host names it in a row.)
 local VENDOR_NAME = { anthropic = "Anthropic", openai = "OpenAI", ["openai-api"] = "OpenAI", openrouter = "OpenRouter", google = "Google Gemini", gemini = "Google Gemini", xai = "xAI", deepseek = "DeepSeek" }
 
 local model: { any } = {
@@ -113,7 +89,6 @@ local model: { any } = {
 	agent("hermes", "Hermes", "hermes", {
 		account("h1", "first@chatgpt.test", "ChatGPT Pro", "openai-codex", true, false),
 		account("h2", "second@chatgpt.test", "ChatGPT Plus", "openai-codex", false, false),
-		-- (Seeded from OPENROUTER_API_KEY: never titled by that variable.)
 		key_account(account("h3", "API key ···9f3e", "OpenRouter · from environment", "openrouter", true, false)),
 	}),
 }
@@ -127,7 +102,6 @@ local function find(id: string): any
 	return nil
 end
 
--- The groups as the host publishes them (src/agents.rs).
 local function groups_of(a: any, accounts: { any }): { any }?
 	local list = PROVIDERS[a.id]
 	if not list then
@@ -156,7 +130,6 @@ local function groups_of(a: any, accounts: { any }): { any }?
 	return out
 end
 
--- Whose agents show: this Mac's (nil), or another device's (`groups.remote`).
 local target = ui.state("groups_target", nil :: string?)
 
 local function publish()
@@ -211,7 +184,6 @@ stub.dismiss = function(id: string)
 	a.login_for = nil
 	publish()
 end
--- A switch: o3's is refused, in the engine's words; any other taken.
 stub.switch = function(id: string, account_id: string): any
 	note(`switch:{id}:{account_id}`)
 	if account_id == "o3" then
@@ -236,8 +208,6 @@ stub.switch = function(id: string, account_id: string): any
 	publish()
 	return { after = function(_: any, done: (any) -> ()) done(nil) end }
 end
--- A key's name: an empty one its default; one holding "sk-" refused (as the
--- engine refuses a name that looks like a key).
 stub.rename = function(id: string, account_id: string, name: string): any
 	note(`rename:{id}:{account_id}:{name}`)
 	local refused = string.find(name, "sk-", 1, true) ~= nil
@@ -269,10 +239,6 @@ stub.remove = function(id: string, account_id: string)
 	note(`remove:{id}:{account_id}`)
 end
 stub.set_enabled = function() end
--- A key: one starting "sk-good" is taken (its row, by its last four); one
--- starting "sk-slow" is still being checked (for as long as the test
--- likes); anything else is refused in the provider's words. What was typed
--- is never noted: only that a key was added, and for which provider.
 local VENDOR = { anthropic = "Anthropic", openai = "OpenAI", ["openai-api"] = "OpenAI", openrouter = "OpenRouter", google = "Google", gemini = "Google", xai = "xAI", deepseek = "DeepSeek" }
 stub.add_key = function(id: string, provider: string, key: string, name: string?): any
 	if string.sub(key, 1, 7) == "sk-slow" then
@@ -291,8 +257,6 @@ stub.add_key = function(id: string, provider: string, key: string, name: string?
 		end
 		local who = VENDOR_NAME[provider] or provider
 		local tail = string.sub(key, -4)
-		-- As the host words a key: its name over "<Provider> · API key", or
-		-- "API key ···<last4>" over its provider.
 		local row = key_account(account(`key-{provider}-{tail}`, name or `API key ···{tail}`, if name then `{who} · API key` else who, provider, live))
 		row.named = name ~= nil
 		table.insert(a.accounts, row)

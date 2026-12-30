@@ -1,7 +1,5 @@
 import UIKit
 
-/// Create a project (a device + folder pair): pick a host, browse its folders
-/// over the device relay (git repos badged), and use the current folder.
 final class NewProjectViewController: UIViewController, UICollectionViewDelegate {
     private let app: AppModel
     private var device: HostOption?
@@ -13,7 +11,6 @@ final class NewProjectViewController: UIViewController, UICollectionViewDelegate
     private let status = UILabel()
     private let useButton = UIButton(type: .system)
 
-    /// Called with the new project's id (the new-session canvas selects it).
     var onCreated: ((String) -> Void)?
 
     init(app: AppModel) {
@@ -82,7 +79,6 @@ final class NewProjectViewController: UIViewController, UICollectionViewDelegate
         ])
         collectionView.contentInset.bottom = 110
 
-        // Host picker lives in the navigation bar.
         let hosts = app.hostOptions
         device = hosts.first(where: \.online) ?? hosts.first
         navigationItem.rightBarButtonItem = UIBarButtonItem(title: device?.name ?? "No hosts", menu: UIMenu(title: "Device", children: hosts.map { h in
@@ -96,7 +92,6 @@ final class NewProjectViewController: UIViewController, UICollectionViewDelegate
     }
 
     private var loadGeneration = 0
-    /// The device `listing` came from.
     private var listingDevice: String?
 
     private func load(_ path: String?) {
@@ -107,18 +102,15 @@ final class NewProjectViewController: UIViewController, UICollectionViewDelegate
         }
         loading = true
         status.text = "Loading…"
-        // Until this device answers, nothing from the last one can be used.
         useButton.isEnabled = false
         loadGeneration += 1
         let generation = loadGeneration
         Task { @MainActor in
             let listing = await app.listFolders(deviceId: device.id, path: path)
-            // A newer load (another device or folder) superseded this one.
             guard generation == loadGeneration else { return }
             loading = false
             guard let listing else {
                 status.text = device.online ? "Couldn't read that folder." : "\(device.name) is offline."
-                // Keep browsing the last good folder only on the same device.
                 useButton.isEnabled = self.listing != nil && self.listingDevice == device.id
                 return
             }
@@ -160,7 +152,6 @@ final class NewProjectViewController: UIViewController, UICollectionViewDelegate
     }
 
     private func create() {
-        // The path must be one this device listed.
         guard let device, let path, listingDevice == device.id else { return }
         let git = listing?.entries.contains { $0.name == ".git" } ?? false
         useButton.configuration?.showsActivityIndicator = true

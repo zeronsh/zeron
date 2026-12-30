@@ -1,7 +1,3 @@
--- The gallery's Menu page: the pieces every menu is built of (rows,
--- headings, rules, groups, the panel), drawn in place, and one opened from
--- an icon button.
-
 local ds = require("@ds")
 local Menu = ds.Menu
 
@@ -74,7 +70,6 @@ return {
 			block(
 				"OPENED",
 				ui.row {
-					-- (The popover draws its anchor, the trigger, in place.)
 					ui.popover(Menu.panel {
 						open = open,
 						anchor = trigger,

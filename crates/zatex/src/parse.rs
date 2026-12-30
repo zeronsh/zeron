@@ -1,10 +1,3 @@
-//! LaTeX math source → [`ast::Node`] list.
-//!
-//! A single-pass recursive-descent parser over a hand-rolled tokenizer (no
-//! macro expansion). Strict: anything it doesn't know is an error with a byte
-//! range, so a half-streamed or exotic formula falls back to source instead of
-//! rendering wrong.
-
 use std::ops::Range;
 
 use crate::ast::{Align, Array, ArrayKind, Class, Dim, List, Node, Style};
@@ -25,7 +18,6 @@ enum Tok<'a> {
     Eof,
 }
 
-/// What ended a list.
 #[derive(Debug)]
 enum Ended<'a> {
     Eof,
@@ -84,8 +76,6 @@ pub(crate) fn parse(src: &str, max_depth: usize) -> Result<List, Error> {
     if !lines && !columns {
         return Ok(rows.pop().and_then(|mut r| r.pop()).unwrap_or_default());
     }
-    // Bare `a &= b \\ &= c` (no environment): models write it inside `$$`;
-    // treat it as the environment they meant.
     trim_last_row(&mut rows);
     Ok(vec![Node::Array(Array {
         kind: if columns {
@@ -101,7 +91,6 @@ pub(crate) fn parse(src: &str, max_depth: usize) -> Result<List, Error> {
     })])
 }
 
-/// A trailing `\\` leaves an empty last row; drop it.
 fn trim_last_row(rows: &mut Vec<Vec<List>>) {
     if rows.len() > 1 && rows.last().is_some_and(|r| r.iter().all(|c| c.is_empty())) {
         rows.pop();
@@ -113,7 +102,6 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     max_depth: usize,
-    /// The math alphabet letters get (`\bf`, `\mathbb{…}`).
     variant: Variant,
 }
 
@@ -178,7 +166,6 @@ impl<'a> Parser<'a> {
         tok
     }
 
-    /// Consumes `*` right after a command (`\operatorname*`).
     fn star(&mut self) -> bool {
         if self.rest().starts_with('*') {
             self.pos += 1;
@@ -196,7 +183,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parses a math list up to whatever ends it.
     fn list(&mut self, bracket: bool) -> Result<(List, Ended<'a>, Range<usize>), Error> {
         let saved = self.variant;
         let mut list: List = Vec::new();
@@ -295,7 +281,6 @@ impl<'a> Parser<'a> {
         Ok((list, ended, range))
     }
 
-    /// `{…}` after its opening brace.
     fn group_body(&mut self, open: &Range<usize>) -> Result<List, Error> {
         self.deeper(open)?;
         let (list, ended, range) = self.list(false)?;
@@ -307,7 +292,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// One argument: a `{group}` or a single token.
     fn arg(&mut self, cmd: &Range<usize>) -> Result<List, Error> {
         let (tok, range) = self.next();
         match tok {
@@ -319,7 +303,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `[…]` if present.
     fn optional(&mut self) -> Result<Option<List>, Error> {
         if self.peek() != Tok::Char('[') {
             return Ok(None);
@@ -335,7 +318,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Raw text of a `{…}` argument (balanced braces), with its range.
     fn raw_group(&mut self, cmd: &Range<usize>) -> Result<(&'a str, Range<usize>), Error> {
         self.skip_ws();
         if !self.rest().starts_with('{') {
@@ -371,7 +353,6 @@ impl<'a> Parser<'a> {
         Ok(raw.trim())
     }
 
-    /// `\\[4pt]`: extra space after a row, in ems.
     fn row_gap(&mut self, cmd: &Range<usize>) -> Result<f32, Error> {
         let pos = self.pos;
         self.skip_ws();
@@ -392,7 +373,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// A dimension argument: `{1em}` or a bare `1em`.
     fn dim_arg(&mut self, cmd: &Range<usize>) -> Result<Dim, Error> {
         self.skip_ws();
         if self.rest().starts_with('{') {
@@ -424,11 +404,9 @@ impl<'a> Parser<'a> {
         found.ok_or(Error::new(ErrorKind::BadDelimiter, range))
     }
 
-    /// `\text{…}`-style content: literal characters, whitespace collapsed.
     fn text(&mut self, cmd: &Range<usize>) -> Result<String, Error> {
         self.skip_ws();
         if !self.rest().starts_with('{') {
-            // `\text x`: one character.
             let (tok, range) = self.next();
             return match tok {
                 Tok::Char(c) => Ok(c.to_string()),
@@ -466,7 +444,6 @@ impl<'a> Parser<'a> {
                             "textbackslash" => out.push('\\'),
                             "quad" => out.push('\u{2003}'),
                             "qquad" => out.push_str("\u{2003}\u{2003}"),
-                            // Nested styling flattens: the braces that follow are skipped.
                             "textbf" | "textit" | "textrm" | "text" | "emph" | "textsf"
                             | "texttt" | "textup" | "textnormal" => {}
                             _ => {
@@ -922,7 +899,6 @@ impl<'a> Parser<'a> {
 }
 
 impl Node {
-    /// `equation` is just its body.
     fn flatten_equation(self) -> Node {
         match self {
             Node::Array(a)
@@ -939,7 +915,6 @@ impl Node {
     }
 }
 
-/// Attaches a script to the last atom of `list`.
 fn attach(list: &mut List, sup: bool, arg: List, range: &Range<usize>) -> Result<(), Error> {
     let mut node = match list.pop() {
         Some(n @ Node::Scripts { .. }) => n,
@@ -963,7 +938,6 @@ fn attach(list: &mut List, sup: bool, arg: List, range: &Range<usize>) -> Result
         let slot = if sup { sup_slot } else { sub_slot };
         match slot {
             None => *slot = Some(arg),
-            // `f'^2`: primes and an explicit superscript share the slot.
             Some(existing) if sup && existing.iter().all(is_prime) => existing.extend(arg),
             Some(_) => return Err(Error::new(ErrorKind::DoubleScript, range.clone())),
         }
@@ -982,7 +956,6 @@ fn is_prime(node: &Node) -> bool {
     )
 }
 
-/// `\not` before a relation with a precomposed negation uses it.
 fn negate(node: Node) -> Node {
     if let Node::Char {
         ch,
@@ -1047,7 +1020,6 @@ fn column_spec(spec: &str) -> Vec<Align> {
     cols
 }
 
-/// `1.5em`, `-3mu`, `4pt` … as a [`Dim`]. Points assume a 10pt em, like TeX.
 pub(crate) fn parse_dim(raw: &str) -> Option<Dim> {
     let raw = raw.trim();
     let split = raw
@@ -1072,12 +1044,9 @@ pub(crate) fn parse_dim(raw: &str) -> Option<Dim> {
         "in" => value * 7.227,
         _ => return None,
     };
-    // Checked after unit conversion: `1000in` is 7227em. No real kern or row
-    // gap comes near 100em; beyond it a dimension can only blow up the box.
     (em.abs() <= MAX_DIM_EM).then_some(Dim::Em(em))
 }
 
-/// Largest accepted dimension (`\kern`, `\hspace`, `\\[…]`), in ems.
 const MAX_DIM_EM: f32 = 100.0;
 
 fn describe(ended: &Ended) -> String {

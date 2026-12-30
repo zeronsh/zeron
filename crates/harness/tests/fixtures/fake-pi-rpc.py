@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Native RPC session persistence fixture for engine dispatch tests."""
 import json
 import os
 from pathlib import Path

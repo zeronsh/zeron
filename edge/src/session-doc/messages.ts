@@ -1,49 +1,25 @@
-/**
- * Session-doc message entries (design §1.1, §6) and the segment split cap
- * (§1.2 safeguard 1): oversized message entries split into continuation
- * entries so no single Loro op/poke a client must apply exceeds
- * {@link MSG_INLINE_MAX}. Free, invisible — renderers stitch continuations
- * back onto their parent by `continuationOf`.
- */
 import type { UserInputAnswer, UserInputQuestion } from "./control-types";
 import { MSG_INLINE_MAX } from "./constants";
 import type { RenderToolCall, SessionMessagePart } from "./render-parts";
 
 export type SessionMessageRole = "user" | "assistant" | "system";
 
-/**
- * The doc-resident part shape — one flat map per part inside a message's
- * `parts` LoroList. Text parts store their text in a LoroText container so
- * streaming is an RLE-mergeable append (measured 1.03x oplog overhead vs 125x
- * for whole-value rewrites — see oplog-shape.test.ts; this is the schema
- * correction anticipated by design open item §10.4). All other fields are
- * written once, so plain values are fine.
- */
 export interface DocMessagePart {
   readonly id: string;
   readonly kind: "text" | "reasoning" | "tool" | "input" | "error" | "image";
-  /** kind === "text" — LoroText in the doc, string in mirror state. */
   readonly text?: string;
   readonly path?: string;
   readonly name?: string;
   readonly mimeType?: string;
-  /** kind === "reasoning" — LoroText in the doc. Deliberately NOT `text`:
-   * old readers' unknown-kind fallback renders `text` as prose, so reasoning
-   * on this field degrades to an invisible empty part instead of leaking
-   * raw thinking into old transcripts. */
   readonly reasoning?: string;
-  /** kind === "tool" — render-only (§1.2). */
   readonly call?: RenderToolCall;
   readonly isError?: boolean;
-  /** kind === "input" — the part id doubles as the requestId. */
   readonly questions?: ReadonlyArray<UserInputQuestion>;
   readonly resolved?: boolean;
   readonly answers?: ReadonlyArray<UserInputAnswer>;
-  /** kind === "error". */
   readonly message?: string;
 }
 
-/** App-layer parts → doc parts. Input parts key on their requestId. */
 export const toDocParts = (
   parts: ReadonlyArray<SessionMessagePart>
 ): ReadonlyArray<DocMessagePart> =>
@@ -75,8 +51,6 @@ export const toDocParts = (
     }
   });
 
-/** Doc parts → app-layer parts (render path). Malformed entries degrade to
- * empty-text parts rather than throwing mid-render. */
 export const fromDocParts = (
   parts: ReadonlyArray<DocMessagePart>
 ): ReadonlyArray<SessionMessagePart> =>
@@ -112,10 +86,6 @@ export const fromDocParts = (
     }
   });
 
-/** Streaming lifecycle (§6): the stream IS the transcript being written.
- * Host recovery marks abandoned streams `aborted`, preserving a crashed
- * turn's partial output on every device. User/system entries are always
- * `complete`. */
 export type SessionMessageStatus = "streaming" | "complete" | "aborted";
 
 export interface SessionTokenUsage {
@@ -125,12 +95,7 @@ export interface SessionTokenUsage {
   readonly cachedInputTokens?: number;
 }
 
-/** One entry in the doc's `messages` list. Writer discipline (§1.1): any peer
- * inserts its own entries; the host is the sole writer of assistant/system
- * entries and of edits to any entry. */
 export interface SessionMessageEntry {
-  /** Client-minted UUID (same as today) — the idempotence key that makes
-   * stale-peer re-submission (§3.1) and duplicate delivery no-ops. */
   readonly id: string;
   readonly role: SessionMessageRole;
   readonly parts: ReadonlyArray<DocMessagePart>;
@@ -138,8 +103,6 @@ export interface SessionMessageEntry {
   readonly createdAt: number;
   readonly deviceId: string;
   readonly status?: SessionMessageStatus;
-  /** Set on continuation entries produced by the segment split cap; points at
-   * the root entry's id. Renderers concatenate parts in list order. */
   readonly continuationOf?: string;
 }
 
@@ -147,17 +110,8 @@ const encoder = new TextEncoder();
 const partBytes = (part: DocMessagePart): number =>
   encoder.encode(JSON.stringify(part)).length;
 
-/** Deterministic continuation id: stable across re-splits of the same entry,
- * so re-submission after a stale-peer resync stays idempotent. */
 export const continuationId = (rootId: string, index: number): string => `${rootId}#c${index}`;
 
-/**
- * Split an entry whose encoded parts exceed {@link MSG_INLINE_MAX} into a root
- * entry plus continuation entries, splitting only at part boundaries except
- * when a single part is itself oversized (then its text is chunked). Entries
- * already under the cap return as a single-element array — the common case
- * costs one size check.
- */
 export const splitMessageEntry = (
   entry: SessionMessageEntry,
   maxBytes: number = MSG_INLINE_MAX
@@ -166,15 +120,10 @@ export const splitMessageEntry = (
   const total = sizes.reduce((a, b) => a + b, 0);
   if (total <= maxBytes) return [entry];
 
-  // Explode oversized text parts into chunks first; non-text parts are never
-  // near the cap under the render-only policy but are kept whole regardless.
   const atoms: DocMessagePart[] = [];
   entry.parts.forEach((part, i) => {
     const body = part.kind === "text" ? part.text : part.kind === "reasoning" ? part.reasoning : undefined;
     if ((part.kind === "text" || part.kind === "reasoning") && body !== undefined && sizes[i]! > maxBytes) {
-      // Chunk by code points to avoid splitting surrogate pairs. Budget in
-      // UTF-16 units approximated from the byte cap; JSON escaping overhead is
-      // covered by the 4x safety divisor.
       const chunkLen = Math.max(1, Math.floor(maxBytes / 4));
       let n = 0;
       for (let off = 0; off < body.length; off += chunkLen, n++) {
@@ -212,14 +161,11 @@ export const splitMessageEntry = (
           id: continuationId(entry.id, i),
           parts,
           continuationOf: entry.id,
-          // Continuations carry no duplicate token accounting.
           tokens: undefined
         }
   );
 };
 
-/** Stitch continuation entries back onto their roots (render-time inverse of
- * {@link splitMessageEntry}); preserves list order otherwise. */
 export const joinContinuations = (
   entries: ReadonlyArray<SessionMessageEntry>
 ): ReadonlyArray<SessionMessageEntry> => {
@@ -234,8 +180,6 @@ export const joinContinuations = (
         order[at] = { ...root, parts: [...root.parts, ...entry.parts] };
         continue;
       }
-      // Orphan continuation (root trimmed or not yet synced): surface as-is
-      // rather than dropping content.
       order.push(entry);
       continue;
     }

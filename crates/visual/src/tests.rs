@@ -105,16 +105,11 @@ fn the_sandbox_has_no_io_and_bounds_time_and_memory() {
         "{}",
         err.message
     );
-    // The ui library can't be replaced by a script.
     assert!(Visual::load("ui.text = nil return ui.text 'x'", 1).is_err());
 }
 
-/// R5: Luau doesn't validate bytecode, so a script that is a binary chunk
-/// (precompiled, or hand-made to corrupt the VM) is refused, never run.
 #[test]
 fn a_bytecode_script_is_refused() {
-    // A real compiled chunk whose bytes happen to be UTF-8 (as a script's
-    // must): before R5 it ran.
     let script = ["return { kind = 'text' }", "return 7", "return nil", "return {}", "return 'x'"]
         .iter()
         .find_map(|source| {
@@ -129,7 +124,6 @@ fn a_bytecode_script_is_refused() {
         .expect("a chunk whose bytecode is UTF-8");
     let err = Visual::load(&script, 1).err().expect("bytecode was run");
     assert!(err.message.contains("binary chunk"), "{}", err.message);
-    // A hand-made chunk too: a version byte, then garbage.
     let err = Visual::load("\u{6}\u{3}\u{1}garbage", 1).err().expect("garbage bytecode was loaded");
     assert!(err.message.contains("binary chunk"), "{}", err.message);
 }
@@ -213,7 +207,6 @@ fn scenes_project_lit_depth_sorted_geometry() {
     );
     assert!(matches!(projection.prims.last(), Some(Prim::Label { .. })));
     assert_eq!(projection.hints.len(), 1);
-    // A closed box shows at most three faces.
     let box_faces = projection
         .prims
         .iter()
@@ -247,12 +240,9 @@ fn charts_and_tables_parse() {
     let NodeKind::Table(table) = &table.kind else {
         unreachable!()
     };
-    // Numeric columns right-align.
     assert_eq!(table.columns[1].align, Align::End);
 }
 
-// show_visual's hover advice, as written there, checks clean: a line kept
-// for what a pick shows, the same height before and after.
 #[test]
 fn the_hover_advice_example_checks_clean() {
     check(
@@ -356,7 +346,6 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         1,
     )
     .unwrap_err();
-    // Lua drops the newline after `[[`, so mainImage is line 1.
     assert!(err.message.contains("shader line 2:"), "{}", err.message);
 }
 
@@ -429,8 +418,6 @@ fn scenes_place_models_textures_environments_and_sprites_from_assets() {
     assert_eq!(scene.environment().map(|e| e.intensity), Some(1.5));
     assert_eq!(scene.sprites().len(), 1);
     let faces: Vec<FaceView> = scene.face_views().collect();
-    // `fit` centers the model and sizes its longest side; the rotation turns
-    // the triangle's plane from z = 0 onto x = 0.
     let fitted = &faces[0];
     for corner in fitted.corners {
         assert!(corner[0].abs() < 1e-5, "{corner:?}");
@@ -444,7 +431,6 @@ fn scenes_place_models_textures_environments_and_sprites_from_assets() {
     let boxed = &faces[2];
     assert_eq!(boxed.texture, Some(1));
     assert_eq!(boxed.uvs.map(|uv| uv.len()), Some(4));
-    // The model is parsed once per visual, however often the scene draws.
     visual.draw_scene(node.draw, 1.0).unwrap();
     assert_eq!(assets.models.lock().unwrap().len(), 1);
     check_with_assets(source, 1, assets).unwrap();

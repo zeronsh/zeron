@@ -1,20 +1,4 @@
-//! A minimal in-process edge for live-mode tests: one TCP port that routes
-//! WebSocket upgrades by path, like the Worker:
-//!
-//! - `/registry/{org}/ws` → proxied to zeron-sync's `MockRegistryServer`
-//!   (the SAME merge fn as production);
-//! - `/chat2/{chat}/ws`   → a small chat2 room (hello/state, rowsReq/rows/
-//!   rowsDone, push/ack + broadcast, probe/probeOk) with no checkpoint;
-//! - `/device/{id}/ws`    → the DeviceRoom relay (host/client routing by
-//!   `from`/`to`, `host_offline` bounces) — port of zeron-rpc's test fake;
-//! - anything else (plain HTTP pulls, nudges) is refused, which the client
-//!   must tolerate (it falls back to the sockets).
-//!
-//! Tests play the host by reading rows ([`MockEdge::rows`]) and injecting
-//! host-authored Loro updates ([`MockEdge::inject`]).
-
 #![allow(dead_code)]
-// tungstenite fixes the handshake callback's Err type as a full Response.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -42,10 +26,8 @@ pub struct Row {
 struct Room {
     rows: Vec<Row>,
     batches: HashMap<String, u64>,
-    /// The relay layer: the offline queue, and what a sleeping host left behind.
     queue: Vec<Row>,
     checkpoint: Option<Checkpoint>,
-    /// Every `hello` header this room heard, in order.
     hellos: Vec<serde_json::Value>,
     wakes: usize,
 }
@@ -57,7 +39,6 @@ struct Checkpoint {
     seq: u64,
 }
 
-/// A frame for other sockets in a room. Never stored.
 #[derive(Clone)]
 struct RelayOut {
     chat: String,
@@ -69,35 +50,24 @@ struct RelayOut {
 
 struct Shared {
     rooms: Mutex<HashMap<String, Room>>,
-    /// (chat, row) broadcasts to every socket of the chat.
     tx: broadcast::Sender<(String, Row)>,
-    /// Chat sockets currently open (per chat).
     sockets: Mutex<HashMap<String, usize>>,
-    /// Refuse chat2 joins (outage simulation).
     refuse_chat: Mutex<bool>,
     relays: Mutex<HashMap<String, RelayState>>,
-    /// Per device: client sockets opened on its device room (dials, host or not).
     relay_dials: Mutex<HashMap<String, usize>>,
-    /// Every connection a client made to the edge: sockets and plain requests alike.
     connections: std::sync::atomic::AtomicUsize,
     nudge_status: Mutex<u16>,
     nudge_status_by_chat: Mutex<HashMap<String, u16>>,
     nudges: Mutex<Vec<(String, usize)>>,
     host_hints: Mutex<HashMap<String, String>>,
-    /// `CHAT_RELAY_LAYER=1`: answer `relay: 1`, and serve the frames behind it.
     relay_layer: Mutex<bool>,
-    /// Answer plain-HTTP chat pulls and checkpoint reads, which [`MockEdge::start`]
-    /// refuses so older tests stay on their sockets.
     http: Mutex<bool>,
     relay_tx: broadcast::Sender<RelayOut>,
-    /// Close every socket of this chat, as a dropped network does.
     kick_tx: broadcast::Sender<String>,
-    /// Per chat: checkpoint downloads, row pulls (with their queries), and HTTP pushes.
     downloads: Mutex<HashMap<String, usize>>,
     probes: Mutex<HashMap<String, usize>>,
     pulls: Mutex<HashMap<String, Vec<String>>>,
     http_pushes: Mutex<HashMap<String, Vec<String>>>,
-    /// The attachment store: scripted answers, requests seen, objects.
     store_statuses: Mutex<std::collections::VecDeque<u16>>,
     store_puts: Mutex<Vec<String>>,
     stored: Mutex<HashMap<String, Vec<u8>>>,
@@ -161,8 +131,6 @@ impl MockEdge {
                 let shared = accept_shared.clone();
                 let registry_url = registry_url.clone();
                 tokio::spawn(async move {
-                    // Count what a client sends the edge. A `HEAD /` is the preview's local
-                    // port discovery finding this listener on localhost, not a dial.
                     let mut peek = [0u8; 5];
                     if let Ok(n) = stream.peek(&mut peek).await
                         && &peek[..n] != b"HEAD "
@@ -319,7 +287,6 @@ impl MockEdge {
         }
     }
 
-    /// An edge with `CHAT_RELAY_LAYER=1`, answering HTTP as the real one does.
     pub async fn start_relay() -> Self {
         let edge = Self::start().await;
         *edge.shared.relay_layer.lock().unwrap() = true;
@@ -327,12 +294,10 @@ impl MockEdge {
         edge
     }
 
-    /// Turn the edge flag on or off for rooms' next answers.
     pub fn set_relay_layer(&self, on: bool) {
         *self.shared.relay_layer.lock().unwrap() = on;
     }
 
-    /// What a chat's host stored before it slept.
     pub fn post_checkpoint(&self, chat: &str, bytes: Vec<u8>, frontier: Vec<u8>) {
         let mut rooms = self.shared.rooms.lock().unwrap();
         let room = rooms.entry(chat.to_owned()).or_default();
@@ -340,7 +305,6 @@ impl MockEdge {
         room.checkpoint = Some(Checkpoint { bytes, frontier, seq });
     }
 
-    /// Drop every socket of this chat, as a network loss does. They may redial.
     pub fn kick(&self, chat: &str) {
         let _ = self.shared.kick_tx.send(chat.to_owned());
     }
@@ -368,22 +332,18 @@ impl MockEdge {
         self.shared.downloads.lock().unwrap().get(chat).copied().unwrap_or(0)
     }
 
-    /// Probes this room has answered.
     pub fn probes(&self, chat: &str) -> usize {
         self.shared.probes.lock().unwrap().get(chat).copied().unwrap_or(0)
     }
 
-    /// The query string of every plain-HTTP row pull of this chat.
     pub fn pulls(&self, chat: &str) -> Vec<String> {
         self.shared.pulls.lock().unwrap().get(chat).cloned().unwrap_or_default()
     }
 
-    /// The query string of every plain-HTTP push to this chat.
     pub fn http_pushes(&self, chat: &str) -> Vec<String> {
         self.shared.http_pushes.lock().unwrap().get(chat).cloned().unwrap_or_default()
     }
 
-    /// Answers for the next attachment-store PUTs (then 200).
     pub fn script_store(&self, statuses: &[u16]) {
         self.shared
             .store_statuses
@@ -392,7 +352,6 @@ impl MockEdge {
             .extend(statuses.iter().copied());
     }
 
-    /// What the attachment store holds, by upload id.
     pub fn stored(&self, upload_id: &str) -> Option<Vec<u8>> {
         self.shared.stored.lock().unwrap().get(upload_id).cloned()
     }
@@ -452,7 +411,6 @@ impl MockEdge {
             .unwrap_or_default()
     }
 
-    /// Append a host-authored update and broadcast it.
     pub fn inject(&self, chat: &str, device: &str, bytes: Vec<u8>) -> u64 {
         let row = {
             let mut rooms = self.shared.rooms.lock().unwrap();
@@ -482,12 +440,10 @@ impl MockEdge {
             .unwrap_or(0)
     }
 
-    /// Every connection the edge has accepted so far, of any kind.
     pub fn connections(&self) -> usize {
         self.shared.connections.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// How many times a client dialed `device`'s room, whether its host was there or not.
     pub fn relay_client_dials(&self, device: &str) -> usize {
         self.shared
             .relay_dials
@@ -548,7 +504,6 @@ async fn proxy(client: Ws, upstream: &str) {
     }
 }
 
-/// `GET /chat2/{id}/rows` and `/checkpoint`. True: it was a plain GET, and it's done.
 async fn serve_plain_get(stream: &mut tokio::net::TcpStream, shared: &Shared) -> bool {
     let mut peeked = [0u8; 2048];
     let Ok(n) = stream.peek(&mut peeked).await else {
@@ -623,7 +578,6 @@ async fn serve_plain_get(stream: &mut tokio::net::TcpStream, shared: &Shared) ->
     true
 }
 
-/// `POST /chat2/{id}/rows`: stored, as the real room stores it.
 fn http_push(headers: &str, body: &[u8], shared: &Shared) -> Option<Vec<u8>> {
     let line = headers.lines().next()?;
     let target = line.split_whitespace().nth(1)?;
@@ -715,7 +669,6 @@ async fn serve_chat(ws: Ws, chat: String, shared: Arc<Shared>) {
     let mut kicks = shared.kick_tx.subscribe();
     let mut device = String::new();
     let mut joined = false;
-    // This socket's hello asked for the layer, and the room has it.
     let mut relay = false;
     loop {
         tokio::select! {
@@ -953,7 +906,6 @@ fn relay_error(code: &str) -> Vec<u8> {
     json!({ "error": code }).to_string().into_bytes()
 }
 
-/// DeviceRoom semantics (edge/src/device-room.ts), as in zeron-rpc's fake.
 async fn serve_relay(ws: Ws, device: String, query: HashMap<String, String>, shared: Arc<Shared>) {
     use zeron_rpc::device_room::{
         CLIENT_CLOSED, CLIENT_GONE, HOST_CLOSED, HOST_OFFLINE, RELAY_KIND,

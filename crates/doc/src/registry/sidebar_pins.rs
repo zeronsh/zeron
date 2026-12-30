@@ -23,7 +23,6 @@ impl RegistryDoc {
         pins
     }
 
-    /// Readiness survives restarts even when the list is empty. No data import.
     pub(super) fn initialize_sidebar_pins(&mut self) {
         if !self.sidebar_pins_initialized() {
             self.write(
@@ -65,8 +64,6 @@ impl RegistryDoc {
         }
         self.initialize_sidebar_pins();
         self.observe_sidebar_row("sidebarLocations", id);
-        // Observe this pin's field clocks before a causally subsequent edit,
-        // including clocks from a device whose wall clock runs ahead of ours.
         if let Some(row) = self.overlay_row(KIND_SIDEBAR_PINS, id) {
             if let Some(clock) = row.max_clock() {
                 let mut parts = clock.splitn(3, '-');

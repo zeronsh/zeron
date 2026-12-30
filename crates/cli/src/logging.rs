@@ -1,16 +1,5 @@
-//! Logging and process setup for `zeron`'s modes: stdout or stderr, a
-//! bounded log file per long-running mode, panics into the log, and glibc's
-//! arenas kept trimmed.
-
 use crate::paths;
 
-/// glibc gives threads their own arenas (up to 8 × cores) and on free returns
-/// only the top of each heap, so churn freed mid-heap stays resident: a
-/// headless engine held 6.6GB in 129 arenas after a day. `malloc_trim` also
-/// releases the free pages inside every arena, so long-running modes call it
-/// once a minute. Capping arenas instead (`M_ARENA_MAX=2`) reclaimed less and
-/// cost ~6x the engine's CPU in arena-lock contention while chats streamed
-/// (docs/memory-plan.md).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn spawn_malloc_trimmer() {
     const PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
@@ -20,8 +9,6 @@ pub fn spawn_malloc_trimmer() {
             loop {
                 std::thread::sleep(PERIOD);
                 let started = std::time::Instant::now();
-                // SAFETY: malloc_trim takes no pointers and locks each arena
-                // itself, so it is safe to call from any thread at any time.
                 let released = unsafe { libc::malloc_trim(0) } != 0;
                 tracing::debug!(released, elapsed = ?started.elapsed(), "malloc_trim");
             }
@@ -31,18 +18,181 @@ pub fn spawn_malloc_trimmer() {
     }
 }
 
-/// Logging for a process: stdout (stderr for `zeron mcp`, whose stdout is
-/// the protocol), mirrored to `{data_dir}/logs/zeron-{mode}.log` for
-/// long-running modes — a process launched from Finder or by the app has no
-/// visible output. Long-running modes log at info, one-shot commands at warn
-/// (`RUST_LOG` overrides either).
+use std::sync::OnceLock;
+
+pub struct ErrorLogRecord<'a> {
+    pub target: &'a str,
+    pub file: Option<&'a str>,
+    pub line: Option<u32>,
+    pub message: &'a str,
+}
+
+pub type ErrorLogSink = fn(&ErrorLogRecord<'_>);
+
+static ERROR_LOG_SINK: OnceLock<ErrorLogSink> = OnceLock::new();
+
+pub fn set_error_log_sink(sink: ErrorLogSink) {
+    let _ = ERROR_LOG_SINK.set(sink);
+}
+
+struct ErrorCaptureLayer;
+
+struct ErrorFieldVisitor {
+    is_log: bool,
+    message: String,
+    extra: String,
+    log_target: Option<String>,
+    log_module_path: Option<String>,
+    log_file: Option<String>,
+    log_line: Option<u32>,
+}
+
+impl ErrorFieldVisitor {
+    fn push_extra(&mut self, name: &str, value: std::fmt::Arguments<'_>) {
+        use std::fmt::Write as _;
+        if self.extra.len() >= 512 {
+            return;
+        }
+        if !self.extra.is_empty() {
+            self.extra.push_str(", ");
+        }
+        let _ = write!(self.extra, "{name}={value}");
+    }
+}
+
+impl tracing::field::Visit for ErrorFieldVisitor {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if self.is_log && field.name() == "log.line" {
+            self.log_line = u32::try_from(value).ok();
+        } else {
+            self.push_extra(field.name(), format_args!("{value}"));
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            use std::fmt::Write as _;
+            let _ = write!(self.message, "{value:?}");
+        } else if self.is_log && matches!(field.name(), "log.target" | "log.module_path" | "log.file" | "log.line") {
+            let formatted = format!("{value:?}");
+            let unquoted = formatted.trim_matches('"').to_string();
+            match field.name() {
+                "log.target" => self.log_target = Some(unquoted),
+                "log.module_path" => self.log_module_path = Some(unquoted),
+                "log.file" => self.log_file = Some(unquoted),
+                "log.line" => self.log_line = unquoted.parse().ok(),
+                _ => {}
+            }
+        } else {
+            self.push_extra(field.name(), format_args!("{value:?}"));
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message.push_str(value);
+        } else if self.is_log && field.name() == "log.target" {
+            self.log_target = Some(value.to_string());
+        } else if self.is_log && field.name() == "log.module_path" {
+            self.log_module_path = Some(value.to_string());
+        } else if self.is_log && field.name() == "log.file" {
+            self.log_file = Some(value.to_string());
+        } else {
+            self.push_extra(field.name(), format_args!("{value}"));
+        }
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &(dyn std::error::Error + 'static),
+    ) {
+        self.push_extra(field.name(), format_args!("{value}"));
+    }
+}
+
+fn matches_target_prefix(target: &str, prefix: &str) -> bool {
+    target == prefix
+        || target
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with("::"))
+}
+
+pub fn should_capture_error_log(target: &str) -> bool {
+    if matches_target_prefix(target, "zeron_cli::logging") {
+        return false;
+    }
+    if matches_target_prefix(target, "webrtc::peer_connection")
+        || matches_target_prefix(target, "rtc::peer_connection")
+        || matches_target_prefix(target, "rtc_ice")
+        || matches_target_prefix(target, "rtc_sctp")
+        || matches_target_prefix(target, "rtc_mdns")
+        || matches_target_prefix(target, "rtc_dtls")
+        || matches_target_prefix(target, "rtc_stun")
+        || matches_target_prefix(target, "rtc_turn")
+    {
+        return false;
+    }
+    true
+}
+
+fn capture_error_event(event: &tracing::Event<'_>, sink: impl FnOnce(&ErrorLogRecord<'_>)) {
+    let meta = event.metadata();
+    if *meta.level() != tracing::Level::ERROR {
+        return;
+    }
+    let is_log = meta.target() == "log";
+    if !is_log && !should_capture_error_log(meta.target()) {
+        return;
+    }
+    let mut visitor = ErrorFieldVisitor {
+        is_log,
+        message: String::new(),
+        extra: String::new(),
+        log_target: None,
+        log_module_path: None,
+        log_file: None,
+        log_line: None,
+    };
+    event.record(&mut visitor);
+    let target = visitor
+        .log_target
+        .as_deref()
+        .or(visitor.log_module_path.as_deref())
+        .unwrap_or_else(|| meta.target());
+    if !should_capture_error_log(target) {
+        return;
+    }
+    let combined = match (visitor.message.trim(), visitor.extra.trim()) {
+        ("", "") => return,
+        (msg, "") => msg.to_string(),
+        ("", extra) => extra.to_string(),
+        (msg, extra) => format!("{msg} ({extra})"),
+    };
+    sink(&ErrorLogRecord {
+        target,
+        file: visitor.log_file.as_deref().or_else(|| meta.file()),
+        line: visitor.log_line.or_else(|| meta.line()),
+        message: &combined,
+    });
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCaptureLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let Some(sink) = ERROR_LOG_SINK.get() else {
+            return;
+        };
+        capture_error_event(event, sink);
+    }
+}
+
 pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    // loro's internal block-encode diagnostics log at info and flood
-    // journald on every snapshot export — enough to fill a disk on a
-    // long-running headless host. Quiet them by default (RUST_LOG still
-    // overrides the whole filter).
     let default_filter = if long_running {
         "info,loro_internal=warn,loro=warn"
     } else {
@@ -67,7 +217,8 @@ pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
         .map(|(file, path)| RotatingLog::new(file, path, LOG_LIMIT));
     let registry = tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer());
+        .with(tracing_subscriber::fmt::layer())
+        .with(long_running.then_some(ErrorCaptureLayer));
     match log_file {
         Some(file) => registry
             .with(
@@ -80,15 +231,12 @@ pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
     }
 }
 
-/// Long-running modes: mirror panics (location and backtrace) into the log,
-/// and keep glibc's arenas trimmed.
 pub fn long_running_setup() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         tracing::error!(panic = %info,
             backtrace = %std::backtrace::Backtrace::force_capture(),
             "application panic");
-        // A new version on trial that dies of this: the old one says why.
         zeron_update::transaction::note_trial_panicked(&info.to_string());
         default_hook(info);
     }));
@@ -96,44 +244,17 @@ pub fn long_running_setup() {
     spawn_malloc_trimmer();
 }
 
-/// `{data_dir}/logs/zeron-{mode}.log`, earlier launches kept as `.old` (the
-/// one before), `.old.2`, … up to [`KEEP_PREVIOUS`], within [`HISTORY_LIMIT`].
-/// Headed and headless are separate files so an embedded-engine app and a
-/// daemon on the same machine never interleave writes.
-///
-/// More than one: a Cloud machine starts its engine on every wake, and an update
-/// on wake starts it twice more (the new version's trial, and the old one again
-/// if the trial fails). Keeping only the last launch lost the log that said why a
-/// trial failed by the time anyone looked.
-///
-/// The returned file holds an exclusive `flock` for the process lifetime:
-/// rotate-on-launch is only safe when nothing is still WRITING the current
-/// file. On 2026-08-04 a dev build launched twice next to the running
-/// installed app — the first rename put the daemon's live log at `.old`, the
-/// second unlinked it entirely, and the daemon spent the rest of the incident
-/// logging to an orphaned inode (an entire day of sync diagnostics gone at
-/// the exact moment they were needed). A launch that finds the canonical file
-/// locked logs to `zeron-{mode}.{pid}.log` instead; the next lock-holding
-/// launch sweeps pid-suffixed files older than a week.
 pub fn open_log_file(mode: &str) -> Option<(std::fs::File, std::path::PathBuf)> {
     let dir = paths::data_dir().join("logs");
     open_log_file_in(&dir, mode)
 }
 
-/// How large a log grows before it moves to `.old`: the background engine
-/// and `zeron headless` run for weeks, and rotating only at launch would let
-/// their logs fill the disk.
 const LOG_LIMIT: u64 = 64 * 1024 * 1024;
 
-/// Earlier logs kept: `.old`, then `.old.2` … `.old.{KEEP_PREVIOUS}`.
 const KEEP_PREVIOUS: usize = 10;
 
-/// What the earlier logs may weigh together; the oldest go first. `.old` stays
-/// whatever its size. A Cloud machine's disk is copied back in on every wake, so
-/// this is no more than the one `.old` a log could already reach.
 const HISTORY_LIMIT: u64 = LOG_LIMIT;
 
-/// The earlier log `generation` launches (or rotations) back: 1 is `.old`.
 fn previous_log(path: &std::path::Path, generation: usize) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".old");
@@ -143,10 +264,6 @@ fn previous_log(path: &std::path::Path, generation: usize) -> std::path::PathBuf
     name.into()
 }
 
-/// Move the earlier logs back one place, dropping the oldest, then `path` to
-/// `.old`. Renames and removals only: nothing is read, so a disk restoring itself
-/// lazily (a woken Cloud machine) fetches none of it. `Err` when `path` couldn't
-/// move (Windows, while it's open).
 fn shift_logs(path: &std::path::Path, keep: usize, limit: u64) -> std::io::Result<()> {
     let _ = std::fs::remove_file(previous_log(path, keep));
     for generation in (1..keep).rev() {
@@ -160,7 +277,6 @@ fn shift_logs(path: &std::path::Path, keep: usize, limit: u64) -> std::io::Resul
     } else {
         std::fs::rename(path, previous_log(path, 1))
     };
-    // Within the limit, newest first; `.old` is always kept.
     let mut total = 0u64;
     let mut over = false;
     for generation in 1..=keep {
@@ -181,9 +297,6 @@ fn shift_logs(path: &std::path::Path, keep: usize, limit: u64) -> std::io::Resul
     moved
 }
 
-/// A long-running process's log, kept to a bounded size: past `limit` bytes
-/// the file moves to `.old` (replacing the previous one) and a fresh one
-/// starts, locked as this process's like the first.
 pub struct RotatingLog {
     state: std::sync::Mutex<LogState>,
     path: std::path::PathBuf,
@@ -208,10 +321,7 @@ impl RotatingLog {
     fn rotate(&self, state: &mut LogState) {
         use std::io::Write as _;
         let _ = state.file.flush();
-        // Whatever happens, count afresh: a failed rotation is retried only
-        // after another `limit` of writes, never on every line.
         state.written = 0;
-        // Windows can't rename a file it holds open: keep writing to it then.
         if shift_logs(&self.path, KEEP_PREVIOUS, HISTORY_LIMIT).is_err() {
             return;
         }
@@ -249,7 +359,6 @@ impl std::io::Write for &RotatingLog {
     }
 }
 
-/// Dir-parameterized body of [`open_log_file`] (unit-testable without env).
 fn open_log_file_in(
     dir: &std::path::Path,
     mode: &str,
@@ -259,7 +368,6 @@ fn open_log_file_in(
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        // Probe the CURRENT inode for a live writer before touching it.
         let preexisting = path.exists();
         let existing = std::fs::OpenOptions::new()
             .read(true)
@@ -270,15 +378,11 @@ fn open_log_file_in(
             .ok()?;
         let rc = unsafe { libc::flock(existing.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
-            // A live process owns the canonical log — leave it alone.
             let overflow = dir.join(format!("zeron-{mode}.{}.log", std::process::id()));
             return std::fs::File::create(&overflow)
                 .ok()
                 .map(|file| (file, overflow));
         }
-        // No live writer: rotate, create fresh, and lock it as ours. (The
-        // probe's flock dies with `existing`; a first-ever launch has nothing
-        // to rotate — the probe itself created the empty file.)
         drop(existing);
         if preexisting {
             let _ = shift_logs(&path, KEEP_PREVIOUS, HISTORY_LIMIT);
@@ -308,7 +412,6 @@ mod rotating_log_tests {
         let log = RotatingLog::new(file, path.clone(), 100);
         let mut writer = &log;
         writer.write_all(&[b'a'; 120]).unwrap();
-        // Over the limit: the next write rotates first.
         writer.write_all(b"fresh\n").unwrap();
         writer.flush().unwrap();
         let old = dir.path().join("zeron-engine.log.old");
@@ -349,9 +452,6 @@ mod log_history_tests {
         std::fs::read_to_string(path).ok()
     }
 
-    /// A woken Cloud machine that updates starts three times (the wake, the new
-    /// version's trial, the old version after a failed trial): the trial's log has
-    /// to outlive the start after it, and the wake after that.
     #[test]
     fn several_launches_back_are_kept_newest_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -396,11 +496,9 @@ mod log_history_tests {
         launch(&path, &"b".repeat(40), 10, 100);
         launch(&path, &"c".repeat(40), 10, 100);
         launch(&path, &"d".repeat(40), 10, 100);
-        // .old (c) + .old.2 (b) = 80 fit; a would make 120.
         assert_eq!(read(&previous_log(&path, 1)), Some("c".repeat(40)));
         assert_eq!(read(&previous_log(&path, 2)), Some("b".repeat(40)));
         assert!(!previous_log(&path, 3).exists());
-        // One log bigger than the whole limit is still the one before.
         launch(&path, &"e".repeat(500), 10, 100);
         launch(&path, "f", 10, 100);
         assert_eq!(read(&previous_log(&path, 1)), Some("e".repeat(500)));
@@ -416,11 +514,8 @@ mod log_file_tests {
     fn second_launch_never_rotates_a_live_processes_log() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        // First launch owns the canonical file and keeps writing.
         let first = open_log_file_in(dir, "headed").expect("first log");
         assert!(dir.join("zeron-headed.log").is_file());
-        // Second launch while the first is alive: canonical file untouched,
-        // pid-suffixed overflow file instead (the 2026-08-04 clobber).
         let second = open_log_file_in(dir, "headed").expect("second log");
         let pid_path = dir.join(format!("zeron-headed.{}.log", std::process::id()));
         assert!(pid_path.is_file(), "expected pid-suffixed overflow log");
@@ -429,7 +524,6 @@ mod log_file_tests {
             "live canonical log must not be rotated away"
         );
         drop(second);
-        // After the owner exits, a fresh launch rotates normally.
         drop(first);
         let third = open_log_file_in(dir, "headed").expect("third log");
         assert!(
@@ -455,8 +549,129 @@ mod log_file_tests {
     }
 }
 
-/// Delete `zeron-{mode}.{pid}.log` overflow files older than a week — they
-/// only exist when a second instance raced a live one for the canonical log.
+#[cfg(test)]
+mod error_capture_filter_tests {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::{capture_error_event, should_capture_error_log};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Captured {
+        target: String,
+        file: Option<String>,
+        line: Option<u32>,
+        message: String,
+    }
+
+    struct RecordingLayer(Arc<Mutex<Vec<Captured>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecordingLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            capture_error_event(event, |record| {
+                self.0.lock().unwrap().push(Captured {
+                    target: record.target.to_string(),
+                    file: record.file.map(str::to_string),
+                    line: record.line,
+                    message: record.message.to_string(),
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn suppresses_transient_webrtc_and_rtc_transport_targets() {
+        for target in [
+            "webrtc::peer_connection::driver",
+            "webrtc::peer_connection::transports::stun_gatherer",
+            "webrtc::peer_connection::transports::turn_relayer",
+            "webrtc::peer_connection::transports::tcp_transport",
+            "rtc::peer_connection::handler::demuxer",
+            "rtc_ice::agent::agent_selector",
+            "rtc_sctp::association::stream",
+            "rtc_mdns::proto",
+            "rtc_dtls::handshake",
+            "rtc_stun::client",
+            "rtc_turn::client",
+            "zeron_cli::logging",
+        ] {
+            assert!(
+                !should_capture_error_log(target),
+                "expected {target} to be filtered from engine_error telemetry"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_real_zeron_engine_and_preview_error_targets() {
+        for target in [
+            "zeron_engine::doc_host",
+            "zeron_sync::chat_client",
+            "zeron_preview::peer",
+            "zeron_preview::service",
+            "zeron_engine::workspace_search",
+            "webrtc::runtime::tokio",
+            "webrtc_other::module",
+        ] {
+            assert!(
+                should_capture_error_log(target),
+                "expected {target} to remain captured in engine_error telemetry"
+            );
+        }
+    }
+
+    #[test]
+    fn captures_real_errors_and_filters_bridged_log_webrtc_events() {
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(RecordingLayer(recorded.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::event!(
+                target: "log",
+                tracing::Level::ERROR,
+                { "log.target" } = "webrtc::peer_connection::driver",
+                { "log.module_path" } = "webrtc::peer_connection::driver",
+                { "log.file" } = "driver.rs",
+                { "log.line" } = 1476u64,
+                "Failed to send UDP: No route to host"
+            );
+            tracing::event!(
+                target: "log",
+                tracing::Level::ERROR,
+                { "log.target" } = "webrtc::peer_connection::transports::stun_gatherer",
+                { "log.file" } = "stun_gatherer.rs",
+                { "log.line" } = 112u64,
+                "STUN transaction failed: TransactionTimeOut"
+            );
+            tracing::event!(
+                target: "log",
+                tracing::Level::ERROR,
+                { "log.target" } = "some_real_crate::storage",
+                { "log.file" } = "storage.rs",
+                { "log.line" } = 42u64,
+                "disk quota exceeded"
+            );
+            tracing::error!(target: "zeron_engine::doc_host", "real engine error");
+        });
+        let captured = recorded.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0],
+            Captured {
+                target: "some_real_crate::storage".into(),
+                file: Some("storage.rs".into()),
+                line: Some(42),
+                message: "disk quota exceeded".into(),
+            }
+        );
+        assert_eq!(captured[1].target, "zeron_engine::doc_host");
+        assert_eq!(captured[1].message, "real engine error");
+    }
+}
+
 #[cfg(unix)]
 fn sweep_stale_pid_logs(dir: &std::path::Path, mode: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {

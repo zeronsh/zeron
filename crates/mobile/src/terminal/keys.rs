@@ -1,8 +1,3 @@
-//! Keys → PTY bytes, as the desktop terminal encodes them
-//! (`crates/ui/src/terminal/view.rs` `keystroke_bytes` / `paste_bytes`):
-//! arrows follow DECCKM, Ctrl folds letters to C0 controls, Alt prefixes ESC.
-
-/// A named key (the keyboard's, the key bar's, or a hardware keyboard's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum TerminalKey {
     Enter,
@@ -19,7 +14,6 @@ pub enum TerminalKey {
     PageDown,
     Delete,
     Insert,
-    /// F1–F12.
     Function {
         number: u8,
     },
@@ -41,7 +35,6 @@ pub fn key_bytes(key: TerminalKey, mods: KeyModifiers, app_cursor: bool) -> Vec<
             csi.to_vec()
         }
     };
-    // xterm modifier parameter: 1 + shift + 2·alt + 4·ctrl.
     let param = 1 + mods.shift as u8 + 4 * mods.ctrl as u8;
     let modified = |final_byte: u8| format!("\x1b[1;{param}{}", final_byte as char).into_bytes();
     let body = match key {
@@ -95,9 +88,6 @@ pub fn key_bytes(key: TerminalKey, mods: KeyModifiers, app_cursor: bool) -> Vec<
     out
 }
 
-/// Typed text. With Ctrl held (the key bar's sticky Ctrl), a letter or one
-/// of `@[\]^_?/ ` folds to its control code; Alt prefixes ESC. Return is
-/// `\r` — `\n` is Ctrl-J to full-screen programs.
 pub fn text_bytes(text: &str, mods: KeyModifiers) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() + 1);
     for ch in text.chars() {
@@ -112,7 +102,6 @@ pub fn text_bytes(text: &str, mods: KeyModifiers) -> Vec<u8> {
         }
         match ch {
             '\n' => out.push(b'\r'),
-            // Smart punctuation the iOS keyboard may still slip in.
             '“' | '”' => out.push(b'"'),
             '‘' | '’' => out.push(b'\''),
             _ => {
@@ -138,8 +127,6 @@ fn control_code(ch: char) -> Option<u8> {
     }
 }
 
-/// A paste: newlines as Return, wrapped for programs that asked for
-/// bracketed paste (minus the one sequence that could end the bracket early).
 pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     let normalized = text.replace("\r\n", "\n").replace('\n', "\r");
     if bracketed {
@@ -148,7 +135,6 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
-        // Without the bracket, control bytes would run as keystrokes.
         normalized
             .chars()
             .filter(|c| !c.is_control() || matches!(c, '\r' | '\t'))
@@ -157,15 +143,11 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
-/// Pointer buttons as xterm numbers them.
 pub const MOUSE_LEFT: u8 = 0;
 pub const MOUSE_WHEEL_UP: u8 = 64;
 pub const MOUSE_WHEEL_DOWN: u8 = 65;
 const MOUSE_NONE: u8 = 3;
 
-/// A pointer event for a program that asked for them (the desktop's
-/// `mouse_report`): SGR (1006) when it asked for that, else the legacy
-/// encoding, which can't address cells past 222.
 pub fn mouse_report(
     button: u8,
     col: usize,
@@ -192,13 +174,10 @@ pub fn mouse_report(
     ])
 }
 
-/// Focus in/out for programs that asked (1004).
 pub fn focus_report(focused: bool) -> &'static [u8] {
     if focused { b"\x1b[I" } else { b"\x1b[O" }
 }
 
-/// Wheel rows as arrow keys for a full-screen program without pointer
-/// reporting (alternate scroll, 1007). Positive rows scroll up.
 pub fn wheel_arrows(rows: i32, app_cursor: bool) -> Vec<u8> {
     let arrow: &[u8] = match (rows > 0, app_cursor) {
         (true, true) => b"\x1bOA",

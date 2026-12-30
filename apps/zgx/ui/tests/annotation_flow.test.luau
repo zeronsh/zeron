@@ -1,11 +1,3 @@
--- The browser's annotator, as the shipping app's flow has it (and what
--- this one adds): a session ends at its 24th pick, on another page, and on
--- another tab showing; Escape before any pick leaves the keyboard on the
--- page; a session's picks' chips wear the annotate glyph, and under the
--- pointer a card says what the element is. On the panel in
--- ui/panel_fixture.luau (its page stood in for), and the chip strip in
--- ui/cargo_fixture.luau.
-
 local function eventually(app: any, ok: () -> boolean, ms: number?): boolean
 	for _ = 1, math.ceil((ms or 5000) / 50) do
 		if ok() then
@@ -20,7 +12,6 @@ local function calls(app: any): string
 	return app:state("test_web_calls") or ""
 end
 
--- The panel with a page, annotation mode on; its nonce.
 local function annotating(): (any, number)
 	local app = mount("panel_fixture.luau")
 	app:resize(900, 640)
@@ -68,7 +59,6 @@ test("annotation flow: a session ends at its 24th pick, the page's picker stoppe
 	expect(#(app:state("chat.composer.cargo") or {})).to_be(24)
 	expect(on(app)).to_be(false)
 	expect(calls(app)).to_contain("run:stop")
-	-- (A 25th the page might still post is no chip.)
 	pick(app, nonce, 25)
 	expect(#(app:state("chat.composer.cargo") or {})).to_be(24)
 end)
@@ -88,7 +78,6 @@ test("annotation flow: another tab showing stops annotating", function()
 	app:command("panel.new_browser_tab")
 	app:frames(5)
 	expect(calls(app)).to_contain("run:stop")
-	-- Back on it: off.
 	app:click('#panel-strip >> role:tab "Page at example.com"')
 	app:frames(5)
 	expect(on(app)).to_be(false)
@@ -109,14 +98,11 @@ test("annotation flow: picks are numbered in order, chip and mark, and close up 
 	for n = 1, 3 do
 		pick(app, nonce, 10 + n)
 	end
-	-- Numbered as made: each mark as its chip.
 	for n = 1, 3 do
 		expect(calls(app)).to_contain(`run:label({10 + n}, {n})`)
 	end
 	local cargo = app:state("chat.composer.cargo") or {}
 	expect(cargo[2].index).to_be(2)
-	-- The middle one taken off: 1, 2, no gap; the page drops mark 2 and
-	-- makes 3 the new 2.
 	app:set_state("test_remove_cargo", cargo[2].id)
 	app:command("test.remove_cargo")
 	app:frames(3)
@@ -145,13 +131,10 @@ test("annotation flow: a chip is the transcript's anatomy: its number and page, 
 		},
 	})
 	app:frames(10)
-	-- Line one: the number its mark wears, then the page (no scheme, no
-	-- www.); line two: what the element says.
 	expect(app:has('"1"')).to_be(true)
 	expect(app:has('"example.com/dashboard/revenue"')).to_be(true)
 	expect(app:has('"Export report"')).to_be(true)
 	expect(app:has('"https://www.example.com/dashboard/revenue"')).to_be(false)
-	-- A note typed for it stands in for its words.
 	local was = (app:state("test_cargo") :: any)[1]
 	local one = table.clone(was)
 	one.note = "make this the primary action"

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../../src/index";
 import { runCanary } from "../../src/canary";
 import { accountStub, devicesStub } from "../../src/names";
-import { VAULT_PROVIDERS } from "../../src/api";
+import { LEGACY_VAULT_PROVIDERS, VAULT_PROVIDERS } from "../../src/api";
 import { CODEX_TOKEN_URL } from "../../src/providers/codex";
 import { GITHUB_DEVICE_CODE_URL, GITHUB_TOKEN_URL, GITHUB_USER_URL } from "../../src/providers/github";
 import { fakeJwt } from "../support";
@@ -12,7 +12,6 @@ import { DAY, codexMaterial, codexTokens, json, mockUpstream, sec, setup, signed
 
 afterEach(() => vi.restoreAllMocks());
 
-/** Every table of an object, flattened to one string. */
 const dumpStorage = (stub: DurableObjectStub) =>
   runInDurableObject(stub, (_instance, state) => {
     const tables = state.storage.sql
@@ -59,7 +58,7 @@ describe("status", () => {
     value(await vault().putCredential(caller, "claude", { material: { claudeAiOauth: claude }, authorizedDevices: devices }));
     const start = value(await vault().githubDeviceStart(caller, devices));
     expect(value(await vault().githubDevicePoll(caller, start.flowId)).state).toBe("connected");
-    for (const provider of VAULT_PROVIDERS) {
+    for (const provider of LEGACY_VAULT_PROVIDERS) {
       const repo = provider === "github" ? "octocat/app" : undefined;
       value(await vault().grant(caller, await signedGrant(device, userId, provider, undefined, repo)));
     }
@@ -137,7 +136,7 @@ describe("worker surface", () => {
 });
 
 describe("canary", () => {
-  it("force-refreshes codex, reports missing claude/github, checks the GitHub App, records and logs results", async () => {
+  it("force-refreshes codex, reports missing logins, checks the GitHub App, records and logs results", async () => {
     const { userId, caller, device } = await setup();
     value(
       await vault().putCredential(caller, "codex", {
@@ -158,6 +157,10 @@ describe("canary", () => {
       { provider: "codex", ok: true, status: "refreshed" },
       { provider: "claude", ok: false, status: "missing" },
       { provider: "github", ok: false, status: "missing" },
+      { provider: "grok", ok: false, status: "missing" },
+      { provider: "xai-oauth", ok: false, status: "missing" },
+      { provider: "nous", ok: false, status: "missing" },
+      { provider: "antigravity", ok: false, status: "missing" },
       { provider: "github", ok: true, status: "app_valid" }
     ]);
     expect(upstream.count(CODEX_TOKEN_URL)).toBe(1);
@@ -168,13 +171,16 @@ describe("canary", () => {
       { event: "vault.canary", provider: "codex", ok: true, status: "refreshed" },
       { event: "vault.canary", provider: "claude", ok: false, status: "missing" },
       { event: "vault.canary", provider: "github", ok: false, status: "missing" },
+      { event: "vault.canary", provider: "grok", ok: false, status: "missing" },
+      { event: "vault.canary", provider: "xai-oauth", ok: false, status: "missing" },
+      { event: "vault.canary", provider: "nous", ok: false, status: "missing" },
+      { event: "vault.canary", provider: "antigravity", ok: false, status: "missing" },
       { event: "vault.canary", provider: "github", ok: true, status: "app_valid" }
     ]);
     expect(value(await accountStub(env, userId, "codex").canaryLog(userId, "codex"))[0]).toMatchObject({
       ok: true,
       status: "refreshed"
     });
-    // The canary's refresh is a real generation bump.
     expect(value(await vault().grant(caller, await signedGrant(device, userId, "codex")))).toMatchObject({
       accessToken: fresh,
       generation: 2
@@ -182,7 +188,6 @@ describe("canary", () => {
   });
 
   it("the cron handler is a no-op without CANARY_USER_ID", async () => {
-    // It still checks the GitHub App: answer that here, not from the network.
     mockUpstream({ "https://api.github.com/app": () => json({ slug: "zeron-test" }) });
     const logs: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: unknown) => void logs.push(String(line)));

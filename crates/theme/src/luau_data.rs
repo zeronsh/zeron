@@ -1,14 +1,7 @@
-//! A template's `theme.luau` read as data: `return` and a Luau table
-//! literal of strings, numbers, booleans and tables, as a palette is written.
-//! Anything else (code: a call, a variable, an operator) isn't data, and
-//! reads as nothing. Nothing here runs Luau.
-
 use serde_json::{Map, Value as Json};
 
-/// The most of a file read: a theme is a few kilobytes.
 pub const MAX_BYTES: usize = 256 * 1024;
 
-/// `text` as data, or None for anything that isn't (code, or too long).
 pub fn parse(text: &str) -> Option<Json> {
     if text.len() > MAX_BYTES {
         return None;
@@ -33,7 +26,6 @@ impl Parser<'_> {
         self.s.get(self.at).copied()
     }
 
-    /// Past white space and `--` comments (a line's, or a `--[[ ]]` block).
     fn space(&mut self) {
         loop {
             while self.peek().is_some_and(|c| c.is_ascii_whitespace()) {
@@ -126,8 +118,6 @@ impl Parser<'_> {
         }
     }
 
-    /// `{ name = v, ["key"] = v, v, … }`: an object when it has a key, else
-    /// a list.
     fn table(&mut self) -> Option<Json> {
         self.at += 1;
         let mut map = Map::new();

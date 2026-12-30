@@ -1,8 +1,3 @@
--- LaTeX math in a reply with the real layout (src/math.rs, zatex), for a
--- look in a window: `zeron-zgx fixture=math_live_fixture.luau --inspect`.
--- Commands switch the theme and the math size. (Tests use math_fixture,
--- which stands a box in for each layout: a test host has no `math.layout`.)
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

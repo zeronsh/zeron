@@ -1,30 +1,3 @@
-//! Agent CLI releases this zeron is known not to work with.
-//!
-//! A CLI release can break the protocol zeron speaks to it (a renamed
-//! stream-json frame, a dropped flag). The policy lists those releases per
-//! CLI, so an update never installs one, and an installed one says so with
-//! the release to go back to. Sources, first match wins:
-//!
-//! 1. `{edge}/releases/harness-compatibility.json` — published on its own,
-//!    so a release that broke this morning is held back today, without a
-//!    zeron release. Fetched at most hourly; the last good copy is kept in
-//!    `{data_dir}/harness-compatibility.json` for offline starts.
-//! 2. The list built into this zeron (`compatibility.json`).
-//!
-//! ```json
-//! { "policies": [ {
-//!     "harness": "claude-code",
-//!     "zeron": "<0.3.0",
-//!     "recommended": "2.1.309",
-//!     "ranges": [ { "range": ">=2.1.310, <2.1.312", "status": "broken",
-//!                   "reason": "stream-json results lost their session id" } ]
-//! } ] }
-//! ```
-//!
-//! `zeron` (optional) scopes a policy to the zeron versions it was written
-//! for, so a zeron that adapted is not held back by it. A range is a semver
-//! requirement; `||` separates alternatives.
-
 use serde::{Deserialize, Serialize};
 use zeron_proto::{HarnessCompatibility, HarnessCompatibilityStatus, HarnessId};
 
@@ -60,8 +33,6 @@ impl Feed {
         Self::parse(BUILT_IN).unwrap_or_default()
     }
 
-    /// A feed whose every requirement parses; anything else is rejected
-    /// whole (a half-understood policy must not let a broken release in).
     pub(super) fn parse(json: &str) -> Result<Self, String> {
         let feed: Feed = serde_json::from_str(json).map_err(|error| error.to_string())?;
         for policy in &feed.policies {
@@ -75,8 +46,6 @@ impl Feed {
         Ok(feed)
     }
 
-    /// What the policy says about `harness` at `version`, for this zeron.
-    /// `None`: nothing (supported, or not listed).
     pub(super) fn verdict(
         &self,
         harness: HarnessId,
@@ -127,7 +96,6 @@ impl Feed {
     }
 }
 
-/// `a, b || c` → alternatives of comma-joined comparators.
 fn requirement(text: &str) -> Result<Vec<semver::VersionReq>, String> {
     text.split("||")
         .map(|alternative| {
@@ -141,9 +109,6 @@ fn matches(text: &str, version: &semver::Version) -> bool {
     requirement(text).is_ok_and(|alternatives| alternatives.iter().any(|req| req.matches(version)))
 }
 
-/// A CLI's version as semver: `v` prefixes, missing components and vendor
-/// suffixes (`2.1.309 (Claude Code)`, `1.4.0-3f2a1c`) are tolerated; only
-/// the numbers count.
 fn lenient(version: &str) -> Option<semver::Version> {
     let numbers: Vec<u64> = version
         .trim()
@@ -200,7 +165,6 @@ mod tests {
             feed.verdict_for(HarnessId::ClaudeCode, "v3.0.1", "0.2.120")
                 .is_some()
         );
-        // Outside the ranges, supported, or unlisted: nothing to say.
         assert!(
             feed.verdict_for(HarnessId::ClaudeCode, "2.1.309", "0.2.120")
                 .is_none()
@@ -217,7 +181,6 @@ mod tests {
             feed.verdict_for(HarnessId::Grok, "1.0.0", "0.2.120")
                 .is_none()
         );
-        // A zeron that adapted is not held back.
         assert!(
             feed.verdict_for(HarnessId::ClaudeCode, "2.1.311", "0.3.0")
                 .is_none()

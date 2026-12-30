@@ -1,10 +1,3 @@
--- The composer takes the keys as a chat is arrived at: back from Settings
--- (any page, with Escape), a sidebar or Activity row, Back and Forward, ⌘N,
--- the palette opening a chat, a split's pane taking the focus. Not over a
--- field given the keys after (a rename). And the `/` list, hidden while
--- Settings stood over the page, shows again. On the shell in
--- ui/shell_fixture.luau.
-
 local BOX = 'role:textbox "Message"'
 local SIDE = "#shell-sidebar"
 
@@ -39,7 +32,6 @@ local function shown(app: any): boolean
 	return false
 end
 
--- (The keys given back to the window first: Escape in the composer.)
 local function away(app: any)
 	app:click(`#chat-composer >> {BOX}`)
 	app:key("Escape")
@@ -184,4 +176,30 @@ test("a rename's field opened on another chat keeps the keys", function()
 	expect(has_keys(app)).to_be(false)
 	app:frames(60)
 	expect(has_keys(app)).to_be(false)
+end)
+
+test("a key typed straight after ⌘N goes to the new chat, never the one left", function()
+	for _, had_keys in { true, false } do
+		local app = shell()
+		app:type(BOX, "Left as it was")
+		settle(app)
+		if not had_keys then
+			away(app)
+		end
+		app:command("shell.new_chat")
+		expect(`{had_keys}: {has_keys(app)}`).to_be(`{had_keys}: true`)
+		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: `)
+		expect(app:state("shell_route_path")).never.to_contain("/session/")
+		app:type(BOX, "xy")
+		settle(app)
+		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: xy`)
+		app:click(`{SIDE} >> role:button "Fix the build"`)
+		settle(app)
+		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: Left as it was`)
+		app:command("shell.new_chat")
+		settle(app)
+		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: xy`)
+		app:fill(BOX, "")
+		settle(app)
+	end
 end)

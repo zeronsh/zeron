@@ -81,7 +81,6 @@ describe("stripe", () => {
       }
     });
     expect(upgrade).toMatchObject({ plan: "max", start: 15_000 });
-    // A plan change's mid-period invoice, or a proration line, grants nothing.
     const change = (billing_reason: string, line: Record<string, unknown> = {}) =>
       parseEvent(env, {
         ...base,
@@ -98,7 +97,6 @@ describe("stripe", () => {
     expect(change("manual")).toBeUndefined();
     expect(change("subscription_cycle", { proration: true })).toBeUndefined();
     expect(change("subscription_cycle", { parent: { subscription_item_details: { proration: true } } })).toBeUndefined();
-    // No account in the metadata: not ours to apply.
     expect(parseEvent(env, { ...base, data: { object: { id: "in_3", lines: { data: [] } } } })).toBeUndefined();
   });
 

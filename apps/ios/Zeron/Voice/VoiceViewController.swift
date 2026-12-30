@@ -1,7 +1,5 @@
 import UIKit
 
-/// Voice settings, in the Settings list style: which registered device runs
-/// Codex for a call and which voice it speaks with. Calls start from the bar.
 final class VoiceViewController: UIViewController, UICollectionViewDelegate {
     private let app: AppModel
     private var collectionView: UICollectionView!
@@ -133,13 +131,11 @@ final class VoiceViewController: UIViewController, UICollectionViewDelegate {
         }
     }
 
-    /// Phones can't host Codex; only machines that can are listed.
     private var devices: [DeviceView] { (app.client?.devices() ?? []).filter(\.isExecutionHost) }
 
     private func reload() {
         let voice = app.voice
         let devices = self.devices
-        // Level frames during a call must not rebuild the list.
         let signature = "\(voice.live)|\(voice.selectedHost ?? "")|\(voice.selectedStyle ?? "")|\(voice.styles)|"
             + devices.map { "\($0.id):\($0.online):\($0.capabilities)" }.joined()
         guard signature != self.signature else { return }
@@ -197,7 +193,6 @@ final class VoiceViewController: UIViewController, UICollectionViewDelegate {
         UISelectionFeedbackGenerator().selectionChanged()
     }
 
-    /// Every voice the host offers, the current one checked.
     private func styleMenu() -> UIMenu {
         let voice = app.voice
         let styles: [String?] = [nil] + voice.styles.map(Optional.some)
@@ -210,7 +205,6 @@ final class VoiceViewController: UIViewController, UICollectionViewDelegate {
     }
 }
 
-/// The settings hero: the desktop orb at rest over a one-line explanation.
 private final class VoiceHeroCell: UICollectionViewCell {
     private let orb = OrbView(preset: .large, orb: .idle)
     private let title = UILabel()

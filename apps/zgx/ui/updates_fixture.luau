@@ -1,4 +1,3 @@
--- The update button and its list, alone: the rows as src/updates.rs gives them.
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()

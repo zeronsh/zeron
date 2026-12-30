@@ -1,38 +1,7 @@
--- The browser's settings and what it keeps, this Mac's, across launches:
--- what Settings → Browser sets (screens/settings/browser) and the panel's
--- browser tab reads (screens/panel/browser).
---
---   data.engine:get()            the search engine's id ("google", …)
---   data.engine_url()            its address, `%s` for the words (followed)
---   data.ENGINES                 { id, name, url }, in the order offered
---   data.default_zoom:get()      a new site's zoom (1 = 100%)
---   data.zoom_of(host)           a site's zoom (followed), else the default
---   data.set_zoom(host, z)       a site's zoom kept (the default forgets it)
---   data.step_zoom(z, by)        the next level up (1) or down (-1) from z
---   data.ZOOMS                   the levels zoom steps through
---   data.reset_zooms()           every site back to the default
---   data.inspectable:get()       pages opened may be inspected (Web Inspector)
---   data.keep_history:get()      pages visited are kept (History)
---   data.visit(profile, url, title?)  a visit, kept (the newest first, one per address)
---   data.retitle(profile, url, title) its title, once the page says it
---   data.set_icon(profile, url, path)  its icon, once the tab has fetched it
---   data.icon_of(profile, host)  an icon a visit to that site has, if any
---   data.site_zoom_list()        the sites off the default zoom: { host, zoom }, by host
---   data.site_name(host)         the name a site's initial is taken from ("apple")
---   data.history(profile)        that profile's visits, newest first (followed)
---   data.forget(profile, url)    one visit let go
---   data.clear_history(profile, since?)  visits since `since` (os.time), else all
---   data.suggest(profile, text, n)  up to n visits matching typed text, the best first
---
--- History is kept by the pages' cookie profile (one per account: the tab's
--- `profile_name`), so one account's visits never show for another.
+-- The browser's settings and what it keeps, this Mac's, across launches: what Settings → Browser sets (screens/settings/browser) and the panel's browser tab reads
 
 local M = {}
 
--- Who's signed in (ui/account/auth), for the pages' cookie profile: one
--- per account, as the shipping app keeps a profile per workspace identity
--- (crates/ui browser/profile.rs), so sign-ins never bleed between accounts;
--- signed out, the device's own.
 local auth: any = nil
 do
 	local ok, found = pcall(function(): any
@@ -43,9 +12,6 @@ do
 	end
 end
 
--- The profile now (followed): nil while the launch is still reading the
--- Keychain, as a page made then would take the device's profile for the
--- whole run and the account's sign-ins would seem lost.
 function M.profile(): string?
 	local ok, account = pcall(function(): any
 		return if auth and auth.account then auth.account:get() else nil
@@ -62,8 +28,6 @@ function M.profile(): string?
 	return "zeron-local"
 end
 
--- `icon`: the page's icon, a file the host fetched (src/favicons.rs), once
--- the tab has found it.
 export type Visit = { url: string, title: string?, at: number, count: number?, icon: string? }
 
 M.ENGINES = {
@@ -79,20 +43,14 @@ M.engine = ui.persist("browser_search_engine", "google")
 M.default_zoom = ui.persist("browser_default_zoom", 1)
 M.inspectable = ui.persist("browser_inspectable", true)
 M.keep_history = ui.persist("browser_keep_history", true)
--- Each site's zoom, by host (only those off the default).
 local zooms = ui.persist("browser_site_zoom", {} :: { [string]: number })
 M.site_zooms = zooms
--- Visits, by profile, newest first.
 local visits = ui.persist("browser_history", {} :: { [string]: { Visit } })
 
--- Most visits kept a profile (the oldest go first).
 M.MOST_VISITS = 500
 
--- A search of your own: its address, `%s` where the words go.
 M.custom_engine = ui.persist("browser_custom_search", "")
 
--- Whether a search address can be used: http(s), a host, and `%s` past the
--- host (in its path or query, never naming the site itself).
 function M.valid_template(t: string): boolean
 	local scheme, rest = string.match(t, "^(https?)://(.+)$")
 	if not scheme or not rest then
@@ -119,7 +77,6 @@ function M.engine_url(): string
 	return M.ENGINES[1].url
 end
 
--- (Read in the locale shown: "Custom" is a word of its own.)
 function M.engine_options(): { { value: string, label: string } }
 	local out = {}
 	for _, e in M.ENGINES do
@@ -129,7 +86,6 @@ function M.engine_options(): { { value: string, label: string } }
 	return out
 end
 
--- The levels a browser's ⌘+ and ⌘− step through.
 M.ZOOMS = { 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3 }
 
 function M.step_zoom(z: number, by: number): number
@@ -149,7 +105,6 @@ function M.step_zoom(z: number, by: number): number
 	return M.ZOOMS[1]
 end
 
--- A zoom as a percentage: "125%".
 function M.percent(z: number): string
 	return `{math.floor(z * 100 + 0.5)}%`
 end
@@ -197,7 +152,6 @@ local function keep(profile: string, list: { Visit }?)
 	visits:set_key(profile, if list and #list > 0 then list else nil)
 end
 
--- Not worth keeping: no page, or not a web page.
 local function keepable(url: string?): boolean
 	return type(url) == "string" and (string.sub(url, 1, 7) == "http://" or string.sub(url, 1, 8) == "https://")
 end
@@ -209,7 +163,6 @@ function M.visit(profile: string, url: string, title: string?)
 	local now = os.time()
 	local list = kept(profile)
 	local head = list[1]
-	-- (The same page again, a reload or its own redirect: one visit.)
 	if head and head.url == url then
 		local same = table.clone(head)
 		same.at = now
@@ -284,15 +237,12 @@ function M.icon_of(profile: string, host: string): string?
 	return nil
 end
 
--- A site's name for its initial: the label before its suffix
--- ("developer.apple.com" → "apple", "localhost" → "localhost").
 function M.site_name(host: string): string
 	local labels = {}
 	for part in string.gmatch(string.lower(host), "[^.]+") do
 		table.insert(labels, part)
 	end
 	if #labels >= 2 and not string.match(host, "^%d+%.%d+%.%d+%.%d+$") then
-		-- (A two-letter country code after a short second level: "co.uk".)
 		local n = #labels
 		if #labels[n] == 2 and #labels[n - 1] <= 3 and n >= 3 then
 			return labels[n - 2]
@@ -341,7 +291,6 @@ function M.clear_history(profile: string, since: number?)
 	keep(profile, next)
 end
 
--- What an address is shown as in a list: no scheme, no lone trailing slash.
 function M.short(url: string): string
 	local s = string.gsub(url, "^https?://", "")
 	s = string.gsub(s, "^www%.", "")
@@ -351,9 +300,6 @@ function M.short(url: string): string
 	return s
 end
 
--- Visits matching typed text: those whose address (past its scheme and
--- www.) starts with it first, then any whose address or title holds every
--- word; the more visited and the newer first within each.
 function M.suggest(profile: string, text: string, n: number): { Visit }
 	local q = string.lower(string.match(text, "^%s*(.-)%s*$") or "")
 	if q == "" then

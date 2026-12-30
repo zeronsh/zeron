@@ -1,4 +1,3 @@
--- Mixed CJK and Latin text: the CJK glyphs draw as blank space.
 return ui.column {
 	gap = 12,
 	p = 24,

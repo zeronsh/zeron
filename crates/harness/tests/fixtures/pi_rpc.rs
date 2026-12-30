@@ -1,4 +1,3 @@
-//! Stateful cross-platform Pi RPC peer; never built into the application.
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
@@ -68,7 +67,6 @@ fn main() {
     let abort = Arc::new(AtomicBool::new(false));
     let steering_all = Arc::new(AtomicBool::new(false));
     let compacting = Arc::new(AtomicBool::new(false));
-    // Input Pi left queued while idle: reported, never started.
     let stranded = Arc::new(AtomicBool::new(false));
     let mut dialog = None;
     let mut model = "mock".to_string();
@@ -97,7 +95,6 @@ fn main() {
             }
             "set_steering_mode" => {
                 steering_all.store(v["mode"] == "all", Ordering::SeqCst);
-                // Recorded so tests can prove when Zeron leaves the mode alone.
                 std::fs::write("steering-mode", v["mode"].as_str().unwrap_or("")).unwrap();
                 response(&v, json!({}));
             }
@@ -216,8 +213,6 @@ fn main() {
                             );
                         }
                         if text == "noise" {
-                            // A dependency's stray console output, then a JS
-                            // string sliced mid surrogate pair.
                             let mut out = std::io::stdout().lock();
                             writeln!(out, "loading plugin...").unwrap();
                             writeln!(
@@ -263,8 +258,6 @@ fn main() {
                         }
                         active.store(false, Ordering::SeqCst);
                         if text == "compact-tail" {
-                            // Threshold compaction still running at the settle
-                            // barrier; it ends with no settle after it.
                             compacting.store(true, Ordering::SeqCst);
                             emit(json!({"type":"agent_settled"}));
                             emit(json!({"type":"compaction_start","reason":"threshold"}));

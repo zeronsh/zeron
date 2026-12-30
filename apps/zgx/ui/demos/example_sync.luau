@@ -1,18 +1,3 @@
--- Setup, this device's second step: syncing. Signed out, it says what an
--- account gives, in the real step's three lines (onboarding.rs
--- render_sync), and that nothing leaves this Mac until you log in; the way
--- on is Log in, which opens the browser, and the step can be skipped.
--- While the browser has it, the line under the list says so and offers a
--- way out; if it didn't finish, the same line says that and Log in becomes
--- Try again. Signed in (now, or at the start), the list becomes your
--- devices, each with whether it's there now (Settings → Devices' facts:
--- its name, its system, online or when it was last seen), so syncing is
--- shown by what it reaches.
---
--- The list keeps one size whatever it holds, and the line under it one
--- line, so nothing moves from one state to the next. Signed in, the steps
--- count four (GitHub joins them); signed out, three.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 local control = require("@ds/control")
@@ -25,23 +10,18 @@ local function signed_in(): boolean
 	return s == "in" or s == "first"
 end
 
--- What an account gives, the real step's words.
 local GIVES = {
 	{ "On every device", "Pick up a chat on your phone or another computer, right where you left it." },
 	{ "Run agents anywhere", "Start work on any of your machines from whichever one you're at." },
 	{ "Zeron Cloud", "Hand chats to cloud machines that keep going while your computer sleeps." },
 }
 
--- Your devices (fictional): this Mac, a Linux box, a phone.
 local DEVICES: { { name: string, system: string, here: boolean?, online: boolean?, seen: string? } } = {
 	{ name = setup.DEVICE, system = "macOS", here = true, online = true },
 	{ name = "build-box-02", system = "Linux", online = true },
 	{ name = "Mara's iPhone", system = "iOS", seen = "2 hours ago" },
 }
 
--- The list's one height: three rows of a name and a line (the settings
--- row's 12 above and below, its two lines and the hair between) and the
--- hairlines and edge round them.
 local ROW = 12 + 18 + 2 + 16 + 12
 local LIST = 3 * ROW + 2 + 2
 
@@ -69,8 +49,6 @@ local function devices(only_this: boolean): Node
 	return ds.Settings.Group(rows)
 end
 
--- The line under the list: one line, its words by the state, a glyph or
--- a ring before them where there's news.
 local function line(): Node
 	local function text(): string
 		local s = shown:get()
@@ -87,7 +65,6 @@ local function line(): Node
 	end
 	return ui.row {
 		w_full = true,
-		-- (As tall as the Cancel it can hold, in every state.)
 		h = control.H.sm,
 		shrink = 0,
 		px = ui.raw(17, "a row's 16 inset, past the card's 1 edge: the line starts on the rows' text"),
@@ -180,7 +157,6 @@ return {
 			state = shown,
 			w = 680,
 			h = 500,
-			-- The dots count four once signed in: built again when that changes.
 			ui.presence(function(): string
 				return if signed_in() then "in" else "out"
 			end, step, { w_full = true, h_full = true }),

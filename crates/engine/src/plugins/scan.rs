@@ -1,12 +1,9 @@
-//! One plugin folder → what it is (manifest, files, hash, signature) and the
-//! list item the app sees. No network: authors come in resolved.
-
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use super::capability;
-use super::files::hash_files;
+use super::files::hash_files_checked;
 use super::manifest::{MANIFEST_FILE, Manifest, McpSpec, ToolSpec, UiSpec, check_id};
 use super::signing::{FileHashes, SigCheck, check, content_hash};
 use super::status::{Author, Decision, Facts, State, Status, Verdict, decide};
@@ -15,23 +12,26 @@ pub const UNSIGNED: &str = "It isn't signed";
 pub const FILES_DIFFER: &str = "Its files don't match its signature";
 pub const BAD_SIGNATURE: &str = "Its signature doesn't check out";
 
-/// A plugin folder, read and hashed.
 #[derive(Debug, Clone)]
 pub struct Inspected {
     pub dir: PathBuf,
-    /// The folder's name (the id for a folder under `<data>/plugins/`).
     pub folder: String,
     pub manifest: Option<Manifest>,
     pub manifest_bytes: Vec<u8>,
     pub files: FileHashes,
-    /// Empty when it can't be computed.
     pub hash: String,
     pub sig: SigCheck,
     pub error: Option<String>,
+    /// True when `error` came from an indeterminate/transient OS read error
+    /// (e.g. Windows sharing lock, `EACCES`, `EMFILE`) rather than a confirmed
+    /// missing, symlinked, or malformed file.
+    pub transient_io: bool,
+    /// Optional validated SVG icon text read from the exact inspected directory
+    /// handle so `entry()` never reopens the plugin folder by pathname.
+    pub icon_svg: Option<String>,
 }
 
 impl Inspected {
-    /// The signing key, when the signature checks out.
     pub fn key(&self) -> Option<&str> {
         match &self.sig {
             SigCheck::Valid(key) => Some(key),
@@ -47,8 +47,6 @@ impl Inspected {
             .unwrap_or(&self.folder)
     }
 
-    /// Who made it, as far as the signature alone tells.
-    /// `Err(key)` = it checks out and `key` needs looking up.
     pub fn signature_author(&self) -> Result<Author, String> {
         match &self.sig {
             SigCheck::Unsigned => Ok(Author::unknown(UNSIGNED)),
@@ -59,8 +57,6 @@ impl Inspected {
     }
 }
 
-/// Read `dir`. `plugin_id`: the folder sits under `<data>/plugins/` and its
-/// name must be a valid id that matches the manifest's.
 pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
     let folder = dir
         .file_name()
@@ -75,8 +71,15 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
         hash: String::new(),
         sig: SigCheck::Unsigned,
         error: None,
+        transient_io: false,
+        icon_svg: None,
     };
     let fail = |mut inspected: Inspected, error: String| {
+        inspected.error = Some(error);
+        inspected
+    };
+    let fail_transient = |mut inspected: Inspected, error: String| {
+        inspected.transient_io = true;
         inspected.error = Some(error);
         inspected
     };
@@ -89,10 +92,17 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
             return fail(inspected, super::files::LINK_ERROR.into());
         }
         Ok(meta) if meta.is_file() => {}
+        Err(e) if zeron_update::is_transient_io_error(&e) => {
+            return fail_transient(inspected, "Its zeron-plugin.json can't be read".into());
+        }
         _ => return fail(inspected, "It has no zeron-plugin.json".into()),
     }
-    let Ok(bytes) = std::fs::read(&manifest_path) else {
-        return fail(inspected, "Its zeron-plugin.json can't be read".into());
+    let bytes = match std::fs::read(&manifest_path) {
+        Ok(bytes) => bytes,
+        Err(e) if zeron_update::is_transient_io_error(&e) => {
+            return fail_transient(inspected, "Its zeron-plugin.json can't be read".into());
+        }
+        Err(_) => return fail(inspected, "Its zeron-plugin.json can't be read".into()),
     };
     inspected.manifest_bytes = bytes;
     let manifest = match Manifest::parse(&inspected.manifest_bytes) {
@@ -117,18 +127,122 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
             format!("Its id doesn't match its folder's name ({folder})"),
         );
     }
-    match hash_files(dir) {
+    match hash_files_checked(dir) {
         Ok(files) => inspected.files = files,
-        Err(error) => return fail(inspected, error),
+        Err((error, true)) => return fail_transient(inspected, error),
+        Err((error, false)) => return fail(inspected, error),
     }
     let manifest = inspected.manifest.as_ref().expect("parsed above");
     inspected.hash = content_hash(manifest, &inspected.files);
     inspected.sig = check(manifest, &inspected.files);
+    inspected.icon_svg = icon_svg(dir, &manifest.raw);
     if !inspected.files.contains_key(&manifest.entry) {
         let entry = manifest.entry.clone();
         return fail(inspected, format!("Its entry file {entry} is missing"));
     }
     inspected
+}
+
+/// Inspect a plugin directory strictly through an already-pinned
+/// [`super::snapshot::PinnedRoot`] child handle (zero pathname opens),
+/// guaranteeing that manifest bytes, file hashes, signature, and icon all come
+/// from the exact root whose `.state.json` was reconciled.
+pub fn inspect_pinned(
+    dir_handle: &super::snapshot::PinnedRoot,
+    display_dir: &Path,
+    folder: &str,
+    under_plugins: bool,
+) -> Inspected {
+    let mut inspected = Inspected {
+        dir: display_dir.to_path_buf(),
+        folder: folder.to_owned(),
+        manifest: None,
+        manifest_bytes: Vec::new(),
+        files: FileHashes::new(),
+        hash: String::new(),
+        sig: SigCheck::Unsigned,
+        error: None,
+        transient_io: false,
+        icon_svg: None,
+    };
+    let fail = |mut inspected: Inspected, error: String| {
+        inspected.error = Some(error);
+        inspected
+    };
+    let fail_transient = |mut inspected: Inspected, error: String| {
+        inspected.transient_io = true;
+        inspected.error = Some(error);
+        inspected
+    };
+    if under_plugins && let Err(error) = check_id(folder) {
+        return fail(inspected, error);
+    }
+    let bytes = match dir_handle.read_manifest_for_inspect() {
+        Ok(bytes) => bytes,
+        Err(super::snapshot::ManifestReadError::Link) => {
+            return fail(inspected, super::files::LINK_ERROR.into());
+        }
+        Err(super::snapshot::ManifestReadError::Missing) => {
+            return fail(inspected, "It has no zeron-plugin.json".into());
+        }
+        Err(super::snapshot::ManifestReadError::Transient) => {
+            return fail_transient(inspected, "Its zeron-plugin.json can't be read".into());
+        }
+        Err(super::snapshot::ManifestReadError::Invalid) => {
+            return fail(inspected, "Its zeron-plugin.json can't be read".into());
+        }
+    };
+    inspected.manifest_bytes = bytes;
+    let manifest = match Manifest::parse(&inspected.manifest_bytes) {
+        Ok(manifest) => manifest,
+        Err(error) => return fail(inspected, error),
+    };
+    let problem = manifest.problem().map(str::to_owned);
+    let id_mismatch = under_plugins && !manifest.id.is_empty() && manifest.id != folder;
+    let reserved = check_id(&manifest.id)
+        .err()
+        .filter(|_| !manifest.id.is_empty());
+    inspected.manifest = Some(manifest);
+    if let Some(problem) = problem {
+        return fail(inspected, problem);
+    }
+    if let Some(error) = reserved {
+        return fail(inspected, error);
+    }
+    if id_mismatch {
+        return fail(
+            inspected,
+            format!("Its id doesn't match its folder's name ({folder})"),
+        );
+    }
+    match dir_handle.hash_files_for_inspect() {
+        Ok(files) => inspected.files = files,
+        Err((error, true)) => return fail_transient(inspected, error),
+        Err((error, false)) => return fail(inspected, error),
+    }
+    let manifest = inspected.manifest.as_ref().expect("parsed above");
+    inspected.hash = content_hash(manifest, &inspected.files);
+    inspected.sig = check(manifest, &inspected.files);
+    inspected.icon_svg = icon_svg_pinned(dir_handle, &manifest.raw);
+    if !inspected.files.contains_key(&manifest.entry) {
+        let entry = manifest.entry.clone();
+        return fail(inspected, format!("Its entry file {entry} is missing"));
+    }
+    inspected
+}
+
+fn icon_svg_pinned(
+    dir_handle: &super::snapshot::PinnedRoot,
+    manifest: &serde_json::Value,
+) -> Option<String> {
+    const MAX: usize = 32 * 1024;
+    let rel = manifest.get("icon")?.as_str()?;
+    if !rel.ends_with(".svg") {
+        return None;
+    }
+    let bytes = dir_handle.read_rel_file_bounded(rel, MAX)?;
+    let text = String::from_utf8(bytes).ok()?;
+    text.trim_start().starts_with("<svg").then_some(text)
 }
 
 /// What lists carry (contract "PluginItem").
@@ -151,48 +265,37 @@ pub struct PluginItem {
     pub ask: Vec<String>,
     pub ui: UiSpec,
     pub tools: Vec<ToolSpec>,
-    /// The programs it runs (`commands`), named on its consent and checked
-    /// by the app on each run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
-    /// The hosts its requests may reach (`network.hosts`), named on its
-    /// consent; a private one (`localhost:8080`) said as such.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_hosts: Vec<String>,
-    /// Its service's file (`service.luau`), run headless by the engine
-    /// (plugins/service) while it's on and allowed `service`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     pub mcp: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// One of Zeron's own (shipped inside the app): allowed what it asks as
-    /// it ships, on unless turned off, never removed or edited.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
-    /// Where someone else's came from (`{kind, url?, ref?}`, install.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<serde_json::Value>,
-    /// A new version found at its source (`{version, added, removed,
-    /// refused?}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<serde_json::Value>,
-    /// Its icon (the manifest's `icon`, an SVG in its folder), as text: the
-    /// listing carries it so another device's window can draw it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_svg: Option<String>,
-    /// The digest of its capability record (`capability.rs`): what a
-    /// decision binds.
     pub digest: String,
-    /// What grew since you allowed it, when that's why it waits
-    /// (`capability::Diff`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_diff: Option<serde_json::Value>,
+    /// True when `.source.json` could not be read reliably (e.g. transient OS
+    /// read error or root moved between enumeration and annotation) so desktop
+    /// preserves its last known source instead of treating the plugin as replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_indeterminate: bool,
+    /// True when `.updates/<id>.json` could not be read reliably so desktop
+    /// preserves its last known update notice when the installed hash matches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_indeterminate: bool,
 }
 
-/// The SVG a manifest names as its icon (`"icon": "icon.svg"`), read
-/// whole: none if it names none, or one outside the folder, over 32 KB, or
-/// not an SVG.
 fn icon_svg(dir: &Path, manifest: &serde_json::Value) -> Option<String> {
     const MAX: u64 = 32 * 1024;
     let rel = manifest.get("icon")?.as_str()?;
@@ -208,13 +311,11 @@ fn icon_svg(dir: &Path, manifest: &serde_json::Value) -> Option<String> {
     text.trim_start().starts_with("<svg").then_some(text)
 }
 
-/// A scanned plugin: the item plus what the engine keeps to itself.
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub item: PluginItem,
     pub inspected: Inspected,
     pub verdict: Verdict,
-    /// Its capability record.
     pub record: serde_json::Value,
 }
 
@@ -246,9 +347,7 @@ impl Entry {
     }
 }
 
-/// Build the entry for an inspected folder whose author is resolved.
 pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
-    // Keyed by folder: a manifest whose id differs is broken anyway.
     let id = inspected.folder.clone();
     let own = state.own.contains(&id);
     let decision: Option<&Decision> = state.decisions.get(&id);
@@ -294,9 +393,11 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
         builtin: false,
         source: None,
         update: None,
-        icon_svg: manifest.and_then(|m| icon_svg(&inspected.dir, &m.raw)),
+        icon_svg: inspected.icon_svg.clone(),
         digest: capability::digest(&record),
         digest_diff: verdict.diff.clone(),
+        source_indeterminate: false,
+        update_indeterminate: false,
     };
     Entry {
         item,
@@ -306,9 +407,6 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
     }
 }
 
-/// One of Zeron's own plugins, from the app's folder of them: allowed
-/// exactly what its manifest asks (a new version's asks come with it), on
-/// unless you turned it off (`off`), its author Zeron.
 pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
     let mut entry = entry(inspected, Author::Zeron, &State::default());
     entry.item.builtin = true;
@@ -323,24 +421,19 @@ pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
     entry
 }
 
+/// The plugin folders under `plugins_dir` (dot entries are not plugins).
+///
+/// Opens `plugins_dir` without following a trailing symlink or Windows
+/// junction, and propagates every directory-open, iteration, and metadata error
+/// (including `NotFound`) as `Err` so a missing, unreadable, or symlinked root
+/// is never mistaken for an authoritative empty scan or uninstall.
+pub fn try_plugin_dirs(plugins_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    super::snapshot::list_plugin_subdirs_nofollow(plugins_dir)
+}
+
 /// The plugin folders under `<data>/plugins/` (dot entries are not plugins).
 pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-        .filter(|e| {
-            // A folder, or a link (reported broken), not a stray file.
-            std::fs::symlink_metadata(e.path())
-                .map(|m| m.is_dir() || m.file_type().is_symlink())
-                .unwrap_or(false)
-        })
-        .map(|e| e.path())
-        .collect();
-    dirs.sort();
-    dirs
+    try_plugin_dirs(plugins_dir).unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -1,10 +1,3 @@
-//! Sends held for the edge's attachment store (docs/design/cloud-attachments.md).
-//!
-//! A phone's send to a Cloud-hosted chat stays out of the chat's doc until its
-//! bytes are stored: the machine may sleep for hours, and the phone may be gone
-//! by then. The row and the stash both survive a relaunch, so this resumes.
-//! Same table and rules as the desktop engine (`doc_host_attachments.rs`).
-
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -23,14 +16,10 @@ const BACKOFF_CAP: Duration = Duration::from_secs(30);
 pub(crate) struct HeldSends {
     active: Mutex<HashSet<String>>,
     kick: Arc<Notify>,
-    /// Releasing a send and removing one exclude each other: a removed send
-    /// never goes out, and a send that went out reads as not removed.
     gate: Mutex<()>,
 }
 
 impl HeldSends {
-    /// Relaunch: pick up what was still on its way. A failed send stays, however
-    /// old, until its person retries or removes it.
     pub(crate) fn resume(&self, inner: &Arc<ClientInner>) {
         let Some(live) = inner.live() else { return };
         let sends = live.store.held_sends().unwrap_or_default();
@@ -42,8 +31,6 @@ impl HeldSends {
         }
     }
 
-    /// Its person removed a send, failed or still uploading: it never goes out,
-    /// and its files go, here and at the edge. `false` when it already went.
     pub(crate) fn remove(&self, inner: &Arc<ClientInner>, id: &str) -> crate::error::Result<bool> {
         let Some(live) = inner.live() else {
             return Ok(false);
@@ -64,7 +51,6 @@ impl HeldSends {
         Ok(true)
     }
 
-    /// The user's retry: anything backing off tries now.
     pub(crate) fn kick(&self) {
         self.kick.notify_waiters();
     }
@@ -83,7 +69,6 @@ impl HeldSends {
                 let Some(inner) = weak.upgrade() else { return };
                 let Some(live) = inner.live() else { return };
                 lock(&live.held.active).remove(&chat);
-                // A send held after the last look left the work to this task.
                 let more = live
                     .store
                     .next_held_send(&chat)
@@ -109,8 +94,6 @@ async fn run(weak: Weak<ClientInner>, chat: &str, cancel: &CancellationToken, ki
                 return;
             }
         };
-        // Never given up on: only its person removes it. Every try uploads all
-        // its files again, so none ages out at the edge meanwhile.
         let outcome = store_uploads(&inner, &send).await;
         let cap = attachment_store::held_backoff_cap(
             now_ms().saturating_sub(send.created_at),
@@ -155,8 +138,6 @@ async fn run(weak: Weak<ClientInner>, chat: &str, cancel: &CancellationToken, ki
     }
 }
 
-/// Store the send's files. `Ok(false)`: this edge has no store, so the bytes
-/// go the peer way once the message is out.
 async fn store_uploads(inner: &Arc<ClientInner>, send: &HeldSend) -> Result<bool, PutError> {
     let Some(live) = inner.live() else {
         return Err(PutError::Transient("signed out".into()));
@@ -203,8 +184,6 @@ async fn store_uploads(inner: &Arc<ClientInner>, send: &HeldSend) -> Result<bool
     Ok(true)
 }
 
-/// The bytes are safe: the message enters the chat. A crash after the doc write
-/// repeats this harmlessly; the write checks for its own id.
 fn release(
     inner: &Arc<ClientInner>,
     send: &HeldSend,
@@ -223,7 +202,6 @@ fn release(
             .map_err(|err| crate::error::ClientError::Storage(err.to_string()))?
             .is_some();
         if !still_held {
-            // Removed while it uploaded: it never goes out.
             forget(inner, send);
             return Ok(());
         }
@@ -232,8 +210,6 @@ fn release(
             .remove_held_send(&send.id)
             .map_err(|err| crate::error::ClientError::Storage(err.to_string()))?;
     }
-    // Through the store, the file is kept here until its message has run: a
-    // retry after the message expired uploads it again. (SessionCore sweeps it.)
     if !store_used {
         for upload in &send.payload.uploads {
             live.escorts.send_by_peer(inner, &upload.upload_id);
@@ -244,8 +220,6 @@ fn release(
     Ok(())
 }
 
-/// A send that won't go out: its files here, and best effort at the edge (the
-/// lifecycle rule takes whatever this misses).
 fn forget(inner: &Arc<ClientInner>, send: &HeldSend) {
     let Some(live) = inner.live() else { return };
     for upload in &send.payload.uploads {

@@ -1,10 +1,3 @@
-//! The model picker stops waiting on a device that doesn't answer: while
-//! another device's catalog is looked at, its label is a breathing
-//! skeleton (ds/skeleton, a `ui.loop`), and an offline device's look never
-//! answers. The host settles it (src/chat.rs `settle_remote`); settled, the
-//! skeleton goes and the window rests, no frames asked for. Mounted headless
-//! on the chat fixture, the open session moved to the box.
-
 use zgx_script::{ScriptHost, testing::TestApp};
 
 fn on_the_box() -> TestApp {
@@ -31,4 +24,35 @@ fn a_device_that_doesnt_answer_leaves_the_picker_at_rest_once_settled() {
     assert_eq!(app.error(), None);
     assert!(!app.clock.wants_frame(), "settled: nothing breathes, no frames asked for");
     assert!(app.target("role:button \"Model\"").is_ok(), "the model chip still there");
+}
+
+#[test]
+fn new_projects_loading_rows_stop_breathing_once_loaded() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
+    let mut app = TestApp::new(|runtime| ScriptHost::new(runtime, path));
+    app.ui.scene.borrow_mut().resize(1200., 800.);
+    app.frames(30);
+    assert_eq!(app.error(), None, "the shell failed");
+    assert!(app.host.run_command("fixture.no_sessions"));
+    app.frames(60);
+    assert!(!app.clock.wants_frame(), "at rest before: no frames asked for");
+    assert!(app.host.run_command("fixture.slow_folders"));
+    assert!(app.host.run_command("shell.new_project"));
+    app.frames(30);
+    let option = |label: &str| format!("#palette-list >> role:option \"{label}\"");
+    for (pick, then) in [("MacBook Pro", "Home"), ("Home", "code")] {
+        app.click(&option(pick));
+        app.frames(20);
+        assert!(app.clock.wants_frame(), "loading {pick}: its rows breathe");
+        let next = option(then);
+        assert!(app.wait_until(|app| app.find(&next).is_some()), "{then} listed");
+    }
+    app.frames(60);
+    assert_eq!(app.error(), None);
+    for _ in 0..4 {
+        app.key(zgx::input::Key::Escape);
+        app.frames(30);
+    }
+    app.frames(60);
+    assert!(!app.clock.wants_frame(), "loaded and closed: nothing breathes, no frames asked for");
 }

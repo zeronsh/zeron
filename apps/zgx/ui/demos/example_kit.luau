@@ -1,22 +1,11 @@
--- What the Examples pages share: a screen set in the window it ships in,
--- at that window's size, with the states it can be in (empty, loading,
--- failed) a click away on a switch over it. Setup's window is 680 by 500
--- and opaque (src/main.rs `ONBOARDING_SIZE`); a settings window opens at
--- 900 by 640. The stage draws the window's own chrome round the screen, so
--- a page reads as the window it will be, not as a card in the gallery.
-
 local ds = require("@ds")
 local SettingsTypes = require("@ds/settings")
 
 local M = {}
 
--- The window's own geometry, not spacing: the inset title bar's strip
--- (setup's frame's) and macOS's buttons in it (12 points each, 8 apart, the
--- first 13 in from the edge, on the strip's middle).
 local TITLEBAR = ds.Onboarding.TITLEBAR
 local LIGHT, LIGHT_GAP, LIGHT_X = 12, 8, 13
 
--- The window's buttons, as macOS draws them, the same in either theme.
 local LIGHTS = { "#ff5f57", "#febc2e", "#28c840" }
 
 local function lights(): Node
@@ -36,16 +25,11 @@ local function lights(): Node
 end
 
 export type Stage = {
-	-- What the switch offers, and the state it sets.
 	states: { { value: string, label: string } }?,
 	state: State<string>?,
-	-- Another switch beside it (a page's width: full, or a side pane's).
 	also: Node?,
-	-- The window's size; `w` may be a function (a width that switches).
 	w: number | () -> number,
 	h: number,
-	-- What floats over the window (dialogs, sheets): a modal never mounts
-	-- inside the window's clipped frame, so these stand beside it.
 	overlays: { Node }?,
 	[number]: Child,
 }
@@ -85,15 +69,11 @@ function M.stage(props: Stage): Node
 			overflow = "hidden",
 			table.unpack(screen),
 			lights(),
-			-- Toasts rise in the window's own corner, as they would in the app.
 			ds.toast.Host {},
 		},
 	}
 end
 
--- A step of setup, its footer's pills and a step's form: the app's own
--- (ds/onboarding_frame), so an example and the screen it shows can't drift
--- apart. See there for how a step stands.
 export type Step = ds.OnboardingStep
 export type Forward = ds.OnboardingForward
 export type Quiet = ds.OnboardingQuiet
@@ -106,13 +86,6 @@ M.quiet = ds.Onboarding.Quiet
 M.back = ds.Onboarding.Back
 M.form = ds.Onboarding.Form
 
--- A plain window: the title bar's strip over a page that scrolls (a pull
--- request's, a commit's), at a reading width. `narrow` (a side pane's
--- width) tightens the gutters to 16, as the app's pull request page does
--- below 480 (pull_request_detail.rs NARROW_PAD_X). `fixed` keeps the page
--- to the window's height instead, with no scroll of its own: a page whose
--- parts scroll on their own (a pull request's Code, the app's `h_full`
--- tab: its file list stays put beside a diff that scrolls).
 function M.window(props: { narrow: (() -> boolean)?, fixed: boolean?, [number]: Child }): Node
 	local kids: { any } = {}
 	for _, c in ipairs(props :: any) do
@@ -161,16 +134,11 @@ function M.window(props: { narrow: (() -> boolean)?, fixed: boolean?, [number]: 
 	}
 end
 
--- Each page's glyph says what the page is: a person, tuning
--- dials, a keyboard; Zeron's own widget for Providers; people, a
--- plug, a wallet (Solar Linear, as Zeron's settings use).
 local PAGES: { SettingsTypes.NavItem } = {
 	{ heading = "Personal" },
 	{ value = "profile", label = "Profile", icon = "user-rounded" },
 	{ value = "appearance", label = "Appearance", icon = "tuning" },
 	{ value = "shortcuts", label = "Shortcuts", icon = "keyboard" },
-	-- Agents are per device (their installs and logins live
-	-- there), whichever device the page is showing.
 	{ heading = "Devices" },
 	{ value = "providers", label = "Providers", icon = "widget" },
 	{ heading = "Organization" },
@@ -179,16 +147,9 @@ local PAGES: { SettingsTypes.NavItem } = {
 	{ value = "billing", label = "Billing", icon = "wallet" },
 }
 
--- A settings window: its list of pages down the window's full height, the
--- title bar's strip and the window's buttons inside it as a macOS sidebar
--- has them (its rows start under the strip), and the page scrolling beside
--- it under a strip of its own (the inset on the column inside: a scroll
--- clips inside its own padding).
 function M.settings(props: { page: string, [number]: Child }): Node
-	-- (Each page is an example of its own: the list shows where it would be.)
 	local page = ui.state(`settings_at_{props.page}`, props.page)
 	local room = ui.ref()
-	-- Short of room, the page keeps it all and the list goes.
 	local function wide(): boolean
 		return (room.width or 900) >= 640
 	end

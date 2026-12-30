@@ -1,20 +1,3 @@
-/**
- * Cloud session lifecycle workflows (docs/design/cloud-device.md, "Workflows"):
- * provision, wake, sleep, and the explicit delete — one instance per session
- * lifecycle, since every session has its own sandbox.
- *
- * The CloudAccount DO decides; these do the slow work durably. Every provider
- * call is its own `step.do` with retries and backoff, polling sleeps with
- * `step.sleep`, and the engine's enrollment / first contact arrive as
- * events. Each workflow reports back to the DO tagged with the `generation`
- * it was started for, and any terminal failure becomes `state: "error"` with
- * a message the user can act on. Provider-neutral: the provider named in the
- * params (the one that owns the sandbox) is looked up from the registry.
- *
- * Secrets: the enrollment code arrives in the instance params and is used
- * only inside the create/install steps; no step returns it (those steps are
- * also marked `sensitive: "output"`).
- */
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 import type { Env } from "../env";
@@ -44,32 +27,26 @@ import {
 
 type StepConfig = Parameters<WorkflowStep["do"]>[1] & object;
 
-/** Provider calls: idempotent reads/actions, retried with backoff. */
 const PROVIDER_STEP = {
   retries: { limit: 6, delay: "5 seconds", backoff: "exponential" },
   timeout: "2 minutes"
 } as const satisfies StepConfig;
 
-/** The wake's one step: quick to retry, since a user is waiting on it. */
 const FAST_WAKE_STEP = {
   retries: { limit: 3, delay: "2 seconds", backoff: "exponential" },
   timeout: "2 minutes"
 } as const satisfies StepConfig;
 
-/** Reports to the CloudAccount DO (cheap, idempotent per generation). */
 const DO_STEP = {
   retries: { limit: 10, delay: "2 seconds", backoff: "exponential" },
   timeout: "30 seconds"
 } as const satisfies StepConfig;
 
-/** A refused stop keeps being retried (providers bill nothing meanwhile). */
 const STOP_STEP = {
   retries: { limit: 8, delay: "30 seconds", backoff: "exponential" },
   timeout: "2 minutes"
 } as const satisfies StepConfig;
 
-/** Errors a step throws: retryable ones go back to the step's policy, the
- * rest end the workflow at once with the user-facing message. */
 const providerCall = async <T>(doing: string, run: () => Promise<T>): Promise<T> => {
   try {
     return await run();
@@ -79,8 +56,6 @@ const providerCall = async <T>(doing: string, run: () => Promise<T>): Promise<T>
   }
 };
 
-/** The user-facing message of a failure. Errors that crossed a step
- * boundary come back as "NonRetryableError: …" — the class name is noise. */
 const failureMessage = (e: unknown): string => {
   const message = (e instanceof Error ? e.message : String(e)).replace(/^(?:[A-Za-z]*Error: )+/, "");
   return (message || "Cloud setup failed.").slice(0, 300);
@@ -103,8 +78,6 @@ const gone = (state: SandboxState): never => {
   );
 };
 
-/** Poll until `done(state)`; returns the last state seen (the caller decides
- * what a timeout means). A failed or vanished sandbox ends the workflow. */
 const pollSandbox = async (
   step: WorkflowStep,
   provider: SandboxProvider,
@@ -123,10 +96,6 @@ const pollSandbox = async (
   return state;
 };
 
-/** Bring the sandbox up from whatever state it is in: wait out a stop in
- * progress, resume if stopped (on `machine`, when one is given), then wait
- * until it is ready. A resume refused in a way a retry can't fix is returned,
- * not thrown: a thrown error reaches the caller as text once it crosses a step. */
 const ensureRunning = async (
   step: WorkflowStep,
   provider: SandboxProvider,
@@ -140,8 +109,6 @@ const ensureRunning = async (
   if (state === "stopping") {
     state = await pollSandbox(step, provider, sandboxId, `${label}-stopped`, (s) => s === "stopped", 40);
   }
-  // The provider's error state keeps the disk (a resume that didn't fit lands
-  // there), and a resume is what leaves it; a refusal says why it can't.
   if (state === "stopped" || state === "error") {
     const refused = await step.do(`${label}-resume`, PROVIDER_STEP, async (): Promise<SandboxFailure | null> => {
       try {
@@ -162,13 +129,6 @@ const ensureRunning = async (
   return undefined;
 };
 
-/**
- * Stop and wait until stopped. Never forced; a refused stop is retried with
- * backoff (STOP_STEP), and a stop the provider silently undid is re-issued,
- * up to three rounds. Returns "stopped", or "error" for a sandbox in the
- * provider's error state (which cannot be snapshotted); throws when it
- * simply won't stop.
- */
 const stopSandbox = async (
   step: WorkflowStep,
   provider: SandboxProvider,
@@ -197,9 +157,6 @@ const stopSandbox = async (
   throw new NonRetryableError(`Couldn't ${doing}: the Cloud sandbox didn't stop.`);
 };
 
-/** Wait for the DO-tracked signal: check first (it may already have
- * happened), wait for the event, re-check after a timeout (an event sent
- * before the wait began is not lost — just slower). */
 const awaitSignal = async (
   step: WorkflowStep,
   type: "enrolled" | "online",
@@ -231,8 +188,6 @@ const requireProvider = (env: Env, name: string): SandboxProvider => {
 const ttlFor = (env: Env, provider: SandboxProvider) =>
   effectiveTtl(provider.capabilities, parseTtlSeconds(env.CLOUD_TTL_SECONDS));
 
-/** Everything a session sandbox is provisioned with: its enrollment and its
- * project. Used as the create-time env and passed again to the install. */
 const sessionEnv = (p: ProvisionParams): SessionEnv => ({
   ZERON_RUNNER_ENROLL: `${p.orgId}.${p.userId}.${p.deviceId}.${p.enrollCode}`,
   ZERON_EDGE_URL: p.edgeUrl,
@@ -245,12 +200,6 @@ const sessionEnv = (p: ProvisionParams): SessionEnv => ({
   ZERON_CLOUD_BRANCH: p.project.defaultBranch
 });
 
-/**
- * ProvisionWorkflow — create (or reuse) the session's sandbox, install the
- * engine as a system service, wait for it to enroll, mark the session ready.
- * The engine clones the project itself (with its own GitHub grant) before it
- * runs anything.
- */
 export class ProvisionWorkflow extends WorkflowEntrypoint<Env, ProvisionParams> {
   async run(event: WorkflowEvent<ProvisionParams>, step: WorkflowStep): Promise<void> {
     const p = event.payload;
@@ -258,7 +207,6 @@ export class ProvisionWorkflow extends WorkflowEntrypoint<Env, ProvisionParams> 
     try {
       const provider = requireProvider(this.env, p.provider);
       const ttlSeconds = ttlFor(this.env, provider);
-      // The account's own size when an operator set one, else the server's.
       const machine = p.machine ?? parseMachine(this.env.CLOUD_MACHINE);
       const template = parseTemplate(this.env.CLOUD_TEMPLATE);
       const env = sessionEnv(p);
@@ -267,9 +215,6 @@ export class ProvisionWorkflow extends WorkflowEntrypoint<Env, ProvisionParams> 
         const created = await step.do("create-sandbox", { ...PROVIDER_STEP, sensitive: "output" }, async () => {
           const sandbox = await providerCall("create the Cloud sandbox", () =>
             provider.create({
-              // Per (session device, generation): step retries reuse the
-              // sandbox; a retry-after-error (new code, so a new request)
-              // gets its own key.
               idempotencyKey: `${p.deviceId}-g${p.generation}`,
               machine,
               ttlSeconds,
@@ -283,14 +228,9 @@ export class ProvisionWorkflow extends WorkflowEntrypoint<Env, ProvisionParams> 
         const current = await step.do("record-sandbox", DO_STEP, () =>
           account.wfSandboxCreated(p.chatId, p.generation, p.provider, created.id, machine, created.createdAt)
         );
-        // Superseded (the chat was deleted while we created): the sandbox we
-        // just made is ours to remove — nobody else knows it exists — unless
-        // a session has adopted it since.
         if (!current) {
           const adopted = await step.do("sandbox-adopted", DO_STEP, () => account.wfSandboxAdopted(created.id));
           if (!adopted) {
-            // As DeleteWorkflow does: stopped first (a provider may refuse to
-            // delete a sandbox still starting), then deleted.
             await stopSandbox(step, provider, created.id, "stop a superseded Cloud sandbox");
             await step.do("drop-superseded-sandbox", PROVIDER_STEP, async () => {
               try {
@@ -317,8 +257,6 @@ export class ProvisionWorkflow extends WorkflowEntrypoint<Env, ProvisionParams> 
             provider.exec(id, { command: installCommand(env), timeoutSeconds: 600 })
           );
           if (result.exitCode !== 0) {
-            // The script is idempotent, so a retry is safe even if the
-            // provider lost track of a run that is still going.
             throw new Error(
               `Cloud engine install failed (exit ${result.exitCode ?? "?"}${result.timedOut ? ", timed out" : ""}): ${tail(result.stderr || result.stdout)}`
             );
@@ -336,14 +274,6 @@ export class ProvisionWorkflow extends WorkflowEntrypoint<Env, ProvisionParams> 
   }
 }
 
-/**
- * WakeWorkflow — resume the sandbox and start the engine in one step
- * (`fastWake`: no Workflow sleep between polls, and the start races the
- * machine's own boot), then wait for its first contact. Nothing here gates the
- * queued message: the engine drains it the moment it joins its room, so this
- * Workflow's latency only delays the session reading `ready`. If the engine
- * stays silent, one idempotent `systemctl restart` before giving up.
- */
 export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
   async run(event: WorkflowEvent<LifecycleParams>, step: WorkflowStep): Promise<void> {
     const p = event.payload;
@@ -352,8 +282,6 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
       const provider = requireProvider(this.env, p.provider);
       const ttlSeconds = ttlFor(this.env, provider);
       const machine = p.machine;
-      // A size changes only on a resume, so a machine already up (a wake after
-      // a failure that left it running) stops first.
       if (machine) await stopSandbox(step, provider, p.sandboxId, "change the machine's size");
       const slowMs = slowWakeMs(this.env.CLOUD_WAKE_SLOW_SECONDS);
       const wakeUp = (name: string) =>
@@ -369,10 +297,6 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
         );
       let wake = await wakeUp("wake-up");
       if (wake.state === "error" || wake.state === "deleted") gone(wake.state);
-      // Far slower than any normal resume: the user hears so (the stage
-      // `slow`), and the stuck resume is stopped and asked again, which is what
-      // got the provider's stuck placements moving. The slow poll after still
-      // covers one that's merely slow.
       const slow: Pick<WakeStages, "slow" | "slowReason" | "kickedAt" | "kicks"> = {};
       for (let kick = 1; !wake.refused && wake.state !== "ready" && kick <= MAX_WAKE_KICKS; kick++) {
         if (slow.slow === undefined) {
@@ -397,8 +321,6 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
         slow.kicks = kick;
         if (wake.state === "error" || wake.state === "deleted") gone(wake.state);
       }
-      // Refused for good, or: a stop in progress that refused the resume, or a
-      // slow restore, which the slow path sees through.
       const refused =
         wake.refused ??
         (wake.state === "ready" ? undefined : await ensureRunning(step, provider, p.sandboxId, ttlSeconds, "wake", machine));
@@ -411,7 +333,6 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
       }
       const online = () => account.wfOnline(p.chatId, p.generation);
       const stages: WakeStages = { ...wake.stages, ...slow };
-      // The start didn't get through, and the boot hasn't brought it up either.
       if (wake.stages.engineExit !== 0 && !(await step.do("check-online-first", DO_STEP, online))) {
         stages.engineRetried = await step.do(
           "start-engine",
@@ -420,16 +341,12 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
             try {
               await provider.exec(p.sandboxId, { command: START_ENGINE_COMMAND, timeoutSeconds: 60 });
             } catch (e) {
-              // Best effort: the wait (and its restart) below still covers it.
               console.warn("cloud wake: starting the engine failed", String(e));
             }
             return Date.now();
           }
         );
       }
-      // A minute and a half for its engine to be heard from, as before; past
-      // the slow mark (well past any normal start: the token comes within
-      // seconds of the engine running) the session says so meanwhile.
       const onlineMs = 90_000;
       let up = await awaitSignal(step, "online", "", online, Math.min(slowMs, onlineMs));
       if (!up) {
@@ -458,8 +375,6 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
       }
       await step.do("mark-ready", DO_STEP, () => account.wfReady(p.chatId, p.generation, stages));
     } catch (e) {
-      // A machine that failed after the resume was accepted (its placement
-      // fell through) says why on the sandbox itself.
       const refused = await step.do("read-refusal", PROVIDER_STEP, async (): Promise<SandboxFailure | null> => {
         try {
           return (await requireProvider(this.env, p.provider).get(p.sandboxId)).failure ?? null;
@@ -471,8 +386,6 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
         await step.do("mark-refused", DO_STEP, () => account.wfWakeRefused(p.chatId, p.generation, refused));
         return;
       }
-      // A machine that came up with no engine bills until its TTL, for a chat
-      // that reads `error`. A send resumes it just the same from stopped.
       await step.do("stop-after-failure", PROVIDER_STEP, async () => {
         try {
           await requireProvider(this.env, p.provider).stop(p.sandboxId);
@@ -486,37 +399,12 @@ export class WakeWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
   }
 }
 
-/**
- * SleepWorkflow — quiesce the session's engine, stop it, then its sandbox;
- * the session reads `sleeping`.
- *
- * Quiesce first: the engine starts no new work from here on (a send arriving
- * now waits in its chat for the woken machine instead of starting a turn the
- * stop would cut off, which boot recovery could only pick up from where it
- * stopped). A turn in flight or a message already waiting declines the sleep:
- * the session stays `ready`. The engine also clears rebuildable caches before
- * it answers. An engine that can't answer (gone, or too old for the handshake)
- * doesn't block the sleep.
- *
- * The engine goes first. A provider reports the sandbox stopped once its disk
- * snapshot is taken, and the machine may run on a moment longer: an engine
- * still connected then accepts a send (acknowledging its nudge) and writes
- * that the snapshot never sees — the woken machine knew nothing of the
- * message, and its document missed changes other devices already had. A
- * stopped engine has drained to disk, and its device room has no host, so
- * sends queue there until the woken engine joins. Best effort: a sandbox
- * that won't run the command still sleeps.
- */
 export class SleepWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
   async run(event: WorkflowEvent<LifecycleParams>, step: WorkflowStep): Promise<void> {
     const p = event.payload;
     const account = accountStub(this.env, p);
     try {
       const provider = requireProvider(this.env, p.provider);
-      // Already down (stopped behind our back, or mid-stop): there's no engine to
-      // ask or stop, and the snapshot that counts is taken. Asking anyway only
-      // waits out the commands' timeouts before the stop, and a turn that machine
-      // was running waits as long to resume.
       const before = await step.do("state-before", PROVIDER_STEP, async (): Promise<SandboxState | null> => {
         try {
           return (await provider.get(p.sandboxId)).state;
@@ -569,14 +457,6 @@ export class SleepWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
   }
 }
 
-/**
- * DeleteWorkflow — explicit user delete, exact to the second for billing:
- * stop → stopped → final usage read with `running: false` (re-read after a
- * short sleep while the meter settles) → rows persisted and closed → only
- * then delete (providers stop serving usage for deleted sandboxes). If the
- * stop is refused for good, nothing is deleted: the device shows the error
- * and a retried delete resumes.
- */
 export class DeleteWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
   async run(event: WorkflowEvent<LifecycleParams>, step: WorkflowStep): Promise<void> {
     const p = event.payload;
@@ -585,13 +465,10 @@ export class DeleteWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
     try {
       const provider = requireProvider(this.env, p.provider);
       if ((await readState(step, provider, p.sandboxId, "initial-state")) === "deleted") {
-        // Already gone on the provider's side: record what can be recorded.
         await step.do("final-usage-gone", DO_STEP, () => account.wfCaptureFinalUsage(p.chatId, p.generation, ref, true));
         await step.do("mark-deleted", DO_STEP, () => account.wfDeleted(p.chatId, p.generation, ref));
         return;
       }
-      // A sandbox in the provider's error state cannot be snapshotted; its
-      // meter is not moving either, so it goes straight to the final read.
       await stopSandbox(step, provider, p.sandboxId, "stop Cloud before deleting it");
       for (let attempt = 1; attempt <= 6; attempt++) {
         const outcome = await step.do(`final-usage-${attempt}`, { ...DO_STEP, timeout: "2 minutes" }, () =>
@@ -605,7 +482,7 @@ export class DeleteWorkflow extends WorkflowEntrypoint<Env, LifecycleParams> {
         try {
           return await provider.delete(p.sandboxId);
         } catch (e) {
-          if (e instanceof SandboxError && e.kind === "notFound") return {}; // already gone
+          if (e instanceof SandboxError && e.kind === "notFound") return {};
           const failure = classifyFailure(e, "delete the Cloud sandbox");
           throw failure.retryable ? new Error(failure.message) : new NonRetryableError(failure.message);
         }

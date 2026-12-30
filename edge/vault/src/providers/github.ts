@@ -1,16 +1,3 @@
-/**
- * GitHub — GitHub App user-to-server tokens obtained by the OAuth device flow.
- * The vault itself polls GitHub, so the token never transits a device: the
- * laptop only relays the user code. Material is therefore never uploadable.
- *
- * Expiring tokens (the GitHub App default: 8 h access, 6 month refresh) are
- * refreshed with the App's client secret when under 10 minutes remain. A
- * token issued without `expires_in` (expiration opted out) never refreshes;
- * its grants still expire hourly so revocation reaches consumers.
- *
- * GitHub's OAuth endpoints answer most errors with HTTP 200 and an `error`
- * field, so classification looks at the body first.
- */
 import {
   HOUR_MS,
   nonEmptyString,
@@ -27,14 +14,11 @@ export const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
 export const GITHUB_USER_URL = "https://api.github.com/user";
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 const REFRESH_BEFORE_EXPIRY_MS = 10 * 60_000;
-/** GitHub's documented default when a device-code response omits it. */
 const DEFAULT_INTERVAL_SECS = 5;
-/** `slow_down` adds this to the interval (RFC 8628 §3.5). */
 const SLOW_DOWN_STEP_SECS = 5;
 
 export interface GithubSecret {
   readonly accessToken: string;
-  /** Unix ms; absent = non-expiring token. */
   readonly expiresAt?: number;
   readonly refreshToken?: string;
   readonly refreshTokenExpiresAt?: number;
@@ -42,7 +26,6 @@ export interface GithubSecret {
   readonly lastRefresh: number;
 }
 
-/** Errors that mean the refresh token (or the user's authorization) is gone. */
 const PERMANENT_ERRORS = new Set(["bad_refresh_token", "invalid_grant"]);
 
 const form = (fields: Record<string, string>): string => new URLSearchParams(fields).toString();
@@ -51,7 +34,6 @@ const FORM_HEADERS = { accept: "application/json", "content-type": "application/
 const seconds = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 
-/** A successful token response → the secret to store (login carried over). */
 export const parseGithubToken = (
   body: Record<string, unknown>,
   now: number,
@@ -79,15 +61,12 @@ export const parseGithubRefresh = (
   const error = typeof body?.error === "string" ? body.error : "";
   if (error) {
     if (PERMANENT_ERRORS.has(error)) return { kind: "reconnect", reason: error };
-    // incorrect_client_credentials & co. are OUR misconfiguration: never
-    // punish the user's credential for them.
     return { kind: "transient", reason: error };
   }
   if (status === 401) return { kind: "reconnect", reason: "HTTP 401" };
   if (status < 200 || status >= 300 || !body) return { kind: "transient", reason: `HTTP ${status}` };
   const secret = parseGithubToken(body, now, previous.login);
   if (!secret) return { kind: "transient", reason: "refresh response carried no access_token" };
-  // A refresh that omits a new refresh token keeps the old one (and its expiry).
   return {
     kind: "ok",
     secret: secret.refreshToken
@@ -134,8 +113,6 @@ export const githubAdapter: ProviderAdapter<GithubSecret> = {
     account: secret.login
   })
 };
-
-// ── Device flow ────────────────────────────────────────────────────────────
 
 export interface DeviceCodeStart {
   readonly deviceCode: string;
@@ -232,9 +209,6 @@ export const pollDeviceFlow = async (
   return parseDevicePoll(response.status, await readJsonObject(response), currentIntervalSecs);
 };
 
-/** The account label. Best effort: the token is already ours (the device code
- * is single-use), so a failed lookup stores the token without a login rather
- * than throwing it away. */
 export const fetchGithubLogin = async (accessToken: string, fetchFn: FetchFn): Promise<string | undefined> => {
   const response = await upstream(fetchFn, GITHUB_USER_URL, {
     headers: {

@@ -1,13 +1,3 @@
-//! The `zeron://` conversation links Zeron's apps hand around (a chat's
-//! "Copy link", a link opened from elsewhere), for every interface: the
-//! GPUI app (crates/ui/src/links.rs) and the zgx app.
-//!
-//!   zeron://open/chat/<chat id>?workspace=<locator>
-//!
-//! The locator is opaque: enough to reject a link for another local or
-//! synced workspace without putting device, user or organization ids in the
-//! URL ([`workspace_locator_of`]).
-
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,9 +6,6 @@ pub struct ConversationDeepLink {
     pub workspace: String,
 }
 
-/// The locator of a workspace: the first 16 hex of SHA-256 over its scope,
-/// as Rust names it (`Local`, `Synced`, `Development`), and who it belongs to
-/// (`device:<id>` local; `user:<id>:org:<id or "personal">` synced).
 pub fn workspace_locator_of(scope: &str, identity: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(format!("{scope}\0{identity}"));
@@ -51,7 +38,6 @@ pub fn parse_conversation_link(url: &str) -> Result<ConversationDeepLink, &'stat
     })
 }
 
-/// A string as one part of a link (RFC 3986 unreserved characters kept).
 pub fn encode_component(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {

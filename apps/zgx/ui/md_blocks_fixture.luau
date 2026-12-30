@@ -1,16 +1,9 @@
--- A reply with every kind of block markdown draws, for plugins that place
--- by them (`.md-code.lang-<language>`, `.md-math`, `.md-table`, `.md-image`,
--- `.md-quote`, `.md-heading`): src/plugins/markdown_tests.rs mounts it with
--- plugins-dev/md-hello loaded or not. `stream` writes more of the last
--- block, as a reply streaming in does.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local Markdown = require("@ds/markdown")
 local Math = require("@ds/math")
 
--- (No host here to lay math out: a box of its size stands in.)
 local stub = Math :: any
 stub.lay_out = function(tex: string, display: boolean?): any
 	local w = #tex * 0.4

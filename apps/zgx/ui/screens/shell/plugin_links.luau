@@ -1,18 +1,9 @@
--- A web link a built-in plugin can show itself: a pull request's, in the GitHub
--- plugin's tab beside the chat, while that plugin is on and its "Open pull request
--- links in Zeron" setting is. Anything else goes where links go.
---
---   plugin_links.take(session, url)   true when a plugin's tab took it
---   plugin_links.unclaimed(open)      runs `open` with no tab taking its link
---
--- A link a plugin opens itself (`zeron.open_url`) is never taken: its pull
--- request viewer's Open on GitHub would only bring that viewer forward.
+-- A web link a built-in plugin can show itself: a pull request's, in the GitHub plugin's tab beside the chat, while that plugin is on and its "Open pull request l
 
 local boundary = require("@app/screens/shell/boundary")
 
 local M = {}
 
--- (While a link a plugin opened goes where links go.)
 local passing = false
 
 function M.unclaimed(open: () -> ())
@@ -26,8 +17,6 @@ end
 
 local settings = ui.shared("plugins.settings", {} :: { any })
 
--- A pull request's address, whatever page of it (its files, a comment), and its
--- number; nil for any other address.
 function M.pull_request(url: string): (string?, number?)
 	local base, number, rest = string.match(url, "^(https://github%.com/[%w%-%._]+/[%w%-%._]+/pull/(%d+))(.*)$")
 	if not base or not (rest == "" or string.find(rest, "^[/?#]")) then

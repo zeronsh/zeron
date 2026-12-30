@@ -117,7 +117,7 @@ class Proxy:
             if (self.args.lose_post_ack and not self.stats['lost_post_acks']
                 and method == 'POST' and '/rows?' in path and response.startswith(b'HTTP/1.1 200')):
                 self.stats['lost_post_acks'] += 1
-                return  # Server accepted the write; discard its response.
+                return
             tasks.append(asyncio.create_task(self.forward(upstream_reader, writer, 1, response)))
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):

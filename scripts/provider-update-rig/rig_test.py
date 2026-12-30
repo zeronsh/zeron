@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""The rig's own promises: python3 scripts/provider-update-rig/rig_test.py"""
 import os, sys, tempfile, unittest
 
 os.environ.setdefault("RIG_DIR", tempfile.gettempdir())

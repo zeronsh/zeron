@@ -1,8 +1,3 @@
--- A plugin's sidebar filter is named by the host (`sidebar.filter_by`: the
--- name of the plugin allowed to set it, from src/plugins), never by what the
--- plugin writes in its `by`: one can't say it's Zeron or another plugin. On
--- ui/shell_fixture.luau.
-
 local function open(): any
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 900)

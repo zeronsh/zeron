@@ -1,8 +1,3 @@
--- The lightbox over a message's thumbnails and the composer's chips, for
--- tests/lightbox.test.luau. `test.lightbox_view` copies the open stage's
--- view (its scale and middle) into `test_lightbox_view`. Here, beside
--- app.luau, as a mounted script loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -14,10 +9,7 @@ local MESSAGE: { Lightbox.Item } = {
 	{ src = "assets/composer/transcript.png", name = "transcript.png" },
 	{ src = "assets/art/plate-1-night.jpg", name = "night.jpg" },
 }
--- A picture smaller than any window.
 local TINY: { Lightbox.Item } = { { src = "assets/favicons/zeron.png", name = "tiny.png" } }
--- A picture whose size was said wrong (a stale size kept for a path an agent
--- has since written over: 868 by 617 said as 400 by 400).
 local STALE: { Lightbox.Item } = { { src = "assets/composer/shell.png", name = "stale.png", w = 400, h = 400 } }
 
 local CARGO = ui.state("test_lightbox_cargo", {
@@ -27,7 +19,6 @@ local CARGO = ui.state("test_lightbox_cargo", {
 } :: { cargo.Item })
 
 local view = ui.state("test_lightbox_view", nil :: any)
--- A test's host takes no pictures of the window: one stands in.
 ui.command {
 	id = "test.lightbox_snapshots",
 	title = "Lightbox snapshots",
@@ -87,6 +78,5 @@ return ui.column {
 		end,
 	},
 	Lightbox.Host(),
-	-- What's said for a moment, as the shell has it (ds/toast).
 	ds.toast.Host {},
 }

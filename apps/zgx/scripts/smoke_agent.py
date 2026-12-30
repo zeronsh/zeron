@@ -1,22 +1,4 @@
 #!/usr/bin/env python3
-"""The smoke run's agent: a fake ACP agent (as Grok) that lives across turns.
-
-crates/harness/tests/fixtures/fake-acp.sh plays one scripted turn and exits
-(each harness test spawns its own); the engine keeps an agent's process for
-the chat's next turn, so a second message to it would wait on a process that
-is gone. This one answers every prompt, the way fake-acp.sh's `happy`
-scenario does, and stays:
-
-- the reply streams in pieces (a few words at a time, 120 ms apart), so the
-  transcript shows it arriving;
-- one `execute` tool (`echo smoke`) with its output, and one `edit` with an
-  inline diff, so a reply has tool rows to open;
-- a plan (the composer's todo chip);
-- `end_turn`.
-
-Models are advertised as fake-acp.sh does (grok-4-fast, grok-4.5), so the
-catalog lists them. Stdout carries only ACP frames; nothing reads stderr.
-"""
 import json
 import sys
 import time
@@ -107,7 +89,6 @@ def main():
         elif method == "session/cancel":
             pass
         elif ident is not None:
-            # session/set_model, session/set_config_option, session/set_mode, …
             emit({"id": ident, "result": {}})
 
 

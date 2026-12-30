@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-"""Offline Codex native helper. Length-prefixed controls; never opens hardware/network."""
 import json, pathlib, struct, sys, os, time
 root=pathlib.Path(__file__).resolve().parents[3]
 if sys.argv[1:] == ['--build-commit']:

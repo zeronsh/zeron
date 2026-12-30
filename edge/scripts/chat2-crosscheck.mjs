@@ -1,7 +1,3 @@
-// Cross-language convergence: JS Loro peer seeds a chat2 room (rows +
-// checkpoint), the REAL Rust ChatClient joins (checkpoint-then-rows leg),
-// pushes a live edit, and JS verifies byte-level convergence both ways.
-// Run from edge/ so loro-crdt resolves. Usage: node crosscheck.mjs <baseUrl>
 import { LoroDoc } from "loro-crdt";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -51,7 +47,6 @@ const check = (name, cond, detail = "") => {
   cond ? pass++ : fail++;
 };
 
-// ── seed: two committed updates, checkpoint covering them, one row on top ──
 const js = new LoroDoc();
 const text = js.getText("t");
 const peer = await connect("js-seeder");
@@ -70,7 +65,6 @@ js.commit();
 peer.send(FRAME.push, { batchId: "cross-2" }, js.export({ mode: "update", from }));
 await peer.wait(FRAME.ack);
 
-// checkpoint = full snapshot at vv(two rows); frontier = encoded VV
 const cp = await http(`/chat2/${chat}/checkpoint?seqCovered=2`, {
   method: "POST",
   headers: { "x-chat2-frontier": Buffer.from(js.version().encode()).toString("base64") },
@@ -84,7 +78,6 @@ js.commit();
 peer.send(FRAME.push, { batchId: "cross-3" }, js.export({ mode: "update", from }));
 await peer.wait(FRAME.ack);
 
-// ── run the real Rust client ────────────────────────────────────────────────
 const out = execFileSync(
   "cargo",
   ["run", "-q", "-p", "zeron-sync", "--example", "chat2_live", "--", base, chat, user, "rust-dev"],
@@ -98,9 +91,6 @@ check("rust imported the post-checkpoint row", result.rowsApplied >= 1 && result
 check("rust doc converged with JS seed", result.text.startsWith("one two three"), result.text);
 check("rust live push acked (cursor advanced)", result.finalCursor === 4, JSON.stringify(result));
 
-// ── JS side pulls the rust row and verifies convergence ────────────────────
-// (seeder socket also received the live relay; use a FRESH reader instead to
-// prove the row is durable, not just relayed)
 const reader = await connect("js-reader");
 reader.send(FRAME.hello, { cursor: 0, device: "js-reader" });
 const state = await reader.wait(0x02);

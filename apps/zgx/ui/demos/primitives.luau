@@ -1,12 +1,3 @@
--- Gallery groups of pages owned by one chat's work (primitives): a list of
--- { title, pages }, each page a { id, title, about, demo, fill? } (see
--- gallery.luau's `Page`). The gallery appends these groups to its own.
--- Put each page in a file of its own under demos/ and require it here.
---
--- Each page loads on its own: one that fails to load (a slip mid-edit)
--- shows what went wrong in its place, and the rest of the gallery, every
--- other window sharing these files included, carries on.
-
 local function page(id: string, title: string, load: () -> any): any
 	local ok, result = pcall(load)
 	if ok then
@@ -119,8 +110,6 @@ return {
 			page("ex_done", "All set", function()
 				return require("@demos/example_done")
 			end),
-			-- This device's setup (onboarding.rs: Appearance, Sync, GitHub
-			-- when signed in, Providers, then the ending).
 			page("ex_appearance", "Make it yours", function()
 				return require("@demos/example_appearance")
 			end),

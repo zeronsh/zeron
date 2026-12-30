@@ -1,12 +1,8 @@
-; Comments
-
 [
   (line_comment)
   (block_comment)
   (shebang)
 ] @comment
-
-; Literals
 
 [
   (string_literal)
@@ -21,8 +17,6 @@
   (float_literal)
 ] @number
 
-; Keep the generic identifier capture before structural refinements. Tree-sitter
-; resolves later matching patterns for the same range as the more specific role.
 (identifier) @variable
 
 ((identifier) @boolean
@@ -30,8 +24,6 @@
 
 ((identifier) @constant
   (#eq? @constant "null"))
-
-; Declarations and references
 
 (class_declaration
   name: (identifier) @type)
@@ -118,8 +110,6 @@
 (enum_entry
   (identifier) @constant)
 
-; Annotations and labels
-
 (annotation
   "@" @punctuation.special)
 
@@ -138,8 +128,6 @@
   (this_expression)
   (super_expression)
 ] @variable.builtin
-
-; Keywords and modifiers
 
 [
   "package"
@@ -205,8 +193,6 @@
 
 (reification_modifier) @keyword
 
-; Operators
-
 [
   "!"
   "!!"
@@ -240,8 +226,6 @@
   "||"
   "as?"
 ] @operator
-
-; Punctuation
 
 [
   "("

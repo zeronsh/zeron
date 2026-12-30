@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Provider-update rig (macOS, Linux): the real zeron-engine binary on a
-throwaway port and data dir, a fake HOME, a GUI-like PATH, and sandboxed
-installs. See README.md.
-
-  RIG_DIR=/tmp/rig RIGCLIENT=…/rigclient rig.py setup
-  RIG_DIR=/tmp/rig RIGCLIENT=…/rigclient rig.py run <engine-binary> <label> <scenario>...
-
-Nothing outside RIG_DIR is touched: HOME, ZERON_DATA_DIR, npm/pnpm/bun
-homes and caches all live under each scenario's own directory.
-"""
 import json, os, shutil, signal, socket, subprocess, sys, time
 
 S = os.environ["RIG_DIR"]
@@ -46,11 +36,7 @@ def write(path, text, mode=0o755):
     os.chmod(path, mode)
 
 
-# ---- scenarios: each sets up an install in `home` and returns
-# (harness, engine env additions, launcher, apply-watch seconds, extra) ----
-
 def npm_nvm(home):
-    """Pi installed with an nvm Node's own npm; the engine's PATH has no nvm."""
     prefix = os.path.join(home, ".nvm/versions/node/v24")
     shutil.copytree(NODE_T, prefix, symlinks=True)
     env = {"HOME": home, "PATH": f"{prefix}/bin:{GUI_PATH}", "npm_config_cache": f"{home}/.npm"}
@@ -59,12 +45,10 @@ def npm_nvm(home):
 
 
 def pnpm_home_under(platform=sys.platform):
-    """Where `pnpm setup` puts PNPM_HOME on this system, under HOME."""
     return "Library/pnpm" if platform == "darwin" else ".local/share/pnpm"
 
 
 def pnpm_global(home):
-    """Pi installed with `pnpm add -g` (PNPM_HOME set in the user's shell only)."""
     pnpm_home = os.path.join(home, pnpm_home_under())
     os.makedirs(pnpm_home)
     env = {"HOME": home, "PNPM_HOME": pnpm_home, "PATH": f"{pnpm_home}:{SYSNODE}:{GUI_PATH}"}
@@ -74,7 +58,6 @@ def pnpm_global(home):
 
 
 def bun_global(home):
-    """Pi installed with `bun add -g` (bun's default BUN_INSTALL, ~/.bun)."""
     bun_home = os.path.join(home, ".bun")
     os.makedirs(f"{bun_home}/bin")
     shutil.copy2(BUN, f"{bun_home}/bin/bun")
@@ -84,7 +67,6 @@ def bun_global(home):
 
 
 def hermes_channel(home):
-    """Fake Hermes on a release channel (its real `--check` wording)."""
     root = os.path.join(home, ".hermes")
     write(f"{root}/state", "old\n", 0o644)
     write(f"{root}/bin/hermes", f"""#!/bin/sh
@@ -103,7 +85,6 @@ esac
 
 
 def grok_prompt(home):
-    """Fake Grok whose updater stops to ask, with nobody to answer."""
     root = os.path.join(home, ".grok")
     write(f"{root}/bin/grok", """#!/bin/sh
 case "$1:$2" in
@@ -117,7 +98,6 @@ esac
 
 
 def grok_fails(home):
-    """Fake Grok whose updater touches its install, then fails (like npm's EACCES)."""
     root = os.path.join(home, ".grok")
     write(f"{root}/bin/grok", """#!/bin/sh
 case "$1:$2" in
@@ -132,7 +112,6 @@ esac
 
 
 def cursor_native(home):
-    """Fake cursor-agent in the native layout, two releases behind the feed."""
     old = "2026.08.11-e8db854"
     base = os.path.join(home, ".local/share/cursor-agent/versions")
     feed = subprocess.run(["curl", "-fsSL", "https://cursor.com/install"], capture_output=True, text=True).stdout
@@ -152,8 +131,6 @@ esac
 
 
 def system_git(home):
-    """Linux: a CLI the distribution's package manager owns. `git` stands in
-    (its `version` answers like Grok's); nothing is applied, only checked."""
     return "grok", {"GROK_EXECUTABLE": "/usr/bin/git"}, "/usr/bin/git", 3, {"check_only": True}
 
 
@@ -167,11 +144,6 @@ def client(*args, timeout=None):
 
 
 def engine_env(home, data, port, path, harness, extra_env, root):
-    """The engine's whole environment. Every provider but the target is pinned
-    to a path that doesn't exist: discovery also searches fixed places such as
-    /usr/local/bin, and the engine checks every provider as it starts, before
-    the rig can disable any. A target with no pin of its own (cursor_native) is
-    found by discovery under the fake HOME."""
     pins = {var: os.path.join(root, "not-installed", h) for h, var in PINS.items() if h != harness}
     return {
         "HOME": home, "PATH": path, "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
@@ -233,13 +205,10 @@ def scenario(engine, label, name):
         except ProcessLookupError:
             pass
         log.close()
-        # An updater left asking (its own process group) goes too.
         subprocess.run(["pkill", "-f", root], capture_output=True)
 
 
 def setup():
-    """Copies of node and bun from PATH, plus npm and pnpm from the registry,
-    all under RIG_DIR/tools. Reads the real tools, writes only there."""
     node = shutil.which("node")
     npm = shutil.which("npm")
     bun = shutil.which("bun")
@@ -255,11 +224,7 @@ def setup():
     home = os.path.join(S, "toolhome")
     os.makedirs(home, exist_ok=True)
     env = {"HOME": home, "PATH": f"{NODE_T}/bin:/usr/bin:/bin", "npm_config_cache": f"{home}/.npm"}
-    # npm itself comes from the registry, not a copy: a distribution's npm needs
-    # modules kept elsewhere on the system (Ubuntu: /usr/share/nodejs).
     run([npm, "install", "-g", "npm@10", "--prefix", NODE_T, "--no-audit", "--no-fund"], env)
-    # npm hands its built-in config to the npm it installs, and a distribution's
-    # says prefix=/usr/local. Global installs must land beside this node.
     builtin = os.path.join(NODE_T, "lib/node_modules/npm/npmrc")
     if os.path.exists(builtin):
         os.remove(builtin)

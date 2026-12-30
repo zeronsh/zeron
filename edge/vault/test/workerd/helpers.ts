@@ -19,14 +19,12 @@ export const runnerCaller = (userId: string, deviceId: string): VaultCaller => (
   deviceId
 });
 
-/** Unwrap a VaultResult, failing the test with the refusal when it is one. */
 export const value = <T>(result: VaultResult<T>): T => {
   if (!result.ok) throw new Error(`expected ok, got ${result.error} (${result.status}): ${result.message}`);
   return result.value;
 };
 
 let lastTs = 0;
-/** Strictly increasing per test run, like a real consumer's ts source. */
 export const nextTs = (): number => (lastTs = Math.max(Date.now(), lastTs + 1));
 
 export const signedGrant = async (
@@ -43,7 +41,6 @@ export const signedGrant = async (
   ...(repo !== undefined ? { repo } : {})
 });
 
-/** A fresh user with one enrolled laptop. */
 export const setup = async (kind: "laptop" | "cloud" = "laptop") => {
   const userId = `user_${crypto.randomUUID()}`;
   const caller = userCaller(userId);
@@ -65,7 +62,6 @@ export interface CodexTokens {
   readonly account_id: string;
 }
 
-/** A `codex login` auth.json whose access token expires at `accessExpMs`. */
 export const codexTokens = (accessExpMs: number): CodexTokens => ({
   id_token: fakeJwt({ email: "ada@example.com", nonce: crypto.randomUUID() }),
   access_token: fakeJwt({ exp: sec(accessExpMs), jti: crypto.randomUUID() }),
@@ -86,11 +82,6 @@ export interface UpstreamCall {
   readonly body: string;
 }
 
-/**
- * Stub every upstream the vault may call. The DOs run in the test isolate, so
- * a spy on the global `fetch` intercepts their provider calls; an unexpected
- * URL fails loudly instead of leaving the sandbox.
- */
 export const mockUpstream = (routes: Record<string, (call: UpstreamCall) => Response | Promise<Response>>) => {
   const calls: UpstreamCall[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -99,14 +90,12 @@ export const mockUpstream = (routes: Record<string, (call: UpstreamCall) => Resp
     calls.push(call);
     const route = routes[url];
     if (route) return route(call);
-    // A repository the user can see and push to, unless a test says otherwise.
     if (url.startsWith("https://api.github.com/repos/")) return json({ permissions: { push: true } });
     throw new Error(`unexpected upstream call ${url}`);
   });
   return { calls, count: (url: string) => calls.filter((call) => call.url === url).length };
 };
 
-/** Upstream routes for connecting GitHub through the device flow. */
 export const githubConnectRoutes = (
   token: Record<string, unknown> = { access_token: "ghu_user_SECRET_token_0001", token_type: "bearer" }
 ) => ({
@@ -116,7 +105,6 @@ export const githubConnectRoutes = (
   [GITHUB_USER_URL]: () => json({ login: "octocat" })
 });
 
-/** Connect GitHub for `authorizedDevices` (routes from `githubConnectRoutes`). */
 export const connectGithub = async (caller: VaultCaller, ...authorizedDevices: string[]) => {
   const start = value(await vault().githubDeviceStart(caller, authorizedDevices));
   expect(value(await vault().githubDevicePoll(caller, start.flowId)).state).toBe("connected");

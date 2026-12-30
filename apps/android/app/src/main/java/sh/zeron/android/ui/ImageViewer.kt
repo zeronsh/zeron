@@ -46,10 +46,6 @@ import sh.zeron.android.design.ZIcons
 import java.io.File
 import kotlin.math.abs
 
-/**
- * Full-screen, zoomable image (iOS ImageViewer): pinch or double-tap to
- * zoom, drag down to dismiss, share from the corner.
- */
 @Composable
 fun ImageViewer(image: ImageBitmap, onDismiss: () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
@@ -87,7 +83,6 @@ fun ImageViewer(image: ImageBitmap, onDismiss: () -> Unit) {
                                 val zoom = event.calculateZoom()
                                 val pan = event.calculatePan()
                                 if (event.changes.size > 1 || scale > 1f) {
-                                    // Zoomed (or pinching): pan within the image.
                                     scale = (scale * zoom).coerceIn(1f, 5f)
                                     val maxX = size.width * (scale - 1f) / 2f
                                     val maxY = size.height * (scale - 1f) / 2f
@@ -98,7 +93,6 @@ fun ImageViewer(image: ImageBitmap, onDismiss: () -> Unit) {
                                     if (scale == 1f) offset = Offset.Zero
                                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                                 } else if (abs(pan.y) > abs(pan.x) || dismissing) {
-                                    // At rest: a vertical drag pulls the image away.
                                     dismissing = true
                                     scope.launch { drag.snapTo(drag.value + pan.y) }
                                     event.changes.forEach { if (it.positionChanged()) it.consume() }
@@ -132,7 +126,6 @@ fun ImageViewer(image: ImageBitmap, onDismiss: () -> Unit) {
     }
 }
 
-/** Hand the image to the share sheet through the app's FileProvider. */
 private suspend fun share(context: Context, image: ImageBitmap) {
     val file = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "shared").apply { mkdirs() }

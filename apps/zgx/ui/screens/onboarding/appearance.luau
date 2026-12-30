@@ -1,14 +1,3 @@
--- Make it yours, the first step after sign-in (signed in or not), so the
--- rest of setup is seen in the look chosen: the colour scheme, the
--- window's material and the accent (ds.AppearancePicker, the gallery's
--- Make it yours). Each is the app's own setting and takes effect as it's
--- picked: the scheme on the theme and the window's chrome, the material on
--- the frame (ds.material), the accent on the frame's tokens (ds.look). All
--- of it is in Settings → Appearance too.
---
--- Signed in, the way back is Sign out: back from here is Sign in, which
--- an account has passed, so the bottom left leaves the account instead.
-
 local ds = require("@ds")
 local Onboarding = ds.Onboarding
 local auth = require("@account/auth")

@@ -1,42 +1,22 @@
 #!/usr/bin/env python3
-"""Render the dmg background from the landing page's ascii-hand recipe.
-
-Reuses the exact ingredients of apps/landing/public/index.html — the two
-hand density maps, the glyph ramp, the drifting noise field, purple on
-near-black — but frozen at one instant and composed for the 660x400 pt
-drag-to-Applications window (app icon at x=165, Applications at x=495,
-both at y=195).
-
-Outputs dist/macos/dmg-background.png (1x) and dmg-background@2x.png;
-scripts/package-macos.sh pairs them into a hidpi tiff with tiffutil.
-Both outputs are committed so CI never needs Pillow — rerun this only
-when changing the artwork.
-
-Usage: python3 scripts/dmg-background.py
-"""
 
 import os
 
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FONT = os.path.join(ROOT, "crates/ui/assets/fonts/GeistMono.ttf")
+FONT = os.path.join(ROOT, "assets/fonts/GeistMono.ttf")
 OUT = os.path.join(ROOT, "dist/macos")
 
-# Window geometry in points; must match the dmgbuild settings in
-# scripts/package-macos.sh.
 W, H = 660, 400
 
-BG = (6, 4, 10)  # --bg
-PURPLE = (139, 92, 246)  # --purple
+BG = (6, 4, 10)
+PURPLE = (139, 92, 246)
 RAMP = [" ", " ", " ", ".", ":", ">", "~", "×", "*", "#"]
 
-# Landing cell is 12x14 css px with a 10px font; the dmg window is smaller
-# than the closing section, so the hands render at reduced scale.
 SCALE = 0.6
 CW, CH, FS = 12 * SCALE, 14 * SCALE, 10 * SCALE
 
-# Frozen instant of the drifting field (t = ms * 0.00022 on the landing).
 T = 1.35
 
 HAND_DOWN = """70635533333633333633666666306605333200222100100000000000
@@ -132,12 +112,6 @@ def field(x, y, t):
 
 
 def draw_hand(draw, font, data, ox, px, py, s):
-    """Paint one hand with its top-left cell at point (px, py).
-
-    Alpha fades near the window's top and bottom edges — the same visual as
-    the landing's css mask, but window-relative so cropped hands dissolve
-    into the edges instead of vanishing.
-    """
     grid = data.split("\n")
     for y, row in enumerate(grid):
         pos = (py + y * CH) / H
@@ -160,20 +134,14 @@ def draw_hand(draw, font, data, ox, px, py, s):
 
 
 def render(s, path):
-    """Render the full background at pixel scale s (1 or 2)."""
     img = Image.new("RGB", (W * s, H * s), BG)
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
     font = ImageFont.truetype(FONT, round(FS * s))
 
-    # hand-down descends from the top-left, fingers reaching toward the app
-    # icon; hand-up rises behind Applications on the right — the same
-    # corner-to-corner pairing as the landing closing section.
     draw_hand(draw, font, HAND_DOWN, 101, -70, -30, s)
     draw_hand(draw, font, HAND_UP, 811, 390, 130, s)
 
-    # drag hint: a run of ramp chevrons between the two icons, brightening
-    # toward Applications.
     chev = ImageFont.truetype(FONT, round(15 * s))
     for i, cx in enumerate(range(285, 386, 25)):
         alpha = 0.28 + i * 0.13

@@ -1,8 +1,7 @@
-//! Per-pin intents and dense, collision-free hexadecimal ordering keys.
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PIN_ORDER_KEY_BYTES: usize = 8192;
-const NONCE_BYTES: usize = 149; // Maximum wire HLC: 13 + 1 + 6 + 1 + 128.
+const NONCE_BYTES: usize = 149;
 
 pub fn valid_pin_order_key(key: &str) -> bool {
     !key.is_empty()
@@ -13,9 +12,6 @@ pub fn valid_pin_order_key(key: &str) -> bool {
         && !key.ends_with('0')
 }
 
-/// Allocate a whole prefix interval strictly between the bounds, then append
-/// a fixed-width encoding of the unique operation HLC. Unlike random jitter,
-/// different operation clocks cannot collide, even while writers are offline.
 pub fn pin_order_key_between(
     lower: Option<&str>,
     upper: Option<&str>,
@@ -98,9 +94,6 @@ impl SidebarPinChange {
             | Self::Unpin { session_id } => session_id,
         }
     }
-    /// Rebase a pending intent on the latest confirmed projection. A stale
-    /// move never resurrects an unpinned item. A surviving right anchor wins;
-    /// otherwise use the left anchor, or append when both disappeared.
     pub fn project(&self, ids: &mut Vec<String>) {
         if let Self::Section { change } = self {
             if let SidebarSectionChange::Assign { session_id, .. } = change {
@@ -130,7 +123,6 @@ impl SidebarPinChange {
     }
 }
 
-/// Section intents share the pin queue so moves cannot overtake one another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum SidebarSectionChange {
@@ -149,9 +141,6 @@ pub enum SidebarSectionChange {
     Delete {
         id: String,
     },
-    /// Move a session into a section (or out of every section). `after` and
-    /// `before` place it among the section's members, as pins are placed; an
-    /// engine that predates them appends.
     #[serde(rename_all = "camelCase")]
     Assign {
         session_id: String,
@@ -164,9 +153,6 @@ pub enum SidebarSectionChange {
     Import {
         sections: Vec<crate::SidebarSection>,
     },
-    /// Reorder a section among the others, anchored like a placed member.
-    /// Engines without [`crate::capabilities::SIDEBAR_SECTION_ORDER_V1`]
-    /// reject it.
     Move {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,7 +215,6 @@ impl SidebarSectionChange {
                     }
                 }
             }
-            // Import is resolved by the registry, which also knows tombstones.
             Self::Import { .. } => {}
             Self::Move { id, after, before } => {
                 let Some(from) = sections.iter().position(|s| &s.id == id) else {
@@ -243,8 +228,6 @@ impl SidebarSectionChange {
     }
 }
 
-/// Where a placed member lands: before a surviving right anchor, else after
-/// the left one, else at the end — the pin rule.
 pub fn section_insert_index(
     ids: &[String],
     after: &Option<String>,
@@ -308,7 +291,6 @@ mod tests {
         .project(&mut sections);
         assert_eq!(sections[0].session_ids, ["a", "c", "b"]);
         assert!(!sections[0].collapsed);
-        // An older client's payload has no anchors and appends.
         let legacy: SidebarPinChange = serde_json::from_value(serde_json::json!({
             "action": "section",
             "change": {"action": "assign", "sessionId": "a", "sectionId": "s"}
@@ -316,7 +298,6 @@ mod tests {
         .unwrap();
         legacy.project_sections(&mut sections);
         assert_eq!(sections[0].session_ids, ["c", "b", "a"]);
-        // Anchorless assigns stay wire-identical to the old shape.
         let json = serde_json::to_value(SidebarSectionChange::Assign {
             session_id: "a".into(),
             section_id: None,
@@ -351,10 +332,8 @@ mod tests {
         assert_eq!(order(&sections), ["c", "a", "b"]);
         moved("c", Some("b"), None).project(&mut sections);
         assert_eq!(order(&sections), ["a", "b", "c"]);
-        // A vanished right anchor falls back to the left one.
         moved("a", Some("b"), Some("gone")).project(&mut sections);
         assert_eq!(order(&sections), ["b", "a", "c"]);
-        // Moving a section that no longer exists changes nothing.
         moved("gone", None, Some("b")).project(&mut sections);
         assert_eq!(order(&sections), ["b", "a", "c"]);
         let json = serde_json::to_value(moved("a", None, Some("c"))).unwrap();

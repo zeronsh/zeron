@@ -1,4 +1,3 @@
--- Focus across a reload: a plain focusable button, and a ui.list's keyed rows.
 local items = {}
 for i = 1, 50 do
 	items[i] = { id = `r{i}` }

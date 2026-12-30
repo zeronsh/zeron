@@ -57,11 +57,6 @@ import sh.zeron.android.ui.successColor
 import uniffi.zeron_core.OrbPreset
 import uniffi.zeron_core.VoiceOrb
 
-/**
- * Voice settings (iOS `VoiceViewController`), in the Settings list style:
- * which registered device runs Codex for a call and which voice it speaks
- * with. Calls start from the bar.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun VoiceSettingsScreen(controller: VoiceController, onBack: () -> Unit) {
@@ -69,7 +64,6 @@ fun VoiceSettingsScreen(controller: VoiceController, onBack: () -> Unit) {
     val all by controller.devices.collectAsState()
     val selectedHost by controller.selectedHost.collectAsState()
     val selectedStyle by controller.selectedStyle.collectAsState()
-    // Phones can't host Codex; only machines that can are listed.
     val devices = all.filter { it.isExecutionHost }
     val chosen = remember(all, selectedHost) { controller.startHost()?.id }
     val haptics = LocalHapticFeedback.current
@@ -92,7 +86,6 @@ fun VoiceSettingsScreen(controller: VoiceController, onBack: () -> Unit) {
                     Text("Voice", style = MaterialTheme.typography.titleLargeEmphasized)
                 }
             }
-            // The hero: the desktop orb at rest over a one-line explanation.
             item {
                 Column(
                     Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 8.dp),
@@ -186,7 +179,6 @@ fun VoiceSettingsScreen(controller: VoiceController, onBack: () -> Unit) {
                         supportingContent = { Text(VoiceController.styleLabel(selectedStyle)) },
                         trailingContent = { ZIcon(R.drawable.zi_alt_arrow_down, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant) },
                     ) { Text("Voice") }
-                    // Every voice the host offers, the current one checked.
                     ChoiceMenu(
                         styles,
                         { styles = false },

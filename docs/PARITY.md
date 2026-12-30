@@ -1,5 +1,12 @@
 # Parity checklist
 
+> **Historical note:** This checklist audited the initial GPUI native rewrite at
+> M6. The GPUI desktop app (`crates/ui`) has since been retired; the shipping
+> desktop app is **zgx** (`apps/zgx`, Rust host + Luau UI), and native
+> iOS/Android mobile apps live in `apps/ios` and `apps/android`. See
+> [`ARCHITECTURE.md`](../ARCHITECTURE.md) and
+> [`apps/zgx/README.md`](../apps/zgx/README.md) for the current architecture.
+
 Status of the native rewrite against `docs/research/feature-inventory.md`
 (§1–§8), audited against the tree after M6. Legend: **done** (implemented and
 tested), **partial** (core in place, listed gaps), **deferred** (intentionally
@@ -61,6 +68,7 @@ not built yet).
 | Grok (ACP) | done | Shared `AcpHarness` spec; `grok agent stdio`, turn-boundary steering. |
 | Hermes (ACP) | done | Shared `AcpHarness` spec; `hermes acp` (Nous Research's native ACP server), turn-boundary steering, no effort ladder yet. |
 | Pi (RPC) | done | Native `PiHarness` (Pi ≥0.85.1), step-boundary steering, native/legacy session resume, per-model thinking levels including off, extension dialogs and Zeron MCP delegation. See [Pi integration](pi.md). |
+| Oh My Pi (RPC) | done | Native `OmpHarness` over `omp --mode rpc-ui` (omp ≥18.11.0), sharing Pi's transport, dialogs and MCP delegation; step-boundary steering, native session resume and per-model thinking levels. Logins stay with `omp login`. See [Oh My Pi integration](omp.md). |
 | Mock harness | done | Scripted event replay; powers tests + the e2e smoke. |
 
 ## §5 Session doc schema

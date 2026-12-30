@@ -1,17 +1,9 @@
-//! Each host keeps one voice orchestrator chat: every call on this device
-//! resumes it, so the orchestrator remembers earlier calls. Hosts never share
-//! it — another computer has its own. Once the synced transcript passes
-//! [`ROTATE_AFTER`] entries, the next call moves to a fresh chat that inherits
-//! the Codex thread: memory continues, the transcript starts small again. The
-//! old segment is removed only once its successor holds a message.
 use super::*;
 use zeron_proto::voice::{ORCHESTRATOR_CHAT_PREFIX, ORCHESTRATOR_CHAT_TITLE, VoiceRejection};
 use zeron_proto::{Chat, SessionStatus};
 
-/// Transcript entries after which the next call starts a new segment.
 pub(super) const ROTATE_AFTER: usize = 1000;
 
-/// This device's current orchestrator chat: its newest one, if any.
 fn current<'a>(chats: &'a [Chat], device: &str) -> Option<&'a Chat> {
     chats
         .iter()
@@ -22,9 +14,6 @@ fn current<'a>(chats: &'a [Chat], device: &str) -> Option<&'a Chat> {
 }
 
 impl EngineRpc {
-    /// The chat a call on this device runs in: reused, rotated or created.
-    /// Callers hold the voice preparation lock and have checked that no call
-    /// is live, so nothing is rotated from under one.
     pub(super) async fn voice_chat(&self, config: ChatConfig) -> Result<String, VoiceRejection> {
         let device = self.engine_info.device_id.clone();
         let chats = self
@@ -35,7 +24,6 @@ impl EngineRpc {
         let Some(chat) = chat else {
             return self.new_voice_chat(config, None);
         };
-        // A question left over from an ended call would block this one.
         if self
             .sessions
             .session_status(&chat.id)
@@ -43,7 +31,6 @@ impl EngineRpc {
         {
             let _ = self.sessions.interrupt(&chat.id).await;
         }
-        // Delegated work still running keeps its chat and configuration.
         if self.sessions.turn_in_flight(&chat.id) {
             return Ok(chat.id);
         }
@@ -60,7 +47,6 @@ impl EngineRpc {
         }
         if entries < ROTATE_AFTER {
             if chat.config.as_ref() != Some(&config) {
-                // A warm process cannot take another configuration.
                 let _ = self.sessions.interrupt(&chat.id).await;
                 self.workspace
                     .set_chat_config(&chat.id, &config)
@@ -68,21 +54,14 @@ impl EngineRpc {
             }
             return Ok(chat.id);
         }
-        // The old segment's warm process holds the Codex thread; stop it before
-        // the next segment resumes the same thread.
         let _ = self.sessions.interrupt(&chat.id).await;
         let thread = self
             .workspace
             .chat_harness_session(&chat.id)
             .filter(|stored| !stored.session_id.is_empty());
-        // The old segment stays until the new one holds a message: a failed
-        // start may remove the empty successor, and then the next call
-        // rotates again from here instead of losing the thread.
         self.new_voice_chat(config, thread)
     }
 
-    /// Removes this device's earlier segments of `current`'s Codex thread.
-    /// Orchestrators from other threads (calls before segments) are kept.
     async fn prune_superseded(&self, chats: &[Chat], current: &Chat) {
         let Some(thread) = current
             .harness_session_id
@@ -112,7 +91,6 @@ impl EngineRpc {
         thread: Option<crate::workspace_host::StoredHarnessSession>,
     ) -> Result<String, VoiceRejection> {
         let chat = format!("{ORCHESTRATOR_CHAT_PREFIX}{}", uuid::Uuid::new_v4());
-        // No space: a projectless chat whose cwd is the host's `~`.
         self.workspace
             .create_chat(
                 &chat,
@@ -122,8 +100,6 @@ impl EngineRpc {
                 None,
             )
             .map_err(|_| VoiceRejection::Protocol)?;
-        // Same title on every host: the transcript is reachable from every
-        // client's voice controls, never an untitled "New session".
         self.workspace
             .rename_chat(&chat, ORCHESTRATOR_CHAT_TITLE)
             .map_err(|_| VoiceRejection::Protocol)?;
@@ -161,7 +137,6 @@ mod tests {
         )
         .unwrap();
         let rpc = core.rpc_service();
-        // Another host's orchestrator is never this device's.
         let foreign = format!("{ORCHESTRATOR_CHAT_PREFIX}foreign");
         core.workspace
             .create_chat(&foreign, None, Some("other-device"), None, None)
@@ -173,7 +148,6 @@ mod tests {
         assert_eq!(row.title.as_deref(), Some(ORCHESTRATOR_CHAT_TITLE));
         assert_eq!(row.device_id, core.device_id);
 
-        // The next call resumes it, taking the configuration it asks for.
         assert_eq!(rpc.voice_chat(config("b")).await.unwrap(), first);
         let row = core.workspace.chat(&first).unwrap().unwrap();
         assert_eq!(row.config, Some(config("b")));
@@ -194,16 +168,12 @@ mod tests {
         assert_ne!(next, first);
         assert_eq!(core.workspace.chat_harness_session(&next), inherited);
 
-        // A failed start removes its empty successor; the old segment is
-        // still there, so the next call rotates again on the same thread.
         core.workspace.delete_chat(&next).unwrap();
         core.doc_host.purge_chat(&next);
         let retry = rpc.voice_chat(config("b")).await.unwrap();
         assert!(retry != first && retry != next);
         assert_eq!(core.workspace.chat_harness_session(&retry), inherited);
 
-        // An empty successor keeps its predecessor; one with a message
-        // supersedes it. Other orchestrators and threads are never touched.
         assert_eq!(rpc.voice_chat(config("b")).await.unwrap(), retry);
         assert!(core.workspace.chat(&first).unwrap().is_some());
         core.doc_host

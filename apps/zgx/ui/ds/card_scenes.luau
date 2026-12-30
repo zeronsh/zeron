@@ -1,10 +1,3 @@
--- The card scenes, as assets/cards/manifest.json lists them, in its
--- `number` order: what a seed's scene index (ds/card_seed) points into. A
--- scene is its folder and its layers back to front, the first the sky
--- (depth 0), the rest cut-outs at increasing depth. A copy of the
--- manifest, since a script can't read it: when the manifest changes,
--- change this with it (and never reorder: a member's card is an index).
-
 local M = {}
 
 export type Scene = { slug: string, layers: { string }, depths: { number }? }
@@ -39,13 +32,8 @@ local SCENES: { Scene } = {
 }
 M.SCENES = SCENES
 
--- How many there are today: what a new member's card is made among, and
--- is stored with them.
 M.COUNT = #SCENES
 
--- A scene's layers as a card takes them (`layers`), by its index from a
--- seed (from 0, in manifest order). Past the end (a member made among
--- more scenes than this copy knows), the index wraps rather than failing.
 function M.layers(index: number): { { src: string, depth: number } }
 	local scene = SCENES[index % #SCENES + 1]
 	local out = {}
@@ -55,7 +43,6 @@ function M.layers(index: number): { { src: string, depth: number } }
 	return out
 end
 
--- Its folder's name, for a caption or a test.
 function M.slug(index: number): string
 	return SCENES[index % #SCENES + 1].slug
 end

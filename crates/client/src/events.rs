@@ -1,11 +1,3 @@
-//! Change notifications. The platform registers one [`ClientListener`]; events
-//! are *coalesced* (at most one delivery burst per [`MIN_INTERVAL`]) and carry
-//! only revisions — the platform pulls the latest snapshot after an event, so
-//! a skipped intermediate revision costs nothing.
-//!
-//! Delivery happens on a client runtime thread. Implementations must return
-//! quickly (hop to the UI thread and pull there).
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,24 +9,15 @@ use crate::config::AuthTokens;
 use crate::connectivity::Connectivity;
 use crate::lock;
 
-/// Minimum spacing between delivery bursts (one display frame).
 pub const MIN_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientEvent {
-    /// [`crate::WorkspaceSnapshot`] advanced to `revision`.
     WorkspaceChanged { revision: u64 },
-    /// A session's transcript ([`crate::SessionSnapshot`]) advanced.
     SessionChanged { chat_id: String, revision: u64 },
-    /// A session's [`crate::ComposerState`] advanced.
     ComposerChanged { chat_id: String, revision: u64 },
-    /// Graced connectivity posture changed.
     ConnectivityChanged(Connectivity),
-    /// The WorkOS pair rotated — persist it (Keychain) now; the old refresh
-    /// token is already spent.
     AuthRefreshed(AuthTokens),
-    /// The session cannot be refreshed any more (refresh token rejected) —
-    /// the platform should sign out and show sign-in.
     AuthExpired { reason: String },
 }
 
@@ -42,7 +25,6 @@ pub trait ClientListener: Send + Sync + 'static {
     fn on_event(&self, event: ClientEvent);
 }
 
-/// A listener that drops everything (tests, headless tools).
 pub struct NullListener;
 
 impl ClientListener for NullListener {
@@ -80,7 +62,6 @@ impl Pending {
     }
 }
 
-/// Coalescing delivery queue in front of the platform listener.
 pub(crate) struct EventPump {
     listener: Arc<dyn ClientListener>,
     pending: Mutex<Pending>,

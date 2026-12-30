@@ -1,19 +1,3 @@
-/**
- * End-to-end smoke test against a running `wrangler dev` instance
- * (AUTH_MODE=dev). Exercises the full design surface:
- *   1. two Loro peers join a session room and converge through the DO
- *   2. streamed text appends propagate live
- *   3. GET /tail returns the materialized L2 tail
- *   4. POST/GET /diff round-trips the sidecar
- *   5. ephemeral (%EPH) presence relays between peers
- *   6. device room relays client↔host frames and serves sidecar slots
- *   7. R2 attachments: PUT (hash verified) then GET
- *   8. workspace room (`ws3/{orgId}/{userId}`): one user's devices converge;
- *      teammates in the same org are isolated (per-user docs); wrong org 403
- *   9. absorbed /auth routes: 501 without WORKOS_API_KEY; cli callback page
- *
- * Usage: node scripts/smoke.mjs [baseUrl]   (default http://127.0.0.1:27640)
- */
 import { LoroDoc } from "loro-crdt";
 import { LoroWebsocketClient } from "loro-websocket";
 import { LoroAdaptor, LoroEphemeralAdaptor } from "loro-adaptors/loro";
@@ -40,7 +24,6 @@ const until = async (fn, what, ms = 8000) => {
   fail(`timeout waiting for ${what}`);
 };
 
-// ── health ────────────────────────────────────────────────────────────────
 {
   const res = await fetch(`${base}/health`);
   const body = await res.json();
@@ -49,7 +32,6 @@ const until = async (fn, what, ms = 8000) => {
   ok("health (dev auth)");
 }
 
-// ── session room: two peers converge ─────────────────────────────────────
 const sessionUrl = `${wsBase}/session/${chatId}/ws?token=${token}`;
 
 const clientA = new LoroWebsocketClient({ url: sessionUrl });
@@ -76,28 +58,24 @@ const docB = adaptorB.getDoc();
 await until(() => docB.getList("messages").length > 0, "peer B backfill");
 ok("peer B backfilled through DO");
 
-// live propagation A→B
 const t0 = docA.getList("messages").get(0);
 docA.getMap("meta").set("title", "smoke");
 docA.commit();
 await until(() => docB.getMap("meta").get("title") === "smoke", "live A→B");
 ok("live update A→B");
 
-// live propagation B→A
 docB.getMap("meta").set("fromB", true);
 docB.commit();
 await until(() => docA.getMap("meta").get("fromB") === true, "live B→A");
 ok("live update B→A");
 void t0;
 
-// ── wrong user rejected ───────────────────────────────────────────────────
 {
   const res = await fetch(`${base}/tail/${chatId}?token=intruder`);
   if (res.status !== 403) fail(`intruder tail expected 403, got ${res.status}`);
   ok("ownership enforced (intruder 403)");
 }
 
-// ── tail ──────────────────────────────────────────────────────────────────
 await new Promise((r) => setTimeout(r, 100));
 {
   const res = await fetch(`${base}/tail/${chatId}?token=${token}`);
@@ -108,7 +86,6 @@ await new Promise((r) => setTimeout(r, 100));
   ok(`tail (${tail.totalMessages} messages)`);
 }
 
-// ── diff sidecar ──────────────────────────────────────────────────────────
 {
   const diff = { chatId, deviceId: "peer-a", checkoutPath: "/tmp/x", patch: "diff --git a b", files: [], additions: 1, deletions: 0, truncated: false, publishedAt: Date.now() };
   const post = await fetch(`${base}/diff/${chatId}?token=${token}`, {
@@ -123,7 +100,6 @@ await new Promise((r) => setTimeout(r, 100));
   ok("diff sidecar round-trip");
 }
 
-// ── ephemeral presence ────────────────────────────────────────────────────
 {
   const ephA = new LoroEphemeralAdaptor();
   await clientA.join({ roomId: chatId, crdtAdaptor: ephA });
@@ -137,11 +113,7 @@ await new Promise((r) => setTimeout(r, 100));
   ok("ephemeral presence relay");
 }
 
-// ── workspace room: per-user docs — one user's devices converge, teammates
-//    in the same org are isolated ─────────────────────────────────────────
 {
-  // Dev-mode org claim: token `userId@orgId`. The room id is derived at the
-  // edge from the caller's OWN user claim: `ws3/{orgId}/{userId}`.
   const roomA = `ws3/${orgId}/alice`;
   const deviceA1 = new LoroWebsocketClient({
     url: `${wsBase}/workspace/${orgId}/ws?token=alice@${orgId}`
@@ -154,8 +126,6 @@ await new Promise((r) => setTimeout(r, 100));
   wsDocA.getMap("chats").set("chat-1", { title: "hello" });
   wsDocA.commit();
 
-  // A SECOND DEVICE of the same user joins the same per-user room and
-  // backfills.
   const deviceA2 = new LoroWebsocketClient({
     url: `${wsBase}/workspace/${orgId}/ws?token=alice@${orgId}`
   });
@@ -168,15 +138,13 @@ await new Promise((r) => setTimeout(r, 100));
   );
   ok("workspace room: one user's devices converge");
 
-  // A TEAMMATE (same org, different user) lands in their OWN empty room —
-  // alice's spaces/sessions must be invisible to bob.
   const memberB = new LoroWebsocketClient({
     url: `${wsBase}/workspace/${orgId}/ws?token=bob@${orgId}`
   });
   await memberB.waitConnected();
   const wsAdaptorB = new LoroAdaptor();
   await memberB.join({ roomId: `ws3/${orgId}/bob`, crdtAdaptor: wsAdaptorB });
-  await new Promise((resolve) => setTimeout(resolve, 400)); // any (wrong) backfill gets a beat
+  await new Promise((resolve) => setTimeout(resolve, 400));
   if (wsAdaptorB.getDoc().getMap("chats").get("chat-1") !== undefined) {
     fail("teammate must NOT see another user's workspace doc");
   }
@@ -184,13 +152,10 @@ await new Promise((r) => setTimeout(r, 100));
   memberB.close();
   deviceA2.close();
 
-  // Wrong org claim rejected at the Worker.
   const wrongOrg = await fetch(`${base}/workspace/${orgId}/tail?token=mallory@org-other`);
   if (wrongOrg.status !== 403) fail(`wrong-org tail expected 403, got ${wrongOrg.status}`);
-  // No org claim at all is rejected too.
   const noOrg = await fetch(`${base}/workspace/${orgId}/tail?token=${token}`);
   if (noOrg.status !== 403) fail(`no-org tail expected 403, got ${noOrg.status}`);
-  // A member can read the workspace tail (empty messages — shape only).
   const memberTail = await fetch(`${base}/workspace/${orgId}/tail?token=alice@${orgId}`);
   if (memberTail.status !== 200) fail(`member workspace tail ${memberTail.status}`);
   ok("workspace room: org membership enforced (403 for outsiders)");
@@ -198,7 +163,6 @@ await new Promise((r) => setTimeout(r, 100));
   deviceA1.close();
 }
 
-// ── device room ───────────────────────────────────────────────────────────
 {
   const { encodeDeviceFrame, decodeDeviceFrame } = await import("./device-frame.mjs");
   const host = new WebSocket(`${wsBase}/device/${deviceId}/ws?token=${token}&role=host`);
@@ -212,7 +176,6 @@ await new Promise((r) => setTimeout(r, 100));
     if (typeof e.data === "string") return;
     const frame = decodeDeviceFrame(new Uint8Array(e.data));
     hostFrames.push(frame);
-    // echo rpc payloads back to the sender
     if (frame.header.k === "rpc" && frame.header.from) {
       host.send(
         encodeDeviceFrame(
@@ -241,7 +204,6 @@ await new Promise((r) => setTimeout(r, 100));
   if (echoed !== "hello-host") fail(`device echo got ${echoed}`);
   ok("device room rpc echo (client→host→client)");
 
-  // intruder cannot join the device room
   const evil = new WebSocket(`${wsBase}/device/${deviceId}/ws?token=evil&role=client`);
   const evilResult = await new Promise((resolve) => {
     evil.onopen = () => resolve("open");
@@ -251,7 +213,6 @@ await new Promise((r) => setTimeout(r, 100));
   if (evilResult === "open") fail("intruder joined device room");
   ok("device room ownership enforced");
 
-  // sidecar slot
   const post = await fetch(`${base}/device/${deviceId}/sidecar/repos?token=${token}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -262,7 +223,6 @@ await new Promise((r) => setTimeout(r, 100));
   if (got.repos?.[0]?.name !== "x") fail("sidecar round-trip");
   ok("device sidecar slot round-trip");
 
-  // nudge: live delivery to the connected host
   const nudge = await fetch(`${base}/device/${deviceId}/nudge?token=${token}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -278,8 +238,7 @@ await new Promise((r) => setTimeout(r, 100));
   host.close();
   client.close();
 
-  // nudge: queued while host offline, replayed on rejoin
-  await new Promise((r) => setTimeout(r, 200)); // let the close land
+  await new Promise((r) => setTimeout(r, 200));
   const queued = await fetch(`${base}/device/${deviceId}/nudge?token=${token}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -301,10 +260,7 @@ await new Promise((r) => setTimeout(r, 100));
   host2.close();
 }
 
-// ── absorbed auth routes ──────────────────────────────────────────────────
 {
-  // Dev instances have no WORKOS_API_KEY: secret-bearing routes answer 501
-  // (matching the old apps/server behavior when WorkOS is unconfigured).
   const exchange = await fetch(`${base}/auth/exchange`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -319,7 +275,6 @@ await new Promise((r) => setTimeout(r, 100));
   if (refresh.status !== 501) fail(`auth refresh expected 501 in dev, got ${refresh.status}`);
   ok("auth exchange/refresh answer 501 without WORKOS_API_KEY");
 
-  // The headless callback needs no WorkOS config: it just renders state.code.
   const cb = await fetch(`${base}/auth/cli/callback?code=abc123&state=xyz789`);
   if (cb.status !== 200) fail(`cli callback ${cb.status}`);
   const page = await cb.text();
@@ -329,7 +284,6 @@ await new Promise((r) => setTimeout(r, 100));
   ok("auth cli callback renders paste code");
 }
 
-// ── reconnect: new client with existing state catches up incrementally ───
 {
   const clientC = new LoroWebsocketClient({ url: `${wsBase}/session/${chatId}/ws?token=${token}` });
   await clientC.waitConnected();

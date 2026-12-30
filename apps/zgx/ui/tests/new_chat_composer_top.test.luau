@@ -1,6 +1,3 @@
--- A new chat's composer stands by its top: what's written in it grows it down,
--- moving nothing above, unless it would run off the page's foot.
-
 local function top_and_height(app: any): (number, number)
 	local line = app:tree("#chat-composer"):match("[^\n]+") or ""
 	local y, h = line:match(" %-?%d+,(%-?%d+) %d+x(%d+)")
@@ -37,7 +34,6 @@ test("a new chat's composer keeps its top as its draft grows and shrinks", funct
 	expect(grown > tall).to_be(true)
 	expect(math.abs(grown_top - top) <= 1).to_be(true)
 	app:frames(30)
-	-- All of it deleted: it eases back, its top still, however long it's left.
 	app:set_state("chat.composer.text", "")
 	for _ = 1, 40 do
 		app:frames(1)
@@ -65,7 +61,6 @@ test("what a draft grows it down to still takes the pointer, and a send goes as 
 	local top = top_and_height(app)
 	app:type('role:textbox "Message"', draft(5))
 	app:frames(40)
-	-- (The footer's chips stand below where it was empty: past its row.)
 	app:click('role:button "Model"')
 	app:frames(20)
 	expect(app:has('role:option "Sonnet"') or app:has('~"Reasoning"') or app:has('~"REASONING"')).to_be(true)
@@ -74,7 +69,6 @@ test("what a draft grows it down to still takes the pointer, and a send goes as 
 	app:click('role:button "Send message"')
 	app:frames(90)
 	expect(app:state("calls")).to_contain("send")
-	-- Docked at the foot, as a session's.
 	local docked = top_and_height(app)
 	expect(docked > top).to_be(true)
 end)

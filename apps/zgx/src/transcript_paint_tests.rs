@@ -1,14 +1,3 @@
-//! The transcript as it is drawn: a long chat opened and scrolled, its rows
-//! built ahead in spare time (`zgx::spare`) as Zeron.app's are, keeps its
-//! message rows apart in every frame's layout, and each frame drawn only where
-//! damaged (as a window draws it) shows exactly what a whole repaint does.
-//! Also with other chats' long messages folded behind Show more, and with
-//! rows that come whole after they show, as a synced chat's do. (Nov 10,
-//! beta.4: a chat opened with rows drawn over one another and copies of a
-//! bubble's lines at old places, which leaving and coming back cleared. Not
-//! reproduced here, nor in a fixture window: these hold the ways it was
-//! looked for.)
-
 use std::path::PathBuf;
 
 use zgx::scene::Rect;
@@ -22,25 +11,12 @@ fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
-/// Two copies of the same app driven alike: one drawn as a window draws it
-/// (only where damaged, scroll copies reused), one drawn whole each frame.
-/// Their pixels after each frame, and where they differ.
 fn drawn_against_whole(command: &str) -> Vec<String> {
     drawn_against_whole_then(command, None, false)
 }
-/// `then`: a command run once it has opened (rows coming whole). `back`:
-/// once scrolled up into it, the chat left for another and come back to, as
-/// the session page puts the view back on the message it was on.
 fn drawn_against_whole_then(command: &str, then: Option<&str>, back: bool) -> Vec<String> {
-    // (One test drawing at a time: renderers on one device in parallel
-    // tests read each other's frames, as zgx-gpu's own pixel tests say.)
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _gpu = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    // (Both on one clock, the test's, a frame's time a refresh: what moves by
-    // `ui.now()` (a glide, a fold, words fading in) stands at the same point
-    // in both, however far apart in wall time their frames ran. On the wall
-    // clock a loaded machine could draw them at different points of an
-    // animation, and they'd differ with no paint at fault.)
     let clock = zgx::clock::VirtualClock::new();
     let mut at = std::time::Duration::ZERO;
     let fixture = ui().join("chat_fixture.luau");
@@ -154,13 +130,17 @@ fn a_long_chat_come_back_to_mid_scroll_draws_what_a_whole_repaint_draws() {
 }
 
 #[test]
+fn a_long_thread_opened_and_scrolled_draws_what_a_whole_repaint_draws() {
+    let misses = drawn_against_whole("long_thread");
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+#[test]
 fn a_long_chat_of_other_chats_messages_opened_and_scrolled_draws_what_a_whole_repaint_draws() {
     let misses = drawn_against_whole("long_chat_cross");
     assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
-/// The transcript's message rows, in the tree's order: each one's top and
-/// height. (A message is an `article`, the rows' outer box the line above.)
 fn rows(app: &mut TestApp) -> Vec<(String, f32, f32)> {
     let tree = app.tree();
     let mut out = Vec::new();
@@ -176,7 +156,6 @@ fn rows(app: &mut TestApp) -> Vec<(String, f32, f32)> {
         if inside && indent <= depth {
             break;
         }
-        // A message: an article.
         if inside && line.contains(" article ") {
             let mut parts = line.split_whitespace().rev();
             let (Some(size), Some(place)) = (parts.next(), parts.next()) else {

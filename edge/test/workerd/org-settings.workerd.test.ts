@@ -3,10 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import { handleAuthRoute } from "../../src/auth-routes";
 import type { Env } from "../../src/env";
 
-// The account and org settings routes (/auth/me, /auth/orgs/{id}/…). WorkOS
-// is the fake in workos-fake.ts (outbound host api.workos.com), shared by
-// every test here: each test uses its own users and orgs.
-
 const edgeEnv = { ...(env as unknown as Env), WORKOS_API_KEY: "sk_test" };
 
 const directory = () => env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("users1"));
@@ -44,7 +40,6 @@ interface FakeState {
 
 const workos = async (): Promise<FakeState> => (await fetch("https://api.workos.com/__state")).json();
 
-/** A WorkOS user with a membership in `orgId`; answers the ids. */
 const member = async (orgId: string, role: "admin" | "member", profile: Record<string, string> = {}) => {
   const userId = newId("user");
   const email = `${newId("person")}@example.net`;
@@ -53,7 +48,6 @@ const member = async (orgId: string, role: "admin" | "member", profile: Record<s
   return { userId, email, membershipId: membership.id! };
 };
 
-/** An org with an admin and a member. */
 const org = async () => {
   const orgId = newId("org");
   return { orgId, admin: await member(orgId, "admin"), member: await member(orgId, "member") };
@@ -105,7 +99,6 @@ describe("/auth/me", () => {
 
   it("splits a new name at the first space, in WorkOS and the directory", async () => {
     const { userId, email } = await member(newId("org"), "member", { first_name: "Old" });
-    // The directory knows the user (the webhook landed) and they hold a username.
     const seeded = (await workos()).users.find((u) => u.id === userId)!;
     await directory().upsert({ ...seeded, email, profile_picture_url: null, created_at: seeded.updated_at } as never);
     const username = `n${crypto.randomUUID().replaceAll("-", "").slice(0, 10)}`;
@@ -159,7 +152,6 @@ describe("/auth/me", () => {
 describe("GET /auth/orgs/{id}/members", () => {
   it("lists members by membership id, never by user id", async () => {
     const { orgId, admin, member: m } = await org();
-    // The admin is in the directory, with a username; the member only in WorkOS.
     const seeded = (await workos()).users.find((u) => u.id === admin.userId)!;
     await directory().upsert({
       ...seeded,
@@ -315,7 +307,6 @@ describe("the org admin routes", () => {
 
   it("map WorkOS's invalid_role to 400 invalid_role", async () => {
     const { orgId, admin, member: m } = await org();
-    // As where the environment has no `admin` role.
     await workosControl("__fail", {
       path: `/user_management/organization_memberships/${m.membershipId}`,
       method: "PUT",
@@ -387,13 +378,11 @@ describe("org invitations", () => {
       ["again@example.net", "pending"]
     ]);
 
-    // A revoked one isn't resent.
     expect(await call("POST", path, admin.userId)).toEqual({ status: 409, body: { error: "not_pending" } });
   });
 
   it("counts a resend against the hourly invitation quota", async () => {
     const { orgId, admin } = await org();
-    // The hour's 20, ten at a time.
     const emails = Array.from({ length: 10 }, (_, i) => `q${i}-${newId("x")}@example.net`);
     for (let i = 0; i < 2; i++) {
       await call("POST", `/auth/orgs/${orgId}/invitations`, admin.userId, { emails: emails.map((e) => `${i}${e}`) });

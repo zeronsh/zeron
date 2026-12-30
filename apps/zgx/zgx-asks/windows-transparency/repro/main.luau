@@ -1,6 +1,3 @@
--- `zgx run repro/main.luau` on Windows, then flip Settings →
--- Personalization → Colors → Transparency effects. The line should follow
--- the switch, and the card over the stripe turn opaque with it.
 local prefers = ui.prefers :: any
 
 return ui.column {
@@ -20,7 +17,6 @@ return ui.column {
 		relative = true,
 		w = 240,
 		h = 120,
-		-- What the card should hide once transparency is off.
 		ui.div { absolute = true, left = -40, top = 40, w = 320, h = 40, bg = "#ff5f6d" },
 		ui.div {
 			absolute = true,

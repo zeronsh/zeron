@@ -1,12 +1,3 @@
--- A reply streaming in is parsed for what's new alone (ds/markdown_find
--- `parse` with a key, ds/math_source `feed`), and comes out exactly as the
--- whole text read from its start would: random markdown (math, prices,
--- fences, inline code, escapes, lists, tables, pictures, HTML, link
--- definitions) cut into random chunks, each step checked against the whole
--- read (ui/markdown_stream_fixture.luau runs the checks).
-
--- A check's result over `seeds` (a few at a time: a command has a time
--- budget), "ok" or what went wrong first.
 local function check(name: string, seeds: number?, batch: number?): string
 	local app = mount("markdown_stream_fixture.luau")
 	local step = batch or 25

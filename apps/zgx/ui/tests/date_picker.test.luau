@@ -1,7 +1,3 @@
--- The date picker (ds/date_picker) on ui/date_picker_fixture.luau: March
--- 2026, chosen the 10th at 10:00, nothing before the 5th at 9:20. March
--- 2026 starts on a Sunday, so day N stands in cell N.
-
 local VALUE = "dp_value"
 local CHANGES = "dp_changes"
 
@@ -12,7 +8,6 @@ local function open(): any
 	return app
 end
 
--- The value's date and time on this Mac's clock: "2026-03-10 10:00".
 local function chosen(app: any): string
 	local v = app:state(VALUE)
 	if v == nil then
@@ -30,10 +25,8 @@ test("DatePicker: opens on the value's month, the chosen day where it falls", fu
 	expect(cell(app, 1)).to_be("1")
 	expect(cell(app, 10)).to_be("10")
 	expect(cell(app, 31)).to_be("31")
-	-- (March fits five weeks: no sixth row of April's days.)
 	expect(app:has("#dp-day-42")).to_be(false)
 	expect(chosen(app)).to_be("2026-03-10 10:00")
-	-- May 2026 starts on a Friday and runs into a sixth week.
 	app:click("#dp-next")
 	app:frames(10)
 	app:click("#dp-next")
@@ -55,13 +48,11 @@ test("DatePicker: the next month renames the days in place, and a day there keep
 	local app = open()
 	app:click("#dp-next")
 	app:frames(2)
-	-- April 2026 starts on a Wednesday: March's last three days first.
 	expect(cell(app, 1)).to_be("29")
 	expect(cell(app, 4)).to_be("1")
 	app:click("#dp-day-18")
 	app:frames(2)
 	expect(chosen(app)).to_be("2026-04-15 10:00")
-	-- And back.
 	app:click("#dp-previous")
 	app:frames(2)
 	expect(cell(app, 1)).to_be("1")
@@ -70,7 +61,6 @@ end)
 
 test("DatePicker: a day before min can't be picked, nor a month before its own shown", function()
 	local app = open()
-	-- (A press on a day it won't take: failing to land, or landing on nothing.)
 	pcall(function()
 		app:click("#dp-day-3")
 	end)
@@ -83,7 +73,6 @@ test("DatePicker: a day before min can't be picked, nor a month before its own s
 	app:frames(2)
 	expect(cell(app, 1)).to_be("1")
 	expect(cell(app, 10)).to_be("10")
-	-- min's own day can be: at the time it holds, past min's.
 	app:click("#dp-day-5")
 	app:frames(2)
 	expect(chosen(app)).to_be("2026-03-05 10:00")
@@ -93,7 +82,6 @@ test("DatePicker: a time changes the time of day, keeping the day", function()
 	local app = open()
 	app:click("#dp-time")
 	app:frames(10)
-	-- Every 15 minutes from midnight: 10:30 is the 43rd.
 	app:click("#select-option-43")
 	app:frames(10)
 	expect(chosen(app)).to_be("2026-03-10 10:30")
@@ -105,7 +93,6 @@ test("DatePicker: on min's day, the times before min can't be taken", function()
 	app:frames(2)
 	app:click("#dp-time")
 	app:frames(10)
-	-- 9:15, before min's 9:20.
 	pcall(function()
 		app:click("#select-option-38")
 	end)
@@ -128,11 +115,9 @@ test("DatePicker: the arrows move between days, Page Down a month, Enter picks",
 	app:key("Enter")
 	app:frames(2)
 	expect(chosen(app)).to_be("2026-04-18 10:00")
-	-- (April showing now.)
 	expect(cell(app, 4)).to_be("1")
 end)
 
--- A node's identity in the tree (`@n`), by its id.
 local function node(app: any, id: string): string?
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(`#{id} `, 1, true) or line:find(`#{id}$`) then
@@ -161,7 +146,6 @@ test("DatePicker: a time between the steps is offered where it falls", function(
 	app:frames(2)
 	app:click("#dp-time")
 	app:frames(10)
-	-- After 10:00 (the 41st), before 10:15.
 	expect(app:text("#select-option-42")).to_contain("10:07")
 	app:click("#select-option-44")
 	app:frames(10)

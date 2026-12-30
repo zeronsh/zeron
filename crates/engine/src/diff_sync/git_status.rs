@@ -16,8 +16,6 @@ fn state(code: u8) -> Option<GitFileState> {
     })
 }
 
-/// Porcelain -z paths are literal (including spaces/newlines), destination first
-/// for renames. Never turn a truncated record or invalid UTF-8 into a clean row.
 pub(super) fn parse(bytes: &[u8], truncated: bool) -> (Vec<GitFileStatus>, bool) {
     let mut complete = !truncated && (bytes.is_empty() || bytes.ends_with(&[0]));
     let mut records = bytes.split(|b| *b == 0).peekable();
@@ -56,8 +54,6 @@ pub(super) fn parse(bytes: &[u8], truncated: bool) -> (Vec<GitFileStatus>, bool)
         });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    // A staged deletion followed by an untracked replacement has two records
-    // for one path. Preserve both sides instead of letting the last one win.
     let mut merged: Vec<GitFileStatus> = Vec::with_capacity(files.len());
     for file in files {
         if let Some(previous) = merged.last_mut().filter(|p| p.path == file.path) {
@@ -84,8 +80,6 @@ pub(super) fn publish(
     files: Vec<GitFileStatus>,
     complete: bool,
 ) {
-    // Hold the entries lock through publication so a removed checkout cannot
-    // be resurrected by an in-flight capture.
     let entries = lock(&inner.entries);
     if !entries.contains_key(&entry.identity.id) {
         return;

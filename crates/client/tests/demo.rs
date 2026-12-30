@@ -1,7 +1,3 @@
-//! Demo mode end to end: the offline dataset through the real registry and
-//! session pipeline (view derivation, ledger commands, echo adoption,
-//! streaming, the shared queue, questions, interrupts).
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -58,11 +54,11 @@ fn front_page_mirrors_the_desktop_sidebar() {
             ("Mobile", vec!["chat-ios-scroll", "chat-ios-keyboard"]),
         ]
     );
-    // Recency order; archived + child chats never appear.
     assert_eq!(
         ids(&ws.front.recent),
         [
             "chat-visuals",
+            "chat-release",
             "chat-cjk",
             "chat-home",
             "chat-deploy",
@@ -106,7 +102,6 @@ fn front_page_mirrors_the_desktop_sidebar() {
     let zeron = ws.project("space-zeron").unwrap();
     assert_eq!(zeron.indicator, ChatIndicator::AwaitingInput);
     assert!(zeron.unseen_count >= 2);
-    // Clones of one repository are one project, with one name and color.
     let clone = ws.project("space-zeron-vps").unwrap();
     assert_eq!(clone.group_key, zeron.group_key);
     assert_eq!(clone.group_name, "zeron");
@@ -146,8 +141,6 @@ fn sidebar_writes_reorder_the_front_page() {
     let later = ws.front.sections.iter().find(|s| s.id == section).unwrap();
     assert_eq!(ids(&later.sessions), ["chat-deploy"]);
     assert!(!ids(&ws.front.recent).contains(&"chat-deploy"));
-    // A section lists its members in their placed order, as desktop does,
-    // and a placement out of Pinned unpins.
     let members = |client: &Client| {
         let ws = client.workspace();
         ids(&ws
@@ -180,7 +173,6 @@ fn sidebar_writes_reorder_the_front_page() {
         )
         .unwrap();
     assert_eq!(members(&client), ["chat-deploy", "chat-home"]);
-    // A drop into Pinned lands between its neighbours.
     client
         .pin_session_at("chat-home", None, Some("chat-picker".into()))
         .unwrap();
@@ -217,7 +209,6 @@ fn sidebar_writes_reorder_the_front_page() {
 fn send_streams_a_reply_and_adopts_the_echo() {
     let (client, _dir) = demo(fast());
     let session = client.open_session("chat-home").unwrap();
-    // On screen: the finished turn is stamped seen (Idle, not Completed).
     session.set_view_attached(true);
     let before = session.snapshot();
     assert!(before.hydrated);
@@ -230,7 +221,6 @@ fn send_streams_a_reply_and_adopts_the_echo() {
     let SendOutcome::Started { message_id } = outcome else {
         panic!("idle chat starts a turn: {outcome:?}");
     };
-    // Optimistic echo, instantly.
     let echo = session.snapshot();
     assert_eq!(echo.pending.len(), 1);
     assert_eq!(echo.pending[0].message_id, message_id);
@@ -265,11 +255,9 @@ fn send_streams_a_reply_and_adopts_the_echo() {
     assert!(rx.try_iter().count() > 0, "watch follows the stream");
     assert!(after.pending.is_empty());
     assert_eq!(after.transcript_len, 4);
-    // Settled entries keep their shared message across every update.
     assert!(Arc::ptr_eq(&after.entries[0].message, &first_message));
     let reply = after.transcript().last().unwrap();
     assert!(reply.message.parts.len() >= 4, "reasoning + text + tools");
-    // The row settles just after the transcript does.
     wait_for("row idle", Duration::from_secs(5), || {
         client.workspace().session("chat-home").unwrap().indicator == ChatIndicator::Idle
     });
@@ -310,7 +298,6 @@ fn questions_answer_through_respond_input() {
     wait_for("question", Duration::from_secs(10), || {
         session.composer().open_input.is_some()
     });
-    // The host publishes the question, then flips the chat's status.
     wait_for("awaiting input", Duration::from_secs(5), || {
         client.workspace().session("chat-deploy").unwrap().indicator == ChatIndicator::AwaitingInput
     });
@@ -534,7 +521,6 @@ fn idle_chat_send_completes_and_stops_working() {
 fn steering_while_busy_sends_a_steer_not_a_queue_row() {
     let (client, _dir) = demo(DemoOptions::default());
     let session = client.open_session("chat-home").unwrap();
-    // The composer learns mid-turn steering from the host's live catalog.
     let host = session.composer().host.device_id.clone();
     zeron_client::runtime::shared().block_on(client.list_harnesses(&host));
     session.send(SendRequest::text("first")).unwrap();
@@ -548,7 +534,6 @@ fn steering_while_busy_sends_a_steer_not_a_queue_row() {
             ..SendRequest::text("also this")
         })
         .unwrap();
-    // A parked row's only exit on mobile was an interrupting Send now.
     assert!(
         matches!(outcome, SendOutcome::Steered { .. }),
         "steer, not queue: {outcome:?}"
@@ -569,7 +554,6 @@ fn queueing_while_busy_at_realistic_speed() {
         panic!("a running turn parks the send on the queue");
     };
     assert_eq!(session.composer().queue.len(), 1);
-    // The queued row delivers once the first turn ends.
     wait_for("queued row delivered", Duration::from_secs(60), || {
         session.composer().queue.is_empty() && session.snapshot().entry(&queue_id).is_some()
     });
@@ -580,7 +564,6 @@ fn queueing_while_busy_at_realistic_speed() {
 
 #[test]
 fn sends_to_an_offline_host_park_as_queued_not_working() {
-    // chat-blog lives on the Mac Studio, which is offline in the demo.
     let (client, _dir) = demo(fast());
     let session = client.open_session("chat-blog").unwrap();
     assert!(!session.composer().host.online);
@@ -597,14 +580,11 @@ fn sends_to_an_offline_host_park_as_queued_not_working() {
     assert!(!snap.working, "a parked send is not a running turn");
     assert!(!composer.live.turn_running && !composer.live.can_interrupt);
     assert!(composer.delivery_degraded);
-    // The sidebar still shows the send in flight (desktop display_status_for).
     let row = client.workspace().session("chat-blog").unwrap().clone();
     assert_eq!(row.send_state, Some(zeron_client::SendState::Queued));
     assert_eq!(row.host_indicator, ChatIndicator::Idle);
 }
 
-/// A provider change goes through only where the chat's host switches
-/// providers; a model change goes through anywhere.
 #[test]
 fn provider_switch_needs_a_host_that_switches() {
     let (client, _dir) = demo(fast());
@@ -621,25 +601,19 @@ fn provider_switch_needs_a_host_that_switches() {
         config.model = None;
         (client.set_session_config(chat, &config), config.harness)
     };
-    // The Mac advertises provider switching.
     let (result, harness) = switched("chat-veil");
     result.expect("a host that switches takes the change");
     assert_eq!(client.session_config("chat-veil").unwrap().harness, harness);
-    // The studio's engine predates it: the chat keeps its provider.
     let before = client.session_config("chat-blog").unwrap();
     let (result, _) = switched("chat-blog");
     let error = result.expect_err("an older host refuses").to_string();
     assert!(error.contains("newer Zeron"), "{error}");
     assert_eq!(client.session_config("chat-blog").unwrap(), before);
-    // A model change on the same provider is not a switch.
     let mut model = before.clone();
     model.model = Some("another-model".into());
     client.set_session_config("chat-blog", &model).unwrap();
 }
 
-/// The Activity view's data: a wait reads as Waiting (stoppable when it's a
-/// process), sleep is a synced write that reads back as Asleep, its time
-/// passing reads as woke until seen, and waking clears it.
 #[test]
 fn activity_sleep_wake_and_stop_waiting() {
     let (client, _dir) = demo(fast());
@@ -654,11 +628,9 @@ fn activity_sleep_wake_and_stop_waiting() {
     let scroll = ws.session("chat-ios-scroll").unwrap();
     assert!(scroll.sleep_until_ms.is_none());
     assert!(scroll.woke_at_ms.is_some_and(|at| at < now), "its time came");
-    // Nothing else sleeps or waits.
     assert!(ws.session("chat-deploy").unwrap().sleep_until_ms.is_none());
     assert!(!ws.session("chat-veil").unwrap().waits_on_process);
 
-    // Sleep, then wake.
     let later = now + 3_600_000;
     client.sleep_session("chat-deploy", Some(later)).unwrap();
     let row = client.workspace().session("chat-deploy").unwrap().clone();
@@ -669,13 +641,11 @@ fn activity_sleep_wake_and_stop_waiting() {
     assert!(row.sleep_until_ms.is_none() && row.woke_at_ms.is_none());
     assert!(client.sleep_session("no-such-chat", Some(later)).is_err());
 
-    // Seeing a woken chat settles it.
     client.mark_seen("chat-ios-scroll");
     wait_for("woke settles once seen", Duration::from_secs(5), || {
         client.workspace().session("chat-ios-scroll").unwrap().woke_at_ms.is_none()
     });
 
-    // Stop waiting: the host ends the wait, and the turn reads as finished.
     let stopped = zeron_client::runtime::shared().block_on(client.stop_waiting("chat-ios-keyboard")).unwrap();
     assert!(stopped);
     wait_for("the wait ends", Duration::from_secs(5), || {
@@ -684,4 +654,58 @@ fn activity_sleep_wake_and_stop_waiting() {
     });
     let again = zeron_client::runtime::shared().block_on(client.stop_waiting("chat-ios-keyboard")).unwrap();
     assert!(!again, "nothing left to stop");
+}
+
+#[test]
+fn delegation_lists_its_children_as_subagents_and_answers_them_in_their_own_chats() {
+    let (client, _dir) = demo(fast());
+    let ws = client.workspace();
+    let parent = ws.session("chat-release").unwrap().clone();
+    assert!(parent.child_asks);
+    assert_eq!(parent.indicator, ChatIndicator::AwaitingInput);
+    assert_eq!(parent.waiting_on.len(), 3, "{:?}", parent.waiting_on);
+    assert!(parent.waiting_on[0].starts_with("Codex · "), "another device, named: {:?}", parent.waiting_on);
+    assert!(parent.waiting_on.iter().any(|w| w.ends_with("Draft the release notes")));
+    let children = ws.children("chat-release");
+    assert_eq!(children.len(), 4);
+    assert!(children.iter().all(|c| c.delegated));
+    assert!(ws.children("chat-veil").iter().all(|c| !c.delegated));
+    assert!(!ws.front.recent.iter().any(|r| r.id.starts_with("chat-release-")));
+
+    let session = client.open_session("chat-release").unwrap();
+    let subagents = session.subagents();
+    let listed: Vec<(&str, bool)> = subagents
+        .iter()
+        .filter_map(|s| match &s.origin {
+            zeron_client::SubagentOrigin::Delegated { chat_id, asks, .. } => Some((chat_id.as_str(), *asks)),
+            zeron_client::SubagentOrigin::Native => None,
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("chat-release-audit", true),
+            ("chat-release-notes", false),
+            ("chat-release-branch", true),
+            ("chat-release-bench", false),
+        ]
+    );
+    assert!(matches!(&subagents[0].origin, zeron_client::SubagentOrigin::Delegated { device_name: Some(_), .. }));
+    assert_eq!(subagents[3].state, zeron_client::SubagentState::Done);
+
+    let child = client.open_session("chat-release-audit").unwrap();
+    wait_for("the child's ask", Duration::from_secs(10), || child.composer().open_input.is_some());
+    let input = child.composer().open_input.clone().unwrap();
+    assert!(zeron_proto::is_approval(&input.questions));
+    child
+        .respond_input(&input.request_id, vec![zeron_proto_answer(&input.questions[0].id, "Yes")])
+        .unwrap();
+    wait_for("answered", Duration::from_secs(10), || child.composer().open_input.is_none());
+    let child = client.open_session("chat-release-branch").unwrap();
+    wait_for("the question", Duration::from_secs(10), || child.composer().open_input.is_some());
+    let input = child.composer().open_input.clone().unwrap();
+    assert!(!zeron_proto::is_approval(&input.questions));
+    assert_eq!(input.questions[0].options, ["main", "release/0.3", "next"]);
+
+    assert!(session.composer().live.can_interrupt);
 }

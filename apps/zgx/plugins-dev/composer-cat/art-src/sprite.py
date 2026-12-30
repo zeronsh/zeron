@@ -1,24 +1,18 @@
 #!/usr/bin/env python3
-"""The composer cat's sprite, placed by hand: a 28x24 grid, one character a
-pixel, frames as small changes to the idle frame. Writes art/cat-<frame>.png
-(1x, palette colours, alpha 0 or 255: no smoothing anywhere).
-
-    python3 sprite.py [preview.png]
-"""
 import sys
 from pathlib import Path
 from PIL import Image
 
 PALETTE = {
     ".": None,
-    "o": (27, 26, 31),     # outline
-    "b": (74, 72, 84),     # body
-    "h": (99, 96, 110),    # light on the left
-    "d": (58, 56, 66),     # shade on the right
-    "w": (182, 177, 194),  # muzzle, chest, paws
-    "i": (125, 106, 128),  # inside the ears
-    "e": (215, 226, 125),  # eyes
-    "n": (224, 154, 166),  # nose
+    "o": (27, 26, 31),
+    "b": (74, 72, 84),
+    "h": (99, 96, 110),
+    "d": (58, 56, 66),
+    "w": (182, 177, 194),
+    "i": (125, 106, 128),
+    "e": (215, 226, 125),
+    "n": (224, 154, 166),
 }
 
 IDLE = [
@@ -48,11 +42,7 @@ IDLE = [
     "............................",
 ]
 
-# The tail, from behind the right haunch, curling up: each frame's cells
-# (x, y, colour) drawn over the body's right (behind the haunch's outline).
 def tail(path):
-    """A tail two pixels thick along `path` (each point and the one to its
-    right), outlined, its last two points the pale tip."""
     body = []
     for (x, y) in path:
         body += [(x, y), (x + 1, y)]
@@ -68,9 +58,7 @@ def tail(path):
     return cells
 
 TAILS = {
-    # at rest: out from the haunch and up in a curve
     "rest": [(18, 20), (19, 19), (20, 18), (21, 17), (21, 16), (22, 15), (22, 14), (22, 13), (21, 12), (21, 11), (20, 10)],
-    # a flick: the tip swings out, then back over
     "out": [(18, 20), (19, 19), (20, 18), (21, 17), (22, 16), (23, 15), (24, 14), (24, 13), (25, 12), (25, 11), (24, 10)],
     "over": [(18, 20), (19, 19), (20, 18), (20, 17), (20, 16), (20, 15), (19, 14), (19, 13), (18, 12), (18, 11), (19, 10)],
 }
@@ -78,7 +66,6 @@ TAILS = {
 def frame(eyes="open", tail_at="rest", ear="up"):
     g = [list(r) for r in IDLE]
     assert all(len(r) == 28 for r in g) and len(g) == 24
-    # The tail behind the body: only where nothing of the body is.
     for (x, y), c in tail(TAILS[tail_at]).items():
         if 0 <= x < 28 and 0 <= y < 24 and g[y][x] == ".":
             g[y][x] = c
@@ -89,7 +76,6 @@ def frame(eyes="open", tail_at="rest", ear="up"):
         for x in (5, 6, 11, 12):
             g[8][x] = "o"
     if ear == "twitch":
-        # the right ear flicks flat, out to the side
         for x in (12, 13, 14):
             g[1][x] = "."
         for x, c in zip(range(11, 16), ".oooo"):

@@ -89,19 +89,11 @@ import uniffi.zeron_core.KeyModifiers
 import uniffi.zeron_core.TerminalKey
 import uniffi.zeron_core.TerminalPhase
 
-/** Tap: for the next key. Tap again while armed: locked. Again: off. */
 enum class Latch { Off, Once, Locked }
 
-/** The terminal's page tone (iOS `TerminalViewController.background`). */
 @Composable
 fun terminalBackground(): Color = if (LocalDarkTheme.current) Color(0xFF090909) else Color(0xFFFAFAFB)
 
-/**
- * A chat's terminal: a shell on the chat's host, in its folder (iOS
- * `TerminalViewController`). The title switches between the chat's
- * terminals (and opens another); the key bar rides the keyboard; connection,
- * exit and reconnect states show on a pill at the bottom.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun TerminalScreen(
@@ -110,7 +102,6 @@ fun TerminalScreen(
     terminalId: String? = null,
     onBack: () -> Unit,
     script: List<String> = emptyList(),
-    /** The keyboard comes up with a new shell on a phone; beside other columns it waits for a tap. */
     raiseKeyboard: Boolean = true,
 ) {
     val client by model.client.collectAsState()
@@ -120,7 +111,6 @@ fun TerminalScreen(
     val density = LocalDensity.current.density
     val store = model.terminals
     RequestLocalNetworkOnce(model, wanted = model.row(chatId)?.isCloud == false)
-    // Re-read the chat's tabs when they come, go, or change phase.
     var storeRevision by remember { mutableIntStateOf(0) }
     LaunchedEffect(chatId) { store.changes.collect { if (it == chatId) storeRevision++ } }
     val tabs = remember(storeRevision, client) { store.tabs(chatId) }
@@ -130,7 +120,6 @@ fun TerminalScreen(
     var opening by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     var focused by remember { mutableStateOf(false) }
-    // The key bar rides the software keyboard (a hardware keyboard needs neither).
     val imeUp = androidx.compose.foundation.layout.WindowInsets.isImeVisible
     var hasContent by remember { mutableStateOf(false) }
     var ctrl by remember { mutableStateOf(Latch.Off) }
@@ -138,7 +127,6 @@ fun TerminalScreen(
     var terminal by remember { mutableStateOf<TerminalView?>(null) }
     var pendingScript by remember { mutableStateOf(script) }
 
-    // Pair with the host while the screen slides in.
     LaunchedEffect(chatId) { client?.warmDirect(chatId) }
 
     fun show(tab: TerminalTab) {
@@ -160,7 +148,6 @@ fun TerminalScreen(
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                 show(tab)
                 if (raiseKeyboard) view.post { terminal?.showKeyboard() }
-                // A screenshot script to type once the shell is up (debug launch extra).
                 val lines = pendingScript
                 pendingScript = emptyList()
                 if (lines.isNotEmpty()) launch {
@@ -208,7 +195,6 @@ fun TerminalScreen(
     LaunchedEffect(dark) { store.dark = dark }
 
     Column(Modifier.fillMaxSize().background(terminalBackground())) {
-        // Header: back, the tab switcher, new terminal and the menu.
         Row(
             Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -299,7 +285,6 @@ fun TerminalScreen(
                     )
                 }
             }
-            // A spinner until the shell paints something.
             val loading = opening || (phase is TerminalPhase.Connecting && !hasContent && tab?.hasContentNow() != true)
             androidx.compose.animation.AnimatedVisibility(loading && failure == null, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.Center)) {
                 LoadingIndicator(Modifier.size(48.dp))
@@ -326,7 +311,6 @@ fun TerminalScreen(
             ) {
                 status?.let { (text, error, action) -> TerminalStatusPill(text, error, spinning = phase is TerminalPhase.Reconnecting, action = action) }
             }
-            // Shows the keyboard again once it's been put away.
             val ended = tab?.isLive == false
             androidx.compose.animation.AnimatedVisibility(
                 !imeUp && !ended && tab != null && status == null,
@@ -341,7 +325,6 @@ fun TerminalScreen(
                 ) { ZIcon(ZIcons.Keyboard, "Show keyboard", Modifier.size(24.dp)) }
             }
         }
-        // The keys a phone keyboard lacks, riding on top of it.
         androidx.compose.animation.AnimatedVisibility(focused && imeUp, enter = fadeIn() + slideInVertically { it }, exit = fadeOut() + slideOutVertically { it }) {
             TerminalKeyBar(
                 ctrl = ctrl,
@@ -366,7 +349,6 @@ fun describeTerminalError(e: Exception): String = when (e) {
     else -> "Couldn't open a terminal"
 }
 
-/** Connection and exit state, with the one way forward. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun TerminalStatusPill(text: String, error: Boolean, spinning: Boolean, action: Pair<String, () -> Unit>?) {
@@ -389,12 +371,6 @@ private fun TerminalStatusPill(text: String, error: Boolean, spinning: Boolean, 
     }
 }
 
-/**
- * The keys a phone keyboard lacks (iOS `TerminalKeyBar`): Esc, Tab, sticky
- * Ctrl and Alt (tap for the next key, tap again to lock), arrows that repeat
- * while held, the shell's usual punctuation, paste, and putting the keyboard
- * away.
- */
 @Composable
 fun TerminalKeyBar(
     ctrl: Latch,
@@ -416,7 +392,6 @@ fun TerminalKeyBar(
     val edge = MaterialTheme.colorScheme.surfaceContainer
     Surface(color = edge, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().height(52.dp), verticalAlignment = Alignment.CenterVertically) {
-            // Keys slide under a soft edge instead of being cut.
             Row(
                 Modifier
                     .weight(1f)
@@ -491,7 +466,6 @@ private fun Key(
     }
 }
 
-/** Arrows: one step on press, then repeat while held. */
 @Composable
 private fun RepeatingKey(@DrawableRes icon: Int, label: String, onKey: () -> Unit) {
     val view = LocalView.current

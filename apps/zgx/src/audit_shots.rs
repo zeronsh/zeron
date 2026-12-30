@@ -1,30 +1,3 @@
-//! Offscreen pictures of the app's screens and the gallery's, for the
-//! gallery-vs-app visual audit: each mounted headless (`TestApp`) and drawn
-//! by zgx's own GPU renderer into a texture, read back as a PNG. No window
-//! opens, so nothing covers the screen and nothing needs Screen Recording.
-//!
-//! Run on purpose (it's ignored), one shot list at a time:
-//!
-//! ```sh
-//! AUDIT_OUT=/path/to/dir AUDIT_SHOTS=shell,gallery:sidebar \
-//!   cargo test --bin zeron-zgx audit_shots -- --ignored --nocapture
-//! ```
-//!
-//! A shot is `<fixture>` (ui/<fixture>_fixture.luau, or a name ending
-//! .luau) or `gallery:<page>`, optionally `@<w>x<h>`, `#<target>` (crop to
-//! a node's box) and `!<command>` / `=<state>:<json>` / `^<target>` (a click) / `+<ms>` (a wait)
-//! steps, joined by `|`:
-//! `gallery:composer|#gallery-demo@1240x820`. `AUDIT_SCALE` (2) is the
-//! pixels a point; `AUDIT_DARK=1` the dark scheme where the screen has one.
-//! What's transparent (the window's glass) is laid on `AUDIT_BACKDROP`
-//! (`#e9e9ee` light, `#1d1d22` dark), the same under both. `AUDIT_WAIT_MS`
-//! lets real time pass before the picture, for what comes over the network.
-//!
-//! Plugins too: `ZERON_ZGX_DEV_PLUGINS` loads plugin folders into each shot
-//! (lent the design system, as the app lends it), and `ZERON_ZGX_DEV_GITHUB`
-//! plays GitHub from a JSON file (src/plugins `dev_plugins`): GitHub's
-//! viewer and board in ui/github_viewer_fixture.luau, github_board_fixture.luau.
-
 use std::path::{Path, PathBuf};
 
 use zgx_gpu::GpuRenderer;
@@ -39,14 +12,10 @@ struct Shot {
 }
 
 enum Step {
-    // Real time passing, frames drawn (`+<ms>`): what comes over the network.
     Wait(u64),
     Command(String),
     Click(String),
-    // A key pressed (`>Tab`, `>Escape`): keyboard modality, as a person's
-    // key would set it (focus rings show after one).
     Key(String),
-    // The pointer resting on a target (`*target`): its hover state.
     Hover(String),
     State(String, serde_json::Value),
 }
@@ -106,18 +75,14 @@ fn hex(s: &str) -> [u8; 3] {
     [(v >> 16) as u8, (v >> 8) as u8, v as u8]
 }
 
-/// Draws `shot` and writes `<out>/<name>.png`.
 fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, String> {
     let script = shot.script.clone();
     let app = TestApp::try_new(|runtime| {
         let host = crate::plugins::lend_design_system(ScriptHost::new(runtime, script.clone()), &script);
-        // (What a window host answers and a test host doesn't.)
         host.action("appearance", |_| {});
         host.action("close", |_| {});
-        // (The network, as every window has it: remote pictures.)
         zgx_run::install_fetcher(&host);
         crate::plugins::dev_plugins(&host);
-        // (Agent visuals, run as a window runs them: ui/visuals_fixture.)
         crate::visuals::register(&host);
         host.shared("zgx.window.size", zgx_script::window_size_value(shot.size.0, shot.size.1));
         host
@@ -130,8 +95,6 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
     for font in crate::fonts() {
         font.map_err(|e| e.to_string())?.install(&mut gpu.text_system().borrow_mut());
     }
-    // The text's language, as a window takes it from the locale shown
-    // (`AUDIT_TEXT_LANGUAGE=zh-Hans`): which faces draw Han characters.
     if let Ok(language) = std::env::var("AUDIT_TEXT_LANGUAGE") {
         gpu.text_system().borrow_mut().set_language(Some(&language));
     }
@@ -139,8 +102,6 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
     app.ui.refresh_text_geometry();
     app.frames(10);
     let mut app = app;
-    // Real time for what comes over the network, before the steps (a page
-    // to click on must have arrived) and again after them.
     let wait = |app: &mut TestApp| {
         if let Some(ms) = std::env::var("AUDIT_WAIT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
             let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -186,7 +147,6 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
         app.settle();
         app.frames(10);
     }
-    // Long enough for entrances and springs to finish.
     app.frames(90);
     wait(&mut app);
     if let Some(error) = app.error() {
@@ -194,14 +154,12 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
     }
     app.ui.prepare_frame();
     let report = app.ui.scene.borrow_mut().flush();
-    // (Everything, not only what changed: the texture starts empty.)
     let _ = report;
     let all = [zgx::scene::Rect { x: 0., y: 0., width: w, height: h }];
     gpu.render(&app.ui.scene.borrow(), &all).map_err(|e| format!("render: {e:?}"))?;
     let mut rgba = gpu.readback().map_err(|e| format!("readback: {e:?}"))?;
     let (pw, ph) = ((w * scale).round() as u32, (h * scale).round() as u32);
 
-    // The glass, laid on one backdrop (premultiplied over it).
     let back = hex(&std::env::var("AUDIT_BACKDROP").unwrap_or_else(|_| if dark { "#1d1d22" } else { "#e9e9ee" }.into()));
     for px in rgba.chunks_exact_mut(4) {
         let a = px[3] as u32;
@@ -211,7 +169,6 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
         px[3] = 255;
     }
 
-    // Cropped to a node's box.
     let (mut x0, mut y0, mut cw, mut ch) = (0u32, 0u32, pw, ph);
     if let Some(target) = &shot.crop {
         let node = app.target(target).map_err(|e| format!("{}: crop {target}: {e}", shot.name))?;
@@ -242,11 +199,9 @@ fn audit_shots() {
     let out = PathBuf::from(std::env::var("AUDIT_OUT").expect("AUDIT_OUT: where the pictures go"));
     std::fs::create_dir_all(&out).unwrap();
     let scale: f32 = std::env::var("AUDIT_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(2.);
-    // Dark unless asked otherwise: the fixtures follow this Mac's (dark).
     let dark = std::env::var_os("AUDIT_LIGHT").is_none();
     let shots = std::env::var("AUDIT_SHOTS").expect("AUDIT_SHOTS: the shots, comma-separated");
     let mut failed = Vec::new();
-    // (Shots apart at commas outside quotes: a target may hold one.)
     let mut specs: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut quoted = false;

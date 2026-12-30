@@ -1,6 +1,3 @@
--- Settings: plugins. What's installed, what's new, and what could be: a
--- real page's search, tabs, updates, and its loading, empty and failed states.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 
@@ -32,7 +29,6 @@ local function matches(p: any): boolean
 	return q == "" or string.find(string.lower(p.name .. " " .. p.about), q, 1, true) ~= nil
 end
 
--- The plugins the tab holds that the search finds.
 local found = ui.computed(function(): { any }
 	local out = {}
 	for _, p in (if tab:get() == "installed" then INSTALLED else CATALOG) do
@@ -72,8 +68,6 @@ return {
 	title = "Plugins",
 	about = "Settings → Plugins: what's installed and what could be, searched; each switched on or off, updated or removed. And what shows while the catalog loads, when it can't be reached, and when nothing matches.",
 	demo = function()
-		-- A tab's plugins, each row its plugin's as the search narrows and
-		-- widens; or, finding none, what it looked for.
 		local function list(which: string): Node
 			return ds.Settings.Each(found, function(p: any): Node
 				return row(p, which == "installed")
@@ -163,7 +157,6 @@ return {
 							if s ~= "ready" then
 								return s
 							end
-							-- A tab is a page of its own; within it, found or not.
 							return if #found:get() > 0 then `list:{tab:get()}` else `list:{tab:get()}:nothing`
 						end, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
 					},

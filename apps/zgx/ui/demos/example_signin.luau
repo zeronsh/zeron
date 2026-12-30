@@ -1,17 +1,3 @@
--- Setup's first screen for someone signed out, as the app shows it
--- (screens/onboarding/signin: the words, the footer, the one-card column),
--- with the walls it was chosen from beside it and the states sign-in can be
--- in. Every wall is ds.CardWall; this page only says how each is laid.
---
--- Three directions, to compare on the page's switch: One card, the app's,
--- a single column of large cards at the window's edge, one in view at a
--- time; Columns, two columns of cards beside the words; Wall, the cards
--- running the window's whole width behind the words, which stand in a
--- scrim over them. Each is its own composition; the words, the footer and
--- the states are the screen's.
---
--- Reduce motion: nothing drifts, nothing rises in; the wall stands.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 local signin = require("@screens/onboarding/signin")
@@ -19,11 +5,8 @@ local signin = require("@screens/onboarding/signin")
 local shown = ui.state("ex_si_state", "ready")
 local direction = ui.state("ex_si_direction", "one")
 
--- A card's own height (member_card's), and the gap between cards in a
--- column (space.3, in points for the sums).
 local H = 420
 local GAP = 12
--- Setup's window (the stage's).
 local WIN_W, WIN_H = 680, 500
 
 local DIRECTIONS = {
@@ -39,12 +22,10 @@ local STATES = {
 
 local M = signin.MEMBERS
 
--- What shows of a wall inside the window's inset, from its right.
 local function intrudes(z: number, columns: number, over: number): number
 	return ds.CardWall.width(z, columns) - over - (ui.theme.get("space.6") :: number)
 end
 
--- Two columns of smaller still cards beside the words.
 local function columns_direction(): signin.Wall
 	local z, over = 0.56, 36
 	return {
@@ -63,9 +44,6 @@ local function columns_direction(): signin.Wall
 	}
 end
 
--- Wallpaper: five columns of small cards across the window and past both
--- its sides, each under the veil; the words stand on the field (none of it
--- keeps them back), and the pointer finds one card at a time.
 local function wall_direction(): signin.Wall
 	local z, over = 0.46, 29
 	local step = H * z + GAP
@@ -97,7 +75,6 @@ return {
 		return kit.stage {
 			states = STATES,
 			state = shown,
-			-- The direction, beside the state: which wall the words stand by.
 			also = ui.row {
 				gap = "$space.2",
 				items = "center",

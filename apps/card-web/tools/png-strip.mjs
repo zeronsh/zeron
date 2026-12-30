@@ -1,7 +1,3 @@
-// Strips a PNG to its picture: keeps IHDR, PLTE, tRNS, IDAT and IEND, drops
-// every other chunk (tEXt, zTXt, iTXt, eXIf, tIME, pHYs, iCCP …), so a
-// generated picture carries no metadata. The edge has the same in TypeScript
-// (edge/src/png.ts).
 const KEEP = new Set(["IHDR", "PLTE", "tRNS", "IDAT", "IEND"]);
 export function stripPng(bytes) {
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);

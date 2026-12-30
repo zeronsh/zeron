@@ -1,19 +1,3 @@
--- A toolbar: a row of controls over what they act on (a diff's view mode,
--- wrap and whitespace; an editor's find). One Tab stop, the arrows moving
--- between its controls, as a native toolbar's do. Groups sit apart with a
--- hairline between; `Toolbar.Spacer` pushes what follows to the far end.
--- Its controls are the design system's own: IconButton, ToggleButton,
--- Segmented, Tabs (pill), Button.
---
---   Toolbar { label = "Diff",
---     Toolbar.Group { Segmented { … } },
---     Toolbar.Group { ToggleButton { icon = "wrap-text", … }, ToggleButton { … } },
---     Toolbar.Spacer {},
---     Button { "Open file", size = "sm", tone = "ghost" } }
---
--- `look = "bar"` sets it on a strip of its own (a panel's header: a
--- hairline under it); `look = "island"` floats it on the island's glass.
-
 local glass = require("@self/glass")
 local control = require("@self/control")
 
@@ -36,7 +20,6 @@ end
 function M.Toolbar(props: Props): Node
 	local look = props.look or "plain"
 	local kids = children(props :: any)
-	-- A hairline between groups.
 	local items: { any } = {}
 	local last_group = false
 	for _, c in kids do
@@ -68,7 +51,6 @@ function M.Toolbar(props: Props): Node
 	return ui.row(p)
 end
 
--- A group of controls, kept together, a hairline from its neighbours.
 function M.Group(props: { [number]: Child }): any
 	return {
 		__toolbar_group = true,
@@ -76,7 +58,6 @@ function M.Group(props: { [number]: Child }): any
 	}
 end
 
--- Pushes what follows to the far end.
 function M.Spacer(_props: { [any]: any }?): Node
 	return ui.div { grow = 1 }
 end

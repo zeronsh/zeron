@@ -78,13 +78,6 @@ import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
-/**
- * An agent visual in the transcript. Its Rust worker ([VisualSession]) runs
- * the script, lays it out, draws its canvases and charts and renders its
- * scenes and shaders; this only shows what arrives and forwards touches.
- * Paint is rasterized on the worker's thread, so the main thread just swaps
- * bitmaps. Frames flow while it's composed and the app is in the foreground.
- */
 @Composable
 fun TranscriptVisual(session: VisualSession, openUrl: (String) -> Unit, modifier: Modifier = Modifier) {
     val density = LocalDensity.current.density
@@ -111,7 +104,6 @@ fun TranscriptVisual(session: VisualSession, openUrl: (String) -> Unit, modifier
             if (attached) session.detach()
         }
     }
-    // Attach carries the appearance; later flips go through setAppearance.
     var shownDark by remember(session) { mutableStateOf(dark) }
     LaunchedEffect(session, dark) {
         if (dark != shownDark) {
@@ -130,17 +122,12 @@ fun TranscriptVisual(session: VisualSession, openUrl: (String) -> Unit, modifier
         shown?.display?.surfaces?.forEach { s ->
             VisualSurfaceLayer(session, s.id, s.gesture, sink.frames[s.id], Modifier.offset(s.x.dp, s.y.dp).size(max(s.w, 0f).dp, max(s.h, 0f).dp))
         }
-        // Later controls above earlier ones, as laid out (a tappable stack under the controls inside it).
         shown?.display?.controls?.forEachIndexed { i, c ->
             Control(session, c, openUrl, Modifier.zIndex(1f + i))
         }
     }
 }
 
-/**
- * A `WidgetKind.Visual` slot: its session, looked up once it exists (the
- * worker spawns when the row is first laid out) and kept across row versions.
- */
 @Composable
 fun VisualWidget(state: TranscriptState, model: RowModel, id: String, openUrl: (String) -> Unit) {
     var session by remember(id) { mutableStateOf(state.engine.visual(id)) }
@@ -150,7 +137,6 @@ fun VisualWidget(state: TranscriptState, model: RowModel, id: String, openUrl: (
 
 private val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
-/** A canvas, chart, scene or shader: the worker's image under its vector paint. */
 @Composable
 private fun VisualSurfaceLayer(session: VisualSession, id: ULong, gesture: SurfaceGesture, picture: SurfacePicture?, modifier: Modifier) {
     val density = LocalDensity.current.density
@@ -165,7 +151,6 @@ private fun VisualSurfaceLayer(session: VisualSession, id: ULong, gesture: Surfa
                 send(PointerPhase.UP, p.x, p.y)
             }
         }
-        // Tracks from touch-down and keeps every move, so drags here never scroll the transcript.
         SurfaceGesture.DRAG -> Modifier.pointerInput(id) {
             awaitEachGesture {
                 val down = awaitFirstDown()
@@ -194,7 +179,6 @@ private fun VisualSurfaceLayer(session: VisualSession, id: ULong, gesture: Surfa
                 }
             }
         }
-        // Mostly-horizontal drags scrub; vertical ones scroll the transcript. A tap shows the readout a moment.
         SurfaceGesture.HORIZONTAL_DRAG -> Modifier
             .pointerInput(id) {
                 detectTapGestures { p ->
@@ -233,12 +217,10 @@ private fun VisualSurfaceLayer(session: VisualSession, id: ULong, gesture: Surfa
     }
 }
 
-/** A touch target over control art the worker painted: buttons, tabs, toggles, sliders, links, tappable stacks. */
 @Composable
 private fun Control(session: VisualSession, c: VisualControl, openUrl: (String) -> Unit, modifier: Modifier) {
     val haptics = LocalHapticFeedback.current
     val kind = c.kind
-    // A finger-sized target around small art.
     val padX = 4f
     val padY = max(0f, (44f - c.h) / 2)
     val radius = when (kind) {
@@ -279,7 +261,6 @@ private fun Control(session: VisualSession, c: VisualControl, openUrl: (String) 
     when (kind) {
         is ControlKind.Slider -> Box(
             box.pointerInput(c.id, kind.trackX, kind.trackW) {
-                // x in the visual's coordinates: the box starts padX left of the art.
                 fun slide(px: Float) {
                     if (kind.trackW <= 0f) return
                     val x = c.x - padX + px / density
@@ -324,19 +305,12 @@ private fun Control(session: VisualSession, c: VisualControl, openUrl: (String) 
     }
 }
 
-/** A surface's latest picture: the worker's image, then its vector paint over it. */
 private class SurfacePicture(val image: Bitmap?, val paint: Bitmap?)
 
-/** A display and its static paint, rasterized. */
 private class Shown(val display: VisualDisplay, val base: Bitmap?)
 
-/**
- * Receives the worker's output on its thread, rasterizes it there, and hands
- * the main thread only the latest of each.
- */
 private class VisualSink(private val density: Float) : VisualListener {
     private val main = Handler(Looper.getMainLooper())
-    /** Worker thread only (paint colors mutate per run). */
     private val fonts = StyleFonts()
     private val lock = Any()
     private var sizes: Map<ULong, Pair<Float, Float>> = emptyMap()
@@ -370,7 +344,6 @@ private class VisualSink(private val density: Float) : VisualListener {
         }
     }
 
-    /** Called with the lock held. */
     private fun schedule() {
         if (scheduled) return
         scheduled = true
@@ -394,14 +367,9 @@ private class VisualSink(private val density: Float) : VisualListener {
     }
 }
 
-/** Draws Rust-placed shapes and runs into bitmaps. Safe off the main thread. */
 object VisualPainter {
     fun color(c: Rgba): Int = android.graphics.Color.argb(c.a.coerceIn(0f, 1f), c.r.coerceIn(0f, 1f), c.g.coerceIn(0f, 1f), c.b.coerceIn(0f, 1f))
 
-    /**
-     * A worker frame (premultiplied BGRA) as a bitmap. ARGB_8888 holds its
-     * bytes as RGBA, so red and blue swap first.
-     */
     fun image(frame: FrameImage): Bitmap? {
         val w = frame.width.toInt()
         val h = frame.height.toInt()

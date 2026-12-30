@@ -1,5 +1,3 @@
--- A windowed reply's heights (ds/markdown's `window`).
-
 local function height(app: any, id: string): number
 	local h = app:tree(id):match("^%s*@%d+[^\n]- [%-%d.]+,[%-%d.]+ [%d.]+x([%d.]+)")
 	return tonumber(h) :: number

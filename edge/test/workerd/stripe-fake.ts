@@ -1,10 +1,3 @@
-/**
- * A fake Stripe API for the workerd tier (Miniflare outbound, host
- * `stripe.test`): Checkout and Billing Portal sessions answer a URL and the
- * decoded form body is recorded.
- *
- *   GET https://stripe.test/__calls   every call: {path, form, authorization}
- */
 import { Response, type Request } from "miniflare";
 
 interface Call {

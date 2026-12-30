@@ -1,14 +1,3 @@
-//! Themes for agents: the theme tools' methods (`ListThemes`, `GetTheme`,
-//! `CreateTheme`, `UpdateTheme`, `DeleteTheme`, `UseTheme`) over this
-//! device's library and choice in the data dir, through the catalogue the
-//! window shares (`zeron_theme::catalog`). A theme is data, so nothing here
-//! asks the person: it holds colours and a name, never code, and only yours
-//! can be changed or deleted. Each change is told to the window
-//! (`WatchThemes`), which reads the files again and restyles.
-//!
-//! These are local-only (`zeron_rpc::local_only`): a peer device never reads
-//! or writes another's themes, as a device's templates are its own.
-
 use std::path::Path;
 
 use serde_json::{Value as Json, json};
@@ -17,7 +6,6 @@ use zeron_theme::catalog;
 
 use super::guides;
 
-/// The methods this answers (the watch is the module's).
 pub fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -30,7 +18,6 @@ pub fn handles(method: &str) -> bool {
     )
 }
 
-/// Whether `method` changes the files (and the window should look again).
 pub fn changes(method: &str) -> bool {
     matches!(method, methods::CREATE_THEME | methods::UPDATE_THEME | methods::DELETE_THEME | methods::USE_THEME)
 }
@@ -43,7 +30,6 @@ fn id(params: &Json) -> Result<&str, String> {
     text(params, "id").ok_or_else(|| "Say which theme: `id`, from list_themes.".to_string())
 }
 
-/// `method` with `params`, over the files in `data_dir`.
 pub fn answer(data_dir: &Path, method: &str, params: &Json) -> Result<Json, String> {
     let said = |e: anyhow::Error| e.to_string();
     match method {

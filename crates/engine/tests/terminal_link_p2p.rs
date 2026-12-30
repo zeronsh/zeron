@@ -1,6 +1,3 @@
-//! A terminal link over a real WebRTC pair (host candidates on this machine):
-//! the keystroke → PTY echo round trip must cost transport time only, with
-//! nothing in the DataChannel/mux path holding small frames back.
 #![cfg(unix)]
 
 use std::sync::Arc;
@@ -49,7 +46,6 @@ async fn keystroke_echo_over_a_webrtc_link_is_transport_bound() {
     .expect("direct stream");
     let mut link = link::attach(stream, 0, "viewer").await.expect("attach");
 
-    // `cat` in raw mode echoes each byte the moment the PTY sees it.
     link.outgoing
         .send(Outgoing::Input {
             seq: 1,
@@ -58,7 +54,6 @@ async fn keystroke_echo_over_a_webrtc_link_is_transport_bound() {
         .unwrap();
     let mut seen = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
-        // The quotes keep the typed command's own echo from matching.
         while !String::from_utf8_lossy(&seen).contains("READY") {
             if let Some(TerminalEvent::Data { data, .. }) = link.events.recv().await {
                 seen.extend(
@@ -76,7 +71,6 @@ async fn keystroke_echo_over_a_webrtc_link_is_transport_bound() {
             String::from_utf8_lossy(&seen)
         )
     });
-    // Let the shell settle into cat before timing.
     tokio::time::sleep(Duration::from_millis(200)).await;
     while link.events.try_recv().is_ok() {}
 
@@ -105,7 +99,6 @@ async fn keystroke_echo_over_a_webrtc_link_is_transport_bound() {
             }
         }
         samples.push(sent.elapsed());
-        // Typing cadence, so each sample is an idle-path round trip.
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     samples.sort();

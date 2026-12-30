@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { decodeFrame, encodeFrame, FRAME, MAX_HEADER_BYTES } from "./chat-frames";
 
-/** The chat2 wire codec is a cross-language contract (Rust + Swift clients
- * re-implement it); these vectors pin the layout, not just round-tripping. */
-
 const bytesOf = (len: number, seed: number): Uint8Array => {
   const out = new Uint8Array(len);
   for (let i = 0; i < len; i++) out[i] = (seed + i * 31) & 0xff;
@@ -45,16 +42,13 @@ describe("chat2 frame codec", () => {
 
   it("rejects malformed frames as undefined, never throws", () => {
     expect(decodeFrame(new Uint8Array(0))).toBeUndefined();
-    expect(decodeFrame(new Uint8Array([FRAME.hello]))).toBeUndefined(); // truncated length
-    expect(decodeFrame(new Uint8Array([0x7f, 0, 0, 0, 0]))).toBeUndefined(); // unknown type
-    // Header length pointing past the buffer.
+    expect(decodeFrame(new Uint8Array([FRAME.hello]))).toBeUndefined();
+    expect(decodeFrame(new Uint8Array([0x7f, 0, 0, 0, 0]))).toBeUndefined();
     const truncated = encodeFrame(FRAME.hello, { cursor: 5 });
     new DataView(truncated.buffer).setUint32(1, 9999, true);
     expect(decodeFrame(truncated)).toBeUndefined();
-    // Junk JSON in the header span.
     const junk = new Uint8Array([FRAME.hello, 2, 0, 0, 0, 0x7b, 0x7b]);
     expect(decodeFrame(junk)).toBeUndefined();
-    // Valid JSON but not an object.
     const arr = new TextEncoder().encode("[1]");
     const arrFrame = new Uint8Array(5 + arr.length);
     arrFrame[0] = FRAME.hello;

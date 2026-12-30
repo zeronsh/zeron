@@ -1,37 +1,3 @@
--- An agent's visual (`show_visual`) in a reply, drawn with this design
--- system. The agent's Luau script runs in the shipping app's own sandbox on
--- the host (src/visuals.rs, crates/visual): no I/O, its memory capped, each
--- call on a time budget, its randomness seeded from the visual's id. Its
--- view comes here as plain data, a tree of nodes, and each is drawn as one
--- of ours:
---
---   column, row, grid   our layout, the script's gaps and alignment; a row
---                       the reader can click or scan washes under the
---                       pointer, the wash hanging past its text
---   text                the transcript's type scale (`zeron.visual.text.*`)
---   stat                ds/stat: a headline figure over its label
---   table               ds/data_table: frameless, hairlines, a row wash
---   chart               ds/chart: bars, lines, areas, scatter
---   button, toggle,     ds Button, Switch, Slider; tabs a Segmented control
---   slider, tabs        (a Select for many or long options)
---   link                the accent, opened where the app opens links
---   rule, space         a hairline, room
---   canvas              zgx's canvas: the script's drawing, in our tokens
---   scene, shader       rendered on the GPU off this thread (the shipping
---                       app's crates/visual-gpu), shown as an image
---
--- Colours are the script's words for our tokens (ds/visual_ink), so a
--- visual follows the theme and any template. Its input goes back to the
--- script's handlers (`visuals.event`), and it is drawn again only when its
--- own tree changes shape: values, labels and colours follow in place, so a
--- slider being dragged keeps its drag while the script renders under it.
--- A script that fails, or runs past its budget, shows one quiet line, as a
--- picture that can't be shown does (its message only behind a secondary
--- click, Copy error); the transcript around it carries on.
---
---   Visual { id = "v:…", path = "/…/v_…-visual.luau", title = "Latency", device = nil }
---   (`source` in place of `path`: a fixture's script, run as is.)
-
 local Button = require("@self/button")
 local Switch = require("@self/switch")
 local Slider = require("@self/slider")
@@ -56,22 +22,16 @@ export type Props = {
 	source: string?,
 }
 
--- What the host says of every visual: `{ [id] = { rev, gen } }`.
 local REVS = ui.shared("visuals", {} :: { [string]: { rev: number, gen: number } })
 
--- A canvas or scene that animates draws at most this often (ms).
 local FRAME = 33
 
--- What can be built at a size of its own in a row; the rest fill its spare
--- width there (the shipping app's "fluid" nodes).
 local FLUID = { slider = true, chart = true, canvas = true, scene = true, shader = true, table = true, rule = true }
 
 local function raw(n: number?, why: string): any
 	return if n == nil then nil else ui.raw(n, why)
 end
 
--- The tree's shape: everything a build fixes (kinds, structure, layout),
--- none of what follows in place (text, values, labels, colours, handlers).
 local FOLLOWS = {
 	t = true,
 	value = true,
@@ -121,7 +81,6 @@ local function signature(v: any, out: { string })
 		table.insert(out, "=")
 		signature(v[k], out)
 	end
-	-- (Handlers come and go with the shape: whether there is one counts.)
 	if v.click ~= nil then
 		table.insert(out, "click")
 	end
@@ -133,7 +92,6 @@ local function signature(v: any, out: { string })
 	table.insert(out, "}")
 end
 
--- Every node by its path.
 local function index(node: any, into: { [string]: any })
 	into[node.p] = node
 	for _, child in node.children or {} do
@@ -149,19 +107,14 @@ end
 type Ctx = {
 	id: string,
 	title: () -> string,
-	-- A node by path, tracked (`at`) or not (`peek`).
 	at: (path: string) -> () -> any,
 	peek: (path: string) -> any,
-	-- Every render's number: canvases draw again with it.
 	gen: () -> number,
 	event: (handler: number?, arg: any?) -> (),
-	-- A failure while drawing (a canvas's, a scene's), shown under it.
 	drew: (error: string?) -> (),
 }
 
 local build: (n: any, ctx: Ctx, parent: string) -> Node
-
--- ---- text -------------------------------------------------------------------
 
 local ALIGN_TEXT = { start = "start", center = "center", ["end"] = "right" }
 
@@ -217,10 +170,6 @@ local function text(n: any, ctx: Ctx): Node
 	return ui.rich(props)
 end
 
--- ---- controls -------------------------------------------------------------------
-
--- A control's own value, kept in step with the script's: the tree's value
--- becomes the control's, and the reader's change goes to the handler.
 local function synced(get: () -> any, peek: () -> any, ctx: Ctx, initial: any): State<any>
 	local value = ui.use_state(initial)
 	ui.effect(function()
@@ -278,7 +227,6 @@ local Toggle = ui.component(function(props: { n: any, ctx: Ctx }): Node
 			label,
 			literal = true,
 			cursor = "pointer",
-			-- (The switch is named by it: one control, not two.)
 			aria_hidden = true,
 			text_size = "$zeron.visual.text.body.size",
 			line_height = "$zeron.visual.text.body.line",
@@ -333,14 +281,6 @@ local VisualSlider = ui.component(function(props: { n: any, ctx: Ctx }): Node
 	}
 end)
 
--- ---- when it can't be shown ----------------------------------------------------
-
--- A visual that can't be shown, or stopped: one quiet line, as a picture
--- that can't be shown has (ds/reply_picture `Line`), nothing raw in the
--- reply. A reason a reader can use (plain words, not a script's fault) is
--- its tooltip; the script's own message is a secondary click away (Copy
--- error), for whoever is fixing it. A new message makes a new line.
--- (`stopped`: it shows, its last good view above; it stopped answering.)
 local function problem(message: () -> string, stopped: boolean?): Node
 	return ui.presence(message, function(raw: string): Node
 		return ui.row {
@@ -367,8 +307,6 @@ local function problem(message: () -> string, stopped: boolean?): Node
 	end, { w_full = true })
 end
 
--- ---- canvases -------------------------------------------------------------------
-
 local function text_size(name: string?): number
 	local size = ink.size(name)
 	local v = ui.theme.get(string.sub(size, 2))
@@ -378,13 +316,9 @@ end
 local WEIGHT = { regular = 400, medium = 500, semibold = 600, bold = 700 }
 local BASELINE = { start = "top", center = "middle", ["end"] = "bottom" }
 
--- The script's drawing on our canvas: its fills, strokes and text in our
--- tokens. (Polygons and polylines, as crates/visual records them.)
 local function paint(c: any, cmds: { any })
 	for _, cmd in cmds do
 		local k = cmd.k
-		-- (Circles, rectangles and lines as zgx draws them on the GPU: no
-		-- path built, nothing rasterized.)
 		if k == "c" then
 			c:circle(cmd.x, cmd.y, cmd.r, ink.canvas(cmd.c))
 		elseif k == "r" then
@@ -396,10 +330,6 @@ local function paint(c: any, cmds: { any })
 				dash = if cmd.dash then { cmd.dash, cmd.dash } else nil,
 			})
 		elseif k == "m" then
-			-- A curve in runs whose x doesn't turn back (src/visuals.rs): each
-			-- one zgx's canvas strokes on the GPU. Where two runs meet the
-			-- curve runs straight up or down, so their square-cut ends close
-			-- on each other with no seam and no doubled ink.
 			local paint = ink.canvas(cmd.c)
 			local runs = cmd.runs or {}
 			local cap = if #runs == 1 then "round" else "butt"
@@ -445,8 +375,6 @@ local function paint(c: any, cmds: { any })
 	end
 end
 
--- Whether the window shows (not hidden, minimized or covered); true where
--- a host doesn't say.
 local function window_shown(): boolean
 	local ok, shown = pcall(function()
 		return ui.window.shown:get()
@@ -454,9 +382,6 @@ local function window_shown(): boolean
 	return not ok or shown ~= false
 end
 
--- Seconds since `start`, stepped while something animates, only while it
--- shows (`visible`: on screen, in a window that shows), and holding still
--- with motion reduced. Nothing ticks for one scrolled away.
 local function clock(animates: () -> boolean, visible: State<boolean>): State<number>
 	local started = ui.now()
 	local t = ui.use_state(0)
@@ -475,11 +400,7 @@ local Canvas = ui.component(function(props: { n: any, ctx: Ctx }): Node
 	local get = ctx.at(n.p)
 	local pointer = ui.use_state(nil :: any)
 	local held = false
-	-- Whether the drawing looked at the pointer (it draws again as it moves
-	-- only then).
 	local reads_pointer = false
-	-- (Told at its first layout, and as it comes and goes: nothing moves
-	-- before it's seen.)
 	local visible = ui.use_state(false)
 	local t = clock(function(): boolean
 		local now = get()
@@ -536,7 +457,6 @@ local Canvas = ui.component(function(props: { n: any, ctx: Ctx }): Node
 			held = false
 			pointer:set(at(e))
 		end,
-		-- (Only one the script hears is a control.)
 		on_click = if n.click
 			then function(e: any)
 				local now = ctx.peek(n.p)
@@ -549,10 +469,6 @@ local Canvas = ui.component(function(props: { n: any, ctx: Ctx }): Node
 	}
 end)
 
--- A scene or shader: its frames rendered on the host's GPU thread and shown
--- as an image, one asked for at a time (a newer wish waits for it). The
--- camera turns under a drag; a scene's labels are set as our text over it,
--- a hint under the pointer said in the corner.
 local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 	local n, ctx = props.n, props.ctx
 	local get = ctx.at(n.p)
@@ -570,8 +486,6 @@ local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 		local now = get()
 		return now ~= nil and (now.spin or 0) ~= 0 and drag == nil
 	end
-	-- (Told at its first layout, and as it comes and goes: nothing moves
-	-- before it's seen.)
 	local visible = ui.use_state(false)
 	local t = clock(function(): boolean
 		local now = get()
@@ -583,7 +497,6 @@ local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 			again = true
 			return
 		end
-		-- (Off screen, nothing is rendered: it asks again as it comes back.)
 		if not visible:peek() then
 			return
 		end
@@ -631,10 +544,6 @@ local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 			failed:set(tostring(err))
 		end)
 	end
-	-- A frame for every change it shows: a render, its size, the theme, its
-	-- coming into view; then each tick while it moves (which takes the
-	-- camera and pointer as they are), else each move of the camera or the
-	-- pointer (a shader's) while it's still. At most one frame a tick.
 	ui.effect(function()
 		ctx.gen()
 		local _ = box.width, ui.theme.current:get(), visible:get()
@@ -674,7 +583,6 @@ local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 			end,
 			on_press = function(e: any)
 				local spin = if motion.reduced_now() then 0 else ((get() or {}).spin or 0)
-				-- (Where the turntable had got to is where the drag starts.)
 				yaw:set(yaw:peek() + spin * t:peek())
 				drag = { x = e.local_x, y = e.local_y, yaw = yaw:peek(), pitch = pitch:peek() }
 				if n.k == "shader" then
@@ -695,7 +603,6 @@ local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 			end,
 			on_release = function()
 				drag = nil
-				-- The turntable goes on from where the drag left it.
 				if spinning() then
 					local spin = if motion.reduced_now() then 0 else ((get() or {}).spin or 0)
 					yaw:set(yaw:peek() - spin * t:peek())
@@ -716,8 +623,6 @@ local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 				end,
 				w_full = true,
 				h_full = true,
-				-- (A frame drawn for an earlier size, while the box resizes:
-				-- covered, never stretched.)
 				fit = "cover",
 				label = ctx.title(),
 			},
@@ -766,13 +671,9 @@ local Surface = ui.component(function(props: { n: any, ctx: Ctx }): Node
 	}
 end)
 
--- ---- layout -------------------------------------------------------------------
-
 local ITEMS = { start = "start", center = "center", ["end"] = "end" }
 local JUSTIFY = { start = "start", center = "center", ["end"] = "end", between = "between" }
 
--- How a child sits in a row: the width it was given, the spare width it
--- takes (asked, or a node with no width of its own), or its own.
 local function place(props: { [any]: any }, n: any, parent: string)
 	if n.w then
 		props.w = raw(n.w, "a visual's width for this, as its script asks")
@@ -809,7 +710,6 @@ local function stack(n: any, ctx: Ctx, parent: string): Node
 		local v = ui.theme.get("space.1")
 		local px = if type(h) == "number" then h else 8
 		local py = if type(v) == "number" then v else 4
-		-- The wash hangs past the text, which stays where it was.
 		props.px, props.py = "$space.2", "$space.1"
 		props.mx = ui.raw(-px, "the wash's room, out past the text so the text keeps its edge")
 		props.my = ui.raw(-py, "the wash's room, out past the text so the text keeps its edge")
@@ -959,7 +859,6 @@ build = function(n: any, ctx: Ctx, parent: string): Node
 					Links.open(now.url)
 				end
 			end,
-			-- A web link's menu (ds/links), for where it goes now.
 			context_menu = function(e: PointerEvent): { Node }?
 				local now = ctx.peek(n.p)
 				if now and type(now.url) == "string" and Links.web(now.url) then
@@ -972,12 +871,8 @@ build = function(n: any, ctx: Ctx, parent: string): Node
 	return ui.div {}
 end
 
--- ---- the visual ---------------------------------------------------------------
-
 return ui.component(function(props: Props): Node
 	local id = props.id
-	-- Read and started once (the host keeps it: a reload, the chat opened
-	-- again, another window, none starts it twice).
 	pcall(function()
 		local promise = ui.call("visuals.open", {
 			id = id,
@@ -1047,7 +942,6 @@ return ui.component(function(props: Props): Node
 		drew = function(error: string?)
 			local message = error or ""
 			if drew:peek() ~= message then
-				-- (Told while drawing: shown once the frame is done.)
 				ui.after(0, function()
 					drew:set(message)
 				end)
@@ -1097,8 +991,6 @@ return ui.component(function(props: Props): Node
 			if not tree then
 				return ui.div {}
 			end
-			-- (A tree this can't draw stays in its place, said so: the
-			-- transcript round it goes on.)
 			local ok, built = pcall(build, tree, ctx, "root")
 			if ok then
 				return built

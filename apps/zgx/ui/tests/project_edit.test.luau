@@ -1,9 +1,3 @@
--- Edit project (a project header's right click): its name and its icon,
--- the default, an emoji (picked, searched, toned) or a picture (chosen,
--- placed, uploaded), each shown wherever the project's tile is. On the
--- shell in ui/shell_fixture.luau, whose host answers as the engine and the
--- edge would.
-
 local DIALOG = `role:dialog "Edit project"`
 
 local function open(): any
@@ -73,14 +67,12 @@ test("edit project: an emoji searched for and picked is the project's, on its co
 	expect(app:has(`#project-edit-emoji >> "Results"`)).to_be(true)
 	app:click(`#project-edit-emoji >> role:button "Rocket"`)
 	app:frames(10)
-	-- The foot names it; the colour chosen too.
 	expect(app:has(`#project-edit-emoji >> "Rocket"`)).to_be(true)
 	app:click(`{DIALOG} >> role:radio "Amber"`)
 	app:frames(5)
 	save(app)
 	expect(said(app)).to_contain("set_project_icon:borealis:🚀::amber")
 	expect(app:state("project_edit_open")).to_be(false)
-	-- The sidebar's header wears it.
 	expect(app:has(`#sidebar >> "🚀"`)).to_be(true)
 end)
 
@@ -96,7 +88,6 @@ test("edit project: Enter in the emoji search picks the first match; a skin tone
 	app:frames(10)
 	app:key("Enter")
 	app:frames(10)
-	-- (Still open: Enter in the search picks, it doesn't save.)
 	expect(app:has(DIALOG)).to_be(true)
 	save(app)
 	expect(said(app)).to_contain("set_project_icon:borealis:👋🏽::")
@@ -152,7 +143,6 @@ test("edit project: Default with its own colour clears the icon; the old picture
 	app:frames(5)
 	save(app)
 	expect(said(app)).to_contain("set_project_icon:borealis:🚀::")
-	-- Back to the default: nothing of its own.
 	app:right_click(`#sidebar >> "Borealis"`)
 	app:frames(20)
 	app:click(`role:menuitem "Edit project…"`)
@@ -180,7 +170,6 @@ test("edit project: an engine without project icons says Zeron needs an update; 
 	expect(app:has(`#project-edit-error >> "Zeron on this computer needs an update to save project icons. Update it, then save again."`)).to_be(true)
 	expect(app:state("project_edit_open")).to_be(true)
 	expect(said(app)).never.to_contain("forget_icon")
-	-- Cancelled: the uploaded picture, worn by nothing, goes.
 	app:click(`{DIALOG} >> role:button "Cancel"`)
 	app:frames(20)
 	expect(said(app)).to_contain(`forget_icon:https://edge.test/auth/avatars/{string.rep("a", 32)}`)

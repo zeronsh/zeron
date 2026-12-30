@@ -1,14 +1,3 @@
-//! A picture is never stretched or squeezed: in every small frame that crops
-//! one (the composer's chip and its Appshot chip, a sent message's
-//! thumbnail, an avatar, and a cropped `ui.image` with a `fallback` and
-//! without: the dock's thumbnail's shape), the picture is drawn at its own
-//! shape and
-//! the frame crops it. zgx lays a `ui.image` out as a picture node at the
-//! size its `fit` gives (`fitted_image_size`), so that node's box is what is
-//! drawn: its width over its height must be the picture's own, within 1%.
-//! Mounted headless on ui/picture_aspect_fixture.luau (a 2400 by 600 row of
-//! circles).
-
 use zgx::scene::{NodeId, NodeKind};
 use zgx_script::{ScriptHost, testing::TestApp};
 
@@ -21,8 +10,6 @@ fn mount() -> TestApp {
     app
 }
 
-/// Each picture under `root`: its drawn aspect (its node's box) and its own
-/// (its pixels').
 fn pictures_under(app: &TestApp, root: NodeId) -> Vec<(f32, f32)> {
     let scene = app.ui.scene.borrow();
     let mut stack = vec![root];

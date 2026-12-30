@@ -1,7 +1,5 @@
 import Foundation
 
-/// Hops layout-thread frame notifications to the main queue, coalescing: if
-/// several frames land before main runs, only the newest is applied.
 final class FrameRelay: LayoutListener, @unchecked Sendable {
     private let lock = NSLock()
     private var scheduled = false

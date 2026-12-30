@@ -1,10 +1,3 @@
--- The pills over a split's composers: each pane's "Jump to latest" says
--- whether that pane is scrolled up, and stands beside the pill of what waits
--- in its chat ("What's waiting": a plan, a queue) as one centred pair, never
--- on it. The focused pane's pair stands over the window's composer, every
--- other pane's over its own. One pane alone is as ever. On the shell in
--- ui/shell_fixture.luau.
-
 local function long_chat(id: string, todos: boolean?): any
 	local messages = {}
 	for i = 1, 60 do
@@ -20,7 +13,6 @@ local function leaf(id: string): any
 	return { kind = "leaf", id = id }
 end
 
--- A node's box in the window: x, y, w, h (its first line in the tree).
 local function box(app: any, sel: string): (number, number, number, number)
 	local line = string.match(app:tree(sel), "[^\n]+") or ""
 	local x, y, w, h = string.match(line, " (%-?[%d.]+),(%-?[%d.]+) ([%d.]+)x([%d.]+)")
@@ -33,7 +25,6 @@ local function apart(app: any, a: string, b: string)
 	local bx, by, bw, bh = box(app, b)
 	local overlap = ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
 	expect(overlap).to_be(false)
-	-- (Side by side, on one line, a gap between.)
 	expect(math.abs((ay + ah) - (by + bh)) < 2).to_be(true)
 	local gap = if ax < bx then bx - (ax + aw) else ax - (bx + bw)
 	expect(gap > 4 and gap < 16).to_be(true)
@@ -43,7 +34,6 @@ local function jump(id: string): string
 	return `#lane-split-{id} >> role:button "Jump to latest"`
 end
 
--- The window's composer's pill (the focused pane's chat's), and a pane's own.
 local WINDOW_PILL = `#shell-page >> role:toolbar "What's waiting"`
 local function pane_pill(id: string): string
 	return `#lane-composer-split-{id} >> role:toolbar "What's waiting"`
@@ -67,7 +57,6 @@ local function scroll_up(app: any, id: string)
 	app:scroll(`#lane-split-{id} >> #transcript`, -1500)
 	app:frames(30)
 	expect(app:wait(jump(id), { timeout_ms = 2000 })).to_be(true)
-	-- (Both pills settled where they glide to.)
 	app:wait('"never shown, only waited past"', { timeout_ms = 500 })
 	app:frames(30)
 end
@@ -98,8 +87,6 @@ test("three panes: only the one scrolled up offers the way back, the focus movin
 	scroll_up(app, "a2")
 	expect(app:has(jump("a1"))).to_be(false)
 	expect(app:has(jump("a3"))).to_be(false)
-	-- The scrolled pane focused: the window's composer and its pill come to
-	-- it, its way back beside them at once.
 	app:click("#split-pane-a2")
 	app:frames(30)
 	expect(app:state("fixture_open_chat")).to_be("a2")
@@ -107,8 +94,6 @@ test("three panes: only the one scrolled up offers the way back, the focus movin
 	app:wait('"never shown, only waited past"', { timeout_ms = 500 })
 	app:frames(30)
 	apart(app, jump("a2"), WINDOW_PILL)
-	-- Another focused: a2 keeps its way back, beside its own pill again; a3's
-	-- pill, the window's now, stands alone in its centre.
 	app:click("#split-pane-a3")
 	app:frames(30)
 	expect(app:state("fixture_open_chat")).to_be("a3")
@@ -154,7 +139,6 @@ test("a split begun with the chat page scrolled up: the pill isn't moved aside f
 	app:scroll("#shell-page >> #transcript", -1500)
 	app:frames(30)
 	expect(app:wait('#shell-page >> role:button "Jump to latest"', { timeout_ms = 2000 })).to_be(true)
-	-- The chat page goes for the split; the pane opens at its latest.
 	app:set_state("fixture.chats", { a1 = long_chat("a1", true), a2 = long_chat("a2") })
 	app:set_state("inset_split_trees", { { kind = "row", children = { leaf("a1"), leaf("a2") } } })
 	app:frames(60)
@@ -169,9 +153,6 @@ test("a split begun with the chat page scrolled up: the pill isn't moved aside f
 	expect(app:error()).to_be(nil)
 end)
 
--- A send from the window's composer in a split: the focused pane's
--- transcript goes to its end, its prompt in it, as the chat page's does;
--- the other panes stay where they were read.
 local function ready(id: string): any
 	local c = long_chat(id)
 	c.session = { id = id, state = "ready" }

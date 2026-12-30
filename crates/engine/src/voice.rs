@@ -1,4 +1,3 @@
-//! Exclusive, local, ephemeral voice ownership. Native media remains in Codex's helper.
 pub(crate) mod remote;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +19,6 @@ struct Inner {
         Mutex<std::collections::HashMap<zeron_proto::voice::remote::AttemptKey, remote::Attempt>>,
     generation: AtomicU64,
     identity_epoch: AtomicU64,
-    // A successor waits until the old native stop completes, even after its owner is dropped.
     preparation: tokio::sync::Mutex<()>,
     native_lifecycle: Arc<tokio::sync::Mutex<()>>,
 }
@@ -223,8 +221,6 @@ impl VoiceManager {
     }
     pub fn retire(&self) {
         let mut state = self.inner.slot.lock().unwrap();
-        // The same lock covers reservation and identity changes: a pending probe
-        // may never create a lease after account/profile retirement.
         self.inner.identity_epoch.fetch_add(1, Ordering::AcqRel);
         for attempt in self.inner.attempts.lock().unwrap().values() {
             attempt.cancel.cancel();

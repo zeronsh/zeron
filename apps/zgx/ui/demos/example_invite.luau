@@ -1,8 +1,3 @@
--- Setup, step two: inviting teammates. Emails become chips as they are
--- typed; one that can't be sent to stays and says so. The way on is in the
--- footer, and the step can be skipped from there. (The app's step:
--- screens/onboarding/invite.luau.)
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 
@@ -21,7 +16,6 @@ local function bad(list: { string }): number
 	return n
 end
 
--- Who got one.
 local INVITED = {
 	{ id = "theo", name = "Theo Lindqvist", email = "theo@halcyon.dev" },
 	{ id = "priya", name = "Priya Raman", email = "priya@halcyon.dev" },
@@ -60,7 +54,6 @@ return {
 				valid = valid,
 				error = problem,
 				hint = "Enter or a comma adds another. They join as members.",
-				-- Setup's fields are the large size (the name's, the username's).
 				size = "lg",
 				w_full = true,
 				autofocus = true,

@@ -1,27 +1,10 @@
-//! A plugin's own words: `locales/<locale>.json` in its folder (`en.json`
-//! its source, as Zeron's ui/locales), each flattened to dotted keys and
-//! published to the plugin alone as `plugin.<id>.locales`
-//! (`{ en = { ["greeting.title"] = "…" }, ["zh-Hans"] = { … } }`). The SDK's
-//! `zeron.t` / `zeron.s` (plugins-sdk/zeron.luau) show them in the locale
-//! the app shows, falling back to the plugin's English, then the key.
-//!
-//! zgx keeps one catalog per host (the app's: Zeron's own words, which the
-//! lent design system shows), so a plugin's words are read here and
-//! formatted by the SDK, not by `ui.t`. A plugin with no `locales` folder
-//! gets an empty table and loses nothing.
-
 use std::path::Path;
 
 use serde_json::{Map, Value as Json};
 use zgx_script::ScriptHost;
 
-/// The most a plugin's locale files may hold, all together: words, not
-/// data.
 const MOST_BYTES: u64 = 1 << 20;
 
-/// `dir`'s `locales/*.json`, each flattened, by locale (the file's stem):
-/// empty where there are none. A file that isn't JSON, or a value that
-/// isn't text, is left out and said.
 pub fn read(dir: &Path) -> Json {
     let mut out = Map::new();
     let Ok(entries) = std::fs::read_dir(dir.join("locales")) else {
@@ -70,7 +53,6 @@ fn flatten(prefix: &str, v: &Json, out: &mut Map<String, Json>) {
     }
 }
 
-/// Publishes plugin `id`'s words, read from its folder `dir`, to it.
 pub fn publish(host: &ScriptHost, id: &str, dir: &Path) {
     let words = super::json_value(&read(dir));
     host.shared(&format!("plugin.{id}.locales"), words.clone()).set(words);

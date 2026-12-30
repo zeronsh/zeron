@@ -1,5 +1,3 @@
-//! Times what one commit and one open cost on a real chat snapshot.
-//! cargo run -p zeron-doc --release --example big_chat_costs -- <snapshot>
 use std::time::Instant;
 use loro::{ContainerTrait, ToJson};
 use zeron_doc::*;
@@ -45,7 +43,6 @@ fn main() {
     let t = Instant::now();
     let tail = sd.read_opening_tail(128).unwrap();
     println!("opening tail {:?} ({} entries)", t.elapsed(), tail.len());
-    // A reply streaming: one entry changes per commit.
     let _ = sd.read_entries().unwrap();
     let mut writer = SegmentWriter::begin(&sd, "bench-reply", "dev", 1).unwrap();
     for n in 1..=5 {

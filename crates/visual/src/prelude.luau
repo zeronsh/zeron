@@ -1,5 +1,3 @@
--- The `ui` library every visual script sees. Constructors only tag their
--- props table; Zeron validates and renders the tree natively.
 local ui = {}
 
 local function constructor(kind)
@@ -37,28 +35,22 @@ do
 	ui[kind] = constructor(kind)
 end
 
--- A theme token at an opacity.
 function ui.color(token, alpha)
 	return { __color = true, token = token, alpha = alpha }
 end
 
--- A blend of two theme tokens, `t` of the way from `a` to `b`.
 function ui.mix(a, b, t)
 	return { __color = true, token = a, mix = b, t = t }
 end
 
--- The `i`th categorical series color (1-based, cycling through six).
 function ui.series(i)
 	return "chart" .. ((i - 1) % 6 + 1)
 end
 
--- The table your handlers change. Zeron renders the view again after every
--- handler, so plain assignment is enough.
 function ui.state(initial)
 	return initial or {}
 end
 
--- A linear map from the domain [d0, d1] onto the range [r0, r1].
 function ui.scale(d0, d1, r0, r1)
 	local span = d1 - d0
 	if span == 0 then

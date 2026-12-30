@@ -1,15 +1,3 @@
-//! Workspace search benchmark: the `SearchFiles` (`@`),
-//! `SearchWorkspaceFiles` (file tree) and `SearchWorkspaceContent` (cmd+K)
-//! paths against one folder.
-//!
-//! ```text
-//! BENCH_ROOT=/path/to/checkout cargo run --release -p zeron-engine \
-//!     --example workspace_search_bench
-//! ```
-//!
-//! `BENCH_QUERIES` (comma separated) overrides the default queries and
-//! `BENCH_RUNS` the number of timed runs per query (default 10, after one
-//! warm-up). RSS comes from `/proc/self/status`, so it prints only on Linux.
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -96,7 +84,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     print_rss("after all queries");
     search.release_all();
-    // Release runs off-thread; give it and the allocator a moment.
     std::thread::sleep(Duration::from_secs(2));
     println!("live indexes after release: {}", search.live());
     print_rss("after evicting the index");
@@ -119,7 +106,6 @@ fn tree_search(
     .len())
 }
 
-/// One warm-up, then `runs` timed calls.
 fn measure<E: Into<Box<dyn std::error::Error>>>(
     runs: usize,
     mut search: impl FnMut() -> Result<usize, E>,

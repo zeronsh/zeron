@@ -1,4 +1,3 @@
-// Protocol stress peer: reject overlapping SDK turns, echo exact prompt order.
 import readline from 'node:readline';
 const first = JSON.parse(process.argv[2]);
 const out = value => process.stdout.write(JSON.stringify(value) + '\n');

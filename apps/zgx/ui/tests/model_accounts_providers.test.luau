@@ -1,13 +1,3 @@
--- The model picker's Account row for an agent that keeps a login per model
--- provider (Pi, OpenCode, Hermes): it is the chosen model's provider's
--- account — "ChatGPT account" for a ChatGPT model, "Claude account" for a
--- Claude one — listing and switching that provider's accounts alone, so
--- switching ChatGPT accounts never touches the Claude one. A provider with
--- no account yet that Zeron can sign in to says None and offers to add one;
--- one Zeron can't add to offers nothing more; a provider with neither has
--- no row. On ui/chat_fixture.luau, its composer reading `agents.on_device`
--- and `agents.logins` as the host publishes them (src/agents.rs).
-
 local function window(label: string, used: number): any
 	return { label = label, used = used }
 end
@@ -78,7 +68,6 @@ test("a ChatGPT model's row is its ChatGPT account, and lists ChatGPT's alone", 
 	local all = app:tree()
 	expect(all).to_contain("work@chatgpt.test")
 	expect(string.find(all, "ada@claude.test", 1, true)).to_be(nil)
-	-- Another ChatGPT account, added from here.
 	expect(app:has('"Add ChatGPT account"')).to_be(true)
 	app:click('~"work@chatgpt.test"')
 	app:frames(30)
@@ -96,7 +85,6 @@ test("a Claude model's row is its Anthropic account; switching ChatGPT never tou
 	app:frames(30)
 	local all = app:tree()
 	expect(string.find(all, "work@chatgpt.test", 1, true)).to_be(nil)
-	-- Another Claude sign-in, from here.
 	expect(app:has('"Add Claude account"')).to_be(true)
 end)
 
@@ -116,7 +104,6 @@ end)
 
 test("a provider with no account yet says None and offers to add one", function()
 	local app = with_model("pi/github-copilot/gpt-6")
-	-- (Nothing in use: no ring.)
 	expect(app:has("#model-picker-usage")).to_be(false)
 	open_panel(app)
 	local row = app:tree("#model-picker-account")
@@ -153,4 +140,87 @@ test("an agent with one login keeps its plain Account row", function()
 	expect(row).to_contain("Account")
 	expect(string.find(row, "ChatGPT", 1, true)).to_be(nil)
 	expect(row).to_contain("wing@example.test")
+end)
+
+test("an agent without usage still names and switches its accounts, with no ring", function()
+	local app = with_model("opus")
+	app:set_state("chat.catalog", {
+		state = "ready",
+		harnesses = { { id = "antigravity", label = "Antigravity", mark = "antigravity" } },
+		models = { { value = "antigravity/gemini-4-neon", label = "Gemini 4 Neon", harness = "antigravity" } },
+	})
+	app:set_state("agents.on_device", {
+		[""] = {
+			antigravity = {
+				{ id = "g1", email = "ada@gmail.test", plan = "", active = true, can_switch = true, windows = {} },
+				{ id = "g2", email = "bea@gmail.test", plan = "", active = false, can_switch = true, windows = {} },
+			},
+		},
+	})
+	app:set_state("chat_model", "antigravity/gemini-4-neon")
+	app:frames(10)
+	expect(app:has("#model-picker-usage")).to_be(false)
+	open_panel(app)
+	local row = app:tree("#model-picker-account")
+	expect(row).to_contain("Account")
+	expect(row).to_contain("ada@gmail.test")
+	expect(string.find(row, "%", 1, true)).to_be(nil)
+	app:click("#model-picker-account")
+	app:frames(30)
+	app:click('~"bea@gmail.test"')
+	app:frames(30)
+	expect(app:state("calls")).to_contain("switch_on::antigravity:g2")
+end)
+
+test("Antigravity's usage is the model's group's: Gemini's for Gemini, the others' named when Gemini has none", function()
+	local app = with_model("opus")
+	app:set_state("chat.catalog", {
+		state = "ready",
+		harnesses = { { id = "antigravity", label = "Antigravity", mark = "antigravity" } },
+		models = {
+			{ value = "antigravity/gemini-4-neon", label = "Gemini 4 Neon", harness = "antigravity" },
+			{ value = "antigravity/claude-opus-5-5", label = "Claude Opus 5.5", harness = "antigravity" },
+		},
+	})
+	local function accounts(windows: { any })
+		app:set_state("agents.on_device", {
+			[""] = {
+				antigravity = {
+					{ id = "g1", email = "ada@gmail.test", plan = "Google AI Ultra", active = true, can_switch = true, windows = windows },
+				},
+			},
+		})
+		app:frames(10)
+	end
+	local function shown(): (string, string)
+		open_panel(app)
+		local row = app:tree("#model-picker-account")
+		app:click("#model-picker-account")
+		app:frames(30)
+		local list = app:tree()
+		app:key("Escape")
+		app:key("Escape")
+		app:frames(30)
+		return row, list
+	end
+	accounts({ window("Claude & GPT Session", 0.4), window("Claude & GPT Week", 0.1) })
+	app:set_state("chat_model", "antigravity/claude-opus-5-5")
+	app:frames(10)
+	expect(app:has("#model-picker-usage")).to_be(true)
+	local row, list = shown()
+	expect(row).to_contain("40%")
+	expect(list).to_contain("Session 40% · Week 10%")
+	expect(string.find(list, "Claude & GPT Session", 1, true)).to_be(nil)
+	app:set_state("chat_model", "antigravity/gemini-4-neon")
+	app:frames(10)
+	expect(app:has("#model-picker-usage")).to_be(false)
+	row, list = shown()
+	expect(string.find(row, "%", 1, true)).to_be(nil)
+	expect(list).to_contain("Google AI Ultra · Claude & GPT: Session 40% · Week 10%")
+	accounts({ window("Gemini Session", 0.7), window("Gemini Week", 0.2), window("Claude & GPT Session", 0.4) })
+	expect(app:has("#model-picker-usage")).to_be(true)
+	row, list = shown()
+	expect(row).to_contain("70%")
+	expect(list).to_contain("Session 70% · Week 20%")
+	expect(string.find(list, "40%", 1, true)).to_be(nil)
 end)

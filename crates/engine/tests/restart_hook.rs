@@ -1,7 +1,3 @@
-//! The version-change hook (`zeron_update::set_before_restart`) prepares
-//! the live engine's store, and keeps no engine alive once it is shut down.
-//! (A binary of its own: the hook is process-wide, the newest one wins.)
-
 use zeron_engine::{Engine, EngineConfig, HarnessId};
 
 #[tokio::test]
@@ -43,6 +39,5 @@ async fn the_restart_hook_reaches_the_live_engine_and_holds_none_after() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(retired(), "the hook (or anything else) kept the engine alive");
-    // With the engine gone there is nothing to prepare, and nothing breaks.
     zeron_update::run_before_restart();
 }

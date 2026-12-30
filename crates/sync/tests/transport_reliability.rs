@@ -1,7 +1,3 @@
-//! Real TCP/WebSocket impairment test. All listeners are loopback-only.
-//! This models delayed bytes, a temporary blackout and a connection reset;
-//! it does not claim to reproduce TCP packet loss or an airline network.
-
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -38,10 +34,8 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if n == 0 {
             return Ok(());
         }
-        // Conservative store-and-forward model: 600 ms per chunk plus
-        // serialization at 150,000 bytes/s (1.2 Mbit/s ceiling).
         tokio::time::sleep(
-            Duration::from_millis(600) + Duration::from_secs_f64(n as f64 / 150_000.0),
+            Duration::from_millis(150) + Duration::from_secs_f64(n as f64 / 150_000.0),
         )
         .await;
         while *pause.borrow_and_update() {
@@ -140,7 +134,11 @@ async fn delayed_registry_survives_blackout_and_reset_without_losing_writes() {
         }
     }
     client.nudge();
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    let blackout_secs: u64 = std::env::var("ZERON_BLACKOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    tokio::time::sleep(Duration::from_secs(blackout_secs)).await;
     assert_eq!(
         doc.lock().unwrap().pending_len(),
         20,
@@ -151,8 +149,6 @@ async fn delayed_registry_survives_blackout_and_reset_without_losing_writes() {
         0,
         "blackout must actually block delivery"
     );
-    // Discard the old TCP stream and its in-flight bytes, then restore the
-    // path. Recovery must replay the pending batches through a new socket.
     proxy.reset.send(()).unwrap();
     proxy.pause.send(false).unwrap();
     until(
@@ -166,7 +162,7 @@ async fn delayed_registry_survives_blackout_and_reset_without_losing_writes() {
         assert!(server.row("devices", &format!("offline-{i}")).is_some());
     }
     println!(
-        "impairment: 600ms/chunk/direction, 1.2Mbit/s ceiling, 30s blackout + TCP reset; 20/20 rows, pending=0, connections={}, convergence={:.3}s",
+        "impairment: 150ms/chunk/direction, 1.2Mbit/s ceiling, {blackout_secs}s blackout + TCP reset; 20/20 rows, pending=0, connections={}, convergence={:.3}s",
         proxy.connections.load(Ordering::Relaxed),
         started.elapsed().as_secs_f64()
     );

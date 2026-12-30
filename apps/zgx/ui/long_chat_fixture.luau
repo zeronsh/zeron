@@ -1,9 +1,3 @@
--- A long working chat as a real agent's reads (chat_fixture's `long_chat`):
--- hundreds of turns, each a short prompt and a reply of markdown (bold
--- leads, lists, a table) cut by its work (a thought, a group of commands),
--- far taller than the transcript's estimate for a row not yet measured.
--- What a reader scrolls up through from its end.
-
 local function tool(id: string, verb: string, target: string): any
 	return { id = id, kind = "exec", verb = verb, target = target }
 end
@@ -123,12 +117,6 @@ local function trigger(): { any }
 	}
 end
 
--- `turns` turns of history, then the three the reader scrolls up through:
--- the suspects (a reply), the person's two-paragraph answer, the trigger (a
--- reply cut by its work), the newest at the end. `sent`: up to the suspects
--- alone, the answer to be sent from the composer (`ANSWER`) and the trigger
--- to stream in (`stages`).
--- A message another chat sent, long enough to fold behind Show more.
 local LANE = "Render graph lane: received. On GO: land f0eeab7f0 first, then tell the perf lane the SHA. Plan, in order: (a) resolve in Final's input: read the MSAA colour per sample (texture_multisampled), weight each sample by 1/(1+luma) before averaging and invert after; a test on a high-contrast edge vs today's LDR path and vs a 16x supersampled reference; I'll send you the numbers. (b) then the bloom chain at half resolution, its mips kept between frames, and a test that a still scene costs nothing after the first frame. (c) last, the tone map as its own pass, so the perf lane can time each step apart."
 
 local function chat(turns: number, sent: boolean?, cross: boolean?): { any }
@@ -142,7 +130,6 @@ local function chat(turns: number, sent: boolean?, cross: boolean?): { any }
 			work(`w{i}`, 1 + i % 4),
 		}))
 		if cross then
-			-- Another chat's word, then a short reply of work and a line.
 			table.insert(out, { id = `lx{i}`, role = "user", text = LANE, at = "Nov 10, 3:30 PM", copy = LANE, sender = { chat = "lane", title = "zgx 3D: render graph and post chain (R0)" } })
 			table.insert(out, reply(`ly{i}`, i, {
 				work(`wy{i}`, 3),
@@ -164,8 +151,6 @@ local function chat(turns: number, sent: boolean?, cross: boolean?): { any }
 	return out
 end
 
--- The trigger reply as a host streams it: its blocks so far at each step,
--- the text block being written last and given in part (`part_text`).
 type Stage = { blocks: { any }, part: string?, part_text: string? }
 local function stages(): { Stage }
 	local all = trigger()

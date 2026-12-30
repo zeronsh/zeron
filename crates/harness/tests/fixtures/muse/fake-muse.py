@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""A stand-in `muse serve`: replays an MSP scenario.
-
-A scenario is NDJSON, one step per line:
-  {"expect": "<method>" | "@reply", "bind": {"$NAME": ["params", "sessionId"]}}
-      wait for the client to send that frame (frames arriving out of order are
-      kept for later expects); bind values from it.
-  {"emit": <frame>}   write a frame; "$NAME" strings are replaced by bound values.
-  {"stderr": "..."} / {"sleep": ms} / {"exit": code}
-After the last step it reads until the client closes stdin.
-
-Environment: MUSE_FAKE_SCENARIO (session runs) and MUSE_FAKE_LOG (a directory
-receiving launch.ndjson and inbound.ndjson). A read-only discovery host answers
-model/list from models.json beside this script.
-"""
 import json
 import os
 import sys
@@ -50,8 +36,6 @@ def read_frame():
     frame = json.loads(line)
     record("inbound.ndjson", frame)
     params = frame.get("params") or {}
-    # The real host refuses a sticky workspace-root change on a steer (it may
-    # launch no turn to bind it to): fail loudly, as a real run would.
     if frame.get("method") == "turn/start" and params.get("ifBusy") == "steer" \
             and "workspaceRoots" in params:
         sys.stderr.write("Invalid params: workspaceRoots cannot ride ifBusy \"steer\"\n")
@@ -60,7 +44,6 @@ def read_frame():
 
 
 if "--disable-write" in args and not os.environ.get("MUSE_FAKE_SCENARIO"):
-    # A read-only discovery host (a title run brings its own scenario).
     beside = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models.json")
     models = json.load(open(beside)) if os.path.exists(beside) else {"providerId": "meta", "models": []}
     while True:

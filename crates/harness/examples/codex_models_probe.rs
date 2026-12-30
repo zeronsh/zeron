@@ -1,4 +1,3 @@
-//! Read-only model discovery using the same resolver and protocol as the picker.
 use zeron_harness::{CodexHarness, Harness};
 
 #[tokio::main]

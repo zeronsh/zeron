@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Update only the SDK pin, accepting a strictly newer stable npm version."""
 import json
 import pathlib
 import re

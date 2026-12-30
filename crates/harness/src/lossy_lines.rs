@@ -1,20 +1,7 @@
-//! Newline-framed reading of a child's stdio that survives any bytes.
-//!
-//! `tokio::io::Lines` fails the whole stream on the first byte sequence that
-//! is not UTF-8. A child's output is not ours to vouch for: Windows tools and
-//! localized messages print in the console's ANSI/OEM code page, agents echo
-//! raw tool output into log lines, and a multibyte character can be split by
-//! a crash mid-write. With `Lines` one such byte ended a stderr drain — the
-//! read end then closed, so the child's next write hit a broken pipe — or
-//! ended a protocol reader as though the agent had exited. Here a bad byte
-//! becomes U+FFFD in that one line and reading continues.
-
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 pub(crate) struct LossyLines<R> {
     reader: BufReader<R>,
-    /// Bytes of the line being assembled. Kept across calls: a `next_line`
-    /// cancelled inside `select!` resumes the same line on the next call.
     pending: Vec<u8>,
 }
 
@@ -26,9 +13,6 @@ impl<R: AsyncRead + Unpin> LossyLines<R> {
         }
     }
 
-    /// The next line without its `\n` / `\r\n`, invalid UTF-8 replaced.
-    /// `Ok(None)` at end of stream; a final unterminated line is returned
-    /// before that. Cancel safe.
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<String>> {
         let read = self.reader.read_until(b'\n', &mut self.pending).await?;
         if read == 0 && self.pending.is_empty() {
@@ -80,7 +64,6 @@ mod tests {
         let mut lines = lossy_lines(rx);
         use tokio::io::AsyncWriteExt;
         tx.write_all(b"{\"half\":").await.unwrap();
-        // Cancelled mid-line: the partial bytes must not be lost.
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), lines.next_line())
                 .await

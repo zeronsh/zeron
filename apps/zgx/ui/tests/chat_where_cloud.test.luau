@@ -1,11 +1,3 @@
--- Cloud in a new chat's Work in (screens/chat/where): offered beside your
--- computers only while Cloud is on and can open the project's GitHub
--- repository; picked, the branches are GitHub's, there's no checkout to
--- choose, and a send makes the chat on Cloud and runs it in its machine's
--- checkout. On ui/chat_fixture.luau (Atlas is acme/atlas on GitHub), Cloud
--- answered by ui/cloud_stub.luau; the fixture notes `made:…|cloud` for a
--- chat made on Cloud and `run:cwd|checkout|ref` for its first run.
-
 local function settle(app: any)
 	app:frames(30)
 end
@@ -62,8 +54,6 @@ end
 
 local function chip(app: any): string
 	rested(app)
-	-- (The chip: [tile] project › branch. The branch, in a project; else
-	-- what stands in its place, "No project".)
 	if app:has('role:button "Branch" >> #composer-place-branch') then
 		return app:text('role:button "Branch" >> #composer-place-branch[1]')
 	end
@@ -82,7 +72,6 @@ end
 test("Cloud is offered while it's on, from the project's repository when it can open it", function()
 	local app = mount("chat_fixture.luau")
 	home(app)
-	-- No Cloud for the account yet: your computers alone.
 	open_row(app, "Device")
 	expect(app:has('role:option ~"Cloud"')).to_be(false)
 	close(app)
@@ -90,11 +79,8 @@ test("Cloud is offered while it's on, from the project's repository when it can 
 	settle(app)
 	open_row(app, "Device")
 	expect(app:has('role:option ~"Cloud"')).to_be(true)
-	-- Its row is just its name: no line under it.
 	expect(app:has('role:option ~"Cloud" >> ~"machine of its own"')).to_be(false)
 	close(app)
-	-- A project Cloud can't open (no GitHub repository): Cloud still, its
-	-- plain line (picked, it brings a project it can open).
 	pick_in(app, "Project", "Notes")
 	open_row(app, "Device")
 	expect(app:has('role:option ~"Cloud"')).to_be(true)
@@ -115,7 +101,6 @@ test("on Cloud, the branches are GitHub's and there's no checkout to choose", fu
 	expect(showing(app, 'role:menuitem "Checkout"')).to_be(false)
 	expect(app:has('role:option "main Default"')).to_be(true)
 	expect(app:has('role:option "release/3.0"')).to_be(true)
-	-- On Cloud, the projects are those it can open.
 	app:click('role:menuitem "Project"')
 	settle(app)
 	expect(app:has('role:option ~"Atlas"')).to_be(true)
@@ -123,7 +108,6 @@ test("on Cloud, the branches are GitHub's and there's no checkout to choose", fu
 	expect(app:has('role:option ~"Borealis"')).to_be(false)
 	app:key("Escape")
 	settle(app)
-	-- And back to this computer: its checkout again, git's branches.
 	pick_in(app, "Device", "MacBook Pro")
 	expect(chosen(app, "Project")).to_contain("Atlas")
 	panel(app)
@@ -160,12 +144,6 @@ test("Cloud turned off while picked falls back to the project's device", functio
 	expect(chosen(app, "Project")).to_contain("Atlas")
 end)
 
--- ── A new chat on Cloud opens at once ─────────────────────────────────────
--- As the shipping app starts one: the chat opens under the id it's made with,
--- the message in it, sending, its machine starting under it as a tool row,
--- while Cloud makes it; never the composer's alert. Cloud's answer held
--- (`slow_cloud_create`) to see the moment between.
-
 local function y_of(app: any, words: string): number?
 	for line in app:tree("#transcript"):gmatch("[^\n]+") do
 		if line:find(words, 1, true) then
@@ -193,7 +171,6 @@ test("a send on Cloud opens its chat at once, the message and its machine starti
 	app:type('role:textbox "Message"', "Fix the flaky test")
 	app:key("Enter")
 	app:frames(3)
-	-- Cloud hasn't answered: the chat is open already, the message in it.
 	expect(app:state("calls")).to_contain("creating:")
 	expect(app:has("#chat-session")).to_be(true)
 	expect(app:has('#transcript >> ~"Fix the flaky test"')).to_be(true)
@@ -203,10 +180,8 @@ test("a send on Cloud opens its chat at once, the message and its machine starti
 	settle(app)
 	expect(showing(app, STARTING)).to_be(true)
 	expect(app:has('role:button "Open Alerts"')).to_be(false)
-	-- Nothing's sent until Cloud has made it.
 	expect(app:state("calls")).never.to_contain("run:")
 	local before_msg, before_row = y_of(app, "Fix the flaky test"), y_of(app, "Starting a Cloud machine…")
-	-- Cloud makes it: the message goes, and nothing on the page moves.
 	app:command("cloud_create_lands")
 	app:frames(3)
 	expect(y_of(app, "Fix the flaky test")).to_be(before_msg)

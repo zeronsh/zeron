@@ -1,21 +1,4 @@
--- The account's side of Settings: your profile and card, the organization
--- you work in, its members and its open invitations. Each is the edge's,
--- through the host (src/settings.rs, src/auth.rs); the pages read these
--- states and ask for what changes them. A list's rows carry an `id` (a
--- membership's, an invitation's), so a page keys its rows by it and they
--- change in place. Every change shows at once and goes back if the edge
--- refuses it, saying why in a toast.
---
---   store.me:get()            { first_name?, last_name?, name?, email? }?
---   store.card:get()          your card (account/api's Card), or nil
---   store.username:get()      your username, or nil
---   store.org:get()           { organization_id, name, role? }, the one worked in
---   store.members:get()       { Member }
---   store.invitations:get()   { Invitation } (an admin's only)
---   store.status:get()[what]  "loading" | "ready" | "failed" (me, card, org,
---                             members, invitations)
---   store.load_* / rename / rename_org / remove / set_role / revoke /
---   resend / invite
+-- The account's side of Settings: your profile and card, the organization you work in, its members and its open invitations.
 
 local host = require("@app/screens/settings/host")
 local api = require("@account/api")
@@ -30,8 +13,6 @@ export type Me = {
 	last_name: string?,
 	name: string?,
 	email: string?,
-	-- What you do, under your name; your photo's address (your own, else
-	-- the one your sign-in gave).
 	title: string?,
 	avatar: string?,
 }
@@ -56,8 +37,6 @@ M.org = ui.state("settings_org", nil :: Org?)
 M.members = ui.state("settings_members", {} :: { Member })
 M.invitations = ui.state("settings_invitations", {} :: { Invitation })
 M.status = ui.state("settings_status", {} :: { [string]: string })
--- Your photo as last heard, by whose it is: kept across launches so the
--- sidebar shows it before anything is asked (`M.photo()`).
 local photo_cache = ui.persist("account_photo", { user = "", avatar = "" })
 
 local function set_status(what: string, s: string)
@@ -68,18 +47,15 @@ function M.state(what: string): string
 	return M.status:get()[what] or "loading"
 end
 
--- The organization the session works in, by its id.
 local function org_id(): string?
 	local a = auth.account:peek() :: any
 	return a.organization_id
 end
--- Whether you can change the organization (rename it, invite, remove).
 M.admin = ui.computed(function(): boolean
 	local o = M.org:get()
 	return o ~= nil and o.role == "admin"
 end)
 
--- Each load's answers count only while it is the latest of its kind.
 local latest: { [string]: number } = {}
 local function ask(what: string): () -> boolean
 	latest[what] = (latest[what] or 0) + 1
@@ -93,8 +69,6 @@ local function said(err: any): string
 	return if type(err) == "table" or type(err) == "userdata" then err.message else tostring(err)
 end
 
--- What a refusal says, said as what happened (each a key, read in the
--- locale shown when it's said).
 local SAYS: { [string]: string } = {
 	refused = "settings.store.says.refused",
 	self = "settings.store.says.self",
@@ -116,7 +90,6 @@ local function failed(title: Message, err: any)
 	toast.show { title = title:get(), body = M.says(said(err)), tone = "danger" }
 end
 
--- Your profile as the edge answers it: kept, and its photo for the sidebar.
 local function heard_me(me: Me)
 	M.me:set(me)
 	local u = auth.user:peek()
@@ -125,20 +98,15 @@ local function heard_me(me: Me)
 	end
 end
 
--- Your photo's address, the signed-in account's ("" none).
 function M.photo(): string
 	local u = auth.user:get()
 	local cached = photo_cache:get()
 	return if u and cached.user == u.id then cached.avatar else ""
 end
 
--- Photos as files to show (a script's `ui.image` takes files only): each
--- address's local copy, fetched once by the host (`account.photo_file`) and
--- kept across launches; an address never changes what it shows.
 local photo_files = ui.persist("account_photo_files", {} :: { [string]: string })
 local fetching = ui.state("account_photo_fetching", {} :: { [string]: boolean })
 
--- `url`'s file ("" until it's here, or for none). Tracked.
 function M.photo_file(url: string?): string
 	if not url or url == "" then
 		return ""
@@ -158,7 +126,6 @@ local function want(url: string?)
 	end, function() end)
 end
 
--- The photos shown: yours, and your organization's members'.
 ui.effect(function()
 	want(M.photo())
 	local me = M.me:get()
@@ -185,7 +152,6 @@ function M.load_me()
 	end)
 end
 
--- Your username, then your card (none yet: no username).
 function M.load_card()
 	local current = ask("card")
 	if M.card:peek() == nil then
@@ -218,7 +184,6 @@ function M.load_card()
 	end)
 end
 
--- The organization worked in, from those you're in.
 function M.load_org()
 	local current = ask("org")
 	if M.org:peek() == nil then
@@ -292,8 +257,6 @@ function M.load_invitations()
 	end)
 end
 
--- Your name: shown at once, on your card too; back as it was if refused.
--- `done(ok)` once it's settled.
 function M.rename(name: string, done: ((ok: boolean) -> ())?)
 	local before = M.me:peek()
 	local first, rest = string.match(name, "^%s*(%S+)%s*(.-)%s*$")
@@ -355,8 +318,6 @@ local function index_of(list: { any }, id: string): number?
 	return nil
 end
 
--- Someone out of the organization: gone from the list at once, back in
--- their place if the edge refuses.
 function M.remove(id: string)
 	local o = M.org:peek()
 	local at = index_of(M.members:peek(), id)
@@ -393,7 +354,6 @@ function M.set_role(id: string, role: string)
 	end)
 end
 
--- An invitation taken back: gone at once, back if refused.
 function M.revoke(id: string)
 	local o = M.org:peek()
 	local at = index_of(M.invitations:peek(), id)
@@ -417,7 +377,6 @@ function M.resend(id: string)
 	end
 	local email = M.invitations:peek()[at].email
 	host.call("account.resend_invite", { organization_id = o.organization_id, id = id }):after(function()
-		-- (No address while they're hidden on screen.)
 		toast.show { title = ui.t("settings.store.invitation_resent"):get(), body = if PrivateText.hidden:peek() then nil else email, tone = "success" }
 		M.load_invitations()
 	end, function(err: any)
@@ -425,8 +384,6 @@ function M.resend(id: string)
 	end)
 end
 
--- Invites `emails` as members: `done(invited)` with who was sent one and
--- who wasn't (account/api's Invited), or `done(nil, word)`.
 function M.invite(emails: { string }, done: (invited: api.Invited?, word: string?) -> ())
 	local o = M.org:peek()
 	if not o then
@@ -441,9 +398,6 @@ function M.invite(emails: { string }, done: (invited: api.Invited?, word: string
 	end)
 end
 
--- Signed out: nothing of the account stays.
--- Your title (nil or "" clears it): shown at once, back as it was if
--- refused. `done(ok)` once it's settled.
 function M.set_title(title: string?, done: ((ok: boolean) -> ())?)
 	local before = M.me:peek()
 	local t = if title and string.match(title, "%S") then string.match(title, "^%s*(.-)%s*$") else nil
@@ -466,8 +420,6 @@ function M.set_title(title: string?, done: ((ok: boolean) -> ())?)
 	end)
 end
 
--- Your photo: the square `crop` ({ x, y, side }, in the picture's pixels) cut
--- from the picture at `path`, or none (`path` nil). `done(ok)` once settled.
 function M.set_photo(path: string?, crop: { x: number, y: number, side: number }?, done: ((ok: boolean) -> ())?)
 	local call = if path and crop
 		then host.call("account.set_photo", { path = path, x = crop.x, y = crop.y, side = crop.side })
@@ -485,12 +437,6 @@ function M.set_photo(path: string?, crop: { x: number, y: number, side: number }
 	end)
 end
 
--- Deletes your account (`confirm`, your address typed back). The engine
--- deletes it only just after you've signed in again (no agent on this Mac
--- can): asked for that, the browser opens on signing in again and
--- `signing_in()` is told, then the deletion lands once you have.
--- `done(word)`: nil once it's gone, else what stopped it ("last_admin",
--- "invalid", "cancelled", "timed_out", …).
 function M.delete_account(confirm: string, done: (word: string?) -> (), signing_in: (() -> ())?)
 	host.call("account.delete", { confirm = confirm }):after(function()
 		done(nil)
@@ -511,7 +457,6 @@ function M.delete_account(confirm: string, done: (word: string?) -> (), signing_
 	end)
 end
 
--- Stops waiting for that sign-in (its `done` says "cancelled").
 function M.cancel_delete()
 	host.invoke("account.cancel_step_up")
 end

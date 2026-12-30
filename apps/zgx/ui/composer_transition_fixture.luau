@@ -1,4 +1,3 @@
--- Controller-only fixture: no engine, editor or unrelated animations.
 local ds = require("@ds")
 local Layout = require("@ds/composer_layout")
 local Motion = require("@ds/composer_motion")

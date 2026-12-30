@@ -1,12 +1,3 @@
--- Settings → Devices and Settings → Projects: a row renamed where it
--- stands (Enter saves, Escape cancels, nothing moves), another device
--- removed from the account after a confirm that says what stays, this one
--- and one online never; a project removed after a confirm that says its
--- folder stays, its running sessions stopped first. And each page's
--- loading, empty and no-engine states. On the shell in ui/shell_fixture.luau
--- (the sessions as the engine sends them), Settings' calls answered by
--- ui/settings_stub.luau.
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
 
@@ -29,8 +20,6 @@ local function shows(app: any, scope: string, text: string): boolean
 	return app:tree(scope):find(text, 1, true) ~= nil
 end
 
--- What the shell asked of the sessions (the fixture's `calls`), and
--- Settings' own (the stub's).
 local function said(app: any): string
 	return (app:state("calls") :: any) or ""
 end
@@ -43,21 +32,17 @@ local function asked(app: any, entry: string): boolean
 	return false
 end
 
--- A node's box: the first line of its tree.
 local function box(app: any, target: string): (number, number, number, number)
 	local line = string.match(app:tree(target), "[^\n]+") or ""
 	local x, y, w, h = line:match(" (%-?%d+),(%-?%d+) (%d+)x(%d+)")
 	return tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or 0, tonumber(h) or 0
 end
 
--- A row's ⋯ opened, its menu settled.
 local function menu(app: any, name: string)
 	app:click(`{PAGE} >> role:button "More for {name}"`)
 	expect(app:wait('role:menu >> role:button "Rename"', { timeout_ms = 15000 })).to_be(true)
 	app:wait('"nothing"', { timeout_ms = 400 })
 end
-
--- Devices ─────────────────────────────────────────────────────────────────
 
 test("a device renames in place: Enter saves, Escape cancels, and nothing moves", function()
 	local app = open("Devices")
@@ -66,7 +51,6 @@ test("a device renames in place: Enter saves, Escape cancels, and nothing moves"
 	menu(app, "devbox")
 	app:click('role:menu >> role:button "Rename"')
 	app:frames(10)
-	-- The field stands where the name was, holding it, and the rows stay put.
 	expect(app:has(`{PAGE} >> "Name for devbox"`)).to_be(true)
 	expect(app:text(`{PAGE} >> "Name for devbox"`)).to_be("devbox")
 	local _, fy, _, fh = box(app, `{PAGE} >> "Name for devbox"`)
@@ -74,14 +58,12 @@ test("a device renames in place: Enter saves, Escape cancels, and nothing moves"
 	local _, ny2, _, nh2 = box(app, `{PAGE} >> "MacBook Pro"`)
 	expect(ny2).to_be(ny)
 	expect(nh2).to_be(nh)
-	-- Escape: as it was, nothing asked.
 	app:fill(`{PAGE} >> "Name for devbox"`, "nope")
 	app:key("Escape")
 	app:frames(10)
 	expect(app:has(`{PAGE} >> "Name for devbox"`)).to_be(false)
 	expect(shows(app, PAGE, "nope")).to_be(false)
 	expect(asked(app, "sessions.rename_device:box:nope")).to_be(false)
-	-- Enter: saved, shown at once.
 	menu(app, "devbox")
 	app:click('role:menu >> role:button "Rename"')
 	app:frames(10)
@@ -150,15 +132,12 @@ test("Devices: loading, none and no engine each say so", function()
 	expect(shows(app, PAGE, "Zeron isn't running on this computer.")).to_be(true)
 end)
 
--- Projects ────────────────────────────────────────────────────────────────
-
 test("Projects lists each device's projects under it, this one first", function()
 	local app = open("Projects")
 	expect(app:has(`{NAV} >> role:tab "Projects"`)).to_be(true)
 	local _, mac_y = box(app, `{PAGE} >> "MacBook Pro"`)
 	local _, box_y = box(app, `{PAGE} >> "devbox"`)
 	expect(mac_y < box_y).to_be(true)
-	-- Its sessions, archived ones too, then its folder.
 	expect(shows(app, PAGE, "4 sessions · /work/atlas")).to_be(true)
 	expect(shows(app, PAGE, "2 sessions · /srv/borealis")).to_be(true)
 	expect(shows(app, PAGE, "This device")).to_be(true)
@@ -206,7 +185,6 @@ test("Show in Finder is offered for this device's folders only", function()
 	app:frames(10)
 	expect(said(app)).to_contain("reveal:atlas:/work/atlas:")
 	menu(app, "Borealis")
-	-- (The menu open now: the one shown first.)
 	expect(shows(app, "role:menu", "Rename")).to_be(true)
 	expect(shows(app, "role:menu", "Show in Finder")).to_be(false)
 end)
@@ -236,14 +214,12 @@ end)
 test("a project's icon and colour change from its row, in the window's one Edit project", function()
 	local app = open("Projects")
 	local dialog = 'role:dialog "Edit project"'
-	-- Its tile, at a click.
 	app:click(`{PAGE} >> role:button "Change icon for Borealis"`)
 	app:frames(40)
 	expect(app:has(dialog)).to_be(true)
 	expect(app:text(`{dialog} >> role:textbox`)).to_be("Borealis")
 	app:key("Escape")
 	app:frames(30)
-	-- Or its ⋯: an emoji on amber, saved, and shown on its row.
 	menu(app, "Borealis")
 	app:click('role:menu >> role:button "Change icon…"')
 	app:frames(40)

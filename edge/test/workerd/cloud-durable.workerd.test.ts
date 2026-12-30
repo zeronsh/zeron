@@ -1,8 +1,3 @@
-/**
- * Durable Cloud: choosing a machine size, a wake refused for want of disk, a
- * send recovering a session in `error`, disk levels, and a sleeping machine's
- * data expiry. Boat is the fake (boat-fake.ts); everything else is real.
- */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { START_ENGINE_COMMAND } from "../../src/cloud/install-script";
@@ -57,10 +52,8 @@ const beat = async (u: TestUser, s: { deviceId: string; key: Awaited<ReturnType<
 
 const gib = (n: number) => Math.round(n * 1024 ** 3);
 
-/** What `df` reads on a machine that has added `n` GiB to its base image. */
 const df = (n: number) => gib(n + BOAT_IMAGE_GIB);
 
-/** A machine asleep whose resume Boat refuses for want of disk: blocked. */
 const blockedSession = async (u: TestUser) => {
   const s = await readySession(u);
   await putToSleep(u, s.chatId);
@@ -87,7 +80,6 @@ describe("the machine catalog and the account's default", () => {
     expect(await set.json()).toMatchObject({ machine: "xlarge" });
     expect(await status(u)).toMatchObject({ machine: "xlarge" });
 
-    // New sessions start on it.
     const { spaceId } = await enableCloud(u);
     const created = (await (await createSession(u, "on-xlarge", spaceId)).json()) as SessionView & { machine: string };
     expect(created.machine).toBe("xlarge");
@@ -178,9 +170,7 @@ describe("a wake refused for want of disk", () => {
     const s = await blockedSession(u);
     expect(s.blocked).toMatchObject({ failedAction: "wake", machine: "default", wakeBlocked: { reason: "disk_too_small", neededGiB: 118.3 } });
     expect(s.blocked.error).toContain("118.3 GiB");
-    // Nothing tried a bigger size meanwhile.
     expect((await resumes(s.sandboxId)).map((c) => c.body?.type)).toEqual([undefined]);
-    // The figure Boat gave counts as the machine's use: over what it holds.
     expect((s.blocked as unknown as { disk: unknown }).disk).toEqual({ usedGiB: 118.3, capacityGiB: 51.2, level: "critical" });
   });
 
@@ -210,7 +200,6 @@ describe("a wake refused for want of disk", () => {
     const u = newUser();
     const s = await readySession(u);
     await putToSleep(u, s.chatId);
-    // The resume is accepted, then the sandbox fails with Boat's text on it.
     await boatControl("__fail", { sandboxId: s.sandboxId, op: "commands", status: 500, code: "down", times: 3 });
     await boatControl("__set", { sandboxId: s.sandboxId, resumeFails: NEEDS_118 });
     await wake(u, s.chatId);
@@ -223,8 +212,6 @@ describe("a wake refused for want of disk", () => {
     const u = newUser();
     const s = await readySession(u);
     await putToSleep(u, s.chatId);
-    // Real Boat: 202 on the resume, then `error` on the sandbox, which stays
-    // there until a resume on another type.
     await boatControl("__set", { sandboxId: s.sandboxId, resumeFails: NEEDS_118 });
     await wake(u, s.chatId);
     await waitForSession(u, s.chatId, "error");
@@ -247,7 +234,6 @@ describe("a wake refused for want of disk", () => {
     await call("PUT", "/cloud/org1/machine", userBearer(u), { machine: "large" });
     const s = await readySession(u);
     await putToSleep(u, s.chatId);
-    // As real Boat answers it.
     await boatControl("__fail", {
       sandboxId: s.sandboxId,
       op: "resume",
@@ -261,7 +247,6 @@ describe("a wake refused for want of disk", () => {
       .toBe(51.9);
     const after = (await session(u, s.chatId)) as unknown as { machine: string; state: string };
     expect(after).toMatchObject({ machine: "large", state: "sleeping" });
-    // Small stays refused for what it now knows, while its own size wakes it.
     expect((await wake(u, s.chatId, { machine: "small" })).status).toBe(409);
     const plain = await wake(u, s.chatId);
     expect(plain.status).toBe(200);
@@ -293,7 +278,6 @@ describe("a sleeping session's size", () => {
     const awake = await wake(u, s.chatId, { machine: "large" });
     expect(awake.status).toBe(409);
     expect(await awake.json()).toMatchObject({ error: "machine_awake" });
-    // Its own size is no change.
     expect((await wake(u, s.chatId, { machine: "default" })).status).toBe(200);
   });
 });
@@ -313,7 +297,6 @@ describe("metering follows a resize", () => {
     const ledger = await runInDurableObject(accountStub(u), (_instance, state) => listLedger(state.storage.sql));
     expect(ledger.find((e) => e.event === "resize")).toMatchObject({ sandboxId: s.sandboxId, type: "xlarge" });
 
-    // The live estimate spends at the new size, 5.56× the default's.
     await runnerToken(u, s.deviceId, s.key);
     await waitForSession(u, s.chatId, "ready");
     const spent = (minutes: number) =>
@@ -328,7 +311,6 @@ describe("metering follows a resize", () => {
       });
     expect(await spent(10)).toBeCloseTo(55.6, 1);
 
-    // What's billed is the provider's own figure, read for this one sandbox.
     const usage = await runInDurableObject(accountStub(u), async (instance) => {
       await (instance as unknown as { reconcile(now?: number, full?: boolean): Promise<boolean> }).reconcile(Date.now(), true);
       return (instance as unknown as { billingUsage(month: string): { sandboxes: { sandboxId: string; sandboxType: string; seconds: number }[] } }).billingUsage(
@@ -346,12 +328,10 @@ describe("disk levels", () => {
     const u = newUser();
     const s = await readySession(u);
     expect(await diskOf(u, s.chatId)).toBeUndefined();
-    // An engine that predates disk reports leaves it unknown.
     await beat(u, s, {});
     expect(await diskOf(u, s.chatId)).toBeUndefined();
 
     const reply = await beat(u, s, { diskUsedBytes: df(10) });
-    // `df`'s scale, for the engine that compares its own reading with it.
     expect(await reply.json()).toEqual({ ok: true, diskCapacityGiB: 51.2 + BOAT_IMAGE_GIB });
     expect(await diskOf(u, s.chatId)).toEqual({ usedGiB: 10, capacityGiB: 51.2, level: "ok" });
     await beat(u, s, { diskUsedBytes: df(40.7) });
@@ -360,10 +340,8 @@ describe("disk levels", () => {
     expect(await diskOf(u, s.chatId)).toMatchObject({ level: "warn" });
     await beat(u, s, { diskUsedBytes: df(46.1) });
     expect(await diskOf(u, s.chatId)).toMatchObject({ level: "critical" });
-    // Nothing hydrating: a clean-up shows at once.
     await beat(u, s, { diskUsedBytes: df(12) });
     expect(await diskOf(u, s.chatId)).toMatchObject({ usedGiB: 12, level: "ok" });
-    // Rejected, not stored: not a byte count.
     expect((await beat(u, s, { diskUsedBytes: -1 })).status).toBe(200);
     expect(await diskOf(u, s.chatId)).toMatchObject({ usedGiB: 12 });
   });
@@ -371,12 +349,9 @@ describe("disk levels", () => {
   it("doesn't count the base image a fresh machine already reads", async () => {
     const u = newUser();
     const s = await readySession(u);
-    // Measured on a real fresh machine.
     await beat(u, s, { diskUsedBytes: gib(20.7) });
     expect(await diskOf(u, s.chatId)).toMatchObject({ level: "ok" });
     expect(((await diskOf(u, s.chatId)) as { usedGiB: number }).usedGiB).toBeLessThan(1);
-    // 41 GiB of data: `df` reads 62, past what a default machine holds, and yet
-    // real Boat resumed this on its own size.
     await beat(u, s, { diskUsedBytes: gib(62) });
     expect(await diskOf(u, s.chatId)).toMatchObject({ usedGiB: 41.5, level: "warn" });
   });
@@ -391,14 +366,11 @@ describe("disk levels", () => {
     await runnerToken(u, s.deviceId, s.key);
     await waitForSession(u, s.chatId, "ready");
 
-    // Right after a resume `df` reads a fraction of it.
     await beat(u, s, { diskUsedBytes: df(26) });
     expect(await diskOf(u, s.chatId)).toEqual({ usedGiB: 45, capacityGiB: 51.2, level: "warn" });
-    // It still rises while copying in.
     await beat(u, s, { diskUsedBytes: df(46) });
     expect(await diskOf(u, s.chatId)).toMatchObject({ usedGiB: 46 });
 
-    // Still not there: the provider says so, and it keeps holding.
     await withSession(u, s.chatId, (r) => {
       r.lastHydrationProbeAt = 0;
     });
@@ -406,7 +378,6 @@ describe("disk levels", () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(await diskOf(u, s.chatId)).toMatchObject({ usedGiB: 46 });
 
-    // All there: the true figure counts from the next report.
     await boatControl("__set", { sandboxId: s.sandboxId, hydrated: true });
     await withSession(u, s.chatId, (r) => {
       r.lastHydrationProbeAt = 0;
@@ -449,27 +420,23 @@ describe("a sleeping machine's data expiry", () => {
     const lastActive = (await session(u, s.chatId)) as unknown as { lastActiveAt: number };
     const before = (await resumes(s.sandboxId)).length;
 
-    // Not yet: a machine stopped 11 days ago is left alone.
     await backdateStop(u, s.sandboxId, s.chatId, 11);
     await runDurableObjectAlarm(accountStub(u));
     expect((await resumes(s.sandboxId)).length).toBe(before);
     expect((await session(u, s.chatId))?.state).toBe("sleeping");
 
-    // Twelve days in, it comes up on its own size.
     await backdateStop(u, s.sandboxId, s.chatId, 12);
     await runDurableObjectAlarm(accountStub(u));
     await expect.poll(async () => (await resumes(s.sandboxId)).length).toBe(before + 1);
     expect((await resumes(s.sandboxId)).at(-1)?.body).toEqual({ ttlSeconds: 7200 });
     await expect.poll(async () => (await boatState()).sandboxes.find((b) => b.id === s.sandboxId)?.state).toBe("idle");
 
-    // Up: straight back to sleep, its idle age untouched.
     await runnerToken(u, s.deviceId, s.key);
     const again = (await waitForSession(u, s.chatId, "sleeping")) as unknown as { expiresAt: number; lastActiveAt: number };
     expect(again.expiresAt).toBeGreaterThan(Date.now() + 13 * DAY);
     expect(again.lastActiveAt).toBe(lastActive.lastActiveAt);
     const ledger = await runInDurableObject(accountStub(u), (_instance, state) => listLedger(state.storage.sql));
     expect(ledger.some((e) => e.event === "refresh" && e.sandboxId === s.sandboxId)).toBe(true);
-    // Nobody was waiting on it: it must not read as a wake.
     expect(ledger.some((e) => e.event === "wake_timing")).toBe(false);
   });
 
@@ -489,7 +456,7 @@ describe("a sleeping machine's data expiry", () => {
   });
 
   it("never evicts anyone, and waits for a free slot", async () => {
-    const u = newUser(); // CLOUD_MAX_AWAKE is 2 in the test config
+    const u = newUser();
     const project = await enableCloud(u);
     const asleep = await readySession(u, "asleep", project);
     await putToSleep(u, "asleep");
@@ -513,7 +480,6 @@ describe("a sleeping machine's data expiry", () => {
     await runDurableObjectAlarm(accountStub(u));
     await new Promise((r) => setTimeout(r, 100));
     expect((await resumes(s.sandboxId)).length).toBe(before);
-    // Blocked and expiring: both are on the view for the app to say.
     expect(await session(u, s.chatId)).toMatchObject({ state: "error", wakeBlocked: { neededGiB: 118.3 } });
     expect(((await session(u, s.chatId)) as unknown as { expiresAt: number }).expiresAt).toBeGreaterThan(Date.now());
 
@@ -537,7 +503,6 @@ describe("a sleeping machine's data expiry", () => {
     expect((await call("POST", `/cloud/org1/sessions/${s.chatId}/sleep`, userBearer(u), {})).status).toBe(200);
     const asleep = (await waitForSession(u, s.chatId, "sleeping")) as unknown as { expiresAt: number; wakeBlocked: unknown };
     expect(asleep.expiresAt).toBe(stopped + 14 * DAY);
-    // Still blocked: going back to sleep fixed nothing.
     expect(asleep.wakeBlocked).toEqual({ reason: "disk_too_small", neededGiB: 118.3 });
   });
 
@@ -604,8 +569,6 @@ describe("a machine whose data is gone", () => {
   });
 
   it("never reaches an already-shipped engine as a state it can't parse", async () => {
-    // Every state a shipped engine's closed `CloudState` knows (older than this
-    // edge; one it doesn't know fails its whole session list).
     const SHIPPED = ["off", "provisioning", "starting", "ready", "sleeping", "stopping", "deleting", "error"];
     const u = newUser();
     const s = await expired(u);
@@ -617,18 +580,15 @@ describe("a machine whose data is gone", () => {
     expect(old).toMatchObject({ state: "error", failedAction: "wake", dataExpired: true });
     expect(old.error).toContain("files were deleted");
 
-    // A session comes back from every other route too.
     const again = await createSession(u, s.chatId, s.spaceId);
     expect(SHIPPED).toContain(((await again.json()) as SessionView).state);
     const slept = await call("POST", `/cloud/org1/sessions/${s.chatId}/sleep`, bearer, {});
     expect(SHIPPED).toContain(((await slept.json()) as SessionView).state);
 
-    // Its Retry is a wake, which says plainly why not.
     const retried = await call("POST", `/cloud/org1/sessions/${s.chatId}/wake`, bearer, {});
     expect(retried.status).toBe(409);
     expect(await retried.json()).toMatchObject({ error: "data_expired" });
 
-    // A current client asks for the state itself, and gets no compatibility field.
     const current = (await session(u, s.chatId)) as unknown as { state: string; dataExpired?: boolean; failedAction?: string };
     expect(current.state).toBe("data_expired");
     expect(current.dataExpired).toBeUndefined();
@@ -674,10 +634,8 @@ describe("a machine whose data is gone", () => {
     expect(next!.env.ZERON_CLOUD_REPO).toBe(created.env.ZERON_CLOUD_REPO);
     expect(next!.env.ZERON_CLOUD_BRANCH).toBe(created.env.ZERON_CLOUD_BRANCH);
     expect(next!.env.ZERON_CLOUD_CHAT).toBe(s.chatId);
-    // The dead one is dropped.
     await expect.poll(async () => (await boatState()).sandboxes.find((b) => b.id === s.sandboxId)?.deleted).toBe(true);
 
-    // A new disk has no key: the same device enrolls a new one.
     const key = await runnerKey();
     const code = next!.env.ZERON_RUNNER_ENROLL!.split(".").at(-1)!;
     expect((await enroll(u, s.deviceId, code, key.publicKey)).status).toBe(200);
@@ -699,7 +657,6 @@ describe("a machine that goes dark during a turn", () => {
     const u = newUser();
     const s = await readySession(u);
     await beat(u, s, { activeRuns: 1 });
-    // The provider stopped it behind our back.
     await boatControl("__set", { sandboxId: s.sandboxId, state: "archived" });
     await goDark(u, s.chatId);
     const before = (await resumes(s.sandboxId)).length;
@@ -714,12 +671,19 @@ describe("a machine that goes dark during a turn", () => {
     const u = newUser();
     const s = await readySession(u);
     await beat(u, s, { activeRuns: 0 });
-    // Seen on a real machine: stopped seconds after the send.
     await call("POST", `/device/${s.deviceId}/nudge`, userBearer(u), { chatId: s.chatId });
     await boatControl("__set", { sandboxId: s.sandboxId, state: "archived" });
-    const before = Date.now();
+    let nudgedAt: number | undefined;
+    await expect
+      .poll(async () => {
+        await withSession(u, s.chatId, (r) => {
+          nudgedAt = r.lastNudgeAt as number | undefined;
+        });
+        return nudgedAt;
+      })
+      .toBeDefined();
     await withSession(u, s.chatId, (r) => {
-      expect(r.idleCheckAt!).toBeLessThanOrEqual(before + HEARTBEAT_STALE_MS);
+      expect(r.idleCheckAt!).toBeLessThanOrEqual(nudgedAt! + HEARTBEAT_STALE_MS);
       r.lastHeartbeatAt = r.lastNudgeAt! - HEARTBEAT_STALE_MS;
       r.idleCheckAt = Date.now() - 1;
     });
@@ -737,7 +701,6 @@ describe("a machine that goes dark during a turn", () => {
       expect(r.idleCheckAt!).toBeLessThanOrEqual(Date.now() + HEARTBEAT_STALE_MS);
       expect(r.idleCheckAt!).toBeGreaterThanOrEqual(before + HEARTBEAT_STALE_MS);
     });
-    // Just late: it was active a moment before it went quiet.
     await boatControl("__set", { sandboxId: s.sandboxId, state: "archived" });
     await withSession(u, s.chatId, (r) => {
       r.lastHeartbeatAt = Date.now() - HEARTBEAT_STALE_MS;
@@ -782,7 +745,6 @@ describe("a machine that goes dark during a turn", () => {
       expect(r.idleCheckAt!).toBeGreaterThanOrEqual(before + FAST_STALE_MIN_MS);
       expect(r.idleCheckAt!).toBeLessThanOrEqual(Date.now() + FAST_STALE_MIN_MS);
     });
-    // Hard-stopped mid-turn: 45 s without a beat is enough.
     await boatControl("__set", { sandboxId: s.sandboxId, state: "archived" });
     await withSession(u, s.chatId, (r) => {
       r.lastHeartbeatAt = Date.now() - FAST_STALE_MIN_MS - 1;
@@ -792,7 +754,6 @@ describe("a machine that goes dark during a turn", () => {
     const resumed = (await resumes(s.sandboxId)).length;
     await runDurableObjectAlarm(accountStub(u));
     await expect.poll(async () => (await resumes(s.sandboxId)).length).toBe(resumed + 1);
-    // Already stopped: nothing was sent to a machine that can't answer.
     const since = (await boatState()).calls.slice(calls);
     expect(since.filter((c) => c.sandboxId === s.sandboxId && c.path.endsWith("/commands") && since.indexOf(c) < since.findIndex((r) => r.path.endsWith("/resume")))).toEqual([]);
   });

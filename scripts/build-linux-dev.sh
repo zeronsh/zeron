@@ -1,15 +1,4 @@
 #!/usr/bin/env bash
-# Build this checkout's `zeron` for Linux x86_64 (what Boat sandboxes run) in
-# a Docker container, and package it as the tarball the Cloud install script
-# downloads: target/package-dev/zeron-<version>-linux-x86_64.tar.gz, plus
-# target/package-dev/latest.txt naming that version.
-#
-# For trying unreleased engine changes on real Cloud machines
-# (scripts/cloud-dev.sh MODE=boat serves these through the local edge).
-# The image and the cargo caches are Docker volumes, so rebuilds are
-# incremental. Thin LTO is off: this is a dev build, not a release.
-#
-# Usage: scripts/build-linux-dev.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -38,9 +27,6 @@ DOCKERFILE
 fi
 
 echo "building zeron $VERSION for linux-x86_64"
-# RUSTUP_TOOLCHAIN: the image's own stable, not rust-toolchain.toml — its
-# rustfmt/clippy components (unneeded for a build) make rustup update the
-# toolchain in place, which fails on the image's overlay filesystem.
 docker run --rm --platform linux/amd64 \
   -v "$ROOT:/src" \
   -v zeron-linux-dev-target:/target \

@@ -1,9 +1,3 @@
--- A side chat does what the chat page does, as far as the two can: what `@`,
--- `/` and `$` offer, ⌘F and ⌘/, Escape and what sends, its Fast and plan mode,
--- Retry, a passage quoted, its device gone. And its tab reads as a tab on the
--- top bar: its project's tile, its live name, what it's at, every inset even.
--- On the page in ui/lanes_fixture.luau.
-
 local BOX = ".side-chat-tab >> role:textbox"
 
 local function open(): any
@@ -19,7 +13,6 @@ local function calls(app: any): string
 	return tostring(app:state("calls") or "")
 end
 
--- A node's box in the window, from its tree line: x, y, w, h.
 local function box(app: any, line_has: string, within: string): (number, number, number, number)
 	for line in app:tree(within):gmatch("[^\n]+") do
 		if line:find(line_has, 1, true) then
@@ -30,11 +23,8 @@ local function box(app: any, line_has: string, within: string): (number, number,
 	error(`no "{line_has}" in {app:tree(within)}`)
 end
 
--- Its tab ------------------------------------------------------------------
-
 test("a side chat's tab shows its project's tile, not the side chat's glyph", function()
 	local app = open()
-	-- (Its project's, "atlas": its first letter, on its hue.)
 	expect(app:tree("#panel-tab-tab1")).to_contain('"A"')
 	app:command("side_no_project")
 	app:frames(10)
@@ -79,8 +69,6 @@ test("a panel tab's tile and × stand as far in from its ends as from its top an
 	expect(ty + th - (cy + ch)).to_be(4)
 	expect(tx + tw - (cx + cw)).to_be(4)
 end)
-
--- Its completions ----------------------------------------------------------
 
 test("@ in a side chat offers the files of where it works", function()
 	local app = open()
@@ -130,8 +118,6 @@ test("a draft that's only /stop stops this side chat and sends nothing", functio
 	expect(calls(app)).to_contain("stop:side-a")
 	expect(calls(app)).never.to_contain("send:side-a")
 end)
-
--- Its keys -----------------------------------------------------------------
 
 test("a new side chat's composer takes the keys", function()
 	local app = mount("lanes_fixture.luau")
@@ -202,8 +188,6 @@ test("⌘/ in a side chat opens its own model picker", function()
 	expect(app:has('.side-chat-tab >> role:textbox "Search"')).to_be(true)
 end)
 
--- What it sends ------------------------------------------------------------
-
 test("a side chat's Fast and plan mode go with its message", function()
 	local app = open()
 	app:command("side_fast")
@@ -255,7 +239,6 @@ test("a tab made again after its edit was let go puts its own draft back", funct
 	app:type(BOX, "My own draft")
 	app:command("side_queue_one")
 	app:frames(20)
-	-- (The queue waits in the pill, folded, until opened.)
 	app:click('.side-chat-tab >> role:button "Open Queued"')
 	app:frames(20)
 	app:hover('.side-chat-tab >> role:listitem "1. Queued words"')

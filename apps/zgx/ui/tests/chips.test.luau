@@ -1,9 +1,3 @@
--- Chips in a chat (ds/markdown): a file, a chat, a skill or a command is
--- drawn as a chip (its icon, then its name, on one wash) in the prompt and
--- in the reply alike; a skill by its name alone, no `$`; a web link stays a
--- link. A chip is one piece: a find in it never cuts it. On the chat page
--- (ui/chat_fixture.luau), its `chip_turn` command.
-
 local function chat(): any
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 700)
@@ -14,10 +8,6 @@ local function chat(): any
 	return app
 end
 
--- How far the `nth` link labelled `label` in the transcript starts after
--- its paragraph's text (each of the turn's paragraphs starts with its
--- link): a chip's icon (14), gap and padding before its name; a link's,
--- nothing. (The prompt's first, then the reply's.)
 local function lead(app: any, label: string, nth: number): number
 	local text_x: number? = nil
 	local seen = 0
@@ -44,7 +34,6 @@ end
 test("a skill's chip shows its name alone, no `$`; a command's keeps its `/`", function()
 	local app = chat()
 	local tree = app:tree("#transcript")
-	-- (A skill's and a command's chips open nothing: the words, not links.)
 	expect(tree).to_contain('text "frontend-design and"')
 	expect(tree).to_contain('text "frontend-design as well"')
 	expect(tree).never.to_contain("$frontend-design")
@@ -74,7 +63,6 @@ test("a find in a chip's name never cuts it: still one chip", function()
 	app:frames(20)
 	app:type('role:textbox "Find"', "AGENTS")
 	app:frames(30)
-	-- (The prompt's and the reply's: each one link, the whole name.)
 	local _, n = string.gsub(app:tree("#transcript"), 'link "AGENTS%.md"', "")
 	expect(n).to_be(2)
 	expect(app:tree("#transcript")).never.to_contain('link "AGENTS"')
@@ -83,7 +71,6 @@ end)
 
 test("a reply's link to one of the agent's skills (its SKILL.md, wherever it's kept) is that skill's chip, by its name; one not listed stays a link", function()
 	local app = chat()
-	-- (The chat's skills read once, as the link shows.)
 	expect(app:wait('~"code-review is one"', { timeout_ms = 2000 })).to_be(true)
 	expect(app:state("calls")).to_contain("invocations:claude-code:s2")
 	expect(app:has('role:link "the review skill"')).to_be(false)

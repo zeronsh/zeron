@@ -24,20 +24,14 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** An image staged in the composer before sending (JPEG, long side ≤ 2560px). */
 class StagedImage(val id: String, val name: String, val bytes: ByteArray, val thumb: ImageBitmap) {
     val outgoing get() = OutgoingAttachment(name, "image/jpeg", bytes)
 }
 
-/**
- * What's being composed: the prompt (with its cursor, for `@` mentions),
- * staged images, and the mention tokens it shows.
- */
 @Stable
 class ComposerModel(initial: String = "") {
     var value by mutableStateOf(TextFieldValue(initial, TextRange(initial.length)))
     val images = mutableStateListOf<StagedImage>()
-    /** `@name` shown in the composer → the file it stands for. */
     private val tokens = LinkedHashMap<String, FileMatch>()
 
     val text: String get() = value.text
@@ -53,7 +47,6 @@ class ComposerModel(initial: String = "") {
         tokens.clear()
     }
 
-    /** The `@query` being typed at the cursor: its start offset and query. */
     fun activeQuery(): Pair<Int, String>? {
         val t = value.text
         if (!value.selection.collapsed) return null
@@ -71,7 +64,6 @@ class ComposerModel(initial: String = "") {
         return null
     }
 
-    /** Replace the `@query` with a token for `file` (parent folder on basename clashes). */
     fun insertMention(file: FileMatch) {
         val (start, _) = activeQuery() ?: return
         val parts = file.path.trim('/').split('/')
@@ -85,7 +77,6 @@ class ComposerModel(initial: String = "") {
         value = TextFieldValue(next, TextRange(start + token.length + 1))
     }
 
-    /** The text to send: live tokens become canonical `zeron-file:` links. */
     fun encoded(): String {
         var out = value.text
         for ((token, file) in tokens.entries.sortedByDescending { it.key.length }) {
@@ -100,7 +91,6 @@ object Staging {
     private const val MAX_SIDE = 2560
     private const val MAX_BYTES = 24 * 1024 * 1024
 
-    /** Decode, downscale and JPEG-encode a picked image (off the main thread). */
     suspend fun stage(context: Context, uri: Uri): StagedImage? = withContext(Dispatchers.IO) {
         runCatching {
             val source = ImageDecoder.createSource(context.contentResolver, uri)

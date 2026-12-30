@@ -1,6 +1,3 @@
-//! Codex's packaged WebRTC helper protocol (Apache-2.0, OpenAI rust-v0.159.0).
-//! Audio, AEC, interruption and encrypted media stay inside that native process.
-//! Only bounded SDP signaling, controls and level meters cross this pipe.
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -28,7 +25,6 @@ impl Drop for NativeHost {
 impl NativeHost {
     fn command(path: &Path) -> Command {
         let mut cmd = Command::new(path);
-        // Fixed allowlist mirrors Codex. Never inherit API keys or dynamic loader/plugin overrides.
         cmd.env_clear();
         for (k, v) in std::env::vars_os() {
             if matches!(
@@ -88,7 +84,6 @@ impl NativeHost {
         cmd.current_dir(path.parent().unwrap())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        // No console window for the helper under a windowless engine.
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         cmd
@@ -131,8 +126,6 @@ impl NativeHost {
             output,
             device_selection,
         };
-        // A helper that cannot start its runtime (e.g. a library that no longer
-        // matches its runtime.json) exits here; that is the runtime, not the call.
         let unavailable = |reason| match reason {
             VoiceRejection::Protocol => VoiceRejection::NativeRuntimeUnavailable,
             reason => reason,
@@ -165,8 +158,6 @@ impl NativeHost {
                 }
             }
         }
-        // A cancelled partial read invalidates the pipe, including when the
-        // caller drops this future without dropping the media endpoint yet.
         let mut guard = ExchangeGuard(Some(self.stop.clone()));
         let result = tokio::time::timeout(Duration::from_secs(seconds), async {
             let payload = serde_json::to_vec(&message).map_err(|_| VoiceRejection::Protocol)?;
@@ -224,14 +215,11 @@ impl NativeHost {
     }
     pub async fn open_devices(&mut self) -> Result<(), VoiceRejection> {
         let mut message = json!({"type":"openDevices"});
-        // Codex 0.161 requires selection even for the default devices. Older
-        // helpers reject that field, despite sharing the same protocol version.
         if self.device_selection {
             message["selection"] = json!({});
         }
         self.expect(message, "devicesOpened", 5).await
     }
-    /// Synchronous local shutdown, independent of pending RPC or helper I/O.
     pub fn close(&self) {
         self.stop.cancel();
     }
@@ -259,8 +247,6 @@ fn helper_device_selection(path: &Path) -> Result<bool, VoiceRejection> {
         .ok_or(VoiceRejection::NativeRuntimeUnavailable)?;
     let bytes = match std::fs::read(root.join("manifest.json")) {
         Ok(bytes) => bytes,
-        // The pinned development runtime and older fixtures may omit the
-        // upstream manifest; they use the original openDevices format.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(VoiceRejection::NativeRuntimeUnavailable),
     };
@@ -291,10 +277,6 @@ const HELPER: &str = if cfg!(windows) {
     "bin/codex-voice-host"
 };
 
-/// The helper shipped inside the device's standalone Codex installation (layout
-/// 1, version 0.159 or later), resolved from its `codex` executable. Zeron never
-/// redistributes this runtime; npm installations do not contain it. The helper
-/// only initializes from a `codex-resources/voice` directory.
 pub fn installed_helper(codex_executable: &Path) -> Result<PathBuf, VoiceRejection> {
     let binary = codex_executable
         .canonicalize()
@@ -321,9 +303,6 @@ pub fn installed_helper(codex_executable: &Path) -> Result<PathBuf, VoiceRejecti
     Ok(path)
 }
 
-/// Client media for a remote call: an explicit development runtime
-/// (`ZERON_VOICE_MEDIA_DIR`, see `scripts/package-voice-runtime.py`), otherwise
-/// this device's standalone Codex installation. Never reads Codex credentials.
 pub fn media_helper(codex_executable: Option<&Path>) -> Result<PathBuf, VoiceRejection> {
     if let Some(path) = std::env::var_os("ZERON_VOICE_MEDIA_DIR") {
         return verify_runtime(Path::new(&path));
@@ -336,7 +315,6 @@ pub const BUILD_COMMIT: &str = "a956835d020762cb2b570053af06f643a11c0ecc";
 pub fn verify_runtime(root: &Path) -> Result<std::path::PathBuf, VoiceRejection> {
     use sha2::{Digest, Sha256};
     let reject = || VoiceRejection::NativeRuntimeUnavailable;
-    // Fail here, clearly, rather than when the helper refuses to start.
     if root.file_name() != Some("voice".as_ref())
         || root.parent().and_then(Path::file_name) != Some("codex-resources".as_ref())
     {
@@ -410,7 +388,6 @@ mod tests {
             installed_helper(&codex).unwrap(),
             root.join("codex-resources/voice").join(HELPER)
         );
-        // Older layouts and npm-style installs without resources are unavailable.
         codex_package(&root, "0.158.9", true);
         assert_eq!(
             installed_helper(&codex).unwrap_err(),
@@ -429,7 +406,6 @@ mod tests {
         );
     }
 
-    /// An opt-in runtime check: no provider connection or audio devices.
     #[tokio::test]
     #[ignore = "requires a projected runtime in ZERON_VOICE_MEDIA_DIR"]
     async fn packaged_native_runtime_initializes_without_audio_devices() {
@@ -464,7 +440,6 @@ mod tests {
         };
         save(&manifest);
         assert_eq!(verify_runtime(&dir).unwrap(), dir.join(HELPER));
-        // The helper refuses to start outside `codex-resources/voice`.
         let elsewhere = temp.path().join("Resources/voice");
         std::fs::rename(temp.path().join("Resources/codex-resources"), &elsewhere).unwrap();
         assert!(verify_runtime(&elsewhere.join("voice")).is_err());
@@ -565,8 +540,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("codex-voice-host");
-        // Answers hello, then exits on initializeRuntime like a helper whose
-        // libraries no longer match its runtime.json (exit 23).
         std::fs::write(
             &helper,
             "#!/usr/bin/env python3\nimport json,struct,sys\n\
@@ -583,16 +556,12 @@ mod tests {
     }
 }
 
-/// Desktop implementation shared by UIs; permission belongs to the viewport.
-/// Instantiate one per call. Closing cannot wait behind a locked helper pipe.
 pub struct DesktopMedia {
     path: std::path::PathBuf,
     host: tokio::sync::Mutex<Option<NativeHost>>,
     stop: tokio_util::sync::CancellationToken,
 }
 impl DesktopMedia {
-    /// See [`media_helper`]: the local standalone Codex unless a development
-    /// runtime is set explicitly.
     pub fn for_codex(codex_executable: Option<&Path>) -> Result<Self, VoiceRejection> {
         Ok(Self {
             path: media_helper(codex_executable)?,

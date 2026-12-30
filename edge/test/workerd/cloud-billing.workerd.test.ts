@@ -22,7 +22,6 @@ const stripeCalls = async () =>
   ((await (await fetch("https://stripe.test/__calls")).json()) as { calls: { path: string; form: Record<string, string> }[] }).calls;
 
 let eventSeq = 0;
-/** POST a Stripe-signed webhook (or a badly signed one). */
 const webhook = async (
   type: string,
   object: Record<string, unknown>,
@@ -96,13 +95,11 @@ describe("billing", () => {
     const reply = await webhook("checkout.session.completed", session, { id: "evt_buy_1" });
     expect(reply.status).toBe(200);
     expect((await billing(u)).credits).toMatchObject({ extra: 24000, total: 24000 });
-    // The same event again, and the async-success twin of the same session.
     await webhook("checkout.session.completed", session, { id: "evt_buy_1" });
     await webhook("checkout.session.async_payment_succeeded", session);
     const view = await billing(u);
     expect(view.credits.extra).toBe(24000);
     expect(view.hasCustomer).toBe(true);
-    // An unpaid (pending) payment grants nothing.
     await webhook("checkout.session.completed", { ...session, id: "cs_pending", payment_status: "unpaid" });
     expect((await billing(u)).credits.extra).toBe(24000);
   });
@@ -132,7 +129,6 @@ describe("billing", () => {
     expect(view.plan).toMatchObject({ id: "base", status: "active", periodEnd: end * 1000, cancelAtPeriodEnd: false });
     expect(view.credits).toMatchObject({ monthly: 45000, monthlyTotal: 45000, monthlyEndsAt: end * 1000, extra: 0, total: 45000 });
 
-    // Usage in the period comes out of plan credits first.
     await runInDurableObject(env.CLOUD_ACCOUNTS.get(env.CLOUD_ACCOUNTS.idFromName(cloudAccountName(u.orgId, u.userId))), (_i, state) => {
       ensureMeteringTables(state.storage.sql);
       recordSandbox(state.storage.sql, { provider: "boat", sandboxId: "bx_bill", type: "default", createdAt: now - DAY, chatId: "c" });
@@ -142,13 +138,11 @@ describe("billing", () => {
     view = await billing(u);
     expect(view.credits).toMatchObject({ monthly: 44400, extra: 100, total: 44500 });
 
-    // Already on a plan: changes go through the portal, not a second Checkout.
     const again = await call("POST", "/cloud/org1/billing/checkout", userBearer(u), { kind: "subscription", plan: "max" });
     expect(again.status).toBe(409);
     const portal = await call("POST", "/cloud/org1/billing/portal", userBearer(u));
     expect(((await portal.json()) as { url: string }).url).toMatch(/^https:\/\/billing\.stripe\.test\//);
 
-    // Canceled: no plan any more (its period's credits still run to its end).
     await webhook("customer.subscription.deleted", { ...subscription, status: "canceled" });
     view = await billing(u);
     expect(view.plan).toBeUndefined();
@@ -169,27 +163,21 @@ describe("billing", () => {
     };
     await webhook("customer.subscription.created", subscription, { created: t - 60 });
     await webhook("customer.subscription.deleted", { ...subscription, status: "canceled" }, { created: t });
-    // Delivered late: an update from before the cancel.
     await webhook("customer.subscription.updated", { ...subscription, cancel_at_period_end: true }, { created: t - 30 });
     expect((await billing(u)).plan).toBeUndefined();
-    // Even at the same second, a canceled subscription stays canceled.
     await webhook("customer.subscription.updated", subscription, { created: t });
     expect((await billing(u)).plan).toBeUndefined();
 
-    // A new plan replaces it; the old one's late events don't erase the new.
     const next = { ...subscription, id: "sub_next", items: { data: [{ price: { id: "price_max" }, current_period_end: end }] } };
     await webhook("customer.subscription.created", next, { created: t + 10 });
     await webhook("customer.subscription.deleted", { ...subscription, status: "canceled" }, { created: t + 20 });
     await webhook("customer.subscription.updated", { ...subscription, status: "active" }, { created: t + 5 });
     expect((await billing(u)).plan).toMatchObject({ id: "max", status: "active" });
 
-    // A replacement's cancel that outruns its own creation: once canceled,
-    // that subscription never shows as the plan.
     const third = { ...subscription, id: "sub_third", items: { data: [{ price: { id: "price_base" }, current_period_end: end }] } };
     await webhook("customer.subscription.deleted", { ...third, status: "canceled" }, { created: t + 40 });
     await webhook("customer.subscription.created", third, { created: t + 30 });
     expect((await billing(u)).plan).toMatchObject({ id: "max", status: "active" });
-    // Ended plan on record, then a stale event for an older one: still none.
     await webhook("customer.subscription.deleted", { ...next, status: "canceled" }, { created: t + 50 });
     expect((await billing(u)).plan).toBeUndefined();
     await webhook("customer.subscription.updated", { ...subscription, id: "sub_ancient", status: "active" }, { created: t + 1 });

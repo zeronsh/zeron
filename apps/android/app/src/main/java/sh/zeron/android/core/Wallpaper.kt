@@ -21,16 +21,9 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/**
- * The chat wallpaper (desktop "new thread background"): one image plus an
- * effect, stored locally. Effects and the contrast guard run in the Rust
- * core (`wallpaper.rs`) off the main thread; renders are cached per
- * appearance — the same pipeline as iOS.
- */
 class WallpaperStore(private val context: Context) {
     data class State(val set: Boolean, val name: String?, val effect: WallpaperEffect, val generation: Int)
 
-    /** A rendered wallpaper and the highest opacity that keeps text readable. */
     class Render(val image: ImageBitmap, val opacity: Float)
 
     private val prefs = context.getSharedPreferences("wallpaper", 0)
@@ -53,7 +46,6 @@ class WallpaperStore(private val context: Context) {
         _state.value = read(_state.value.generation + 1)
     }
 
-    /** Store a picked image (long side ≤ 1600 px, decoded downsampled). */
     suspend fun set(uri: Uri, name: String) = withContext(Dispatchers.IO) {
         runCatching {
             val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
@@ -65,7 +57,6 @@ class WallpaperStore(private val context: Context) {
         }
     }
 
-    /** Store an image file (launch extra `wallpaper` for screenshots and tests). */
     suspend fun set(path: File) = withContext(Dispatchers.IO) {
         runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -94,7 +85,6 @@ class WallpaperStore(private val context: Context) {
         changed()
     }
 
-    /** Render for an appearance (null when no wallpaper is set). */
     suspend fun render(dark: Boolean): Render? {
         val s = _state.value
         if (!s.set) return null
@@ -110,8 +100,6 @@ class WallpaperStore(private val context: Context) {
                 val buffer = ByteBuffer.allocate(w * h * 4)
                 sized.copyPixelsToBuffer(buffer)
                 val out = wallpaperRender(buffer.array(), w.toUInt(), h.toUInt(), s.effect, !dark)
-                // Text sits over the top of the artwork: primary text keeps
-                // 4.5:1, secondary 3:1 against its worst pixels there.
                 val text = (if (dark) 0xE8E8EA else 0x27272C).toUInt()
                 val secondary = (if (dark) 0xA9A9AE else 0x62626A).toUInt()
                 val background = (if (dark) 0x060606 else 0xF3F3F5).toUInt()

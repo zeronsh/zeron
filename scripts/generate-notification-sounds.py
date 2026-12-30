@@ -13,15 +13,11 @@ import wave
 
 RATE = 48000
 MASTER_GAIN = 0.55
-# (duration, [(center, amplitude, width)], [(start, frequency, amplitude, decay)])
 CUES = {
-    # A brighter tap settles into a broader, softer final click.
     'done': (0.52, [(0.009, .18, .00052), (.119, .21, .00085)],
              [(.145, 349.23, .055, .10)]),
-    # The second tap is brighter and slightly stronger: a gentle invitation.
     'request': (.60, [(.009, .16, .00085), (.179, .21, .00052)],
                 [(.205, 392.00, .05, .12)]),
-    # Audition alternatives use only tactile clicks, without a tonal tail.
     'done-minimal': (.18, [(.009, .21, .00085)], []),
     'request-minimal': (.38, [(.009, .17, .00075), (.179, .21, .00052),
                               (.259, .12, .00060)], []),
@@ -77,7 +73,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--variants-dir', type=Path, help='Also export all cues for audition.')
     args = parser.parse_args()
-    assets = Path(__file__).resolve().parents[1] / 'crates/ui/assets/sounds'
+    assets = Path(__file__).resolve().parents[1] / 'assets/sounds'
     for name in ['done', 'request']:
         write_cue(name, assets / f'{name}.wav')
     if args.variants_dir:

@@ -1,13 +1,5 @@
 import UIKit
 
-/// The desktop voice orb (`zeron-orb`): the core runs the same geometry,
-/// clock, audio response and 300 ms state crossfades as the GPUI widget, and
-/// this view only paints the frames — lines, then disks back to front, in
-/// monochrome ink on a transparent canvas.
-///
-/// Redraws at 30 fps (the desktop rate) while on screen; hidden, off-window or
-/// backgrounded it costs nothing and its clock stops, so motion resumes where
-/// it left off. Reduce Motion shows the desktop's static frame.
 final class OrbView: UIView {
     var orb: VoiceOrb {
         didSet {
@@ -31,8 +23,6 @@ final class OrbView: UIView {
         contentMode = .redraw
         isUserInteractionEnabled = false
         isAccessibilityElement = false
-        // Resume on didBecomeActive: at willEnterForeground the app still
-        // reports .background, so the display link would stay stopped.
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.didBecomeActiveNotification, UIAccessibility.reduceMotionStatusDidChangeNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 self?.syncLink()
@@ -48,7 +38,6 @@ final class OrbView: UIView {
         observers.forEach(NotificationCenter.default.removeObserver)
     }
 
-    /// Normalized 0…1 peaks. They quicken the motion, like the desktop orb.
     func setLevels(microphone: Float, speaker: Float) {
         renderer.setAudioLevels(microphone: microphone, speaker: speaker)
     }
@@ -76,7 +65,6 @@ final class OrbView: UIView {
         } else {
             link?.invalidate()
             link = nil
-            // Stop the clock now, so the hidden time never plays back as a jump.
             if window != nil { redraw(animating: false) }
         }
     }
@@ -91,7 +79,6 @@ final class OrbView: UIView {
     override func draw(_ rect: CGRect) {
         guard let frame = frameData, frame.size > 0, let ctx = UIGraphicsGetCurrentContext() else { return }
         let dark = traitCollection.userInterfaceStyle == .dark
-        // The preset's artwork, scaled uniformly to fit and centered.
         let scale = min(bounds.width, bounds.height) / CGFloat(frame.size)
         ctx.translateBy(x: (bounds.width - CGFloat(frame.size) * scale) / 2, y: (bounds.height - CGFloat(frame.size) * scale) / 2)
         ctx.scaleBy(x: scale, y: scale)
@@ -116,14 +103,12 @@ final class OrbView: UIView {
         }
     }
 
-    /// Ink `white` on paper; dark appearances mirror it (desktop `ink_color`).
     private func ink(_ white: Float, _ dark: Bool) -> CGFloat {
         let w = CGFloat(min(1, max(0, white)))
         return dark ? 1 - w : w
     }
 }
 
-/// CADisplayLink retains its target; the proxy keeps the orb releasable.
 private final class DisplayLinkProxy: NSObject {
     weak var view: OrbView?
     init(_ view: OrbView) { self.view = view }

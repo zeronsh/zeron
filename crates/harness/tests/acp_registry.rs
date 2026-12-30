@@ -1,11 +1,3 @@
-//! An agent from the ACP registry, end to end on this machine: a registry
-//! served on the loopback lists a build of the fake ACP agent
-//! (`fixtures/fake-acp.sh`, packed as a .tar.gz with its sha256), it
-//! installs into an agents folder of its own, launches through the generic
-//! registry harness with the registry's arguments and environment, shows
-//! its models from its own handshake, and is removed again. A build whose
-//! download doesn't match its checksum never lands.
-
 #![cfg(unix)]
 
 use std::io::Write;
@@ -20,7 +12,6 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-acp.sh")
 }
 
-/// The fake agent as a registry build: `fake/agent` in a .tar.gz.
 fn archive() -> Vec<u8> {
     let script = std::fs::read(fixture()).unwrap();
     let mut tar = tar::Builder::new(Vec::new());
@@ -35,7 +26,6 @@ fn archive() -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-/// Serves `files` by path on the loopback, forever (the test's lifetime).
 async fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -66,7 +56,6 @@ async fn serve(files: Vec<(&'static str, Vec<u8>)>) -> String {
 #[tokio::test]
 async fn a_registry_agent_installs_launches_and_is_removed() {
     let root = tempfile::tempdir().unwrap();
-    // SAFETY: this file's only test; nothing else reads the environment.
     unsafe {
         std::env::set_var("ZERON_AGENTS_DIR", root.path());
         std::env::set_var("ZERON_ACP_REGISTRY_LOOPBACK", "1");
@@ -111,7 +100,6 @@ async fn a_registry_agent_installs_launches_and_is_removed() {
     assert_eq!(reg::checksum(&entries[0]), Some(true));
     assert_eq!(reg::readiness(&entries[0]), reg::Readiness::Ready);
 
-    // A download that doesn't match its checksum never lands.
     let refused = reg::install(&entries[1], None).await.expect_err("checksum mismatch");
     assert!(refused.to_string().contains("checksum"), "{refused}");
     let tampered = RegistryAgent::new("tampered").unwrap();
@@ -129,7 +117,6 @@ async fn a_registry_agent_installs_launches_and_is_removed() {
     let (_, _, env) = reg::launch(agent).unwrap();
     assert_eq!(env, vec![("FAKE_REGISTRY_ENV".to_owned(), "1".to_owned())]);
 
-    // The generic harness: the agent's own models, from its handshake.
     let harness = AcpHarness::registry(agent, "Fake Agent");
     assert_eq!(harness.id(), HarnessId::Registry(agent));
     assert_eq!(harness.id().as_str(), "acp.fake-agent");

@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Opt-in native CLI comparison: requires Cursor login and uses Muse Spark quota.
-
-Run: python3 scripts/cursor-cli-history-probe.py
-All prompts are synthetic; never resumes an existing user conversation.
-"""
 
 import json
 import subprocess

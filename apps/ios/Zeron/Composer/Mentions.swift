@@ -1,11 +1,8 @@
 import UIKit
 
-/// `@file` mentions: the composer shows `@name` tokens; on send they become
-/// the canonical `[name](zeron-file:path)` links the host resolves.
 struct MentionIndex {
     private(set) var tokens: [String: FileMatch] = [:]
 
-    /// Token for a file, disambiguated by parent folder on basename clashes.
     mutating func token(for file: FileMatch) -> String {
         let parts = file.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).split(separator: "/")
         var token = "@" + (parts.last.map(String.init) ?? file.path)
@@ -16,7 +13,6 @@ struct MentionIndex {
         return token
     }
 
-    /// Replace live tokens with canonical links; forget tokens no longer present.
     func encode(_ text: String) -> String {
         var out = text
         for (token, file) in tokens.sorted(by: { $0.key.count > $1.key.count }) where out.contains(token) {
@@ -27,14 +23,13 @@ struct MentionIndex {
 
     mutating func reset() { tokens.removeAll() }
 
-    /// The `@query` being typed at `cursor`, if any (no whitespace inside).
     static func activeQuery(in text: String, cursor: Int) -> (range: NSRange, query: String)? {
         let ns = text as NSString
         guard cursor <= ns.length else { return nil }
         var i = cursor - 1
         while i >= 0 {
             let c = ns.character(at: i)
-            if c == 64 /* @ */ {
+            if c == 64 {
                 let before = i > 0 ? ns.character(at: i - 1) : 32
                 guard before == 32 || before == 10 else { return nil }
                 let range = NSRange(location: i, length: cursor - i)
@@ -47,7 +42,6 @@ struct MentionIndex {
     }
 }
 
-/// Glass list of matching files above the composer.
 final class MentionSuggestions: UIView {
     var onPick: ((FileMatch) -> Void)?
     private let card = Glass.surface(radius: 18)

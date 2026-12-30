@@ -1,8 +1,3 @@
--- The design system's diff pieces (ds/git) worked out on a small diff, for
--- tests/git_diff.test.luau: its colours (ds/syntax's highlighters), its
--- lines side by side, a hunk's header. What they came to is said as text
--- (`#hl`, `#pairs`), the header drawn as it is.
-
 local ds = require("@ds")
 ds.setup()
 local git = require("@ds/git")

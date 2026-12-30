@@ -1,5 +1,3 @@
-//! HTTP/1 reverse proxy. Hyper owns HTTP framing; upgrades carry their original
-//! bytes through the same multiplexed stream, including WebSocket close frames.
 use crate::{
     catalog::Catalog,
     mux::{Mux, Stream},
@@ -36,9 +34,6 @@ impl Router {
             self.peers.open(device, service, websocket).await
         }
     }
-    /// WebKit on older macOS releases delegates `.localhost` DNS to the OS.
-    /// Its per-domain CONNECT proxy reaches this same loopback HTTP listener
-    /// without a hosts-file entry. Targets are catalog names at our port only.
     async fn connect_loopback(
         &self,
         mut request: Request<Incoming>,
@@ -108,9 +103,6 @@ impl Router {
         let browser_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
         let upstream_host = format!("localhost:{}", service.port);
         let preview_origin = format!("http://{host}");
-        // Preserve the browser's origin and authority together. In particular,
-        // Next.js Server Actions compare Origin with X-Forwarded-Host; rewriting
-        // only Origin to the ephemeral backend would reject valid submissions.
         strip_hop_headers(request.headers_mut(), upgrade);
         request
             .headers_mut()
@@ -121,7 +113,6 @@ impl Router {
         request
             .headers_mut()
             .insert("x-forwarded-proto", HeaderValue::from_static("http"));
-        // Never pass client-supplied proxy credentials to a project server.
         request.headers_mut().remove(header::PROXY_AUTHORIZATION);
         let stream = self.open(&service.device_id, &service.id, upgrade).await?;
         let (mut sender, connection) =
@@ -129,8 +120,6 @@ impl Router {
         let connection = tokio::spawn(async move {
             let _ = connection.with_upgrades().await;
         });
-        // Aborting a disconnected browser's pending request tears down its
-        // upstream mux stream too, even when no response headers arrive.
         let guard = AbortOnDrop(Some(connection.abort_handle()));
         let mut response = sender.send_request(request).await?;
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -148,8 +137,6 @@ impl Router {
                 } => {} }
             });
         } else {
-            // The response body's guard aborts the connection on cancellation;
-            // it is retained until the last streamed byte is consumed.
             let (mut parts, body) = response.into_parts();
             strip_hop_headers(&mut parts.headers, false);
             rewrite_location(&mut parts.headers, &upstream_host, &preview_origin);
@@ -264,8 +251,6 @@ fn error(message: String) -> Response<Body> {
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
-/// Bind both loopback families: `.localhost` commonly resolves to ::1 first.
-/// Fail explicitly if another application owns the stable port.
 pub async fn serve(
     router: Router,
     port: u16,

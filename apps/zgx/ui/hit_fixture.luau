@@ -1,11 +1,5 @@
--- The main window as it is (A's ui/shell_fixture.luau), with a session's
--- transcript in it: the chat page's host stood in for (as
--- ui/chat_fixture.luau does), each session opening on a long conversation.
--- What src/hit_sweep_tests.rs moves the pointer over.
-
 local store = require("@app/screens/chat/store")
 
--- A long conversation: more than a window's height.
 local function long(n: number): { any }
 	local out = {}
 	for i = 1, n do

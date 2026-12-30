@@ -1,42 +1,22 @@
-//! What this device's machine says about itself, for `DeviceStats`: the OS,
-//! CPU, memory, storage, GPU, load, battery and Zeron's own version.
-//!
-//! Everything comes from OS APIs (through `sysinfo` and a few small
-//! per-platform readers), never a child process, and a report is reused for
-//! [`CACHE_FOR`] so an agent asking in a loop costs one collection.
-//!
-//! Every field is optional: a machine that can't say something reports
-//! `null` for it, and nothing here fails the whole report.
-//!
-//! Privacy: a report names volumes by their mount points only. It never
-//! carries the data dir's or the home folder's own path, a user name, the
-//! machine's hostname (it often holds a person's name; the device's Zeron
-//! name says which machine it is), or a serial number.
-
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-/// How long one collection is reused.
 pub const CACHE_FOR: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceStats {
-    /// When this report was collected (it may be up to [`CACHE_FOR`] old).
     pub collected_at: Option<chrono::DateTime<chrono::Utc>>,
     pub os: OsStats,
     pub cpu: CpuStats,
     pub memory: MemoryStats,
     pub storage: StorageStats,
-    /// GPU names, where the platform says them cheaply; `null` when unknown.
     pub gpus: Option<Vec<GpuStats>>,
     pub uptime_seconds: Option<u64>,
-    /// 1, 5 and 15 minute load averages (Unix only).
     pub load_average: Option<LoadAverage>,
-    /// `null` on a machine with no battery.
     pub battery: Option<BatteryStats>,
     pub zeron: ZeronStats,
 }
@@ -44,14 +24,10 @@ pub struct DeviceStats {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OsStats {
-    /// e.g. "Darwin", "Ubuntu", "Windows".
     pub name: Option<String>,
-    /// e.g. "15.1", "24.04", "11 (26100)".
     pub version: Option<String>,
-    /// e.g. "macOS 15.1 Sequoia".
     pub long_version: Option<String>,
     pub kernel: Option<String>,
-    /// e.g. "arm64", "x86_64".
     pub arch: Option<String>,
 }
 
@@ -73,11 +49,8 @@ pub struct MemoryStats {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StorageStats {
-    /// The volume that holds Zeron's data folder.
     pub zeron_data: Option<VolumeStats>,
-    /// The volume that holds the user's home folder.
     pub home: Option<VolumeStats>,
-    /// Every mounted local volume (system-internal ones left out).
     pub volumes: Vec<VolumeStats>,
 }
 
@@ -85,11 +58,8 @@ pub struct StorageStats {
 #[serde(rename_all = "camelCase")]
 pub struct VolumeStats {
     pub mount_point: String,
-    /// The volume's label (e.g. "Macintosh HD"), never a device path.
     pub name: Option<String>,
-    /// The filesystem, e.g. "apfs", "ext4", "NTFS".
     pub file_system: Option<String>,
-    /// "ssd", "hdd" or null.
     pub kind: Option<String>,
     pub removable: bool,
     pub total_bytes: u64,
@@ -114,10 +84,8 @@ pub struct LoadAverage {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatteryStats {
-    /// 0–100.
     pub percent: Option<f64>,
     pub charging: Option<bool>,
-    /// Plugged in (charging or full).
     pub on_ac_power: Option<bool>,
 }
 
@@ -125,11 +93,9 @@ pub struct BatteryStats {
 #[serde(rename_all = "camelCase")]
 pub struct ZeronStats {
     pub engine_version: String,
-    /// The engine build (commit and build time) when known.
     pub build: Option<String>,
 }
 
-/// Where this engine keeps its data, for the "which volume" answers.
 #[derive(Debug, Clone)]
 pub struct Places {
     pub data_dir: Option<PathBuf>,
@@ -139,8 +105,6 @@ pub struct Places {
 
 static CACHE: Mutex<Option<(Instant, DeviceStats)>> = Mutex::new(None);
 
-/// This machine's report: a cached one under [`CACHE_FOR`] old, a fresh one
-/// otherwise (collected off the async runtime).
 pub async fn current(places: Places) -> DeviceStats {
     if let Some(cached) = cached() {
         return cached;
@@ -170,8 +134,6 @@ fn zeron(build: Option<String>) -> ZeronStats {
     }
 }
 
-/// One collection, synchronously. Each part stands alone: a part the
-/// platform can't answer comes back empty without touching the others.
 pub fn collect(places: &Places) -> DeviceStats {
     use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
 
@@ -193,10 +155,6 @@ pub fn collect(places: &Places) -> DeviceStats {
         logical_cores: logical
             .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get())),
     };
-    // macOS: sysinfo subtracts the compressor's pages from free + inactive
-    // + purgeable, which floors at 0 on a busy Mac (more compressed than
-    // reclaimable); this asks the kernel the way psutil does instead. A 0
-    // anywhere else is no answer either: null, never a false "nothing left".
     #[cfg(target_os = "macos")]
     let available = mac_memory::available_bytes();
     #[cfg(not(target_os = "macos"))]
@@ -261,7 +219,6 @@ pub fn collect(places: &Places) -> DeviceStats {
     }
 }
 
-/// One mounted volume as the OS lists it (before privacy filtering).
 #[derive(Debug, Clone)]
 pub(crate) struct Mounted {
     pub mount_point: PathBuf,
@@ -278,8 +235,6 @@ impl Mounted {
         let text = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         VolumeStats {
             mount_point: self.mount_point.to_string_lossy().into_owned(),
-            // A device node (`/dev/disk3s1`, `\\?\Volume{…}`) is a path, not
-            // a label: left out.
             name: text(&self.name).filter(|n| !n.starts_with('/') && !n.starts_with('\\')),
             file_system: text(&self.file_system),
             kind: self.kind.map(str::to_string),
@@ -307,11 +262,7 @@ pub(crate) fn storage(mounted: &[Mounted], places: &Places) -> StorageStats {
     }
 }
 
-/// The volume a path lives on: the one whose mount point is the same
-/// filesystem (Unix device id) — so macOS's `/Users` lands on the Data
-/// volume — falling back to the longest mount-point prefix.
 fn volume_of<'a>(mounted: &'a [Mounted], path: &Path) -> Option<&'a Mounted> {
-    // The folder itself may not exist yet: ask about its nearest ancestor.
     let existing = path.ancestors().find(|p| p.exists());
     #[cfg(unix)]
     if let Some(existing) = existing {
@@ -343,8 +294,6 @@ fn starts_with_ignoring_case(path: &Path, prefix: &Path) -> bool {
     }
 }
 
-/// Whether a volume belongs in the "every volume" list: not an empty or
-/// pseudo filesystem, and not one of macOS's system-internal volumes.
 fn listed(mounted: &Mounted) -> bool {
     if mounted.total == 0 {
         return false;
@@ -365,10 +314,6 @@ fn listed(mounted: &Mounted) -> bool {
         || mount.starts_with("/boot/efi"))
 }
 
-/// GPU names. macOS on Apple silicon: the GPU is part of the chip and Metal
-/// names it the chip's name ("Apple M1 Pro"); asking Metal itself would load
-/// the GPU driver into the engine, so that name is taken from the CPU brand.
-/// Linux: NVIDIA's driver lists its GPUs in `/proc`. Elsewhere: unknown.
 fn gpus(cpu_model: Option<&str>) -> Option<Vec<GpuStats>> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return cpu_model.filter(|m| m.starts_with("Apple")).map(|m| {
@@ -387,7 +332,6 @@ fn gpus(cpu_model: Option<&str>) -> Option<Vec<GpuStats>> {
     None
 }
 
-/// `Model:` of each `/proc/driver/nvidia/gpus/<bus>/information`.
 #[cfg(any(target_os = "linux", test))]
 fn nvidia_gpus(root: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -422,11 +366,9 @@ fn battery() -> Option<BatteryStats> {
 fn battery() -> Option<BatteryStats> {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-    // SAFETY: a plain out-parameter struct the call fills.
     if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
         return None;
     }
-    // BatteryFlag 128 = no system battery, 255 = unknown.
     if status.BatteryFlag == 128 || status.BatteryFlag == 255 {
         return None;
     }
@@ -446,7 +388,6 @@ fn battery() -> Option<BatteryStats> {
     None
 }
 
-/// The first `type = Battery` supply under `/sys/class/power_supply`.
 #[cfg(any(target_os = "linux", test))]
 fn linux_battery(root: &Path) -> Option<BatteryStats> {
     let read = |dir: &Path, name: &str| {
@@ -482,30 +423,20 @@ fn linux_battery(root: &Path) -> Option<BatteryStats> {
     })
 }
 
-/// The kernel's VM statistics: memory that can be handed out without
-/// swapping, i.e. free (speculative included) + inactive pages, as psutil
-/// counts it on macOS.
 #[cfg(target_os = "macos")]
 mod mac_memory {
     use std::sync::OnceLock;
 
     unsafe extern "C" {
-        // Declared here: libc marks its binding deprecated in favour of the
-        // mach2 crate, for this one call.
         fn mach_host_self() -> libc::mach_port_t;
     }
 
-    /// One send right to the host port for the engine's lifetime, not one
-    /// per report.
     fn host() -> libc::mach_port_t {
         static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
-        // SAFETY: no arguments; returns the caller's host port name.
         *HOST.get_or_init(|| unsafe { mach_host_self() })
     }
 
     pub fn available_bytes() -> Option<u64> {
-        // SAFETY: `stat` is plain data the call fills; `count` says its size
-        // in natural-sized words, as the call requires.
         unsafe {
             let mut stat: libc::vm_statistics64 = std::mem::zeroed();
             let mut count = libc::HOST_VM_INFO64_COUNT;
@@ -528,7 +459,6 @@ mod mac_memory {
     }
 }
 
-/// IOKit's power sources: the internal battery's capacity and state.
 #[cfg(target_os = "macos")]
 mod mac_battery {
     use core_foundation::array::CFArray;
@@ -548,9 +478,6 @@ mod mac_battery {
     }
 
     pub fn read() -> Option<BatteryStats> {
-        // SAFETY: Copy-rule results are owned and released by their
-        // wrappers; the description is Get-rule and retained by its wrapper
-        // while `info` is alive.
         unsafe {
             let info = IOPSCopyPowerSourcesInfo();
             if info.is_null() {
@@ -648,9 +575,6 @@ mod tests {
         assert!(os.get("hostname").is_none(), "no hostname: {os}");
         if sysinfo::IS_SUPPORTED_SYSTEM {
             assert!(stats.memory.total_bytes.is_some_and(|t| t > 0), "{stats:?}");
-            // Some memory is always free or reclaimable on a running machine,
-            // however busy (a Mac whose compressor holds more than that read 0
-            // through sysinfo).
             let total = stats.memory.total_bytes.unwrap_or_default();
             assert!(
                 stats
@@ -668,7 +592,6 @@ mod tests {
                 .expect("the temp dir's volume");
             assert!(data.total_bytes >= data.available_bytes);
         }
-        // Mount points only: the folders asked about never show up.
         let json = serde_json::to_string(&stats).unwrap();
         assert!(!json.contains("not-made-yet"), "{json}");
         if let Some(home) = places.home.as_ref().filter(|h| h.components().count() > 2) {
@@ -687,8 +610,6 @@ mod tests {
         assert!(value["gpus"].is_null());
         assert!(value["battery"].is_null());
         assert!(value["loadAverage"].is_null());
-        // And it reads back from a report with fields missing (an older or
-        // newer engine's).
         let back: DeviceStats = serde_json::from_value(serde_json::json!({
             "os": {}, "cpu": {}, "memory": {}, "storage": { "volumes": [] }, "zeron": { "engineVersion": "0.1.0" }
         }))
@@ -708,7 +629,6 @@ mod tests {
         let mut windows = volume("C:\\", "NTFS", 100, 40);
         windows.name = "\\\\?\\Volume{1234}".into();
         assert_eq!(windows.report().name, None);
-        // Available above total (a filesystem quirk) never makes used negative.
         let odd = volume("/", "apfs", 10, 20).report();
         assert_eq!((odd.available_bytes, odd.used_bytes), (10, 0));
     }
@@ -740,7 +660,6 @@ mod tests {
 
     #[test]
     fn a_folder_lands_on_the_longest_matching_mount_point() {
-        // Paths that don't exist here, so only the prefix rule can answer.
         let mounted = [
             volume("/", "apfs", 100, 50),
             volume("/zeron-test-mount", "ext4", 10, 5),
@@ -751,17 +670,13 @@ mod tests {
             build: None,
         };
         let storage = storage(&mounted, &places);
-        // On Unix the nearest existing ancestor is `/`, the same filesystem
-        // as the `/` mount: that answer wins.
         let data = storage.zeron_data.expect("a volume");
         assert!(["/", "/zeron-test-mount"].contains(&data.mount_point.as_str()));
         assert!(storage.home.is_none(), "no home asked about, none answered");
-        // No volumes listed at all: nothing to answer with, not a failure.
         let none = super::storage(&[], &places);
         assert!(none.zeron_data.is_none() && none.volumes.is_empty());
     }
 
-    // (Unix only: its sysfs fixture names files `0000:01:00.0`, which Windows refuses.)
     #[cfg(unix)]
     #[test]
     fn linux_batteries_and_nvidia_gpus_read_from_sysfs_and_proc() {
@@ -792,7 +707,6 @@ mod tests {
                 on_ac_power: Some(true)
             })
         );
-        // A battery missing every optional file still reports, all null.
         let bare = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(bare.path().join("BAT1")).unwrap();
         std::fs::write(bare.path().join("BAT1/type"), "Battery").unwrap();

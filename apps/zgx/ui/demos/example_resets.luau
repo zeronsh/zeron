@@ -1,14 +1,3 @@
--- Settings: Codex's banked resets. Codex lets an account bank resets of
--- its usage limits; Zeron shows them where they matter, on the Codex
--- account's own row: how many are banked in its detail line, and, once a
--- window is at its limit, "Use a reset" right there. Using one is a
--- dialog: which (the soonest to expire first), what it does, one button.
--- The row then says the limits started over. Whatever else Codex says
--- lands on the same row: the reset under way, kept (no window needed it),
--- or why it couldn't be used, with another go. With none banked there's no
--- row. Only Codex accounts have any of this. The pieces are in
--- providers_parts.luau; the card and the dialog are ds.ProviderCard's.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 local parts = require("@demos/providers_parts")
@@ -46,7 +35,6 @@ return {
 					title = "Providers",
 					description = "The coding agents on a device, and the accounts they sign in with.",
 					trail = ds.Select { value = parts.device, name = "Device", size = "sm", w = 200, options = parts.DEVICES :: any },
-					-- (The card follows its resets in place.)
 					parts.card(codex, "idle"),
 				},
 			},

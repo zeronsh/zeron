@@ -1,7 +1,3 @@
--- What the sidebar opens with before anyone changes it: Activity; turned
--- off, by project then device, last updated first, no empty projects,
--- compact rows, no archived chats, each row's agent and project icon.
-
 test("the sidebar opens with Activity, and with Activity off a compact list by project then device", function()
 	local app = mount("sidebar_defaults_fixture.luau")
 	app:frames(2)

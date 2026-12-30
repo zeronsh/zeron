@@ -1,10 +1,3 @@
--- Mermaid fences (ds/mermaid) in a reply streaming in (ui/mermaid_fixture
--- .luau, a stand-in for the host's drawing): a fence still being written
--- is its code and asks for nothing; once it closes it's drawn, a flowchart
--- and a sequence diagram alike; Show source and Show diagram swap them in
--- the same frame; a click opens the diagram in the lightbox; one that
--- can't be drawn stays code, with why under it.
-
 local function open_reply(): any
 	local app = mount("mermaid_fixture.luau")
 	app:resize(900, 900)
@@ -30,7 +23,6 @@ test("a fence still being written is its code, and nothing is drawn until it clo
 	app:frames(20)
 	expect(diagrams(app)).to_be(0)
 	expect(app:state("test_mermaid_calls")).to_be(0)
-	-- The fence closes (and a second diagram arrives whole): both drawn.
 	app:command("test.append")
 	expect(app:wait('role:button "View diagram"', { timeout_ms = 2000 })).to_be(true)
 	app:frames(20)
@@ -55,7 +47,6 @@ test("Show source and Show diagram swap the diagram and its code in its frame", 
 	app:frames(10)
 	expect(diagrams(app)).to_be(2)
 	expect(app:count('role:button "Show diagram"')).to_be(0)
-	-- Drawn once each: the swap asks for nothing again.
 	expect(app:state("test_mermaid_calls")).to_be(3)
 	expect(app:error()).to_be_nil()
 end)
@@ -88,7 +79,5 @@ end)
 
 test("a fence being written is told from one that has closed", function()
 	local app = open_reply()
-	-- Open with its last line, open with nothing in it yet, closed, closed
-	-- with words after it, closed by tildes.
 	expect(app:state("test_mermaid_writing")).to_be("true true false false false")
 end)

@@ -41,7 +41,6 @@ for _, side in { false, true } do
 		for i, tab in before.tabs.tabs do
 			expect(after.tabs.tabs[i].id).to_be(tab.id)
 		end
-		-- Dropping the same references again keeps one chip per context.
 		app:drag('#panel-strip >> role:tab "notes.md"', destination)
 		app:drag('#panel-strip >> role:tab "Look into the flake"', destination)
 		after = snapshot(app)

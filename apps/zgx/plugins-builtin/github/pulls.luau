@@ -1,17 +1,7 @@
 --!strict
--- Pull requests, from GitHub's own API through gh (gh.luau): one pull
--- request whole (what the viewer shows), its diff, what you say on it
--- (comments, line comments, replies, resolving, editing and deleting your
--- own), a repository's open pull requests (the board), and which repository
--- a folder on this Mac is.
---
--- What's read is kept (the plugin's database): a pull request shows at once
--- from what was kept, then as GitHub has it now; a diff between two commits
--- never changes, so it's asked once.
 
 local Gh = require("./gh")
 
--- A pull request as GraphQL gives it, whole.
 local DETAIL = [[
 query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
@@ -42,7 +32,6 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }]]
 
--- A repository's pull requests, as a search finds them.
 local LIST = [[
 query($q: String!, $after: String) {
   search(query: $q, type: ISSUE, first: 30, after: $after) {
@@ -58,7 +47,6 @@ query($q: String!, $after: String) {
 
 local FILE_STATUS: { [string]: string } = { ADDED = "added", DELETED = "deleted", RENAMED = "renamed", COPIED = "added" }
 
--- Where checks stand, in one word (the board's and the badge's).
 local function ci_of(state: string?): string?
 	local s = string.upper(state or "")
 	if s == "SUCCESS" then
@@ -75,15 +63,12 @@ local function nodes(of: any): { any }
 	return if type(of) == "table" and type(of.nodes) == "table" then of.nodes else {}
 end
 
--- A pull request's owner, repository and number, from its address.
 local function parse(url: string): (string?, string?, number?)
 	local owner, name, number = string.match(url or "", "^https://github%.com/([%w%-%._]+)/([%w%-%._]+)/pull/(%d+)")
 	return owner, name, tonumber(number)
 end
 
--- GitHub's answer as the viewer reads a pull request.
 local function shape(pr: any, viewer: string?, repository: any?): any
-	-- The repository's ways in, and what you may do there.
 	local r = repository or {}
 	local repo = {
 		squash = r.squashMergeAllowed ~= false,
@@ -146,7 +131,6 @@ local function shape(pr: any, viewer: string?, repository: any?): any
 		reviews = nodes(pr.reviews),
 		reviewThreads = threads,
 		viewerLogin = viewer,
-		-- Whether and how it can go in (the merge section's).
 		mergeable = pr.mergeable,
 		mergeStateStatus = pr.mergeStateStatus,
 		merged = pr.merged,
@@ -160,7 +144,6 @@ local function shape(pr: any, viewer: string?, repository: any?): any
 	}
 end
 
--- A search's pull request as a row of the board.
 local function item(pr: any): any
 	local state = nil
 	for _, n in nodes(pr.commits) do
@@ -182,22 +165,16 @@ local function item(pr: any): any
 	}
 end
 
--- A path in an address: each part as an address keeps it.
 local function encoded(path: string): string
 	return (string.gsub(path, "[^%w%-%._~/]", function(c: string): string
 		return string.format("%%%02X", string.byte(c))
 	end))
 end
 
--- The GitHub repository (`owner/name`) a remote's address names, or nil:
--- `https://github.com/o/n.git`, `git@github.com:o/n`, `ssh://git@github.com/
--- o/n`, or one through a proxy that keeps GitHub's path (`http://127.0.0.1:
--- 7457/github.com/o/n.git`). Any other host is no GitHub repository.
 local function github_remote(url: string?): string?
 	if type(url) ~= "string" then
 		return nil
 	end
-	-- (GitHub's own host, not one ending in it: after a start, `/` or `@`.)
 	local owner, name = string.match(`/{url}`, "[/@]github%.com[:/]+([%w%-_%.]+)/([%w%-_%.]+)/?$")
 	if not owner then
 		return nil
@@ -209,9 +186,6 @@ local function github_remote(url: string?): string?
 	return `{owner}/{name}`
 end
 
--- The repository of a folder from `git remote -v`, the remote chosen as gh
--- chooses (upstream, github, origin), else the only GitHub repository its
--- remotes name; nil if none, or several and none of those.
 local function remote_repository(listing: string?): string?
 	local by_remote: { [string]: string } = {}
 	local distinct: { [string]: boolean } = {}
@@ -253,10 +227,6 @@ return function(zeron: any)
 		end)
 	end
 
-	-- The pull request at `url`, as GitHub has it now. Unless `refresh`,
-	-- what was kept is told first (`kept`), so it shows at once.
-	-- How long what was kept stands as GitHub's word without asking again
-	-- (Zeron's own: five minutes).
 	local FRESH_SECONDS = 5 * 60
 
 	function M.pr(url: string, refresh: boolean?, kept: ((d: any) -> ())?): Gh.Task
@@ -282,9 +252,6 @@ return function(zeron: any)
 				ask()
 				return
 			end
-			-- What was kept shows at once; GitHub is asked again only once
-			-- it's five minutes old (its rate limits are tight: opening the
-			-- same pull request again and again asks nothing).
 			gh.cached(key, function(value: any?, at: number?)
 				if value then
 					(kept :: (d: any) -> ())(value)
@@ -298,7 +265,6 @@ return function(zeron: any)
 		end)
 	end
 
-	-- Its diff, unified, between `head` and `base` (asked once a pair).
 	function M.diff(url: string, at: { head: string?, base: string? }): Gh.Task
 		local owner, name, number = parse(url)
 		if not owner then
@@ -328,13 +294,11 @@ return function(zeron: any)
 		end)
 	end
 
-	-- A comment on the pull request, as you.
 	function M.comment(url: string, body: string): Gh.Task
 		local owner, name, number = parse(url)
 		return if owner then gh.rest("POST", `repos/{owner}/{name}/issues/{number}/comments`, { body = body }) else failed(zeron.s("pulls.not_pr"))
 	end
 
-	-- A comment on a line of a file, at a commit, as you.
 	function M.line_comment(url: string, at: { path: string, line: number, side: string, commit: string }, body: string): Gh.Task
 		local owner, name, number = parse(url)
 		if not owner then
@@ -366,8 +330,6 @@ return function(zeron: any)
 		return gh.graphql(`mutation($id: ID!) \{ {verb}(input: \{ threadId: $id \}) \{ thread \{ id isResolved \} \} \}`, { id = thread })
 	end
 
-	-- Your comment, edited or deleted: one on a line (`review`) or on the
-	-- pull request.
 	function M.edit(id: string, body: string, review: boolean): Gh.Task
 		if review then
 			return gh.graphql("mutation($id: ID!, $body: String!) { updatePullRequestReviewComment(input: { pullRequestReviewCommentId: $id, body: $body }) { pullRequestReviewComment { id } } }", { id = id, body = body })
@@ -382,8 +344,6 @@ return function(zeron: any)
 		return gh.graphql("mutation($id: ID!) { deleteIssueComment(input: { id: $id }) { clientMutationId } }", { id = id })
 	end
 
-	-- The pull request, merged: `method` "squash", "merge" or "rebase"; its
-	-- branch deleted after (on GitHub; one from a fork is the fork's).
 	function M.merge(url: string, d: any, method: string, delete_branch: boolean): Gh.Task
 		local owner, name = parse(url)
 		if not owner or type(d.id) ~= "string" then
@@ -401,7 +361,6 @@ return function(zeron: any)
 					return
 				end
 				if delete_branch and not d.isCrossRepository and type(d.headRefName) == "string" and d.headRefName ~= "" then
-					-- (A branch that won't go leaves it merged: said, not failed.)
 					gh.rest("DELETE", `repos/{owner}/{name}/git/refs/heads/{encoded(d.headRefName)}`):after(function()
 						resolve({ merged = true, deleted = true })
 					end, function(why: string)
@@ -414,7 +373,6 @@ return function(zeron: any)
 		end)
 	end
 
-	-- Closed without merging, or opened again.
 	function M.close(id: string): Gh.Task
 		return gh.graphql("mutation($id: ID!) { closePullRequest(input: { pullRequestId: $id }) { pullRequest { state } } }", { id = id })
 	end
@@ -423,7 +381,6 @@ return function(zeron: any)
 		return gh.graphql("mutation($id: ID!) { reopenPullRequest(input: { pullRequestId: $id }) { pullRequest { state } } }", { id = id })
 	end
 
-	-- A draft marked ready for review, or a pull request back to a draft.
 	function M.ready(id: string, ready: boolean): Gh.Task
 		if ready then
 			return gh.graphql("mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }", { id = id })
@@ -431,12 +388,10 @@ return function(zeron: any)
 		return gh.graphql("mutation($id: ID!) { convertPullRequestToDraft(input: { pullRequestId: $id }) { pullRequest { isDraft } } }", { id = id })
 	end
 
-	-- Its branch brought up to date with its base (GitHub merges the base in).
 	function M.update_branch(id: string): Gh.Task
 		return gh.graphql("mutation($id: ID!) { updatePullRequestBranch(input: { pullRequestId: $id }) { pullRequest { id } } }", { id = id })
 	end
 
-	-- Your review: "APPROVE", "REQUEST_CHANGES" or "COMMENT", with a note.
 	function M.review(id: string, event: string, body: string?): Gh.Task
 		local vars: { [string]: any } = { id = id, event = event }
 		if body and string.match(body, "%S") then
@@ -448,8 +403,6 @@ return function(zeron: any)
 		)
 	end
 
-	-- A file of the pull request on GitHub: as it is at its head (or, gone
-	-- in it, at its base).
 	function M.file_url(url: string, path: string, commit: string?): string?
 		local owner, name = parse(url)
 		if not owner or not commit or commit == "" then
@@ -458,9 +411,6 @@ return function(zeron: any)
 		return `https://github.com/{owner}/{name}/blob/{commit}/{encoded(path)}`
 	end
 
-	-- A repository's open pull requests, newest updates first, a page at a
-	-- time: yours, waiting for your review, or all. `cached`: what was kept
-	-- of the first page, if any (with when, `fetchedAt`), instead of asking.
 	function M.list(repository: string, opts: { filter: string?, after: string?, refresh: boolean?, cached: boolean? }?): Gh.Task
 		local o = opts or {}
 		local filter = o.filter or "authored"
@@ -503,8 +453,6 @@ return function(zeron: any)
 					end
 				end)
 			elseif o.refresh and not o.after then
-				-- (Refresh pressed again within 15 seconds of an answer asks
-				-- nothing: that answer is GitHub's word still, as Zeron's.)
 				gh.cached(key, function(value: any?, at: number?)
 					if type(value) == "table" and at and os.time() - at < 15 then
 						resolve(value)
@@ -518,8 +466,6 @@ return function(zeron: any)
 		end)
 	end
 
-	-- Which GitHub repository the folder at `path` (on this Mac) is
-	-- (`owner/name`), kept once known.
 	function M.repository(path: string?): Gh.Task
 		if type(path) ~= "string" or path == "" then
 			return failed(zeron.s("pulls.no_folder"))
@@ -535,9 +481,6 @@ return function(zeron: any)
 					gh.keep(key, name)
 					resolve(name)
 				end
-				-- (gh can't place a remote whose host it doesn't know, such as
-				-- one through a local proxy: then the folder's remotes, read
-				-- as gh would choose among them.)
 				local function from_remotes()
 					zeron.run("git", { "remote", "-v" }, { cwd = path, timeout = 30 }):after(function(r: any)
 						local name = if type(r) == "table" and r.status == 0 then remote_repository(r.stdout) else nil

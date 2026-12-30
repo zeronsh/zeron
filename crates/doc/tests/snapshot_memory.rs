@@ -1,5 +1,3 @@
-//! Keep this in its own test binary: the allocator counts all live allocations.
-//! Measuring retained allocations avoids platform-dependent RSS/GC thresholds.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use zeron_doc::{MessagePart, SegmentWriter, SessionDoc, fold_event_into_parts};
@@ -8,8 +6,6 @@ use zeron_proto::AgentEvent;
 struct CountingAllocator;
 static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: every allocation is delegated unchanged to System; we only count the
-// requested sizes of successful allocations and their corresponding releases.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
@@ -53,8 +49,6 @@ fn streaming_with_a_snapshot_every_tick_has_bounded_retained_memory() {
             },
         );
         writer.sync(&folded).unwrap();
-        // ChatPersistence exports a dirty document each tick. Do not retain
-        // these bytes: the regression was inside Loro, not the snapshot owner.
         drop(doc.export_snapshot().unwrap());
     }
     let retained = LIVE_BYTES.load(Relaxed).saturating_sub(before);
@@ -62,8 +56,6 @@ fn streaming_with_a_snapshot_every_tick_has_bounded_retained_memory() {
         "retained {retained} bytes for {} streamed bytes",
         token.len() * ticks
     );
-    // Deliberately generous: fixed versions retain a few MiB; 1.13.9 retains
-    // hundreds of MiB. Includes the application writer's mirrored strings.
     assert!(
         retained < 32 * 1024 * 1024,
         "retained {retained} bytes after repeated exports"

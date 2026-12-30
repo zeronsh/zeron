@@ -1,12 +1,8 @@
 import UIKit
 
-/// Overflow fades. Content that doesn't fit fades out at the edge it runs
-/// past instead of being cut or ellipsized — an alpha mask, so it works over
-/// glass and any background.
 enum EdgeFade {
     static let width: CGFloat = 24
 
-    /// A horizontal alpha mask: `leading`/`trailing` fade widths (0 = hard edge).
     static func mask(_ mask: CAGradientLayer, bounds: CGRect, leading: CGFloat, trailing: CGFloat) {
         let w = max(bounds.width, 1)
         mask.startPoint = CGPoint(x: 0, y: 0.5)
@@ -19,11 +15,8 @@ enum EdgeFade {
     }
 }
 
-/// A single-line label that fades its tail instead of truncating with "…".
 final class FadingLabel: UILabel {
     private let fade = CAGradientLayer()
-    /// Alignment while the text fits; overflowing text starts at the leading
-    /// edge so the fade lands on its tail.
     var fitsAlignment: NSTextAlignment = .natural { didSet { setNeedsLayout() } }
 
     override init(frame: CGRect) {
@@ -56,8 +49,6 @@ final class FadingLabel: UILabel {
     }
 }
 
-/// A horizontal scroller whose edges fade while there's more content that
-/// way (none at rest on the leading edge, none once scrolled to the end).
 class FadingScrollView: UIScrollView {
     private let fade = CAGradientLayer()
     var fadeWidth: CGFloat = EdgeFade.width
@@ -74,7 +65,6 @@ class FadingScrollView: UIScrollView {
             return
         }
         let x = contentOffset.x + contentInset.left
-        // Ramp the fade in over the first few points of travel so it never pops.
         let leading = fadeWidth * min(1, max(0, x / fadeWidth))
         let trailing = fadeWidth * min(1, max(0, (maxX - x) / fadeWidth))
         CATransaction.begin()
@@ -85,10 +75,6 @@ class FadingScrollView: UIScrollView {
     }
 }
 
-/// Content fading into the background at a screen edge (below the composer):
-/// clear at the top of the view → background, eased so there's no visible
-/// band. Pass-through for touches; a plain gradient layer, so it composites
-/// for free while content scrolls underneath.
 final class EdgeFadeOverlay: UIView {
     override class var layerClass: AnyClass { CAGradientLayer.self }
     private var gradient: CAGradientLayer { layer as! CAGradientLayer }
@@ -111,7 +97,6 @@ final class EdgeFadeOverlay: UIView {
 
     private func restyle() {
         let bg = Palette.background.resolvedColor(with: traitCollection)
-        // Smoothstep-ish ramp over the first ~45%, then solid.
         let stops: [(CGFloat, CGFloat)] = [(0, 0), (0.12, 0.18), (0.24, 0.5), (0.36, 0.82), (0.46, 0.96), (0.55, 1), (1, 1)]
         gradient.colors = stops.map { bg.withAlphaComponent($0.1).cgColor }
         gradient.locations = stops.map { NSNumber(value: Double($0.0)) }

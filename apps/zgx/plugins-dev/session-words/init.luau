@@ -1,9 +1,3 @@
--- Session words: session-status (a word in a chat's header for what its
--- session is doing), in Zeron's language. Its words are its own,
--- locales/<locale>.json (en.json the source), shown with zeron.t: they
--- follow Settings → General → Language as it changes, and a language the
--- plugin lacks falls back to its English.
-
 local zeron = require("./zeron")("session-words")
 
 local KEYS: { [string]: string } = {

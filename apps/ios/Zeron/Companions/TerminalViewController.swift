@@ -1,9 +1,5 @@
 import UIKit
 
-/// A chat's terminal: a shell on the chat's host, in its folder. The title
-/// menu switches between the chat's terminals (and opens another); the key
-/// bar rides the keyboard; connection, exit and reconnect states show on a
-/// glass pill at the bottom.
 final class TerminalViewController: UIViewController {
     private let app: AppModel
     let chatId: String
@@ -15,7 +11,6 @@ final class TerminalViewController: UIViewController {
     private let loader = StatusGlyph(.spinner)
     private var tabToken: AnyObject?
     private var storeToken: AnyObject?
-    /// A screenshot script to type once the shell is up (DEBUG launch arg).
     var script: [String] = []
 
     static let background = Palette.dynamic(0xFAFAFB, 0x090909)
@@ -80,21 +75,16 @@ final class TerminalViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // Pair with the host while the screen slides in.
         app.client?.warmDirect(chatId: chatId)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if current == nil, !opening { openAnother() }
-        // The keyboard comes up with the terminal on a phone; beside other
-        // columns it waits for a tap.
         if traitCollection.horizontalSizeClass == .compact || splitViewController == nil {
             _ = terminal?.becomeFirstResponder()
         }
     }
-
-    // MARK: Tabs
 
     private var opening = false
 
@@ -250,8 +240,6 @@ final class TerminalViewController: UIViewController {
         }
     }
 
-    // MARK: Keys
-
     private func perform(_ action: TerminalKeyBar.Action) {
         guard let terminal else { return }
         switch action {
@@ -275,8 +263,6 @@ final class TerminalViewController: UIViewController {
     @objc private func clearCommand() { current?.session.typeText(text: "l", modifiers: KeyModifiers(ctrl: true, alt: false, shift: false)) }
     @objc private func biggerCommand() { terminal.map { $0.setFontSize(min(22, $0.fontSize + 1)) } }
     @objc private func smallerCommand() { terminal.map { $0.setFontSize(max(8, $0.fontSize - 1)) } }
-
-    // MARK: Menu
 
     private func menu() -> UIMenu {
         UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
@@ -322,7 +308,6 @@ final class TerminalViewController: UIViewController {
         }
     }
 
-    /// Output into the chat's draft, as a fenced block the agent can read.
     private func addToMessage(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .newlines)
         guard !trimmed.isEmpty else { return }
@@ -338,7 +323,6 @@ final class TerminalViewController: UIViewController {
     }
 }
 
-/// The terminal's connection / exit state, on glass.
 final class TerminalStatusPill: UIControl {
     enum State {
         case reconnecting

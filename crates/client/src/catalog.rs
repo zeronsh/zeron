@@ -1,30 +1,19 @@
-//! Harness + model catalogs. The phone mirrors its run device's live catalog
-//! (`ListHarnesses` / `ListModels` over the relay) and falls back to these
-//! curated statics (ports of crates/harness's catalogs via the legacy
-//! `HarnessCatalog.swift`). Ids are wire strings (`claude-code`, `xhigh`) so a
-//! newer host's harness never fails to decode here.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessInfo {
-    /// Wire id (`claude-code`).
     pub id: String,
-    /// Display name.
     #[serde(alias = "name")]
     pub label: String,
     #[serde(default)]
     pub supports_steering: Option<bool>,
-    /// `step-boundary` / `turn-boundary`.
     #[serde(default)]
     pub steering_mode: Option<String>,
     #[serde(default)]
     pub reasoning_levels: Vec<String>,
-    /// CLI present on the listing device (absent on old engines ⇒ true).
     #[serde(default = "default_true")]
     pub installed: bool,
-    /// Offered by the listing device (Settings → Providers). `None` ⇒ legacy.
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -46,12 +35,10 @@ impl HarnessInfo {
         }
     }
 
-    /// Mid-turn steering is available (known only from a live catalog).
     pub fn mid_turn_steering(&self) -> Option<bool> {
         Some(self.supports_steering? && self.steering_mode.as_deref()? == "step-boundary")
     }
 
-    /// Listed by the device and usable (installed, not disabled).
     pub fn offered(&self) -> bool {
         self.installed && self.enabled != Some(false)
     }
@@ -80,7 +67,6 @@ pub struct ModelInfo {
     pub label: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// Lowercase wire values (`low`…`ultrathink`); empty = no effort ladder.
     #[serde(default)]
     pub reasoning_levels: Vec<String>,
     #[serde(default)]
@@ -141,14 +127,19 @@ const FULL_LADDER: &[&str] = &[
     "ultrathink",
 ];
 const CLAUDE_XHIGH: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultrathink"];
+const CODEX_PERSISTENT: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const CODEX_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
 
-/// Static fallback = the engine's `default_enabled()` pair. ACP agents
-/// appear only through a device's live catalog (opt-in per device).
-/// A device's agents, when they're known without asking it: a Cloud device's
-/// (the account's, or a session's machine) are Claude Code and Codex.
 pub fn harnesses_without_asking(device_id: &str) -> Option<Vec<HarnessInfo>> {
     zeron_proto::is_cloud_device(device_id, "").then(fallback_harnesses)
 }
@@ -160,7 +151,6 @@ pub fn fallback_harnesses() -> Vec<HarnessInfo> {
     ]
 }
 
-/// Display name for any harness id the fleet can produce.
 pub fn harness_label(id: &str) -> String {
     match id {
         "claude-code" => "Claude Code",
@@ -169,6 +159,7 @@ pub fn harness_label(id: &str) -> String {
         "grok" => "Grok",
         "hermes" => "Hermes",
         "pi" => "Pi",
+        "omp" => "Oh My Pi",
         "cursor" => "Cursor",
         "opencode" => "OpenCode",
         "antigravity" => "Antigravity",
@@ -179,7 +170,6 @@ pub fn harness_label(id: &str) -> String {
     .to_owned()
 }
 
-/// Curated static models for a harness (first row = default).
 pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
     let service_tier = || {
         vec![option(
@@ -250,6 +240,13 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
             &["minimal", "low", "medium", "high", "xhigh", "max"],
             vec![],
         )],
+        "omp" => vec![model(
+            "default",
+            "Oh My Pi default",
+            "Runs the model configured in Oh My Pi (`omp` settings)",
+            &["minimal", "low", "medium", "high", "xhigh", "max"],
+            vec![],
+        )],
         "opencode" => vec![
             model(
                 "opencode/big-pickle",
@@ -289,13 +286,19 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
-        // As Codex 0.163 reports them.
         "codex" => vec![
             model(
                 "gpt-6.1-sol",
                 "GPT-6.1-Sol",
                 "Latest workhorse model for coding and everyday work.",
                 CODEX_ULTRA,
+                service_tier(),
+            ),
+            model(
+                "gpt-6.3-astra",
+                "GPT-6.3-Astra",
+                "Our most capable model for complex coding and professional work.",
+                CODEX_PERSISTENT,
                 service_tier(),
             ),
             model(
@@ -348,14 +351,13 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
-        // claude-code (mock shares it), as Claude Code 2.1.307 reports them.
         _ => vec![
             model(
-                "claude-opus-5-5",
-                "Opus 5.5",
+                "claude-opus-5-6",
+                "Opus 5.6",
                 "Best for everyday, complex tasks",
                 FULL_LADDER,
-                vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
+                vec![context_window("200k")],
             ),
             model(
                 "claude-fable-5-1",
@@ -365,8 +367,8 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![context_window("200k")],
             ),
             model(
-                "claude-sonnet-5-5",
-                "Sonnet 5.5",
+                "claude-sonnet-5-6",
+                "Sonnet 5.6",
                 "Most efficient for simpler tasks",
                 FULL_LADDER,
                 vec![],
@@ -386,9 +388,23 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![context_window("200k")],
             ),
             model(
+                "claude-opus-5-5",
+                "Opus 5.5",
+                "Previous generation Opus",
+                FULL_LADDER,
+                vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
+            ),
+            model(
+                "claude-sonnet-5-5",
+                "Sonnet 5.5",
+                "Previous generation Sonnet",
+                FULL_LADDER,
+                vec![],
+            ),
+            model(
                 "claude-opus-5",
                 "Opus 5",
-                "Previous generation Opus",
+                "Older generation Opus",
                 FULL_LADDER,
                 vec![],
             ),
@@ -402,7 +418,7 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
             model(
                 "claude-sonnet-5",
                 "Sonnet 5",
-                "Previous generation Sonnet",
+                "Older generation Sonnet",
                 CLAUDE_XHIGH,
                 vec![context_window("200k")],
             ),
@@ -417,7 +433,6 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
     }
 }
 
-/// pickers.rs — High when available, then Medium, then the first level.
 pub fn default_reasoning(model: &ModelInfo) -> Option<String> {
     let levels = &model.reasoning_levels;
     if levels.is_empty() {
@@ -440,6 +455,7 @@ pub fn reasoning_label(level: &str) -> String {
         "xhigh" => "X-High".into(),
         "max" => "Max".into(),
         "ultra" => "Ultra".into(),
+        "persistent" => "Persistent".into(),
         "ultracode" => "Ultracode".into(),
         "ultrathink" => "Ultrathink".into(),
         other => {
@@ -485,9 +501,6 @@ fn curated_label(id: &str, catalog: &[ModelInfo]) -> Option<String> {
         .map(|m| m.label.clone())
 }
 
-/// Clean a live `ListModels` reply: drop a `default` placeholder when real
-/// rows exist, fold `[1m]`/`-1m` variants into a Context Window option, and
-/// prefer curated labels (legacy `HarnessCatalog.normalize`).
 pub fn normalize_models(harness: &str, models: Vec<ModelInfo>) -> Vec<ModelInfo> {
     let catalog = curated_catalog(harness);
     let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
@@ -521,9 +534,6 @@ pub fn normalize_models(harness: &str, models: Vec<ModelInfo>) -> Vec<ModelInfo>
         .collect()
 }
 
-/// Labels learned from hosts' live model catalogs, keyed by (harness, id):
-/// harnesses without a curated list (Codex, Cursor…) still get the host's
-/// human label instead of the raw model id.
 static LEARNED_LABELS: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<(String, String), String>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -548,7 +558,6 @@ fn learned_label(harness: &str, model_id: &str) -> Option<String> {
         .cloned()
 }
 
-/// Human label for a chat's model id (chip / row subtitle).
 pub fn model_label(harness: &str, model_id: &str) -> String {
     let catalog = fallback_models(harness);
     if let Some(found) = catalog
@@ -563,9 +572,6 @@ pub fn model_label(harness: &str, model_id: &str) -> String {
         .unwrap_or_else(|| model_id.to_owned())
 }
 
-/// Last-known live catalogs on disk (`{data_dir}/catalogs/{device}.json`):
-/// pickers open instantly with the device's real list, and an unreachable
-/// device still shows what it offered last time before the static fallback.
 #[derive(Debug, Clone)]
 pub(crate) struct DiskCatalog {
     dir: std::path::PathBuf,
@@ -636,7 +642,6 @@ impl DiskCatalog {
         self.load(device_id).models.remove(harness)
     }
 
-    /// Teach [`model_label`] every label cached on disk (client start).
     pub(crate) fn warm_labels(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
@@ -719,6 +724,19 @@ mod tests {
     }
 
     #[test]
+    fn opus_and_sonnet_5_6_carry_their_versions_on_the_phone() {
+        let live = vec![
+            model("claude-opus-5-6", "Opus", "x", &[], vec![]),
+            model("claude-sonnet-5-6", "Sonnet", "x", &[], vec![]),
+            model("opus", "Opus", "x", &[], vec![]),
+        ];
+        let out = normalize_models("claude-code", live);
+        let labels: Vec<&str> = out.iter().map(|m| &*m.label).collect();
+        assert_eq!(labels, ["Opus 5.6", "Sonnet 5.6", "Opus 5.6"]);
+        assert_eq!(fallback_models("claude-code")[0].id, "claude-opus-5-6");
+    }
+
+    #[test]
     fn disk_catalog_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskCatalog::new(dir.path());
@@ -731,5 +749,16 @@ mod tests {
             "gpt-6.1-sol"
         );
         assert!(cache.models("dev/mac", "grok").is_none());
+    }
+
+    #[test]
+    fn codex_fallback_knows_astra_and_its_persistent_level() {
+        assert_eq!(model_label("codex", "gpt-6.3-astra"), "GPT-6.3-Astra");
+        let astra = fallback_models("codex")
+            .into_iter()
+            .find(|m| m.id == "gpt-6.3-astra")
+            .unwrap();
+        assert!(astra.reasoning_levels.iter().any(|l| l == "persistent"));
+        assert_eq!(reasoning_label("persistent"), "Persistent");
     }
 }

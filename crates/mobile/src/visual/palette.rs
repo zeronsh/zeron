@@ -1,11 +1,3 @@
-//! The colors visuals paint with: the app palette for one appearance
-//! (`apps/ios/Zeron/Design/Palette.swift`, the desktop's Zeron theme), and
-//! the categorical chart series derived from its accent as the desktop does
-//! (`crates/ui/src/visuals.rs`, `chart_series`).
-//!
-//! Visuals resolve colors in Rust, unlike transcript rows: scenes and
-//! shaders bake them into GPU frames, so the painter only ever sees RGBA.
-
 use zeron_visual::{Color, Token};
 
 use super::Rgba;
@@ -22,9 +14,7 @@ pub(crate) struct Palette {
     pub warning: Rgba,
     pub danger: Rgba,
     pub border: Rgba,
-    /// A stronger rule (a line chart's hover cursor).
     pub border_strong: Rgba,
-    /// Translucent fill for pressed rows, secondary buttons and tracks.
     pub wash: Rgba,
     pub chart: [Rgba; 6],
 }
@@ -88,7 +78,6 @@ impl Palette {
     pub fn color(&self, color: Color) -> Rgba {
         let mut out = self.token(color.token);
         if let Some((other, t)) = color.mix {
-            // In RGB, so a ramp between two hues doesn't swing through a third.
             let b = self.token(other);
             let lerp = |x: f32, y: f32| x + (y - x) * t;
             out = Rgba {
@@ -103,10 +92,7 @@ impl Palette {
     }
 }
 
-/// Categorical chart colors: the accent, then the five fixed hues farthest
-/// from it, so no two series read alike. Deeper on light, brighter on dark.
 fn chart_series(accent: Rgba, dark: bool) -> [Rgba; 6] {
-    // (hue in turns, light tone, dark tone): teal, amber, rose, violet, lime, sky.
     const FIXED: [(f32, u32, u32); 6] = [
         (0.486, 0x0d9488, 0x2dd4bf),
         (0.106, 0xd97706, 0xfbbf24),
@@ -120,7 +106,6 @@ fn chart_series(accent: Rgba, dark: bool) -> [Rgba; 6] {
         let d = (h - hue).rem_euclid(1.0);
         d.min(1.0 - d)
     };
-    // A grey accent has no hue to collide with; drop the last fixed color.
     let closest = if saturation < 0.15 {
         FIXED.len() - 1
     } else {
@@ -140,7 +125,6 @@ fn chart_series(accent: Rgba, dark: bool) -> [Rgba; 6] {
     out
 }
 
-/// HSL hue (in turns) and saturation.
 fn hue_saturation(c: Rgba) -> (f32, f32) {
     let max = c.r.max(c.g).max(c.b);
     let min = c.r.min(c.g).min(c.b);
@@ -174,7 +158,6 @@ mod tests {
                     assert_ne!(a, b);
                 }
             }
-            // The violet accent drops the fixed violet.
             assert!(
                 !palette
                     .chart

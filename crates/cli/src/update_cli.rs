@@ -1,14 +1,6 @@
-//! `zeron update` — check for and apply a newer release, natively (the same
-//! flow `edge/src/install.sh` performs: download → verify → symlink swap →
-//! service restart). macOS app bundles swap the bundle instead; source builds
-//! are report-only.
-
 use anyhow::bail;
 use zeron_update::{InstallKind, Offer};
 
-/// `--check` prints the verdict and exits (nonzero when an update is available,
-/// so scripts can gate on it). A macOS app follows its release channel
-/// (`update-channel.json` in the data dir), as the app's own updater does.
 pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
     zeron_update::channel::set_data_dir(&super::paths::data_dir());
     let manifest = zeron_update::fetch_latest(edge_url).await?;
@@ -131,9 +123,6 @@ pub async fn update(edge_url: &str, check_only: bool) -> anyhow::Result<()> {
     }
 }
 
-/// Whether the installed service is up: it's what restarts into the update and
-/// what can go back. Without one there's nothing running to protect, and the new
-/// version simply starts next time.
 fn service_running() -> bool {
     let unit = zeron_update::service_unit();
     cfg!(target_os = "linux")
@@ -143,13 +132,11 @@ fn service_running() -> bool {
             .is_ok_and(|status| status.success())
 }
 
-/// Report how the update went: it may yet go back, so "restarted" says nothing.
 async fn wait_for_outcome(
     data_dir: &std::path::Path,
     requested: &zeron_update::transaction::Transaction,
 ) -> anyhow::Result<()> {
     use zeron_update::UpdateState;
-    // The trial's own deadline, plus time to stop and go back.
     let limit = std::time::Duration::from_secs(requested.deadline_secs + 120);
     let started = std::time::Instant::now();
     while started.elapsed() < limit {

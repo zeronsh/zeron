@@ -13,12 +13,6 @@ import org.json.JSONObject
 import uniffi.zeron_core.AuthTokens
 import uniffi.zeron_core.Credentials
 
-/**
- * Credentials and the signed-in account's display identity, in app-private
- * storage (the client itself only knows ids). Tokens are sealed with an
- * Android Keystore key (the iOS Keychain's counterpart): the key never
- * leaves the keystore, so a copied preferences file can't be replayed.
- */
 class CredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences("credentials", Context.MODE_PRIVATE)
 
@@ -50,7 +44,6 @@ class CredentialStore(context: Context) {
 
     private fun storedJson(): String? {
         prefs.getString("sealed", null)?.let { return open(it) }
-        // Builds before the keystore stored plain JSON: seal it on first read.
         val legacy = prefs.getString("credentials", null) ?: return null
         prefs.edit().putString("sealed", seal(legacy)).remove("credentials").apply()
         return legacy

@@ -1,18 +1,3 @@
-/**
- * Claude (subscription) — the credential the unmodified Claude Code CLI uses,
- * for running Claude Code on the user's own Cloud device (permitted for Zeron
- * under its arrangement with Anthropic; grants go only to the user's own
- * devices). Two upload shapes:
- *
- * - **OAuth login** `{claudeAiOauth: {accessToken, refreshToken, expiresAt,
- *   scopes, subscriptionType?}}` — the CLI's credential blob. Access tokens are
- *   short-lived and refresh tokens ROTATE on every refresh, so this is exactly
- *   the race VaultAccount's single-flight gate exists for: from upload on, the
- *   vault must be the only refresher. Refreshed when under 10 minutes remain.
- * - **Setup token** `{oauthToken: "sk-ant-oat…", expiresAt?}` from
- *   `claude setup-token` — long-lived (default one year from upload), never
- *   refreshed; past its expiry the account needs a reconnect.
- */
 import type { VaultMaterial } from "../api";
 import {
   DAY_MS,
@@ -32,7 +17,6 @@ const REFRESH_BEFORE_EXPIRY_MS = 10 * 60_000;
 const DEFAULT_ACCESS_LIFETIME_SECS = 3600;
 const SETUP_TOKEN_LIFETIME_MS = 365 * DAY_MS;
 const SETUP_TOKEN_RE = /^sk-ant-oat[\x21-\x7e]{8,500}$/;
-/** `subscriptionType` doubles as the account label: keep it a plain word. */
 const SUBSCRIPTION_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
 export type ClaudeSecret =
@@ -40,7 +24,6 @@ export type ClaudeSecret =
       readonly kind: "oauth";
       readonly accessToken: string;
       readonly refreshToken: string;
-      /** Unix ms. */
       readonly expiresAt: number;
       readonly scopes: readonly string[];
       readonly subscriptionType?: string;
@@ -49,7 +32,6 @@ export type ClaudeSecret =
   | {
       readonly kind: "setup-token";
       readonly token: string;
-      /** Unix ms. */
       readonly expiresAt: number;
     };
 
@@ -103,11 +85,6 @@ export const parseClaudeUpload = (material: VaultMaterial, now: number): ParseRe
 export const claudeRefreshDue = (secret: ClaudeSecret, now: number): boolean =>
   secret.kind === "oauth" && secret.expiresAt - now < REFRESH_BEFORE_EXPIRY_MS;
 
-/**
- * Classify the token endpoint's answer. A refresh that returns no new refresh
- * token keeps the old one; no `scope` keeps the old scopes. Errors arrive as
- * OAuth `{error: "invalid_grant"}` or Anthropic's `{error: {type: …}}`.
- */
 export const parseClaudeRefresh = (
   status: number,
   body: Record<string, unknown> | undefined,

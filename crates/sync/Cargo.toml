@@ -22,13 +22,10 @@ thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
-# NWPathMonitor bridge (net_path.rs) — the update handler is an ObjC block.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 
 [features]
-# In-process registry server speaking the DO's JSON WS protocol — test
-# infrastructure for this crate's tests and zeron-engine's integration tests.
 mock-server = []
 
 [dev-dependencies]
@@ -36,5 +33,4 @@ chrono.workspace = true
 zeron-proto.workspace = true
 tempfile.workspace = true
 base64 = "0.22"
-# `start_paused` virtual-clock tests (the 2026-07-30 sync-stall regressions).
 tokio = { workspace = true, features = ["test-util"] }

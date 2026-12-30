@@ -1,8 +1,5 @@
--- A project's file or folder as Zeron mentions it in a prompt
--- (crates/proto file_mentions.rs `local_file_link`): `[name](zeron-file:path)`,
--- the name's brackets escaped, the path's other characters encoded, a
--- folder's ending in `/`. The engine rewrites it for the agent as a plain
--- relative link; the transcript shows its name.
+-- A project's file or folder as Zeron mentions it in a prompt (crates/proto file_mentions.rs `local_file_link`): `[name](zeron-file:path)`, the name's brackets es
+
 local M = {}
 
 function M.link(path: string, dir: boolean?): string
@@ -17,8 +14,6 @@ function M.link(path: string, dir: boolean?): string
 	return `[{label}](zeron-file:{target})`
 end
 
--- The project path a mention link stands for (a folder's with its `/`), or
--- nil for any other link (or one going outside the project).
 function M.path_of(link: string): string?
 	local target = string.match(link, "^zeron%-file:(.+)$")
 	if not target then
@@ -43,15 +38,6 @@ function M.path_of(link: string): string?
 	return path
 end
 
--- A link's target as a file of the project at `root` (its absolute
--- folder), as Zeron opens a transcript's links (crates/ui
--- workspace_links.rs `resolve_workspace_file_link`): a `zeron-file:`
--- mention; a relative path (its file name with a `.`); an absolute one
--- (`file://` too), inside `root` or not (`outside`, its whole path); each
--- with a line from `#L12`, `#L12C5`, `#L12-L20`, `:12`, `:12:5` or
--- `:12-20`. nil for anything else: a web link, `mailto:`, a path that
--- climbs out (`..`), a line 0 or a range backwards.
--- (`end_line`: a range's last line, `path:10-12`, `#L10-L12`.)
 export type Resolved = { path: string, line: number?, column: number?, end_line: number?, outside: boolean? }
 
 local function decode(raw: string): string?
@@ -76,8 +62,6 @@ local function encode(path: string): string
 	end))
 end
 
--- No `\`, `?` or control characters; no empty, `.` or `..` part (but a
--- leading `/`).
 local function clean(path: string): boolean
 	if string.find(path, "[\\%?%c]") then
 		return false
@@ -101,7 +85,6 @@ local function positive(v: string): number?
 	return if n and n > 0 then n else nil
 end
 
--- `12` or `12C5`.
 local function line_column(v: string): (number?, number?)
 	local line, column = string.match(v, "^(%d+)C(%d+)$")
 	if line then
@@ -113,7 +96,6 @@ local function line_column(v: string): (number?, number?)
 	return nil, nil
 end
 
--- A `#…` fragment: the path before it and its line, or false (not a link).
 local function fragment(target: string): (string | false, number?, number?, number?)
 	local path_, frag_ = string.match(target, "^(.*)#([^#]*)$")
 	if not path_ or not frag_ then
@@ -152,7 +134,6 @@ local function fragment(target: string): (string | false, number?, number?, numb
 	return path, line, column, nil
 end
 
--- A `:12`, `:12:5` or `:12-20` suffix, as `fragment`.
 local function suffix(target: string): (string | false, number?, number?, number?)
 	local before_ = string.match(target, "^(.*):[^:]*$") :: string?
 	if not before_ then
@@ -193,7 +174,6 @@ local function suffix(target: string): (string | false, number?, number?, number
 	return before, n, nil, nil
 end
 
--- `path` inside `root`: its relative rest, or nil.
 local function inside(path: string, root: string?): string?
 	if not root or root == "" then
 		return nil
@@ -206,8 +186,6 @@ local function inside(path: string, root: string?): string?
 	return if rest ~= "" then rest else nil
 end
 
--- Whether a link is a file of the chat's (in its folder `root`): a reply
--- draws it as the chip a prompt's mention is (ds/markdown `link_chip`).
 function M.chip(target: string, root: string?): boolean
 	local r = M.resolve(target, root)
 	return r ~= nil and not r.outside

@@ -1,6 +1,3 @@
-//! Plugin services through the plugins module: the calls a window, a peer
-//! and an agent make, and the reasons they're refused.
-
 use super::*;
 use serde_json::json;
 
@@ -29,7 +26,6 @@ fn fixture() -> Fixture {
 }
 
 async fn call(plugins: &Plugins, method: &str, params: serde_json::Value) -> serde_json::Value {
-    // Allowing and signing as Zeron's consent window does: with a review.
     let params = super::authority_tests::as_consent_window(plugins, method, params).await;
     match plugins.dispatch(method, params).await {
         Ok(RpcReply::Value(value)) => value,
@@ -38,7 +34,6 @@ async fn call(plugins: &Plugins, method: &str, params: serde_json::Value) -> ser
     }
 }
 
-/// Plugin `svc`'s folder at `version`, signed as yours.
 async fn write(plugins: &Plugins, version: &str, manifest: serde_json::Value, service: Option<&str>) {
     let dir = plugins.plugins_dir().join("svc");
     std::fs::create_dir_all(&dir).unwrap();
@@ -84,8 +79,6 @@ async fn serve(plugins: &Plugins, version: &str, method: &str) -> serde_json::Va
     call(
         plugins,
         methods::SERVE_PLUGIN_CALL,
-        // Signed by this device's key, as another device of yours would
-        // carry it (an unsigned caller for a signed plugin is refused).
         json!({ "plugin": "svc", "version": version, "from": "dev-2", "method": method, "args": { "name": "Ada" }, "authorKey": own_key(plugins) }),
     )
     .await
@@ -118,7 +111,6 @@ fn a_manifest_with_a_service_asks_for_it() {
 async fn a_window_calls_its_service_here() {
     let f = fixture();
     write(&f.plugins, "1.0.0", with_service(&[]), Some(SERVICE)).await;
-    // Yours, but asking for permissions: waiting until you allow it.
     let refused = ask(&f.plugins, "hello", json!({ "name": "Ada" })).await;
     assert_eq!(refused["reason"], reason::NOT_APPROVED, "{refused}");
     allow(&f.plugins).await;
@@ -143,24 +135,18 @@ async fn an_agents_tool_is_answered_with_no_window_open() {
 #[tokio::test]
 async fn a_peer_is_refused_with_a_reason() {
     let f = fixture();
-    // Not installed.
     let refused = serve(&f.plugins, "1.0.0", "hello").await;
     assert_eq!(refused["reason"], reason::NOT_INSTALLED, "{refused}");
-    // Installed, not yet allowed here.
     write(&f.plugins, "1.0.0", with_service(&[]), Some(SERVICE)).await;
     assert_eq!(serve(&f.plugins, "1.0.0", "hello").await["reason"], reason::NOT_APPROVED);
     allow(&f.plugins).await;
-    // Allowed: answered, and the caller's device is who called.
     let answered = serve(&f.plugins, "1.0.0", "hello").await;
     assert_eq!(answered["value"]["from"], "dev-2", "{answered}");
-    // Another version.
     let refused = serve(&f.plugins, "2.0.0", "hello").await;
     assert_eq!(refused["reason"], reason::VERSION_MISMATCH, "{refused}");
     assert!(refused["message"].as_str().unwrap().contains("1.0.0"), "{refused}");
-    // A method it doesn't serve, and one that's Zeron's.
     assert_eq!(serve(&f.plugins, "1.0.0", "nope").await["reason"], reason::UNKNOWN_METHOD);
     assert_eq!(serve(&f.plugins, "1.0.0", "@nope").await["reason"], reason::BAD_CALL);
-    // Turned off here.
     call(&f.plugins, methods::SET_PLUGIN_OFF, json!({ "id": "svc", "off": true })).await;
     assert_eq!(serve(&f.plugins, "1.0.0", "hello").await["reason"], reason::OFF);
     call(&f.plugins, methods::SET_PLUGIN_OFF, json!({ "id": "svc", "off": false })).await;
@@ -193,7 +179,6 @@ async fn a_calling_device_must_be_one_of_yours() {
     let f = fixture();
     write(&f.plugins, "1.0.0", with_service(&[]), Some(SERVICE)).await;
     allow(&f.plugins).await;
-    // No device links in this fixture: another device is unreachable.
     let refused = call(
         &f.plugins,
         methods::CALL_PLUGIN_SERVICE,
@@ -201,7 +186,6 @@ async fn a_calling_device_must_be_one_of_yours() {
     )
     .await;
     assert_eq!(refused["reason"], reason::OFFLINE, "{refused}");
-    // And this device by its own id is a local call.
     let answered = call(
         &f.plugins,
         methods::CALL_PLUGIN_SERVICE,
@@ -226,7 +210,6 @@ async fn a_service_event_reaches_this_devices_windows() {
     assert_eq!(event["event"], "shouted");
     assert_eq!(event["here"], true);
     assert_eq!(event["data"], json!({ "word": "hey" }));
-    // An event from a watched device arrives the same way (`PluginDeliver`).
     let delivered = call(
         &f.plugins,
         methods::PLUGIN_DELIVER,
@@ -236,13 +219,10 @@ async fn a_service_event_reaches_this_devices_windows() {
     assert_eq!(delivered["outcome"], outcome::DELIVERED, "{delivered}");
     let event = tokio::time::timeout(Duration::from_secs(5), channel.next()).await.unwrap().unwrap();
     assert_eq!((event["event"].clone(), event["from"]["id"].clone()), (json!("shouted"), json!("dev-2")));
-    // A peer's @watch is kept, so this device's events go there too.
     assert_eq!(serve(&f.plugins, "1.0.0", "@watch").await["ok"], true);
     assert!(lock(&f.plugins.inner.watchers)["svc"].contains_key("dev-2"));
 }
 
-/// plugins-dev/checkout-status, the guide's example: its service runs this
-/// device's `git` for a window's call and for an agent's tool.
 #[tokio::test]
 #[cfg(unix)]
 async fn the_checkout_status_example_answers_from_git() {
@@ -288,7 +268,6 @@ async fn the_checkout_status_example_answers_from_git() {
     )
     .await;
     assert_eq!(tool["value"]["changes"], 2, "{tool}");
-    // Not a checkout: git's own words, as the plugin's failure.
     let refused = call(
         &f.plugins,
         methods::CALL_PLUGIN_SERVICE,

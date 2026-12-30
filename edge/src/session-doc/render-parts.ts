@@ -1,24 +1,5 @@
-/**
- * Render-only tool-part policy (design §1.2): tool parts stored in a session
- * doc carry exactly what the UI displays, nothing more. The full tool input
- * exists only in the host's local run journal; expanded tool cards on other
- * devices show the display line, never the underlying code.
- *
- * Keep: tool tag, id, status, and the rendered display data — Exec `command`,
- * Read/Write/Edit/ApplyPatch `path`(s), Search/Glob patterns, WebFetch `url`,
- * WebSearch `query`, Todo items (plan text), Mcp `server`/`tool`.
- * Drop: non-rendered args — WriteFile `content`, EditFile `oldString`/
- * `newString`, WebFetch `prompt`, Mcp/Unknown `input`.
- *
- * This generalizes two existing precedents: tool *outputs* are already
- * discarded at the event layer (harness ToolResult carries only `isError`),
- * and ApplyPatch already stores path-only summaries.
- */
 import type { MessagePart, TodoItem, ToolCall, ToolPartDiff } from "./control-types";
 
-/** A tool call reduced to its render surface. Structurally a subset of
- * {@link ToolCall}; every variant here is assignable-from its wire twin after
- * {@link sanitizeToolCall}. */
 export type RenderToolCall =
   | { readonly _tag: "Exec"; readonly command: string; readonly background?: boolean }
   | { readonly _tag: "ReadFile"; readonly path: string }
@@ -42,9 +23,6 @@ export type RenderToolCall =
   | { readonly _tag: "Mcp"; readonly server?: string; readonly tool: string }
   | { readonly _tag: "Unknown"; readonly name: string };
 
-/** A message part as stored in the session doc: identical to the app-layer
- * {@link MessagePart} except tool calls are render-only. Image references pass
- * through unchanged as atomic metadata; media bytes never enter the document. */
 export type SessionMessagePart =
   | Exclude<MessagePart, { kind: "tool" }>
   | {
@@ -52,18 +30,10 @@ export type SessionMessagePart =
       readonly id: string;
       readonly call: RenderToolCall;
       readonly isError?: boolean;
-      /** Capped tool output — kept by the policy (the caps are the size
-       * discipline; unlike raw inputs, output is the rendered record). */
       readonly output?: string;
-      /** Capped inline diff — kept for the same reason. */
       readonly diff?: ToolPartDiff;
     };
 
-/** Reduce a wire tool call to its render surface. Idempotent — feeding an
- * already-sanitized call back through is a no-op, which is what makes the
- * one-time migration and live path share this function. Unrecognized tags
- * (from a future harness) pass through untouched rather than being dropped —
- * better to store an unknown shape than to erase a rendered call. */
 export const sanitizeToolCall = (call: ToolCall | RenderToolCall): RenderToolCall => {
   switch (call._tag) {
     case "Exec": {
@@ -101,8 +71,6 @@ export const sanitizeToolCall = (call: ToolCall | RenderToolCall): RenderToolCal
     case "Todo":
       return {
         _tag: "Todo",
-        // `status` rides along when present so an in-progress item survives the
-        // rebuild; dropping it would flatten the checklist to done / not done.
         items: (call as Extract<RenderToolCall, { _tag: "Todo" }>).items.map((i) =>
           i.status === undefined
             ? { text: i.text, done: i.done }
@@ -116,16 +84,10 @@ export const sanitizeToolCall = (call: ToolCall | RenderToolCall): RenderToolCal
     case "Unknown":
       return { _tag: "Unknown", name: (call as { name: string }).name };
     default:
-      // Future tool tag this build doesn't know: keep it verbatim rather than
-      // lose the call. Size discipline for new tags belongs to the harness
-      // that introduces them.
       return call as RenderToolCall;
   }
 };
 
-/** Apply the render-only policy across a parts array (used on the live stream
- * path from the first token, and retroactively by the migration backfill —
- * the 7.3MB-message era shrinks to render size). */
 export const toRenderParts = (
   parts: ReadonlyArray<MessagePart | SessionMessagePart>
 ): ReadonlyArray<SessionMessagePart> =>

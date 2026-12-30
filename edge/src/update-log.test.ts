@@ -3,8 +3,6 @@ import { LoroDoc } from "loro-crdt";
 import { CHUNK_BYTES } from "./blobs";
 import { appendUpdateRow, ensureUpdateLog, readUpdateRows } from "./update-log";
 
-/** Minimal SqlStorage fake covering exactly the statements update-log.ts
- * issues, including the ~2MB row cap that motivated chunking. */
 const ROW_CAP = 2 * 1024 * 1024;
 
 class FakeSql {
@@ -13,7 +11,6 @@ class FakeSql {
   private hasCont;
 
   constructor({ legacy = false } = {}) {
-    // legacy=true simulates a table created before the `cont` column existed.
     this.hasCont = !legacy;
   }
 
@@ -58,9 +55,6 @@ const bytesOf = (len: number, seed: number): Uint8Array => {
 
 const readAll = (fake: FakeSql): Uint8Array[] => [...readUpdateRows(asSql(fake))];
 
-/** Byte-identical check that stays fast on multi-MB arrays (vitest's deep
- * equality diffing times out; a plain loop doesn't). No Node Buffer — the
- * tsconfig has workers types only. */
 const sameBytes = (a: Uint8Array | undefined, b: Uint8Array): boolean => {
   if (a === undefined || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
@@ -79,11 +73,10 @@ describe("update log chunking", () => {
 
   it("splits an update above the row cap and reassembles it byte-identically", () => {
     const sql = new FakeSql();
-    const whale = bytesOf(3 * CHUNK_BYTES + 123, 7); // >2 rows, ragged tail
+    const whale = bytesOf(3 * CHUNK_BYTES + 123, 7);
     appendUpdateRow(asSql(sql), whale, 42);
     expect(sql.rows.length).toBe(4);
     expect(sql.rows.map((r) => r.cont)).toEqual([0, 1, 1, 1]);
-    // The bug this guards: every row must fit under the SQL value cap.
     for (const row of sql.rows) expect(row.bytes.byteLength).toBeLessThanOrEqual(ROW_CAP);
     const back = readAll(sql);
     expect(back.length).toBe(1);
@@ -115,14 +108,12 @@ describe("update log chunking", () => {
 
   it("migrates a legacy table and reads its rows as one update each", () => {
     const sql = new FakeSql({ legacy: true });
-    // Legacy rows written before the cont column existed.
     sql.rows.push(
       { seq: 1, bytes: bytesOf(10, 1).buffer as ArrayBuffer, received_at: 1, cont: 0 },
       { seq: 2, bytes: bytesOf(11, 2).buffer as ArrayBuffer, received_at: 2, cont: 0 }
     );
     ensureUpdateLog(asSql(sql));
     expect(readAll(sql).length).toBe(2);
-    // And post-migration appends work, including chunked ones.
     appendUpdateRow(asSql(sql), bytesOf(CHUNK_BYTES + 1, 3), 3);
     expect(readAll(sql).length).toBe(3);
   });
@@ -137,17 +128,10 @@ describe("update log chunking", () => {
 });
 
 describe("fold path over chunked rows", () => {
-  // The session-room fold rides two seams of this module: a cold `ensureDoc`
-  // replay imports each reassembled logical update (a chunked whale row group
-  // must come back as ONE importable update — Loro rejects a partial blob),
-  // and `foldLog` collapses the log into a snapshot with `DELETE FROM
-  // updates` before appends resume. Exercise that full cycle with a real
-  // LoroDoc, not just byte equality.
   it("replays a chunked whale update, folds it into a snapshot, and keeps appending", () => {
     const sql = new FakeSql();
     ensureUpdateLog(asSql(sql));
 
-    // One commit big enough that its single update spans multiple rows.
     const writer = new LoroDoc();
     writer.getText("t").insert(0, "whale ".repeat(Math.ceil((2 * CHUNK_BYTES) / 6)));
     writer.commit();
@@ -156,18 +140,14 @@ describe("fold path over chunked rows", () => {
     appendUpdateRow(asSql(sql), whale, 1);
     expect(sql.rows.length).toBeGreaterThan(1);
 
-    // Cold replay (ensureDoc): every reassembled update must import cleanly.
     const replayed = new LoroDoc();
     for (const update of readUpdateRows(asSql(sql))) replayed.import(update);
     expect(replayed.getText("t").toString() === writer.getText("t").toString()).toBe(true);
 
-    // Fold (foldLog): snapshot the replayed doc, clear the log.
     const snapshot = replayed.export({ mode: "snapshot" });
     sql.exec("DELETE FROM updates");
     expect(readAll(sql).length).toBe(0);
 
-    // Post-fold: new (chunked) appends land against the folded snapshot, and
-    // the next cold replay converges to the full doc.
     const before = writer.version();
     writer.getText("t").insert(0, "post-fold ".repeat(Math.ceil(CHUNK_BYTES / 10)));
     writer.commit();

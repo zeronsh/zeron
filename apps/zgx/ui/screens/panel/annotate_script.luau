@@ -1,24 +1,4 @@
--- The picker run in a page while an annotation is made: the shipping app's
--- (crates/ui/src/browser/annotate.js) with what zgx gives it. The page
--- posts to zgx (`window.zgx.postMessage`) instead of being polled, so a pick
--- reaches the tab the moment it is made; a drag over the page selects a
--- region (the smallest element holding it stands for it); the overlay
--- draws in the design system's colours and type, handed over at start.
---
--- The script runs in the page's own world, so everything it posts is page
--- data: the tab checks the frame and the nonce, bounds the fields and
--- labels them as untrusted. Only real (trusted) input picks; secrets the
--- page shows in attributes or the URL are scrubbed before they leave.
---
---   window.__zeronAnnotator.start(nonce, theme)   begin (ends any pick before)
---   .stop()                                        end, posting "cancelled"
---   .label(marker, n)                              number a pick's mark as its chip
---   .keep([n, …])                                  marks whose chips remain
---   .focus(n)                                      the mark of the chip under the pointer
---
--- Posted (kind "zeron.annotation", the nonce with each): `{ event = "pick",
--- pick = { …capture, marker } }` per pick, and `{ event = "state", state =
--- "done" | "cancelled" }` as the pick ends.
+-- The picker run in a page while an annotation is made: the shipping app's (crates/ui/src/browser/annotate.js) with what zgx gives it.
 
 return [==[
 (() => {

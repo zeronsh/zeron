@@ -4,9 +4,6 @@ import { MAX_INVITES_PER_REQUEST, handleAuthRoute } from "../../src/auth-routes"
 import type { Env } from "../../src/env";
 import { INVITES_PER_HOUR, type UserDirectory } from "../../src/user-directory";
 
-// WorkOS is the fake in workos-fake.ts (outbound host api.workos.com), shared
-// by every test here: each test uses its own user and org.
-
 const edgeEnv = { ...(env as unknown as Env), WORKOS_API_KEY: "sk_test" };
 
 const directory = () => env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("users1"));
@@ -42,7 +39,6 @@ const invitations = async (orgId: string): Promise<Invitation[]> =>
     (i) => i.organization_id === orgId
   );
 
-/** A user who administers a fresh org. */
 const admin = async () => {
   const userId = newId("user");
   const orgId = newId("org");
@@ -50,7 +46,6 @@ const admin = async () => {
   return { userId, orgId };
 };
 
-/** `n` distinct addresses. */
 const addresses = (n: number) => Array.from({ length: n }, () => `${newId("invitee")}@example.net`);
 
 describe("POST /auth/orgs/{id}/invitations", () => {
@@ -77,7 +72,6 @@ describe("POST /auth/orgs/{id}/invitations", () => {
       { id: expect.any(String), email: "grace@example.net", organization_id: orgId, inviter_user_id: userId, role_slug: "member" }
     ]);
 
-    // Already invited.
     expect((await invite(userId, orgId, { emails: ["GRACE@example.net"] })).body).toEqual({
       sent: [],
       failed: [{ email: "GRACE@example.net", error: "exists" }]
@@ -126,7 +120,6 @@ describe("POST /auth/orgs/{id}/invitations", () => {
     ]) {
       expect(await invite(userId, orgId, body)).toEqual({ status: 400, body: { error: "invalid" } });
     }
-    // One too many that dedupe to the most are fine.
     const most = addresses(MAX_INVITES_PER_REQUEST);
     expect((await invite(userId, orgId, { emails: [...most, most[0]!.toUpperCase()] })).status).toBe(200);
   });
@@ -135,7 +128,6 @@ describe("POST /auth/orgs/{id}/invitations", () => {
     const { userId, orgId } = await admin();
     const second = newId("org");
     await workosControl("__memberships", { user_id: userId, organization_id: second, role: "admin" });
-    // 20 = 10 + 5 + 5.
     expect((await invite(userId, orgId, { emails: addresses(10) })).status).toBe(200);
     expect((await invite(userId, second, { emails: addresses(5) })).status).toBe(200);
     expect((await invite(userId, orgId, { emails: addresses(6) })).status).toBe(429);
@@ -143,7 +135,6 @@ describe("POST /auth/orgs/{id}/invitations", () => {
     expect(await invite(userId, orgId, { emails: addresses(1) })).toEqual({ status: 429, body: { error: "rate_limited" } });
     expect((await invitations(orgId)).length + (await invitations(second)).length).toBe(INVITES_PER_HOUR);
 
-    // An hour on, it starts over.
     await runInDurableObject(directory(), (_instance: UserDirectory, state) => {
       state.storage.sql.exec("UPDATE invite_quota SET window_start = window_start - 3600000 WHERE user_id = ?", userId);
     });

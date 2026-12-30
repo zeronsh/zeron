@@ -1,22 +1,3 @@
--- Setup, this device's last numbered step: the coding agents on this Mac,
--- in Settings → Providers' own cards (demos/providers_parts.luau, shared
--- with that page so the two can't drift), as the real step embeds that
--- page (onboarding.rs render_providers). Each agent a card: its mark,
--- version and switch, its accounts under it with their plan and usage, and
--- at its foot Add account (or Connect a … account for the first), so more
--- than one account can be connected here exactly as in Settings. A sign-in
--- runs in the foot's row: waiting on the browser, or didn't finish. What
--- Settings alone has stays there: the device select, each agent's settings.
---
--- The words over the list are the real step's ("Found 4 agents on this
--- Mac. Sign in to any you'd like to use."; "Install an agent" when there
--- is none). The title holds still and the list scrolls in a fixed room
--- under it. Its states are the real step's: looking, found, a sign-in
--- waiting or failed, none installed (the agents to install, each a click;
--- Skip for now, as the real step allows, since the rest of the app works
--- without one), an install under way, and this Mac couldn't be checked
--- (Skip for now again).
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 local parts = require("@demos/providers_parts")
@@ -24,15 +5,11 @@ local setup = require("@demos/setup_parts")
 
 local shown = ui.state("ex_sa_state", "found")
 
--- Each agent's card foot on this step: "idle" (Add account), a sign-in
--- "waiting", or one that "failed".
 local login: { [string]: State<string> } = {}
 for _, p in parts.INSTALLED do
 	login[p.id] = ui.state(`ex_sa_login_{p.id}`, "idle")
 end
 
--- The real setup's column (onboarding.rs COLUMN_WIDTH): an account's row
--- holds its meters beside its words at this width, not at a list's 480.
 local MEASURE = 560
 
 local function none_installed(): boolean
@@ -44,8 +21,6 @@ local function checked(): boolean
 	return none_installed() or shown:get() == "unavailable"
 end
 
--- The found agents' cards, each foot following its sign-in in place: the
--- cards are built once (as the real step's keyed rows are).
 local function cards(): Node
 	local list: { Node } = {}
 	for _, p in parts.INSTALLED do
@@ -65,8 +40,6 @@ local function cards(): Node
 	return ui.column { w_full = true, gap = "$space.4", table.unpack(list) }
 end
 
--- Nothing on this Mac: Zeron's own agents, a click each; Claude Code's
--- install runs through the Installing state.
 local function install(): Node
 	local rows: { Node } = {}
 	local all: { parts.Agent } = table.clone(parts.INSTALLED)
@@ -119,8 +92,6 @@ return {
 			end
 		end)
 		local function step(count: number): Node
-			-- The words and the cards scroll together, the title giving way to a
-			-- small one in the top (the app's step's, ds.Onboarding.ScrollStep).
 			return kit.scroll_step {
 				step = count,
 				count = count,
@@ -134,11 +105,9 @@ return {
 				},
 				form = {
 					measure = MEASURE,
-					-- Nothing to run yet: the title asks for one (the real step's).
 					title = function()
 						return if none_installed() then "Install an agent" else "Your agents"
 					end :: any,
-					-- (One line in every state, so the title never moves.)
 					body = function()
 						local s = shown:get()
 						if s == "looking" then
@@ -171,8 +140,6 @@ return {
 			also = setup.account_switch(),
 			w = 680,
 			h = 500,
-			-- An account's ⋯ menu offers a banked reset and removing it: their
-			-- dialogs, Settings' own.
 			overlays = parts.dialogs(),
 			setup.counted(step),
 		}

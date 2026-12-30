@@ -1,31 +1,16 @@
--- Settings search: the field atop the list of pages (⌘F), finding pages
--- and the settings on them, and opening one at its row.
---
--- Pages are built by hand, so the index is kept beside them: each page
--- module lists its rows as it loads (`search.index`), each with the words
--- people search by that its title lacks, and wraps each row it lists in
--- `search.anchor(key, row)`, which is how a hit lands on it (the page
--- scrolled to the row, the row lit for a moment). Ranking follows the
--- shipping app's (crates/ui settings/search.rs): every word of the query
--- must match something; a match in a row's title counts most, then its own
--- words, its section, its page; a match at a word's start half again; a
--- title that is the whole query first of all.
+-- Settings search: the field atop the list of pages (⌘F), finding pages and the settings on them, and opening one at its row.
 
 local ds = require("@ds")
 local route = require("@app/screens/shell/route")
 
 local M = {}
 
--- A row's words: a string, or a message (`ui.t`), read in the locale
--- shown as the search runs.
 export type Words = string | Message
 export type Row = { key: string, title: Words, section: Words?, terms: Words? }
 export type Hit = {
-	-- The page's id, and the row's key (none: the page itself).
 	page: string,
 	key: string?,
 	title: string,
-	-- Where it is: its page's title, and its section's.
 	where: string,
 	score: number,
 }
@@ -34,15 +19,10 @@ type Entry = { page: string, key: string?, title: Words, page_title: Words, sect
 
 local TITLE, TERMS, SECTION, PAGE, EXACT = 100, 40, 30, 20, 100
 
--- The index, page by page (a hot reload lists them again), and a count of
--- its changes, so what's found follows a page coming or going.
 M.revision = ui.state("settings_search_revision", 0)
--- (The index itself.)
 local pages: { [string]: { Entry } } = {}
 local page_order: { string } = {}
 
--- `rows`, the page's settings, top to bottom; `terms`, what the page is
--- also called.
 function M.index(page: string, title: Words, terms: Words, rows: { Row })
 	local list: { Entry } = { { page = page, title = title, page_title = title, terms = terms } }
 	for _, r in rows do
@@ -62,7 +42,6 @@ function M.index(page: string, title: Words, terms: Words, rows: { Row })
 	M.revision:set(M.revision:peek() + 1)
 end
 
--- A page that went (a plugin's settings, the plugin off): out of the index.
 function M.unindex(page: string)
 	if not pages[page] then
 		return
@@ -76,13 +55,9 @@ function M.unindex(page: string)
 end
 
 M.query = ui.state("settings_search_query", "")
--- The hit the keys are on, from 1.
 M.at = ui.state("settings_search_at", 1)
--- The row a hit landed on, lit for a moment.
 M.lit = ui.state("settings_search_lit", nil :: string?)
 
--- (Words in any script: a byte past ASCII is a letter's, so "语言" is
--- one word, found inside a title as an English word is.)
 local function words(s: string): { string }
 	local out = {}
 	for w in string.gmatch(string.lower(s), "[%w$/&'\128-\255]+") do
@@ -91,8 +66,6 @@ local function words(s: string): { string }
 	return out
 end
 
--- How well one query word matches `field`, at `weight`: none, the weight,
--- or half again where it starts a word.
 local function match(word: string, field: string, weight: number): number
 	local text = string.lower(field)
 	local from = 1
@@ -109,7 +82,6 @@ local function match(word: string, field: string, weight: number): number
 	return best
 end
 
--- Words as the locale shown has them (tracked: what's found follows it).
 local function said(w: Words): string
 	return if type(w) == "string" then w else (w :: Message):get()
 end
@@ -147,7 +119,6 @@ function M.find(query: string): { Hit }
 				if string.lower(title) == whole then
 					score += EXACT
 				end
-				-- (Ties keep the pages' order, top to bottom.)
 				table.insert(hits, {
 					page = e.page,
 					key = e.key,
@@ -164,19 +135,15 @@ function M.find(query: string): { Hit }
 	return hits
 end
 
--- A hit's identity: its page and row.
 local function id_of(h: Hit): string
 	return `{h.page}:{h.key or ""}`
 end
 
--- What the query finds now.
 M.hits = ui.computed(function(): { Hit }
 	M.revision:get()
 	return M.find(M.query:get())
 end)
 
--- Opens a hit: its page, scrolled to its row, the row lit. The query
--- stays, so the next hit is a key away.
 local lit_timer: (() -> ())? = nil
 function M.open(hit: Hit)
 	route.settings(hit.page)
@@ -192,19 +159,12 @@ function M.open(hit: Hit)
 	end
 end
 
--- Where the settings page scrolls (the shell's, once it says), and the
--- top of the page's view in the window: the shell's title strip (fixed
--- geometry, shell/settings TITLE_H).
 local VIEW_TOP = 38
 local function scroll_state(): State<number>?
 	local shell = require("@app/screens/shell/settings") :: any
 	return shell.scroll
 end
 
--- A row a hit can land on: `key` is its index key. While it's the one lit,
--- it washes, and the page scrolls to it (a row's room above it).
--- `fit`: as wide as what it holds (a card standing on its own), not the
--- row's whole width.
 function M.anchor(key: string, row: Node, fit: boolean?): Node
 	local here = ui.ref()
 	ui.effect(function()
@@ -239,8 +199,6 @@ function M.anchor(key: string, row: Node, fit: boolean?): Node
 	}
 end
 
--- Where a typed word falls in `word`: its first place, from 1, and its
--- length (none: no typed word is in it).
 local function found_in(word: string): (number?, number)
 	local lower = string.lower(word)
 	for _, q in words(M.query:get()) do
@@ -252,9 +210,6 @@ local function found_in(word: string): (number?, number)
 	return nil, 0
 end
 
--- A hit's title, the letters the query matched tinted as the palette tints
--- its matches. A word a run each of before, matched and after, their text
--- following the query, so typing changes the tint in place.
 local function titled(title: string): Node
 	local runs: { any } = {}
 	local first = true
@@ -288,12 +243,8 @@ local function titled(title: string): Node
 	return ui.rich(props)
 end
 
--- The field, for ⌘F.
 local field_ref = ui.ref()
 
--- The field atop the list (⌘F), and what it finds under it while
--- something is typed: a row a hit, its page and section under its name,
--- the keys' hit lit; Enter or a click opens it.
 function M.Field(): Node
 	local function count(): number
 		return #M.hits:get()
@@ -339,10 +290,6 @@ function M.Field(): Node
 		local p = shell.page(page)
 		return if p and p.icon then p.icon else "settings-minimalistic"
 	end
-	-- A hit: its page's glyph, its name, and where it is under it (a page
-	-- itself, its name alone); the keys' hit on the list's selected wash.
-	-- Each hit's place in the list, by its identity: worked out once a
-	-- query, so each row looks its own up.
 	local places = ui.computed(function(): { [string]: number }
 		local out: { [string]: number } = {}
 		for i, h in M.hits:get() do
@@ -351,7 +298,6 @@ function M.Field(): Node
 		return out
 	end)
 	local function row(hit: State<Hit>): Node
-		-- (Its place in the list moves as the query changes: found by key.)
 		local mine = id_of(hit:peek())
 		local function place(): number?
 			return places:get()[mine]
@@ -367,7 +313,6 @@ function M.Field(): Node
 			selected = on,
 			cursor = "pointer",
 			w_full = true,
-			min_h = "$zeron.menu.row",
 			px = "$space.2",
 			py = "$space.1",
 			gap = "$space.2",
@@ -437,9 +382,6 @@ function M.Field(): Node
 	}
 end
 
--- ⌘F on the settings page: into its search. The shell's "Find" command
--- (⌘F, Edit menu) asks this when nothing focused took the key; binding ⌘F
--- in the menus also keeps zgx's own find in page out of them.
 function M.focus(): boolean
 	if route.current:peek().name ~= "settings" then
 		return false

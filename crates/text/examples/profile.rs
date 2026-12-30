@@ -1,6 +1,3 @@
-//! prepare (cold / warm) and layout (line_count / stats / lines) over a chat-like corpus:
-//! prose, inline code chips, paths, URLs, bold runs, some CJK and emoji.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,7 +8,6 @@ struct Fallback;
 
 impl FallbackMeasurer for Fallback {
     fn measure(&self, _style: StyleId, text: &str) -> f32 {
-        // Stand-in for CoreText: ~1em per char at 15pt.
         text.chars().count() as f32 * 15.0
     }
 }
@@ -152,7 +148,7 @@ fn paragraph(rng: &mut Rng, st: &Styles) -> (String, Vec<Span>) {
 }
 
 fn setup() -> (FontBook, Vec<(String, Vec<Span>)>, Styles) {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ui/assets/fonts");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
     let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
     let mut book = FontBook::new();
     let geist = book.add_face(read("Geist.ttf")).unwrap();

@@ -5,14 +5,10 @@ import { logStats } from "../../src/chat-log";
 import { pendingChatWake } from "../../src/chat-wakes";
 import { AUTH_ORG_HEADER, AUTH_USER_HEADER } from "../../src/env";
 
-/** The relay layer's server half (docs/design/relay-layer.md), and proof that
- * with it off a room behaves exactly as it did. */
-
 const user = "relay-owner";
 const room = (name: string) => env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName(`chat2/${name}`));
 const bytes = (fill: number, len = 16) => new Uint8Array(len).fill(fill);
 
-/** Turn the flag on for this object's lifetime. */
 const enableRelay = (name: string) =>
   runInDurableObject(room(name), instance => {
     const target = instance as unknown as { env: Record<string, unknown> };
@@ -65,7 +61,6 @@ const connect = async (
     ...(opts.relaying ? { relaying: 1 } : {})
   });
   const state = await nextOf(FRAME.state);
-  /** A probe's answer proves the DO handled everything sent before it. */
   const settled = async () => {
     sendFrame(FRAME.probe, {});
     await nextOf(FRAME.probeOk);
@@ -230,7 +225,6 @@ describe("offline queue", () => {
     });
     phone.socket.close();
 
-    // Gone from memory: the queue must come from storage.
     await runInDurableObject(room(name), (_instance, state) => state.abort("simulated eviction")).catch(() => {});
     await enableRelay(name);
     const laptop = await connect(name, "laptop", { relay: true });
@@ -267,7 +261,6 @@ describe("offline queue", () => {
     expect((await phone.nextOf(FRAME.queued)).header).toEqual({ batchId: "m1", dup: true });
     await laptop.settled();
     expect(laptop.frames.filter(f => f.type === FRAME.relay), "no second copy").toHaveLength(0);
-    // Rejected sends never go early.
     phone.sendFrame(FRAME.enqueue, { batchId: "empty" }, new Uint8Array(0));
     await phone.nextOf(FRAME.error);
     await laptop.settled();
@@ -350,7 +343,6 @@ describe("old clients in the room", () => {
     const host = await connect(name, "host", { relay: true });
     const old = await connect(name, "old");
     expect((await host.nextOf(FRAME.legacyPeer)).header).toEqual({ device: "old" });
-    // A host arriving later hears it from `state` instead.
     const late = await connect(name, "late", { relay: true });
     expect(late.state.header.legacyPeers).toBe(1);
     for (const client of [host, old, late]) client.socket.close();
@@ -368,7 +360,6 @@ describe("old clients in the room", () => {
     expect(host.frames.filter(f => f.type === FRAME.legacyPeer)).toEqual([]);
     await read("&relay=1&fallback=1");
     expect((await host.nextOf(FRAME.legacyPeer)).header.device).toBe("reader");
-    // Rate-limited, but still counted.
     await read("");
     await host.settled();
     expect(host.frames.filter(f => f.type === FRAME.legacyPeer)).toEqual([]);
@@ -474,7 +465,6 @@ describe("nobody is left waiting on a host that isn't there", () => {
       state.storage.sql.exec("DELETE FROM chat_wake");
       (instance as unknown as { hostWokenAt: number }).hostWokenAt = 0;
     });
-    // Only a request for this chat's host wakes anyone.
     reader.sendFrame(FRAME.syncReq, { to: "elsewhere" }, bytes(1));
     await reader.settled();
     expect(await wakeFor(name)).toBeUndefined();
@@ -526,7 +516,6 @@ describe("nobody is left waiting on a host that isn't there", () => {
         JSON.stringify({ deviceId: "laptop" })
       );
     });
-    // The host relays, so the room remembers it, then goes away.
     const host = await connect(name, "laptop", { relay: true, relaying: true });
     host.sendFrame(FRAME.relay, {}, bytes(4));
     await host.settled();
@@ -534,11 +523,9 @@ describe("nobody is left waiting on a host that isn't there", () => {
     const phone = await connect(name, "phone", { relay: true, host: "laptop" });
     phone.sendFrame(FRAME.enqueue, { batchId: "m1" }, bytes(5));
     await phone.nextOf(FRAME.queued);
-    // Someone else without the layer arriving doesn't drain it: no heal has landed.
     const other = await connect(name, "old-phone", { org });
     await other.settled();
     expect(await queueCount(name)).toBe(1);
-    // The host itself, downgraded, does.
     const old = await connect(name, "laptop", { org });
     const row = await old.nextOf(FRAME.row);
     expect(row.header.batchId).toBe("m1");
@@ -594,7 +581,6 @@ describe("what's queued is never stranded", () => {
     const row = await old.nextOf(FRAME.row);
     expect(row.header).toEqual({ seq: 1, device: "phone", batchId: "m1" });
     expect(row.payload).toEqual(bytes(5));
-    // A relay socket here hears it too.
     expect((await phone.nextOf(FRAME.row)).header.seq).toBe(1);
     phone.socket.close();
     old.socket.close();
@@ -607,7 +593,6 @@ describe("what's queued is never stranded", () => {
     phone.sendFrame(FRAME.enqueue, { batchId: "m1" }, bytes(5));
     await phone.nextOf(FRAME.queued);
     phone.socket.close();
-    // The object restarts with the flag off.
     await runInDurableObject(room(name), (_instance, state) => state.abort("redeploy")).catch(() => {});
     const host = await connect(name, "host");
     expect(host.state.header).toMatchObject({ headSeq: 1, rowCount: 1 });
@@ -643,7 +628,7 @@ describe("relay-era checkpoints", () => {
       old.sendFrame(FRAME.push, { batchId: batch }, bytes(1));
       await old.nextOf(FRAME.ack);
     }
-    await (await post(name, "seqCovered=1")).arrayBuffer(); // floor 1
+    await (await post(name, "seqCovered=1")).arrayBuffer();
     old.socket.close();
     const stale = await post(name, "seqCovered=0&atFloor=1");
     expect(stale.status).toBe(200);
@@ -727,7 +712,6 @@ describe("a stored row can't be left depending on ops no checkpoint holds", () =
       body: bytes(7, 64)
     });
 
-  /** A host that relayed, a viewer's message queued on top, the host gone. */
   const relayedThenQueued = async (name: string) => {
     const host = await connect(name, "laptop", { relay: true, relaying: true });
     const viewer = await connect(name, "viewer", { relay: true, host: "laptop", gen: 3 });

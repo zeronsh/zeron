@@ -1,7 +1,4 @@
 name: Cursor compatibility
-# Pull requests and main: called by ci.yml (with rust-tests off: core-tests
-# already runs them there). Also called by release.yml and dispatched by
-# cursor-sdk-update.yml on its update branch.
 on:
   workflow_dispatch:
     inputs:
@@ -43,11 +40,6 @@ jobs:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-cursor-compatibility
 
-  # The Rust half (harness compatibility, steering, session recovery, durable
-  # commands, message delivery, native Pi RPC) is part of the `core-tests` job
-  # of ui-tests.yml, which ci.yml runs on pull requests and main. Run it here
-  # for the other callers: release.yml (tag push), cursor-sdk-update.yml
-  # (dispatch on the update branch) and manual runs.
   rust-tests:
     if: inputs.rust-tests
     runs-on: ubuntu-24.04
@@ -56,6 +48,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/linux-ci
         with:
-          rust-cache: core # saved by core-tests in ui-tests.yml
+          rust-cache: core
+          apt-cache: core
+          apt-packages: libasound2-dev pkg-config cmake
       - name: Harness, engine, sync, update, doc and preview tests
         run: scripts/ci/test-core.sh

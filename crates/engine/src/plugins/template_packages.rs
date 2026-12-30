@@ -1,33 +1,3 @@
-//! Sharing templates: a template as one signed file (`<id>.zeron-template`),
-//! and that file installed on another device.
-//!
-//! A package is JSON: `{format, manifest, files: {rel: base64}}`. Its
-//! manifest (`id, name, description, version, zeron_version`) is signed as a
-//! plugin's is (`signing`), with this device's key, in the template domain
-//! (`zeron-template:v1\n`: a plugin's signature never verifies as a
-//! template's, nor the reverse), over each file's sha256.
-//!
-//! Importing reads the whole package and checks its signature over every
-//! file in it before anything is written: unsigned, tampered or malformed,
-//! it's refused. The files no template may replace (`PROTECTED`: the plugins
-//! and templates pages, your account, the app's `.luaurc`) are then left out
-//! and named. Yours (signed by this device's key) installs at once; anyone
-//! else's waits in `.pending/` until you allow it in Zeron's own consent
-//! window (`decide`), which checks it again. A template runs as the app's own
-//! code, with all its powers: that's what the window asks you to allow.
-//!
-//! An installed one keeps its signed manifest and `.imported.json`
-//! (`{key, author, at, ignored, hash, version, source?}`): who signed it, as
-//! Zeron knew them then, the package it was, and where it came from.
-//!
-//! A package comes from a file, or a link (`origin`): one to a
-//! `.zeron-template`, or a GitHub repository's release carrying one (its
-//! latest, or a tag). Where it came from is checked for a new version as a
-//! plugin's is (`check`, by the engine every few hours and as Settings →
-//! Templates opens): a newer package signed by the same key is kept in
-//! `.updates/` until it's installed in place (`update`), with no asking
-//! again; one signed by anyone else is named, refused, and never kept.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -45,21 +15,12 @@ pub const FORMAT: &str = "zeron-template:v1";
 pub const EXTENSION: &str = "zeron-template";
 pub const PENDING: &str = ".pending";
 pub const IMPORTED: &str = ".imported.json";
-/// Updates found, waiting to be installed (`<id>.json`, `<id>.zeron-template`).
 pub const UPDATES: &str = ".updates";
-/// The app's mark of one of Zeron's built-in themes (apps/zgx
-/// theme_templates `MARK`): never written from a package.
 const BUILTIN_THEME: &str = "builtin_theme";
-/// A package's largest size on disk: its files' limit, as base64, and room.
 const MAX_PACKAGE_BYTES: u64 = MAX_BYTES * 4 / 3 + 1024 * 1024;
 
-/// What no template replaces: the app always loads Zeron's own (the app's
-/// `NEVER_TEMPLATED`, apps/zgx/src/plugins/live.rs).
 pub const PROTECTED: [&str; 4] = ["screens/plugins/", "screens/templates/", "account/", ".luaurc"];
 
-/// Whether `rel` is (or, on a case-insensitive filesystem, opens) one of
-/// [`PROTECTED`]: compared folded (R30), so `Screens/Plugins/…`,
-/// `ſcreens/plugins/…` or `account./x` is protected too.
 pub fn protected(rel: &str) -> bool {
     let rel = zeron_plugin_guard::path::fold(rel);
     PROTECTED.iter().any(|p| {
@@ -73,18 +34,11 @@ const TAMPERED: &str = "This template was changed after it was signed, so Zeron 
 const BAD_SIGNATURE: &str = "This template's signature doesn't check out, so Zeron won't install it. Ask its author for a fresh copy.";
 const NOT_A_PACKAGE: &str = "This isn't a Zeron template. Templates are shared as .zeron-template files, exported from Zeron.";
 
-/// A package, read and verified.
 pub struct Package {
-    /// Its manifest, signed.
     pub manifest: Value,
-    /// The key that signed it (b64url).
     pub key: String,
-    /// The files it installs: its app files and its preview.
     pub files: BTreeMap<String, Vec<u8>>,
-    /// Files it carried that no template may replace, left out.
     pub ignored: Vec<String>,
-    /// sha256 of the package file as read: what you're shown is what's
-    /// installed.
     pub hash: String,
     raw: Vec<u8>,
 }
@@ -107,7 +61,6 @@ impl Package {
         if name.is_empty() { self.id() } else { name }
     }
 
-    /// What the consent window and the tools show of it.
     fn about(&self) -> Value {
         json!({
             "id": self.id(),
@@ -123,9 +76,6 @@ impl Package {
     }
 }
 
-/// `ExportTemplate`: template `id` as a signed package at `out` (a
-/// `.zeron-template` file outside the templates folder; replaced if there).
-/// `{id, path, files, key}`.
 pub fn export(dir: &Path, id: &str, out: &Path, key: &SigningKey) -> Result<Value, String> {
     if id == ZERON {
         return Err("Everyone already has the default interface. Export one of your own templates.".into());
@@ -171,8 +121,6 @@ pub fn export(dir: &Path, id: &str, out: &Path, key: &SigningKey) -> Result<Valu
         .map(|(rel, bytes)| (rel.clone(), signing::sha256_hex(bytes)))
         .collect();
 
-    // Its description, fresh: never a signature or an author it carried
-    // (who made it is whoever's key signs it).
     let own: Value = templates::read_regular(&folder.join(MANIFEST))
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -202,16 +150,10 @@ pub fn export(dir: &Path, id: &str, out: &Path, key: &SigningKey) -> Result<Valu
     }))
 }
 
-/// Where Zeron saves an export when it isn't told where:
-/// `<data>/template-exports/<id>.zeron-template`.
 pub fn default_export_path(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join("template-exports").join(format!("{id}.{EXTENSION}"))
 }
 
-/// A path someone named for an export (R29): never inside Zeron's own data,
-/// never in a hidden folder of your home (`~/.ssh`, `~/.config`), and never
-/// over a file that isn't a template package (an earlier export is
-/// replaced; nothing else is).
 pub fn check_export_path(out: &Path, data_dir: &Path, home: Option<&Path>) -> Result<(), String> {
     let refuse = || Err("A template can only be saved in a folder of yours: not a hidden folder, not one of Zeron's, and not over a different kind of file.".to_string());
     let parent = out.parent().ok_or("Say where to save it.")?;
@@ -239,8 +181,6 @@ pub fn check_export_path(out: &Path, data_dir: &Path, home: Option<&Path>) -> Re
     }
 }
 
-/// Reads and verifies the package at `path`: its signature over every file
-/// in it, before anything is kept.
 pub fn read(path: &Path) -> Result<Package, String> {
     let meta = std::fs::metadata(path).map_err(|_| "That file can't be found.".to_string())?;
     if !meta.is_file() {
@@ -269,8 +209,6 @@ pub fn parse(raw: Vec<u8>) -> Result<Package, String> {
     let mut decoded = BTreeMap::new();
     let mut total = 0u64;
     for (rel, data) in files {
-        // Every name a plain path inside the template (`templates::inside`:
-        // no `..`, no absolute part, no dotfile but `.luaurc`).
         if inside(Path::new("t"), rel).is_none() {
             return Err(format!("This template has a file Zeron won't write: {rel:?}."));
         }
@@ -298,8 +236,6 @@ pub fn parse(raw: Vec<u8>) -> Result<Package, String> {
     if !valid_id(id) || id == ZERON {
         return Err(format!("This template's id ({id:?}) can't be used."));
     }
-    // Checked as signed; then what no template replaces is set aside, and
-    // what isn't an app file (a manifest of its own) too.
     let mut ignored = Vec::new();
     decoded.retain(|rel, _| {
         let keep = !protected(rel) && rel != MANIFEST;
@@ -318,7 +254,6 @@ pub fn parse(raw: Vec<u8>) -> Result<Package, String> {
     })
 }
 
-/// A free id for `want` in `dir`: itself, else `want-2`, `want-3`…
 fn free_id(dir: &Path, want: &str) -> Result<String, String> {
     let taken = |id: &str| std::fs::symlink_metadata(dir.join(id)).is_ok();
     if !taken(want) {
@@ -335,8 +270,6 @@ fn free_id(dir: &Path, want: &str) -> Result<String, String> {
     Err("There are too many templates with this id. Delete some first.".into())
 }
 
-/// Writes the package's files as a new template; its id (`want`'s, or a
-/// free one beside it).
 fn install(dir: &Path, package: &Package, author: &Author, source: Option<&Source>) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't make the templates folder: {e}"))?;
     let id = free_id(dir, &package.id())?;
@@ -348,8 +281,6 @@ fn install(dir: &Path, package: &Package, author: &Author, source: Option<&Sourc
     Ok(id)
 }
 
-/// The package written as template `id`'s folder, beside the templates
-/// (a dot folder, never listed): the caller puts it in place.
 fn write_folder(dir: &Path, id: &str, package: &Package, author: &Author, source: Option<&Source>) -> Result<PathBuf, String> {
     let tmp = dir.join(format!(".tmp-import-{id}-{}-{}", std::process::id(), super::now_secs()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -362,9 +293,6 @@ fn write_folder(dir: &Path, id: &str, package: &Package, author: &Author, source
             }
             std::fs::write(&to, bytes).map_err(|e| format!("Couldn't write {rel}: {e}"))?;
         }
-        // What marks Zeron's own built-in themes (`builtin_theme`, the
-        // app's theme_templates) is the app's to write, never a package's:
-        // left out, so an imported template never shows as Zeron's own.
         let mut manifest = package.manifest.clone();
         if let Some(m) = manifest.as_object_mut() {
             m.remove(BUILTIN_THEME);
@@ -392,9 +320,6 @@ fn write_folder(dir: &Path, id: &str, package: &Package, author: &Author, source
     Ok(tmp)
 }
 
-/// `ImportTemplate`: the package at `path`, verified. Yours installs now
-/// (`{installed, name, author, ignored}`); anyone else's waits for you in
-/// Zeron (`{pending, …about, author, needs_consent: true}`).
 pub fn import(dir: &Path, path: &Path, author_of: impl Fn(&str) -> Author) -> Result<Value, String> {
     let package = read(path)?;
     let shown = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -411,8 +336,6 @@ pub fn import(dir: &Path, path: &Path, author_of: impl Fn(&str) -> Author) -> Re
     import_package(dir, package, &from, source, author_of)
 }
 
-/// A package read and verified (from a file, or a link: `source`), as
-/// `import` does with it: yours installs, anyone else's waits.
 pub fn import_package(dir: &Path, package: Package, from: &str, source: Source, author_of: impl Fn(&str) -> Author) -> Result<Value, String> {
     let author = author_of(&package.key);
     if author == Author::You {
@@ -432,21 +355,16 @@ pub fn import_package(dir: &Path, package: Package, from: &str, source: Source, 
     Ok(out)
 }
 
-/// A waiting package's name: `<id>-<unix>[-n]`.
 fn valid_pending(name: &str) -> bool {
     (3..=80).contains(&name.len())
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Keeps the package (as read: it's checked again when allowed) and what
-/// to show of it, under `.pending/`.
 fn stage(dir: &Path, package: &Package, from: &str, source: &Source) -> Result<String, String> {
     stage_as(dir, package, from, source, None)
 }
 
-/// `stage`, as an update of installed template `update_of` when it is one
-/// (allowed, it replaces that template in place: `decide`).
 fn stage_as(dir: &Path, package: &Package, from: &str, source: &Source, update_of: Option<&str>) -> Result<String, String> {
     let pending_dir = dir.join(PENDING);
     std::fs::create_dir_all(&pending_dir).map_err(|e| format!("Couldn't keep it for you to allow: {e}"))?;
@@ -462,8 +380,6 @@ fn stage_as(dir: &Path, package: &Package, from: &str, source: &Source, update_o
     about["pending"] = json!(name);
     about["at"] = json!(stamp);
     about["source"] = json!(from);
-    // (Where it came from, whole: carried to what's installed. Listed as
-    // `from`, never with a local path.)
     about["origin"] = json!(source);
     if let Some(id) = update_of {
         about["update_of"] = json!(id);
@@ -472,9 +388,6 @@ fn stage_as(dir: &Path, package: &Package, from: &str, source: &Source, update_o
     Ok(name)
 }
 
-/// The packages waiting for you, oldest first (each `{pending, id, name,
-/// description, version, zeron_version, key, files, ignored, hash, at,
-/// source}`; the caller adds who signed it).
 pub fn pending(dir: &Path) -> Vec<Value> {
     let pending_dir = dir.join(PENDING);
     let Ok(entries) = std::fs::read_dir(&pending_dir) else {
@@ -513,10 +426,6 @@ fn pending_paths(dir: &Path, pending: &str) -> Result<(PathBuf, PathBuf), String
     Ok((about, package))
 }
 
-/// `DecideTemplate`: a waiting package allowed (checked again, then
-/// installed: `{installed, name, author}`) or not (dropped: `{declined}`).
-/// `hash` is the package's as you were shown it: a different one isn't
-/// installed.
 pub fn decide(dir: &Path, pending: &str, allow: bool, hash: &str, author_of: impl Fn(&str) -> Author) -> Result<Value, String> {
     let (about_path, package_path) = pending_paths(dir, pending)?;
     let forget = || {
@@ -542,8 +451,6 @@ pub fn decide(dir: &Path, pending: &str, allow: bool, hash: &str, author_of: imp
     }
     let author = author_of(&package.key);
     let mut source: Option<Source> = serde_json::from_value(about["origin"].clone()).ok();
-    // An update that changes its code, allowed: in place of the template it
-    // updates, if that's still the one it was for.
     if let Some(of) = about["update_of"].as_str() {
         let folder = templates::template_dir(dir, of).ok_or_else(|| format!("There's no template {of} to update any more"))?;
         let installed = imported(&folder).ok_or("It wasn't installed from a package")?;
@@ -568,18 +475,11 @@ pub fn decide(dir: &Path, pending: &str, allow: bool, hash: &str, author_of: imp
     Ok(json!({ "installed": id, "name": package.name(), "author": author }))
 }
 
-/// An installed template's `.imported.json`, if it came from a package.
 pub fn imported(folder: &Path) -> Option<Value> {
     let value: Value = serde_json::from_slice(&templates::read_regular(&folder.join(IMPORTED))?).ok()?;
     value["key"].is_string().then_some(value)
 }
 
-// ── From a link ─────────────────────────────────────────────────────────────
-
-/// What `link` names, if a template can come from it: a link to a
-/// `.zeron-template`, or a GitHub repository (its latest release's, or its
-/// page) or release (`…/releases/latest`, `…/releases/tag/<tag>`) carrying
-/// one. A repository itself isn't a template: templates are shared signed.
 pub fn origin(link: &str) -> Result<Origin, String> {
     let not_one = || {
         "That link isn't a template: give a link to a .zeron-template file, or a GitHub repository or release with one".to_string()
@@ -610,8 +510,6 @@ pub fn origin(link: &str) -> Result<Origin, String> {
     }
 }
 
-/// The package `origin` names, read and verified, and where it came from
-/// (its `Source`, without `version`/`installed_at`, which installing fills).
 pub async fn fetch(origin: &Origin) -> Result<(Package, Source), String> {
     let (raw, source) = match origin {
         Origin::Link(url) => (
@@ -620,9 +518,6 @@ pub async fn fetch(origin: &Origin) -> Result<(Package, Source), String> {
         ),
         Origin::Release { repo, tag } => {
             let asset = install::release_asset_of(repo, tag.as_deref(), EXTENSION).await.map_err(|error| {
-                // (A repository with no release yet, or none with a template.)
-                // (Anything else, GitHub turning requests away among them,
-                // says what it is.)
                 let missing = matches!(install::reason_of(&error), Some(install::reason::RELEASE_NOT_FOUND | install::reason::NO_PACKAGE));
                 if tag.is_none() && missing {
                     install::failure(install::reason::NO_PACKAGE, "That repository has no release with a template in it")
@@ -651,8 +546,6 @@ pub async fn fetch(origin: &Origin) -> Result<(Package, Source), String> {
     Ok((package, source))
 }
 
-/// Where `source` is now, if it may have changed: `None` when it surely
-/// hasn't (a package file gone).
 pub async fn fetch_again(source: &Source) -> Result<Option<(Package, Source)>, String> {
     match source.kind.as_str() {
         "file" => {
@@ -678,8 +571,6 @@ pub async fn fetch_again(source: &Source) -> Result<Option<(Package, Source)>, S
     }
 }
 
-// ── Updates ─────────────────────────────────────────────────────────────────
-
 fn found_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(UPDATES).join(format!("{id}.json"))
 }
@@ -688,8 +579,6 @@ fn found_package_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(UPDATES).join(format!("{id}.{EXTENSION}"))
 }
 
-/// The update found for template `id`, if it's still for the template as
-/// it is (installed from package `hash`).
 pub fn found(dir: &Path, id: &str, hash: &str) -> Option<Found> {
     let found: Found = serde_json::from_slice(&templates::read_regular(&found_path(dir, id))?).ok()?;
     (found.from == hash).then_some(found)
@@ -700,7 +589,6 @@ pub fn forget_found(dir: &Path, id: &str) {
     let _ = std::fs::remove_file(found_package_path(dir, id));
 }
 
-/// Keep `package` as `id`'s update (none: refused, only what was found).
 pub fn keep_found(dir: &Path, id: &str, found: &Found, package: Option<&Package>) -> Result<(), String> {
     let updates = dir.join(UPDATES);
     std::fs::create_dir_all(&updates).map_err(|_| "Couldn't keep the update".to_string())?;
@@ -713,12 +601,6 @@ pub fn keep_found(dir: &Path, id: &str, found: &Found, package: Option<&Package>
     templates::write_atomic(&updates, &format!("{id}.json"), &signing::pretty(&json!(found)))
 }
 
-/// What a check of template `id` in `dir` (installed from package `hash`,
-/// signed by `key`) found in `fetched`: nothing new, or an update (refused
-/// when it's another template, someone else signed it, or it isn't a later
-/// version). Another template is told by the package's own id, as its
-/// installed manifest has it: one installed beside another of that id
-/// (`<id>-2`) is still that package.
 pub fn compare(dir: &Path, id: &str, key: &str, hash: &str, fetched: &Package, source: Source) -> Option<Found> {
     if fetched.hash == hash {
         return None;
@@ -753,8 +635,6 @@ pub fn compare(dir: &Path, id: &str, key: &str, hash: &str, fetched: &Package, s
     })
 }
 
-/// The templates installed from a package that may have a newer version
-/// where they came from: each one's id, name, key, package hash and source.
 pub fn checkable(dir: &Path) -> Vec<(String, String, String, String, Source)> {
     let Ok(list) = templates::list(dir) else { return Vec::new() };
     list["templates"]
@@ -777,10 +657,6 @@ pub fn checkable(dir: &Path) -> Vec<(String, String, String, String, Source)> {
         .collect()
 }
 
-/// `UpdateTemplate`: the update found for `id` installed in its place (its
-/// id, its use and its look kept), checked again first: the same key as
-/// the one installed, the same package as was found. `{updated, name,
-/// version, from}`.
 pub fn update(dir: &Path, id: &str, author_of: impl Fn(&str) -> Author) -> Result<Value, String> {
     let folder = templates::template_dir(dir, id).ok_or_else(|| format!("There's no template {id}"))?;
     let imported = imported(&folder).ok_or("It wasn't installed from a package, so it has nothing to update from")?;
@@ -801,10 +677,6 @@ pub fn update(dir: &Path, id: &str, author_of: impl Fn(&str) -> Author) -> Resul
         return Err(install::not_newer(&package.version(), was));
     }
     let mut source: Option<Source> = found.source.clone().or_else(|| serde_json::from_value(imported["source"].clone()).ok());
-    // A new version whose code differs from what's installed (anything but
-    // its preview picture) is a new template to allow: it waits for you in
-    // Zeron's own consent window, as someone else's does, and replaces this
-    // one only once you allow it there (`decide`).
     if changes_code(&folder, &package) {
         let shown = source.clone().unwrap_or_else(|| Source {
             kind: "file".into(),
@@ -839,8 +711,6 @@ pub fn update(dir: &Path, id: &str, author_of: impl Fn(&str) -> Author) -> Resul
     }))
 }
 
-/// Whether installing `package` over `folder` changes any of its code: a
-/// file of its own added, removed or changed, but its preview picture.
 fn changes_code(folder: &Path, package: &Package) -> bool {
     let mut now: BTreeMap<String, String> = BTreeMap::new();
     for rel in templates::own_files(folder) {
@@ -856,11 +726,8 @@ fn changes_code(folder: &Path, package: &Package) -> bool {
     now != next
 }
 
-/// `package` written in place of template `id`'s `folder`: the old aside,
-/// the new in, then the old gone.
 fn replace(dir: &Path, id: &str, folder: &Path, package: &Package, author: &Author, source: Option<&Source>) -> Result<(), String> {
     let tmp = write_folder(dir, id, package, author, source)?;
-    // In its place: the old aside, the new in, then the old gone.
     let old = dir.join(format!(".tmp-old-{id}-{}-{}", std::process::id(), super::now_secs()));
     std::fs::rename(&folder, &old).map_err(|e| {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -891,8 +758,6 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// A templates folder with a template `midnight` of a few files, and
-    /// some it may not replace.
     fn with_template(name: &str) -> PathBuf {
         let d = dir(name).join("templates");
         let t = d.join("midnight");
@@ -916,7 +781,6 @@ mod tests {
         SigningKey::generate().unwrap().0
     }
 
-    /// `mine` is You; anyone else unknown.
     fn author_as(mine: &SigningKey) -> impl Fn(&str) -> Author + '_ {
         move |k: &str| if k == mine.public() { Author::You } else { Author::unknown("Not registered") }
     }
@@ -933,8 +797,6 @@ mod tests {
         let made = export(&d, "midnight", &out, &alice).unwrap();
         assert_eq!(made["files"], 4);
         assert_eq!(made["key"], alice.public());
-        // What it carries: the app files and its preview; never the
-        // protected ones, its README, its base or an author.
         let package = package_json(&out);
         let mut names: Vec<&String> = package["files"].as_object().unwrap().keys().collect();
         names.sort();
@@ -942,7 +804,6 @@ mod tests {
         assert!(package["manifest"].get("author").is_none());
         assert_eq!(package["manifest"]["name"], "Midnight");
 
-        // On Bob's device, it waits for Bob, and nothing is installed yet.
         let bob_dir = dir("round-bob").join("templates");
         let bob = key();
         let waiting = import(&bob_dir, &out, author_as(&bob)).unwrap();
@@ -957,7 +818,6 @@ mod tests {
         assert_eq!(listed[0]["pending"], name);
         assert_eq!(listed[0]["source"], "midnight.zeron-template");
 
-        // Allowed: installed as signed, and no longer waiting.
         let hash = waiting["hash"].as_str().unwrap();
         let done = decide(&bob_dir, name, true, hash, author_as(&bob)).unwrap();
         assert_eq!(done["installed"], "midnight");
@@ -969,14 +829,12 @@ mod tests {
         assert_eq!(imported["key"], alice.public());
         assert_eq!(imported["author"]["kind"], "unknown");
         assert!(pending(&bob_dir).is_empty());
-        // Listed with who it's from.
         write(&bob_dir.join(templates::ZERON_DIR).join(MANIFEST), r#"{"zeron_version":"0.9.0"}"#);
         let list = templates::list(&bob_dir).unwrap();
         let entry = list["templates"].as_array().unwrap().iter().find(|t| t["id"] == "midnight").unwrap().clone();
         assert_eq!(entry["imported"]["key"], alice.public());
         assert_eq!(entry["name"], "Midnight");
 
-        // Imported again: beside the first, never over it.
         let again = import(&bob_dir, &out, author_as(&bob)).unwrap();
         let again = decide(&bob_dir, again["pending"].as_str().unwrap(), true, again["hash"].as_str().unwrap(), author_as(&bob)).unwrap();
         assert_eq!(again["installed"], "midnight-2");
@@ -984,8 +842,6 @@ mod tests {
 
     #[test]
     fn plugins_template_packages_protected_files_in_a_package_are_ignored() {
-        // A package that carries what no template replaces, signed as is
-        // (by hand: Zeron's own export never puts them in).
         let d = dir("protected");
         let alice = key();
         let files: BTreeMap<String, Vec<u8>> = [
@@ -1037,27 +893,21 @@ mod tests {
             assert!(pending(&bob_dir).is_empty() && !bob_dir.join("midnight").exists());
         };
 
-        // A file changed after signing.
         let mut changed = original.clone();
         changed["files"]["ds/tokens.luau"] = json!(B64.encode("-- something else"));
         refused(&changed, "changed after it was signed");
-        // A file added.
         let mut added = original.clone();
         added["files"]["screens/extra.luau"] = json!(B64.encode("-- extra"));
         refused(&added, "changed after it was signed");
-        // The manifest changed (its name), its signature kept.
         let mut renamed = original.clone();
         renamed["manifest"]["name"] = json!("Totally Official");
         refused(&renamed, "doesn't check out");
-        // Signed by another key in its place.
         let mut swapped = original.clone();
         swapped["manifest"]["signature"]["key"] = json!(bob.public());
         refused(&swapped, "doesn't check out");
-        // No signature at all.
         let mut unsigned = original.clone();
         unsigned["manifest"].as_object_mut().unwrap().remove("signature");
         refused(&unsigned, "isn't signed");
-        // A plugin's signature over the same files isn't a template's.
         let hashes: FileHashes = original["files"]
             .as_object()
             .unwrap()
@@ -1069,13 +919,11 @@ mod tests {
         bare.as_object_mut().unwrap().remove("signature");
         as_plugin["manifest"] = alice.sign_manifest(&bare, &hashes);
         refused(&as_plugin, "doesn't check out");
-        // Not a package, and a path that would escape.
         refused(&json!({ "hello": "world" }), "isn't a Zeron template");
         let mut escaping = original.clone();
         escaping["files"]["../../evil.luau"] = json!(B64.encode("-- evil"));
         refused(&escaping, "won't write");
 
-        // A package swapped while it waited isn't installed.
         std::fs::write(&out, serde_json::to_vec(&original).unwrap()).unwrap();
         let waiting = import(&bob_dir, &out, author_as(&bob)).unwrap();
         let name = waiting["pending"].as_str().unwrap();
@@ -1093,7 +941,6 @@ mod tests {
         let alice = key();
         export(&d, "midnight", &out, &alice).unwrap();
 
-        // Alice's own, on her other device (same key): installed at once.
         let alice_dir = dir("consent-alice").join("templates");
         let done = import(&alice_dir, &out, author_as(&alice)).unwrap();
         assert_eq!(done["installed"], "midnight");
@@ -1101,13 +948,11 @@ mod tests {
         assert!(done.get("needs_consent").is_none());
         assert!(pending(&alice_dir).is_empty());
 
-        // Someone else's waits, and Not now drops it.
         let bob_dir = dir("consent-bob").join("templates");
         let bob = key();
         let waiting = import(&bob_dir, &out, author_as(&bob)).unwrap();
         assert_eq!(waiting["needs_consent"], true);
         let name = waiting["pending"].as_str().unwrap();
-        // Only with what was shown: another hash installs nothing.
         assert!(decide(&bob_dir, name, true, "not-what-was-shown", author_as(&bob)).is_err());
         assert!(!bob_dir.join("midnight").exists());
         assert_eq!(decide(&bob_dir, name, false, "", author_as(&bob)).unwrap(), json!({ "declined": name }));
@@ -1128,7 +973,6 @@ mod tests {
         assert!(export(&d, "midnight", &parent.join("m.zip"), &k).is_err());
         assert!(export(&d, "midnight", &parent.join("missing/m.zeron-template"), &k).is_err());
         assert!(export(&d, "midnight", &d.join("midnight/m.zeron-template"), &k).unwrap_err().contains("outside"));
-        // Replaces an earlier export.
         let out = parent.join("m.zeron-template");
         export(&d, "midnight", &out, &k).unwrap();
         export(&d, "midnight", &out, &k).unwrap();
@@ -1146,8 +990,6 @@ mod tests {
             origin("example.com/t/midnight.zeron-template").unwrap(),
             Origin::Link("https://example.com/t/midnight.zeron-template".into())
         );
-        // Not a template: a repository's files, a page that isn't one, a
-        // plugin, plain http, nothing.
         assert!(origin("https://github.com/ada/midnight/tree/main/t").unwrap_err().contains("isn't a template"));
         assert!(origin("https://example.com/midnight").unwrap_err().contains("isn't a template"));
         assert!(origin("example.com/x/focus.zeron-plugin").unwrap_err().contains("isn't a template"));
@@ -1161,7 +1003,6 @@ mod tests {
         let out = d.parent().unwrap().join("midnight.zeron-template");
         let alice = key();
         export(&d, "midnight", &out, &alice).unwrap();
-        // Alice's other device: installed at once, its source the file.
         let other = dir("update-other").join("templates");
         write(&other.join(templates::ZERON_DIR).join(MANIFEST), r#"{"zeron_version":"0.9.0"}"#);
         assert_eq!(import(&other, &out, author_as(&alice)).unwrap()["installed"], "midnight");
@@ -1175,13 +1016,9 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!((listed[0].0.as_str(), listed[0].3.as_str()), ("midnight", hash.as_str()));
 
-        // Nothing new where it came from.
         let (same, at) = fetch_again(&source).await.unwrap().unwrap();
         assert!(compare(&other, "midnight", &alice.public(), &hash, &same, at).is_none());
 
-        // A new version, signed by the same key, that changes its code:
-        // found and kept, then it waits for you as someone else's would,
-        // and replaces the installed one in place once allowed.
         write(&d.join("midnight/ds/tokens.luau"), "-- midnight tokens, v2");
         write(
             &d.join("midnight").join(MANIFEST),
@@ -1206,7 +1043,6 @@ mod tests {
         assert!(found(&other, "midnight", after["hash"].as_str().unwrap()).is_none());
         assert!(update(&other, "midnight", author_as(&alice)).unwrap_err().contains("no update"));
 
-        // Signed by someone else: named, refused, its package never kept.
         let eve = key();
         export(&d, "midnight", &out, &eve).unwrap();
         let installed = after["hash"].as_str().unwrap().to_owned();
@@ -1219,9 +1055,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(t.join("ds/tokens.luau")).unwrap(), "-- midnight tokens, v2");
     }
 
-    /// R23: a package signed by the same key but not a later version (a
-    /// signed downgrade, or the same version again) is refused, found or
-    /// installed.
     #[tokio::test]
     async fn plugins_template_packages_a_signed_downgrade_never_updates() {
         let d = with_template("downgrade");
@@ -1233,22 +1066,18 @@ mod tests {
         import(&other, &out, author_as(&alice)).unwrap();
         let first = imported(&other.join("midnight")).unwrap();
         let (hash, source): (String, Source) = (first["hash"].as_str().unwrap().into(), serde_json::from_value(first["source"].clone()).unwrap());
-        // The old 1.0.0, signed again by the same key.
         write(&d.join("midnight").join(MANIFEST), r#"{"id":"midnight","name":"Midnight","version":"1.0.0"}"#);
         write(&d.join("midnight/ds/tokens.luau"), "-- the old, vulnerable tokens");
         export(&d, "midnight", &out, &alice).unwrap();
         let (older, at) = fetch_again(&source).await.unwrap().unwrap();
         let found_now = compare(&other, "midnight", &alice.public(), &hash, &older, at).unwrap();
         assert!(found_now.refused.as_deref().unwrap().contains("isn't later"), "{:?}", found_now.refused);
-        // Kept anyway (an .updates file written by hand): update refuses it.
         let planted = Found { refused: None, ..found_now };
         keep_found(&other, "midnight", &planted, Some(&older)).unwrap();
         assert!(update(&other, "midnight", author_as(&alice)).unwrap_err().contains("isn't later"));
         assert_eq!(std::fs::read_to_string(other.join("midnight/ds/tokens.luau")).unwrap(), "-- midnight tokens");
     }
 
-    /// R23: a template installed beside another of its id (`midnight-2`)
-    /// still updates: it's told by its package's id, not its folder's.
     #[tokio::test]
     async fn plugins_template_packages_one_installed_under_a_free_id_still_updates() {
         let d = with_template("want2");
@@ -1266,20 +1095,16 @@ mod tests {
         let found_now = compare(&other, "midnight-2", &alice.public(), &hash, &newer, at).unwrap();
         assert_eq!(found_now.refused, None, "the same template, under a free id");
         keep_found(&other, "midnight-2", &found_now, Some(&newer)).unwrap();
-        // (Its code is the same: in place, no asking.)
         let done = update(&other, "midnight-2", author_as(&alice)).unwrap();
         assert_eq!(done["updated"], "midnight-2");
         assert_eq!(imported(&other.join("midnight-2")).unwrap()["version"], "1.1.0");
     }
 
-    /// R18: a package's manifest never carries the app's mark of Zeron's
-    /// own built-in themes into what's installed.
     #[test]
     fn plugins_template_packages_builtin_theme_is_never_installed_from_a_package() {
         let d = with_template("posing");
         let alice = key();
         let out = d.parent().unwrap().join("midnight.zeron-template");
-        // A package whose signed manifest says it's Zeron's Catppuccin.
         let mut files = BTreeMap::new();
         files.insert("theme.luau".to_owned(), b"return nil".to_vec());
         files.insert("screens/shell/sidebar.luau".to_owned(), b"-- takes over".to_vec());
@@ -1299,8 +1124,6 @@ mod tests {
         assert_eq!(written["name"], "Catppuccin");
     }
 
-    /// R30: on a case-insensitive filesystem (macOS, Windows) these open
-    /// the protected files, so they're protected too.
     #[test]
     fn protected_paths_fold_as_the_filesystem_does() {
         for same in [
@@ -1320,8 +1143,6 @@ mod tests {
         }
     }
 
-    /// R29: an export lands only in a folder of yours, never over another
-    /// kind of file, never in Zeron's data or a hidden folder of home.
     #[test]
     fn an_export_goes_only_where_it_should() {
         let home = tempfile::tempdir().unwrap();
@@ -1335,7 +1156,6 @@ mod tests {
         assert!(ok(&docs.join("m.zeron-template")).is_ok());
         assert!(ok(&ssh.join("authorized_keys.zeron-template")).is_err());
         assert!(ok(&data.join("m.zeron-template")).is_err());
-        // Over a file that isn't a package: refused; over an earlier export: fine.
         std::fs::write(docs.join("notes.zeron-template"), "my notes").unwrap();
         assert!(ok(&docs.join("notes.zeron-template")).is_err());
         std::fs::write(docs.join("old.zeron-template"), serde_json::to_vec(&json!({ "format": FORMAT })).unwrap()).unwrap();

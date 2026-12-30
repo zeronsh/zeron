@@ -1,32 +1,14 @@
--- A conversation whose prompts carry pictures (ds/transcript → ds/
--- user_message), for tests/sent_pictures.test.luau: the chat on another
--- device (`test_sent_remote`), so each picture is read from there (the
--- read stubbed: `test_sent_reads`, one line each; a path with "missing"
--- in it can't be read), or on this one, each path as it is. The
--- conversation is made again, as a reload makes it, when
--- `test_sent_generation` moves. Here, beside app.luau, as a mounted script
--- loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local T = require("@ds/transcript")
 local Lightbox = require("@ds/lightbox")
 local ReplyImages = require("@app/screens/chat/reply_images")
--- (Files that have gone, as after a sent picture is deleted: any path
--- under /gone/, which isn't there, so `ui.image` says so.)
--- On this device, a picture whose file has since been deleted
--- (`test_sent_gone`).
 local gone = ui.state("test_sent_gone", false)
 
 local remote = ui.state("test_sent_remote", true)
 local reads = ui.state("test_sent_reads", "")
 local generation = ui.state("test_sent_generation", 1)
--- A prompt sent from here to the chat on the other device
--- (`test_sent_pending`): "sending", this computer's copy (`here`), its picture
--- the file it was sent from; "working", the chat's copy of it (the same
--- id), its picture the upload kept there, still waiting for its reply;
--- "landed", the chat's copy once the reply has begun.
 local pending = ui.state("test_sent_pending", "")
 
 local sent = ReplyImages.for_attachments(function(): any
@@ -44,11 +26,9 @@ end, function(_target: any, path: string): any
 	}
 end)
 
--- On another device, its paths there; on this one, files here.
 local function conversation(on_other: boolean): { any }
 	return {
 		{
-			-- (Each its own message: a chat doesn't move between devices.)
 			id = if on_other then "u-other" elseif gone:get() then "u-gone" else "u-here",
 			role = "user",
 			text = "Look at these",

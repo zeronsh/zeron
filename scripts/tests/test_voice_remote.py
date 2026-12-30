@@ -1,4 +1,3 @@
-"""Offline checks for the actual subprocess pipes, bounds and cleanup paths."""
 import asyncio
 import importlib.util
 import json

@@ -1,6 +1,3 @@
-//! Presentation provenance from the containers changed by an import. Never
-//! materialize the transcript on the per-row sync path.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -18,8 +15,6 @@ struct Part {
 #[derive(Default)]
 pub(crate) struct TranscriptHistory {
     parts: HashMap<ContainerID, Part>,
-    // Resolve stable message/part ids at publication, including torn imports
-    // whose ids arrive after their content. No text or tool output is copied.
     owners: HashMap<ContainerID, ContainerID>,
     dirty: bool,
     baseline: Arc<TranscriptBaseline>,
@@ -44,8 +39,6 @@ impl TranscriptHistory {
             if !matches!(path.first(), Some((_, Index::Key(key))) if key.as_str() == "messages") {
                 continue;
             }
-            // Message insertion/deletion or late scalar fields can affect the
-            // ids/continuation mapping, but must not reclassify existing parts.
             self.dirty = true;
             if path.len() >= 4 && matches!(&path[2].1, Index::Key(key) if key.as_str() == "parts") {
                 changed.insert((path[1].0.clone(), path[3].0.clone()));
@@ -62,8 +55,6 @@ impl TranscriptHistory {
             let part = self.parts.entry(id.clone()).or_default();
             self.owners.insert(id, entry);
             if !replay {
-                // Once live bytes have arrived, a later historical tool update
-                // or text append must not consume their entrance animation.
                 part.live = true;
             } else if !part.live {
                 let field = match string(&map, "kind").as_deref() {
@@ -252,7 +243,6 @@ mod tests {
         assert_eq!(parts["text"], "café".len());
         assert!(!parts.contains_key("live"));
         assert!(!baseline.entries.contains_key("continuation"));
-        // Later replay of the same live part must not cancel its animation.
         let mut longer_live = live;
         if let MessagePart::Text { text, .. } = &mut longer_live {
             text.push_str(" todavía");

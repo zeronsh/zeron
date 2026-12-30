@@ -1,6 +1,3 @@
-//! Process-wide admission for chat data traffic. Registry/device control links
-//! deliberately remain outside this small budget. Permits cover the resource's
-//! entire lifetime, including response bodies and socket teardown.
 use crate::SyncError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,9 +21,6 @@ pub struct Budget {
     paused_until: Mutex<Option<Instant>>,
     next_dial: Mutex<Option<Instant>>,
     socket_waiters: AtomicUsize,
-    /// Bumped when a socket request finds every socket taken: holders that
-    /// could yield one (the engine's sync dispatcher) wait on it rather than
-    /// polling [`Budget::stats`].
     socket_contention: tokio::sync::watch::Sender<u64>,
 }
 
@@ -74,15 +68,12 @@ impl Budget {
         self.acquire_signalling(resource, background, None).await
     }
 
-    /// [`Self::acquire`], bumping `waiting` when the resource has no permit
-    /// free and the caller has to wait for one.
     async fn acquire_signalling(
         &self,
         resource: &Arc<Semaphore>,
         background: bool,
         waiting: Option<&tokio::sync::watch::Sender<u64>>,
     ) -> Result<Permit, SyncError> {
-        // Never allow callers to build an unbounded semaphore wait queue.
         let _waiting =
             self.waiters.clone().try_acquire_owned().map_err(|_| {
                 SyncError::TemporarilyUnavailable("sync admission queue full".into())
@@ -119,8 +110,6 @@ impl Budget {
     }
 
     pub async fn socket(&self) -> Result<Permit, SyncError> {
-        // Track socket contention separately from HTTP/dial pacing. Hosts can
-        // yield a transport to another profile even below their own local cap.
         struct Waiting<'a>(&'a AtomicUsize);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -148,7 +137,6 @@ impl Budget {
         self.acquire(&self.http, matches!(priority, Priority::Background))
             .await
     }
-    /// Preserve OS error identity before transport layers stringify it.
     pub fn observe_error(&self, error: &(dyn std::error::Error + 'static)) {
         let mut current = Some(error);
         while let Some(error) = current {
@@ -180,7 +168,6 @@ impl Budget {
         }
     }
 
-    /// Changes when a socket request has to wait for one.
     pub fn watch_socket_contention(&self) -> tokio::sync::watch::Receiver<u64> {
         self.socket_contention.subscribe()
     }

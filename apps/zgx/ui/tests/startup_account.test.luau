@@ -1,8 +1,3 @@
--- A launch before the engine has answered: nobody is called signed out, in
--- the sidebar's foot or on the Account page, nor told they have no sessions,
--- however long it takes; the engine saying so is what shows it. On the shell in ui/shell_fixture.luau, Settings'
--- host calls answered by ui/settings_stub.luau.
-
 local SIDE = "#shell-sidebar"
 local SIGNED_OUT_PAGE = "Sign in to show up as yourself across Zeron."
 

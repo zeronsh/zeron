@@ -1,25 +1,3 @@
--- The git journey's pieces, shared by its pages: one pull request from
--- its commit to its merge (#1142, "Add the design system's primitives",
--- zeron/primitives into main), the people around it, its commits and
--- files, a diff of one file (with a comment on any line of it), its checks
--- (as a block that folds to one line), what happened to it in order (the
--- activity), and the header every page of it opens with. The vocabulary
--- is Zeron's (pull_requests.rs row_status: Draft, Open, Approved, Changes
--- requested, Merge conflicts; Checks · n).
---
--- Every page has two widths: the window's, and a side pane's. Zeron's
--- right pane is 520 by default and 360 at its narrowest (settings.rs
--- RIGHT_PANE_MIN); its pull request page tightens its gutters to 16 below
--- 480 (pull_request_detail.rs NARROW_PAGE, NARROW_PAD_X). The narrow
--- layout here is drawn for the narrowest pane, so it holds at any width
--- the pane can take: its header stacks, its tabs' badges drop under them,
--- its diff keeps one column of line numbers, its buttons stack.
---
--- The pieces themselves are the design system's (ds/git), which the GitHub
--- plugin draws from too: this file is the journey's own facts (the pull
--- request, its people, its commits and files, the diff of badge.luau) and
--- the window the pages stand in, with the pieces taken over as they were.
-
 local ds = require("@ds")
 local Git = require("@ds/git")
 local Comment = require("@ds/comment")
@@ -38,23 +16,17 @@ export type Tabs = Git.TabsProps
 M.RADIUS = Git.RADIUS
 M.EDGE = Git.EDGE
 
--- The window the pages sit in: a pane's worth, wide enough for a list
--- beside a diff; and the side pane at its narrowest.
 M.W, M.H = 960, 640
 M.NARROW = 360
 
--- Which width the pages are shown at (the demo's switch), and whether the
--- change has a thousand files or four (the second switch).
 M.width = ui.state("ex_git_width", "full")
 function M.narrow(): boolean
 	return M.width:get() == "narrow"
 end
 M.many = ui.state("ex_git_many", false)
 
--- Whether the checks block stands open: remembered, as the app would.
 M.checks_open = ui.persist("ex_git_checks_open", false)
 
--- The people: you, and the others on the pull request.
 local ME: people.Who = { id = "mara", name = "Mara Okafor" }
 local THEO: people.Who = { id = "theo", name = "Theo Lindqvist" }
 local PRIYA: people.Who = { id = "priya", name = "Priya Raman" }
@@ -73,21 +45,18 @@ M.PR = {
 	body = "Fields, choices, notices, overlays and the settings pieces, each a recipe over the tokens. Screens import only `@ds`.\n\n- `TextField`, `TextArea`, `TokenField`, `Select`, `Slider`\n- `Callout`, `Banner`, `toast`\n- `Dialog`, `Sheet`\n- `Settings.Page`, `Section`, `Group`, `Row`\n\nThe lint warns on any value that isn't a token.",
 }
 
--- The branch's commits, oldest first.
 M.COMMITS = {
 	{ sha = "a41c0d2", subject = "Add the badge primitives" },
 	{ sha = "7e9f31b", subject = "Token field, select and slider" },
 	{ sha = "3f2c9a1", subject = "Settings pieces, and the token lint" },
 }
 
--- The commit's files: Zeron's statuses, with the lines each adds and takes.
 M.FILES = {
 	{ path = "ui/ds/badge.luau", status = "added", add = 312, del = 0 },
 	{ path = "ui/ds/tokens.luau", status = "modified", add = 64, del = 2 },
 	{ path = "ui/ds/sidebar.luau", status = "modified", add = 4, del = 18 },
 	{ path = "ui/ds/old_tag.luau", status = "deleted", add = 0, del = 41 },
 }
--- The same tree, two files in conflict after main moved under them.
 M.CONFLICTED = {
 	{ path = "ui/ds/badge.luau", status = "added", add = 312, del = 0 },
 	{ path = "ui/ds/tokens.luau", status = "conflict", add = 64, del = 2 },
@@ -95,11 +64,6 @@ M.CONFLICTED = {
 	{ path = "ui/ds/old_tag.luau", status = "deleted", add = 0, del = 41 },
 }
 
--- A window with the strip, the state switch and the width switch, and the
--- page: `body` builds it for a width (true: the side pane's), and is built
--- again when the width switches. `fixed` says when the page keeps to the
--- window's height and scrolls in parts instead (the Code tab); the page is
--- built again as that changes too.
 export type Window = {
 	states: any,
 	state: any,
@@ -149,7 +113,6 @@ function M.window(props: Window): Node
 	}
 end
 
--- The pieces, as the design system has them.
 M.glyph = Git.glyph
 M.tabs = Git.tabs
 M.file_row = Git.file_row
@@ -167,8 +130,6 @@ M.checks_summary = Git.checks_summary
 M.checks_block = Git.checks_block
 M.log = Git.log
 
--- The pull request's header, as every page of it opens (ds/git.header),
--- for #1142 in `state`.
 function M.header(state: string, narrow: boolean?): Node
 	local pr = M.PR
 	return Git.header({
@@ -184,8 +145,6 @@ function M.header(state: string, narrow: boolean?): Node
 	}, narrow)
 end
 
--- The diff of badge.luau the pages show: two hunks, as the change really
--- reads.
 local HUNK: { Line } = {
 	{ kind = "hunk", text = "@@ -40,7 +40,9 @@ function M.Badge(props: Props): Node" },
 	{ kind = " ", old = 40, new = 40, text = '	local size = SIZE[props.size or "sm"]' },
@@ -204,15 +163,10 @@ local HUNK: { Line } = {
 
 M.HUNK = HUNK
 
--- A diff of one file of the change: a few lines of badge.luau, as the
--- change really reads (ds/git.diff).
 function M.diff(path: string, status: string, add: number, del: number, opts: Diff?): Node
 	return Git.diff({ path = path, status = status, add = add, del = del }, HUNK, opts)
 end
 
--- A review thread on a line of the change, as Zeron shows one inline: the
--- design system's band under the line, its words on the code's text edge
--- (`inset`), joined to a block above it if there is one.
 function M.thread(opts: { inset: number?, joined: boolean?, draft: State<string>, resolved: State<boolean>, changes: boolean? }): Node
 	local comments: { Comment.Comment } = {
 		{
@@ -239,9 +193,6 @@ function M.thread(opts: { inset: number?, joined: boolean?, draft: State<string>
 	}
 end
 
--- What happened to the pull request, in order: its commits (a run of them
--- as one event, so comments stand out), each comment, the checks' outcome,
--- each verdict, and the merge. Each with who and when.
 export type Event = Git.Event
 
 export type Verdict = { who: people.Who, verdict: string, at: number }

@@ -1,20 +1,3 @@
-//! The engine's keyed lists (`WatchChats`, `WatchSessions`, `WatchDevices`),
-//! each watched once a connection for every module that reads it, and as
-//! changes: the whole list once, then only the rows that moved
-//! (`{"changes": true}`, the engine's `keyed_changes_stream`). An engine
-//! from before that sends the whole list every time, which reads the same.
-//!
-//! The chat list is ~0.4 MB with a few hundred chats. Each module watched it
-//! on its own, so one chat's seen mark or a session's heartbeat sent it, and
-//! parsed it, twice in every window; and each module then went over all of
-//! it. A listener here hears the list as it now is ([`Frame::list`]) and
-//! which rows changed ([`Frame::changes`]), and keeps its own copy with
-//! [`Frame::apply_to_list`] or [`Frame::apply_to_map`].
-//!
-//! A kept list's rows are found by an [`Index`] kept with it, so one row's
-//! change costs that row, not a look over all of them (the chat list
-//! changes every few seconds while chats work anywhere).
-
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -25,18 +8,12 @@ use serde_json::{Value as Json, json};
 
 use super::rpc::{Rpc, Watch};
 
-/// What changed in a list since the frame before.
 pub struct Changes {
-    /// Rows added or not as they were, in the list's order.
     pub changed: Vec<Json>,
-    /// The keys of rows gone.
     pub removed: Vec<String>,
-    /// Whether the rows' order isn't the one applying the rest gives (kept
-    /// rows where they were, new ones after).
     pub reordered: bool,
 }
 
-/// A list as it now is, and what changed (`None`: the whole list, new).
 pub struct Frame<'a> {
     pub list: &'a Json,
     pub changes: Option<&'a Changes>,
@@ -44,8 +21,6 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
-    /// `list` (a copy of the list kept by its listener, `index` its rows'
-    /// places) made this one.
     pub fn apply_to_list(&self, list: &mut Json, index: &mut Index) {
         match (self.changes, list.as_array_mut()) {
             (Some(changes), Some(rows)) if !changes.reordered => apply_rows(rows, changes, self.key, index),
@@ -56,7 +31,6 @@ impl Frame<'_> {
         }
     }
 
-    /// `map` (rows by their key) made this one's rows.
     pub fn apply_to_map(&self, map: &mut HashMap<String, Json>) {
         let Some(changes) = self.changes else {
             *map = by_key(self.list, self.key);
@@ -72,7 +46,6 @@ impl Frame<'_> {
         }
     }
 
-    /// The keys of the rows that changed or went (`None`: any of them).
     pub fn touched(&self) -> Option<Vec<&str>> {
         let changes = self.changes?;
         Some(
@@ -88,13 +61,11 @@ impl Frame<'_> {
 
 #[cfg(test)]
 impl<'a> Frame<'a> {
-    /// A frame as the engine's watch would give it.
     pub fn for_tests(list: &'a Json, changes: Option<&'a Changes>, key: &'static str) -> Self {
         Frame { list, changes, key }
     }
 }
 
-/// A list's rows by their key.
 pub fn by_key(list: &Json, key: &str) -> HashMap<String, Json> {
     list.as_array()
         .into_iter()
@@ -103,20 +74,13 @@ pub fn by_key(list: &Json, key: &str) -> HashMap<String, Json> {
         .collect()
 }
 
-/// Where a kept list's rows are, by key (the last row of a key, as a map
-/// made from the list would say). Each place it gives is checked against
-/// the row there, and a key it doesn't know against the rows, so a list
-/// changed behind its back (replaced, or written to) is found out and it is
-/// made again: it can be wrong only for as long as it isn't asked.
 #[derive(Default)]
 pub struct Index {
     at: HashMap<String, usize>,
-    /// Whether `at` was made from the list (else it is made when next asked).
     made: bool,
 }
 
 impl Index {
-    /// The list was replaced: made again when next asked.
     pub fn forget(&mut self) {
         self.made = false;
         self.at.clear();
@@ -135,27 +99,23 @@ impl Index {
         work::add(rows.len());
     }
 
-    /// Made from `rows`, if it isn't.
     pub fn ensure(&mut self, rows: &[Json], key: &str) {
         if !self.made {
             self.make(rows, key);
         }
     }
 
-    /// Where the row keyed `k` is in `rows`, if it's there.
     pub fn find(&mut self, rows: &[Json], key: &str, k: &str) -> Option<usize> {
         if !self.made {
             self.make(rows, key);
         }
         match self.at.get(k) {
             Some(&i) if rows.get(i).is_some_and(|row| row[key].as_str() == Some(k)) => {
-                // (The last of its key, as `make` would have it.)
                 if self.at.len() == rows.len() {
                     return Some(i);
                 }
             }
             Some(_) => {}
-            // Not known: a new row (it looks, once, to be sure it is).
             None => {
                 #[cfg(test)]
                 work::add(rows.len());
@@ -164,18 +124,14 @@ impl Index {
                 }
             }
         }
-        // Not as it was told: made again from the rows.
         self.make(rows, key);
         self.at.get(k).copied()
     }
 
-    /// Whether it knows every row of `rows` by a key of its own (no key
-    /// twice, none missing).
     pub fn covers(&self, rows: &[Json]) -> bool {
         self.made && self.at.len() == rows.len()
     }
 
-    /// `row` (keyed `k`) put last in `rows`.
     fn pushed(&mut self, rows: &[Json], k: &str) {
         if self.made {
             self.at.insert(k.to_owned(), rows.len() - 1);
@@ -202,8 +158,6 @@ fn apply_rows(rows: &mut Vec<Json>, changes: &Changes, key: &str, index: &mut In
     }
 }
 
-/// Work done over a list's rows, counted for tests (a change should cost
-/// what changed, not the list).
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
@@ -218,15 +172,12 @@ pub(crate) mod work {
     }
 }
 
-/// The key a list method's rows go by.
 fn key_of(method: &str) -> &'static str {
     if method == "WatchSessions" { "chatId" } else { "id" }
 }
 
 type Listener = Box<dyn Fn(&Frame)>;
 
-/// One list on one connection: its watch, the list as last heard, and who
-/// listens.
 struct List {
     rpc: Rpc,
     method: &'static str,
@@ -242,8 +193,6 @@ thread_local! {
     static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
-/// A listener's place: dropped, it hears no more (and the list's watch
-/// ends with its last listener).
 pub struct Listening {
     list: Weak<RefCell<List>>,
     id: u64,
@@ -259,14 +208,11 @@ impl Drop for Listening {
         };
         if empty {
             LISTS.with(|lists| lists.borrow_mut().retain(|l| !Rc::ptr_eq(l, &list)));
-            // (Its watch ends as the list goes.)
             list.borrow_mut()._watch.take();
         }
     }
 }
 
-/// Hear `method`'s list on `rpc`: at once, if it's been heard already (the
-/// whole list), then every change. One watch for every listener.
 pub fn listen(rpc: &Rpc, method: &'static str, on_frame: impl Fn(&Frame) + 'static) -> Listening {
     let id = NEXT.with(|n| {
         let id = n.get();
@@ -274,7 +220,6 @@ pub fn listen(rpc: &Rpc, method: &'static str, on_frame: impl Fn(&Frame) + 'stat
         id
     });
     let listener: Rc<Listener> = Rc::new(Box::new(on_frame));
-    // (Lists on connections that ended go as they're passed.)
     LISTS.with(|lists| lists.borrow_mut().retain(|l| !l.borrow().rpc.is_closed()));
     let found = LISTS.with(|lists| lists.borrow().iter().find(|l| l.borrow().method == method && l.borrow().rpc.same(rpc)).cloned());
     let list = match found {
@@ -311,7 +256,6 @@ pub fn listen(rpc: &Rpc, method: &'static str, on_frame: impl Fn(&Frame) + 'stat
     Listening { list: Rc::downgrade(&list), id }
 }
 
-/// A frame from the engine: the list made from it, told to every listener.
 fn heard(list: &Rc<RefCell<List>>, item: Json) {
     let key = list.borrow().key;
     let changes = match item {
@@ -336,7 +280,6 @@ fn heard(list: &Rc<RefCell<List>>, item: Json) {
             };
             let mut l = list.borrow_mut();
             let l = &mut *l;
-            // (Not shared now: listeners only borrow it while they hear.)
             let Some(Json::Array(rows)) = l.list.as_mut().map(Rc::make_mut) else { return };
             apply_rows(rows, &changes, key, &mut l.index);
             if let Some(order) = frame.get("order").and_then(Json::as_array) {
@@ -353,7 +296,6 @@ fn heard(list: &Rc<RefCell<List>>, item: Json) {
         }
         _ => return,
     };
-    // (Listeners may listen or stop as they hear: told from what's here now.)
     let (now, listeners) = {
         let l = list.borrow();
         (l.list.clone(), l.listeners.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>())
@@ -370,15 +312,11 @@ mod tests {
     use super::*;
 
     fn frame_of(list: &Json, changes: Option<&Changes>) -> Frame<'static> {
-        // (Leaked for the test's lifetime: a frame borrows what it's told.)
         let list: &'static Json = Box::leak(Box::new(list.clone()));
         let changes = changes.map(|c| &*Box::leak(Box::new(Changes { changed: c.changed.clone(), removed: c.removed.clone(), reordered: c.reordered })));
         Frame { list, changes, key: "id" }
     }
 
-    /// A listener's copy, kept with the changes alone, is the list the
-    /// engine's whole-list stream would have sent; a row not touched is the
-    /// very row it was.
     #[test]
     fn a_copy_kept_from_changes_is_the_whole_list() {
         let before = json!([{ "id": "a", "n": 1 }, { "id": "b", "n": 1 }, { "id": "c", "n": 1 }]);
@@ -392,7 +330,6 @@ mod tests {
         frame.apply_to_map(&mut map);
         assert_eq!(map, by_key(&after, "id"));
         assert_eq!(frame.touched(), Some(vec!["c", "d", "b"]));
-        // Reordered, or the whole list: the list as it is.
         let reordered = Changes { changed: vec![], removed: vec![], reordered: true };
         let swapped = json!([{ "id": "c", "n": 2 }, { "id": "a", "n": 1 }, { "id": "d", "n": 0 }]);
         frame_of(&swapped, Some(&reordered)).apply_to_list(&mut list, &mut Index::default());
@@ -403,16 +340,11 @@ mod tests {
         assert_eq!(list, before);
     }
 
-    /// A row's change finds its row through the list's index, the work the
-    /// same for a list of 100 rows or 10,000; and a list changed behind the
-    /// index's back (replaced, a row removed) still gets the change where a
-    /// map made from it would put it.
     #[test]
     fn a_change_costs_its_row_not_the_list() {
         let cost = |n: usize| {
             let mut list = Json::Array((0..n).map(|i| json!({ "id": format!("r{i}"), "n": 0 })).collect());
             let mut index = Index::default();
-            // (The first change makes the index.)
             let first = Changes { changed: vec![json!({ "id": "r1", "n": 1 })], removed: vec![], reordered: false };
             frame_of(&Json::Null, Some(&first)).apply_to_list(&mut list, &mut index);
             let before = work::done();
@@ -427,8 +359,6 @@ mod tests {
         assert_eq!(cost(100), cost(10_000));
         assert_eq!(cost(100), 0);
 
-        // Behind its back: the index notices, and the list ends as the
-        // engine's would.
         let mut list = json!([{ "id": "a", "n": 0 }, { "id": "b", "n": 0 }, { "id": "c", "n": 0 }]);
         let mut index = Index::default();
         let change = |list: &mut Json, index: &mut Index, row: Json| {
@@ -443,8 +373,6 @@ mod tests {
         change(&mut list, &mut index, json!({ "id": "a", "n": 1 }));
         change(&mut list, &mut index, json!({ "id": "d", "n": 0 }));
         assert_eq!(list, json!([{ "id": "c", "n": 3 }, { "id": "a", "n": 1 }, { "id": "d", "n": 0 }]));
-        // A key twice (a whole list from an old engine): the last one, as
-        // a map made from the list says.
         let mut list = json!([{ "id": "a", "n": 0 }, { "id": "a", "n": 1 }]);
         change(&mut list, &mut Index::default(), json!({ "id": "a", "n": 2 }));
         assert_eq!(list, json!([{ "id": "a", "n": 0 }, { "id": "a", "n": 2 }]));

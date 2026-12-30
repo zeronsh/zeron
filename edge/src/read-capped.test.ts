@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readCapped } from "./read-capped";
 
-/** A body `size` bytes long, a chunk at a time, saying how much was pulled. */
 const counted = (size: number, chunk = 64 * 1024) => {
   const seen = { pulled: 0 };
   const body = new ReadableStream<Uint8Array>({
@@ -20,7 +19,6 @@ const post = (body: ReadableStream<Uint8Array> | Uint8Array, length?: number): R
     method: "POST",
     body,
     headers: length === undefined ? {} : { "content-length": String(length) },
-    // (A stream body: Node's fetch asks for this.)
     duplex: "half"
   } as RequestInit);
 
@@ -35,7 +33,6 @@ describe("readCapped", () => {
     const cap = 1024 * 1024;
     const { body, seen } = counted(40 * 1024 * 1024);
     expect(await readCapped(post(body), cap)).toBeUndefined();
-    // (The chunk that passed it, and at most what the stream had ready.)
     expect(seen.pulled).toBeLessThan(cap + 4 * 64 * 1024);
   });
 

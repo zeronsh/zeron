@@ -1,12 +1,3 @@
-//! Incremental transcript mirror over a session doc.
-//!
-//! The legacy app's #1 cost was re-decoding the WHOLE doc (and rebuilding
-//! every row) per streamed token. Here a `subscribe_root` observer records
-//! which `messages` entry maps a commit/import touched ([`Dirty`]), and
-//! [`Tracker::refresh`] re-decodes only those maps (plus newly inserted ones
-//! when the list itself changed). Per streamed token the work is one entry's
-//! decode + one joined-entry rebuild; every other entry keeps its `Arc`.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -18,12 +9,9 @@ use zeron_doc::{MessagePart, SessionMessageEntry};
 
 use super::snapshot::{AppendHint, Entry};
 
-/// What a batch of doc events touched.
 #[derive(Debug, Default)]
 pub(crate) struct Dirty {
-    /// The `messages` list itself changed (entries inserted/removed).
     pub list: bool,
-    /// Entry maps (by container id) whose content changed.
     pub entries: HashSet<ContainerID>,
     pub queue: bool,
     pub commands: bool,
@@ -31,7 +19,6 @@ pub(crate) struct Dirty {
 }
 
 impl Dirty {
-    /// Everything (first projection / resync).
     pub fn all() -> Self {
         Self {
             list: true,
@@ -66,14 +53,10 @@ impl Dirty {
 
 struct Slot {
     cid: ContainerID,
-    /// Bumped on every re-decode of this raw entry.
     raw_rev: u64,
     entry: Option<Arc<SessionMessageEntry>>,
 }
 
-/// Joined-transcript change produced by one refresh. Snapshots diff by `Arc`
-/// identity ([`super::SessionSnapshot::changes_since`]); `changed` is the
-/// tracker's own account, asserted by the O(changed) tests.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptChange {
     pub reset: bool,
@@ -84,13 +67,11 @@ pub(crate) struct TranscriptChange {
 pub(crate) struct Tracker {
     slots: Vec<Slot>,
     slot_index: HashMap<ContainerID, usize>,
-    /// Raw entry id → occurrences (adoption checks for pending echoes).
     raw_ids: HashMap<String, u32>,
     joined: Vec<Arc<Entry>>,
     by_root: HashMap<ContainerID, (Vec<u64>, Arc<Entry>)>,
     next_rev: u64,
     initialized: bool,
-    /// Raw entry decodes performed (perf tests assert O(changed)).
     pub decodes: u64,
 }
 
@@ -123,7 +104,6 @@ impl Tracker {
         &self.joined
     }
 
-    /// A host-written entry with this id exists (echo adoption).
     pub fn contains_id(&self, id: &str) -> bool {
         self.raw_ids.contains_key(id)
     }
@@ -156,7 +136,6 @@ impl Tracker {
         }
     }
 
-    /// Apply the dirty set. `None` when the joined transcript did not change.
     pub fn refresh(&mut self, doc: &LoroDoc, dirty: &Dirty) -> Option<TranscriptChange> {
         let first = !self.initialized;
         if !first && !dirty.list && dirty.entries.is_empty() {
@@ -224,8 +203,6 @@ impl Tracker {
         Some(self.rejoin(first))
     }
 
-    /// Regroup continuations onto their roots; reuse every joined entry whose
-    /// constituent raw revisions are unchanged.
     fn rejoin(&mut self, reset: bool) -> TranscriptChange {
         let mut groups: Vec<Vec<usize>> = Vec::new();
         let mut root_group: HashMap<&str, usize> = HashMap::new();
@@ -259,8 +236,6 @@ impl Tracker {
                     let Some(root_entry) = root.entry.as_ref() else {
                         continue;
                     };
-                    // A lone entry shares the slot's decode (no copy); a root
-                    // with continuations is joined into a fresh message.
                     let message = if members.len() == 1 {
                         root_entry.clone()
                     } else {
@@ -298,7 +273,6 @@ impl Tracker {
     }
 }
 
-/// Text-only growth of exactly one part relative to `prev`.
 fn append_hint(prev: &Entry, next: &SessionMessageEntry) -> Option<AppendHint> {
     let old = &prev.message;
     if old.id != next.id
@@ -425,8 +399,6 @@ mod tests {
             let change = rig.refresh().unwrap();
             assert_eq!(change.changed, vec!["a1".to_owned()]);
         }
-        // One decode for the new entry + one per streamed token — never the
-        // 50 settled entries again.
         assert_eq!(rig.tracker.decodes - decodes, 1 + 6);
         for (old, new) in before.iter().zip(rig.tracker.entries()) {
             assert!(Arc::ptr_eq(old, new));

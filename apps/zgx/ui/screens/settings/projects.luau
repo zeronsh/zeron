@@ -1,20 +1,4 @@
--- Settings → Projects: the folders your sessions work in, under the device
--- each is on (this one first, then your other computers, then Cloud's),
--- each with its tile, its sessions and its folder, found by name or path.
--- Each row's ⋯ renames it in place (every device then shows the name),
--- changes its icon and color in the window's one Edit project (its tile
--- does too, at a click), shows this device's folder in Finder, and removes
--- it: Zeron forgets the
--- project and deletes its sessions, as the sidebar's Remove and the
--- shipping app's `delete_space` do (`deleteSpace`); the folder and its
--- files stay where they are, which the confirmation says plainly. Sessions
--- running in it are stopped first, wherever they run, so none carries on
--- unseen with no row of its own.
---
--- The groups and their rows are keyed (`ui.each`, `Settings.Each`), so a
--- project arriving, renamed or removed changes its row alone. Before the
--- engine answers, skeleton rows hold their place; with no engine, a callout
--- says so; none at all, the way to add one.
+-- Settings → Projects: the folders your sessions work in, under the device each is on (this one first, then your other computers, then Cloud's), each with its til
 
 local ds = require("@ds")
 local Menu = require("@ds/menu")
@@ -40,22 +24,14 @@ search.index(M.ID, ui.t("settings.projects.title"), ui.t("settings.projects.term
 })
 
 local query = ui.state("settings_projects_query", "")
--- Renaming: which project (its id; "" none) and the name being typed.
 local renaming = ui.state("settings_project_renaming", "")
 local new_name = ui.state("settings_project_name", "")
--- Names saved and not yet back from the engine, by project.
 local pending = ui.state("settings_project_pending_names", {} :: { [string]: string })
--- Removing: which one is asked about, and whether that's on its way.
 local removing = ui.state("settings_project_removing", "")
--- (What it said as it was asked about: the dialog keeps it while it leaves,
--- the project gone by then.)
 local removing_name = ui.state("settings_project_removing_name", "")
 local said_last = ""
 local removing_open = ui.state("settings_project_removing_open", false)
 local removing_busy = ui.state("settings_project_removing_busy", false)
-
--- A session's live states that hold a run open on its device.
-local RUNNING: { [string]: boolean } = { working = true, waiting = true, input = true }
 
 local function trimmed(s: string): string
 	return string.match(s, "^%s*(.-)%s*$") or ""
@@ -78,7 +54,6 @@ local function set_pending(id: string, name: string?)
 	pending:set_key(id, name)
 end
 
--- What the engine sends back settles a pending name.
 ui.effect(function()
 	for id, name in pending:get() do
 		local p = project(id)
@@ -88,50 +63,12 @@ ui.effect(function()
 	end
 end)
 
--- Its sessions, archived ones too (a removal deletes them all), and those
--- running now.
-local function sessions_in(id: string): ({ sessions.Chat }, { sessions.Chat })
-	local all: { sessions.Chat } = {}
-	local running: { sessions.Chat } = {}
-	local now = sessions.now:get()
-	for _, list in { now.chats, now.archived or {} } do
-		for _, c in list do
-			if c.project == id then
-				table.insert(all, c)
-				if c.status and RUNNING[c.status] then
-					table.insert(running, c)
-				end
-			end
-		end
-	end
-	return all, running
-end
-
--- How many sessions each project has, archived ones too: counted once a
--- change, for every row (the chats change every few seconds while they run).
-local counts = ui.computed(function(): { [string]: number }
-	local out: { [string]: number } = {}
-	local now = sessions.now:get()
-	for _, list in { now.chats, now.archived or {} } do
-		for _, c in list do
-			if c.project then
-				out[c.project] = (out[c.project] or 0) + 1
-			end
-		end
-	end
-	return out
-end)
-
 local function is_cloud(device: string): boolean
 	return string.sub(device, 1, 6) == "cloud-" or device == "cloud"
 end
 
--- A row: a project, or (Cloud's) one repository's projects on Cloud's
--- machines as one: `key` names that row, `members` are its projects, and
--- the rest is the one it reads as (screens/shell/cloud_projects).
 type Row = sessions.Project & { key: string?, members: { sessions.Project }? }
 
--- Which devices are Cloud's (as the engine lists them, or by their id).
 local function cloud_devices(): { [string]: boolean }
 	local out: { [string]: boolean } = {}
 	local all = sessions.devices:get()
@@ -152,7 +89,6 @@ local function cloud_devices(): { [string]: boolean }
 	return out
 end
 
--- Cloud's rows, by key, whatever the search.
 local cloud_rows = ui.computed(function(): { [string]: Row }
 	local on_cloud = cloud_devices()
 	local members: { [string]: { sessions.Project } } = {}
@@ -173,8 +109,6 @@ local cloud_rows = ui.computed(function(): { [string]: Row }
 	return out
 end)
 
--- A row by its key (a project's id, or a Cloud row's key): the one it reads
--- as, and the projects it stands for.
 local function row_of(key: string): (sessions.Project?, { sessions.Project })
 	local row = cloud_rows:get()[key]
 	if row then
@@ -184,7 +118,6 @@ local function row_of(key: string): (sessions.Project?, { sessions.Project })
 	return p, if p then { p } else {}
 end
 
--- The device a project is on, as its group heads it.
 type Group = { id: string, name: string, here: boolean, cloud: boolean, gone: boolean, projects: { Row } }
 
 local function by_name(a: Row, b: Row): boolean
@@ -195,10 +128,6 @@ local function by_name(a: Row, b: Row): boolean
 	return a.id < b.id
 end
 
--- The groups shown: this device's, your other computers' (as Devices lists
--- them), Cloud's (one group, a repository once), then any on a device since
--- removed; each with the projects the search finds, by name (Cloud's, by
--- repository too).
 local groups = ui.computed(function(): { Group }
 	local q = string.lower(trimmed(query:get()))
 	local on_cloud = cloud_devices()
@@ -252,31 +181,27 @@ local groups = ui.computed(function(): { Group }
 	return out
 end)
 
--- Why a change didn't go, in words.
 local function why(err: any): string
 	local word = if type(err) == "string" then err elseif type(err) == "table" or type(err) == "userdata" then err.message else nil
 	if word == "offline" then
 		return ui.t("settings.engine.offline"):get()
 	elseif type(word) == "string" and word ~= "" and word ~= "failed" and #word <= 160 then
-		-- (The engine's own words, a preview's refusal among them.)
 		return word
 	end
 	return ui.t("settings.devices.try_later"):get()
 end
 
--- A row's sessions: those of every project it stands for.
-local function sessions_of(members: { sessions.Project }): ({ sessions.Chat }, { sessions.Chat })
-	local all: { sessions.Chat } = {}
-	local running: { sessions.Chat } = {}
+local function sessions_of(members: { sessions.Project }): (number, { string })
+	local count = 0
+	local running: { string } = {}
 	for _, m in members do
-		local a, r = sessions_in(m.id)
-		table.move(a, 1, #a, #all + 1, all)
-		table.move(r, 1, #r, #running + 1, running)
+		local found = sessions.in_project(m.id)
+		count += found.count
+		table.move(found.running, 1, #found.running, #running + 1, running)
 	end
-	return all, running
+	return count, running
 end
 
--- (A Cloud row's name: given to each of its projects.)
 local function save_rename(key: string)
 	local name = trimmed(new_name:peek())
 	renaming:set("")
@@ -316,8 +241,6 @@ local function remove()
 			toast.show { title = ui.t("settings.projects.couldnt_remove"):get(), body = why(err), tone = "danger" }
 		end
 	end
-	-- (A Cloud row's: each of its projects; done when they all are, the
-	-- first refusal said.)
 	local function go()
 		local left, failed = #members, nil :: any
 		if left == 0 then
@@ -341,17 +264,14 @@ local function remove()
 			end)
 		end
 	end
-	-- Its running sessions stopped first, on whichever device runs them:
-	-- the removal deletes their rows, and a run with none would carry on
-	-- where nothing shows it. (One that can't be reached isn't running.)
 	local _, running = sessions_of(members)
 	local left = #running
 	if left == 0 then
 		go()
 		return
 	end
-	for _, c in running do
-		sessions.stop(c.id):after(function()
+	for _, id in running do
+		sessions.stop(id):after(function()
 			left -= 1
 			if left == 0 then
 				go()
@@ -365,21 +285,19 @@ local function remove()
 	end
 end
 
--- The confirmation's words: what goes, what's stopped, and what stays.
 local function removal_words(): string
 	local p, members = row_of(removing:get())
 	if not p then
 		return said_last
 	end
-	local all, running = sessions_of(members)
+	local count, running = sessions_of(members)
 	local parts = {
-		if #all == 0 then ui.t("settings.projects.remove_none"):get() else ui.t("settings.projects.remove_sessions", { n = #all }):get(),
+		if count == 0 then ui.t("settings.projects.remove_none"):get() else ui.t("settings.projects.remove_sessions", { n = count }):get(),
 	}
 	if #running > 0 then
-		-- (Its only session, or some of several.)
 		table.insert(
 			parts,
-			if #all == 1 then ui.t("settings.projects.remove_running_only"):get() else ui.t("settings.projects.remove_running", { n = #running }):get()
+			if count == 1 then ui.t("settings.projects.remove_running_only"):get() else ui.t("settings.projects.remove_running", { n = #running }):get()
 		)
 	end
 	local where: string? = nil
@@ -397,8 +315,20 @@ local function removal_words(): string
 	return said_last
 end
 
+local function ask_remove(id: string, name: string)
+	removing:set(id)
+	removing_name:set(name)
+	removing_open:set(true)
+end
+
+function M.ask_remove(id: string)
+	local p = project(id)
+	if p then
+		ask_remove(id, name_of(p))
+	end
+end
+
 local function project_row(_p: Row, _i: number, p: State<Row>): Node
-	-- (A Cloud row's key; else its project's id.)
 	local id = p:peek().key or p:peek().id
 	local merged = p:peek().members ~= nil
 	local menu_open = ui.use_state(false)
@@ -420,9 +350,6 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 			menu_open:set(not menu_open:peek())
 		end,
 	}
-	-- Its name and icon in the window's one editor (Edit project: the
-	-- sidebar's, screens/shell/project_editor), on every device. (A Cloud
-	-- row's: what's saved goes to each of its projects.)
 	local function edit()
 		local now = p:peek()
 		local others: { string }? = nil
@@ -458,8 +385,6 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 			end,
 		}
 	end
-	-- The tile edits its icon at a click (or Space), as the editor's preview
-	-- is the tile itself.
 	local function tile(): Node
 		return ui.div {
 			shrink = 0,
@@ -499,14 +424,13 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 					edit()
 				end,
 			},
-			-- (A folder on this device: shown where it is.)
 			ui.show(
 				function(): boolean
 					return p:get().device == sessions.here:get()
 				end,
 				Menu.Row {
 					icon = "folder",
-					label = locale.s("settings.projects.show"),
+					label = locale.s("settings.projects.show", { platform = locale.platform() }),
 					on_click = function()
 						menu_open:set(false)
 						local now = p:peek()
@@ -525,9 +449,7 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 				danger = true,
 				on_click = function()
 					menu_open:set(false)
-					removing:set(id)
-					removing_name:set(name_of(p:peek()))
-					removing_open:set(true)
+					ask_remove(id, name_of(p:peek()))
 				end,
 			},
 		},
@@ -537,14 +459,9 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 			label = function(): string
 				return name_of(p:get())
 			end,
-			-- How many sessions, then its folder (fading where it's long).
 			description = function(): string
 				local now = p:get()
-				local n = 0
-				local all = counts:get()
-				for _, m in now.members or { now } do
-					n += all[m.id] or 0
-				end
+				local n = sessions_of(now.members or { now })
 				local count = if n == 0 then ui.t("settings.projects.no_sessions"):get() else ui.t("settings.projects.sessions", { n = n }):get()
 				local where = if now.members or is_cloud(now.device) then (now.github or now.path) else now.path
 				return if where and where ~= "" then `{count} · {where}` else count
@@ -573,7 +490,6 @@ local function project_row(_p: Row, _i: number, p: State<Row>): Node
 	}
 end
 
--- A device's projects, under its name.
 local function group(_g: Group, _i: number, g: State<Group>): Node
 	local list = ui.computed(function(): { Row }
 		return g:get().projects
@@ -581,8 +497,6 @@ local function group(_g: Group, _i: number, g: State<Group>): Node
 	local function name(): string
 		return g:get().name
 	end
-	-- A Settings.Section, its "This device" right after the name as Devices'
-	-- row has it (a section's own `trail` stands at the far edge).
 	return ui.column {
 		w_full = true,
 		gap = "$space.2",
@@ -622,7 +536,6 @@ end
 
 local function list_body(kind: string): Node
 	if kind == "loading" then
-		-- (Said, not only drawn: the bars are hidden from assistive technology.)
 		return ui.column {
 			w_full = true,
 			label = ui.t("common.loading"),
@@ -671,7 +584,6 @@ function M.view(): Node
 		ds.Settings.Page {
 			title = ui.t("settings.projects.title"),
 			description = ui.t("settings.projects.description"),
-			-- The search beside the one action, over the list it filters.
 			trail = ui.row {
 				gap = "$space.2",
 				items = "center",

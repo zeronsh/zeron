@@ -1,13 +1,3 @@
-/**
- * Codex (ChatGPT OAuth) — material is the `auth.json` that `codex login`
- * writes into a throwaway CODEX_HOME on the laptop. From upload on, the vault
- * is the ONLY refresher of that token set: OpenAI rotates refresh tokens and
- * rejects reuse, so a second refresher would sign the user out.
- *
- * Refresh policy: when the access token's JWT `exp` is under an hour away, or
- * — for a token without `exp` — when the last refresh is over 7 days old (the
- * CLI's own staleness rule).
- */
 import type { VaultMaterial } from "../api";
 import { decodeJwtPayload, jwtExpMs } from "../jwt";
 import {
@@ -33,11 +23,9 @@ export interface CodexSecret {
   readonly accessToken: string;
   readonly refreshToken: string;
   readonly accountId?: string;
-  /** Unix ms of the last successful refresh (auth.json `last_refresh` at upload). */
   readonly lastRefresh: number;
 }
 
-/** OpenAI error codes that mean the refresh token itself is dead. */
 const PERMANENT_CODES = new Set([
   "invalid_grant",
   "refresh_token_expired",
@@ -45,7 +33,6 @@ const PERMANENT_CODES = new Set([
   "refresh_token_invalidated"
 ]);
 
-/** ChatGPT account id from the id_token's namespaced auth claim. */
 const accountIdFromIdToken = (idToken: string): string | undefined => {
   const auth = decodeJwtPayload(idToken)?.["https://api.openai.com/auth"];
   return isObject(auth) && nonEmptyString(auth.chatgpt_account_id) ? auth.chatgpt_account_id : undefined;
@@ -89,12 +76,6 @@ export const codexRefreshDue = (secret: CodexSecret, now: number): boolean => {
   return now - secret.lastRefresh > STALE_WITHOUT_EXP_MS;
 };
 
-/**
- * Classify the token endpoint's answer. Absent fields keep their old values
- * (the endpoint may omit an unrotated id/refresh token). A 2xx that carries no
- * token at all is a contract change, not a success: transient, so the chain we
- * hold is not overwritten with nothing.
- */
 export const parseCodexRefresh = (
   status: number,
   body: Record<string, unknown> | undefined,
@@ -121,7 +102,6 @@ export const parseCodexRefresh = (
       }
     };
   }
-  // `{error: "invalid_grant"}` (OAuth) or `{error: {code: "refresh_token_expired"}}` (OpenAI).
   const error = body?.error;
   const code = typeof error === "string" ? error : isObject(error) && typeof error.code === "string" ? error.code : "";
   if (status === 401 || PERMANENT_CODES.has(code)) {

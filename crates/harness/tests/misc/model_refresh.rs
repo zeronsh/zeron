@@ -1,5 +1,3 @@
-//! Catalog refresh must survive large responses, account changes, and failed
-//! probes without pinning a stale catalog for the lifetime of the engine.
 #![cfg(unix)]
 use std::{os::unix::fs::PermissionsExt, path::Path};
 use zeron_harness::{AcpHarness, Harness};

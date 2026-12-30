@@ -16,13 +16,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import sh.zeron.android.R
 
-/**
- * Keeps the process running for a few seconds after the user leaves, so a
- * message sent just before can reach the edge (iOS `beginBackgroundTask`).
- * The core does the work on its own threads; this only holds the process
- * out of the cached (frozen) state. Started from the activity's onStop,
- * inside the platform's foreground-to-background grace window.
- */
 class DeliveryService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val stop = Runnable { stopSelf() }
@@ -34,7 +27,6 @@ class DeliveryService : Service() {
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), type)
         } catch (e: Exception) {
-            // Too late to start from the background: delivery resumes next launch.
             Log.w("Zeron", "delivery hold refused", e)
             stopSelf()
             return START_NOT_STICKY
@@ -45,7 +37,6 @@ class DeliveryService : Service() {
         return START_NOT_STICKY
     }
 
-    /** Android 14+ short services must stop when their time is up. */
     override fun onTimeout(startId: Int) = stopSelf()
 
     override fun onDestroy() {
@@ -79,7 +70,6 @@ class DeliveryService : Service() {
         private const val EXTRA_MS = "ms"
         private const val DEFAULT_MS = 25_000L
 
-        /** In the foreground state (stopping one that hasn't got there yet is an error). */
         @Volatile private var running = false
 
         fun hold(context: Context, ms: Long) {

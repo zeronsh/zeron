@@ -1,10 +1,4 @@
--- Each time a settings page opens, a visit (screens/visits, as setup's
--- steps have them): what a page asks Zeron as it opens (your profile, the
--- members, this Mac's git settings) is asked once a visit, not again as a
--- hot reload builds the page again.
---
---   visits.once("members", load)   -- the first time this visit
---   visits.again("members", load)  -- asked again now (Try again)
+-- Each time a settings page opens, a visit (screens/visits, as setup's steps have them): what a page asks Zeron as it opens (your profile, the members, this Mac's
 
 local route = require("@app/screens/shell/route")
 local Visits = require("@app/screens/visits")

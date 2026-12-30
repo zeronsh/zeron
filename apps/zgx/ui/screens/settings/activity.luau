@@ -1,9 +1,4 @@
--- Settings → Activity: the Activity sidebar, and how it behaves. The view
--- itself (the sidebar's "…" turns it on too), whether working chats fold
--- into Working, what Sleep does, and how long a chat may sit idle before
--- it's archived. Everything after the view's own switch applies only while
--- it's on, so it's dimmed and out of reach while it's off. All of it is
--- this device's (screens/shell/activity).
+-- Settings → Activity: the Activity sidebar, and how it behaves.
 
 local ds = require("@ds")
 local search = require("@app/screens/settings/search")
@@ -25,8 +20,6 @@ local function row(key: string, props: any): Node
 	return search.anchor(key, ds.Settings.Row(props))
 end
 
--- A row that holds only while the view is on: dimmed and out of reach
--- while it's off.
 local function while_on(key: string, props: any): Node
 	return search.anchor(
 		key,
@@ -43,7 +36,6 @@ local function while_on(key: string, props: any): Node
 	)
 end
 
--- How long before an idle chat is archived, as the menu says it.
 local function archive_options(): { { value: number, label: string } }
 	local out = {}
 	for _, days in activity.ARCHIVE_AFTER do

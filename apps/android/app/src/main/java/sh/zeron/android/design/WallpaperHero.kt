@@ -30,23 +30,15 @@ import sh.zeron.android.core.WallpaperStore
 import kotlin.math.max
 import kotlin.math.min
 
-/**
- * The wallpaper hero: aspect-filled artwork at the top of a page that fades
- * out downward (alpha, never a tinted overlay — the page shows through), at
- * the opacity the contrast guard allows. An optional cutout (the new-session
- * composer, in root coordinates) softens the artwork behind it.
- */
 @Composable
 fun WallpaperHero(store: WallpaperStore, modifier: Modifier = Modifier, scrollFade: () -> Float = { 1f }, cutout: () -> Rect? = { null }) {
     val state by store.state.collectAsState()
     val dark = LocalDarkTheme.current
     val render by produceState<WallpaperStore.Render?>(null, state, dark) { value = store.render(dark) }
     val r = render ?: return
-    // Artwork arriving late fades in (desktop: 120 ms).
     val appear = remember(r) { Animatable(0f) }
     LaunchedEffect(r) { appear.animateTo(1f, tween(120)) }
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        // Desktop hero: 72% of the viewport, at most 760dp.
         val height = min(maxHeight.value * 0.72f, 760f).dp
         Box(
             Modifier
@@ -58,7 +50,6 @@ fun WallpaperHero(store: WallpaperStore, modifier: Modifier = Modifier, scrollFa
                 }
                 .drawWithContent {
                     drawContent()
-                    // Smoothstep fade from opaque at the top to clear at the bottom.
                     val stops = (0..24).map { i ->
                         val t = i / 24f
                         t to Color.Black.copy(alpha = 1f - t * t * (3 - 2 * t))

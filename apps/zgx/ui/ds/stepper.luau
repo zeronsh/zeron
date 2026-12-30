@@ -1,10 +1,3 @@
--- A number stepper: a number in the field's frame between a − and a +.
--- Type a number (it applies on Enter or on leaving; anything else goes
--- back), press the buttons, or use the arrows (ten steps with Shift). At
--- an end its button dims. A unit may follow the number ("px", "s").
---
--- `NumberStepper { value = state, min = 1, max = 16, step = 1, unit = "agents" }`.
-
 local Icon = require("@self/icon")
 local control = require("@self/control")
 local field = require("@self/field")
@@ -18,7 +11,6 @@ export type Props = {
 	step: number?,
 	decimals: number?,
 	unit: (string | Message)?,
-	-- (These take messages, `ui.t`, too.)
 	label: (string | Message)?,
 	hint: (string | Message)?,
 	name: (string | Message)?,
@@ -69,11 +61,11 @@ return ui.component(function(props: Props): Node
 			bg = "#00000000",
 			color = "$text.secondary",
 			cursor = "pointer",
-			-- Not a Tab stop: the field's arrows do what these do.
 			focusable = false,
 			hover = { bg = "$hover", color = "$text.primary" },
 			active = { bg = "$pressed", color = "$text.primary" },
 			disabled = at_end,
+			dim = at_end,
 			opacity = function()
 				return if at_end() then 0.35 else 1
 			end,
@@ -97,7 +89,6 @@ return ui.component(function(props: Props): Node
 			if n then
 				set(n)
 			else
-				-- Not a number: back to what it was.
 				value:set(value:peek())
 			end
 		end,

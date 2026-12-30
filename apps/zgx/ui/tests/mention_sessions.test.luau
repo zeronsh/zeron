@@ -1,17 +1,3 @@
--- When the composer's `/`, `@` and `$` list shows (ds/composer_mentions):
--- while the caret is in a token, the field has the keys, the window is at
--- the front and the composer is in view, unless that token's list was put
--- away (Escape, a click away that leaves the field the keys). Put away, it
--- stays away for that token alone: the caret leaving it, the token gone,
--- or a trigger typed starts a new one. Anything hiding it (Settings over
--- the page, a dialog over it, the field losing the keys) never puts it
--- away. On the chat page (ui/chat_fixture.luau) and the whole shell
--- (ui/shell_fixture.luau).
---
--- (The window going to the back isn't something a headless app can do: zgx
--- closes its popovers as it goes, as it does for a dialog opening over
--- them, which is the palette's case below.)
-
 local TRIGGERS = {
 	{ trigger = "/", word = "rev" },
 	{ trigger = "@", word = "chat" },
@@ -39,7 +25,6 @@ local function shell(): any
 	return app
 end
 
--- (Shown: the popover in the tree and not hidden.)
 local function shown(app: any): boolean
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find("mention-popover", 1, true) and not line:find(" hidden", 1, true) then
@@ -157,7 +142,6 @@ test("7. put away, the caret moved out of the token and back into it: the list s
 	local app = chat()
 	for _, t in TRIGGERS do
 		fresh(app, `{t.trigger}{t.word} now`)
-		-- (Into the token: back over " now".)
 		for _ = 1, 4 do
 			app:key("ArrowLeft")
 		end
@@ -227,8 +211,6 @@ test("9. each chat's draft keeps its own: put away in one, another chat's opens,
 	expect(shown(app)).to_be(true)
 end)
 
--- (What row is lit, told by what Enter takes: the tree says nothing of a
--- row's `selected`.)
 test("the lit row follows the list as it narrows, and the arrows move it", function()
 	local app = chat()
 	local function takes(): string
@@ -254,4 +236,18 @@ test("the lit row follows the list as it narrows, and the arrows move it", funct
 	app:type(BOX, "rev")
 	settle(app)
 	expect(takes()).to_be("/review ")
+end)
+
+test("after a closed code block over 1 KB long, each trigger opens its list", function()
+	local app = chat()
+	local code = string.rep("let value = compute(input);\n", 60)
+	expect(#code > 1024).to_be(true)
+	for _, t in TRIGGERS do
+		fresh(app, "Look at this:\n```rust\n" .. code .. "```\n" .. t.trigger)
+		expect(`{t.trigger} after a closed block: {shown(app)}`).to_be(`{t.trigger} after a closed block: true`)
+		app:key("Escape")
+		settle(app)
+		fresh(app, "Look at this:\n```rust\n" .. code .. t.trigger)
+		expect(`{t.trigger} inside an open block: {shown(app)}`).to_be(`{t.trigger} inside an open block: false`)
+	end
 end)

@@ -1,12 +1,3 @@
--- Scrolling up a long working chat from its end passes through every
--- message: each step moves what shows by the step, and the person's prompt
--- between the last two replies comes into view on the way. (Nov 10, beta.4:
--- scrolling up from the end of one chat skipped past a message in one frame;
--- not reproduced here, these hold the ways it was looked for. The window's
--- build-ahead and a synced chat's republishing: src/transcript_scroll_tests.rs.)
--- On chat_fixture's `long_chat` (ui/long_chat_fixture.luau): replies of
--- markdown, tables, thoughts and work, far taller than the list's estimate.
-
 local function view(app: any): (number, number)
 	for line in app:tree("#transcript"):gmatch("[^\n]+") do
 		local y, h = line:match("#transcript scroll .-%-?%d+,(%-?%d+) %d+x(%d+)")
@@ -17,7 +8,6 @@ local function view(app: any): (number, number)
 	error("no transcript")
 end
 
--- Each text in the view, by its words: its top.
 local function shown(app: any): { [string]: number }
 	local top, h = view(app)
 	local out = {}
@@ -31,7 +21,6 @@ local function shown(app: any): { [string]: number }
 	return out
 end
 
--- How far what shows moved (the median of the texts seen both times).
 local function moved(before: { [string]: number }, after: { [string]: number }): number?
 	local deltas: { number } = {}
 	for words, y in before do
@@ -60,7 +49,6 @@ local function open(command: string): any
 	return app
 end
 
--- Up from the end by `dy` a frame, a trackpad's (`mouse`: a wheel's notches).
 local function scroll_up_through(app: any, dy: number, mouse: boolean?)
 	local skips = {}
 	local seen = false
@@ -73,8 +61,6 @@ local function scroll_up_through(app: any, dy: number, mouse: boolean?)
 		app:wheel("#transcript", { dy = -dy, mouse = mouse })
 		app:frames(1)
 		local d = moved(before, shown(app))
-		-- (A wheel's notch moves as far as the list says a line is: the first
-		-- step says how far.)
 		step = step or d
 		if d == nil or step == nil or math.abs(d - step) > 1 or d <= 0 then
 			table.insert(skips, `step {i}: moved {d}`)
@@ -96,8 +82,6 @@ test("a long chat scrolled up from its end passes through every message: a mouse
 	scroll_up_through(app, 1, true)
 end)
 
--- Its last prompt sent from the composer, its reply streamed in at the end
--- (the runway and the send's glide), then read up from the end.
 test("a long chat scrolled up from its end after a turn sent here passes through every message", function()
 	local app = open("long_chat_sent")
 	app:type("role:textbox", "three and one sounds like the most optional option")

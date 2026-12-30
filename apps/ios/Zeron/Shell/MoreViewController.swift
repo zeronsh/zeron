@@ -1,8 +1,6 @@
 import UIKit
 import UserNotifications
 
-/// Settings & utilities: account, providers, Cloud and billing, devices,
-/// appearance, archive.
 final class MoreViewController: UIViewController, UICollectionViewDelegate {
     private let app: AppModel
     private var collectionView: UICollectionView!
@@ -16,7 +14,6 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         var tint: UIColor = Palette.secondary
         var accessory: Accessory = .disclosure
         var destructive = false
-        /// Out of reach for now (dimmed, its switch off-limits).
         var disabled = false
 
         enum Accessory: Hashable {
@@ -98,11 +95,9 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         }
         reload()
         wallpaperObserver = NotificationCenter.default.addObserver(forName: WallpaperStore.didChange, object: nil, queue: .main) { [weak self] _ in self?.reload() }
-        // Devices go on/offline and the org name backfills after opening.
         appToken = app.observe { [weak self] in self?.reload() }
         cloudToken = app.cloud.observe { [weak self] in self?.reload() }
         app.cloud.refresh()
-        // Back from iOS Settings (notifications may have been allowed there).
         foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.refreshNotificationStatus()
         }
@@ -116,8 +111,6 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         refreshNotificationStatus()
     }
 
-    // MARK: Notifications
-
     private var notificationStatus: UNAuthorizationStatus = .notDetermined
 
     private func refreshNotificationStatus() {
@@ -129,7 +122,6 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         }
     }
 
-    /// On when this phone wants them and iOS allows them.
     private var notificationsOn: Bool {
         PushNotifications.shared.enabled && (notificationStatus == .authorized || notificationStatus == .provisional || notificationStatus == .ephemeral)
     }
@@ -165,7 +157,6 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
                 return reload()
             }
             if notificationStatus == .denied {
-                // Only the Settings app can turn them back on.
                 let alert = UIAlertController(title: "Notifications are off", message: "Allow notifications for Zeron in iOS Settings.", preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "Not Now", style: .cancel) { [weak self] _ in self?.reload() })
                 alert.addAction(UIAlertAction(title: "Open Settings", style: .default) { [weak self] _ in
@@ -197,8 +188,6 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         s.appendItems([
             Row(id: "account", title: app.accountName, subtitle: app.accountDetail, symbol: "person.crop.circle", accessory: .none),
         ])
-        // Agents and where they run, as the desktop groups them: Providers,
-        // then Cloud and Billing when this account is offered Cloud.
         s.appendSections(["Agents"])
         var agents = [Row(id: "providers", title: "Providers", subtitle: "Agents and their accounts on each device", symbol: "cpu")]
         let demoCloud = app.isDemo && ProcessInfo.processInfo.arguments.contains("-cloud")
@@ -245,7 +234,6 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         s.appendSections(["Sessions"])
         s.appendItems([
             Row(id: "activity", title: "Activity", subtitle: app.activityOn ? "On — the chats that need you, in one list" : "Off", symbol: "tray.full"),
-            // (Activity keeps one list of its own: grouping stands aside.)
             Row(id: "groupByProject", title: "Group by Project", subtitle: app.activityOn ? "Not while Activity is on" : "Sessions outside your sections, under their project", symbol: "square.stack.3d.up", accessory: .toggle(app.groupByProject), disabled: app.activityOn),
             Row(id: "archived", title: "Archived Sessions", symbol: "archivebox"),
         ])

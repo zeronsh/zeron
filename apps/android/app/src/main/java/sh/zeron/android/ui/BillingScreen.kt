@@ -62,14 +62,8 @@ import kotlin.math.roundToLong
 
 private const val MAX_PACKS = 20
 
-/** "about 750 small-machine hours": a credit is a minute of a small machine. */
 private fun hours(credits: Double) = "about ${CloudStore.credits((credits / 60).roundToLong().toDouble())} small-machine hours"
 
-/**
- * Settings → Billing (iOS `BillingViewController`): the balance and the time
- * it buys, the monthly plans, and extra credits that never expire. Payment
- * pages open in the browser; the page re-reads when the app comes back.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun BillingScreen(model: AppModel, onBack: (() -> Unit)?) {
@@ -82,7 +76,6 @@ fun BillingScreen(model: AppModel, onBack: (() -> Unit)?) {
     var failure by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) { cloud.refreshBilling() }
 
-    /** Back from Stripe: Checkout lands through a webhook, so re-read for a little while until the change shows. */
     suspend fun settle() {
         val before = cloud.billing?.plan?.id to cloud.billing?.creditsTotal
         repeat(6) {
@@ -100,7 +93,6 @@ fun BillingScreen(model: AppModel, onBack: (() -> Unit)?) {
             try {
                 val url = link(c)
                 model.browser.open(context, url)
-                // The Custom Tab is up: wait for the app to come back, then catch the change.
                 launch {
                     model.browser.resumes.first()
                     settle()
@@ -118,7 +110,6 @@ fun BillingScreen(model: AppModel, onBack: (() -> Unit)?) {
         if (billing == null) {
             val error = cloud.billingError
             if (error != null) {
-                // A failed read is said, with a way forward — never a spinner that runs forever.
                 item("error") {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("Couldn't load billing. $error", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -159,7 +150,6 @@ fun BillingScreen(model: AppModel, onBack: (() -> Unit)?) {
                     enabled = idle,
                 ) {
                     view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                    // On a plan, switching goes through Stripe's portal.
                     if (current != null) open("plan:${plan.id}") { it.billingPortal() }
                     else open("plan:${plan.id}") { it.billingCheckout("subscription", plan.id, null) }
                 }
@@ -215,7 +205,6 @@ fun BillingScreen(model: AppModel, onBack: (() -> Unit)?) {
     }
 }
 
-/** The balance: one number and the time it buys, a bar split into plan and extra credits, then a row for each kind. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun Credits(b: BillingInfo) {
@@ -266,7 +255,6 @@ private fun Credits(b: BillingInfo) {
 @Composable
 private fun Value(text: String) = Text(text, style = MaterialTheme.typography.titleMedium)
 
-/** A thin track split into shares of the primary colour. */
 @Composable
 private fun SplitBar(parts: List<Pair<Double, Float>>) {
     val total = max(parts.sumOf { it.first }, 1.0)
@@ -281,7 +269,6 @@ private fun SplitBar(parts: List<Pair<Double, Float>>) {
     }
 }
 
-/** A plan: its name (and "Current"), the price per month, the credits it brings and the time they buy, then its one action. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun PlanCard(plan: BillingPlanInfo, current: Boolean, busy: Boolean, action: String?, solid: Boolean, enabled: Boolean, onClick: () -> Unit) {
@@ -325,7 +312,6 @@ private fun PlanCard(plan: BillingPlanInfo, current: Boolean, busy: Boolean, act
     }
 }
 
-/** One-off packs: how many (− count +), then Buy. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ExtraCredits(b: BillingInfo, packs: Int, onPacks: (Int) -> Unit, busy: Boolean, enabled: Boolean, onBuy: () -> Unit) {
@@ -349,7 +335,6 @@ private fun ExtraCredits(b: BillingInfo, packs: Int, onPacks: (Int) -> Unit, bus
     }
 }
 
-/** − count + in one tonal pill. */
 @Composable
 private fun PackStepper(count: Int, max: Int, onChange: (Int) -> Unit) {
     Surface(shape = CircleShape, color = chipContainer()) {

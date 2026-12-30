@@ -1,8 +1,3 @@
-//! `ui.canvas` drawing: the draw function gets a `g` object whose methods
-//! record vector commands in design pixels, origin top-left. The desktop
-//! paints them with GPUI paths and shaped text, so a canvas is as crisp and
-//! as theme-bound as the rest of the reply.
-
 use mlua::{Table, UserData, UserDataFields, UserDataMethods, Value};
 
 use crate::VisualError;
@@ -14,7 +9,6 @@ const MAX_POINTS: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCmd {
-    /// An open or closed stroked path.
     Stroke {
         points: Vec<[f32; 2]>,
         closed: bool,
@@ -22,7 +16,6 @@ pub enum DrawCmd {
         width: f32,
         dash: Option<f32>,
     },
-    /// A filled polygon (any simple polygon, convex or not).
     Fill {
         points: Vec<[f32; 2]>,
         color: Color,
@@ -43,7 +36,6 @@ pub struct DrawText {
     pub baseline: Align,
 }
 
-/// The pointer, in canvas pixels, while it is over the canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Pointer {
     pub x: f32,
@@ -57,8 +49,6 @@ pub struct Graphics {
     pub time: f64,
     pub pointer: Option<Pointer>,
     pub commands: Vec<DrawCmd>,
-    /// The draw function looked at `pointer`: a touch host lets such a
-    /// canvas take drags instead of scrolling past it.
     pub read_pointer: std::cell::Cell<bool>,
     points: usize,
 }
@@ -104,8 +94,6 @@ fn to_lua(error: VisualError) -> mlua::Error {
     lua_error(error.to_string())
 }
 
-/// Shape options: `{ color = ..., fill = ..., stroke = ..., width = ...,
-/// dash = ... }`.
 #[derive(Default)]
 pub(crate) struct Paint {
     pub fill: Option<Color>,
@@ -115,8 +103,6 @@ pub(crate) struct Paint {
 }
 
 impl Paint {
-    /// `default_fill` decides what a bare `color` means: a fill for shapes,
-    /// a stroke for lines.
     pub fn parse(options: Option<Table>, default_fill: bool) -> mlua::Result<Self> {
         let mut paint = Paint {
             width: 1.0,
@@ -164,7 +150,6 @@ impl Paint {
     }
 }
 
-/// Points as a flat `{x1, y1, x2, y2, ...}` list or `{{x, y}, ...}` pairs.
 pub(crate) fn points(table: &Table) -> mlua::Result<Vec<[f32; 2]>> {
     let len = table.raw_len();
     let mut out = Vec::with_capacity(len / 2 + 1);
@@ -193,8 +178,6 @@ pub(crate) fn points(table: &Table) -> mlua::Result<Vec<[f32; 2]>> {
     Ok(out)
 }
 
-/// `segments` points around an ellipse arc from `a0` to `a1` (radians,
-/// clockwise from 3 o'clock, since y points down).
 pub(crate) fn arc_points(cx: f32, cy: f32, r: f32, a0: f32, a1: f32) -> Vec<[f32; 2]> {
     let sweep = a1 - a0;
     let segments = ((sweep.abs() * r.max(1.0)).sqrt() * 2.5).clamp(6.0, 160.0) as usize;
@@ -322,8 +305,6 @@ impl UserData for Graphics {
                 g.shape(pts, &paint)
             },
         );
-        // An arc stroke, or with `inner` (a radius) / `fill`, a pie or donut
-        // sector.
         methods.add_method_mut(
             "arc",
             |_, g, (x, y, r, a0, a1, options): (f32, f32, f32, f32, f32, Option<Table>)| {

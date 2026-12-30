@@ -1,21 +1,12 @@
--- Where a new chat works (screens/chat/where, the composer's Work in
--- panel): the device's projects, the project's refs from git where it is,
--- the chip naming the ref, and a send carrying the device, project, checkout
--- and ref to the host (ui/chat_fixture.luau notes each: `refs:path:device`,
--- `made:project|device|branch|cwd` for the chat made, `run:cwd|checkout|ref`
--- for its first run).
-
 local function settle(app: any)
 	app:frames(30)
 end
 
--- Settled, and a label's roll (RollText, about 750 ms) run out.
 local function rested(app: any)
 	app:wait("#never-shown", { timeout_ms = 900 })
 	settle(app)
 end
 
--- Whether a node is on screen (the tree marks one that isn't).
 local function showing(app: any, sel: string): boolean
 	if not app:has(sel) then
 		return false
@@ -24,7 +15,6 @@ local function showing(app: any, sel: string): boolean
 	return string.find(first, " hidden", 1, true) == nil
 end
 
--- A new chat, its panel open.
 local function home(app: any)
 	app:resize(960, 760)
 	app:command("go_home")
@@ -46,10 +36,8 @@ local function pick_in(app: any, row: string, option: string)
 	settle(app)
 end
 
--- What the panel's rows say: the project and the device chosen.
 local function chosen(app: any, row: string): string
 	rested(app)
-	-- (Its whole line: a project's tile letter, then its name.)
 	local words = {}
 	for line in app:tree(`role:menuitem "{row}"`):gmatch("[^\n]+") do
 		local t = line:match('text "([^"]*)"')
@@ -60,9 +48,6 @@ local function chosen(app: any, row: string): string
 	return table.concat(words, " ")
 end
 
--- What the chip names, once it has rolled to it: the branch, in a
--- project ([tile] project › branch); else what stands in its place, "No
--- project".
 local function chip(app: any): string
 	rested(app)
 	if app:has('role:button "Branch" >> #composer-place-branch') then
@@ -86,11 +71,9 @@ test("a new chat names the project's current branch, read from git where it is",
 	expect(app:state("calls")).to_contain("refs:/tmp/atlas:here")
 	expect(chip(app)).to_be("main")
 	panel(app)
-	-- Its branches, the current first, tagged.
 	expect(app:has('role:option "main Current"')).to_be(true)
 	expect(app:has('role:option "fix/render-loop Worktree"')).to_be(true)
 	expect(app:has('role:option "release/2.4"')).to_be(true)
-	-- A branch picked: the chip names it.
 	app:click('role:option "release/2.4"')
 	settle(app)
 	expect(chip(app)).to_be("release/2.4")
@@ -102,16 +85,13 @@ test("another device brings its projects and their branches", function()
 	pick_in(app, "Device", "Build box")
 	expect(chosen(app, "Device")).to_contain("Build box")
 	expect(chosen(app, "Project")).to_contain("Borealis")
-	-- The box's project's branches, asked of the box.
 	expect(app:state("calls")).to_contain("refs:/srv/borealis:box")
 	expect(chip(app)).to_be("trunk")
-	-- Its projects are the box's alone.
 	panel(app)
 	app:click('role:menuitem "Project"')
 	settle(app)
 	expect(app:has('role:option ~"Borealis"')).to_be(true)
 	expect(app:has('role:option ~"Atlas"')).to_be(false)
-	-- And back: this computer's, the project last used there.
 	app:key("Escape")
 	settle(app)
 	pick_in(app, "Device", "MacBook Pro")
@@ -229,7 +209,6 @@ test("picking a device leaves the panel open, on to its project", function()
 	home(app)
 	pick_in(app, "Device", "Build box")
 	expect(chosen(app, "Device")).to_contain("Build box")
-	-- Still there: its list gone, the rows to go on from.
 	expect(showing(app, 'role:menuitem "Device"')).to_be(true)
 	expect(showing(app, 'role:menuitem "Project"')).to_be(true)
 	expect(showing(app, 'role:option ~"Build box"')).to_be(false)
@@ -249,7 +228,6 @@ test("the device comes first: on top of the panel, and first on the chip", funct
 	end
 	expect(top('role:menuitem "Device"') < top('role:menuitem "Project"')).to_be(true)
 	pick_in(app, "Device", "Build box")
-	-- (Its name rolls in, a letter at a time: wait for it.)
 	app:wait('#composer-place-device >> ~"Build"', { timeout_ms = 2000 })
 	expect(string.find(app:tree("#composer-place-device[1]"), "Build", 1, true) ~= nil).to_be(true)
 end)

@@ -1,33 +1,12 @@
 --!strict
--- What GitHub knows of the commits in the Git plugin's History, put where
--- the Git plugin leaves room for it (its slots, `git_commit` given in each:
--- { sha, subject, author, email, at, parents, refs, remote_url, session }):
---
---   - `git.commit.face`: the author's GitHub picture over Git's face for
---     them (their initial on their gradient until it's here, or if never);
---   - `git.commit`: the pull request a commit came in by, its state and
---     number (a merge's own number, from its subject, while GitHub hasn't
---     said); a click opens it in the chat's panel;
---   - `git.commit.head`: the same in an opened commit's head, and View on
---     GitHub;
---   - the row's menu (`git.commit`, a menu the Git plugin offers): View on
---     GitHub, Copy GitHub link.
---
--- Asked through gh, a GraphQL ask for up to 40 commits at once (each one's
--- author and its first pull request), batched as rows appear, and kept in
--- the plugin's database: a commit's author never changes; a commit with no
--- pull request yet is asked again after an hour. A repository that isn't
--- GitHub's, or GitHub saying no: nothing shows, and History is git's alone.
 
 local Badge = require("@ds/badge")
 local IconButton = require("@ds/icon_button").IconButton
 local Tooltip = require("@ds/tooltip")
 local people = require("@ds/people")
 
--- How many commits one ask covers; how long "no pull request" holds.
 local BATCH, NO_PR_FOR = 40, 3600
 
--- `owner/name` of a GitHub remote's URL (ssh or https), or nil.
 local function repository(url: string?): string?
 	if type(url) ~= "string" then
 		return nil
@@ -40,7 +19,6 @@ local function repository(url: string?): string?
 	return `{owner}/{name}`
 end
 
--- A merge commit's pull request number, as GitHub writes its subject.
 local function merged_number(subject: string?): number?
 	local n = string.match(subject or "", "^Merge pull request #(%d+)") or string.match(subject or "", "%(#(%d+)%)$")
 	return tonumber(n)
@@ -50,8 +28,6 @@ return function(zeron: any, pulls: any)
 	local M = {}
 	M.repository = repository
 
-	-- What's known of each commit, by `repo|sha`: { login, avatar, pr } or
-	-- false (nothing on GitHub).
 	local known = ui.state("github.git_commits", {} :: { [string]: any })
 	local asked: { [string]: boolean } = {}
 	local waiting: { [string]: { [string]: boolean } } = {}
@@ -101,7 +77,6 @@ return function(zeron: any, pulls: any)
 			end
 			known:set(now)
 		end, function(why: any)
-			-- (Not GitHub's, not signed in, offline: History stays git's.)
 			print(`github: commits of {repo}: {why}`)
 		end)
 	end
@@ -126,8 +101,6 @@ return function(zeron: any, pulls: any)
 		end
 	end
 
-	-- What GitHub knows of `sha` in `repo`, read as it changes: asked (from
-	-- the database first) the first time.
 	function M.commit(repo: string, sha: string): () -> any
 		local key = `{repo}|{sha}`
 		if not asked[key] then
@@ -157,7 +130,6 @@ return function(zeron: any, pulls: any)
 		return `https://github.com/{repo}/commit/{sha}`
 	end
 
-	-- A pull request as a chip, a click opening it in the chat's panel.
 	local function pr_chip(pr: any, session: string?, panel: any?): Node
 		return ui.row {
 			class = "github-commit-pr",
@@ -180,7 +152,6 @@ return function(zeron: any, pulls: any)
 		}
 	end
 
-	-- The author's picture over Git's face.
 	zeron.place {
 		at = "slot:git.commit.face",
 		after = function(): Node
@@ -213,7 +184,6 @@ return function(zeron: any, pulls: any)
 		end,
 	}
 
-	-- The pull request a commit came in by, after its refs.
 	zeron.place {
 		at = "slot:git.commit",
 		after = function(): Node
@@ -243,7 +213,6 @@ return function(zeron: any, pulls: any)
 		end,
 	}
 
-	-- An opened commit's head: its pull request, and its page on GitHub.
 	zeron.place {
 		at = "slot:git.commit.head",
 		after = function(): Node
@@ -279,7 +248,6 @@ return function(zeron: any, pulls: any)
 		end,
 	}
 
-	-- The row's menu (a menu the Git plugin offers): its page, its link.
 	local function with_repo(context: any, run: (repo: string, sha: string) -> ())
 		local repo = type(context) == "table" and repository(context.remote_url)
 		if not repo or type(context.sha) ~= "string" then

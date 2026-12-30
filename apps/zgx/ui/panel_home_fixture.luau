@@ -1,13 +1,3 @@
--- The right panel's home (screens/panel/home) for a session, with no
--- engine: for tests/panel_home.test.luau and captures. The session
--- (chat-1, on this computer "work-laptop", project comet-native, a branch with
--- changes), its side chats and the open chat's subagents are made up here;
--- the home's host calls (screens/panel/home_api), the terminal's, and
--- what's asked of sessions (create, fork) and lanes (watch) are stood in
--- for, each noted in `calls`. Commands: `many` (300 side chats and 200
--- subagents), `away` (the device can't be reached), `actions_fail`,
--- `actions_ok`, `fixture.light` / `fixture.dark`.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -15,8 +5,6 @@ local _stub = require("@app/files_stub")
 local sessions = require("@account/sessions")
 local store = require("@app/screens/chat/store")
 local route = require("@app/screens/shell/route")
--- (The sidebar these tests were written on, as shell_fixture's: one list,
--- where a chat's menu has Move to; Activity off.)
 require("@app/screens/shell/activity").on:set(false)
 require("@app/screens/shell/sidebar").options.organize:set({})
 local lanes = require("@app/screens/chat/lanes")
@@ -26,7 +14,6 @@ local function note(what: string)
 	said:set(if said:peek() == "" then what else `{said:peek()},{what}`)
 end
 
--- A promise settled a beat later, as a host's is.
 local function settled(ok: boolean, value: any): any
 	return {
 		after = function(_self: any, done: ((any) -> ())?, failed: ((any) -> ())?)
@@ -59,16 +46,20 @@ local children = {
 	{ id = "side-b", parent = "chat-1", title = "Draft the release notes", device = "d", updated = NOW - 1800, created = NOW - 1900, agent = "openai" },
 }
 local online = true
--- (`box_project`: the project checked out on the devbox too.)
 local box_project = false
+local extra_devices: { any } = {}
 local function publish()
+	local devs = {
+		{ id = "d", name = "work-laptop", platform = "macos", here = true, online = true },
+		{ id = "box", name = "devbox", platform = "linux", here = false, online = online },
+	}
+	for _, dev in extra_devices do
+		table.insert(devs, dev)
+	end
 	sessions.now:set({
 		state = "ready",
 		here = "d",
-		devices = {
-			{ id = "d", name = "work-laptop", platform = "macos", here = true, online = true },
-			{ id = "box", name = "devbox", platform = "linux", here = false, online = online },
-		},
+		devices = devs,
 		projects = if box_project
 			then {
 				{ id = "p1", name = "comet-native", device = "d", path = "/Users/me/comet-native", git = true },
@@ -100,11 +91,9 @@ end
 store.session:set({ id = "chat-1", state = "ready", title = "Parent" } :: any)
 publish_messages()
 
--- What's asked of sessions and lanes.
 local stub_sessions = sessions :: any
 stub_sessions.create = function(req: any): any
 	note(`create:{req.parent}:{req.id}`)
-	-- (Where it's made, when its composer moved it.)
 	if req.project or req.device or req.no_project then
 		note(`place:{req.id}:{req.project or ""}:{req.device or ""}`)
 	end
@@ -127,8 +116,6 @@ stub_lanes.watch = function(slot: string, id: string?, frozen: boolean?, _chat: 
 	end
 end
 
--- The home's host calls: a project with one action and one to import from
--- its zeron.json; the branch +324962 −151 over main.
 local home_api = require("@app/screens/panel/home_api") :: any
 local actions_fail = false
 local snapshot = {
@@ -176,8 +163,6 @@ home_api.run_action = function(space: string, chat: string, device: string?, id:
 	return settled(true, "term-action")
 end
 
--- The terminal's host and zgx's terminal, stood in for (as
--- panel_fixture's): its view says which terminal it shows.
 local tapi = require("@app/screens/panel/terminal_api") :: any
 tapi.start = function(_target: any): any
 	note("term:open")
@@ -212,7 +197,6 @@ tapi.view = function(props: any): Node
 	}
 end
 
--- Plugins' tabs asked for (the branch's +N −M opens the Git tab).
 local Panel = require("@app/screens/panel")
 local open_plugin_tab = Panel.open_plugin_tab
 Panel.open_plugin_tab = function(session: any, tab: any)
@@ -223,7 +207,6 @@ end
 
 ui.command { id = "many", title = "Many lanes", run = function()
 	for i = 1, 300 do
-		-- (One far down waits on you: it shows past the first few.)
 		table.insert(children, { id = `side-{i}`, parent = "chat-1", title = `Side chat {i}`, device = "d", status = if i == 250 then "input" else nil, updated = NOW - 3000 - i, created = NOW - 9000 })
 	end
 	publish()
@@ -232,42 +215,39 @@ ui.command { id = "many", title = "Many lanes", run = function()
 	end
 	publish_messages()
 end }
--- Draft the release notes finishes (again, each time: a new reply, later
--- than the last).
 local finishes = 0
 ui.command { id = "side_done", title = "Draft the release notes finishes", run = function()
 	finishes += 1
 	for _, c in children do
 		if c.id == "side-b" then
 			c.status = "done"
-			-- (The first a moment ago; each after it later than it was
-			-- seen, which is now.)
 			c.updated = os.time() - 5 + (finishes - 1) * 10
 		end
 	end
 	publish()
 end }
--- A side chat on the devbox (a worktree there): its own device's group.
 ui.command { id = "side_elsewhere", title = "A side chat on the devbox", run = function()
 	table.insert(children, { id = "side-box", parent = "chat-1", title = "Try it on the devbox", device = "box", updated = NOW - 10, created = NOW - 20, agent = "claude" })
+	publish()
+end }
+ui.command { id = "side_cloud", title = "Side chats on Cloud sandboxes", run = function()
+	table.insert(extra_devices, { id = "cloud-1", name = "Cloud session", platform = "cloud", here = false, online = true, cloud = true })
+	table.insert(extra_devices, { id = "cloud-2", name = "Cloud session", platform = "cloud", here = false, online = false, cloud = true })
+	table.insert(children, { id = "side-c1", parent = "chat-1", title = "Cloud run one", device = "cloud-1", updated = NOW - 5, created = NOW - 15, agent = "claude" })
+	table.insert(children, { id = "side-c2", parent = "chat-1", title = "Cloud run two", device = "cloud-2", updated = NOW - 12, created = NOW - 22, agent = "claude" })
+	table.insert(children, { id = "side-c3", parent = "chat-1", title = "Cloud run archived sandbox", device = "cloud-gone", updated = NOW - 18, created = NOW - 28, agent = "claude" })
 	publish()
 end }
 ui.command { id = "box_project", title = "The project on the devbox too", run = function()
 	box_project = true
 	publish()
 end }
--- Lanes at work further down: a side chat working since long ago (under
--- the idle one, by when they moved), and a subagent running after the
--- finished one (spawned in the same turn).
 ui.command { id = "lanes_at_work", title = "Lanes at work further down", run = function()
 	table.insert(children, { id = "side-old", parent = "chat-1", title = "Long-running refactor", device = "d", status = "working", updated = NOW - 7200, created = NOW - 7300, agent = "claude" })
 	publish()
 	table.insert(subs, { id = "t3", kind = "agent", verb = "Ran a subagent", subagent = { ref = "chat-1--sub--3", title = "watch the build", status = "running" } })
 	publish_messages()
 end }
--- The rows' menus (a secondary click opens them): a session's, the
--- sidebar's own builder, for `test_menu_of`; a subagent's, the home's.
--- Their labels in `test_menu_labels`.
 local menu_of = ui.state("test_menu_of", "")
 local menu_labels = ui.state("test_menu_labels", "")
 local function labels(entries: { any }?): string
@@ -288,11 +268,7 @@ ui.command { id = "subagent_menu", title = "Subagent menu", run = function()
 	menu_labels:set(labels(entries))
 	entries[1].on_select()
 end }
--- A port's menu (Home.port_menu), for `http://web.proj.localhost:7400`:
--- its labels in `test_menu_labels`; `port_menu_pick` does the one
--- `test_menu_pick` names. Opening outside is noted (`external:<url>`).
 local stub_browser = require("@app/screens/panel/browser_api") :: any
--- (As the host says them: this fixture has no host.)
 do
 	local said = ui.shared("chat.subagents", {} :: { any })
 	ui.effect(function()
@@ -338,7 +314,6 @@ return ui.column {
 	w_full = true,
 	h_full = true,
 	bg = "$zeron.window",
-	-- (As the shell's root: every focus, and every key nothing took.)
 	on_focus = function()
 		Panel.focus_moved()
 	end,
@@ -349,8 +324,6 @@ return ui.column {
 		w_full = true,
 		grow = 1,
 		min_h = 0,
-		-- Something outside the panel that takes the keyboard (a title
-		-- bar's button), and a text field (the composer's).
 		ui.column {
 			w = 260,
 			p = "$space.3",

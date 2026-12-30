@@ -57,7 +57,6 @@ final class RemoteVoiceLifecycleTests: XCTestCase {
         XCTAssertTrue(frame.text.hasPrefix("…"))
         XCTAssertTrue(frame.text.hasSuffix(" end"))
         XCTAssertLessThanOrEqual(frame.text.count, 161)
-        // A new turn: its words fade in while the previous caption fades out.
         XCTAssertTrue(frame.animating)
         XCTAssertEqual(frame.previous, "short")
         XCTAssertEqual(frame.spans.first?.alpha, 0)

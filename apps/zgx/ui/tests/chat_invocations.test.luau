@@ -1,9 +1,3 @@
--- The composer's `/` commands and `$` skills (screens/chat/invocations),
--- on the chat page (ui/chat_fixture.luau, the host's list stubbed): each
--- list comes from the agent's, read as a `/` or `$` opens; it narrows as
--- the name is typed; the agent's settings gate `$` and fold the skills
--- into `/`; a pick lands as its token and goes out as its reference.
-
 local function settle(app: any)
 	app:frames(30)
 end
@@ -35,13 +29,11 @@ test("`/` lists the agent's commands, read as it opens, narrowing as the name is
 	expect(app:has('role:option "/review"')).to_be(true)
 	expect(app:has('role:option "/compact"')).to_be(true)
 	expect(app:has('~"Review the diff · <branch>"')).to_be(true)
-	-- (Separate by default: the skills wait for `$`.)
 	expect(app:has('role:option "Code Review"')).to_be(false)
 	app:type("role:textbox", "rev")
 	settle(app)
 	expect(app:has('role:option "/review"')).to_be(true)
 	expect(app:has('role:option "/compact"')).to_be(false)
-	-- Typed further at, no new read: one per opening.
 	expect(reads(app)).to_be(1)
 end)
 
@@ -74,14 +66,11 @@ test("a Codex chat whose model the catalog doesn't name lists Codex's commands a
 	settle(app)
 	app:type("role:textbox", "/")
 	settle(app)
-	-- Its own agent asked (not none, which left Zeron's commands alone).
 	expect(app:state("calls")).to_contain("invocations:codex:s3")
 	expect(app:has('role:option "/review"')).to_be(true)
 	expect(app:has('role:option "/compact"')).to_be(true)
-	-- Codex's skills aren't among its commands: `/` lists them by default.
 	expect(app:has('role:option "Code Review"')).to_be(true)
 	expect(app:has('role:option "/settings"')).to_be(true)
-	-- Its "Separate / commands" turned on keeps them for `$`.
 	app:key("Escape")
 	app:fill("role:textbox", "")
 	settle(app)
@@ -103,12 +92,9 @@ test("a command picked lands as its token and is sent as its reference; one type
 	expect(app:text("role:textbox")).to_be("/review ")
 	app:type("role:textbox", "the branch, then /compact by hand")
 	settle(app)
-	-- (No menu over it: Enter sends. Escape here would give the keyboard
-	-- back to the window.)
 	expect(app:has("role:option")).to_be(false)
 	app:key("Enter")
 	settle(app)
-	-- (It goes to the host as it joins the transcript.)
 	expect(app:wait('~"the branch"', { timeout_ms = 2000 })).to_be(true)
 	local calls = app:state("calls")
 	expect(calls).to_contain("send:s2:[/review](zeron-invoke:7b226b696e64223a22636f6d6d616e64222c226e616d65223a22726576696577227d) the branch, then /compact by hand")
@@ -116,9 +102,6 @@ end)
 
 test("narrowing the list lights the row now at its top, and the arrows move the light", function()
 	local app = chat()
-	-- The lit row, by what Enter takes (the tree says nothing of a row's
-	-- `selected`); then the draft put back, and the light moved back to
-	-- that row, so the test goes on from where it was.
 	local function lit(): string?
 		local draft = app:text("role:textbox")
 		app:key("Enter")
@@ -174,7 +157,6 @@ test("skills sent in a prompt show in its bubble as their names, not as their re
 	expect(app:wait('~"and again"', { timeout_ms = 2000 })).to_be(true)
 	local bubble = app:tree("#transcript")
 	expect(bubble:find("zeron-invoke", 1, true)).to_be(nil)
-	-- (A skill's chip by its name alone: no `$`.)
 	expect(bubble:find("$code-review", 1, true)).to_be(nil)
 	local _, shown = string.gsub(bubble, "code%-review", "")
 	expect(shown >= 2).to_be(true)
@@ -185,7 +167,6 @@ test("a draft whose last word is a trigger nothing matches still sends on Enter"
 		local app = chat()
 		app:type("role:textbox", words)
 		settle(app)
-		-- (Its list shows, with nothing in it.)
 		expect(app:has("#mention-popover")).to_be(true)
 		expect(app:has("role:option")).to_be(false)
 		app:key("Enter")
@@ -202,10 +183,8 @@ test("Zeron's own commands end the `/` list, named clear of the agent's, and onl
 	expect(app:has('role:option "/model"')).to_be(true)
 	expect(app:has('role:option "/stop"')).to_be(true)
 	expect(app:has('~"Zeron: open settings"')).to_be(true)
-	-- The agent has a `/new`: it keeps it, and Zeron's is `/zeron:new`.
 	expect(app:has('role:option "/new"')).to_be(true)
 	expect(app:has('role:option "/zeron:new"')).to_be(true)
-	-- A new chat (no session): none of a chat's own.
 	app:key("Escape")
 	app:fill("role:textbox", "")
 	app:command("go_home")
@@ -237,11 +216,7 @@ test("one of Zeron's own picked runs at once, its token gone and the rest kept; 
 	expect(app:text("role:textbox")).to_be("")
 end)
 
--- (`/rename` opens the sidebar's rename, which reads the host's places:
--- the fixture has none, so it's left to the app.)
 test("every one of Zeron's own runs from the chat page without an error", function()
-	-- (The fixture's agent has a `/new` of its own, so Zeron's is
-	-- `/zeron:new`: `/new` goes to the agent, as it should.)
 	for _, name in { "model", "resume", "settings", "files", "terminal", "zeron:new" } do
 		local app = chat()
 		app:type("role:textbox", `/{name}`)
@@ -256,7 +231,6 @@ end)
 
 test("a trigger closed, deleted and typed again opens its list again", function()
 	local app = chat()
-	-- (Shown: the popover in the tree and not hidden.)
 	local function shown(): boolean
 		for line in app:tree():gmatch("[^\n]+") do
 			if line:find("mention-popover", 1, true) and not line:find(" hidden", 1, true) then
@@ -271,7 +245,6 @@ test("a trigger closed, deleted and typed again opens its list again", function(
 		app:type("role:textbox", trigger)
 		settle(app)
 		expect(shown()).to_be(true)
-		-- (Closed first, as Escape or a click away closes it.)
 		app:key("Escape")
 		settle(app)
 		expect(shown()).to_be(false)
@@ -281,7 +254,6 @@ test("a trigger closed, deleted and typed again opens its list again", function(
 		app:type("role:textbox", trigger)
 		settle(app)
 		expect(shown()).to_be(true)
-		-- (After words too: a space, then the trigger.)
 		app:fill("role:textbox", "look at ")
 		settle(app)
 		app:type("role:textbox", trigger)

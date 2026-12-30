@@ -1,5 +1,3 @@
-//! Comparative tests against the pre-change pump from 94cc6753 (also the
-//! document-pump behavior at main 67c960f4). Both run the same byte transport.
 use super::*;
 use std::{
     io,
@@ -14,7 +12,7 @@ use tokio::io::{DuplexStream, ReadBuf};
 use tokio::time::{Instant, Sleep};
 use tokio_tungstenite::tungstenite::protocol::Role;
 
-#[allow(clippy::collapsible_if)] // Keep the baseline control flow unchanged.
+#[allow(clippy::collapsible_if)]
 async fn original_pump<S, T>(
     ws: WebSocketStream<S>,
     mut out_rx: mpsc::Receiver<T>,
@@ -108,7 +106,6 @@ impl AsyncRead for MeteredIo {
         });
         let result = Pin::new(&mut self.inner).poll_read(cx, &mut chunk);
         let n = chunk.filled().len();
-        // ReadBuf::take initialized and filled this prefix of the original.
         unsafe {
             buf.assume_init(n);
         }
@@ -249,8 +246,6 @@ async fn slow_download_must_complete_without_reconnecting() {
 
 #[tokio::test(start_paused = true)]
 async fn buffered_upload_gets_pongs_before_the_message_finishes() {
-    // The entire message fits in the local send buffer. Only the remote end
-    // sees the 2 KiB/s bottleneck, just like a kernel/proxy buffering an uplink.
     let (client, peer) = tokio::io::duplex(256 * 1024);
     let (client, progress) = ProgressIo::new(client);
     let socket = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
@@ -265,7 +260,6 @@ async fn buffered_upload_gets_pongs_before_the_message_finishes() {
         |v| v,
         |v| matches!(v, WsMessage::Text(_)).then_some(v),
     ));
-    // UTF-8 characters cross fragment boundaries; reassembly must preserve them.
     let text = "€".repeat(44_000);
     tx.send(WsMessage::Text(text.clone())).await.unwrap();
     let server = tokio::spawn(async move {
@@ -351,8 +345,19 @@ async fn idle_traffic(original: bool) -> (u64, u64) {
 
 #[tokio::test(start_paused = true)]
 async fn healthy_idle_traffic_does_not_increase() {
-    let baseline = idle_traffic(true).await;
-    let current = idle_traffic(false).await;
-    assert_eq!(current, baseline);
-    assert_eq!(current, (400, 240), "40 masked pings and 40 unmasked pongs");
+    let pings = |(sent, received): (u64, u64)| {
+        let n = sent / 10;
+        assert_eq!((sent, received), (n * 10, n * 6), "masked pings and unmasked pongs");
+        assert!(
+            (40..=41).contains(&n),
+            "a ping every 15 s for 601 s, on the wall clock's beat: {n}"
+        );
+        n
+    };
+    let baseline = pings(idle_traffic(true).await);
+    let current = pings(idle_traffic(false).await);
+    assert!(
+        current <= baseline + 1,
+        "{current} pings against {baseline}: one more at most, as the first lands on the wall clock's beat"
+    );
 }

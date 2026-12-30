@@ -1,24 +1,3 @@
--- A change, as Zeron's git pages draw one: a pull request's header and its
--- tabs, a list of changed files, a diff of one file (with a + on any line
--- to comment there, and what stands under a line: a thread, a comment
--- being written), its checks folded to a line, and what happened to it in
--- order (the activity). The gallery's git journey (demos/git_parts) and
--- the GitHub plugin draw from here, with data of their own: nothing here
--- knows a pull request, a person or a line until it is given one.
---
---   local git = require("@ds/git")
---   git.header({ state = "open", number = 1142, title = "…", author = who, branch = "x", base = "main", added = 3, removed = 1 }, narrow)
---   git.diff({ path = "a.rs", status = "modified", add = 1, del = 1 }, lines, { on_comment = … })
---   git.checks_block { list = checks, open = state }
---   git.activity(events, { branch = "x", base = "main" })
---
--- The vocabulary is Zeron's (pull_requests.rs row_status: Draft, Open,
--- Approved, Changes requested, Merge conflicts; Checks · n). Every piece has
--- two widths, the window's and a side pane's (`narrow`): Zeron's right pane
--- is 360 at its narrowest (settings.rs RIGHT_PANE_MIN), and the narrow
--- layout holds there: the header stacks, the tabs' badges drop under them,
--- the diff keeps one column of line numbers.
-
 local Badge = require("@self/badge")
 local material = require("@self/material")
 local Icon = require("@self/icon")
@@ -38,28 +17,16 @@ local lex = require("@self/syntax/lex")
 
 local M = {}
 
--- The pages' cards (a list of files, a diff, the checks) share one corner,
--- and a border of one: what sits against a card's edge inside it derives
--- its own corner from these (README rule 5).
 M.RADIUS = "$radius.xl"
 M.EDGE = 1
--- Where a card's words start from its outer edge: its edge and its
--- padding. Words over a card (a commit's head over its files) start here,
--- the card's box hanging past them (text on text, not box on box).
 function M.text_inset(): number
 	return ((ui.theme.get("space.3") :: number?) or 12) + M.EDGE
 end
--- A card head's trailing controls: their inset from its inner edge, the
--- gap between them, and how far in from the card's outer edge they end
--- (what a band over the card ends on, so the two rows' last controls share
--- one right edge).
 M.HEAD_END, M.HEAD_GAP = "$space.2", "$space.1"
 function M.end_inset(): number
 	return ((ui.theme.get("space.2") :: number?) or 8) + M.EDGE
 end
 
--- A git glyph (an icon's name, or a node: a ring) in a quiet disc, as the
--- settings rows lead with one; `size` 32 (a row's) or 24 (the activity's).
 function M.glyph(inside: any, tone: string?, size: number?): Node
 	local d = size or 32
 	return ui.row {
@@ -79,28 +46,19 @@ local function quiet(text: string): Node
 	return ui.text { text, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" }
 end
 
--- A pull request, as its header says it.
 export type Header = {
 	state: string,
 	number: number,
 	title: string,
-	-- Who opened it, and when ("2 hours ago"; or a node of its own).
 	author: people.Who?,
 	opened: (string | Node)?,
-	-- From which branch into which, and the size of the change.
 	branch: string?,
 	base: string?,
 	added: number?,
 	removed: number?,
-	-- What stands at the header's end (a link out, a refresh): after the
-	-- title, or, narrow, at the end of its first line.
 	actions: Node?,
 }
 
--- The pull request's header, as every page of it opens: its title with its
--- state and number after it, and under it who opened it, when, from which
--- branch into which, and the size of the change. Narrow, who on a line of
--- its own, the title wrapping before the badge.
 function M.header(pr: Header, narrow: boolean?): Node
 	local who: { Node } = {}
 	if pr.author then
@@ -120,7 +78,6 @@ function M.header(pr: Header, narrow: boolean?): Node
 		end
 	end
 	local stat = if pr.added or pr.removed then Badge.DiffStat { added = pr.added or 0, removed = pr.removed or 0 } else nil
-	-- Parts on one line, a dot between each part there is.
 	local function dotted(parts: { { Node } }): { Node }
 		local out: { Node } = {}
 		for _, part in parts do
@@ -135,9 +92,6 @@ function M.header(pr: Header, narrow: boolean?): Node
 		end
 		return out
 	end
-	-- The first line: the title, its state and number right after it, and
-	-- the actions at the far end. (As a list with no hole: a header with no
-	-- actions has none.)
 	local first: { any } = { w_full = true, gap = "$space.3", items = "center" }
 	table.insert(first, Text { pr.title, style = "heading", wrap = true, heading = 1, shrink = 1, min_w = 0 })
 	table.insert(first, Badge.PullRequest { state = pr.state :: any, number = pr.number, size = "md" })
@@ -146,8 +100,6 @@ function M.header(pr: Header, narrow: boolean?): Node
 		table.insert(first, pr.actions)
 	end
 	local lines: { Node } = { ui.row(first) }
-	-- Under it, who and when · where · how much: on one line at the
-	-- window's width, who on a line of its own at a side pane's.
 	local rest = if narrow then { dotted({ who }), dotted({ where, if stat then { stat } else {} }) } else { dotted({ who, where, if stat then { stat } else {} }) }
 	for _, line in rest do
 		if #line > 0 then
@@ -157,18 +109,12 @@ function M.header(pr: Header, narrow: boolean?): Node
 	return ui.column { w_full = true, gap = "$space.2", table.unpack(lines) }
 end
 
--- The page's tabs, with what stands at the far end of their rule (the
--- checks and review badges); narrow, the badges on a line under the tabs.
 export type TabsProps = {
 	value: State<string>,
 	options: { any },
 	badges: { Node },
 	narrow: boolean?,
-	-- The row's inset past its hairline (the cards' text edge, less a
-	-- tab's own label padding, so the first label's ink lands on it).
 	inset: any?,
-	-- Under them at a pane's width, the badges' own (a pill's words on the
-	-- same edge).
 	trail_inset: any?,
 }
 
@@ -185,15 +131,8 @@ function M.tabs(o: TabsProps): Node
 	return Tabs { value = o.value, label = locale.t("ds.git.pull_request") :: any, options = o.options, trail = trail, inset = o.inset }
 end
 
--- A changed file: its path, its status (Zeron's: added, modified, deleted,
--- renamed, conflict) and the lines it adds and takes.
 export type File = { path: string, status: string, add: number, del: number }
 
--- A changed file, as a list row: its status letter, its path (fading if
--- long; `label` in its place, a file's own name under its folder's
--- header), what it adds and takes; `check` puts a staging box before it.
--- `opts`: its height and side room, when it stands inset in a list (the
--- Changes list's: a 30-point row, its words on the card's column).
 function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, px: any? }?): Node
 	return ui.row {
 		w_full = true,
@@ -206,8 +145,6 @@ function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, p
 		FadeText {
 			label or f.path,
 			grow = 1,
-			-- (A name, as the file tree and the file's head have it: the
-			-- interface's face, not code's.)
 			text_size = "$font.size.md",
 			color = if f.status == "deleted" then "$text.tertiary" else "$text.primary",
 		},
@@ -215,10 +152,6 @@ function M.file_row(f: File, check: Node?, label: string?, opts: { h: number?, p
 	}
 end
 
--- A card of rows with a title row over them, as the settings' groups are
--- built, for lists that aren't settings: files, checks. `faded(i)` says
--- the hairline over row `i` is not drawn (a ringed row keeps the lines
--- next to it from crowding its ring); its room stays, so nothing moves.
 function M.card(head: Node?, rows: { Node }, faded: ((i: number) -> boolean)?): Node
 	local items: { any } = {}
 	if head then
@@ -252,14 +185,10 @@ function M.card(head: Node?, rows: { Node }, faded: ((i: number) -> boolean)?): 
 	}
 end
 
--- The hairline across a card, edge to edge, between its parts.
 function M.rule(): Node
 	return ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true }
 end
 
--- A card of the pages' corner, fill and edge round what it is given: `fill`
--- grows into the room it stands in (a diff beside a list), `padded` sets its
--- words in from its edge (a description).
 export type FrameProps = { id: string?, fill: boolean?, padded: boolean?, [number]: Child }
 
 function M.frame(props: FrameProps): Node
@@ -283,15 +212,6 @@ function M.frame(props: FrameProps): Node
 	}
 end
 
--- A chevron that turns to `angle()` (degrees) in a slot its own size: it
--- rotates about its own centre, so its ink never moves as it turns. Room
--- beside it is the caller's, outside the slot: padding inside a turning
--- box moves its centre, and the glyph swings round it.
--- (`angle`: 0 open, pointing down; -90 folded, pointing along the line.)
--- At rest it is never rotated: each state draws its own icon, and only
--- the turn between them rotates, from where it pointed into 0. A node
--- left rotated is a layer of its own, drawn apart every frame anything
--- around it moves (a panel's edge dragged): one per fold of a list.
 function M.chevron(angle: () -> number, size: number?, duration: number?): Node
 	local d = size or 14
 	local folded = ui.computed(function(): boolean
@@ -324,15 +244,7 @@ function M.chevron(angle: () -> number, size: number?, duration: number?): Node
 	}
 end
 
--- The files of the change as a list to choose from, each row a button; the
--- chosen one (the diff beside it is its) on the design system's flat
--- selection wash, the sidebar's and the settings nav's (`zeron.selected
--- .flat.bg`), and a row under the pointer on the hover wash. Each washes
--- the whole row, edge to edge, as the folders' bands do: no inset, no
--- corner of its own, no hairlines.
 local ListRow = require("@self/list_row").ListRow
--- (The design system's list row, ds/list_row: the sidebar's flat wash,
--- edge to edge in its card, the one recipe every list hovers by.)
 local function Selectable(props: { row: Node, chosen: () -> boolean, label: string, on_click: () -> (), class: string?, rounded: any? }): Node
 	return ListRow {
 		class = props.class,
@@ -347,8 +259,6 @@ function M.selectable(row: Node, chosen: () -> boolean, label: string, on_click:
 	return Selectable { row = row, chosen = chosen, label = label, on_click = on_click, class = class }
 end
 
--- For `M.card`: the hairline over row `i` goes when that row or the one
--- above it is the chosen one.
 function M.faded(chosen: () -> number): (i: number) -> boolean
 	return function(i: number): boolean
 		local c = chosen()
@@ -370,7 +280,6 @@ function M.files_list(list: { File }, chosen: State<number>, head: Node?): Node
 	end))
 end
 
--- Narrow, the same choice as a select over the diff.
 function M.files_select(list: { File }, chosen: State<number>): Node
 	local options: { any } = {}
 	for i, f in list do
@@ -379,13 +288,8 @@ function M.files_select(list: { File }, chosen: State<number>): Node
 	return Select { value = chosen, options = options, name = locale.t("ds.git.file") :: any, size = "sm", w_full = true }
 end
 
--- A diff's line: what it is (" " context, "+" added, "-" removed, "hunk"
--- a hunk's header), its old and new numbers, its text.
 export type Line = { kind: string, old: number?, new: number?, text: string }
 
--- A unified diff of one file (its text from its first `@@` on) as lines:
--- each numbered on its side, a hunk's header as it is. `max`: at most so
--- many (a long file's diff is cut there, said by the caller).
 function M.parse(text: { string } | string, max: number?): { Line }
 	local out: { Line } = {}
 	local old, new = 0, 0
@@ -401,7 +305,6 @@ function M.parse(text: { string } | string, max: number?): { Line }
 		end
 		local first = string.sub(line, 1, 1)
 		if first == "\\" then
-			-- "\ No newline at end of file": not a line of either side.
 			return
 		elseif first == "+" then
 			table.insert(out, { kind = "+", new = new, text = string.sub(line, 2) })
@@ -427,14 +330,10 @@ function M.parse(text: { string } | string, max: number?): { Line }
 	return out
 end
 
--- A line's key, for a comment on it: the new line's number, or the old
--- one's for a line taken out ("n42", "o42").
 function M.line_key(l: Line): string
 	return if l.new then `n{l.new}` else `o{l.old}`
 end
 
--- A line's text as the diff draws it: tabs at the app's tab stops
--- (changes.rs DIFF_TAB_SIZE, 4 columns).
 local TAB = 4
 local function expand(text: string): string
 	if not string.find(text, "\t", 1, true) then
@@ -455,19 +354,11 @@ local function expand(text: string): string
 end
 M.expand = expand
 
--- How diffs are read, as the person last chose (Changes' and a pull
--- request's alike, the toolbar's toggles): side by side or one over the
--- other, and long lines wrapped or scrolled.
 M.prefs = {
 	split = ui.persist("ds.git.diff_split", false),
 	wrap = ui.persist("ds.git.diff_wrap", false),
 }
 
--- A diff's lines coloured as their language is (ds/syntax: the editor's
--- own highlighters), worked out once per list of lines, the first time
--- one of them is drawn: each line's runs by its index (none for a hunk's
--- header). A hunk starts the lexer afresh (a comment open across one
--- isn't known); a language Zeron doesn't colour, none at all.
 export type Run = { text: string, color: string }
 local painted: { [any]: any } = setmetatable({}, { __mode = "k" }) :: any
 local TEXT = lex.C.text
@@ -515,9 +406,6 @@ function M.highlight(lines: { Line }, path: string?): { [number]: { Run } }?
 	return out
 end
 
--- A diff side by side: each hunk's header, then its lines paired, what
--- was taken out on the left beside what was put in on the right, a line
--- unchanged on both. `at`: each side's index in `lines` (for its colours).
 export type Pair = { hunk: Line?, left: Line?, right: Line?, li: number?, ri: number? }
 function M.pairs(lines: { Line }): { Pair }
 	local out: { Pair } = {}
@@ -551,22 +439,13 @@ function M.pairs(lines: { Line }): { Pair }
 	return out
 end
 
--- The gutter: the +'s own slot first (the design system's, so nothing
--- moves as it shows), the line numbers (36 each, room for four figures)
--- and the sign (16). Its width is where the code's text starts, and so
--- where a block under a line starts its words.
 local NUM, SIGN = 36, 16
 function M.gutter(narrow: boolean?): number
 	return Inline.SLOT + (if narrow then NUM else NUM * 2) + SIGN
 end
 
--- Row heights a list of a diff can know: a hunk's header, a line.
 M.HUNK_H, M.LINE_H = 24, 22
 
--- One line of the diff. With `on_comment`, the + shows in its slot at the
--- line's start under the pointer, to say something about it.
--- The text of a line: its colours (`runs`), or plain; scrolled sideways
--- whole, or wrapped (`wrap`) to the room it has.
 local function code(l: Line, runs_of: { Run }?, wrap: boolean?): Node
 	local base: { [any]: any } = {
 		literal = true,
@@ -590,10 +469,6 @@ local function code(l: Line, runs_of: { Run }?, wrap: boolean?): Node
 end
 M.code = code
 
--- A line's mark, as a comment left on it says (`mark`: nil none, "on" a
--- comment rests on it, "lit" its chip is pointed at or a range is being
--- chosen over it): a quiet bar at its start, and, lit, the accent's wash
--- over it. Drawn over the line, taking no room.
 local function mark_of(mark: (() -> string?)?): Node?
 	if not mark then
 		return nil
@@ -629,12 +504,6 @@ local function mark_of(mark: (() -> string?)?): Node?
 end
 M.mark_of = mark_of
 
--- `slot`, `row`: what more the gutter's + and the line itself take (a
--- range dragged from the +, over lines: ds/git_changes). A drag from the +
--- keeps it there till it ends, wherever the pointer goes.
-
--- The +'s props, with a drag of its own kept: `dragging` set while one it
--- started goes on.
 local function add_props(base: { [string]: any }, extra: { [string]: any }?, dragging: State<boolean>): { [string]: any }
 	if not extra then
 		return base
@@ -689,11 +558,6 @@ local DiffLine = ui.component(function(props: { line: Line, narrow: boolean?, on
 		table.insert(numbers, ui.text { if l.new then tostring(l.new) else "", w = NUM, shrink = 0, align = "right", font = "$font.mono", text_size = "$font.size.xs", color = "$text.tertiary", tabular = true })
 	end
 	table.insert(numbers, ui.text { if l.kind == " " then "" else l.kind, w = SIGN, shrink = 0, align = "center", font = "$font.mono", text_size = "$font.size.sm", color = ink })
-	-- (The children as one list, unpacked last: an unpacked list in the
-	-- middle of a table gives only its first item.) The text is never cut:
-	-- the diff scrolls sideways, as the app's does (long-line wrapping is a
-	-- toolbar choice there), so a long line can be read to its end. Its
-	-- label is the line as a diff writes it, sign first.
 	local kids: { Node } = numbers
 	table.insert(kids, code(l, props.runs, props.wrap))
 	local mark = mark_of(props.mark)
@@ -704,7 +568,6 @@ local DiffLine = ui.component(function(props: { line: Line, narrow: boolean?, on
 		class = "diff-line",
 		label = `{if l.kind == " " then " " else l.kind}{l.text}`,
 		w_full = true,
-		-- (Wrapped, as tall as its text, its numbers on its first line.)
 		h = if props.wrap then nil else M.LINE_H,
 		min_h = if props.wrap then M.LINE_H else nil,
 		items = if props.wrap then "start" else "center",
@@ -725,10 +588,6 @@ local DiffLine = ui.component(function(props: { line: Line, narrow: boolean?, on
 end)
 M.DiffLine = DiffLine
 
--- A hunk's header as a row of the diff, on the quiet wash. (Cut at the
--- card's edge where it runs long, as the lines are.)
--- Its ranges quiet, then the code it's in (git's context: the function or
--- the type the hunk falls inside), as the line's text is.
 function M.hunk_row(l: Line): Node
 	local ranges, context = string.match(l.text, "^(@@ [^@]* @@)%s*(.*)$")
 	return ui.row {
@@ -747,14 +606,9 @@ function M.hunk_row(l: Line): Node
 	}
 end
 
--- A pair of lines side by side (`M.pairs`): each half its number, sign
--- and text, on its own wash; a half with no line (a line only put in, or
--- only taken out) a quiet blank. Comments go on the right: what's said
--- is said of the change as it now stands.
 local function half(l: Line?, side: string, runs_of: { Run }?, wrap: boolean?, slot: Node?): Node
 	if not l then
 		return ui.row {
-			-- (Halves of one width: none of their own, the room shared.)
 			w = 0,
 			grow = 1,
 			min_w = 0,
@@ -834,35 +688,19 @@ local SplitLine = ui.component(function(props: { pair: Pair, left_runs: { Run }?
 end)
 M.SplitLine = SplitLine
 
--- What a block under a line is given to build itself with: where the
--- code's text starts (its words start there too), whether another block
--- stands right above it (then it draws no top hairline of its own), and
--- the scroll it stands in, for a block that must be seen as it opens.
 export type BlockCtx = { inset: number, joined: boolean, reveal: Inline.Reveal? }
 
--- A block under a line: what kind it is (a key for it among the others on
--- the line: "thread", "composer"), and how to build it.
 export type Block = { kind: string, build: (ctx: BlockCtx) -> Node }
 
 export type Diff = {
 	narrow: boolean?,
-	-- What stands under a line (a thread on it, a comment being written),
-	-- by its key: each a block, built with its context, top to bottom.
 	after: ((key: string) -> { Block }?)?,
-	-- Asked to comment on a line.
 	on_comment: ((key: string, line: Line) -> ())?,
-	-- The scroll the diff stands in (its element and offset), so a block
-	-- opening under a line can bring itself into view.
 	reveal: Inline.Reveal?,
-	-- What stands at the end of the card's head (a link out).
 	actions: Node?,
-	-- Under the lines, inside the card (a long diff cut short, said so).
 	foot: Node?,
 }
 
--- The card's head over a file's diff: its status, its path, what it adds
--- and takes, and `actions` at its end. As tall as the files' card's head,
--- so beside it the two cards' first rows share a line.
 function M.diff_head(f: File, actions: Node?): Node
 	return ui.row {
 		w_full = true,
@@ -878,17 +716,8 @@ function M.diff_head(f: File, actions: Node?): Node
 	}
 end
 
--- A diff of one file, unified: its hunks' headers, then their lines, each
--- with its old and new numbers, added lines on the success's wash, removed
--- on the danger's. Narrow, one column of numbers (the new line's, or the
--- old one's for a line taken out). Every line is built: for a long diff,
--- the virtualized list (ds/git_changes) draws only what is seen.
 function M.diff(f: File, list: { Line }, opts: Diff?): Node
 	local o: Diff = opts or {}
-	-- The room the lines scroll in: a block under a line keeps to its
-	-- width, not the longest line's. (The diff scrolls sideways as one
-	-- column, so a block moves with it; the editor keeps its blocks outside
-	-- the text's own scroll.)
 	local room = ui.ref()
 	local inset = M.gutter(o.narrow)
 	local lines: { Node } = {}
@@ -906,10 +735,6 @@ function M.diff(f: File, list: { Line }, opts: Diff?): Node
 					end
 					else nil,
 			})
-			-- What stands under it, as `after` says now: each block its
-			-- place's and kind's, so a comment opening under one line leaves
-			-- the diff and every other block where they are. (A thread that
-			-- takes a closed composer's place is a block of its own.)
 			local after = o.after
 			if after then
 				local slots = ui.computed(function(): { string }
@@ -927,8 +752,6 @@ function M.diff(f: File, list: { Line }, opts: Diff?): Node
 						if not b then
 							return ui.div {}
 						end
-						-- (16 short of the room: a band's end keeps its own padding's
-						-- worth of room from the card's edge, where a line runs to it.)
 						return ui.div {
 							w = function(): number
 								return (room.width or 600) - 16
@@ -948,9 +771,6 @@ function M.diff(f: File, list: { Line }, opts: Diff?): Node
 		end
 	end
 	local rows: { Node } = {
-		-- The lines scroll sideways as one, their washes running the whole
-		-- way; a line past the edge is cut there, plainly (no fade: the
-		-- card's edge is the edge), and scrolls into view.
 		ui.scroll_x {
 			id = "diff-lines",
 			ref = room,
@@ -964,11 +784,6 @@ function M.diff(f: File, list: { Line }, opts: Diff?): Node
 	return M.card(M.diff_head(f, o.actions), rows)
 end
 
--- The checks on a commit: each what it is, how it stands (passed in how
--- long, running, or what failed), and a way to its log. `state` is
--- "passing", "failing" or "running" (anything else: a quiet glyph, as
--- one skipped or cancelled); `link`, what the way to its log says
--- ("Log", "See what failed" by default); `on_open`, where it goes.
 export type Check = { name: string, state: string, detail: string, link: string?, on_open: (() -> ())? }
 
 local function check_lead(state: string, size: number?): Node
@@ -1001,10 +816,6 @@ function M.checks(list: { Check }): Node
 	return Settings.Group(rows :: any)
 end
 
--- How the checks stand, in a few words: "2 of 3 passed", and what to
--- know without opening them: "Tests failed", or "Tests running".
--- With more than one failed (or running), the first named and how many
--- more: "core-tests +2 failed".
 function M.checks_summary(list: { Check }): (string, string?, string)
 	local passed = 0
 	local failing: Check? = nil
@@ -1033,13 +844,6 @@ function M.checks_summary(list: { Check }): (string, string?, string)
 	return locale.s("ds.git.passed_of", { passed = tostring(passed), total = tostring(#list) }), called, outcome
 end
 
--- The checks as a block that folds: one line, the outcome's glyph, how
--- they stand and what failed, a chevron; open, the checks themselves and
--- the log of the one that failed (`log`). `open` is the caller's (the
--- gallery remembers it, as the app would). It opens and closes as the
--- design system's trees do (height, 200 ms, out quart). `summary` says
--- something else on its second line (there are no checks: "No checks
--- reported"); `empty`, what it says open with none.
 export type ChecksBlock = { list: { Check }, open: State<boolean>, log: Node?, summary: string?, empty: string? }
 
 function M.checks_block(o: ChecksBlock): Node
@@ -1096,9 +900,6 @@ function M.checks_block(o: ChecksBlock): Node
 			items = "start",
 			gap = "$zeron.space.hair",
 			ui.text { locale.t("ds.git.checks"), text_size = "$font.size.md", line_height = "$font.line.md", weight = "$font.weight.medium", color = "$text.primary" },
-			-- One line, how they stand and what to know, fading at its end
-			-- where it runs long (never wrapping); the outcome is the glyph's
-			-- to say, so the words stay quiet.
 			FadeText {
 				if called then `{summary} · {called}` else summary,
 				literal = true,
@@ -1108,14 +909,10 @@ function M.checks_block(o: ChecksBlock): Node
 				color = "$text.secondary",
 			},
 		},
-		-- (The whole row opens it, its chevron says so: no words for it.)
-		-- The chevron turns over as the block opens, in a slot of its own.
 		M.chevron(function(): number
 			return if open:get() then 180 else 0
 		end, 16, 200),
 	}
-	-- Closed, the body holds nothing (a box of no height with children in
-	-- it is a layout warning); the column's height eases between the two.
 	local body = ui.column {
 		id = "checks-body",
 		w_full = true,
@@ -1138,7 +935,6 @@ function M.checks_block(o: ChecksBlock): Node
 	}
 end
 
--- A check's log, as a quiet panel of mono lines.
 function M.log(lines: { string }): Node
 	local rows: { Node } = {}
 	for _, s in lines do
@@ -1154,12 +950,6 @@ function M.log(lines: { string }): Node
 	}
 end
 
--- What happened to a pull request, in order: its commits (a run of them as
--- one event, so comments stand out), each comment, the checks' outcome,
--- each verdict, and the merge. Each with who and when (`at`, seconds since
--- the epoch). A comment's `where` is the line it's on, `on_where` a way
--- there (named `where_label`); `content` stands in for its words (its
--- markdown); `verb` says what someone did in other words than the kind's.
 export type Event = {
 	kind: "commits" | "comment" | "checks" | "review" | "merged",
 	at: number,
@@ -1176,12 +966,10 @@ export type Event = {
 	verb: string?,
 }
 
--- Where an activity's pull request goes: its branch, and its base.
 export type ActivityOpts = { branch: string?, base: string? }
 
 local LEAD = 24
 
--- An event's first line: who, what they did, and when.
 local function line(e: Event, what: string | Message, extra: Node?): Node
 	return ui.row {
 		w_full = true,
@@ -1196,7 +984,6 @@ local function line(e: Event, what: string | Message, extra: Node?): Node
 	}
 end
 
--- A quiet card under an event's line (a comment's words, a run of commits).
 local function note(...: Node): Node
 	return ui.column {
 		w_full = true,
@@ -1211,12 +998,10 @@ local function note(...: Node): Node
 	}
 end
 
--- What someone said, in a note: their own content, or the words as text.
 local function said(e: Event): Node
 	return note(e.content or ui.text { e.body or "", literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.primary", wrap = true })
 end
 
--- Where a comment is, as a mono chip: a link to it when it goes somewhere.
 local function where_chip(e: Event): Node
 	local chip = Badge.Badge { e.where or "", mono = true }
 	if not e.on_where then
@@ -1313,7 +1098,6 @@ local function event(e: Event, last: boolean, o: ActivityOpts): Node
 		gap = "$space.3",
 		items = "start",
 		pb = if last then 0 else "$space.4",
-		-- The lead on the window's own fill, so the trunk passes behind it.
 		ui.div { w = LEAD, h = LEAD, shrink = 0, rounded = "$radius.full", bg = "$zeron.window", items = "center", justify = "center", lead },
 		ui.column { grow = 1, min_w = 0, body },
 	}
@@ -1328,7 +1112,6 @@ function M.activity(events: { Event }, opts: ActivityOpts?): Node
 	return ui.column {
 		w_full = true,
 		relative = true,
-		-- The trunk down the leads, from the first's middle to the last's.
 		ui.div {
 			absolute = true,
 			left = LEAD / 2 - 0.5,

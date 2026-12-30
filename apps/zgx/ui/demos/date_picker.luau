@@ -1,10 +1,6 @@
--- Date picker: a day and its time, from today on; a day alone; nothing
--- chosen yet.
-
 local ds = require("@ds")
 local kit = require("@demos/kit")
 
--- Tomorrow at 9 on this Mac's clock, to start from.
 local function tomorrow_at_nine(): number
 	local d = os.date("*t", os.time()) :: any
 	local wall = os.time({ year = d.year, month = d.month, day = d.day + 1, hour = 9, min = 0, sec = 0 })
@@ -18,7 +14,6 @@ local when = ui.state("dpk_when", tomorrow_at_nine() :: number?)
 local day = ui.state("dpk_day", tomorrow_at_nine() :: number?)
 local empty = ui.state("dpk_empty", nil :: number?)
 
--- What a picker holds, in words.
 local function says(value: State<number?>): Node
 	return ds.Text {
 		function(): string

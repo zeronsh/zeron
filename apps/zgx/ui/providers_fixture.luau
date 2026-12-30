@@ -1,15 +1,6 @@
--- Your agents, mounted on its own with agents made up here (no engine in a
--- test host): the step tests/providers_stability.test.luau drives. The
--- host's calls (account/agents) are stubbed to change this data as the
--- engine would; `ui.command`s change it as the engine would on its own (an
--- account signed in elsewhere, one removed). Here, beside app.luau, as a
--- mounted script loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
--- Addresses plain to start (hiding is the app's default): the tests read
--- them, and private_text's turn hiding on themselves.
 ds.PrivateText.hidden:set(false)
 local agents = require("@account/agents")
 local providers = require("@screens/onboarding/providers")
@@ -42,9 +33,6 @@ local model: { any } = {
 	agent("pi", "Pi", "pi", {}),
 }
 
--- What the host would publish: each agent with its accounts and sign-in.
--- (Also by agent, `accounts` and `logins`, the shape an earlier step read,
--- so this test ran against it too.)
 local function publish()
 	local list, by, logins = {}, {}, {}
 	for _, a in model do
@@ -72,7 +60,6 @@ local function find(id: string): any
 	return nil
 end
 
--- What the step asks of the engine, answered here.
 local said: { string } = {}
 local calls = ui.state("calls", "")
 local function note(what: string)
@@ -104,8 +91,6 @@ stub.switch = function() end
 stub.remove = function() end
 stub.install = function() end
 
--- What changes on the engine's side: an account signed in elsewhere, its
--- usage moving, one removed.
 ui.command {
 	id = "add_account",
 	title = "Add an account to Grok",

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "zeron-landing-staging",
+  "compatibility_date": "2026-07-01",
+  "routes": [{ "pattern": "site-staging.zeron.sh", "custom_domain": true }],
+  "workers_dev": true,
+  "build": { "command": "npm ci && npm run check && npm test" },
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "404-page"
+  }
+}

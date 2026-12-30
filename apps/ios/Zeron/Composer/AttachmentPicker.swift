@@ -2,8 +2,6 @@ import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Presents the attach menu (Photos / Camera / Files / Paste) and turns picks
-/// into `StagedImage`s: HEIC→JPEG, long side ≤ 2560px, ≤ 24 MB.
 final class AttachmentPicker: NSObject, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIDocumentPickerDelegate {
     private weak var host: UIViewController?
     private let completion: ([StagedImage]) -> Void

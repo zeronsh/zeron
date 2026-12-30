@@ -1,9 +1,3 @@
--- The sidebar, as one short list: every session, newest first, its title
--- and where it stands. It keeps Zeron's own module's interface (pin,
--- archive, rename, the rail) by wrapping it, and draws only the full
--- sidebar itself. Rows are keyed by session, so a session's state or title
--- moving changes its row in place.
-
 local original = require("@app-original/screens/shell/sidebar")
 local ds = require("@app/ds")
 local sessions = require("@app/account/sessions")
@@ -11,7 +5,6 @@ local route = require("@app/screens/shell/route")
 
 local M: any = {}
 
--- The 40 most recent, as the engine has them.
 local recent = ui.computed(function(): { any }
 	local list = table.clone(sessions.now:get().chats or {})
 	table.sort(list, function(a, b)

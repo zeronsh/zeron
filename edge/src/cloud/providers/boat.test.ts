@@ -82,7 +82,6 @@ describe("Boat provider wire format", () => {
 
   it("types a resume its disk doesn't fit, with the figure, never retried", async () => {
     const message = "This Sandbox needs 118.3 GiB of disk but the largest 'large' machine holds 111.8 GiB. Resume or fork it as a bigger type (--type).";
-    // Whatever code and hint it arrives with.
     for (const reply of [
       boatErr(409, "sandbox_too_big", { message }),
       boatErr(400, "bad_request", { message }),
@@ -97,8 +96,6 @@ describe("Boat provider wire format", () => {
 
   it("types the documented refusals without a figure", async () => {
     expect(boatFailure("type_too_small", "Too much data.")).toEqual({ kind: "disk_too_small" });
-    // Real Boat, a 400 on a resume to a smaller type: decimal GB with the base
-    // image in. The same machine read "needs 51.8 GiB" on its own size.
     expect(
       boatFailure(
         "type_too_small",
@@ -128,7 +125,6 @@ describe("Boat provider wire format", () => {
       hydrated: true
     });
     expect(await reading({ state: "archived", dataExpiredAt: "2026-10-15T00:00:00Z" })).toEqual({ state: "stopped", failure: { kind: "data_expired" } });
-    // As real machines have reported it.
     expect(
       await reading({ state: "archived", healthReason: "This sandbox's data was deleted 14 days after it stopped. Save a saved snapshot to keep data: boat snapshot bx_1 name" })
     ).toEqual({ state: "stopped", failure: { kind: "data_expired" } });

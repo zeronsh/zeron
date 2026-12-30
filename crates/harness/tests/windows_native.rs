@@ -1,5 +1,3 @@
-//! Windows-native ACP transport coverage. No npm download or credentials;
-//! `.cmd`/`.bat` shims launch through a wrapped cmd.exe with literal arguments.
 #![cfg(all(windows, feature = "native-fixture"))]
 
 use futures::StreamExt;
@@ -37,7 +35,6 @@ fn managed_process_protocol_progresses_with_one_blocking_worker() {
             lines.next_line().await.unwrap().unwrap()
         })
         .await;
-        // Release even when the progress assertion fails.
         child.start_kill().unwrap();
         child.wait().await.unwrap();
         let reply: Value = serde_json::from_str(&reply.expect("protocol I/O starved")).unwrap();
@@ -88,7 +85,6 @@ async fn native_launch_matches_tokio_argv_environment_cwd_and_path() {
         "%PATH% & | > < ^ ! $()",
     ];
     for clear in [false, true] {
-        // Search the explicit child PATH with the .exe suffix omitted.
         let name = exe.file_stem().unwrap();
         let mut native = Command::new(name);
         let mut baseline = tokio::process::Command::new(name);
@@ -169,7 +165,7 @@ unsafe extern "system" {
 }
 impl ProcessHandle {
     fn open(pid: u32) -> Self {
-        let handle = unsafe { OpenProcess(0x00100000, 0, pid) }; // SYNCHRONIZE
+        let handle = unsafe { OpenProcess(0x00100000, 0, pid) };
         assert!(
             !handle.is_null(),
             "open live fixture process: {}",
@@ -214,11 +210,15 @@ fn request(cwd: &Path, prompt: &str, resume: Option<&str>) -> RunRequest {
         auto_approve: false,
         access: Default::default(),
         plan: false,
+        code_mode: false,
+        zeron_mcp_only: false,
         attachments: Vec::new(),
         worktree: None,
         resume: resume.map(str::to_owned),
         env: Default::default(),
         extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
     }
 }
 
@@ -413,8 +413,6 @@ async fn process_exit_drains_buffered_output_despite_inherited_descendant_pipes(
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    // Like the protocol drivers, wait for pipe EOF before calling child.wait().
-    // Root-exit monitoring must terminate descendants independently of wait().
     tokio::time::timeout(Duration::from_secs(5), async {
         use tokio::io::AsyncReadExt;
         tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))
@@ -433,9 +431,6 @@ async fn process_exit_drains_buffered_output_despite_inherited_descendant_pipes(
     );
 }
 
-/// Runs only when spawned by `batch_overrides_launch_through_cmd`: records
-/// the argv the inner program received under the batch shim (everything after
-/// the `--` separator, so agent-shaped flags stay literal filters).
 #[test]
 fn batch_override_helper() {
     let Some(file) = std::env::var_os("ZERON_TEST_BATCH_ARGS_FILE") else {
@@ -481,9 +476,6 @@ async fn batch_overrides_launch_through_cmd() {
             other => panic!("unexpected harness: {other:?}"),
         };
         let _ = std::fs::remove_file(&received);
-        // The harness owns its child's environment; reach the helper through
-        // the inherited process env. No other test in this binary reads it.
-        // SAFETY: written before any child exists in this iteration.
         unsafe { std::env::set_var("ZERON_TEST_BATCH_ARGS_FILE", &received) };
         let (_steer, steering) = mpsc::channel(1);
         let controls = RunControls {
@@ -498,8 +490,6 @@ async fn batch_overrides_launch_through_cmd() {
             interrupt: CancellationToken::new(),
             turn: Default::default(),
         };
-        // Consume the whole stream: the shim cannot speak any agent protocol,
-        // so the run must fail loudly — but only AFTER a safe launch.
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             harness.run(request(dir.path(), "prompt & | > %PATH%", None), controls),
@@ -548,7 +538,6 @@ async fn batch_overrides_launch_through_cmd() {
             "{} let a prompt through a shell interpretation",
             harness.display_name()
         );
-        // SAFETY: no other test in this binary reads this variable.
         unsafe { std::env::remove_var("ZERON_TEST_BATCH_ARGS_FILE") };
     }
 }
@@ -557,8 +546,6 @@ async fn batch_overrides_launch_through_cmd() {
 async fn application_exit_without_destructors_kills_owned_processes() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let dir = tempfile::tempdir().unwrap();
-    // The owner is deliberately outside our job wrapper. It creates its own
-    // managed job, then exits without running Drop after the test opens handles.
     let mut owner = tokio::process::Command::new(fixture(dir.path()))
         .arg("--job-owner")
         .current_dir(dir.path())

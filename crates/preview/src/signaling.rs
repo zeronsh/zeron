@@ -1,5 +1,3 @@
-//! The coordinator receives presence, catalogs and SDP only. Reconnects obtain
-//! fresh credentials and clear the previous connection's remote routes/peers.
 use crate::{
     catalog::Catalog,
     peer::{OutgoingSignal, Peers, Signal},
@@ -53,11 +51,6 @@ pub async fn run(
     .await
 }
 
-/// [`run`], wakeable: a device whose network changed or that comes back
-/// from suspension (a phone) notifies `wake`. Waiting to reconnect, it
-/// redials at once; connected, it proves the socket with a ping and redials
-/// if nothing answers within [`WAKE_PROBE`] — rather than leaning on the
-/// 40s lease while the socket may be dead.
 pub async fn run_with_wake(
     config: Config,
     catalog: Catalog,
@@ -78,7 +71,6 @@ pub async fn run_with_wake(
     .await
 }
 
-/// [`run_with_wake`] for a phone that lets go of its socket while nobody's using it.
 pub async fn run_unless_resting(
     config: Config,
     catalog: Catalog,
@@ -101,14 +93,8 @@ pub async fn run_unless_resting(
     .await
 }
 
-/// Whether this device is in the middle of a provider sign-in whose
-/// callback rides the direct connection.
 pub type SigningIn = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// [`run_with_wake`] for an engine: while `signing_in` holds, it joins as a
-/// sign-in, which the coordinator admits past its per-user device limit (a
-/// user's idle Cloud machines and phones can fill it). Notify `wake` when a
-/// sign-in starts so a refused device redials at once.
 pub async fn run_signing_in(
     config: Config,
     catalog: Catalog,
@@ -122,7 +108,6 @@ pub async fn run_signing_in(
     run_signing_in_unless_resting(config, catalog, peers, outgoing, stop, wake, signing_in, resting).await
 }
 
-/// Resolves once `resting` reads `state`. False: its sender is gone.
 async fn resting_is(resting: &mut watch::Receiver<bool>, state: bool) -> bool {
     resting.wait_for(|rest| *rest == state).await.is_ok()
 }
@@ -165,14 +150,12 @@ async fn run_signing_in_unless_resting(
             }
         };
         catalog.clear_remote();
-        // Open connections were admitted by credentials that may have ended since, and
-        // one kept at rest would keep the radio up.
         if refused || *resting.borrow() || config.tokens.token().await.is_err() {
             peers.clear().await;
         } else {
             peers.clear_unopened().await;
         }
-        while outgoing.try_recv().is_ok() {} // signaling from the old lease is stale
+        while outgoing.try_recv().is_ok() {}
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
@@ -184,7 +167,6 @@ async fn run_signing_in_unless_resting(
     peers.clear().await;
 }
 
-/// The coordinator turned these credentials away, as opposed to a socket that ended.
 fn credentials_refused(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
@@ -212,7 +194,6 @@ fn coordinator_url(
     Ok(url)
 }
 
-/// How long a woken connection has to answer its probe.
 const WAKE_PROBE: Duration = Duration::from_millis(2500);
 async fn connect(
     config: &Config,
@@ -244,11 +225,9 @@ async fn connect(
             serde_json::json!({"type":"catalog", "services":advertised}).to_string(),
         ))
         .await?;
-    let mut ping = tokio::time::interval(Duration::from_secs(10));
+    let mut ping = beat_interval(Duration::from_secs(10));
     let mut last_message = tokio::time::Instant::now();
-    // A woken socket's probe: it must hear something by this deadline.
     let mut probe: Option<tokio::time::Instant> = None;
-    // SDP gathering must not block the socket heartbeat or other devices.
     let mut negotiations = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -342,4 +321,16 @@ mod tests {
             "wss://edge.example/preview/org/ws?device=laptop&signIn=1"
         );
     }
+}
+
+fn beat_interval(period: Duration) -> tokio::time::Interval {
+    let period_ns = period.as_nanos().max(1);
+    let wall_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos();
+    let wait = Duration::from_nanos((period_ns - wall_ns % period_ns).min(u64::MAX as u128) as u64);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + wait, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
 }

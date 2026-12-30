@@ -1,20 +1,4 @@
--- What the composer's `/` and `$` offer: the agent's slash commands and
--- skills for where it works (a chat's folder, or a new chat's project, on
--- its device), as Zeron's composer finds them (crates/ui/src/composer.rs):
--- read from the engine by the host (`chat.invocations`, src/completion.rs),
--- commands first in the agent's order, then its enabled skills, each with
--- what it does.
---
--- Each list is kept by agent and place (kept state: a reload reads none
--- again) and read again each time a `/` or `$` opens afresh, the last list
--- showing meanwhile, as Zeron's does.
---
--- A command or skill picked lands in the draft as its token (`/review`,
--- `$code-review`); what it stands for is remembered, and the send writes
--- each such token as its canonical reference (`[/review](zeron-invoke:…)`),
--- which the engine gives each agent in its own form. A token typed by hand,
--- not picked, stays the words it is (Zeron's: only references made by
--- completion are read).
+-- What the composer's `/` and `$` offer: the agent's slash commands and skills for where it works (a chat's folder, or a new chat's project, on its device), as Ze
 
 local M = {}
 
@@ -22,12 +6,9 @@ export type Row = { kind: "command" | "skill", name: string, label: string, deta
 export type Catalog = { state: "loading" | "ready" | "failed", rows: { Row }, warning: string?, error: string? }
 export type Target = { chat: string?, space: string?, device: string?, path: string? }
 
--- Every list, by `harness|device|place`.
 local CATALOGS = ui.state("chat_invocations", {} :: { [string]: Catalog })
--- The tokens picked, and the reference each stands for.
 local PICKS = ui.state("chat_invocation_picks", {} :: { [string]: string })
 
--- How a list is read: the host's action (a test puts its own here).
 M.read = function(harness: string, target: Target): any
 	return ui.call("chat.invocations", { harness = harness, target = target })
 end
@@ -49,8 +30,6 @@ local function put(key: string, catalog: Catalog)
 	CATALOGS:set(now)
 end
 
--- Reads the list for `harness` at `target` (again, if it has been), the
--- last one showing until it lands.
 function M.load(harness: string, target: Target)
 	local key = M.key(harness, target)
 	if not key then
@@ -74,10 +53,6 @@ function M.load(harness: string, target: Target)
 	end)
 end
 
--- A link to one of the agent's skills: its SKILL.md, wherever the agent
--- keeps it (`…/skills/<name>/SKILL.md`), whose name is in the list for
--- `harness` at `target`: that name; nil otherwise. A list not read yet is
--- read (once): the answer follows it as it lands.
 function M.skill_of(link: string, harness: string?, target: Target?): string?
 	local name = string.match(link, "/skills/([^/]+)/SKILL%.md$")
 	if not name then
@@ -89,7 +64,6 @@ function M.skill_of(link: string, harness: string?, target: Target?): string?
 	end
 	local catalog = CATALOGS:get()[key]
 	if catalog == nil then
-		-- (Not while what asked is being built: once it's done.)
 		local h, t = harness, target
 		ui.after(0, function()
 			if CATALOGS:peek()[key] == nil then
@@ -106,7 +80,6 @@ function M.skill_of(link: string, harness: string?, target: Target?): string?
 	return nil
 end
 
--- The list kept for `key` (followed), or nil.
 function M.catalog(key: string?): Catalog?
 	if not key then
 		return nil
@@ -114,9 +87,6 @@ function M.catalog(key: string?): Catalog?
 	return CATALOGS:get()[key]
 end
 
--- The composer's rows for a trigger's list (`/` the commands, `$` the
--- skills): nil while the first read is on its way (the list shows its
--- loading rows).
 function M.items(catalog: Catalog?, kind: "command" | "skill"): { any }?
 	if not catalog or (catalog.state == "loading" and #catalog.rows == 0) then
 		return nil
@@ -136,11 +106,6 @@ function M.items(catalog: Catalog?, kind: "command" | "skill"): { any }?
 	return out
 end
 
--- A row picked (the composer's `on_mention`: the item, then the trigger it
--- was typed at): its token in the draft stands for its reference from now
--- on.
--- (`token`: what it is in the draft, when that isn't the trigger and its
--- value: a file's shortest name.)
 function M.remember(item: any, trigger: string, token: string?)
 	if type(item) ~= "table" or type(item.link) ~= "string" or type(item.value) ~= "string" then
 		return
@@ -150,17 +115,11 @@ function M.remember(item: any, trigger: string, token: string?)
 	PICKS:set(now)
 end
 
--- Where a token may stand: at the start, after a space or an opening
--- bracket (as a trigger starts one), and up to a character that can't be
--- part of a name.
 local BEFORE = "[%s%(%[{>]"
 local NAME = "[%w%./_:%-]"
 
--- `text` with each picked token written as its reference.
 function M.encode(text: string): string
 	local picks = PICKS:peek()
-	-- Longest first, so `/review` doesn't take the start of `/review-all`
-	-- (the boundary check would refuse it anyway).
 	local tokens: { string } = {}
 	for token in picks do
 		table.insert(tokens, token)
@@ -180,7 +139,6 @@ function M.encode(text: string): string
 			local e: number = found
 			local prev = if s > 1 then string.sub(text, s - 1, s - 1) else ""
 			local next_char = string.sub(text, e + 1, e + 1)
-			-- (Not a reference's own label: `[/review](…)`.)
 			local labelled = prev == "[" and string.sub(text, e + 1, e + 2) == "]("
 			if not labelled and (prev == "" or string.match(prev, BEFORE)) and (next_char == "" or not string.match(next_char, NAME)) then
 				table.insert(out, string.sub(text, at, s - 1))
@@ -196,7 +154,6 @@ function M.encode(text: string): string
 	return text
 end
 
--- Forgets every list and pick (a test's fresh start).
 function M.forget()
 	CATALOGS:set({})
 	PICKS:set({})

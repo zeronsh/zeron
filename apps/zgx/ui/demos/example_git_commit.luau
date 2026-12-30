@@ -1,33 +1,16 @@
--- The git journey, first page: committing. Drawn for a thousand files
--- (the window's Many switch) as much as for four: one list of the changed
--- files, in their folders, with a filter over it and what there is above
--- that, and the commit docked under it, so the message and the button are
--- there at any scroll. At the window's width the list stands beside the
--- diff of the file chosen in it; at a pane's width a file opens its diff
--- in place under its row, and nothing else moves (Zeron's own Changes
--- panel is one list at line granularity, changes.rs; this follows it).
--- Then nothing to commit, two files in conflict, the push under way, and
--- the push that failed. The list is git_changes.luau; the rest of the
--- pieces are git_parts.luau.
-
 local ds = require("@ds")
 local git = require("@demos/git_parts")
 local Changes = require("@demos/git_changes")
 
 local shown = ui.state("ex_gc_state", "ready")
--- Staging: every file is staged unless its path is here.
 local unstaged = ui.state("ex_gc_unstaged", {} :: { [string]: boolean })
 local message = ui.state("ex_gc_message", "Add the design system's primitives")
--- The file chosen for the diff (the window's width), the files open in
--- place (a pane's), the folders folded, and the filter.
 local chosen = ui.state("ex_gc_chosen", "ui/ds/badge.luau")
 local open = ui.state("ex_gc_open", {} :: { [string]: boolean })
 local folded = ui.state("ex_gc_folded", {} :: { [string]: boolean })
 local filter = ui.state("ex_gc_filter", "")
 local list_offset = ui.state("ex_gc_list_scroll", 0)
 
--- The files as the state has them: four, a thousand, or four with two in
--- conflict.
 local function files_for(state: string): { Changes.File }
 	if state == "conflicts" and not git.many:peek() then
 		local out: { Changes.File } = {}
@@ -51,14 +34,10 @@ local function staged_count(files: { Changes.File }): number
 	return n
 end
 
--- The commit's subject: the message's first line.
 local function subject(): string
 	return string.match(message:get(), "^[^\n]*") or ""
 end
 
--- The commit, docked: the message and, under it, who commits and the
--- button (commit, commit and push, open a pull request, amend); or what
--- stands in its place while it pushes or after the push failed.
 local function dock(state: string, files: { Changes.File }, conflicts: boolean, narrow: boolean): Node
 	local inner: Node
 	if state == "pushing" then
@@ -102,7 +81,6 @@ local function dock(state: string, files: { Changes.File }, conflicts: boolean, 
 				shown:set("pushing")
 			end,
 		}
-		-- (Who commits, by name alone: the branch is in the header's chip.)
 		local who = ds.Person { id = git.ME.id, name = git.ME.name, size = 18 }
 		inner = ui.column {
 			w_full = true,
@@ -146,7 +124,6 @@ return {
 			for _, f in files do
 				by_path[f.path] = f
 			end
-			-- The chosen file is one of these; the first, if not.
 			if not by_path[chosen:peek()] and files[1] then
 				ui.after(0, function()
 					chosen:set(files[1].path)
@@ -162,7 +139,6 @@ return {
 				}
 				notice = if narrow then ds.Callout(props :: any) else ds.Banner(props :: any)
 			end
-			-- A box before each file; none before a conflict.
 			local function box(f: Changes.File): Node?
 				if f.status == "conflict" then
 					return ui.div { w = 16, h = 16, shrink = 0 }
@@ -204,8 +180,6 @@ return {
 					end,
 					name = "Stage all",
 				}
-			-- The files in their card: what there is and the filter as its
-			-- head, the list under them.
 			local panel = Changes.panel {
 				files = files,
 				filter = filter,
@@ -232,7 +206,6 @@ return {
 					dock(state, files, conflicts, true),
 				}
 			end
-			-- The diff of the chosen file, in a pane of its own beside the list.
 			local diff = ui.presence(function(): string
 				return chosen:get()
 			end, function(path: string): Node
@@ -251,8 +224,6 @@ return {
 					min_h = 0,
 					gap = "$space.5",
 					items = "stretch",
-					-- The list's card and the diff's start on one line, their
-					-- heads of one height, so their first rows share a line.
 					ui.column {
 						w = 372,
 						shrink = 0,
@@ -283,8 +254,6 @@ return {
 					grow = 1,
 					min_h = 0,
 					gap = "$space.4",
-					-- A lean header: the page's name as a heading, the branch
-					-- beside it, and at the window's width how far ahead it is.
 					ui.row {
 						w_full = true,
 						gap = "$space.3",

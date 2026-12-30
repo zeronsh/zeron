@@ -1,17 +1,3 @@
-/**
- * Edge auth: verify WorkOS AuthKit access-token JWTs (jose against the WorkOS
- * JWKS) before any DO forwarding or R2 access. WebSocket upgrades carry the
- * token as `?token=` (WS clients cannot always set headers); plain requests
- * use `Authorization: Bearer`.
- *
- * Workspace rooms (`ws/{orgId}`) authorize on the token's WorkOS organization
- * claim (`org_id`, present when the session was refreshed scoped to an org):
- * membership = claim equals the room's orgId.
- *
- * Runner JWTs (the Cloud device's bearer, runner-token.ts) are accepted
- * alongside WorkOS JWTs and come back as `kind: "runner"` with the device id
- * they were minted for; runner-policy.ts decides what a runner may not do.
- */
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Env } from "./env";
 import { claimsRunnerIssuer, parseDevRunnerBearer, verifyRunnerJwt } from "./runner-token";
@@ -19,14 +5,9 @@ import { claimsRunnerIssuer, parseDevRunnerBearer, verifyRunnerJwt } from "./run
 export interface Verified {
   readonly userId: string;
   readonly sessionId?: string;
-  /** WorkOS `org_id` claim — the org the caller's session is scoped to. */
   readonly orgId?: string;
-  /** `user` = a WorkOS session; `runner` = a Cloud device's runner JWT. */
   readonly kind: "user" | "runner";
-  /** Runners only: the device the token was minted for (`dev` claim) —
-   * a Cloud session device. */
   readonly deviceId?: string;
-  /** Runners only: the account's logical Cloud device (`cld` claim). */
   readonly accountDeviceId?: string;
 }
 
@@ -50,18 +31,11 @@ export const bearerFromRequest = (request: Request): string | undefined => {
 
 export const verifyToken = async (env: Env, token: string): Promise<Verified | undefined> => {
   if (!token) return undefined;
-  // Runner JWTs are checked first and exclusively against our own key: a
-  // token claiming our issuer never falls through to the WorkOS path (or to
-  // dev mode's "the bearer is the user id").
   if (env.RUNNER_JWT_PUBLIC_KEY && claimsRunnerIssuer(token)) {
     const runner = await verifyRunnerJwt(env.RUNNER_JWT_PUBLIC_KEY, token);
     return runner && { ...runner, kind: "runner" };
   }
   if (env.AUTH_MODE === "dev") {
-    // Dev mode mirrors the old apps/server: the bearer string IS the user id.
-    // `userId@orgId` additionally carries a fake org claim so workspace-room
-    // membership is exercisable locally (smoke tests), and
-    // `runner:{userId}@{orgId}:{deviceId}` acts as that user's Cloud runner.
     if (token.startsWith("runner:")) {
       const runner = parseDevRunnerBearer(token);
       return runner && { ...runner, kind: "runner" };

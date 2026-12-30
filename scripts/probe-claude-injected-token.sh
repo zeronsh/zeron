@@ -1,48 +1,4 @@
 #!/usr/bin/env bash
-# probe-claude-injected-token.sh — open question for the Cloud credential broker
-# (docs/design/cloud-device.md): does a LONG-RUNNING Claude Code process pick up
-# a rewritten credential after the access token it started with expires?
-#
-# The broker writes a vault `claude` grant into the CLI's own
-# `$CLAUDE_CONFIG_DIR/.credentials.json` as
-#   {"claudeAiOauth": {"accessToken", "refreshToken": "", "expiresAt", ...}}
-# (no refresh token — the vault owns it) and rewrites the file ~10 min before
-# `expiresAt`. A persistent stream-json session may outlive one access token.
-#
-# Modes
-#   file (default)  Start a persistent `claude --print --input-format stream-json`
-#                   session whose credentials file says the token expires in
-#                   CLAUDE_PROBE_EXPIRES_IN seconds (default 120). Run turn 1, wait
-#                   past that expiry, rewrite the file with token 2 (fresh
-#                   expiresAt), run turn 2. PASS = turn 2 succeeds, i.e. the
-#                   running process re-read the file instead of trying (and
-#                   failing) a refresh with the empty refresh token.
-#                   Token 1 and token 2 may be the SAME real token: the probe
-#                   tests the CLI's local expiry handling, not the server's.
-#   env             Same session, but token 1 rides CLAUDE_CODE_OAUTH_TOKEN (no
-#                   credentials file). After turn 1 the file is written with
-#                   token 2; then the script waits for YOU to revoke token 1
-#                   (or for CLAUDE_PROBE_ENV_WAIT seconds, e.g. past its real
-#                   expiry). PASS = turn 2 succeeds after token 1 stopped
-#                   working — only meaningful if token 1 really was revoked or
-#                   expired. Expected: FAIL (an env token can't rotate in a
-#                   running process), which is why the broker uses the file.
-#   both            file, then env.
-#
-# Usage — tokens are supplied by the operator AT RUNTIME, never committed,
-# never echoed (this script runs with `set +x` and prints only lengths):
-#   CLAUDE_PROBE_TOKEN_1='sk-ant-oat01-…' \
-#   [CLAUDE_PROBE_TOKEN_2='sk-ant-oat01-…'] \      # default: token 1
-#   [CLAUDE_PROBE_EXPIRES_IN=120] \                # file mode: fake expiry, seconds
-#   [CLAUDE_PROBE_ENV_WAIT=0] \                    # env mode: 0 = wait for Enter
-#   [CLAUDE_PROBE_MODEL=haiku] \
-#   [CLAUDE_PROBE_SUBSCRIPTION=max] \
-#   [CLAUDE_BIN=claude] \
-#     scripts/probe-claude-injected-token.sh [file|env|both]
-#
-# Everything happens in a throwaway CLAUDE_CONFIG_DIR (deleted on exit); the
-# operator's own ~/.claude login is never read or touched. Needs python3.
-# Exit status: 0 = every requested mode passed, 1 = a mode failed, 2 = usage.
 
 set -euo pipefail
 set +x
@@ -71,7 +27,6 @@ echo "token 1: ${#token1} chars; token 2: ${#token2} chars$([ "$token1" = "$toke
 
 now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
-# write_credentials DIR TOKEN EXPIRES_AT_MS — the broker's exact shape.
 write_credentials() {
   PROBE_TOKEN="$2" PROBE_EXPIRES="$3" PROBE_SUB="$subscription" python3 - "$1" <<'PY'
 import json, os, sys, tempfile
@@ -91,12 +46,10 @@ os.replace(tmp, os.path.join(d, ".credentials.json"))
 PY
 }
 
-# send_turn N — one user message on the persistent session's stdin.
 send_turn() {
   python3 -c 'import json,sys; print(json.dumps({"type":"user","message":{"role":"user","content":"This is an automated credential probe. Reply with exactly: PROBE-%s" % sys.argv[1]}}))' "$1" >&3
 }
 
-# wait_result N — wait for the Nth `result` frame; print its verdict line.
 wait_result() {
   local n="$1" deadline=$((SECONDS + turn_timeout))
   while [ "$(grep -c '"type":"result"' "$out" 2>/dev/null || true)" -lt "$n" ]; do
@@ -130,7 +83,6 @@ run_mode() {
   echo '{"hasCompletedOnboarding": true}' >"$cfg/.claude.json"
   mkfifo "$work/in"
 
-  # `env` takes every -u before any NAME=value.
   local -a env_args=(-u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN)
   if [ "$which" = file ]; then
     write_credentials "$cfg" "$token1" $(($(now_ms) + expires_in * 1000))

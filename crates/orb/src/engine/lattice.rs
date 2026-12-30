@@ -1,6 +1,3 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Sphere-lattice modes: globe (searching), rubik (solving), wave (listening).
-
 use crate::engine::{
     core::{Dot, Frame, angle_delta, hash_d, make_proj, radius_scale, with_unit_circle},
     profiles::{MAX_LATTICE_RINGS, MAX_LON_DENSITY, MAX_MOVE_COUNT, ModeOpts, count_usize},
@@ -15,8 +12,6 @@ struct Move {
 }
 
 thread_local! {
-    /// Scratch for Rubik band moves — reused every frame so Solving is
-    /// allocation-free in steady state.
     static MOVES: RefCell<Vec<Move>> = const { RefCell::new(Vec::new()) };
     static AMOUNTS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
@@ -37,11 +32,6 @@ fn solve_cycle_into(
     let cyc = 2.0 * count as f32 * slot_dur + rest;
     let tc = time % cyc;
     if tc < 2.0 * count as f32 * slot_dur {
-        // The guard above and this division are two independent float
-        // operations, so rounding can let `tc / slot_dur` reach `2 * count`
-        // even though `tc < 2 * count * slot_dur` held — e.g. count = 9,
-        // slot_dur = 0.42, tc = 7.559999466. Without the clamp `2*count-1-slot`
-        // wraps to `usize::MAX` and the loop below indexes out of bounds.
         let slot = ((tc / slot_dur).floor() as usize).min(2 * count - 1);
         let p = (tc - slot as f32 * slot_dur) / slot_dur;
         let p = p.clamp(0.0, 1.0);
@@ -132,7 +122,6 @@ fn make_moves_into(count: usize, moves: &mut Vec<Move>) {
     }
 }
 
-/// Globe: lat/long field, a scan meridian sweeps — searching.
 pub fn draw_globe_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let spin = 0.5;
     let cx = size / 2.0;
@@ -183,13 +172,10 @@ pub fn draw_globe_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     }
 }
 
-/// Rubik: bands twist in quarter turns, scramble → solve — solving.
 pub fn draw_rubik_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let cx = size / 2.0;
     let cy = size / 2.0;
     let r = (size / 2.0) * 0.82;
-    // Keep the lattice almost still so each quarter-turn reads as the action,
-    // rather than getting lost inside a continuously spinning globe.
     let pt = make_proj(t * 0.12, 0.35 + 0.035 * (t * 0.45).sin(), cx, cy, r);
     let rs = radius_scale(size, o.rs_pow.unwrap_or(0.6));
     let move_count = count_usize(o.move_count, 14.0, 0, MAX_MOVE_COUNT as usize);
@@ -246,7 +232,6 @@ pub fn draw_rubik_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     });
 }
 
-/// Wave: a waveform rolls through the rings — listening.
 pub fn draw_wave_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let cx = size / 2.0;
     let cy = size / 2.0;

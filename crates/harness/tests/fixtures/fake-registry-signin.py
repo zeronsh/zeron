@@ -1,32 +1,4 @@
 #!/usr/bin/env python3
-"""A fake agent from the ACP registry, signing in the ways real ones do
-(`FAKE_SIGNIN`), from their wire shapes on Nov 2 2026:
-
-  droid   a session answers auth_required with a device code ("Your code:
-          …"); `authenticate` then opens the pairing page with the system's
-          `open` and waits for the pairing ($HOME/paired); before a code,
-          `authenticate` answers {} at once and signs nothing in.
-  droid-stale  as droid, but holding credentials it rejects: a session
-          answers "Authentication failed" with no code, and `authenticate`
-          does nothing, until `logout` (offered as auth.logout) clears them.
-  droid-cli  `authenticate` never signs anything in; it says it signs in in
-          a terminal (agentCapabilities._meta["terminal-auth"]): its own CLI,
-          run bare.
-  kimi    one method in the older `_meta["terminal-auth"]` form, its own
-          `command` and `args: ["login"]`: a device code printed, then done.
-  droid-signed-in  as droid, but signed in already (until `logout`, which
-          leaves $FAKE_STATE/signed-out): a session starts at once.
-  signed-in-email  signed in, and says who as: its session's `_meta`
-          carries an email.
-  elicit  `authenticate` asks the client to open its page (ACP's
-          `elicitation/create`, `url` mode) when the client said it can
-          (clientCapabilities.elicitation.url), and is signed in once that's
-          accepted.
-  gemini  `authenticate` opens its page with the system's `open` (never
-          $BROWSER) and waits for its loopback callback; a request that
-          isn't the callback ends the sign-in.
-
-Driven by tests/acp_registry_sign_in.rs."""
 import json
 import os
 import socket
@@ -46,7 +18,6 @@ if len(sys.argv) > 1 and sys.argv[1] == "login":
     print("Verification URL: https://auth.example.com/device?user_code=ABCD-1234", flush=True)
     sys.exit(0)
 if "--acp" not in sys.argv:
-    # The agent's own CLI, bare: interactive, it needs a terminal.
     print("Welcome! Type /login to sign in.", flush=True)
     sys.exit(3)
 

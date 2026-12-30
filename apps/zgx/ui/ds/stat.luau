@@ -1,18 +1,8 @@
--- A headline figure over a short label, plain type with no tile: the
--- figure large and semibold in tabular figures (a number changing in place
--- doesn't jitter), a change note beside it on its baseline, the label
--- under it in the secondary ink. A tone marks the change, not the figure;
--- a figure with no change takes the tone itself (the shipping app's
--- rule). Each prop may be a function, followed as it changes.
---
---   Stat { value = "1,284", label = "Requests", delta = "+12%", tone = "$success" }
-
 export type Live<T> = T | () -> T
 export type Props = {
 	value: Live<string>,
 	label: Live<string>?,
 	delta: Live<string?>?,
-	-- A colour (a token) for the change, or the figure with no change.
 	tone: Live<any>?,
 	size: string?,
 	line: string?,
