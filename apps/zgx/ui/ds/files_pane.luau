@@ -50,14 +50,11 @@ local made = ui.component(function(props: Props): Node
 		return w > 0 and w < tree_w + FILE_LEAST
 	end
 	local over = props.over or ui.use_state(false)
-	local function overlaying(): boolean
-		return narrow() and open_doc() ~= nil
+	local function tree_visibility(): State<boolean>
+		return if narrow() and open_doc() ~= nil then over else shown
 	end
 	local function out(): boolean
-		if open_doc() == nil then
-			return true
-		end
-		return if overlaying() then over:get() else shown:get()
+		return open_doc() == nil or tree_visibility():get()
 	end
 	local function whole(): boolean
 		return out() and narrow()
@@ -127,11 +124,7 @@ local made = ui.component(function(props: Props): Node
 		end
 	end)
 	local function toggle()
-		if overlaying() then
-			over:set(not over:peek())
-		else
-			shown:set(not shown:peek())
-		end
+		tree_visibility():toggle()
 	end
 	if props.commands then
 		props.commands.toggle = toggle
@@ -191,9 +184,14 @@ local made = ui.component(function(props: Props): Node
 			},
 		}
 	end
-	local tree = ui.div { absolute = true, left = 0, top = 0, right = 0, bottom = 0, pointer_events = "none", beside() }
 
 	local viewer_props: FileViewer.Props = table.clone(props.viewer)
+	viewer_props.on_crumb = function(dir: string)
+		tree_visibility():set(true)
+		if props.viewer.on_crumb then
+			props.viewer.on_crumb(dir)
+		end
+	end
 	viewer_props.head = props.head
 	viewer_props.lead = function(): number
 		return math.max(0, lead_w - dock_w:get())
@@ -205,22 +203,6 @@ local made = ui.component(function(props: Props): Node
 		local open = if type(doc) == "function" then doc() else doc:get()
 		return if open then 1 else math.clamp((room:get() - dock_w:get() - 100) / 100, 0, 1)
 	end
-
-	local toggle_button = ui.div {
-		absolute = true,
-		z = 3,
-		left = pad,
-		top = (head_h - square) / 2,
-		IconButton {
-			label = locale.t("ds.files_pane.toggle_tree"),
-			tooltip = locale.s("ds.files_pane.toggle_tree_tip", { keys = ui.shortcut_text(KEYS) }),
-			tooltip_side = "bottom",
-			size = "lg",
-			tone = "quiet",
-			on_click = toggle,
-			SidebarIcon { open = lit, size = 16 },
-		},
-	}
 
 	local box: { [any]: any } = {}
 	for k, v in props :: any do
@@ -252,9 +234,21 @@ local made = ui.component(function(props: Props): Node
 		h_full = true,
 		w = dock_w,
 	}
-	box[#box + 1] = toggle_button
-	box[#box + 1] = tree
+	box[#box + 1] = beside()
 	box[#box + 1] = FileViewer(viewer_props)
+	box[#box + 1] = IconButton {
+		absolute = true,
+		z = 3,
+		left = pad,
+		top = (head_h - square) / 2,
+		label = locale.t("ds.files_pane.toggle_tree"),
+		tooltip = locale.s("ds.files_pane.toggle_tree_tip", { keys = ui.shortcut_text(KEYS) }),
+		tooltip_side = "bottom",
+		size = "lg",
+		tone = "quiet",
+		on_click = toggle,
+		SidebarIcon { open = lit, size = 16 },
+	}
 	return ui.row(box)
 end)
 

@@ -52,6 +52,17 @@ local add_to_chat = add_to_chat_fn()
 local LIMIT = 8 * 1024 * 1024
 
 local tree_shown = ui.persist("files_tree", true)
+local tree_commands: { [string]: { [string]: () -> () } } = {}
+
+function M.toggle_tree(view: string): boolean
+	local commands = tree_commands[view]
+	local toggle = if commands then commands.toggle else nil
+	if not toggle then
+		return false
+	end
+	toggle()
+	return true
+end
 
 type Where = { key: string, target: api.Target, name: string }
 
@@ -253,9 +264,11 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 	local function open_external(path: string)
 		Workspace.open_external(w, path)
 	end
+	local commands: { [string]: () -> () } = {}
 	local pane = FilesPane {
 		id = "files-pane",
 		hook = "files.pane",
+		commands = commands,
 		shown = tree_shown,
 		over = ui.state(`files_tree_over:{v.id}`, false),
 		room = w.pane_room,
@@ -463,6 +476,12 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			return if s == "offline" or s == "failed" then s else "pane"
 		end, function(kind: string): Node
 			if kind == "pane" then
+				tree_commands[v.id] = commands
+				ui.on_cleanup(function()
+					if tree_commands[v.id] == commands then
+						tree_commands[v.id] = nil
+					end
+				end)
 				return pane
 			end
 			return ds.EmptyState {

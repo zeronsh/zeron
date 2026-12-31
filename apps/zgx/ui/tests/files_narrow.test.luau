@@ -77,6 +77,24 @@ test("a file chosen from the narrow pane's tree goes back to the file", function
 	expect(math.abs(width(app, "#file-viewer") - pane) <= 1).to_be(true)
 end)
 
+test("a file's folder breadcrumb reopens the tree and lets another file be chosen", function()
+	for _, w in { 420, 600 } do
+		local app = open(w)
+		pick(app, "notes.md")
+		if w == 600 then
+			app:click('role:button "Toggle File Tree"')
+			settle(app)
+		end
+		expect((tree_out(app))).to_be(false)
+		app:click('role:button "Show proj in the tree"')
+		settle(app)
+		expect((tree_out(app))).to_be(true)
+		pick(app, "zeta.txt")
+		expect(app:wait('role:textbox "zeta.txt"', { timeout_ms = 15000 })).to_be(true)
+		expect((tree_out(app))).to_be(w == 600)
+	end
+end)
+
 test("a wide pane keeps the tree beside the file, as before", function()
 	local app = open(1000)
 	local pane = width(app, "#files-pane")

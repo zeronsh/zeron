@@ -689,6 +689,52 @@ test("a file mentioned in a chat opens in its tab if open; per chat; never twice
 	expect(#app:state("panel_sessions")["chat:chat-1"].tabs).to_be(2)
 end)
 
+test("the tree button and shortcut both reopen the tree in the same Files tab", function()
+	for _, width in { 420, 600 } do
+		local app = open_panel()
+		app:resize(width, 700)
+		app:set_state("files_tree", false)
+		app:click("#outside")
+		app:set_state("test_open_path", "long.txt")
+		app:command("test.open_file")
+		expect(app:wait('role:textbox "long.txt"', { timeout_ms = 15000 })).to_be(true)
+		app:frames(30)
+		local tab = app:state("panel_sessions")["chat:chat-1"].active
+		app:command("panel.toggle_file_tree")
+		app:frames(30)
+		pick(app, "zeta.txt")
+		app:frames(30)
+		expect(tab_titles(app)).to_be("zeta.txt")
+		expect(app:state("panel_sessions")["chat:chat-1"].active).to_be(tab)
+		local toggle = '#files-pane >> role:button "Toggle File Tree"'
+		if width == 600 then
+			app:click(toggle)
+			app:frames(30)
+		end
+		app:click(toggle)
+		app:frames(30)
+		pick(app, "long.txt")
+		expect(tab_titles(app)).to_be("long.txt")
+		expect(app:state("panel_sessions")["chat:chat-1"].active).to_be(tab)
+		expect(app:error()).to_be_nil()
+	end
+end)
+
+test("the tree shortcut leaves a hidden Files panel alone", function()
+	local app = open_panel()
+	open_files(app)
+	pick(app, "long.txt")
+	app:click("#outside")
+	app:set_state("test_panel_visible", false)
+	app:command("panel.toggle_file_tree")
+	app:frames(30)
+	expect(app:state("files_tree")).to_be(true)
+	app:set_state("test_panel_visible", true)
+	app:command("panel.toggle_file_tree")
+	app:frames(30)
+	expect(app:state("files_tree")).to_be(false)
+end)
+
 test("what plugins place by is there: the panel, its strip, the files pane, its tree, header and file", function()
 	local app = open_panel()
 	expect(app:has("#panel")).to_be(true)
