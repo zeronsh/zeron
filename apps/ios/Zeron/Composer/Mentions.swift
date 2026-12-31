@@ -24,7 +24,7 @@ final class MentionSuggestions: UIView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(stack)
         let fits = scroll.heightAnchor.constraint(equalTo: stack.heightAnchor)
-        fits.priority = .defaultHigh
+        fits.priority = .defaultLow
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: topAnchor),
             card.leadingAnchor.constraint(equalTo: leadingAnchor),
