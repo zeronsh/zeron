@@ -470,6 +470,13 @@ impl CoreClient {
         Ok(bytes.as_ref().clone())
     }
 
+    pub async fn read_attachment_preview(&self, device_id: String, path: String, side: u32) -> CoreResult<Vec<u8>> {
+        let client = self.client.clone();
+        let bytes =
+            on_runtime(async move { client.read_attachment_preview(&device_id, &path, side).await }).await?;
+        Ok(bytes.as_ref().clone())
+    }
+
     pub fn set_network_online(&self, online: bool) {
         self.client.set_network_online(online);
     }

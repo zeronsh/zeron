@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use zeron_doc::RegistryDoc;
 use zeron_proto::{Chat, ChatConfig, SidebarPinChange, SidebarSectionChange};
 
-use crate::attachments::{self, AttachmentCache, DiskAttachments};
+use crate::attachments::{self, AttachmentCache, DiskAttachments, is_gif};
 use crate::auth::TokenProvider;
 use crate::catalog::{self, HarnessInfo, ModelInfo};
 use crate::config::{AuthTokens, ClientConfig, Credentials};
@@ -1691,33 +1691,77 @@ impl Client {
     }
 
     pub async fn read_attachment(&self, device_id: &str, path: &str) -> Result<Arc<Vec<u8>>> {
-        if let Some(hit) = self.inner.attachment_cache.get(device_id, path) {
+        if let Some(hit) = self.stored_attachment(device_id, path).await? {
             return Ok(hit);
         }
         let bytes = match self.inner.backend() {
             Backend::Demo(demo) => demo.read_attachment(path)?,
-            Backend::Live(live) => {
-                let disk = DiskAttachments::new(&self.inner.config.data_dir, ATTACHMENT_DISK_BYTES);
-                let key = (device_id.to_owned(), path.to_owned());
-                let stored = {
-                    let (disk, key) = (disk.clone(), key.clone());
-                    blocking(move || disk.get(&key.0, &key.1)).await?
-                };
-                match stored {
-                    Some(bytes) => Arc::new(bytes),
-                    None => {
-                        let bytes = Arc::new(live.relay.read_attachment(device_id, path).await?);
-                        let data = bytes.clone();
-                        blocking(move || disk.put(&key.0, &key.1, &data)).await?;
-                        bytes
-                    }
-                }
-            }
+            Backend::Live(live) => Arc::new(live.relay.read_attachment(device_id, path).await?),
         };
+        self.store_attachment(device_id, path, &bytes).await?;
+        Ok(bytes)
+    }
+
+    pub async fn read_attachment_preview(
+        &self,
+        device_id: &str,
+        path: &str,
+        side: u32,
+    ) -> Result<Arc<Vec<u8>>> {
+        let preview = format!("{path}#{side}");
+        for stored in [&preview, path] {
+            if let Some(hit) = self.stored_attachment(device_id, stored).await? {
+                return Ok(hit);
+            }
+        }
+        if let Backend::Live(live) = self.inner.backend() {
+            let mut small = live.relay.read_preview(device_id, path, side).await?;
+            if small.is_none() && is_gif(path) {
+                small = live.relay.read_gif_still(device_id, path).await?;
+            }
+            if let Some(bytes) = small.map(Arc::new) {
+                self.store_attachment(device_id, &preview, &bytes).await?;
+                return Ok(bytes);
+            }
+        }
+        self.read_attachment(device_id, path).await
+    }
+
+    async fn stored_attachment(&self, device_id: &str, path: &str) -> Result<Option<Arc<Vec<u8>>>> {
+        if let Some(hit) = self.inner.attachment_cache.get(device_id, path) {
+            return Ok(Some(hit));
+        }
+        if self.inner.is_demo() {
+            return Ok(None);
+        }
+        let disk = DiskAttachments::new(&self.inner.config.data_dir, ATTACHMENT_DISK_BYTES);
+        let key = (device_id.to_owned(), path.to_owned());
+        let stored = blocking(move || disk.get(&key.0, &key.1))
+            .await?
+            .map(Arc::new);
+        if let Some(bytes) = &stored {
+            self.inner
+                .attachment_cache
+                .put(device_id, path, bytes.clone());
+        }
+        Ok(stored)
+    }
+
+    async fn store_attachment(
+        &self,
+        device_id: &str,
+        path: &str,
+        bytes: &Arc<Vec<u8>>,
+    ) -> Result<()> {
         self.inner
             .attachment_cache
             .put(device_id, path, bytes.clone());
-        Ok(bytes)
+        if self.inner.is_demo() {
+            return Ok(());
+        }
+        let disk = DiskAttachments::new(&self.inner.config.data_dir, ATTACHMENT_DISK_BYTES);
+        let (key, data) = ((device_id.to_owned(), path.to_owned()), bytes.clone());
+        blocking(move || disk.put(&key.0, &key.1, &data)).await
     }
 
     pub fn set_network_online(&self, online: bool) {

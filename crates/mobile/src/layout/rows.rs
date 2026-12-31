@@ -93,6 +93,14 @@ pub(crate) enum Content {
     Visual(Arc<crate::visual::VisualSlot>),
 }
 
+pub(crate) fn content_images(content: &Content) -> &[String] {
+    match content {
+        Content::User(user) => &user.images,
+        Content::Image { reference } => std::slice::from_ref(reference),
+        _ => &[],
+    }
+}
+
 pub(crate) struct RowCore {
     pub key: u64,
     pub version: u64,

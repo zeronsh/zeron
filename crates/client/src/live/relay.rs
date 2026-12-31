@@ -9,6 +9,7 @@ use zeron_proto::CheckoutChangeRequestStatus;
 use zeron_rpc::{LinkCache, LinkCacheConfig, PeerLiveness, RpcError, methods};
 
 use super::{Bearer, b64};
+use crate::attachments::gif_first_frame;
 use crate::client::ClientInner;
 use crate::error::{ClientError, Result};
 use crate::rpc::ProgressFn;
@@ -18,6 +19,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_SLICE_BYTES: usize = 510_000;
 const UPLOAD_PARALLEL: usize = 3;
 const READ_PARALLEL: usize = 8;
+const READ_FILES: usize = 2;
+const GIF_STILL_CHUNKS: u64 = 8;
 const PAST_END: u64 = u32::MAX as u64;
 const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 const DARK_AFTER_MS: i64 = 5 * 60_000;
@@ -49,7 +52,9 @@ pub(crate) struct Relay {
     watches: Mutex<HashMap<WatchKey, CancellationToken>>,
     alive: tokio::sync::watch::Sender<u64>,
     unsupported: Mutex<HashSet<String>>,
+    no_previews: Mutex<HashSet<String>>,
     reads: tokio::sync::Semaphore,
+    files: tokio::sync::Semaphore,
 }
 
 struct AttachmentChunk {
@@ -114,7 +119,9 @@ impl Relay {
             watches: Mutex::new(HashMap::new()),
             alive: tokio::sync::watch::Sender::new(0),
             unsupported: Mutex::new(HashSet::new()),
+            no_previews: Mutex::new(HashSet::new()),
             reads: tokio::sync::Semaphore::new(READ_PARALLEL),
+            files: tokio::sync::Semaphore::new(READ_FILES),
         }
     }
 
@@ -303,6 +310,11 @@ impl Relay {
     }
 
     pub(crate) async fn read_attachment(&self, device_id: &str, path: &str) -> Result<Vec<u8>> {
+        let _permit = self
+            .files
+            .acquire()
+            .await
+            .map_err(|_| ClientError::Closed)?;
         let (first, end) = futures::try_join!(
             self.read_attachment_chunk(device_id, path, 0),
             self.read_attachment_chunk(device_id, path, PAST_END),
@@ -328,8 +340,57 @@ impl Relay {
         Ok(out)
     }
 
+    pub(crate) async fn read_gif_still(
+        &self,
+        device_id: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let first = self.read_attachment_chunk(device_id, path, 0).await?;
+        let (step, mut head) = (first.next_offset, first.data);
+        let mut more = futures::stream::iter(1..GIF_STILL_CHUNKS)
+            .map(|chunk| self.read_attachment_chunk(device_id, path, chunk * step))
+            .buffered(READ_PARALLEL);
+        loop {
+            if let Some(still) = gif_first_frame(&head) {
+                return Ok(Some(still));
+            }
+            match more.try_next().await? {
+                Some(chunk) if !chunk.data.is_empty() => head.extend(chunk.data),
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    pub(crate) async fn read_preview(
+        &self,
+        device_id: &str,
+        path: &str,
+        side: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        if lock(&self.no_previews).contains(device_id) {
+            return Ok(None);
+        }
+        let params = json!({ "path": path, "side": side });
+        match self
+            .call(device_id, methods::READ_ATTACHMENT_PREVIEW, params)
+            .await
+        {
+            Ok(reply) => Ok(reply
+                .get("data")
+                .and_then(Value::as_str)
+                .and_then(b64::decode)),
+            Err(ClientError::Unsupported(_)) => {
+                lock(&self.no_previews).insert(device_id.to_owned());
+                Ok(None)
+            }
+            Err(ClientError::HostError(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) fn clear_unsupported(&self) {
         lock(&self.unsupported).clear();
+        lock(&self.no_previews).clear();
     }
 
     pub(crate) fn reconcile_watches(&self, inner: &Arc<ClientInner>, targets: HashSet<WatchKey>) {

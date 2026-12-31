@@ -108,8 +108,11 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     var onSubagent: ((String, String, Bool) -> Void)?
     var onOpenChat: ((String) -> Void)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
-    var imageLoader: ((String, UIImageView) -> Void)?
-    var imageFetcher: ((String) async -> UIImage?)?
+    var imageLoader: ((String, GifView) -> Void)?
+    var imagePrefetcher: (([String]) -> Void)?
+    private var nearImages: [String] = []
+    private static let nearImageLimit: UInt32 = 8
+    var imageFetcher: ((String) async -> Picture?)?
 
     private struct OwnTurn {
         var key: UInt64?
@@ -443,6 +446,16 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             for (view, rect) in moves { view.frame = rect }
         }
         prefetch(frame: frame, around: y0...y1)
+        prefetchImages(frame: frame)
+    }
+
+    private func prefetchImages(frame: LayoutFrame) {
+        let near = frame.imagesNear(
+            y0: Float(contentOffset.y), y1: Float(contentOffset.y + bounds.height), limit: Self.nearImageLimit
+        )
+        guard near != nearImages else { return }
+        nearImages = near
+        imagePrefetcher?(near)
     }
 
     private func model(for p: RowPlacement, frame: LayoutFrame) -> RowModel {
@@ -604,8 +617,8 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
                 .queryItems?.first(where: { $0.name == "ref" })?.value
             else { return }
             Task { @MainActor [weak self, weak view, weak vc] in
-                guard let image = await self?.imageFetcher?(reference), let view, let vc else { return }
-                vc.present(ImageViewer(image: image, source: view), animated: true)
+                guard let picture = await self?.imageFetcher?(reference), let view, let vc else { return }
+                vc.present(ImageViewer(picture, source: view), animated: true)
             }
             return
         }
@@ -625,8 +638,12 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
     }
 
-    func rowView(_ view: RowView, imageFor reference: String, into imageView: UIImageView) {
+    func rowView(_ view: RowView, imageFor reference: String, into imageView: GifView) {
         imageLoader?(reference, imageView)
+    }
+
+    func rowView(_ view: RowView, fullImageFor reference: String) async -> Picture? {
+        await imageFetcher?(reference)
     }
 
     func rowView(_ view: RowView, visualFor id: String) -> UIView? {

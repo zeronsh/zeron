@@ -1087,6 +1087,52 @@ async fn rpc_dispatch_for_m5c_methods() {
             .is_err()
     );
 
+    let mut picture = image::RgbImage::from_fn(900, 300, |x, y| {
+        let noise = (x * 31 ^ y * 17) as u8;
+        if (300..600).contains(&x) {
+            image::Rgb([200, noise / 8, 0])
+        } else {
+            image::Rgb([0, noise, 200])
+        }
+    });
+    let uploads = std::path::Path::new(&path).parent().expect("uploads");
+    let wide = uploads.join("ab12cd34-wide.png");
+    picture.save(&wide).expect("wide picture");
+    let preview = async |path: &std::path::Path, side: u32| {
+        client
+            .call(
+                methods::READ_ATTACHMENT_PREVIEW,
+                serde_json::json!({ "path": path, "side": side }),
+            )
+            .await
+    };
+    let reply = preview(&wide, 200).await.expect("ReadAttachmentPreview");
+    assert_eq!(reply["mimeType"], "image/jpeg");
+    let bytes = BASE64
+        .decode(reply["data"].as_str().expect("data"))
+        .expect("base64");
+    let small = image::load_from_memory(&bytes).expect("a jpeg").to_rgb8();
+    assert_eq!(small.dimensions(), (200, 200));
+    for (x, y) in [(3, 3), (196, 196), (100, 100)] {
+        let pixel = small.get_pixel(x, y).0;
+        assert!(pixel[0] > 150 && pixel[2] < 90, "centre crop at {x},{y}: {pixel:?}");
+    }
+    assert!((bytes.len() as u64) < std::fs::metadata(&wide).expect("size").len());
+
+    picture = image::RgbImage::new(2, 2);
+    let tiny = uploads.join("ab12cd34-tiny.png");
+    picture.save(&tiny).expect("tiny picture");
+    let reply = preview(&tiny, 200).await.expect("tiny");
+    assert_eq!(
+        BASE64
+            .decode(reply["data"].as_str().expect("data"))
+            .expect("base64"),
+        std::fs::read(&tiny).expect("tiny bytes"),
+        "a picture smaller than its preview is sent as it is"
+    );
+    assert!(preview(std::path::Path::new(&path), 200).await.is_err());
+    assert!(preview(std::path::Path::new("/etc/passwd"), 200).await.is_err());
+
     let snapshot = client
         .call(methods::LIST_AGENT_ACCOUNTS, serde_json::json!({}))
         .await

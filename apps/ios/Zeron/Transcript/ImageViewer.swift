@@ -1,12 +1,19 @@
 import UIKit
 
-final class ImageViewer: UIViewController, UIScrollViewDelegate {
-    private let image: UIImage
-    private let scroll = UIScrollView()
-    private let imageView = UIImageView()
+struct Picture {
+    let image: UIImage
+    var gif: Data?
+}
 
-    init(image: UIImage, source: UIView) {
-        self.image = image
+final class ImageViewer: UIViewController, UIScrollViewDelegate {
+    private var picture: Picture
+    private let full: (() async -> Picture?)?
+    private let scroll = UIScrollView()
+    private let imageView = GifView()
+
+    init(_ picture: Picture, source: UIView, full: (() async -> Picture?)? = nil) {
+        self.picture = picture
+        self.full = full
         super.init(nibName: nil, bundle: nil)
         preferredTransition = .zoom { [weak source] _ in source }
         modalPresentationStyle = .fullScreen
@@ -25,7 +32,8 @@ final class ImageViewer: UIViewController, UIScrollViewDelegate {
         scroll.showsHorizontalScrollIndicator = false
         scroll.contentInsetAdjustmentBehavior = .never
         view.addSubview(scroll)
-        imageView.image = image
+        imageView.image = picture.image
+        if let gif = picture.gif { imageView.play(gif) }
         imageView.contentMode = .scaleAspectFit
         scroll.addSubview(imageView)
 
@@ -43,6 +51,16 @@ final class ImageViewer: UIViewController, UIScrollViewDelegate {
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
+        guard let full else { return }
+        share.isEnabled = false
+        Task { @MainActor [weak self, weak share] in
+            let picture = await full()
+            share?.isEnabled = true
+            guard let self, let picture else { return }
+            self.picture = picture
+            UIView.transition(with: self.imageView, duration: 0.15, options: .transitionCrossDissolve) { self.imageView.image = picture.image }
+            if let gif = picture.gif { self.imageView.play(gif) }
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -65,7 +83,10 @@ final class ImageViewer: UIViewController, UIScrollViewDelegate {
     }
 
     private func share() {
-        let vc = UIActivityViewController(activityItems: [image], applicationActivities: nil)
+        var item: Any = picture.image
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("Zeron.gif")
+        if let gif = picture.gif, (try? gif.write(to: file)) != nil { item = file }
+        let vc = UIActivityViewController(activityItems: [item], applicationActivities: nil)
         vc.popoverPresentationController?.sourceView = view
         present(vc, animated: true)
     }

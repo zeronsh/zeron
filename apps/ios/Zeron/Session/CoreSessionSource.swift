@@ -355,35 +355,83 @@ final class CoreSessionSource: SessionSource {
         (try? await client.searchFiles(deviceId: hostDevice, chatId: chatId, spaceId: nil, query: query)) ?? []
     }
 
+    private static let tiles = NSCache<NSString, UIImage>()
     private static let images = NSCache<NSString, UIImage>()
+    private static let tileSide: UInt32 = 780
+    private static let tileRetries: [Duration] = [.zero, .seconds(1), .seconds(3), .seconds(8)]
+    private var loadingTiles: [String: Task<UIImage?, Never>] = [:]
+    private var lastGif: Task<Void, Never>?
 
-    func image(_ reference: String) async -> UIImage? {
-        if let hit = Self.images.object(forKey: reference as NSString) { return hit }
+    func picture(_ reference: String) async -> Picture? {
+        if isGif(reference) {
+            guard let data = try? await client.readAttachment(deviceId: hostDevice, path: reference),
+                  let image = UIImage(data: data)
+            else { return nil }
+            return Picture(image: image, gif: data)
+        }
+        if let hit = Self.images.object(forKey: reference as NSString) { return Picture(image: hit) }
         guard let data = try? await client.readAttachment(deviceId: hostDevice, path: reference),
               let image = await UIImage(data: data)?.byPreparingForDisplay()
         else { return nil }
         Self.images.setObject(image, forKey: reference as NSString)
-        return image
+        return Picture(image: image)
     }
 
-    func loadImage(_ reference: String, into view: UIImageView) {
+    func loadImage(_ reference: String, into view: GifView) {
         view.accessibilityIdentifier = reference
-        if let hit = Self.images.object(forKey: reference as NSString) {
+        if let hit = Self.tiles.object(forKey: reference as NSString) {
             view.image = hit
+            if isGif(reference) { playGif(reference, in: view) }
             return
         }
-        let device = hostDevice
-        let client = self.client
-        view.accessibilityIdentifier = reference
-        Task.detached(priority: .userInitiated) {
-            guard let data = try? await client.readAttachment(deviceId: device, path: reference),
-                  let image = UIImage(data: data)?.preparingForDisplay()
-            else { return }
-            Self.images.setObject(image, forKey: reference as NSString)
-            await MainActor.run {
-                guard view.accessibilityIdentifier == reference else { return }
-                UIView.transition(with: view, duration: 0.2, options: .transitionCrossDissolve) { view.image = image }
-            }
+        let tile = loadTile(reference)
+        Task { @MainActor [weak self, weak view] in
+            guard let image = await tile.value, let view, view.accessibilityIdentifier == reference else { return }
+            UIView.transition(with: view, duration: 0.2, options: [.transitionCrossDissolve, .allowUserInteraction]) { view.image = image }
+            if let self, self.isGif(reference) { self.playGif(reference, in: view) }
         }
+    }
+
+    private func isGif(_ reference: String) -> Bool {
+        reference.lowercased().hasSuffix(".gif")
+    }
+
+    private func playGif(_ reference: String, in view: GifView) {
+        let (client, device, before) = (client, hostDevice, lastGif)
+        lastGif = Task { @MainActor [weak view] in
+            await before?.value
+            guard view?.superview != nil,
+                  let data = try? await client.readAttachment(deviceId: device, path: reference)
+            else { return }
+            view?.play(data)
+        }
+    }
+
+    func prefetchImages(_ references: [String]) {
+        for reference in references where Self.tiles.object(forKey: reference as NSString) == nil {
+            _ = loadTile(reference)
+        }
+    }
+
+    private func loadTile(_ reference: String) -> Task<UIImage?, Never> {
+        if let loading = loadingTiles[reference] { return loading }
+        let (client, device) = (client, hostDevice)
+        let tile = Task.detached(priority: .userInitiated) { () -> UIImage? in
+            for wait in Self.tileRetries {
+                try? await Task.sleep(for: wait)
+                guard let data = try? await client.readAttachmentPreview(deviceId: device, path: reference, side: Self.tileSide),
+                      let image = UIImage(data: data)?.preparingForDisplay()
+                else { continue }
+                Self.tiles.setObject(image, forKey: reference as NSString)
+                return image
+            }
+            return nil
+        }
+        loadingTiles[reference] = tile
+        Task { @MainActor [weak self] in
+            _ = await tile.value
+            self?.loadingTiles[reference] = nil
+        }
+        return tile
     }
 }

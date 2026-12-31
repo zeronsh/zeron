@@ -200,6 +200,7 @@ pub mod methods {
     pub const UPLOAD_CHUNK: &str = "UploadChunk";
     pub const UPLOAD_COMMIT: &str = "UploadCommit";
     pub const READ_ATTACHMENT_CHUNK: &str = "ReadAttachmentChunk";
+    pub const READ_ATTACHMENT_PREVIEW: &str = "ReadAttachmentPreview";
     pub const READ_CHAT_IMAGE_CHUNK: &str = "ReadChatImageChunk";
     pub const PUBLISH_VISUAL: &str = "PublishVisual";
     pub const PUBLISH_IMAGE: &str = "PublishImage";

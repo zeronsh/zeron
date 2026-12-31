@@ -33,7 +33,8 @@ protocol RowViewDelegate: AnyObject {
     func rowView(_ view: RowView, toggle key: UInt64)
     func rowView(_ view: RowView, toggleDetail detail: UInt64, open: Bool)
     func rowView(_ view: RowView, open url: URL)
-    func rowView(_ view: RowView, imageFor reference: String, into imageView: UIImageView)
+    func rowView(_ view: RowView, imageFor reference: String, into imageView: GifView)
+    func rowView(_ view: RowView, fullImageFor reference: String) async -> Picture?
     func rowView(_ view: RowView, visualFor id: String) -> UIView?
     func rowView(_ view: RowView, perform action: String)
     func rowView(_ view: RowView, openSubagent docId: String, title: String, running: Bool)
@@ -216,7 +217,7 @@ final class RowView: UIView {
             case let .toolStatus(running, failed):
                 view = ToolStatusView(running: running, failed: failed)
             case let .image(reference):
-                let iv = UIImageView()
+                let iv = GifView()
                 iv.contentMode = .scaleAspectFill
                 iv.clipsToBounds = true
                 iv.layer.cornerRadius = min(rect.width, rect.height) > 120 ? 14 : 12
@@ -338,7 +339,13 @@ final class RowView: UIView {
 
     @objc private func openImage(_ tap: UITapGestureRecognizer) {
         guard let iv = tap.view as? UIImageView, let image = iv.image, let vc = findViewController() else { return }
-        vc.present(ImageViewer(image: image, source: iv), animated: true)
+        let full = iv.accessibilityIdentifier.map { reference in
+            { [weak self] () async -> Picture? in
+                guard let self else { return nil }
+                return await self.delegate?.rowView(self, fullImageFor: reference)
+            }
+        }
+        vc.present(ImageViewer(Picture(image: image), source: iv, full: full), animated: true)
     }
 
     func link(at point: CGPoint) -> URL? {

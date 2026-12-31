@@ -712,6 +712,26 @@ fn user_attachments_render_as_images_not_trailer_text() {
 }
 
 #[test]
+fn images_near_the_screen_come_nearest_first_and_once() {
+    let mut w = worker(390.0);
+    let entries = ["a/0.png", "a/1.png", "a/2.png", "a/3.png", "a/0.png", "pending"].iter().enumerate().map(|(i, name)| {
+        let path = if *name == "pending" { "pending://up-1/x.png".to_owned() } else { format!("/tmp/uploads/{name}") };
+        DebugEntry {
+            id: format!("u{i}"),
+            user: true,
+            text: format!("Look {i}\n\nAttached images (local files — open them to view):\n- {path}"),
+            streaming: false,
+        }
+    });
+    w.input = debug_input(entries.collect(), false);
+    let frame = w.pass();
+    let last = frame.placement(frame.row_count() - 1).unwrap();
+    let near = frame.images_near(last.y, last.y + last.height, 3);
+    assert_eq!(near, ["/tmp/uploads/a/0.png", "/tmp/uploads/a/3.png", "/tmp/uploads/a/2.png"]);
+    assert!(frame.images_near(0.0, 100.0, 8)[0].ends_with("a/0.png"));
+}
+
+#[test]
 fn synced_file_attachments_render_as_chips_and_name_pills() {
     let mut w = worker(390.0);
     let text = "Compare [Image 1](zeron-image:1) with [notes.zip](zeron-attachment:2)\n\nAttached images (local files — open them to view):\n- /tmp/uploads/ab12cd34-Image_1.png\n- /tmp/uploads/ab12cd34-notes.zip\n- pending://up-3/logs.zip".to_owned();

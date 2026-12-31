@@ -164,14 +164,14 @@ fun SessionScreen(
     var sheet by remember { mutableStateOf<TextSheet?>(null) }
     var viewing by remember { mutableStateOf<ImageBitmap?>(null) }
     val actions = remember(chatId) {
-        suspend fun load(ref: String): ImageBitmap? {
+        suspend fun load(ref: String, preview: Boolean): ImageBitmap? {
             val device = handle.composer().host.deviceId
             return runCatching {
-                val bytes = core.readAttachment(device, ref)
+                val bytes = if (preview) core.readAttachmentPreview(device, ref, 780u) else core.readAttachment(device, ref)
                 withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }
             }.getOrNull()
         }
-        val open: (String) -> Unit = { ref -> scope.launch { load(ref)?.let { viewing = it } } }
+        val open: (String) -> Unit = { ref -> scope.launch { load(ref, preview = false)?.let { viewing = it } } }
         TranscriptActions(
             openUrl = { url ->
                 val uri = Uri.parse(url)
@@ -182,7 +182,7 @@ fun SessionScreen(
                     else -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                 }
             },
-            loadImage = ::load,
+            loadImage = { ref -> load(ref, preview = true) },
             showText = { title, text, mono -> sheet = TextSheet(title, text, mono) },
             openImage = open,
             openSubagent = { doc, title, running -> onOpenSubagent(chatId, doc, title, running) },

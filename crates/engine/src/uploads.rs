@@ -95,6 +95,8 @@ fn is_upload_name(name: &str) -> bool {
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES: u64 = 45_000;
+const PREVIEW_MAX_SIDE: u32 = 1200;
+const PREVIEW_QUALITY: u8 = 75;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +106,13 @@ pub struct AttachmentChunk {
     pub data: String,
     pub next_offset: u64,
     pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPreview {
+    pub mime_type: String,
+    pub data: String,
 }
 
 struct UploadsInner {
@@ -319,6 +328,27 @@ impl Uploads {
             data: BASE64.encode(&buf),
             next_offset,
             done: next_offset >= size,
+        })
+    }
+
+    pub fn read_preview(
+        &self,
+        path: &str,
+        side: u32,
+        extra_roots: &[PathBuf],
+    ) -> Result<AttachmentPreview, EngineError> {
+        let file = self.inspect(path, extra_roots)?;
+        let original = std::fs::read(&file.resolved)?;
+        let (mime_type, data) = square_preview(&original, side)
+            .map_err(|e| EngineError::Other(format!("Image has no preview: {e}")))?;
+        let (mime_type, data) = if data.len() < original.len() {
+            (mime_type.to_string(), data)
+        } else {
+            (file.mime_type, original)
+        };
+        Ok(AttachmentPreview {
+            mime_type,
+            data: BASE64.encode(&data),
         })
     }
 
@@ -645,6 +675,36 @@ pub fn read_chat_image_chunk(
         next_offset,
         done: next_offset >= size,
     })
+}
+
+fn square_preview(original: &[u8], side: u32) -> image::ImageResult<(&'static str, Vec<u8>)> {
+    use image::{DynamicImage, ImageDecoder as _, ImageFormat, codecs::jpeg::JpegEncoder};
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(original))
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut picture = DynamicImage::from_decoder(decoder)?;
+    let short = picture.width().min(picture.height());
+    let side = side.clamp(1, PREVIEW_MAX_SIDE).min(short);
+    let (x, y) = (
+        (picture.width() - short) / 2,
+        (picture.height() - short) / 2,
+    );
+    picture = picture
+        .crop_imm(x, y, short, short)
+        .resize_exact(side, side, image::imageops::FilterType::Triangle);
+    picture.apply_orientation(orientation);
+    let mut out = std::io::Cursor::new(Vec::new());
+    let see_through = picture.color().has_alpha()
+        && picture.to_rgba8().pixels().any(|pixel| pixel.0[3] < u8::MAX);
+    if see_through {
+        picture.write_to(&mut out, ImageFormat::Png)?;
+        return Ok(("image/png", out.into_inner()));
+    }
+    picture
+        .to_rgb8()
+        .write_with_encoder(JpegEncoder::new_with_quality(&mut out, PREVIEW_QUALITY))?;
+    Ok(("image/jpeg", out.into_inner()))
 }
 
 fn lexical_components(path: &Path) -> Option<Vec<std::ffi::OsString>> {

@@ -670,6 +670,13 @@ struct ReadAttachmentChunkParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ReadAttachmentPreviewParams {
+    path: String,
+    side: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ReadToolOutputParams {
     chat_id: String,
     tool_id: String,
@@ -1488,6 +1495,16 @@ impl EngineRpc {
             }
         }
         self.file_search_root(p).await
+    }
+
+    fn chat_roots(&self) -> Vec<std::path::PathBuf> {
+        self.workspace
+            .read_chats()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|chat| chat.cwd)
+            .map(std::path::PathBuf::from)
+            .collect()
     }
 
     fn chat_image_root(&self, chat_id: &str) -> Result<std::path::PathBuf, RpcError> {
@@ -2690,6 +2707,7 @@ fn forwardable(method: &str) -> bool {
             | methods::UPLOAD_CHUNK
             | methods::UPLOAD_COMMIT
             | methods::READ_ATTACHMENT_CHUNK
+            | methods::READ_ATTACHMENT_PREVIEW
             | methods::READ_CHAT_IMAGE_CHUNK
             | methods::READ_TOOL_OUTPUT
             | methods::UPDATE_STATUS
@@ -6000,14 +6018,7 @@ impl RpcService for EngineRpc {
             }
             methods::READ_ATTACHMENT_CHUNK => {
                 let p: ReadAttachmentChunkParams = parse_params(params)?;
-                let roots: Vec<std::path::PathBuf> = self
-                    .workspace
-                    .read_chats()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|chat| chat.cwd)
-                    .map(std::path::PathBuf::from)
-                    .collect();
+                let roots = self.chat_roots();
                 let uploads = self.uploads.clone();
                 let chunk = tokio::task::spawn_blocking(move || {
                     uploads.read_chunk(&p.path, p.offset, &roots)
@@ -6016,6 +6027,18 @@ impl RpcService for EngineRpc {
                 .map_err(|e| RpcError::Failed(e.to_string()))?
                 .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&chunk)
+            }
+            methods::READ_ATTACHMENT_PREVIEW => {
+                let p: ReadAttachmentPreviewParams = parse_params(params)?;
+                let roots = self.chat_roots();
+                let uploads = self.uploads.clone();
+                let preview = tokio::task::spawn_blocking(move || {
+                    uploads.read_preview(&p.path, p.side, &roots)
+                })
+                .await
+                .map_err(|e| RpcError::Failed(e.to_string()))?
+                .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&preview)
             }
             methods::READ_CHAT_IMAGE_CHUNK => {
                 let p: ReadChatImageChunkParams = parse_params(params)?;
