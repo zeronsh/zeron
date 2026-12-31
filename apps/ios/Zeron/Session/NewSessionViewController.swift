@@ -140,6 +140,10 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
             guard let self, let p = self.project else { return [] }
             return await self.app.searchFiles(deviceId: p.device, spaceId: p.id, query: q)
         }
+        composer.invocationSearch = { [weak self] q, skillsOnly in
+            guard let self, let p = self.project, !self.runsOnCloud else { return [] }
+            return await self.app.searchInvocations(deviceId: p.device, harness: self.draft.harness, spaceId: p.id, query: q, skillsOnly: skillsOnly)
+        }
         composer.onSend = { [weak self] text, images, _ in
             self?.create(text: text, images: images) ?? false ? .sent : .kept
         }

@@ -23,7 +23,7 @@ const WATCH_RETRY_MIN: Duration = Duration::from_millis(500);
 pub(crate) fn deadline(method: &str) -> Duration {
     match method {
         methods::CREATE_WORKTREE => Duration::from_secs(120),
-        methods::LIST_MODELS => Duration::from_secs(100),
+        methods::LIST_MODELS | methods::LIST_COMMANDS => Duration::from_secs(100),
         methods::UPLOAD_COMMIT => Duration::from_secs(150),
         _ => CALL_TIMEOUT,
     }

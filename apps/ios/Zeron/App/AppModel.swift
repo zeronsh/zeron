@@ -795,6 +795,11 @@ final class AppModel {
         return (try? await client.searchFiles(deviceId: deviceId, chatId: nil, spaceId: spaceId, query: query)) ?? []
     }
 
+    func searchInvocations(deviceId: String, harness: String, spaceId: String, query: String, skillsOnly: Bool) async -> [InvocationMatch]? {
+        guard let client else { return [] }
+        return try? await client.searchInvocations(deviceId: deviceId, harness: harness, chatId: nil, spaceId: spaceId, skillsOnly: skillsOnly, query: query)
+    }
+
     func refs(projectId: String) async -> [String] {
         guard let client, let p = rawProjects.first(where: { $0.id == projectId }) else { return [] }
         let refs = (try? await client.listRefs(deviceId: p.deviceId, repoPath: p.path)) ?? []

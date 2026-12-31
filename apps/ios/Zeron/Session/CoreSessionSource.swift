@@ -141,7 +141,7 @@ final class CoreSessionSource: SessionSource {
             case .reviewRequired?: "Needs review"
             case nil: q.actionPending ? "Updating" : nil
             }
-            return SessionChrome.QueuedItem(id: q.id, text: q.visibleText, thumbnail: nil, gate: gate)
+            return SessionChrome.QueuedItem(id: q.id, text: ComposerPicks().load(text: q.visibleText), thumbnail: nil, gate: gate)
         }
         next.error = c.queueError
         next.emptyNotice = switch c.transcriptLoad {
@@ -353,6 +353,11 @@ final class CoreSessionSource: SessionSource {
 
     func searchFiles(_ query: String) async -> [FileMatch] {
         (try? await client.searchFiles(deviceId: hostDevice, chatId: chatId, spaceId: nil, query: query)) ?? []
+    }
+
+    func searchInvocations(_ query: String, skillsOnly: Bool) async -> [InvocationMatch]? {
+        let harness = app?.row(chatId)?.harness ?? "claude-code"
+        return try? await client.searchInvocations(deviceId: hostDevice, harness: harness, chatId: chatId, spaceId: nil, skillsOnly: skillsOnly, query: query)
     }
 
     private static let images = NSCache<NSString, UIImage>()

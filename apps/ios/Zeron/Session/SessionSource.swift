@@ -89,6 +89,7 @@ protocol SessionSource: AnyObject {
     func loadImage(_ reference: String, into view: UIImageView)
     func image(_ reference: String) async -> UIImage?
     func searchFiles(_ query: String) async -> [FileMatch]
+    func searchInvocations(_ query: String, skillsOnly: Bool) async -> [InvocationMatch]?
 }
 
 enum QueueAction {
@@ -238,6 +239,7 @@ final class FixtureSessionSource: SessionSource {
     func loadImage(_ reference: String, into view: UIImageView) {}
     func image(_ reference: String) async -> UIImage? { nil }
     func searchFiles(_ query: String) async -> [FileMatch] { [] }
+    func searchInvocations(_ query: String, skillsOnly: Bool) async -> [InvocationMatch]? { [] }
 }
 
 extension SessionSource {

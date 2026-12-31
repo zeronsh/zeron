@@ -688,6 +688,11 @@ RustBuffer uniffi_zeron_mobile_fn_method_coreclient_search(uint64_t ptr, RustBuf
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_search_files(uint64_t ptr, RustBuffer device_id, RustBuffer chat_id, RustBuffer space_id, RustBuffer query
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_SEARCH_INVOCATIONS
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_SEARCH_INVOCATIONS
+uint64_t uniffi_zeron_mobile_fn_method_coreclient_search_invocations(uint64_t ptr, RustBuffer device_id, RustBuffer harness, RustBuffer chat_id, RustBuffer space_id, int8_t skills_only, RustBuffer query
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_SESSION
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_SESSION
 RustBuffer uniffi_zeron_mobile_fn_method_coreclient_session(uint64_t ptr, RustBuffer chat_id, RustCallStatus *_Nonnull out_status
@@ -981,6 +986,47 @@ void uniffi_zeron_mobile_fn_init_callback_vtable_uploadprogress(const UniffiVTab
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_UPLOADPROGRESS_ON_PROGRESS
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_UPLOADPROGRESS_ON_PROGRESS
 void uniffi_zeron_mobile_fn_method_uploadprogress_on_progress(uint64_t ptr, double fraction, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_CLONE_COMPOSERPICKS
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_CLONE_COMPOSERPICKS
+uint64_t uniffi_zeron_mobile_fn_clone_composerpicks(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FREE_COMPOSERPICKS
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FREE_COMPOSERPICKS
+void uniffi_zeron_mobile_fn_free_composerpicks(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_CONSTRUCTOR_COMPOSERPICKS_NEW
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_CONSTRUCTOR_COMPOSERPICKS_NEW
+uint64_t uniffi_zeron_mobile_fn_constructor_composerpicks_new(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_ADD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_ADD_FILE
+RustBuffer uniffi_zeron_mobile_fn_method_composerpicks_add_file(uint64_t ptr, RustBuffer path, int8_t is_dir, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_ADD_INVOCATION
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_ADD_INVOCATION
+RustBuffer uniffi_zeron_mobile_fn_method_composerpicks_add_invocation(uint64_t ptr, RustBuffer picked, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_ENCODE
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_ENCODE
+RustBuffer uniffi_zeron_mobile_fn_method_composerpicks_encode(uint64_t ptr, RustBuffer text, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_LOAD
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_LOAD
+RustBuffer uniffi_zeron_mobile_fn_method_composerpicks_load(uint64_t ptr, RustBuffer text, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_RANGES
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_COMPOSERPICKS_RANGES
+RustBuffer uniffi_zeron_mobile_fn_method_composerpicks_ranges(uint64_t ptr, RustBuffer text, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_CLONE_SESSIONHANDLE
@@ -1744,14 +1790,14 @@ RustBuffer uniffi_zeron_mobile_fn_func_relative_time_label(int64_t at_ms, int64_
 RustBuffer uniffi_zeron_mobile_fn_func_workos_authorize_url(RustBuffer state, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_COMPOSER_QUERY
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_COMPOSER_QUERY
+RustBuffer uniffi_zeron_mobile_fn_func_composer_query(RustBuffer text, uint32_t cursor, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_AGENT_LOGIN_RULES
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_AGENT_LOGIN_RULES
 RustBuffer uniffi_zeron_mobile_fn_func_agent_login_rules(RustBuffer harness, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_FILE_MENTION_LINK
-#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_FILE_MENTION_LINK
-RustBuffer uniffi_zeron_mobile_fn_func_file_mention_link(RustBuffer path, int8_t is_dir, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_FUNC_DEFAULT_VOICE_STYLES
@@ -2166,15 +2212,15 @@ uint16_t uniffi_zeron_mobile_checksum_func_workos_authorize_url(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_AGENT_LOGIN_RULES
-#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_AGENT_LOGIN_RULES
-uint16_t uniffi_zeron_mobile_checksum_func_agent_login_rules(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_COMPOSER_QUERY
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_COMPOSER_QUERY
+uint16_t uniffi_zeron_mobile_checksum_func_composer_query(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_FILE_MENTION_LINK
-#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_FILE_MENTION_LINK
-uint16_t uniffi_zeron_mobile_checksum_func_file_mention_link(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_AGENT_LOGIN_RULES
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_FUNC_AGENT_LOGIN_RULES
+uint16_t uniffi_zeron_mobile_checksum_func_agent_login_rules(void
     
 );
 #endif
@@ -2505,6 +2551,12 @@ uint16_t uniffi_zeron_mobile_checksum_method_coreclient_search(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_SEARCH_FILES
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_SEARCH_FILES
 uint16_t uniffi_zeron_mobile_checksum_method_coreclient_search_files(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_SEARCH_INVOCATIONS
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_SEARCH_INVOCATIONS
+uint16_t uniffi_zeron_mobile_checksum_method_coreclient_search_invocations(void
     
 );
 #endif
@@ -2841,6 +2893,36 @@ uint16_t uniffi_zeron_mobile_checksum_method_coreclient_open_terminal(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_UPLOADPROGRESS_ON_PROGRESS
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_UPLOADPROGRESS_ON_PROGRESS
 uint16_t uniffi_zeron_mobile_checksum_method_uploadprogress_on_progress(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_ADD_FILE
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_ADD_FILE
+uint16_t uniffi_zeron_mobile_checksum_method_composerpicks_add_file(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_ADD_INVOCATION
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_ADD_INVOCATION
+uint16_t uniffi_zeron_mobile_checksum_method_composerpicks_add_invocation(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_ENCODE
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_ENCODE
+uint16_t uniffi_zeron_mobile_checksum_method_composerpicks_encode(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_LOAD
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_LOAD
+uint16_t uniffi_zeron_mobile_checksum_method_composerpicks_load(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_RANGES
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_COMPOSERPICKS_RANGES
+uint16_t uniffi_zeron_mobile_checksum_method_composerpicks_ranges(void
     
 );
 #endif
@@ -3423,6 +3505,12 @@ uint16_t uniffi_zeron_mobile_checksum_constructor_captionfader_new(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_CONSTRUCTOR_CORECLIENT_NEW
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_CONSTRUCTOR_CORECLIENT_NEW
 uint16_t uniffi_zeron_mobile_checksum_constructor_coreclient_new(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_CONSTRUCTOR_COMPOSERPICKS_NEW
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_CONSTRUCTOR_COMPOSERPICKS_NEW
+uint16_t uniffi_zeron_mobile_checksum_constructor_composerpicks_new(void
     
 );
 #endif
