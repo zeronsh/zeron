@@ -239,6 +239,22 @@ local function visible_key(): string?
 	return if shown_key then shown_key() else nil
 end
 
+ui.command {
+	id = "panel.toggle_file_tree",
+	title = ui.t("ds.files_pane.toggle_tree"):get(),
+	menu = "View",
+	key = ds.FilesPane.keys,
+	run = function(): boolean
+		local k = visible_key()
+		if not k then
+			return false
+		end
+		local id = state.of(k).active
+		local tab = if id then state.find(k, id) else nil
+		return tab ~= nil and tab.kind == "files" and Files.toggle_tree(tab.id)
+	end,
+}
+
 function M.step_tab(by: number): boolean
 	local k = visible_key()
 	if not k or (focus_in ~= k and not terminal_focused(k)) then
