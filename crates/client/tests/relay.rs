@@ -886,6 +886,46 @@ async fn a_chat_off_screen_leaves_a_new_checkpoint_alone_until_someone_looks() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_looks_online_but_says_nothing_costs_one_short_wait_and_one_download() {
+    let _serial = SERIAL.lock().await;
+    let chat = "silent-host";
+    let edge = MockEdge::start_relay().await;
+    let _registry = Registry::start(&edge, &[chat_row(chat, 3, true)], true).await;
+
+    let doc = history(&["what the phone has"]);
+    let host = Host::join(&edge, chat, doc.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    registered(&client, chat).await;
+    let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
+    eventually("what it has", 15, || shows(&session, "what the phone has")).await;
+    host.leave().await;
+    leave(client);
+
+    SessionDoc::from_doc(doc.clone())
+        .push_message(&message("next", MessageRole::Assistant, HOST, "the next turn"))
+        .unwrap();
+    doc.commit();
+    edge.post_checkpoint(chat, doc.export(ExportMode::Snapshot).unwrap(), doc.oplog_vv().encode());
+
+    let client = phone(&edge, dir.path());
+    registered(&client, chat).await;
+    eventually("the host to look online", 10, || {
+        client.workspace().device(HOST).is_some_and(|device| device.online)
+    })
+    .await;
+    let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
+    let downloads = edge.checkpoint_downloads(chat);
+    eventually("the next turn", 3, || shows(&session, "the next turn")).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(edge.checkpoint_downloads(chat), downloads + 1);
+    assert!(session.composer().room.connected);
+    leave(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_saved_mid_stream_doesnt_claim_to_be_running_with_nobody_to_hear_from() {
     let _serial = SERIAL.lock().await;
     let chat = "frozen-tail";

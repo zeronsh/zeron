@@ -243,6 +243,7 @@ pub(crate) struct RelayRoute {
 }
 
 const DEFER_PATIENCE: Duration = Duration::from_secs(8);
+const SILENT_HOST_PATIENCE: Duration = Duration::from_millis(500);
 const VIEWER_PENDING_RETRY_BASE: Duration = Duration::from_secs(1);
 const VIEWER_PENDING_RETRY_CAP: Duration = Duration::from_secs(30);
 const VIEWER_CHECKPOINT_RETRY_BASE: Duration = Duration::from_secs(2);
@@ -1563,7 +1564,7 @@ struct RoomRelay {
     host: Arc<Mutex<String>>,
     relayed: Arc<AtomicBool>,
     defer_checkpoint: Arc<AtomicBool>,
-    deferred_since: Mutex<Option<std::time::Instant>>,
+    on_screen_since: Mutex<Option<std::time::Instant>>,
     applied: Mutex<Option<RelayRoute>>,
 }
 
@@ -1633,7 +1634,7 @@ impl Room {
                 host,
                 relayed,
                 defer_checkpoint: sink.defer_checkpoint.clone(),
-                deferred_since: Mutex::new(None),
+                on_screen_since: Mutex::new(None),
                 applied: Mutex::new(None),
             }
         });
@@ -1680,23 +1681,26 @@ impl Room {
         room
     }
 
-    pub(crate) fn set_route(&self, route: &RelayRoute) {
-        let Some(relay) = &self.relay else { return };
+    pub(crate) fn set_route(&self, route: &RelayRoute) -> Option<Duration> {
+        let relay = self.relay.as_ref()?;
         if relay.apply_route(route) && self.sink.barrier.blocked.load(Ordering::Acquire) {
             self.sink.barrier.wake.notify_one();
         }
         let guard = lock(&self.slot);
-        let Some(client) = guard.client.as_ref() else { return };
-        let mut since = lock(&relay.deferred_since);
-        if route.on_screen && client.checkpoint_deferred() {
-            let at = *since.get_or_insert_with(std::time::Instant::now);
-            if !route.host_online || at.elapsed() >= DEFER_PATIENCE {
-                client.read_deferred_checkpoint();
-                *since = None;
-            }
-        } else {
-            *since = None;
+        let client = guard.client.as_ref()?;
+        let mut seen = lock(&relay.on_screen_since);
+        if !route.on_screen {
+            *seen = None;
+            return None;
         }
+        let watched = seen.get_or_insert_with(std::time::Instant::now).elapsed();
+        let waited = client.checkpoint_deferred_for()?.min(watched);
+        let patience = if relay.handle.host_heard() { DEFER_PATIENCE } else { SILENT_HOST_PATIENCE };
+        if route.host_online && waited < patience {
+            return Some(patience - waited);
+        }
+        client.read_deferred_checkpoint();
+        None
     }
 
 
@@ -2236,7 +2240,7 @@ mod tests {
             host: Arc::new(Mutex::new(String::new())),
             relayed: Arc::new(AtomicBool::new(false)),
             defer_checkpoint: sink.defer_checkpoint.clone(),
-            deferred_since: Mutex::new(None),
+            on_screen_since: Mutex::new(None),
             applied: Mutex::new(None),
         };
         let route = RelayRoute {

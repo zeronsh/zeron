@@ -2515,7 +2515,6 @@ impl ChatDocSink for DeferringSink {
 #[tokio::test(start_paused = true)]
 async fn a_deferred_checkpoint_downloads_nothing_until_it_is_asked_for_and_then_once() {
     let (first, mut first_end) = pipe_pair();
-    let (second, mut second_end) = pipe_pair();
     let sink = Arc::new(DeferringSink::default());
     sink.defer.store(true, std::sync::atomic::Ordering::SeqCst);
     let (fetch, fetches) = fetcher(b"checkpoint");
@@ -2523,7 +2522,92 @@ async fn a_deferred_checkpoint_downloads_nothing_until_it_is_asked_for_and_then_
         "checkpointSeq": 3, "checkpointSize": 10, "rowCount": 0, "rowBytes": 0, "relay": 1});
     let relay = crate::chat_relay::RelayHandle::spawn("dev-a", sink.clone(), Default::default());
     let join = ChatClient::connect_full(
-        connector(vec![first, second]), sink.clone(), fetch, "dev-a", 3, ChatTuning::default(), None, Some(relay),
+        connector(vec![first]), sink.clone(), fetch, "dev-a", 3, ChatTuning::default(), None, Some(relay),
+    );
+    let (client, ()) = tokio::join!(join, async {
+        expect_kind(&mut first_end, frame_type::HELLO).await;
+        send(&first_end, frame_type::STATE, state, b"frontier").await;
+        expect_kind(&mut first_end, frame_type::ROWS_REQ).await;
+        send(&first_end, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 3}), &[]).await;
+    });
+    let client = client.unwrap();
+    assert!(client.checkpoint_deferred_for().is_some());
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(client.stats().cursor, 3);
+
+    client.read_deferred_checkpoint();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1, "read once");
+    assert_eq!(client.stats().disconnects, 0, "over the connection it has");
+    assert!(client.checkpoint_deferred_for().is_none());
+    client.read_deferred_checkpoint();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1, "asking again does nothing");
+}
+
+struct StuckFetcher {
+    started: std::sync::atomic::AtomicU64,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl CheckpointFetcher for StuckFetcher {
+    fn fetch(&self) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        struct Dropped(Arc<std::sync::atomic::AtomicU64>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dropped = Dropped(self.dropped.clone());
+        Box::pin(async move {
+            let _dropped = dropped;
+            std::future::pending().await
+        })
+    }
+}
+
+#[derive(Default)]
+struct AnsweredSink {
+    answered: std::sync::atomic::AtomicBool,
+}
+
+impl ChatDocSink for AnsweredSink {
+    fn apply_row(&self, _: &[u8], _: u64) -> RowImportOutcome {
+        RowImportOutcome::Applied
+    }
+    fn apply_checkpoint(&self, _: &[u8], _: u64) -> Result<(), String> {
+        Ok(())
+    }
+    fn contains_frontier(&self, _: &[u8]) -> bool {
+        self.answered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn advance_cursor(&self, _: u64) {}
+    fn relay_version(&self) -> Option<Vec<u8>> {
+        Some(vec![1])
+    }
+    fn relay_import(&self, _: &[u8], _: bool) -> crate::chat_relay::RelayImport {
+        self.answered.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::chat_relay::RelayImport::Applied
+    }
+    fn relay_defer_checkpoint(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_checkpoint_read_stops_once_the_host_has_answered_and_outlives_a_lost_connection() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (first, mut first_end) = pipe_pair();
+    let (second, mut second_end) = pipe_pair();
+    let sink = Arc::new(AnsweredSink::default());
+    let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let fetch = Arc::new(StuckFetcher { started: Default::default(), dropped: dropped.clone() });
+    let state = serde_json::json!({"headSeq": 3, "seqFloor": 3,
+        "checkpointSeq": 3, "checkpointSize": 10, "rowCount": 0, "rowBytes": 0, "relay": 1});
+    let relay = crate::chat_relay::RelayHandle::spawn("dev-a", sink.clone(), Default::default());
+    let join = ChatClient::connect_full(
+        connector(vec![first, second]), sink.clone(), fetch.clone(), "dev-a", 3, ChatTuning::default(), None, Some(relay),
     );
     let (client, ()) = tokio::join!(join, async {
         expect_kind(&mut first_end, frame_type::HELLO).await;
@@ -2532,26 +2616,25 @@ async fn a_deferred_checkpoint_downloads_nothing_until_it_is_asked_for_and_then_
         send(&first_end, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 3}), &[]).await;
     });
     let client = client.unwrap();
-    assert!(client.checkpoint_deferred());
-    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(client.stats().cursor, 3);
-
     client.read_deferred_checkpoint();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((fetch.started.load(SeqCst), dropped.load(SeqCst)), (1, 0));
+    send(&first_end, frame_type::RELAY, serde_json::json!({"device": "host"}), b"what it missed").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!((fetch.started.load(SeqCst), dropped.load(SeqCst)), (1, 1), "the host was quicker");
+    assert_eq!(client.stats().disconnects, 0);
+
+    sink.answered.store(false, SeqCst);
+    lock(&client.shared).checkpoint_deferred = Some(tokio::time::Instant::now());
+    client.read_deferred_checkpoint();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fetch.started.load(SeqCst), 2);
+    drop(first_end);
     expect_kind(&mut second_end, frame_type::HELLO).await;
     send(&second_end, frame_type::STATE, state, b"frontier").await;
-    expect_kind(&mut second_end, frame_type::ROWS_REQ).await;
-    send(&second_end, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 3}), &[]).await;
-    for _ in 0..100 {
-        if fetches.load(std::sync::atomic::Ordering::SeqCst) == 1 && client.caught_up() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1, "read once");
-    assert!(!client.checkpoint_deferred());
-    client.read_deferred_checkpoint();
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1, "asking again does nothing");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fetch.started.load(SeqCst), 3, "the next connection picks the read up without being asked");
+    assert!(client.checkpoint_deferred_for().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3946,6 +4029,7 @@ fn test_actor(
     let (_nudge_tx, nudge_rx) = mpsc::channel(1);
     let (_probe_tx, probe_rx) = mpsc::channel(1);
     let (_redial_tx, redial_rx) = mpsc::channel(1);
+    let (_read_checkpoint_tx, read_checkpoint_rx) = mpsc::channel(1);
     let (_presence_tx, presence_rx) = mpsc::channel(4);
     let (fetch, _) = fetcher(b"");
     let pending = sink
@@ -3975,6 +4059,7 @@ fn test_actor(
         nudge_rx,
         probe_rx,
         redial_rx,
+        read_checkpoint_rx,
         presence_rx,
         flags: Arc::new(Flags::default()),
         cursor_amnesty_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),

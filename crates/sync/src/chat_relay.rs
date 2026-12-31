@@ -73,6 +73,7 @@ struct Counters {
     relaying: AtomicBool,
     queue_pushes: AtomicBool,
     serve_host_only: AtomicBool,
+    host_heard: AtomicBool,
     started: Option<std::time::Instant>,
 }
 
@@ -208,6 +209,10 @@ impl RelayHandle {
         self.counters.host_answered.load(Relaxed) >= ticket
     }
 
+    pub fn host_heard(&self) -> bool {
+        self.counters.host_heard.load(Relaxed)
+    }
+
     pub fn room_frame(&self, frame: WireFrame) {
         let _ = self.tx.send(Input::RoomFrame(frame));
     }
@@ -313,6 +318,7 @@ impl Driver {
             Input::Local { bytes, to_room } => self.local(bytes, to_room, now),
             Input::RoomUp(tx) => {
                 tracing::debug!(round = ?self.round.as_ref().map(|r| &r.peer), want = ?self.want.as_ref().map(|w| &w.0), "chat relay: room up");
+                self.counters.host_heard.store(false, Relaxed);
                 self.room = Some(tx);
                 self.held.clear();
                 self.round = None;
@@ -431,6 +437,9 @@ impl Driver {
         }
         let since_start = self.counters.started.map_or(0, |at| at.elapsed().as_millis() as u64);
         self.counters.last_inbound_ms.store(since_start.max(1), Relaxed);
+        if self.host.as_deref() == Some(from.as_str()) {
+            self.counters.host_heard.store(true, Relaxed);
+        }
         match frame.kind {
             frame_type::RELAY => self.relayed(from, frame, now),
             frame_type::ANNOUNCE => self.announced(from, frame, now),
