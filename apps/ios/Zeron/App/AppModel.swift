@@ -204,6 +204,11 @@ final class AppModel {
             try? FileManager.default.removeItem(at: dir)
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var images = dir.appendingPathComponent("attachments", isDirectory: true)
+        try? FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? images.setResourceValues(values)
         let config = CoreConfig(
             edgeUrl: Self.edgeURL,
             dataDir: dir.path,

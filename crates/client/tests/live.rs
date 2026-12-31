@@ -528,12 +528,15 @@ struct HostService {
     chunks: Mutex<std::collections::BTreeMap<(String, u64), String>>,
     committed: Mutex<Vec<(String, String, Vec<u8>)>>,
     spaces: Mutex<Vec<String>>,
+    reading: std::sync::atomic::AtomicUsize,
+    peak_reading: std::sync::atomic::AtomicUsize,
 }
 
-const HOST_IMAGE: &str = "/Users/dev/.zeron/uploads/host.png";
+const HOST_IMAGE: &str = "/Users/dev/.zeron/uploads/ab12cd34-host.png";
+const WORKSPACE_IMAGE: &str = "/Users/dev/live/host.png";
 
 fn host_image() -> Vec<u8> {
-    (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect()
+    (0..1_000_000u32).map(|i| (i * 7 % 251) as u8).collect()
 }
 
 #[async_trait::async_trait]
@@ -588,8 +591,13 @@ impl zeron_rpc::RpcService for HostService {
                 json!({ "path": format!("/Users/dev/.zeron/uploads/{}-{name}", &id[..8]) })
             }
             m::READ_ATTACHMENT_CHUNK => {
-                let offset = params["offset"].as_u64().unwrap_or(0) as usize;
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = self.reading.fetch_add(1, SeqCst) + 1;
+                self.peak_reading.fetch_max(now, SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.reading.fetch_sub(1, SeqCst);
                 let bytes = host_image();
+                let offset = (params["offset"].as_u64().unwrap_or(0) as usize).min(bytes.len());
                 let end = (offset + 45_000).min(bytes.len());
                 json!({ "name": "host.png", "mimeType": "image/png", "data": b64(&bytes[offset..end]),
                         "nextOffset": end, "done": end == bytes.len() })
@@ -704,11 +712,51 @@ async fn host_rpcs_ride_the_device_relay() {
     assert_eq!(progress.lock().unwrap().last().copied(), Some(1.0));
 
     let c = client.clone();
-    let image =
-        zeron_client::runtime::run(async move { c.read_attachment(HOST, HOST_IMAGE).await })
-            .await
-            .unwrap();
-    assert_eq!(*image, host_image());
+    let (image, other) = zeron_client::runtime::run(async move {
+        futures::try_join!(
+            c.read_attachment(HOST, HOST_IMAGE),
+            c.read_attachment(HOST, WORKSPACE_IMAGE)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(*image == host_image() && *other == host_image());
+    let peak = service
+        .peak_reading
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!((3..=8).contains(&peak), "{peak} chunks at once for 2 images");
+
+    let relaunched_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(relaunched_dir.path().join("attachments")).unwrap();
+    for file in std::fs::read_dir(dir.path().join("attachments")).unwrap() {
+        let file = file.unwrap();
+        let to = relaunched_dir
+            .path()
+            .join("attachments")
+            .join(file.file_name());
+        std::fs::copy(file.path(), to).unwrap();
+    }
+    let offline = Client::new(
+        ClientConfig::new("http://127.0.0.1:9", relaunched_dir.path()),
+        Credentials::Dev {
+            user_id: "user-1".into(),
+            org_id: "org-1".into(),
+        },
+        Arc::new(NullListener),
+    )
+    .unwrap();
+    let c = offline.clone();
+    let (image, other) = zeron_client::runtime::run(async move {
+        Ok((
+            c.read_attachment(HOST, HOST_IMAGE).await,
+            c.read_attachment(HOST, WORKSPACE_IMAGE).await,
+        ))
+    })
+    .await
+    .unwrap();
+    assert!(*image.unwrap() == host_image());
+    assert!(other.is_err());
+    offline.shutdown();
 
     let start = Instant::now();
     loop {
