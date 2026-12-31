@@ -3097,6 +3097,39 @@ async fn a_redial_asked_while_down_doesnt_end_the_next_session() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_redial_asked_while_joining_checks_the_session_instead_of_ending_it() {
+    let _serial = PATH_AND_TIMING.lock().await;
+    for answers in [true, false] {
+        let (pipe1, mut end1) = pipe_pair();
+        let (pipe2, mut end2) = pipe_pair();
+        let (pipe3, _end3) = pipe_pair();
+        let sink = Arc::new(RecordingSink::default());
+        let (fetch, _) = fetcher(b"");
+        let flaky = FlakyConnector::new(vec![Some(pipe1), Some(pipe2), Some(pipe3)]);
+        let s1 = tokio::spawn(async move {
+            serve_join(&mut end1, empty_state_json(), &[], vec![], false).await;
+        });
+        let client = ChatClient::connect_with_tuned(flaky.clone(), sink, fetch, "dev-a", 0, ChatTuning::default())
+            .await
+            .expect("first join succeeds");
+        s1.await.unwrap();
+        while flaky.dial_times().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        client.redial();
+        serve_join(&mut end2, empty_state_json(), &[], vec![], true).await;
+        expect_kind(&mut end2, frame_type::PROBE).await;
+        if answers {
+            send(&end2, frame_type::PROBE_OK, serde_json::json!({"headSeq": 0}), &[]).await;
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(flaky.dial_times().len(), if answers { 2 } else { 3 });
+        client.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn relay_frames_go_out_before_the_backfill_finishes() {
     use crate::chat_relay::{RelayHandle, RelayPolicy};
     struct Versioned;
