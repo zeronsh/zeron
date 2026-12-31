@@ -329,7 +329,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         if frame.styleCount() != fonts.count { fonts.update(frame.styles()) }
         let first = current == nil || current?.rowCount() == 0
         var anchor: (key: UInt64, delta: CGFloat)?
-        if !following, let old = current {
+        if let old = current {
             let y = contentOffset.y + adjustedContentInset.top
             if let i = old.indexAt(y: Float(max(0, y))), let p = old.placement(index: i) {
                 anchor = (p.key, contentOffset.y - CGFloat(p.y))
@@ -352,8 +352,12 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             if let old, old.width() != frame.width() {
                 stopSpring()
                 contentOffset.y = maxOffsetY
-            } else if !isTracking {
-                startSpring()
+            } else {
+                if let old, old.placement(index: 0)?.key != frame.placement(index: 0)?.key,
+                   let anchor, let i = frame.indexOf(key: anchor.key), let p = frame.placement(index: i) {
+                    bounds.origin.y = CGFloat(p.y) + anchor.delta
+                }
+                if !isTracking { startSpring() }
             }
         } else if let anchor, let i = frame.indexOf(key: anchor.key), let p = frame.placement(index: i) {
             let target = CGFloat(p.y) + anchor.delta

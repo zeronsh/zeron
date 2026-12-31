@@ -24,6 +24,7 @@ pub mod capability {
 }
 
 pub const QUEUED_ATTACHMENTS_MIN: (u64, u64, u64) = (0, 2, 12);
+pub const WINDOWED_TRANSCRIPT_MIN: (u64, u64, u64) = (0, 3, 0);
 
 pub type ProgressFn = Arc<dyn Fn(f64) + Send + Sync>;
 

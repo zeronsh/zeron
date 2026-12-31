@@ -1,3 +1,4 @@
+mod recent;
 mod snapshot;
 pub(crate) mod transcript;
 
@@ -6,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use zeron_doc::{
     CommandBasedOn, MessagePart, MessageRole, MessageStatus, QueueDeliveryGate, QueuedMessage,
     SessionCommandEntry, SessionCommandPayload, SessionCommandStatus, SessionDoc,
@@ -21,6 +23,7 @@ pub use snapshot::{
     LocalEcho, PendingKind, PendingSend, QueueGate, QueueItem, RoomState, SessionSnapshot,
     SnapshotDelta, TranscriptLoad,
 };
+use recent::Recent;
 use transcript::{Dirty, Tracker};
 
 use crate::attachments;
@@ -130,6 +133,9 @@ pub enum QueueEditFinish {
 
 struct CoreState {
     tracker: Tracker,
+    recent: Option<Recent>,
+    recent_changed: bool,
+    recent_watch: Option<CancellationToken>,
     queue: Vec<QueuedMessage>,
     commands: Vec<SessionCommandEntry>,
     held: Vec<HeldSend>,
@@ -146,6 +152,36 @@ struct CoreState {
     hydrated: bool,
     transcript_revision: u64,
     composer_revision: u64,
+}
+
+impl CoreState {
+    fn transcript(&self) -> &[Arc<Entry>] {
+        match &self.recent {
+            Some(recent) => &recent.entries,
+            None => self.tracker.entries(),
+        }
+    }
+
+    fn holds_message(&self, id: &str) -> bool {
+        self.tracker.contains_id(id) || self.recent.as_ref().is_some_and(|recent| recent.contains_id(id))
+    }
+
+    fn stop_recent_watch(&mut self) {
+        if let Some(watch) = self.recent_watch.take() {
+            watch.cancel();
+        }
+        if let Some(recent) = &mut self.recent {
+            recent.live = false;
+        }
+    }
+
+    fn drop_superseded_recent(&mut self) {
+        if self.recent.as_ref().is_some_and(|recent| recent.superseded_by(&self.tracker)) {
+            self.recent = None;
+            self.recent_changed = true;
+            self.stop_recent_watch();
+        }
+    }
 }
 
 pub(crate) struct SessionCore {
@@ -204,6 +240,9 @@ impl SessionCore {
             _subscription: subscription,
             state: Mutex::new(CoreState {
                 tracker: Tracker::new(),
+                recent: None,
+                recent_changed: false,
+                recent_watch: None,
                 queue: Vec::new(),
                 commands: Vec::new(),
                 held: client
@@ -359,7 +398,76 @@ impl SessionCore {
         }
     }
 
-    pub(crate) fn refresh_relay(&self, client: &Arc<ClientInner>) {
+    fn watch_recent(self: &Arc<Self>, client: &Arc<ClientInner>) {
+        if !self.view_attached() || client.live().is_none() {
+            return;
+        }
+        let Some(chat) = client.workspace.chat(&self.chat_id) else {
+            return;
+        };
+        if chat.last_message_at.is_none()
+            || chat.room_gen.unwrap_or(1) < zeron_proto::relay_gen::STORED_ROOM_GEN
+            || !client.workspace.snapshot().device(&chat.device_id).is_some_and(|device| {
+                device.online
+                    && device
+                        .version
+                        .as_deref()
+                        .and_then(zeron_proto::version_triple)
+                        .is_some_and(|version| version >= crate::rpc::WINDOWED_TRANSCRIPT_MIN)
+            })
+        {
+            return;
+        }
+        let cancel = self.tasks.child_token();
+        {
+            let mut st = lock(&self.state);
+            if st.recent_watch.is_some() || !st.tracker.entries().is_empty() {
+                return;
+            }
+            st.recent_watch = Some(cancel.clone());
+        }
+        crate::runtime::shared().spawn(recent::follow(
+            Arc::downgrade(self),
+            Arc::downgrade(client),
+            chat.device_id.clone(),
+            self.chat_id.clone(),
+            cancel,
+        ));
+    }
+
+    fn show_recent(&self, rows: &[SessionMessageEntry], watch: &CancellationToken) -> bool {
+        {
+            let mut st = lock(&self.state);
+            let st = &mut *st;
+            let loaded = match &st.recent {
+                Some(recent) => recent.reached_by(&st.tracker),
+                None => !st.tracker.entries().is_empty(),
+            };
+            if watch.is_cancelled() || loaded || rows.is_empty() {
+                return false;
+            }
+            st.recent = Some(Recent::build(rows, st.recent.as_ref(), &mut st.tracker));
+            st.recent_changed = true;
+        }
+        self.schedule_refresh();
+        true
+    }
+
+    fn settle_recent(&self, watch: &CancellationToken) {
+        {
+            let mut st = lock(&self.state);
+            if watch.is_cancelled() {
+                return;
+            }
+            if let Some(recent) = &mut st.recent {
+                recent.live = false;
+            }
+        }
+        self.schedule_refresh();
+    }
+
+    pub(crate) fn refresh_relay(self: &Arc<Self>, client: &Arc<ClientInner>) {
+        self.watch_recent(client);
         let Some(room) = self.room() else { return };
         let Some(chat) = client.workspace.chat(&self.chat_id) else {
             return;
@@ -475,6 +583,8 @@ impl SessionCore {
             let mut st = lock(&self.state);
             send_before = oldest_state(&st.pending);
             let change = st.tracker.refresh(self.doc.doc(), &dirty);
+            st.drop_superseded_recent();
+            let recent_changed = std::mem::take(&mut st.recent_changed);
             if dirty.queue {
                 st.queue = self.doc.read_queue().unwrap_or_default();
             }
@@ -501,8 +611,7 @@ impl SessionCore {
             send_after = oldest_state(&st.pending);
             let previous = self.snapshot();
             let streaming = st
-                .tracker
-                .entries()
+                .transcript()
                 .last()
                 .is_some_and(|e| e.is_streaming());
             let live = LiveFlags {
@@ -518,6 +627,7 @@ impl SessionCore {
                 || previous.restored_at_ms != live.restored_at_ms
                 || placeholder_changed;
             if change.is_some()
+                || recent_changed
                 || echoes_changed
                 || dirty.meta
                 || live_changed
@@ -597,7 +707,7 @@ impl SessionCore {
             delivery_degraded: degraded,
             room,
             transfer_progress: st.transfer_progress,
-            open_input: open_input(st.tracker.entries()),
+            open_input: open_input(st.transcript()),
             queue_error: st.queue_error.clone(),
             last_submitted_message_id: st.last_submitted.clone(),
             context_usage: st.context_usage,
@@ -890,7 +1000,7 @@ fn derive_pending(
             } => (message_id, prompt, PendingKind::Steer),
             _ => continue,
         };
-        if st.tracker.contains_id(message_id) {
+        if st.holds_message(message_id) {
             continue;
         }
         let expired = now >= command.effective_expiry();
@@ -945,7 +1055,7 @@ fn derive_pending(
     }
     for send in &st.held {
         let message_id = send.payload.message_id().unwrap_or(&send.id);
-        if st.tracker.contains_id(message_id) || next.iter().any(|p| p.message_id == message_id) {
+        if st.holds_message(message_id) || next.iter().any(|p| p.message_id == message_id) {
             continue;
         }
         let parsed = attachments::parse_user_message(send.payload.prompt());
@@ -1037,7 +1147,7 @@ struct LiveFlags {
 
 fn refresh_setup_placeholder(st: &mut CoreState, machine: MachineWait) -> bool {
     let wanted = {
-        let transcript = st.tracker.entries();
+        let transcript = st.transcript();
         let latest_user = st
             .pending
             .iter()
@@ -1122,7 +1232,7 @@ fn build_snapshot(
     live: LiveFlags,
     previous: &SessionSnapshot,
 ) -> SessionSnapshot {
-    let transcript = st.tracker.entries();
+    let transcript = st.transcript();
     let mut entries: Vec<Arc<Entry>> = Vec::with_capacity(transcript.len() + st.pending.len());
     entries.extend(transcript.iter().cloned());
     let transcript_len = entries.len();
@@ -1251,6 +1361,9 @@ impl SessionHandle {
         self.core.touch();
         if attached && !was {
             self.core.attached_at_ms.store(now_ms(), Ordering::Release);
+        }
+        if !attached {
+            lock(&self.core.state).stop_recent_watch();
         }
         if attached
             && !was
@@ -1906,6 +2019,9 @@ mod setup_placeholder_tests {
     fn state_with_pending_send() -> CoreState {
         let mut st = CoreState {
             tracker: Tracker::new(),
+            recent: None,
+            recent_changed: false,
+            recent_watch: None,
             queue: Vec::new(),
             commands: Vec::new(),
             held: Vec::new(),
