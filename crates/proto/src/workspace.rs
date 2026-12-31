@@ -19,6 +19,8 @@ pub mod capabilities {
     pub const ATTACHMENT_STORE_V1: &str = "attachment-store-v1";
 
     pub const ASYNC_DELEGATION_V1: &str = "async-delegation-v1";
+    /// The host executes goal commands and drives verification between rounds.
+    pub const GOAL_MODE_V1: &str = "goal-mode-v1";
 
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
@@ -36,6 +38,7 @@ pub mod capabilities {
         UPDATE_ABILITY_V1,
         ATTACHMENT_STORE_V1,
         ASYNC_DELEGATION_V1,
+        GOAL_MODE_V1,
         crate::voice::remote::CAPABILITY,
     ];
 
@@ -172,6 +175,7 @@ mod tests {
                     "update-ability-v1",
                     "attachment-store-v1",
                     "async-delegation-v1",
+                    "goal-mode-v1",
                     "voice-client-media-v1"
                 ],
             })
@@ -189,6 +193,7 @@ mod tests {
         assert!(info.cursor_sdk_version.is_none());
         assert!(!info.supports(capabilities::MESSAGE_QUEUE_V1));
         assert!(!info.supports(capabilities::COMPOSER_REFERENCES_V1));
+        assert!(!info.supports(capabilities::GOAL_MODE_V1));
     }
 
     #[test]

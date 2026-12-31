@@ -502,6 +502,7 @@ async fn a_killed_turn_waits_for_the_check_too() {
         ),
     ] {
         doc.push_message(&SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role,
             parts: vec![MessagePart::Text {

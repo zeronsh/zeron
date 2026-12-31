@@ -53,6 +53,7 @@ impl Harness for Capture {
 }
 fn message(id: &str, role: MessageRole, text: &str, status: MessageStatus) -> SessionMessageEntry {
     SessionMessageEntry {
+        origin: None,
         duration_ms: None,
         id: id.into(),
         role,
@@ -434,6 +435,7 @@ async fn a_fork_settles_the_running_subagent_chips_it_copies() {
         .unwrap()
         .doc()
         .push_message(&SessionMessageEntry {
+            origin: None,
             parts: vec![
                 chip("running", SubagentStatus::Running),
                 chip("done", SubagentStatus::Done),

@@ -40,6 +40,7 @@ async fn seed_local(data_dir: &std::path::Path) -> (String, String, String) {
 
     let doc = SessionDoc::init("chat-doc").expect("init doc");
     doc.push_message(&SessionMessageEntry {
+        origin: None,
         id: "m1".into(),
         role: MessageRole::User,
         parts: vec![MessagePart::Text {

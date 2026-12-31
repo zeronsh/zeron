@@ -1168,7 +1168,7 @@ end }
 stub.creating = function(req: any)
 	note(`creating:{req.session}`)
 	META[req.session] = { title = "New chat", project = req.project, cloud = true }
-	TRANSCRIPTS[req.session] = { { id = req.message_id, role = "user", text = req.text, attachments = {}, waiting = "sending" } }
+	TRANSCRIPTS[req.session] = if req.goal then {} else { { id = req.message_id, role = "user", text = req.text, attachments = {}, waiting = "sending" } }
 	seed()
 end
 stub.created = function(id: string)

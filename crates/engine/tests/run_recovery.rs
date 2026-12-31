@@ -342,6 +342,7 @@ fn manufacture_crash(
     let store = DocsStore::open(dir.join("orgs/dev-org/dev-user")).unwrap();
     let doc = SessionDoc::init(CHAT).unwrap();
     let entry = |id: &str, role, text: &str, created_at, status| SessionMessageEntry {
+        origin: None,
         id: id.into(),
         role,
         parts: vec![MessagePart::Text {

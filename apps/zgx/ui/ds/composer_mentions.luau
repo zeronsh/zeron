@@ -301,6 +301,9 @@ function M.use(opts: Use)
 		elseif e.key == "Enter" or e.key == "Tab" then
 			local item = list[active:peek()]
 			if item then
+				if e.key == "Enter" and (item :: any).submit_exact and opts.value:peek() == item.label then
+					return false
+				end
 				choose(item)
 				return true
 			end

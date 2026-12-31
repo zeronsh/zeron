@@ -22,7 +22,8 @@ local locale = require("@self/locale")
 export type Tool = Activity.Tool
 export type Message = {
 	id: string,
-	role: "user" | "assistant" | "switch" | "wake",
+	role: "user" | "assistant" | "system" | "switch" | "wake",
+	origin: { kind: string, event: string? }?,
 	text: string,
 	attachments: { UserMessage.Attachment }?,
 	at: string?,
@@ -113,6 +114,7 @@ local ROW_ESTIMATE: any = {
 	by = "role",
 	cases = {
 		user = { height = 64, text = { field = "text", size = 15, line = 24, most = 520 } },
+		system = { height = 16, text = { field = "text", size = 13, line = 20, most = 684 } },
 		wake = { height = 0 },
 		assistant = {
 			height = 40,
@@ -246,6 +248,28 @@ local function switch_side(name: string?, mark: Mark.Name?): Node
 		min_w = 0,
 		if mark then ui.div { aria_hidden = true, Mark { name = mark, size = 14, bare = true } } else nil,
 		ui.text { name or "", literal = true, truncate = true, weight = "$font.weight.medium" },
+	}
+end
+
+-- Round prompts and lifecycle events are literal host labels, not a user's
+-- editable words or an assistant's markdown response.
+local function goal_marker(m: Message): Node
+	local event = if m.origin then m.origin.event else nil
+	return ui.row {
+		class = "message message-goal",
+		w_full = true,
+		gap = "$space.2",
+		items = "start",
+		color = "$text.secondary",
+		ui.div {
+			pt = "$zeron.space.hair",
+			shrink = 0,
+			Icon { name = if event == "complete" then "check-circle" else "flag", size = 14 },
+		},
+		ui.text {
+			m.text, literal = true, wrap = true, grow = 1, min_w = 0,
+			text_size = "$font.size.sm", line_height = "$font.line.sm",
+		},
 	}
 end
 
@@ -1924,6 +1948,9 @@ local function Transcript(props: Props): Node
 		local first = if s.top then row_at(s.top.y + s.top.h / 2) else nil
 		local final = if s.bottom then row_at(s.bottom.y + s.bottom.h / 2) else nil
 		local function name(r: any): string
+			if r.m.origin and (r.m.origin.kind == "goal" or r.m.origin.kind == "goalEvent") then
+				return locale.s("ds.goal.title")
+			end
 			return if r.m.role == "user" then locale.s("ds.transcript.you") else r.m.model or locale.s("ds.transcript.agent")
 		end
 		if not first or not final then
@@ -2214,6 +2241,12 @@ local function Transcript(props: Props): Node
 						end
 					end,
 				if m.role == "switch" then seam(m)
+					elseif m.origin and (m.origin.kind == "goal" or m.origin.kind == "goalEvent") then ui.column {
+						w_full = true,
+						provide = { message = m.id },
+						goal_marker(m),
+						if mine then waiting_line(state, nil, props.turn_state) else nil,
+					}
 					elseif m.role == "wake" then ui.column {
 						w_full = true,
 						provide = { message = m.id },

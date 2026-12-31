@@ -1,6 +1,7 @@
 -- A chat as the host keeps it (src/chat.rs): the session open in this window, its transcript and what streams into it, the models to choose from, and what can be
 
 local Transcript = require("@ds/transcript")
+local Goal = require("@ds/composer_goal")
 local ds = require("@ds")
 local shared = require("@app/screens/chat/shared")
 local prefs = require("@app/screens/settings/prefs")
@@ -40,8 +41,11 @@ export type Session = {
 	queue: { any }?,
 	todos: { any }?,
 	tasks: { any }?,
+	goal: Goal.Value?,
 	notice: any?,
 }
+export type SetGoal = { action: "set", objective: string, replace: boolean, verifier: string?, limits: { [string]: number } }
+export type GoalCommand = SetGoal | { action: Goal.Action }
 export type Catalog = { state: string, harnesses: { ds.Harness }, models: { ds.Model } }
 export type Request = {
 	session: string?,
@@ -63,6 +67,7 @@ export type Request = {
 	cwd: string?,
 	worktree: boolean?,
 	message_id: string?,
+	goal: SetGoal?,
 }
 
 M.session = ui.shared("chat.session", nil :: Session?)
@@ -127,6 +132,10 @@ end
 
 function M.send(req: Request): any
 	return ui.call("chat.send", req)
+end
+
+function M.goal(id: string, command: GoalCommand): any
+	return ui.call("chat.goal", { id = id, command = command })
 end
 
 function M.warm(id: string, req: Request, typed: boolean): any

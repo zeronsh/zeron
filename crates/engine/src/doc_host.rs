@@ -28,6 +28,8 @@ use crate::sessions::{SessionsEngine, SteerOutcome};
 use crate::workspace_host::WorkspaceHost;
 use crate::{EngineError, Terminals, new_id, now_ms};
 
+mod goal;
+
 const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
 const ROOM_CHECKPOINT_LIMIT: usize = 256 * 1024 * 1024;
 
@@ -204,6 +206,7 @@ struct QueuedSidecarUpload {
 fn sidecar_tombstone_body(part_id: &str, content_type: &str) -> Vec<u8> {
     if part_id.contains("--sub--") {
         let entry = zeron_doc::SessionMessageEntry {
+            origin: None,
             id: "redacted".into(),
             role: zeron_doc::MessageRole::Assistant,
             parts: vec![zeron_doc::MessagePart::Text {
@@ -308,6 +311,14 @@ struct DocHostInner {
     executing: Mutex<HashSet<String>>,
     links: OnceLock<Arc<zeron_rpc::LinkCache>>,
     http: reqwest::Client,
+    goal_verifier: Mutex<Option<Arc<dyn crate::ask::AskBackend>>>,
+    /// Goal verifications running in this process, by chat.
+    goal_runs: Mutex<HashMap<String, goal::GoalRun>>,
+    /// Chats with a running goal on this device (restart recovery).
+    goal_index: OnceLock<goal::GoalIndex>,
+    /// Host construction time — goal recovery gives crash recovery a head
+    /// start before judging an aborted turn stranded.
+    started: std::time::Instant,
     held_active: Mutex<HashSet<String>>,
     held_gate: Mutex<()>,
     held_kick: tokio::sync::Notify,
@@ -574,6 +585,22 @@ pub struct ChatDocHandle {
     held_sends: Mutex<HashMap<String, zeron_proto::RunRequest>>,
     stopped_by: Mutex<Option<String>>,
     queue_paused: AtomicBool,
+    /// The queue is frozen because sending its head failed (not by a Stop or
+    /// restart recovery). Nothing automatic may thaw it — retrying a send that
+    /// keeps failing would loop doc writes with no backoff. A successful send
+    /// or a deliberate user action (send, goal resume) clears it.
+    queue_send_failed: AtomicBool,
+    /// Serializes goal-mode decisions and mutations for this chat (commands,
+    /// controller ticks, verdicts). Never held across a verifier run.
+    goal_lock: tokio::sync::Mutex<()>,
+    /// The chat may have a running goal: lets every doc-change tick skip the
+    /// goal read for the vast majority of chats that never had one.
+    goal_live: AtomicBool,
+    /// Tokens the agent's turns reported since the goal last folded them in.
+    goal_tokens: AtomicU64,
+    /// Origins of queue rows being delivered, consumed by the user-message
+    /// write that follows (see `write_user_message`).
+    pending_origins: Mutex<HashMap<String, zeron_proto::MessageOrigin>>,
     queue_frozen_by_recovery: AtomicBool,
     mirror_dirty: AtomicBool,
     last_access: AtomicI64,
@@ -1485,10 +1512,12 @@ impl ChatDocHandle {
         text: &str,
         created_at: i64,
     ) -> Result<(), DocError> {
+        let origin = lock(&self.pending_origins).remove(message_id);
         if self.doc.read_entries_shared()?.iter().any(|e| e.id == message_id) {
             return Ok(());
         }
         self.doc.push_message(&SessionMessageEntry {
+            origin,
             id: message_id.to_string(),
             role: MessageRole::User,
             parts: vec![MessagePart::Text {
@@ -1531,6 +1560,7 @@ impl ChatDocHandle {
                 .count(),
         };
         self.doc.insert_message_before_last(before, &SessionMessageEntry {
+            origin: None,
             id: id.clone(),
             role: MessageRole::System,
             parts: vec![MessagePart::Switch {
@@ -1593,6 +1623,7 @@ impl ChatDocHandle {
             return Ok(());
         }
         self.doc.push_message(&SessionMessageEntry {
+            origin: None,
             id: id.clone(),
             role: MessageRole::Assistant,
             parts: Vec::new(),
@@ -1724,6 +1755,10 @@ impl DocHost {
                     .timeout(std::time::Duration::from_secs(30))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new()),
+                goal_verifier: Mutex::new(None),
+                goal_runs: Mutex::new(HashMap::new()),
+                goal_index: OnceLock::new(),
+                started: std::time::Instant::now(),
             }),
         };
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -1942,6 +1977,8 @@ impl DocHost {
                 let handles: Vec<_> = lock(&host.inner.handles).values().cloned().collect();
                 for handle in handles {
                     host.drain_queue(&handle).await;
+                    // A turn ending is exactly when the goal controller acts.
+                    host.goal_tick(&handle).await;
                 }
             }
         });
@@ -1965,6 +2002,8 @@ impl DocHost {
         lock(&self.inner.seeding).clear();
         lock(&self.inner.seed_waiting).clear();
         lock(&self.inner.sessions).take();
+        lock(&self.inner.goal_verifier).take();
+        lock(&self.inner.goal_runs).clear();
     }
 
     pub fn pause_all_queues(&self) {
@@ -2457,6 +2496,11 @@ impl DocHost {
             held_sends: Mutex::new(HashMap::new()),
             stopped_by: Mutex::new(None),
             queue_paused: AtomicBool::new(recovered_queue_pending),
+            queue_send_failed: AtomicBool::new(false),
+            goal_lock: tokio::sync::Mutex::new(()),
+            goal_live: AtomicBool::new(doc.goal().is_some_and(|g| g.status.is_running())),
+            goal_tokens: AtomicU64::new(0),
+            pending_origins: Mutex::new(HashMap::new()),
             queue_frozen_by_recovery: AtomicBool::new(recovered_queue_pending),
             mirror_dirty: AtomicBool::new(true),
             last_access: AtomicI64::new(now_ms()),
@@ -4516,6 +4560,7 @@ impl DocHost {
         let handle = self.open(chat_id)?;
         let id = new_id();
         let item = QueuedMessage {
+            origin: None,
             id: id.clone(),
             text: queued_row_text(text, !attachments.is_empty()).to_string(),
             attachments,
@@ -5107,10 +5152,13 @@ impl DocHost {
             if let Err(err) = self.dispatch_queued(handle, &item, send).await {
                 tracing::warn!(chat = %handle.chat_id, error = %err, "queued send failed");
                 handle.queue_paused.store(true, Ordering::Release);
+                lock(&handle.pending_origins).remove(&item.id);
+                handle.queue_send_failed.store(true, Ordering::Release);
                 let _ = handle.doc.insert_queued(0, &item);
                 handle.publish_queue();
                 return;
             }
+            handle.queue_send_failed.store(false, Ordering::Release);
         }
     }
 
@@ -5263,6 +5311,9 @@ impl DocHost {
             queued_message_prompt(&item.text, &attachments)
         };
         self.resolve_attachment_refs(&mut prompt, &mut attachments);
+        if let Some(origin) = &item.origin {
+            lock(&handle.pending_origins).insert(message_id.clone(), origin.clone());
+        }
         if send == QueueSend::Steer
             && item
                 .config
@@ -6555,6 +6606,7 @@ impl DocHost {
                 _ => (String::new(), Vec::new()),
             };
             let row = QueuedMessage {
+                origin: None,
                 id: message_id,
                 text: prompt,
                 attachments,
@@ -6704,7 +6756,12 @@ impl DocHost {
                 )
                 .await
             }
+            SessionCommandPayload::Goal { command, issuer } => {
+                self.apply_goal_command(handle, command, issuer.as_deref())
+                    .await
+            }
             SessionCommandPayload::Interrupt {} => {
+                self.goal_on_user_interrupt(handle).await;
                 self.await_earlier_prompts(sessions, handle, &entry.id)
                     .await;
                 *lock(&handle.stopped_by) = Some(entry.id.clone());
@@ -6830,6 +6887,7 @@ impl DocHost {
         request: Option<&zeron_proto::RunRequest>,
     ) -> Result<(), EngineError> {
         let item = QueuedMessage {
+            origin: None,
             id: message_id.to_string(),
             text: prompt.to_string(),
             attachments: request.map(|r| r.attachments.clone()).unwrap_or_default(),
@@ -7311,6 +7369,7 @@ mod transfer_progress_tests {
         for i in 0..3000 {
             source
                 .push_message(&zeron_doc::SessionMessageEntry {
+                    origin: None,
                     id: format!("row-{i}"),
                     role: zeron_doc::MessageRole::User,
                     parts: vec![zeron_doc::MessagePart::Text {
@@ -7370,6 +7429,7 @@ mod transfer_progress_tests {
         for i in 0..3000 {
             source
                 .push_message(&zeron_doc::SessionMessageEntry {
+                    origin: None,
                     id: format!("row-{i}"),
                     role: zeron_doc::MessageRole::User,
                     parts: vec![zeron_doc::MessagePart::Text {
@@ -7411,6 +7471,7 @@ mod transfer_progress_tests {
         for i in 0..2000 {
             source
                 .push_message(&zeron_doc::SessionMessageEntry {
+                    origin: None,
                     id: format!("row-{i}"),
                     role: zeron_doc::MessageRole::User,
                     parts: vec![zeron_doc::MessagePart::Text {
@@ -7746,6 +7807,7 @@ async fn chat_task(host: DocHost, weak: Weak<ChatDocHandle>, mut changed_rx: wat
         let Some(handle) = weak.upgrade() else { return };
         host.drain_commands(&handle).await;
         host.drain_queue(&handle).await;
+        host.goal_tick(&handle).await;
     }
     let mut save_deadline: Option<tokio::time::Instant> = None;
     loop {
@@ -7763,6 +7825,7 @@ async fn chat_task(host: DocHost, weak: Weak<ChatDocHandle>, mut changed_rx: wat
                 });
                 host.drain_commands(&handle).await;
                 host.drain_queue(&handle).await;
+                host.goal_tick(&handle).await;
                 let _ = published.await;
                 if save_deadline.is_none() {
                     save_deadline = Some(

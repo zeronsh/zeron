@@ -14,6 +14,12 @@ pub struct TranscriptUpdate {
     pub context_usage: Option<zeron_proto::ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_baseline: Option<TranscriptBaseline>,
+    /// Sent on opening and when the goal changes, so streaming deltas stay small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<zeron_proto::Goal>,
+    /// Distinguishes removal from an unchanged goal on a delta.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goal_cleared: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +239,7 @@ fn try_text_append(prev: &SessionMessageEntry, next: &SessionMessageEntry) -> Op
         || prev.device_id != next.device_id
         || prev.status != next.status
         || prev.continuation_of != next.continuation_of
+        || prev.origin != next.origin
         || prev.parts.len() != next.parts.len()
     {
         return None;
@@ -271,6 +278,7 @@ fn try_part_patches(prev: &SessionMessageEntry, next: &SessionMessageEntry) -> O
         || prev.status != next.status
         || prev.continuation_of != next.continuation_of
         || prev.duration_ms != next.duration_ms
+        || prev.origin != next.origin
         || next.parts.len() < prev.parts.len()
     {
         return None;
@@ -623,6 +631,7 @@ mod tests {
 
     fn entry(id: &str, text: &str) -> SessionMessageEntry {
         SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::Assistant,
             parts: vec![MessagePart::Text {
@@ -644,6 +653,54 @@ mod tests {
         let mut current = prev.to_vec();
         apply_transcript_frame(&mut current, frame).unwrap();
         assert_eq!(&current, next);
+    }
+
+    #[test]
+    fn goal_origin_changes_require_whole_entries_even_with_streaming_patches() {
+        let mut prev = entry("round", "go");
+        prev.role = MessageRole::User;
+        for text in ["go", "go on"] {
+            let mut next = entry("round", text);
+            next.role = MessageRole::User;
+            next.origin = Some(zeron_proto::MessageOrigin::Goal {
+                goal_id: "g".into(),
+                round: 1,
+                title: "Fix the build".into(),
+            });
+            let mut current = vec![prev.clone()];
+            let target = [next];
+            let frame = diff_transcript_with(&current, &target, DiffOptions { part_patches: true });
+            apply_transcript_frame(&mut current, frame).unwrap();
+            assert_eq!(current, target);
+        }
+    }
+
+    #[test]
+    fn goal_update_and_clear_are_distinct_on_empty_deltas() {
+        let goal = zeron_proto::Goal::new("g", "Fix the build", &Default::default(), 1).unwrap();
+        let mut update = TranscriptUpdate {
+            frame: diff_transcript::<SessionMessageEntry>(&[], &[]),
+            context_usage: None,
+            replay_baseline: None,
+            goal: Some(goal),
+            goal_cleared: false,
+        };
+        let value = serde_json::to_value(&update).unwrap();
+        assert_eq!(value["goal"]["id"], "g");
+        assert!(value.get("goalCleared").is_none());
+        let decoded: TranscriptUpdate = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.goal, update.goal);
+        assert!(decoded.frame.is_empty_delta());
+        update.goal = None;
+        update.goal_cleared = true;
+        let value = serde_json::to_value(update).unwrap();
+        assert!(value.get("goal").is_none());
+        assert_eq!(value["goalCleared"], true);
+        assert!(
+            serde_json::from_value::<TranscriptUpdate>(value)
+                .unwrap()
+                .goal_cleared
+        );
     }
 
     #[test]
@@ -947,8 +1004,12 @@ mod context_update_tests {
         let update: TranscriptUpdate = serde_json::from_value(old).unwrap();
         assert_eq!(update.context_usage, None);
         assert!(update.replay_baseline.is_none());
+        assert!(update.goal.is_none());
+        assert!(!update.goal_cleared);
         let value = serde_json::to_value(TranscriptUpdate {
             frame: TranscriptFrame::reset::<SessionMessageEntry>(&[]),
+            goal: None,
+            goal_cleared: false,
             replay_baseline: Some(TranscriptBaseline::default()),
             context_usage: Some(zeron_proto::ContextUsage {
                 tokens: Some(0),
@@ -957,6 +1018,8 @@ mod context_update_tests {
         })
         .unwrap();
         assert_eq!(value["contextUsage"]["tokens"], 0);
+        assert!(value.get("goal").is_none());
+        assert!(value.get("goalCleared").is_none());
         let roundtrip: TranscriptUpdate = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(
             roundtrip.replay_baseline,
@@ -971,6 +1034,7 @@ mod context_update_tests {
     #[test]
     fn replay_cutoff_keeps_only_historical_parts_and_unicode_text_prefixes() {
         let mut entry = SessionMessageEntry {
+            origin: None,
             id: "message".into(),
             role: crate::MessageRole::Assistant,
             parts: vec![MessagePart::Text {
@@ -1112,6 +1176,7 @@ mod context_update_tests {
     #[test]
     fn a_reader_takes_the_tail_then_the_rest_and_lands_on_the_transcript() {
         let entry = |id: &str, text: &str| SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: crate::schema::MessageRole::Assistant,
             parts: vec![MessagePart::Text { id: "t0".into(), text: text.into() }],

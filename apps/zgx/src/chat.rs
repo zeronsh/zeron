@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::{Rc, Weak},
@@ -14,6 +15,8 @@ use crate::engine::{
     self,
     rpc::{Rpc, Watch},
 };
+
+mod goal;
 
 type Outcome = &'static str;
 
@@ -538,6 +541,7 @@ struct LetGo {
     built_model: Option<Option<String>>,
     context: Option<f64>,
     context_usage: (Option<f64>, Option<f64>),
+    goal: Value,
 }
 
 const LET_GO_KEPT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -889,6 +893,7 @@ struct Open {
     heard: bool,
     context: Option<f64>,
     context_usage: (Option<f64>, Option<f64>),
+    goal: Value,
     queue: Vec<Json>,
     waiting: Vec<Json>,
     session_seen: Json,
@@ -906,6 +911,18 @@ struct Open {
     folding: Option<Folding>,
     builds_started: bool,
     builds: bool,
+}
+
+pub(crate) fn goal_action(host: &ScriptHost) {
+    host.async_action("chat.goal", |args| {
+        let allowed = crate::plugins::preview::refuse("chat.goal");
+        async move {
+            allowed?;
+            let id = args.field("id").map(text).filter(|s| !s.is_empty()).ok_or("missing")?;
+            goal::send(&id, args.field("command").ok_or("invalid")?, None).await?;
+            Ok(Value::Nil)
+        }
+    });
 }
 
 pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
@@ -991,7 +1008,8 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     host.action("chat.creating", move |req| {
         let id = req.field("session").map(text).unwrap_or_default();
         let message_id = req.field("message_id").map(text).unwrap_or_default();
-        if id.is_empty() || message_id.is_empty() {
+        let goal = goal::requested(&req).is_some();
+        if id.is_empty() || (!goal && message_id.is_empty()) {
             return;
         }
         let mut row = json!({ "id": id, "cloud": true });
@@ -1001,6 +1019,10 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
         c.creating.borrow_mut().insert(id.clone(), row.clone());
         c.made(&id, row);
         c.starts_with(&id, merged_config(&Json::Null, &req));
+        if goal {
+            // The controller owns the first prompt and its message id.
+            return;
+        }
         let view = pick(&req);
         let mut pending = view.pending.borrow_mut();
         let prompts = pending.entry(id).or_default();
@@ -1078,6 +1100,7 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
             sent.map(|_| Value::Nil).map_err(String::from)
         } }
     });
+    goal_action(host);
     host.async_action("chat.interrupt", move |id| async move {
         command(&text(&id), json!({ "kind": "interrupt" })).await?;
         Ok(Value::Nil)
@@ -1465,13 +1488,13 @@ impl Chats {
         if !old.heard || old.stepping {
             return;
         }
-        let Open { id, entries, older_todo, built, built_model, context, context_usage, .. } = old;
+        let Open { id, entries, older_todo, built, built_model, context, context_usage, goal, .. } = old;
         let bytes = let_go_weight(&entries, &built);
         kept.retain(|held| held.id != id);
         if keeping_chats() && bytes > LET_GO_BYTES {
             return;
         }
-        kept.push(LetGo { at: std::time::Instant::now(), bytes, id, entries, older_todo, built, built_model, context, context_usage });
+        kept.push(LetGo { at: std::time::Instant::now(), bytes, id, entries, older_todo, built, built_model, context, context_usage, goal });
         prune_let_go(&mut kept);
         eprintln!(
             "zeron-zgx: chat: kept chats let go of: {}, {:.1} MB",
@@ -1503,6 +1526,7 @@ impl Chats {
             heard: true,
             context: held.context,
             context_usage: held.context_usage,
+            goal: held.goal,
             built: held.built,
             built_model: held.built_model,
             has_whole: true,
@@ -2786,14 +2810,17 @@ impl Chats {
         });
     }
 
-    /// Where a send's files go: the chat row's host, or for a chat made a
-    /// moment ago whose row isn't listed yet, the host the engine named.
-    fn send_target(&self, id: &str, chat: &Json) -> Option<String> {
-        if chat["deviceId"].as_str().is_some_and(|d| !d.is_empty()) {
-            return self.target(chat);
+    /// Before a newly created chat is listed, use the host returned by createChat.
+    fn send_host<'a>(&self, id: &str, chat: &'a Json) -> Option<Cow<'a, str>> {
+        if let Some(device) = chat["deviceId"].as_str().filter(|d| !d.is_empty()) {
+            return Some(Cow::Borrowed(device));
         }
-        let made = self.made_hosts.borrow().get(id).cloned()?;
-        self.target(&json!({ "deviceId": made }))
+        self.made_hosts.borrow().get(id).cloned().map(Cow::Owned)
+    }
+
+    fn send_target(&self, id: &str, chat: &Json) -> Option<String> {
+        let host = self.send_host(id, chat)?;
+        (self.here.borrow().as_deref() != Some(host.as_ref())).then(|| host.into_owned())
     }
 }
 
@@ -3390,6 +3417,7 @@ impl View {
     }
 
     fn heard_frame(self: &Rc<Self>, mut frame: Json) {
+        let mut goal_changed = false;
         let applied = 'applied: {
             let mut slot = self.open.borrow_mut();
             let Some(open) = slot.as_mut() else { return };
@@ -3429,6 +3457,7 @@ impl View {
                         }
                     }
                     open.heard = true;
+                    goal::update(&mut open.goal, &frame);
                     self.drop_arrived_prompts(open);
                     break 'applied Ok(Change::Rows);
                 } else {
@@ -3472,13 +3501,20 @@ impl View {
             }
             if result.is_ok() {
                 open.heard = true;
+                goal_changed = goal::update(&mut open.goal, &frame);
                 self.drop_arrived_prompts(open);
             }
             result
         };
         match applied {
-            Ok(Change::Quiet) => {}
-            Ok(Change::Words) => self.publish_draft(),
+            Ok(change @ (Change::Quiet | Change::Words)) => {
+                if matches!(change, Change::Words) {
+                    self.publish_draft();
+                }
+                if goal_changed {
+                    self.publish_session();
+                }
+            }
             Ok(Change::Rows) => {
                 if self.long_to_build(&frame) {
                     self.build_in_steps();
@@ -3492,9 +3528,9 @@ impl View {
     }
 
     fn drop_arrived_prompts(&self, open: &Open) {
-        let ids: std::collections::HashSet<&str> = open.entries.iter().map(|e| &*e.id).collect();
         let mut pending = self.pending.borrow_mut();
         if let Some(prompts) = pending.get_mut(&open.id) {
+            let ids: std::collections::HashSet<&str> = open.entries.iter().map(|e| &*e.id).collect();
             prompts.retain(|p| !ids.contains(p.id.as_str()));
             if prompts.is_empty() {
                 pending.remove(&open.id);
@@ -3759,9 +3795,12 @@ impl View {
     }
 
     async fn send(self: &Rc<Self>, req: Value) -> Result<(), Outcome> {
-        let chats = CHATS.with(Rc::clone);
         let id = req.field("session").map(text).filter(|s| !s.is_empty()).ok_or("missing")?;
         let fresh = req.field("fresh").is_some_and(Value::truthy);
+        if let Some(command) = goal::requested(&req) {
+            return goal::send(&id, command, fresh.then_some(&req)).await;
+        }
+        let chats = CHATS.with(Rc::clone);
         let chat = chats.chat(&id).unwrap_or(Json::Null);
         if chat.is_null() && !fresh {
             return Err("missing");
@@ -4571,10 +4610,10 @@ async fn warm_cleared(args: Value) -> Result<Value, Outcome> {
     if !warm_latest(&id, n) {
         return Ok(Value::Nil);
     }
-    unwarm(json_value(json!({ "id": id }))).await
+    unwarm(json_value(&json!({ "id": id }))).await
 }
 
-fn json_value(json: Json) -> Value {
+fn json_value(json: &Json) -> Value {
     Value::from_json(&json.to_string()).unwrap_or(Value::Nil)
 }
 
@@ -6011,6 +6050,9 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
     let id = entry["id"].as_str()?;
     match entry["role"].as_str()? {
         "user" => {
+            if let Some(label) = goal::round_label(&entry["origin"]) {
+                return Some(goal::marker(id, "user", &entry["origin"], &label));
+            }
             let text = entry["parts"]
                 .as_array()
                 .into_iter()
@@ -6098,6 +6140,9 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
             Some(Value::record(fields))
         }
         "system" => {
+            if entry["origin"]["kind"] == "goalEvent" {
+                return Some(goal::marker(id, "system", &entry["origin"], &entry_text(entry)));
+            }
             let part = entry["parts"]
                 .as_array()
                 .into_iter()
@@ -7171,7 +7216,11 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         .queue
         .iter()
         .map(|q| {
-            let mut fields = vec![("id", s(&q["id"])), ("text", s(&q["text"]))];
+            let mut fields = if let Some(label) = goal::round_label(&q["origin"]) {
+                vec![("id", s(&q["id"])), ("text", Value::from(label.as_str())), ("origin", json_value(&q["origin"]))]
+            } else {
+                vec![("id", s(&q["id"])), ("text", s(&q["text"]))]
+            };
             if let Some(ms) = q["issuedAt"].as_f64() {
                 fields.push(("at", Value::Num(ms / 1000.)));
             }
@@ -7222,6 +7271,9 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     ];
     if let Some(branch) = chat["branch"].as_str() {
         fields.push(("branch", Value::from(branch)));
+    }
+    if !matches!(open.goal, Value::Nil) {
+        fields.push(("goal", open.goal.clone()));
     }
     Value::record(fields)
 }

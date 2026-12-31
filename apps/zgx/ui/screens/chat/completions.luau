@@ -123,6 +123,9 @@ function M.bind(b: Bind): { [string]: any }
 	local at_typed = ui.computed(function(): boolean
 		return Draft.holds(b.text, "@")
 	end)
+	local goal_options = ui.computed(function(): boolean
+		return Draft.size(b.text) == 5 and Draft.sub(b.text, 1, 5) == "/goal"
+	end)
 	local lists = ui.computed(function(): any
 		local base = sources:get()
 		local given = if type(base) == "table" then table.clone(base) else { ["/"] = {}, ["$"] = {} }
@@ -144,15 +147,35 @@ function M.bind(b: Bind): { [string]: any }
 		local catalog = Invocations.catalog(invocation_key())
 		given["/"] = Invocations.items(catalog, "command")
 		given["$"] = Invocations.items(catalog, "skill")
+		if goal_options:get() then
+			given["/"] = ZeronCommands.goal_options(b.in_chat())
+			return given
+		end
 		if b.agent() == nil then
 			given["/"] = {}
 		elseif given["/"] == nil then
+			-- Goal mode doesn't depend on a harness catalog or a project.
+			given["/"] = { ZeronCommands.goal_row() }
 			return given
 		end
 		local slash = table.clone(given["/"] or {})
 		local taken: { [string]: boolean } = {}
 		for _, c in slash do
 			taken[c.value] = true
+		end
+		-- Keep a harness's own command reachable by its invocation link,
+		-- leaving the literal /goal spelling consistent across harnesses.
+		if taken.goal then
+			for _, c in slash do
+				if c.value == "goal" then
+					local alias = "agent:goal"
+					while taken[alias] do
+						alias = `agent:{alias}`
+					end
+					c.value, c.label = alias, `/{alias}`
+					taken[alias] = true
+				end
+			end
 		end
 		if not prefs.completion(b.agent()).separate then
 			for _, skill in given["$"] or {} do
@@ -257,7 +280,9 @@ function M.bind(b: Bind): { [string]: any }
 		sections = { ["@"] = sections },
 		on_mention = function(item: any, trigger: string, token: string)
 			if item.zeron then
-				b.run(item.zeron)
+				if item.consume then
+					b.run(item.zeron)
+				end
 			elseif trigger == "@" then
 				Invocations.remember(item, trigger, token)
 			else

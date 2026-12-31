@@ -33,6 +33,19 @@ pub fn rebuild_thin_doc(source: &SessionDoc) -> Result<ThinRebuild, DocError> {
     if let Some(usage) = source.context_usage() {
         thin.update_context_usage(usage.tokens, usage.window)?;
     }
+    // Preserve the ledger verbatim, including fields added by newer hosts.
+    if let Some(goal) = source.goal_json() {
+        thin.doc()
+            .get_map("meta")
+            .insert("goal", loro::LoroValue::String(goal))?;
+    }
+    if let Some(marker) = source.ask_child() {
+        thin.set_ask_child(&marker)?;
+    }
+    // Preserve the pending round and any user messages ahead of it, in order.
+    for row in source.read_queue()? {
+        thin.push_queued(&row)?;
+    }
     let mut sidecar = Vec::new();
     let entries = source.read_entries()?;
     let entry_count = entries.len();
@@ -232,6 +245,7 @@ mod tests {
 
     fn fat_entry(id: &str) -> SessionMessageEntry {
         SessionMessageEntry {
+            origin: None,
             id: id.into(),
             role: MessageRole::Assistant,
             parts: vec![
@@ -377,6 +391,7 @@ mod tests {
         let source = SessionDoc::init("chat-heavy").unwrap();
         source
             .push_message(&SessionMessageEntry {
+                origin: None,
                 id: "m1".into(),
                 role: MessageRole::Assistant,
                 parts: vec![MessagePart::Tool {
@@ -429,6 +444,7 @@ mod tests {
         let source = SessionDoc::init("chat-priv").unwrap();
         source
             .push_message(&SessionMessageEntry {
+                origin: None,
                 id: "m1".into(),
                 role: MessageRole::Assistant,
                 parts: vec![MessagePart::Tool {
@@ -505,6 +521,7 @@ mod tests {
         let source = SessionDoc::init("chat-priv-opaque").unwrap();
         source
             .push_message(&SessionMessageEntry {
+                origin: None,
                 id: "m1".into(),
                 role: MessageRole::Assistant,
                 parts: vec![MessagePart::Tool {
@@ -592,6 +609,7 @@ mod tests {
         let source = SessionDoc::init("c-cli-redact").unwrap();
         source
             .push_message(&SessionMessageEntry {
+                origin: None,
                 id: "m1".into(),
                 role: MessageRole::Assistant,
                 parts: vec![
