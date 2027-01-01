@@ -642,13 +642,16 @@ local function doc_from(w: Workspace, path: string, f: api.File): Doc
 		end
 	elseif f.encoding == "binary" then
 		d.state = "binary"
-	elseif f.readonly == "tooLarge" or f.truncated then
+	elseif f.truncated or (f.readonly == "tooLarge" and f.text == nil) then
 		d.state = "large"
 	elseif f.text == nil then
 		d.state = "error"
 		d.error = ui.t("files.workspace.unreadable_text"):get()
 	else
 		d.text = f.text
+		if f.readonly ~= nil then
+			d.readonly = true
+		end
 	end
 	return d
 end

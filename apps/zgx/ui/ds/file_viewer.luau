@@ -33,6 +33,7 @@ export type Doc = {
 	absolute: string?,
 	conflict: boolean?,
 	deleted: boolean?,
+	readonly: boolean?,
 }
 export type Props = {
 	doc: State<Doc?> | () -> Doc?,
@@ -549,7 +550,13 @@ local function component(props: Props): Node
 	local base = ui.use_state("")
 	local dirty = ui.use_state(false)
 	local stale = ui.use_state(false)
-	local readonly = props.readonly == true or props.on_save == nil
+	local viewer_readonly = props.readonly == true or props.on_save == nil
+	local function is_readonly(d: Doc?): boolean
+		return viewer_readonly or (d ~= nil and d.readonly == true)
+	end
+	local function readonly(): boolean
+		return is_readonly(doc())
+	end
 	local editor_commands: { [string]: () -> () } = {}
 	type Draft = { text: string, base: string }
 	local own_drafts: { [string]: Draft } = {}
@@ -967,11 +974,11 @@ local function component(props: Props): Node
 		end
 	end
 	local function save()
-		if editor_commands.save then
+		if not is_readonly(doc_peek()) and editor_commands.save then
 			editor_commands.save()
 		end
 	end
-	if props.autosave and not readonly then
+	if props.autosave and not viewer_readonly then
 		local delay_of = props.autosave
 		local function path_now(): string?
 			local d = doc()
@@ -995,7 +1002,7 @@ local function component(props: Props): Node
 			if ms then
 				pending = ui.after(ms, function()
 					pending = nil
-					if dirty:peek() and not stale:peek() then
+					if dirty:peek() and not stale:peek() and not is_readonly(doc_peek()) then
 						save()
 					end
 				end)
@@ -1236,7 +1243,7 @@ local function component(props: Props): Node
 			gap = "$zeron.space.hair",
 			items = "center",
 			ui.show(function(): boolean
-				return dirty:get() and not readonly
+				return dirty:get() and not readonly()
 			end, ui.div {
 				mr = "$space.1",
 				Button { locale.t("common.save"), tone = "secondary", size = "sm", on_click = save, tooltip = tip("common.save", "cmd+s") },
@@ -1348,14 +1355,14 @@ local function component(props: Props): Node
 		},
 	})
 
-	local function code(language: string?, path: string): Node
+	local function code(language: string?, path: string, ro: boolean): Node
 		return CodeEditor {
 			value = text,
 			saved = base,
 			dirty = dirty,
 			commands = editor_commands,
 			language = language,
-			readonly = readonly,
+			readonly = ro,
 			wrap = wrap,
 			find_open = find_open,
 			status = true,
@@ -1363,11 +1370,13 @@ local function component(props: Props): Node
 			block_view = props.block_view,
 			on_add_block = props.on_add_block,
 			on_block_moved = props.on_block_moved,
-			on_save = function(t: string)
-				if props.on_save then
-					props.on_save(path, t)
-				end
-			end,
+			on_save = if ro
+				then nil
+				else function(t: string)
+					if props.on_save then
+						props.on_save(path, t)
+					end
+				end,
 			place = if props.places
 				then {
 					get = function(): CodeEditor.Spot?
@@ -1389,7 +1398,8 @@ local function component(props: Props): Node
 	local body = ui.presence(function(): string
 		local d = doc()
 		local size = if props.code_size then props.code_size() else nil
-		return if d then `{kind()}\0{d.path}\0{size or ""}` else "none"
+		local ro = if is_readonly(d) then "ro" else ""
+		return if d then `{kind()}\0{d.path}\0{size or ""}\0{ro}` else "none"
 	end, function(key: string): Node
 		local d = doc_peek()
 		local k = kind()
@@ -1478,8 +1488,9 @@ local function component(props: Props): Node
 		elseif k == "image" then
 			return image_view(doc_, zoom_label, image_commands)
 		end
+		local ro = is_readonly(doc_)
 		local language = Syntax.language(doc_.path)
-		if readonly and (doc_.text or "") == "" then
+		if ro and (doc_.text or "") == "" then
 			return notice("document", function(): string
 				return locale.s("ds.file_viewer.empty.title", { name = name })
 			end, function(): string
@@ -1513,7 +1524,7 @@ local function component(props: Props): Node
 										(props.on_link :: any)(doc_.path, target)
 									end
 									else nil,
-								task = if readonly
+								task = if ro
 									then nil
 									else function(k: number, done: boolean)
 										text:set(tick_task(text:peek(), k, done))
@@ -1522,7 +1533,7 @@ local function component(props: Props): Node
 						},
 					} }
 				end
-				return code("markdown", doc_.path)
+				return code("markdown", doc_.path, ro)
 			end, {
 				w_full = true,
 				h_full = true,
@@ -1531,7 +1542,7 @@ local function component(props: Props): Node
 				mode = "wait",
 			})
 		end
-		return code(language, doc_.path)
+		return code(language, doc_.path, ro)
 	end, {
 		w_full = true,
 		grow = 1,

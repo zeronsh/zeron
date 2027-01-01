@@ -27,6 +27,7 @@ local Workspace = require("@app/screens/files/workspace")
 local disk: { [string]: string } = {}
 local dirs: { [string]: boolean } = {}
 local revs: { [string]: number } = {}
+local overrides: { [string]: { size: number?, readonly: string?, truncated: boolean?, omit_text: boolean? } } = {}
 local function lines(prefix: string, n: number): string
 	local out = table.create(n)
 	for i = 1, n do
@@ -163,9 +164,25 @@ stub.list = function(target: api.Target, dir: string): any
 end
 stub.read = function(target: api.Target, path: string): any
 	note(`read:{path}`)
-	local text = disk[root_of(target) .. path]
+	local full = root_of(target) .. path
+	local text = disk[full]
 	if not text then
 		return settle(nil, "file not found")
+	end
+	local custom = overrides[full]
+	if custom then
+		return settle({
+			checkout = "c1",
+			path = path,
+			text = if custom.omit_text then nil else text,
+			hash = if custom.omit_text then nil else hash(text),
+			size = custom.size or #text,
+			encoding = if custom.omit_text then "unsupported" else "utf8",
+			line_ending = if custom.omit_text then nil else "lf",
+			readonly = custom.readonly,
+			truncated = custom.truncated == true,
+			here = true,
+		})
 	end
 	if string.find(path, "%.png$") then
 		return settle({ checkout = "c1", path = path, hash = hash(text), size = #text, encoding = "binary", truncated = false, here = false })
@@ -382,6 +399,18 @@ ui.command {
 		disk[".env"] = "SECRET=1\n"
 		disk["build/out.txt"] = "out\n"
 		tell({ { kind = "created", path = ".env" }, { kind = "created", path = "build/out.txt" } })
+	end,
+}
+
+ui.command {
+	id = "disk_large_files",
+	title = "A preview-only 2 MB file and a truncated 10 MB file appear",
+	run = function()
+		disk["preview_only.txt"] = "preview body\n"
+		overrides["preview_only.txt"] = { size = 2 * 1024 * 1024, readonly = "tooLarge", truncated = false }
+		disk["huge.txt"] = ""
+		overrides["huge.txt"] = { size = 10 * 1024 * 1024, readonly = "tooLarge", truncated = true, omit_text = true }
+		tell({ { kind = "created", path = "preview_only.txt" }, { kind = "created", path = "huge.txt" } })
 	end,
 }
 
