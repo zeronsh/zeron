@@ -2623,6 +2623,7 @@ fn forwardable(method: &str) -> bool {
             | methods::FETCH_ALL
             | methods::SWITCH_REF
             | methods::LIST_FOLDERS
+            | methods::CREATE_FOLDER
             | methods::GET_WORKTREE_SETTINGS
             | methods::SET_WORKTREE_SETTINGS
             | methods::LIST_DRIVES
@@ -5350,6 +5351,20 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&listing)
             }
+            methods::CREATE_FOLDER => {
+                #[derive(Deserialize)]
+                struct P {
+                    parent: String,
+                    name: String,
+                }
+                let p: P = parse_params(params)?;
+                let path = self
+                    .repos
+                    .create_folder(&p.parent, &p.name)
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&serde_json::json!({ "path": path }))
+            }
             methods::SEARCH_HOME_FOLDERS => {
                 let request: zeron_proto::SearchHomeFoldersRequest = parse_params(params)?;
                 if request.query.chars().count() > 256 {
@@ -6960,6 +6975,7 @@ mod tests {
         assert!(forwardable(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(!is_stream_method(methods::SEARCH_WORKSPACE_CONTENT));
         assert!(forwardable(methods::SEARCH_HOME_FOLDERS));
+        assert!(forwardable(methods::CREATE_FOLDER));
         assert!(forwardable(methods::RELEASE_HOME_FOLDER_SEARCH));
         assert!(forwardable(methods::ADD_PROJECT));
         assert!(!is_stream_method(methods::READ_WORKSPACE_FILE));
