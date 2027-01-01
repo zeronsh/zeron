@@ -109,7 +109,7 @@ fn last(heard: &Heard, op: &str) -> Json {
 }
 fn flag(app: &TestApp, key: &str) -> Option<bool> {
     app.host.states().into_iter().find_map(|(k, v)| match v {
-        Value::Bool(b) if k == key => Some(b),
+        Value::Bool(b) if k.replace('\\', "/") == key => Some(b),
         _ => None,
     })
 }
@@ -118,7 +118,7 @@ fn state(app: &TestApp, key: &str) -> String {
         .states()
         .into_iter()
         .find_map(|(k, v)| {
-            if k == key {
+            if k.replace('\\', "/") == key {
                 if let Value::Str(s) = v {
                     Some(s.to_string())
                 } else {
@@ -516,10 +516,15 @@ thread_local! { static KEPT: RefCell<Vec<tempfile::TempDir>> = RefCell::default(
 fn upgrading(installed: Rc<RefCell<Vec<String>>>) -> (TestApp, Heard) {
     let dir = tempfile::tempdir().unwrap();
     for (key, value) in [(DICTATION_ON, "true"), (MODEL, "\"cohere-transcribe-q5\"")] {
-        let name = key.replace('/', "%2F").replace(':', "%3A");
         let script = dir.path().join("dictation_fixture.luau");
         std::fs::create_dir_all(&script).unwrap();
+        let name = key.replace('/', "%2F").replace(':', "%3A");
         std::fs::write(script.join(format!("{name}.json")), value).unwrap();
+        #[cfg(windows)]
+        {
+            let win_name = key.replace('/', "%5C").replace(':', "%3A");
+            std::fs::write(script.join(format!("{win_name}.json")), value).unwrap();
+        }
     }
     let (mut a, heard) = kept_at("dictation_fixture.luau", installed, Some(dir.path().to_owned()));
     KEPT.with(|k| k.borrow_mut().push(dir));
@@ -588,7 +593,12 @@ fn a_replacement_that_fails_is_tried_again_and_another_choice_is_kept() {
     assert_eq!(state(&a, UPGRADE), COHERE);
     press(&mut a);
     assert!(a.wait_until(|_| ops(&heard, "download") == 2));
-    a.host.set_state(MODEL, Value::from_json("\"parakeet-ultra-q8\"").unwrap()).unwrap();
+    let model_key = if cfg!(windows) {
+        MODEL.replace('/', "\\")
+    } else {
+        MODEL.to_owned()
+    };
+    a.host.set_state(&model_key, Value::from_json("\"parakeet-ultra-q8\"").unwrap()).unwrap();
     a.frames(5);
     assert_eq!(state(&a, UPGRADE), "");
     fetched(&mut a, "ready");
