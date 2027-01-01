@@ -107,6 +107,7 @@ impl RelayHandle {
             room: None,
             held: std::collections::VecDeque::new(),
             peers: HashMap::new(),
+            host_greeted: false,
             want: None,
             round: None,
             host_ask: 0,
@@ -251,6 +252,7 @@ struct Driver {
     room: Option<mpsc::Sender<Vec<u8>>>,
     held: std::collections::VecDeque<Vec<u8>>,
     peers: HashMap<String, Vec<u8>>,
+    host_greeted: bool,
     want: Option<(String, Instant)>,
     round: Option<Round>,
     host_ask: u64,
@@ -316,6 +318,7 @@ impl Driver {
                 self.room = Some(tx);
                 self.held.clear();
                 self.round = None;
+                self.host_greeted = false;
                 self.queue_req_owed = false;
                 self.send_queue_req();
                 self.announce(true);
@@ -473,9 +476,10 @@ impl Driver {
                 self.direct(&from, frame_type::SYNC_REQ, json!({ "xfer": xfer, "offset": offset }), &[]);
             }
         }
+        let greeting = self.host.as_deref() == Some(from.as_str()) && !std::mem::replace(&mut self.host_greeted, true);
         if self.sink.relay_lacks(&frame.payload) {
             self.fruitless = 0;
-            let at = if hello { now } else { now + GAP_GRACE };
+            let at = if hello || greeting { now } else { now + GAP_GRACE };
             self.want_soon(from.clone(), at);
         }
         if hello && self.sink.relay_behind(&frame.payload) {

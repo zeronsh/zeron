@@ -144,7 +144,8 @@ the host away the reader stays where it is, which matches the product decision.
 - After a local change a device announces at +2 s and again at +30 s, then goes
   quiet. A lost tail recovers in about 2 s, and an idle chat sends nothing, so idle
   DOs still hibernate.
-- Every reconnect sends `announce{hello}`.
+- Every reconnect sends `announce{hello}`, and the host's first answer is asked for what's
+  missing at once.
 - Sync is symmetric. A host that lost ops in a crash gets them back from whichever
   viewer still has them.
 

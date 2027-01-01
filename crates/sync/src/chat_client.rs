@@ -1390,6 +1390,7 @@ impl Actor {
             tracing::warn!("chat2: malformed state header");
             return SessionEnd::Reconnect;
         };
+        let redial_asked = self.redial_rx.try_recv().is_ok();
         lock(&self.shared).server = Some(state);
         {
             let mut shared = lock(&self.shared);
@@ -1654,6 +1655,9 @@ impl Actor {
         let mut park_wait = lock(&self.shared).park_wait.unwrap_or(RELAY_PARK_RECHECK);
         let mut park_recheck = tokio::time::Instant::now();
         if !self.maybe_repair_gap(&mut pipe, &mut gap_repairs).await {
+            return SessionEnd::Reconnect;
+        }
+        if redial_asked && !self.send_probe(&mut pipe, &mut probe_deadline).await {
             return SessionEnd::Reconnect;
         }
         loop {

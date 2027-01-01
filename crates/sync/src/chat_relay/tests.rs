@@ -458,6 +458,24 @@ async fn a_viewer_reconnecting_recovers_what_it_missed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_returning_viewer_asks_as_soon_as_the_host_answers() {
+    let room = Room::default();
+    let host = Device::host("host");
+    let viewer = Device::viewer("viewer");
+    viewer.relay.set_host(Some("host".into()));
+    let _host_socket = room.join("host", &host.relay);
+    for missed in ["one ", "two ", "three "] {
+        host.stream(missed);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let socket = room.join("viewer", &viewer.relay);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(viewer.body(), host.body(), "it waited before asking");
+        socket.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn reordered_delivery_converges() {
     let room = Room::default();
     let host = Device::host("host");
