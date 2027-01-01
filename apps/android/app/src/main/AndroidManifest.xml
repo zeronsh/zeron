@@ -43,6 +43,13 @@
                 <data android:host="cloud" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".ui.BubbleActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Zeron"
+            android:allowEmbedded="true"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"
@@ -56,6 +63,10 @@
             android:name=".core.DeliveryService"
             android:exported="false"
             android:foregroundServiceType="shortService|dataSync" />
+        <service
+            android:name=".core.AgentWatchService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <service
             android:name=".voice.VoiceCallService"
             android:exported="false"

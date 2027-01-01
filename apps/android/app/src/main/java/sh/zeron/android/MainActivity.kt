@@ -91,6 +91,8 @@ class MainActivity : ComponentActivity() {
             if (model.voice.live) model.voice.requestStage()
             return
         }
+        val route = intent?.getStringExtra("route")
+        if (route?.startsWith("chat:") == true) model.requestOpen(route.removePrefix("chat:"))
         val data = intent?.data ?: return
         if (data.scheme != "zeron") return
         if (data.host == "callback") model.handleCallback(data.toString()) else model.browser.links.tryEmit(data)
