@@ -3474,30 +3474,47 @@ impl DocHost {
         let snapshot = rebuilt.doc.export_snapshot().map_err(|e| e.to_string())?;
         let frontier = rebuilt.doc.doc().oplog_vv().encode();
         let bearer = edge.bearer().await.map_err(|e| e.to_string())?;
-        let url = format!(
-            "{}/chat2/{}/checkpoint?seqCovered=0",
-            edge.url.trim_end_matches('/'),
-            chat_id
-        );
+        let frontier_b64 = base64::engine::general_purpose::STANDARD.encode(&frontier);
         let _permit = zeron_sync::budget::shared()
             .http(zeron_sync::budget::Priority::Background)
             .await
             .map_err(|e| e.to_string())?;
-        let res = self
-            .inner
-            .http
-            .post(&url)
-            .bearer_auth(&bearer)
-            .header(
-                "x-chat2-frontier",
-                base64::engine::general_purpose::STANDARD.encode(&frontier),
-            )
-            .body(snapshot.clone())
-            .send()
-            .await
-            .map_err(|e| format!("seed checkpoint POST: {}", describe_http_error(e)))?;
+        let post_once = |extra_query: &str| {
+            let url = format!(
+                "{}/chat2/{}/checkpoint?seqCovered=0{extra_query}",
+                edge.url.trim_end_matches('/'),
+                chat_id
+            );
+            let req = self
+                .inner
+                .http
+                .post(url)
+                .bearer_auth(&bearer)
+                .header("x-chat2-frontier", &frontier_b64)
+                .body(snapshot.clone());
+            async move {
+                req.send()
+                    .await
+                    .map_err(|e| format!("seed checkpoint POST: {}", describe_http_error(e)))
+            }
+        };
+        let mut res = post_once("").await?;
+        if res.status() == reqwest::StatusCode::CONFLICT {
+            tracing::info!(
+                chat = %chat_id,
+                "chat2 seed checkpoint returned 409; retrying atFloor=1 to replace interrupted seed"
+            );
+            res = post_once("&atFloor=1").await?;
+        }
         if !res.status().is_success() {
-            return Err(format!("seed checkpoint HTTP {}", res.status()));
+            let status = res.status();
+            let detail = res.text().await.unwrap_or_default();
+            let snippet: String = detail.trim().chars().take(200).collect();
+            return if snippet.is_empty() {
+                Err(format!("seed checkpoint HTTP {status}"))
+            } else {
+                Err(format!("seed checkpoint HTTP {status}: {snippet}"))
+            };
         }
         {
             let handles = lock(&self.inner.handles);
@@ -7672,6 +7689,134 @@ mod degrade_grace_tests {
         assert_eq!(active.chats[0].sync_state, ChatSyncState::Connecting);
         assert!(!active.chats[0].connected);
         assert!(!active.chats[0].delivery_live);
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn seed_chat2_recovers_from_409_conflict_via_at_floor() {
+        use super::{DocHost, DocHostConfig, EdgeConfig, lock};
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use zeron_proto::HarnessId;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_line = headers.lines().next().unwrap_or("").to_owned();
+                lock(&seen_srv).push(req_line);
+                let resp = if i == 0 {
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: 8\r\nConnection: close\r\n\r\nconflict"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "Test host".into(),
+                platform: "windows".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        let chat_id = "chat-stuck-409";
+        workspace
+            .create_chat(chat_id, None, Some("host"), None, None)
+            .unwrap();
+        let mut row = workspace.chat(chat_id).unwrap().unwrap();
+        row.room_gen = None;
+        workspace.import_chat_row(&row).unwrap();
+
+        let doc = Arc::new(zeron_doc::SessionDoc::init(chat_id).unwrap());
+        doc.push_message(&zeron_doc::SessionMessageEntry {
+            id: "m1".into(),
+            role: zeron_doc::MessageRole::User,
+            parts: vec![zeron_doc::MessagePart::Text {
+                id: "m1-t".into(),
+                text: "hello".into(),
+            }],
+            created_at: 1_700_000_000_000,
+            device_id: "host".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })
+        .unwrap();
+        store
+            .save_snapshot(chat_id, &doc.export_snapshot().unwrap())
+            .unwrap();
+
+        let edge = EdgeConfig::with_static_token(format!("http://{addr}"), "test-token");
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(edge.clone()),
+            },
+        );
+        host.set_workspace(workspace.clone());
+
+        host.seed_chat2(&edge, chat_id, doc).await.unwrap();
+        srv.await.unwrap();
+
+        let lines = lock(&seen).clone();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("POST /chat2/chat-stuck-409/checkpoint?seqCovered=0 "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("POST /chat2/chat-stuck-409/checkpoint?seqCovered=0&atFloor=1 "),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            store.snapshot_epoch(chat_id).unwrap(),
+            crate::chat2_host::CHAT2_DOC_EPOCH
+        );
+        assert_eq!(workspace.chat(chat_id).unwrap().unwrap().room_gen, Some(2));
         host.shutdown_workers().await;
     }
 }
