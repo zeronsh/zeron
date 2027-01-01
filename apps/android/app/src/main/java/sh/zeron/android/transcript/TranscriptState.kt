@@ -104,7 +104,7 @@ class TranscriptState {
         val old = frame
         val first = old == null || old.rowCount() == 0u
         var anchor: Pair<ULong, Float>? = null
-        if (!following && old != null) {
+        if (old != null) {
             old.indexAt(max(0f, offset))?.let { i ->
                 old.placement(i)?.let { p -> anchor = p.key to (offset - p.y) }
             }
@@ -123,7 +123,7 @@ class TranscriptState {
             for (i in 0u until new.rowCount()) new.placement(i)?.let { knownKeys.add(it.key) }
             offset = maxOffset
             settled = true
-        } else if (!following) {
+        } else if (!following || old?.placement(0u)?.key != new.placement(0u)?.key) {
             anchor?.let { (key, delta) ->
                 new.indexOf(key)?.let { i -> new.placement(i)?.let { p -> offset = (p.y + delta).coerceIn(0f, maxOffset) } }
             }

@@ -273,7 +273,7 @@ impl Tracker {
     }
 }
 
-fn append_hint(prev: &Entry, next: &SessionMessageEntry) -> Option<AppendHint> {
+pub(super) fn append_hint(prev: &Entry, next: &SessionMessageEntry) -> Option<AppendHint> {
     let old = &prev.message;
     if old.id != next.id
         || old.role != next.role

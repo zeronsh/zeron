@@ -999,3 +999,206 @@ async fn a_phone_going_to_the_background_and_back_catches_up_and_still_sends() {
     host.leave().await;
     leave(client);
 }
+
+struct Recent {
+    history: Vec<SessionMessageEntry>,
+    updates: tokio::sync::broadcast::Sender<serde_json::Value>,
+    asked: Mutex<Vec<serde_json::Value>>,
+}
+
+impl Recent {
+    fn serve(edge: &MockEdge, doc: &LoroDoc) -> (Arc<Self>, zeron_rpc::HostRelay) {
+        let service = Arc::new(Self {
+            history: SessionDoc::from_doc(doc.clone()).read_entries().unwrap(),
+            updates: tokio::sync::broadcast::channel(8).0,
+            asked: Mutex::default(),
+        });
+        let relay = zeron_rpc::HostRelay::spawn(
+            zeron_rpc::HostRelayConfig::new(edge.edge_url(), HOST, Arc::new(zeron_rpc::StaticToken("t".into()))),
+            service.clone(),
+            Arc::new(|_| true),
+        );
+        (service, relay)
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl zeron_rpc::RpcService for Recent {
+    async fn handle(&self, method: &str, params: serde_json::Value) -> Result<zeron_rpc::RpcReply, zeron_rpc::RpcError> {
+        if method == zeron_rpc::methods::LIST_HARNESSES {
+            return Ok(zeron_rpc::RpcReply::Value(serde_json::json!([])));
+        }
+        if method != zeron_rpc::methods::WATCH_DOC_MESSAGES {
+            return Err(zeron_rpc::RpcError::UnknownMethod(method.to_owned()));
+        }
+        let window: zeron_doc::TranscriptWindow = serde_json::from_value(params["window"].clone()).unwrap();
+        self.asked.lock().unwrap().push(params);
+        let (rows, info) = window.apply(&self.history);
+        let first = serde_json::json!({ "reset": rows, "window": info });
+        let rest = futures::stream::unfold(self.updates.subscribe(), |mut rx| async move {
+            Some((rx.recv().await.ok()?, rx))
+        });
+        let stream = futures::StreamExt::chain(futures::stream::once(async move { first }), rest);
+        Ok(zeron_rpc::RpcReply::Stream(Box::pin(stream)))
+    }
+}
+
+fn numbered(count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("message {i}")).collect()
+}
+
+fn long_history(count: usize) -> (Vec<String>, LoroDoc) {
+    let all = numbered(count);
+    let doc = history(&all.iter().map(String::as_str).collect::<Vec<_>>());
+    (all, doc)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_never_loaded_shows_its_newest_messages_until_the_whole_of_it_arrives() {
+    let _serial = SERIAL.lock().await;
+    let chat = "recent-first";
+    let edge = MockEdge::start_relay().await;
+    let _registry = Registry::start(&edge, &[chat_row(chat, 3, true)], true).await;
+    let (all, doc) = long_history(30);
+    let (service, _relay) = Recent::serve(&edge, &doc);
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    registered(&client, chat).await;
+
+    let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
+    eventually("the newest messages", 15, || texts(&session) == all[26..]).await;
+    assert_eq!(session.composer().transcript_load, TranscriptLoad::Ready);
+
+    let newer = serde_json::json!({
+        "upsert": [{ "after": "m29", "entry": message("m30", MessageRole::Assistant, HOST, "message 30") }],
+        "remove": ["m26"],
+        "count": 4,
+        "window": { "total": 31, "start": 27 },
+    });
+    service.updates.send(newer).unwrap();
+    eventually("a message that landed meanwhile", 5, || shows(&session, "message 30")).await;
+    assert_eq!(texts(&session), numbered(31)[26..]);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let lengths = seen.clone();
+    let _watch = session.watch(move |snapshot| lengths.lock().unwrap().push(snapshot.entries.len()));
+    SessionDoc::from_doc(doc.clone())
+        .push_message(&message("m30", MessageRole::Assistant, HOST, "message 30"))
+        .unwrap();
+    doc.commit();
+    let host = Host::join(&edge, chat, doc).await;
+    eventually("the whole chat", 20, || texts(&session).len() == 31).await;
+    assert_eq!(texts(&session), numbered(31));
+    host.say("m31", "message 31");
+    eventually("what the host says next", 10, || texts(&session) == numbered(32)).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "messages went away: {seen:?}");
+    assert_eq!(service.asked(), 1);
+    host.leave().await;
+    leave(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_stored_here_never_asks_for_its_newest_messages() {
+    let _serial = SERIAL.lock().await;
+    let chat = "recent-stored";
+    let edge = MockEdge::start_relay().await;
+    let _registry = Registry::start(&edge, &[chat_row(chat, 3, true)], true).await;
+    let (all, doc) = long_history(12);
+    let host = Host::join(&edge, chat, doc.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    registered(&client, chat).await;
+    let session = client.open_session(chat).unwrap();
+    eventually("the whole chat", 15, || texts(&session) == all).await;
+    leave(client);
+
+    let (service, _relay) = Recent::serve(&edge, &doc);
+    let client = phone(&edge, dir.path());
+    registered(&client, chat).await;
+    eventually("the host", 10, || {
+        edge.relay_host_connected(HOST) && client.workspace().device(HOST).is_some_and(|d| d.online)
+    })
+    .await;
+    let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
+    assert_eq!(texts(&session), all);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(service.asked(), 0);
+    host.leave().await;
+    leave(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_over_the_newest_messages_shows_once_and_stays() {
+    let _serial = SERIAL.lock().await;
+    let chat = "recent-send";
+    let edge = MockEdge::start_relay().await;
+    let _registry = Registry::start(&edge, &[chat_row(chat, 3, true)], true).await;
+    let (all, doc) = long_history(30);
+    let (service, _relay) = Recent::serve(&edge, &doc);
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    registered(&client, chat).await;
+    let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
+    eventually("the newest messages", 15, || texts(&session) == all[26..]).await;
+
+    let sent = match session.send(SendRequest::text("and now?")).unwrap() {
+        zeron_client::SendOutcome::Started { message_id } => message_id,
+        other => panic!("{other:?}"),
+    };
+    let with_send: Vec<String> = all[26..].iter().cloned().chain(["and now?".to_owned()]).collect();
+    eventually("the send under them", 5, || texts(&session) == with_send).await;
+
+    let ran = serde_json::json!({
+        "upsert": [{ "after": "m29", "entry": message(&sent, MessageRole::User, PHONE, "and now?") }],
+        "remove": ["m26"],
+        "count": 4,
+        "window": { "total": 31, "start": 27 },
+    });
+    service.updates.send(ran).unwrap();
+    eventually("the host running it", 5, || session.snapshot().pending.is_empty()).await;
+    assert_eq!(texts(&session), with_send);
+    leave(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_copy_in_the_room_never_covers_the_newest_messages() {
+    let _serial = SERIAL.lock().await;
+    let chat = "recent-older-copy";
+    let edge = MockEdge::start_relay().await;
+    let _registry = Registry::start(&edge, &[chat_row(chat, 3, true)], true).await;
+    let (_, doc) = long_history(10);
+    let (older, older_version) = (doc.export(ExportMode::Snapshot).unwrap(), doc.oplog_vv().encode());
+    let all = numbered(30);
+    for (i, text) in all.iter().enumerate().skip(10) {
+        SessionDoc::from_doc(doc.clone())
+            .push_message(&message(&format!("m{i}"), MessageRole::Assistant, HOST, text))
+            .unwrap();
+    }
+    doc.commit();
+    let (_service, _relay) = Recent::serve(&edge, &doc);
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    registered(&client, chat).await;
+    let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
+    eventually("the newest messages", 15, || texts(&session) == all[26..]).await;
+
+    edge.post_checkpoint(chat, older, older_version);
+    edge.kick(chat);
+    eventually("the older copy", 15, || edge.checkpoint_downloads(chat) > 0).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(texts(&session), all[26..]);
+
+    let host = Host::join(&edge, chat, doc).await;
+    eventually("the whole chat", 20, || texts(&session) == all).await;
+    host.leave().await;
+    leave(client);
+}
