@@ -105,6 +105,9 @@ bootstrap can finish a catch-up sooner, but it doesn't read the queue.
 1. `hello`, then `state`. If the room holds a checkpoint the device's doc doesn't
    contain, fetch it over HTTP, then read any stored rows. This is today's path, and
    it means existing rows still seed readers.
+   A phone that already has some of the chat asks its host first. It fetches the checkpoint
+   after 500 ms with nothing from the host (8 s if the host has spoken), over the session it
+   has, and drops the fetch if the host's updates get there first.
 2. `queueReq`: read what's waiting in the queue.
 3. `announce{hello}`. Each peer that has ops the joiner lacks answers with its own
    `announce`.

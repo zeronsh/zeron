@@ -244,7 +244,8 @@ struct Shared {
     parked_checkpoint_tried: bool,
     room_frontier: Vec<u8>,
     park_wait: Option<Duration>,
-    checkpoint_deferred: bool,
+    checkpoint_deferred: Option<tokio::time::Instant>,
+    checkpoint_asked: bool,
     rejection_epoch: u64,
     rejecting: usize,
     replay_requested: bool,
@@ -490,6 +491,7 @@ pub struct ChatClient {
     nudge: mpsc::Sender<()>,
     probe: mpsc::Sender<()>,
     redial: mpsc::Sender<()>,
+    read_checkpoint: mpsc::Sender<()>,
     presence_out: mpsc::Sender<(i64, Vec<u8>)>,
     flags: Arc<Flags>,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -703,6 +705,7 @@ impl ChatClient {
         let (nudge_tx, nudge_rx) = mpsc::channel(1);
         let (probe_tx, probe_rx) = mpsc::channel(1);
         let (redial_tx, redial_rx) = mpsc::channel(1);
+        let (read_checkpoint_tx, read_checkpoint_rx) = mpsc::channel(1);
         let (presence_tx, presence_rx) = mpsc::channel(4);
         let shared = Arc::new(Mutex::new(Shared {
             cursor: initial_cursor,
@@ -735,6 +738,7 @@ impl ChatClient {
             nudge_rx,
             probe_rx,
             redial_rx,
+            read_checkpoint_rx,
             presence_rx,
             flags: flags.clone(),
             resumed: false,
@@ -756,6 +760,7 @@ impl ChatClient {
             nudge: nudge_tx,
             probe: probe_tx,
             redial: redial_tx,
+            read_checkpoint: read_checkpoint_tx,
             presence_out: presence_tx,
             flags,
             task: Some(task),
@@ -789,21 +794,23 @@ impl ChatClient {
         self.flags.room_relay_dirty.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn checkpoint_deferred(&self) -> bool {
-        lock(&self.shared).checkpoint_deferred
+    pub fn checkpoint_deferred_for(&self) -> Option<Duration> {
+        lock(&self.shared).checkpoint_deferred.map(|since| since.elapsed())
     }
 
     pub fn read_deferred_checkpoint(&self) {
         let mut shared = lock(&self.shared);
-        if !std::mem::take(&mut shared.checkpoint_deferred)
+        if shared.checkpoint_deferred.take().is_none()
             || self.sink.contains_frontier(&shared.room_frontier)
         {
             return;
         }
-        shared.needs_checkpoint = true;
-        shared.causal_gap_generation = shared.causal_gap_generation.wrapping_add(1);
+        shared.checkpoint_asked = true;
         drop(shared);
-        self.redial();
+        let _ = self.read_checkpoint.try_send(());
+        if !self.flags.connected.load(std::sync::atomic::Ordering::Relaxed) {
+            self.redial();
+        }
     }
 
     pub fn socketless(&self) -> bool {
@@ -1148,6 +1155,7 @@ struct Actor {
     nudge_rx: mpsc::Receiver<()>,
     probe_rx: mpsc::Receiver<()>,
     redial_rx: mpsc::Receiver<()>,
+    read_checkpoint_rx: mpsc::Receiver<()>,
     presence_rx: mpsc::Receiver<(i64, Vec<u8>)>,
     flags: Arc<Flags>,
     cursor_amnesty_done: Arc<std::sync::atomic::AtomicBool>,
@@ -1467,16 +1475,18 @@ impl Actor {
         }
         let _ = self.events.send(ChatEvent::Connected);
 
-        let (repair_causal_history, repair_generation) = {
+        let (repair_causal_history, repair_generation, asked) = {
             let shared = lock(&self.shared);
-            (shared.needs_checkpoint, shared.causal_gap_generation)
+            (shared.needs_checkpoint, shared.causal_gap_generation, shared.checkpoint_asked)
         };
         let contained = state.checkpoint_size == 0
             || (!repair_causal_history && self.sink.contains_frontier(&state_frame.payload));
-        let deferred = !contained && !repair_causal_history && self.sink.relay_defer_checkpoint();
+        let deferred = !contained && !repair_causal_history && !asked && self.sink.relay_defer_checkpoint();
         {
             let mut shared = lock(&self.shared);
-            shared.checkpoint_deferred = deferred;
+            let since = shared.checkpoint_deferred.unwrap_or_else(tokio::time::Instant::now);
+            shared.checkpoint_deferred = deferred.then_some(since);
+            shared.checkpoint_asked &= !contained;
             if self.relay.is_some() && contained && state.checkpoint_size > 0 {
                 shared.parked_checkpoint_tried = true;
             }
@@ -1563,6 +1573,7 @@ impl Actor {
             }
             drop(gate);
             let mut shared = lock(&self.shared);
+            shared.checkpoint_asked = false;
             shared.cursor = shared.cursor.max(state.checkpoint_seq);
             if self.relay.is_some() {
                 shared.parked_checkpoint_tried = true;
@@ -1651,6 +1662,7 @@ impl Actor {
         let mut gap_repairs = 0u32;
         let mut refresh_in_flight: Option<(u64, tokio::time::Instant)> = None;
         let mut refresh_gap_deadline = None;
+        let mut checkpoint_read: Option<CheckpointRead> = None;
         let mut park_wait = lock(&self.shared).park_wait.unwrap_or(RELAY_PARK_RECHECK);
         let mut park_recheck = tokio::time::Instant::now();
         if !self.maybe_repair_gap(&mut pipe, &mut gap_repairs).await {
@@ -1750,6 +1762,11 @@ impl Actor {
                 }
                 event = recv_relay_event(&mut relay_events) => {
                     let applied = matches!(event, Ok(crate::chat_relay::RelayEvent::Applied));
+                    if applied && checkpoint_read.is_some() && self.holds_checkpoint() {
+                        tracing::info!("chat2: the host answered first; dropping the checkpoint read");
+                        checkpoint_read = None;
+                        self.checkpoint_settled();
+                    }
                     if applied && lock(&self.shared).relay_parked {
                         park_recheck = park_recheck.min(tokio::time::Instant::now() + RELAY_PARK_RECHECK);
                         park_wait = RELAY_PARK_RECHECK;
@@ -1803,6 +1820,19 @@ impl Actor {
                     tracing::warn!("chat2: wake catch-up timed out; redialing");
                     return SessionEnd::Reconnect;
                 }
+                _ = self.read_checkpoint_rx.recv(), if checkpoint_read.is_none() => {
+                    checkpoint_read = self.start_checkpoint_read();
+                }
+                read = recv_checkpoint(&mut checkpoint_read) => {
+                    checkpoint_read = None;
+                    if !self.apply_checkpoint_read(read) {
+                        return SessionEnd::Reconnect;
+                    }
+                    if lock(&self.shared).relay_parked {
+                        park_recheck = tokio::time::Instant::now();
+                        park_wait = RELAY_PARK_RECHECK;
+                    }
+                }
                 _ = self.redial_rx.recv() => {
                     tracing::info!("chat2: redial requested");
                     return SessionEnd::Reconnect;
@@ -1828,6 +1858,62 @@ impl Actor {
                         return SessionEnd::Stop;
                     }
                 }
+            }
+        }
+    }
+
+    fn holds_checkpoint(&self) -> bool {
+        let frontier = lock(&self.shared).room_frontier.clone();
+        self.sink.contains_frontier(&frontier)
+    }
+
+    fn checkpoint_settled(&self) {
+        let mut shared = lock(&self.shared);
+        shared.checkpoint_asked = false;
+        shared.parked_checkpoint_tried = true;
+    }
+
+    fn start_checkpoint_read(&self) -> Option<CheckpointRead> {
+        let (seq, size, frontier) = {
+            let shared = lock(&self.shared);
+            let server = shared.server.as_ref().filter(|_| shared.checkpoint_asked)?;
+            (server.checkpoint_seq, server.checkpoint_size, shared.room_frontier.clone())
+        };
+        tracing::info!(checkpoint_seq = seq, checkpoint_size = size, "chat2: reading the deferred checkpoint");
+        let fetch = fetch_once(
+            self.checkpoint_gate.clone(),
+            self.fetcher.clone(),
+            self.sink.clone(),
+            frontier,
+            false,
+        );
+        Some(Box::pin(async move {
+            let (gate, bytes) = tokio::time::timeout(CHECKPOINT_FETCH_DEADLINE, fetch)
+                .await
+                .map_err(|_| SyncError::Protocol("checkpoint fetch timed out".into()))??;
+            Ok((gate, bytes, seq))
+        }))
+    }
+
+    fn apply_checkpoint_read(&self, read: CheckpointBytes) -> bool {
+        let applied = read
+            .map_err(|err| err.to_string())
+            .and_then(|(_gate, bytes, seq)| match bytes {
+                Some(bytes) => self.sink.apply_checkpoint(&bytes, seq).map(|()| seq),
+                None => Ok(seq),
+            });
+        match applied {
+            Ok(seq) => {
+                let mut shared = lock(&self.shared);
+                shared.cursor = shared.cursor.max(seq);
+                drop(shared);
+                self.checkpoint_settled();
+                let _ = self.events.send(ChatEvent::Applied);
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "chat2: deferred checkpoint read failed");
+                false
             }
         }
     }
@@ -2058,16 +2144,18 @@ impl Actor {
                     if repaired_cursor < cursor && cursor <= state.head_seq {
                         return;
                     }
-                    let (repair_causal_history, repair_generation) = {
+                    let (repair_causal_history, repair_generation, asked) = {
                         let shared = lock(&shared);
-                        (shared.needs_checkpoint, shared.causal_gap_generation)
+                        (shared.needs_checkpoint, shared.causal_gap_generation, shared.checkpoint_asked)
                     };
                     let contained = state.checkpoint_size == 0
                         || (!repair_causal_history && sink.contains_frontier(&state_frame.payload));
-                    let deferred = !contained && !repair_causal_history && sink.relay_defer_checkpoint();
+                    let deferred = !contained && !repair_causal_history && !asked && sink.relay_defer_checkpoint();
                     {
                         let mut sh = lock(&shared);
-                        sh.checkpoint_deferred = deferred;
+                        let since = sh.checkpoint_deferred.unwrap_or_else(tokio::time::Instant::now);
+                        sh.checkpoint_deferred = deferred.then_some(since);
+                        sh.checkpoint_asked &= !contained;
                         if deferred {
                             sh.room_frontier = state_frame.payload.to_vec();
                         }
@@ -2104,6 +2192,7 @@ impl Actor {
                                 }
                                 if relay_client {
                                     let mut sh = lock(&shared);
+                                    sh.checkpoint_asked = false;
                                     sh.room_frontier = state_frame.payload.to_vec();
                                     sh.parked_checkpoint_tried = true;
                                 }
@@ -2445,6 +2534,16 @@ impl Actor {
             }
         }
         true
+    }
+}
+
+type CheckpointBytes = Result<(tokio::sync::OwnedMutexGuard<()>, Option<Vec<u8>>, u64), SyncError>;
+type CheckpointRead = BoxFuture<'static, CheckpointBytes>;
+
+async fn recv_checkpoint(read: &mut Option<CheckpointRead>) -> CheckpointBytes {
+    match read {
+        Some(read) => read.await,
+        None => std::future::pending().await,
     }
 }
 

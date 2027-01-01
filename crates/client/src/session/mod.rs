@@ -306,6 +306,7 @@ impl SessionCore {
             if let Some(client) = weak_client.upgrade() {
                 client.recompute_connectivity();
                 if let Some(core) = status_core.upgrade() {
+                    core.refresh_relay(&client);
                     core.recompute_composer(&client);
                 }
             }
@@ -359,12 +360,23 @@ impl SessionCore {
         }
     }
 
-    pub(crate) fn refresh_relay(&self, client: &Arc<ClientInner>) {
+    pub(crate) fn refresh_relay(self: &Arc<Self>, client: &Arc<ClientInner>) {
         let Some(room) = self.room() else { return };
         let Some(chat) = client.workspace.chat(&self.chat_id) else {
             return;
         };
-        room.set_route(&self.relay_route(client, &chat));
+        let Some(wait) = room.set_route(&self.relay_route(client, &chat)) else {
+            return;
+        };
+        if wait < crate::client::TICK {
+            let (core, client) = (Arc::downgrade(self), Arc::downgrade(client));
+            crate::runtime::shared().spawn(async move {
+                tokio::time::sleep(wait).await;
+                if let (Some(core), Some(client)) = (core.upgrade(), client.upgrade()) {
+                    core.refresh_relay(&client);
+                }
+            });
+        }
     }
 
     pub(crate) fn flush(&self) {
