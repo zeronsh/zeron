@@ -1,0 +1,54 @@
+{
+  "commands": [
+    "ssh",
+    "ssh-add",
+    "tailscale"
+  ],
+  "description": "Manage SSH hosts with tags, and let agents run commands on them.",
+  "entry": "init.luau",
+  "id": "ssh-fleet",
+  "name": "SSH Fleet",
+  "permissions": [
+    "ui.add",
+    "pages.add",
+    "tools",
+    "commands",
+    "clipboard"
+  ],
+  "tools": [
+    {
+      "description": "List the SSH hosts saved in SSH Fleet: each host's name, address (user@host), port, tags and notes. Tags say what a host is for and what is allowed there (e.g. build, gpu, prod, read-only). A host tagged no-agent is listed but refuses agent commands. Read a host's tags and notes before running anything on it.",
+      "input": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "ssh_list_hosts"
+    },
+    {
+      "description": "Run a shell command on a saved SSH host, by the host's name from ssh_list_hosts. Runs non-interactively (ssh BatchMode) with the person's own SSH keys, so it never prompts for a password. Respect the host's tags: a host tagged no-agent is refused, and read-only means do not write or change anything there. Returns the exit status, stdout and stderr.",
+      "input": {
+        "properties": {
+          "command": {
+            "description": "The command to run on the remote host.",
+            "type": "string"
+          },
+          "host": {
+            "description": "The saved host's name (see ssh_list_hosts).",
+            "type": "string"
+          },
+          "timeout": {
+            "description": "Seconds to wait before giving up (default 60, at most 300).",
+            "type": "number"
+          }
+        },
+        "required": [
+          "host",
+          "command"
+        ],
+        "type": "object"
+      },
+      "name": "ssh_run"
+    }
+  ],
+  "version": "0.1.0"
+}
