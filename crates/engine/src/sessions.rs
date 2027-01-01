@@ -359,6 +359,8 @@ struct Inner {
     revivals_starting: Mutex<std::collections::HashSet<String>>,
     cancelled_sends: Mutex<HashMap<String, std::collections::HashSet<String>>>,
     user_stops: Mutex<HashMap<String, u64>>,
+    quiet_turns: zeron_harness::QuietTurns,
+    auto_continue_after_sleep: Arc<std::sync::atomic::AtomicBool>,
     ipc_port: std::sync::atomic::AtomicU16,
     ipc_ready: tokio::sync::Notify,
     ipc_expected: std::sync::atomic::AtomicBool,
@@ -551,6 +553,8 @@ impl SessionsEngine {
                 revivals_starting: Mutex::new(std::collections::HashSet::new()),
                 cancelled_sends: Mutex::new(HashMap::new()),
                 user_stops: Mutex::new(HashMap::new()),
+                quiet_turns: Default::default(),
+                auto_continue_after_sleep: Arc::default(),
                 ipc_port: std::sync::atomic::AtomicU16::new(0),
                 ipc_expected: std::sync::atomic::AtomicBool::new(
                     IPC_EXPECTED.load(std::sync::atomic::Ordering::Acquire),
@@ -668,6 +672,14 @@ impl SessionsEngine {
 
     async fn ipc_port_ready(&self, limit: std::time::Duration) {
         self.inner.ipc_port_ready(limit).await;
+    }
+
+    pub(crate) fn quiet_turns(&self) -> &zeron_harness::QuietTurns {
+        &self.inner.quiet_turns
+    }
+
+    pub(crate) fn set_auto_continue_after_sleep(&self, enabled: bool) {
+        self.inner.auto_continue_after_sleep.store(enabled, std::sync::atomic::Ordering::Release);
     }
 
     pub fn set_ipc_token_file(&self, path: std::path::PathBuf) {
@@ -1607,6 +1619,8 @@ impl SessionsEngine {
             // Local-only profiles don't start the sync path monitor at boot.
             zeron_sync::net_path::spawn_path_monitor();
             turn.with_resume_path(zeron_sync::wake::subscribe_resume_path())
+                .with_auto_continue_after_sleep(self.inner.auto_continue_after_sleep.clone())
+                .with_quiet_turns(self.inner.quiet_turns.clone(), chat_id.to_owned())
         } else {
             turn
         };
@@ -4685,11 +4699,11 @@ fn answered_in(entries: &[SessionMessageEntry], user_id: &str) -> bool {
 
 fn revival_prompt(original: &str) -> String {
     format!(
-        "Your previous turn was cut off before it finished (Zeron restarted). Continue \
-         where you left off. Anything you already completed, such as edits, commands or \
-         commits, is done: check before repeating it. The request is below for \
+        "Your previous turn was cut off before it finished (Zeron restarted). \
+         {instruction} The request is below for \
          reference; if it is not in your history yet, handle it now.\n\n\
-         <request>\n{original}\n</request>"
+         <request>\n{original}\n</request>",
+        instruction = zeron_harness::RESUME_INSTRUCTION,
     )
 }
 

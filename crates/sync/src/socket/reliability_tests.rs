@@ -317,6 +317,16 @@ async fn idle_traffic(original: bool) -> (u64, u64) {
             .await
         }
     });
+    // The current pump aligns its first ping to wall time, whereas the
+    // baseline waits a full interval. Start the cadence check at the first
+    // ping so either phase gives exactly 40 exchanges, including this one.
+    let first = tokio::time::timeout(Duration::from_secs(16), peer.next())
+        .await
+        .expect("first heartbeat within one interval plus alignment slack")
+        .expect("idle peer stayed connected")
+        .expect("valid first frame");
+    assert_eq!(first, WsMessage::Text("ping".into()));
+    peer.send(WsMessage::Text("pong".into())).await.unwrap();
     let server = tokio::spawn(async move {
         while let Some(Ok(frame)) = peer.next().await {
             if matches!(frame, WsMessage::Text(ref t) if t == "ping")
@@ -326,14 +336,16 @@ async fn idle_traffic(original: bool) -> (u64, u64) {
             }
         }
     });
-    tokio::time::sleep(Duration::from_secs(601)).await;
+    // Measure 39 more 15s intervals, independent of the production setting.
+    // Allow a second for the final pong.
+    tokio::time::sleep(Duration::from_secs(39 * 15 + 1)).await;
     assert!(!task.is_finished(), "healthy idle connection churned");
     let totals = (
         counts.written.load(Ordering::Relaxed),
         counts.read.load(Ordering::Relaxed),
     );
     println!(
-        "{} idle 601s: connections=1, sent={}, received={}",
+        "{} idle 40 beats: connections=1, sent={}, received={}",
         if original { "main" } else { "current" },
         totals.0,
         totals.1

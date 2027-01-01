@@ -790,6 +790,11 @@ ui.command {
 	end,
 }
 
+local quiet = ui.shared("chat.quiet_turns", {} :: { [string]: string })
+ui.command { id = "quiet_here", title = "Offer continuation", run = function() quiet:set({ s2 = "offer" }) end }
+ui.command { id = "quiet_other", title = "Offer to another chat", run = function() quiet:set({ s1 = "other" }) end }
+ui.command { id = "quiet_clear", title = "Withdraw continuation", run = function() quiet:set({}) end }
+
 local REPLY = "Here is a longer answer, written a few words at a time so the transcript grows in place while you read it. It keeps going for a while."
 local shown = 0
 ui.command {

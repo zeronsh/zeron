@@ -1,6 +1,9 @@
 local RollText = require("@self/roll_text")
 local status = require("@self/status")
 local locale = require("@self/locale")
+local control = require("@self/control")
+local Button = require("@self/button")
+local offers = ui.shared("chat.quiet_turns", {} :: { [string]: string })
 
 export type Props = { since: number | () -> number, seed: number?, sending: (() -> boolean)? }
 
@@ -49,6 +52,13 @@ return ui.component(function(props: Props): Node
 	local function sending(): boolean
 		return props.sending ~= nil and props.sending()
 	end
+	-- The engine supplies a single-use offer for one live turn. The
+	-- rotating word and elapsed time cannot tell us whether it is idle.
+	local session = ui.use_context("session", nil)
+	local function offer(): string?
+		local id = control.value(session)
+		return if type(id) == "string" and not sending() then offers:get()[id] else nil
+	end
 	local function seconds(): number
 		return math.max(0, math.floor(now:get() - since()))
 	end
@@ -89,5 +99,23 @@ return ui.component(function(props: Props): Node
 			text_size = "$font.size.md",
 			color = "$text.tertiary",
 		},
+		ui.presence(offer, function(token: string): Node
+			local id = control.value(session)
+			local busy = ui.use_state(false)
+			return Button {
+				locale.t("ds.working.continue_turn"),
+				size = "xs", tone = "secondary", busy = busy,
+				tooltip = locale.t("ds.working.continue_hint"),
+				on_click = function()
+					if busy:peek() or control.value(session) ~= id or offer() ~= token then return end
+					busy:set(true)
+					ui.call("chat.continue_quiet", { id = id, token = token }):after(function()
+						busy:set(false)
+					end, function()
+						busy:set(false)
+					end)
+				end,
+			}
+		end),
 	}
 end)

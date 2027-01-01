@@ -125,6 +125,8 @@
       "no_project": "No project"
     },
     "working": {
+      "continue_turn": "Continue",
+      "continue_hint": "No new output for two minutes. Send “Continue” to this turn.",
       "label": "Working",
       "sending": "Sending…",
       "word": "{word}…",
@@ -1233,6 +1235,11 @@
         "terms": "co-author coauthor attribution bot commit message",
         "cloud": "Always on for Cloud",
         "on": "Agents' commits add zeronsh[bot] as a co-author"
+      },
+      "auto_continue_after_sleep": {
+        "label": "Automatically continue interrupted chats after sleep",
+        "description": "After 30 seconds online, send Continue to a disconnected Codex turn. If it keeps disconnecting for another minute, stop that turn and continue in the same chat.",
+        "terms": "wake sleep lid resume continue interrupted reconnect network Codex"
       },
       "keep_running": {
         "label": "Keep Zeron running after you quit",
