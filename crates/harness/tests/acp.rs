@@ -407,19 +407,21 @@ fn grok_runtime_is_not_shared_across_always_approve_and_auto() {
 }
 
 #[tokio::test]
-async fn grok_supervised_and_edits_run_in_auto_never_always_approve() {
+async fn grok_refuses_supervised_and_edits_before_launch() {
     for access in [AccessMode::Supervised, AccessMode::AutoAcceptEdits] {
         let (controls, _steer, _token) = controls();
         let mut req = request("scenario:permission-meta");
         req.access = access;
         req.auto_approve = false;
-        let events = run_to_end(&harness(), req, controls).await;
-        assert!(
-            events.contains(&AgentEvent::TextDelta {
-                text: "mode=auto client=extension".into()
-            }),
-            "{access:?}: {events:?}"
-        );
+        let agent = harness();
+        assert!(matches!(
+            agent.prewarm("restricted", req.clone()).await,
+            Err(HarnessError::Protocol(message)) if message.contains(access.label())
+        ));
+        assert!(matches!(
+            agent.run(req, controls).await,
+            Err(HarnessError::Protocol(message)) if message.contains(access.label())
+        ));
     }
 }
 
@@ -3019,9 +3021,9 @@ async fn auto_without_a_safe_fallback_refuses_before_launch() {
         let (controls, _sender, _token) = controls();
         match agent.run(req.clone(), controls).await {
             Err(HarnessError::Protocol(message)) => {
-                assert!(message.contains("cannot run in Auto"), "{message}");
+                assert!(message.contains("cannot run with Auto permissions"), "{message}");
                 assert!(
-                    message.contains("explicitly select Full access"),
+                    message.contains("Choose another access mode or agent"),
                     "{message}"
                 );
             }

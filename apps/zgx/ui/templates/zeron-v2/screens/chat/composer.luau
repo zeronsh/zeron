@@ -1105,8 +1105,8 @@ local function Composer(): Node
 			menus_below = shown_new,
 			running = running,
 			access = access,
-			access_auto = function(): boolean
-				return store.offers_auto(model:get())
+			access_available = function(mode: string): boolean
+				return store.offers_access(model:get(), mode)
 			end,
 			plan = plan,
 			model = model,

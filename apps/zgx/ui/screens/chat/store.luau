@@ -70,14 +70,14 @@ M.messages = ui.shared("chat.messages", {} :: { Message })
 M.draft = ui.shared("chat.draft", { id = "", text = "" } :: Draft)
 M.catalog = ui.shared("chat.catalog", { state = "looking", harnesses = {}, models = {} } :: Catalog)
 
-function M.offers_auto(model: string?): boolean
-	if not model then
+function M.offers_access(model: string?, mode: string): boolean
+	if not model or mode == "full" then
 		return true
 	end
 	local harness = string.match(model, "^([^/]+)/")
 	for _, h in (M.catalog:get() :: any).harnesses do
 		if h.id == harness then
-			return h.auto == true
+			return h[mode] == true
 		end
 	end
 	return true
