@@ -10,7 +10,7 @@ Alchemy stack managing the Cloudflare Worker at `https://ci-cache.zeron.sh` back
 ```bash
 cd infra/ci-cache
 bun install
-CI_CACHE_WRITE_TOKEN=... bun run deploy
+CI_CACHE_WRITE_TOKEN=... ALCHEMY_PASSWORD=... bun run deploy
 ```
 
 On a fresh account where `zeron-ci-sccache` does not yet have a retention rule, add the 30-day expiration lifecycle rule once:

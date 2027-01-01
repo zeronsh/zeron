@@ -22,9 +22,14 @@ if (!writeToken && !process.argv.includes("--destroy")) {
 const stage = process.env.ALCHEMY_STAGE || "prod";
 const isProd = stage === "prod";
 
+const alchemyPassword = process.env.ALCHEMY_PASSWORD;
+if (!alchemyPassword && isProd && !process.argv.includes("--destroy")) {
+  throw new Error("ALCHEMY_PASSWORD env var is required to deploy zeron-ci-cache to prod");
+}
+
 const app = await alchemy("zeron-ci-cache", {
   stage,
-  password: process.env.ALCHEMY_PASSWORD || `zeron-ci-cache-${stage}`,
+  password: alchemyPassword || `zeron-ci-cache-${stage}`,
 });
 
 const bucket = await R2Bucket("sccache-bucket", {
@@ -38,7 +43,7 @@ const worker = await Worker("ci-cache-worker", {
   entrypoint: "./src/worker.ts",
   compatibilityDate: "2026-07-01",
   ...(isProd ? { domains: ["ci-cache.zeron.sh"] } : {}),
-  url: true,
+  url: !isProd,
   observability: {
     enabled: true,
   },
