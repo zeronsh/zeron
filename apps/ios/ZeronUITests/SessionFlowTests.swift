@@ -708,6 +708,24 @@ final class SessionFlowTests: XCTestCase {
         snapshot(app, "new-session-headline")
     }
 
+    func testPictureOpensInFullAndCanBeShared() {
+        let app = launch(["-route", "chat:chat-ios-scroll"])
+        let picture = app.images.matching(NSPredicate(format: "identifier CONTAINS 'uploads/'")).firstMatch
+        let transcript = app.scrollViews["transcript"]
+        XCTAssertTrue(transcript.waitForExistence(timeout: 10))
+        for _ in 0..<12 where !(picture.exists && picture.isHittable) { transcript.swipeDown(velocity: .fast) }
+        sleep(1)
+        snapshot(app, "picture-tile")
+        picture.tap()
+        let share = app.buttons["Share image"]
+        XCTAssertTrue(share.waitForExistence(timeout: 5))
+        XCTAssertTrue(share.wait(for: \.isEnabled, toEqual: true, timeout: 5), "sharing waits for the full picture")
+        sleep(1)
+        snapshot(app, "picture-full")
+        app.buttons["Close image preview"].tap()
+        XCTAssertTrue(picture.waitForExistence(timeout: 5))
+    }
+
     func testImageUploadShowsRingOnThumbnail() {
         let size = CGSize(width: 240, height: 180)
         UIPasteboard.general.image = UIGraphicsImageRenderer(size: size).image { ctx in

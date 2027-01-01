@@ -172,6 +172,29 @@ impl LayoutFrame {
             .collect()
     }
 
+    pub fn images_near(&self, y0: f32, y1: f32, limit: u32) -> Vec<String> {
+        let mut near: Vec<(f32, &String)> = self
+            .rows
+            .iter()
+            .flat_map(|r| {
+                let away = (y0 - r.y - r.height).max(r.y - y1).max(0.0);
+                rows::content_images(&r.core.content).iter().map(move |image| (away, image))
+            })
+            .filter(|(_, image)| !image.starts_with(zeron_client::attachments::PENDING_REF_PREFIX))
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<String> = Vec::new();
+        for (_, image) in near {
+            if out.len() == limit as usize {
+                break;
+            }
+            if !out.contains(image) {
+                out.push(image.clone());
+            }
+        }
+        out
+    }
+
     pub fn placement(&self, index: u32) -> Option<RowPlacement> {
         self.rows.get(index as usize).map(|r| self.placement_of(index as usize, r))
     }

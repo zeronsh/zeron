@@ -1096,6 +1096,8 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func readAttachment(deviceId: String, path: String) async throws  -> Data
     
+    func readAttachmentPreview(deviceId: String, path: String, side: UInt32) async throws  -> Data
+    
     func registerPushTarget(token: String, environment: String, prefs: PushPrefs) async throws 
     
     func renameProject(spaceId: String, name: String?) throws 
@@ -1700,6 +1702,22 @@ open func readAttachment(deviceId: String, path: String)async throws  -> Data  {
             rustFutureFunc: {
                 uniffi_zeron_mobile_fn_method_coreclient_read_attachment(
                         self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+open func readAttachmentPreview(deviceId: String, path: String, side: UInt32)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_read_attachment_preview(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(path),FfiConverterUInt32.lower(side)
                 )
             },
             pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
@@ -2594,6 +2612,8 @@ public protocol LayoutFrameProtocol: AnyObject, Sendable {
     
     func display(index: UInt32)  -> RowDisplay?
     
+    func imagesNear(y0: Float, y1: Float, limit: UInt32)  -> [String]
+    
     func indexAt(y: Float)  -> UInt32?
     
     func indexOf(key: UInt64)  -> UInt32?
@@ -2689,6 +2709,18 @@ open func display(index: UInt32) -> RowDisplay?  {
     uniffi_zeron_mobile_fn_method_layoutframe_display(
             self.uniffiCloneHandle(),
         FfiConverterUInt32.lower(index),uniffiCallStatus
+    )
+})
+}
+    
+open func imagesNear(y0: Float, y1: Float, limit: UInt32) -> [String]  {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_layoutframe_images_near(
+            self.uniffiCloneHandle(),
+        FfiConverterFloat.lower(y0),
+        FfiConverterFloat.lower(y1),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
     )
 })
 }
@@ -19890,6 +19922,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_read_attachment() != 26476) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_read_attachment_preview() != 39022) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zeron_mobile_checksum_method_coreclient_register_push_target() != 9960) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -20167,6 +20202,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_display() != 61509) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_layoutframe_images_near() != 12987) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_index_at() != 26606) {

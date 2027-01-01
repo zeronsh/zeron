@@ -71,7 +71,8 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         list.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         list.accessibilityIdentifier = "transcript"
         list.imageLoader = { [weak self] ref, iv in self?.source.loadImage(ref, into: iv) }
-        list.imageFetcher = { [weak self] ref in await self?.source.image(ref) }
+        list.imagePrefetcher = { [weak self] refs in self?.source.prefetchImages(refs) }
+        list.imageFetcher = { [weak self] ref in await self?.source.picture(ref) }
         list.onAction = { [weak self] action in
             guard let self, action == "sign-in", let target = self.source.signInTarget() else { return }
             let accounts = AgentAccountsViewController(app: self.app, target: target, signIn: true)

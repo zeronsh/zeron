@@ -86,8 +86,9 @@ protocol SessionSource: AnyObject {
     func chipMenu(_ id: String) -> UIMenu?
     func modelPicker() -> UIViewController?
     func signInTarget() -> AgentAccountsViewController.Target?
-    func loadImage(_ reference: String, into view: UIImageView)
-    func image(_ reference: String) async -> UIImage?
+    func loadImage(_ reference: String, into view: GifView)
+    func prefetchImages(_ references: [String])
+    func picture(_ reference: String) async -> Picture?
     func searchFiles(_ query: String) async -> [FileMatch]
 }
 
@@ -235,12 +236,13 @@ final class FixtureSessionSource: SessionSource {
             return nil
         }
     }
-    func loadImage(_ reference: String, into view: UIImageView) {}
-    func image(_ reference: String) async -> UIImage? { nil }
+    func loadImage(_ reference: String, into view: GifView) {}
+    func picture(_ reference: String) async -> Picture? { nil }
     func searchFiles(_ query: String) async -> [FileMatch] { [] }
 }
 
 extension SessionSource {
+    func prefetchImages(_ references: [String]) {}
     var isUnused: Bool { false }
     func modelPicker() -> UIViewController? { nil }
     func signInTarget() -> AgentAccountsViewController.Target? { nil }

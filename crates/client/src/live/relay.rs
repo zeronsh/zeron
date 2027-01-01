@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use futures::{StreamExt, TryStreamExt};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use zeron_proto::CheckoutChangeRequestStatus;
 use zeron_rpc::{LinkCache, LinkCacheConfig, PeerLiveness, RpcError, methods};
 
 use super::{Bearer, b64};
+use crate::attachments::gif_first_frame;
 use crate::client::ClientInner;
 use crate::error::{ClientError, Result};
 use crate::rpc::ProgressFn;
@@ -16,6 +18,11 @@ use crate::{lock, now_ms};
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const UPLOAD_SLICE_BYTES: usize = 510_000;
 const UPLOAD_PARALLEL: usize = 3;
+const READ_PARALLEL: usize = 8;
+const READ_FILES: usize = 2;
+const GIF_STILL_CHUNKS: u64 = 8;
+const PAST_END: u64 = u32::MAX as u64;
+const MAX_READ_BYTES: u64 = 32 * 1024 * 1024;
 const DARK_AFTER_MS: i64 = 5 * 60_000;
 const LIVENESS_WARMUP_MS: i64 = 60_000;
 const WATCH_RETRY_MIN: Duration = Duration::from_millis(500);
@@ -45,6 +52,14 @@ pub(crate) struct Relay {
     watches: Mutex<HashMap<WatchKey, CancellationToken>>,
     alive: tokio::sync::watch::Sender<u64>,
     unsupported: Mutex<HashSet<String>>,
+    no_previews: Mutex<HashSet<String>>,
+    reads: tokio::sync::Semaphore,
+    files: tokio::sync::Semaphore,
+}
+
+struct AttachmentChunk {
+    data: Vec<u8>,
+    next_offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -104,6 +119,9 @@ impl Relay {
             watches: Mutex::new(HashMap::new()),
             alive: tokio::sync::watch::Sender::new(0),
             unsupported: Mutex::new(HashSet::new()),
+            no_previews: Mutex::new(HashSet::new()),
+            reads: tokio::sync::Semaphore::new(READ_PARALLEL),
+            files: tokio::sync::Semaphore::new(READ_FILES),
         }
     }
 
@@ -265,44 +283,114 @@ impl Relay {
             .ok_or_else(|| ClientError::HostError("UploadCommit returned no path".into()))
     }
 
+    async fn read_attachment_chunk(
+        &self,
+        device_id: &str,
+        path: &str,
+        offset: u64,
+    ) -> Result<AttachmentChunk> {
+        let _permit = self
+            .reads
+            .acquire()
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        let reply = self
+            .call(
+                device_id,
+                methods::READ_ATTACHMENT_CHUNK,
+                json!({ "path": path, "offset": offset }),
+            )
+            .await?;
+        let data = reply.get("data").and_then(Value::as_str);
+        let next_offset = reply.get("nextOffset").and_then(Value::as_u64);
+        match (data.and_then(b64::decode), next_offset) {
+            (Some(data), Some(next_offset)) => Ok(AttachmentChunk { data, next_offset }),
+            _ => Err(ClientError::HostError("bad attachment chunk".into())),
+        }
+    }
+
     pub(crate) async fn read_attachment(&self, device_id: &str, path: &str) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut offset: u64 = 0;
-        for _ in 0..1000 {
-            let reply = self
-                .call(
-                    device_id,
-                    methods::READ_ATTACHMENT_CHUNK,
-                    json!({ "path": path, "offset": offset }),
-                )
-                .await?;
-            let data = reply
+        let _permit = self
+            .files
+            .acquire()
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        let (first, end) = futures::try_join!(
+            self.read_attachment_chunk(device_id, path, 0),
+            self.read_attachment_chunk(device_id, path, PAST_END),
+        )?;
+        let (step, size) = (first.next_offset, end.next_offset);
+        if size > MAX_READ_BYTES {
+            return Err(ClientError::HostError("attachment too large".into()));
+        }
+        let mut out = first.data;
+        if step > 0 {
+            let mut rest = futures::stream::iter((step..size).step_by(step as usize))
+                .map(|offset| self.read_attachment_chunk(device_id, path, offset))
+                .buffered(READ_PARALLEL);
+            while let Some(chunk) = rest.try_next().await? {
+                out.extend(chunk.data);
+            }
+        }
+        if out.len() as u64 != size {
+            return Err(ClientError::HostError(
+                "attachment changed while it was read".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn read_gif_still(
+        &self,
+        device_id: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let first = self.read_attachment_chunk(device_id, path, 0).await?;
+        let (step, mut head) = (first.next_offset, first.data);
+        let mut more = futures::stream::iter(1..GIF_STILL_CHUNKS)
+            .map(|chunk| self.read_attachment_chunk(device_id, path, chunk * step))
+            .buffered(READ_PARALLEL);
+        loop {
+            if let Some(still) = gif_first_frame(&head) {
+                return Ok(Some(still));
+            }
+            match more.try_next().await? {
+                Some(chunk) if !chunk.data.is_empty() => head.extend(chunk.data),
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    pub(crate) async fn read_preview(
+        &self,
+        device_id: &str,
+        path: &str,
+        side: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        if lock(&self.no_previews).contains(device_id) {
+            return Ok(None);
+        }
+        let params = json!({ "path": path, "side": side });
+        match self
+            .call(device_id, methods::READ_ATTACHMENT_PREVIEW, params)
+            .await
+        {
+            Ok(reply) => Ok(reply
                 .get("data")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            out.extend(
-                b64::decode(data)
-                    .ok_or_else(|| ClientError::HostError("bad attachment chunk".into()))?,
-            );
-            if reply.get("done").and_then(Value::as_bool).unwrap_or(true) {
-                return Ok(out);
+                .and_then(b64::decode)),
+            Err(ClientError::Unsupported(_)) => {
+                lock(&self.no_previews).insert(device_id.to_owned());
+                Ok(None)
             }
-            let next = reply
-                .get("nextOffset")
-                .and_then(Value::as_u64)
-                .unwrap_or(offset);
-            if next <= offset {
-                return Err(ClientError::HostError(
-                    "attachment read made no progress".into(),
-                ));
-            }
-            offset = next;
+            Err(ClientError::HostError(_)) => Ok(None),
+            Err(err) => Err(err),
         }
-        Err(ClientError::HostError("attachment too large".into()))
     }
 
     pub(crate) fn clear_unsupported(&self) {
         lock(&self.unsupported).clear();
+        lock(&self.no_previews).clear();
     }
 
     pub(crate) fn reconcile_watches(&self, inner: &Arc<ClientInner>, targets: HashSet<WatchKey>) {

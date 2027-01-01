@@ -1,5 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
 
 use crate::lock;
 
@@ -195,6 +198,41 @@ pub fn queue_visible_text(text: &str, attachments: &[String]) -> String {
     }
 }
 
+pub(crate) fn is_gif(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gif"))
+}
+
+pub(crate) fn gif_first_frame(bytes: &[u8]) -> Option<Vec<u8>> {
+    const TRAILER: u8 = 0x3b;
+    let color_table = |flags: u8| match flags & 0x80 {
+        0 => 0,
+        _ => 3 << ((flags & 7) + 1),
+    };
+    let after_blocks = |mut at: usize| loop {
+        match *bytes.get(at)? {
+            0 => return Some(at + 1),
+            len => at += 1 + len as usize,
+        }
+    };
+    if !bytes.starts_with(b"GIF8") {
+        return None;
+    }
+    let mut at = 13 + color_table(*bytes.get(10)?);
+    loop {
+        match *bytes.get(at)? {
+            0x21 => at = after_blocks(at + 2)?,
+            0x2c => {
+                let end = after_blocks(at + 11 + color_table(*bytes.get(at + 9)?))?;
+                let mut frame = bytes.get(..end)?.to_vec();
+                frame.push(TRAILER);
+                return Some(frame);
+            }
+            _ => return None,
+        }
+    }
+}
+
 pub(crate) struct AttachmentCache {
     budget: usize,
     inner: Mutex<CacheInner>,
@@ -252,6 +290,82 @@ impl AttachmentCache {
     }
 }
 
+fn is_immutable(path: &str) -> bool {
+    let mut parts = path.rsplit(['/', '\\']);
+    let id = parts.next().and_then(|name| name.split_once('-'));
+    parts.next() == Some("uploads")
+        && id.is_some_and(|(id, _)| {
+            let id = id.strip_prefix("img_").unwrap_or(id);
+            id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
+#[derive(Clone)]
+pub(crate) struct DiskAttachments {
+    dir: PathBuf,
+    budget: u64,
+}
+
+impl DiskAttachments {
+    pub(crate) fn new(data_dir: &Path, budget: u64) -> Self {
+        Self {
+            dir: data_dir.join("attachments"),
+            budget,
+        }
+    }
+
+    fn file(&self, device_id: &str, path: &str) -> Option<PathBuf> {
+        is_immutable(path).then(|| {
+            let key = Sha256::digest(format!("{device_id}\n{path}"));
+            self.dir.join(format!("{key:x}"))
+        })
+    }
+
+    pub(crate) fn get(&self, device_id: &str, path: &str) -> Option<Vec<u8>> {
+        let file = self.file(device_id, path)?;
+        let bytes = std::fs::read(&file).ok()?;
+        if let Ok(file) = std::fs::File::options().write(true).open(&file) {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
+        Some(bytes)
+    }
+
+    pub(crate) fn put(&self, device_id: &str, path: &str, data: &[u8]) {
+        let Some(file) = self.file(device_id, path) else {
+            return;
+        };
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&self.dir)?;
+            let tmp = self.dir.join(format!("{}.tmp", crate::new_id()));
+            std::fs::write(&tmp, data)?;
+            std::fs::rename(tmp, file)?;
+            self.trim()
+        };
+        if let Err(err) = write() {
+            tracing::debug!(error = %err, "attachment cache write failed");
+        }
+    }
+
+    fn trim(&self) -> std::io::Result<()> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)?.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                files.push((meta.modified()?, meta.len(), entry.path()));
+            }
+        }
+        let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+        files.sort();
+        for (_, len, path) in files {
+            if total <= self.budget {
+                break;
+            }
+            std::fs::remove_file(path)?;
+            total -= len;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +407,86 @@ mod tests {
         cache.put("d", "b", Arc::new(vec![0; 6]));
         assert!(cache.get("d", "a").is_none());
         assert!(cache.get("d", "b").is_some());
+    }
+
+    const DAY: std::time::Duration = std::time::Duration::from_secs(86_400);
+
+    #[test]
+    fn disk_keeps_uploads_and_generated_images_but_never_workspace_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskAttachments::new(dir.path(), 1000);
+        let hash = "0123456789abcdef".repeat(4);
+        let kept = [
+            "/Users/dev/.zeron/uploads/ab12cd34-shot.png".to_owned(),
+            "C:\\Users\\dev\\.zeron\\uploads\\ab12cd34-shot.png".to_owned(),
+            format!("/Users/dev/.zeron/uploads/{hash}-generated.png"),
+            "/Users/dev/.zeron/uploads/img_7f10198d-1540-4e3e-9ba5-8ba359c133d8-image.png".to_owned(),
+            "/Users/dev/.zeron/uploads/ab12cd34-shot.png#780".to_owned(),
+        ];
+        for path in &kept {
+            disk.put("mac", path, path.as_bytes());
+        }
+        let reopened = DiskAttachments::new(dir.path(), 1000);
+        for path in &kept {
+            assert_eq!(reopened.get("mac", path).as_deref(), Some(path.as_bytes()));
+            assert_eq!(reopened.get("other-mac", path), None);
+        }
+        for path in [
+            "/repo/shot.png",
+            "/repo/ab12cd34-shot.png",
+            "/repo/uploads/shot.png",
+            "/repo/uploads/my-shot.png",
+            "/repo/uploads/img_shot-1.png",
+        ] {
+            disk.put("mac", path, b"v1");
+            assert_eq!(disk.get("mac", path), None, "{path} can be overwritten");
+        }
+    }
+
+    #[test]
+    fn a_gifs_first_frame_is_cut_from_its_first_bytes() {
+        let screen = [b"GIF89a".as_slice(), &[2, 0, 2, 0, 0x80, 0, 0], &[9; 6]].concat();
+        let timing = [0x21, 0xf9, 4, 0, 5, 0, 0, 0];
+        let picture = |local: &[u8], flags: u8| {
+            let mut out = vec![0x2c, 0, 0, 0, 0, 2, 0, 2, 0, flags];
+            out.extend(local);
+            out.extend([2, 3, 0x2c, 0x21, 0x3b, 1, 7, 0]);
+            out
+        };
+        for (local, flags) in [(vec![], 0), (vec![8; 12], 0x81)] {
+            let first = [screen.clone(), timing.to_vec(), picture(&local, flags)].concat();
+            let whole = [first.clone(), timing.to_vec(), picture(&[], 0), vec![0x3b]].concat();
+            let still = [first.clone(), vec![0x3b]].concat();
+            assert_eq!(gif_first_frame(&whole).as_ref(), Some(&still));
+            assert_eq!(gif_first_frame(&whole[..first.len()]), Some(still));
+            for cut in 0..first.len() {
+                assert_eq!(gif_first_frame(&whole[..cut]), None, "{cut} bytes");
+            }
+        }
+        assert_eq!(gif_first_frame(b"\x89PNG and more bytes than a header"), None);
+        assert!(is_gif("/u/uploads/img_1-a.GIF") && !is_gif("/u/gif/a.png"));
+    }
+
+    #[test]
+    fn disk_drops_the_least_recently_used_past_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskAttachments::new(dir.path(), 10);
+        let [a, b, c] =
+            ["aaaaaaaa", "bbbbbbbb", "cccccccc"].map(|id| format!("/u/uploads/{id}-x.png"));
+        disk.put("mac", &a, &[1; 4]);
+        disk.put("mac", &b, &[2; 4]);
+        for (path, age) in [(&a, 2), (&b, 1)] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(disk.file("mac", path).unwrap())
+                .unwrap();
+            file.set_modified(std::time::SystemTime::now() - DAY * age)
+                .unwrap();
+        }
+        assert!(disk.get("mac", &a).is_some(), "reading it makes it recent");
+        disk.put("mac", &c, &[3; 4]);
+        assert!(disk.get("mac", &a).is_some());
+        assert!(disk.get("mac", &b).is_none());
+        assert!(disk.get("mac", &c).is_some());
     }
 }

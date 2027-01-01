@@ -658,6 +658,11 @@ RustBuffer uniffi_zeron_mobile_fn_method_coreclient_pull_requests(uint64_t ptr, 
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_read_attachment(uint64_t ptr, RustBuffer device_id, RustBuffer path
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_READ_ATTACHMENT_PREVIEW
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_READ_ATTACHMENT_PREVIEW
+uint64_t uniffi_zeron_mobile_fn_method_coreclient_read_attachment_preview(uint64_t ptr, RustBuffer device_id, RustBuffer path, uint32_t side
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_REGISTER_PUSH_TARGET
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_REGISTER_PUSH_TARGET
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_register_push_target(uint64_t ptr, RustBuffer token, RustBuffer environment, RustBuffer prefs
@@ -1196,6 +1201,11 @@ uint64_t uniffi_zeron_mobile_fn_method_layoutframe_build_micros(uint64_t ptr, Ru
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_LAYOUTFRAME_DISPLAY
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_LAYOUTFRAME_DISPLAY
 RustBuffer uniffi_zeron_mobile_fn_method_layoutframe_display(uint64_t ptr, uint32_t index, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_LAYOUTFRAME_IMAGES_NEAR
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_LAYOUTFRAME_IMAGES_NEAR
+RustBuffer uniffi_zeron_mobile_fn_method_layoutframe_images_near(uint64_t ptr, float y0, float y1, uint32_t limit, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_LAYOUTFRAME_INDEX_AT
@@ -2472,6 +2482,12 @@ uint16_t uniffi_zeron_mobile_checksum_method_coreclient_read_attachment(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_ATTACHMENT_PREVIEW
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_ATTACHMENT_PREVIEW
+uint16_t uniffi_zeron_mobile_checksum_method_coreclient_read_attachment_preview(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_REGISTER_PUSH_TARGET
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_REGISTER_PUSH_TARGET
 uint16_t uniffi_zeron_mobile_checksum_method_coreclient_register_push_target(void
@@ -3027,6 +3043,12 @@ uint16_t uniffi_zeron_mobile_checksum_method_layoutframe_build_micros(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_LAYOUTFRAME_DISPLAY
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_LAYOUTFRAME_DISPLAY
 uint16_t uniffi_zeron_mobile_checksum_method_layoutframe_display(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_LAYOUTFRAME_IMAGES_NEAR
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_LAYOUTFRAME_IMAGES_NEAR
+uint16_t uniffi_zeron_mobile_checksum_method_layoutframe_images_near(void
     
 );
 #endif
