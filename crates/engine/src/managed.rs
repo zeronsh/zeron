@@ -193,8 +193,17 @@ const WINDOWS_EXE_MARKER_HEADER: &str = "zeron-managed-exe-v2\n";
 #[cfg(any(windows, test))]
 const WINDOWS_EXE_MARKER_V1_HEADER: &str = "zeron-managed-exe-v1\n";
 
+/// A macOS update trial runs from a bundle that moves away on commit, so the
+/// CLI shim names the installed one.
+fn shim_executable(exe: PathBuf, install: &zeron_update::InstallKind) -> PathBuf {
+    match install {
+        zeron_update::InstallKind::MacApp { .. } => installed_executable(&exe, install),
+        _ => exe,
+    }
+}
+
 pub(crate) fn ensure_cli_shim(data_dir: &Path) -> Option<PathBuf> {
-    let exe = mcp_executable()?;
+    let exe = shim_executable(mcp_executable()?, &zeron_update::detect_install());
     install_cli_shim_for(data_dir, &exe)
 }
 
@@ -1532,6 +1541,24 @@ mod tests {
         assert_eq!(
             installed_executable(exe, &zeron_update::InstallKind::Unmanaged),
             exe.to_path_buf()
+        );
+    }
+
+    #[test]
+    fn a_shim_written_during_a_mac_trial_names_the_installed_bundle() {
+        let trial = PathBuf::from("/Applications/.Zeron.app.new-1/Contents/MacOS/Zeron Engine");
+        assert_eq!(
+            shim_executable(
+                trial.clone(),
+                &zeron_update::InstallKind::MacApp {
+                    bundle: PathBuf::from("/Applications/Zeron.app"),
+                }
+            ),
+            PathBuf::from("/Applications/Zeron.app/Contents/MacOS/Zeron Engine")
+        );
+        assert_eq!(
+            shim_executable(trial.clone(), &zeron_update::InstallKind::Unmanaged),
+            trial
         );
     }
 
