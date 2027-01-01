@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use zeron_doc::SessionCommandPayload;
-use zeron_proto::{AgentAccount, AgentAccountsSnapshot, Chat, ChatConfig, HarnessId, Model, Session, SessionStatus, UserInputAnswer};
+use zeron_proto::{AccessMode, AgentAccount, AgentAccountsSnapshot, Chat, ChatConfig, HarnessId, Model, Session, SessionStatus, UserInputAnswer};
 
 use crate::agent_accounts::AgentAccounts;
 use crate::plugins::agents::{AgentHost, Delivery, NewChat, Pin};
@@ -153,5 +153,10 @@ impl AgentHost for EngineAgentHost {
 
     fn default_harness(&self) -> Option<HarnessId> {
         Some(self.default_harness)
+    }
+
+    fn access_modes(&self, harness: HarnessId) -> Vec<AccessMode> {
+        let found = self.registry.descriptors().into_iter().find(|d| d.id == harness);
+        found.map(|d| d.access_modes).unwrap_or_default()
     }
 }

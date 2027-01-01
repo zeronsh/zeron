@@ -919,7 +919,7 @@ return function(id: string): any
 		return agents("send_message", { chat = s.chat, text = s.text, attachments = s.attachments, mode = s.mode })
 	end
 
-	function M.new_chat(s: { prompt: string, device: string?, project: string?, harness: string?, model: string?, effort: string?, cwd: string? }): any
+	function M.new_chat(s: { prompt: string, device: string?, project: string?, harness: string?, model: string?, effort: string?, cwd: string?, access: string? }): any
 		return agents("new_chat", {
 			prompt = s.prompt,
 			device = s.device,
@@ -928,6 +928,7 @@ return function(id: string): any
 			model = s.model,
 			effort = s.effort,
 			cwd = s.cwd,
+			access = s.access,
 		})
 	end
 

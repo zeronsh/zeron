@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use futures::future::BoxFuture;
 use serde_json::{Map, Value as Json, json};
 use zeron_proto::{
-    AgentAccount, AgentAccountsSnapshot, Chat, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel,
+    AccessMode, AgentAccount, AgentAccountsSnapshot, Chat, ChatConfig, DoneStatus, HarnessId, Model, ReasoningLevel,
     Session, SessionStatus, UserInputAnswer, run_errors::ProviderProblem,
 };
 
@@ -132,6 +132,10 @@ pub trait AgentHost: Send + Sync + 'static {
     }
     fn set_pin(&self, _harness: HarnessId, _chat: &str, _account: Option<&str>) -> Result<(), String> {
         Err("Pinning isn't available on this device".into())
+    }
+    /// The access modes a harness offers; none when this device can't say.
+    fn access_modes(&self, _harness: HarnessId) -> Vec<AccessMode> {
+        Vec::new()
     }
 }
 
@@ -391,6 +395,23 @@ fn account_row(a: &AgentAccount, mechanism: Option<&'static str>) -> Json {
         }
     }
     row
+}
+
+/// The `access` a new chat asks for; full access, as before, when it says
+/// nothing. A lesser mode the harness doesn't offer is refused: the run would
+/// otherwise fall back to one that may allow more (`AccessMode::honored_by`).
+fn access_arg(host: &dyn AgentHost, harness: HarnessId, args: &Json) -> Result<AccessMode, Refused> {
+    let Some(asked) = args.get("access").filter(|a| !a.is_null()) else {
+        return Ok(AccessMode::default());
+    };
+    let access: AccessMode = serde_json::from_value(asked.clone()).map_err(|_| {
+        let modes = r#""supervised", "auto-accept-edits", "auto" or "full-access""#;
+        Refused::new(reason::BAD_CALL, format!("{asked} isn't an access mode: {modes}"))
+    })?;
+    if !access.is_full_access() && !host.access_modes(harness).contains(&access) {
+        return Err(Refused::new(reason::NOT_FOUND, format!("{} has no access mode {asked}", harness.as_str())));
+    }
+    Ok(access)
 }
 
 fn provider_arg(args: &Json, key: &str) -> Result<Option<HarnessId>, Refused> {
@@ -1002,6 +1023,7 @@ impl Agents {
                 .default_harness()
                 .ok_or_else(|| Refused::new(reason::BAD_CALL, "Say which harness the chat runs"))?,
         };
+        let access = access_arg(host.as_ref(), harness, args)?;
         let asked_model = args.get("model").and_then(Json::as_str).filter(|m| !m.is_empty());
         let asked_effort = args.get("effort").and_then(Json::as_str).filter(|e| !e.is_empty());
         let (model, reasoning) = if asked_model.is_some() || asked_effort.is_some() {
@@ -1031,7 +1053,7 @@ impl Agents {
                 unrecognized_sandbox: None,
                 model_options: Map::new(),
                 sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
-                access: Default::default(),
+                access,
                 plan: false,
             },
             cwd: text("cwd"),
