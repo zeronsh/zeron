@@ -90,6 +90,20 @@ impl Parked {
             None => false,
         }
     }
+
+    // The engine can call a device offline that the list calls online (just
+    // after this device slept), or the list can have said so already: no
+    // offline-to-online change comes then, so the list is looked at again.
+    fn ask_again(&mut self, online: Option<bool>) -> bool {
+        if self.why == Away::Offline && online != Some(true) {
+            self.seen_offline = true;
+        }
+        self.may_ask()
+    }
+
+    fn may_ask(&self) -> bool {
+        self.why == Away::Offline && !self.seen_offline
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -115,7 +129,7 @@ impl<W> Entry<W> {
     }
 
     fn ready(&self) -> bool {
-        self.wanted && self.watch.is_none() && self.parked.is_none()
+        self.wanted && self.watch.is_none() && self.parked.as_ref().is_none_or(Parked::may_ask)
     }
 }
 
@@ -170,6 +184,7 @@ impl<W> Watches<W> {
     pub fn started(&mut self, session: &str, key: &str, watch: W) {
         if let Some(w) = self.entries.get_mut(session).filter(|w| w.key == key) {
             w.again_at = None;
+            w.parked = None;
             w.watch = Some(watch);
         }
     }
@@ -185,16 +200,24 @@ impl<W> Watches<W> {
         w.watch = None;
         if let Some(away) = away(why) {
             w.parked = Some(Parked::new(away, &w.params));
-            w.again_at = None;
-            return Ended::Parked;
+            if away == Away::NotHere {
+                w.again_at = None;
+                return Ended::Parked;
+            }
         }
         let wait = w.retry.ended();
         w.again_at = Some(now + wait);
         Ended::Wait(wait)
     }
 
-    pub fn due(&self, session: &str, key: &str) -> Option<Json> {
-        self.entries.get(session).filter(|w| w.key == key && w.ready()).map(|w| w.params.clone())
+    pub fn due(&mut self, session: &str, key: &str, online: impl Fn(&str) -> Option<bool>) -> Option<Json> {
+        let w = self.entries.get_mut(session).filter(|w| w.key == key)?;
+        if let Some(parked) = w.parked.as_mut()
+            && !parked.ask_again(online(&parked.device))
+        {
+            return None;
+        }
+        w.ready().then(|| w.params.clone())
     }
 
     pub fn any_parked(&self) -> bool {
@@ -413,6 +436,8 @@ mod tests {
         assert!((0..50).all(|_| !here.wake(Some(true))));
     }
 
+    const OFFLINE: &str = "transport: peer box: device is offline (no recent presence)";
+
     fn shown(ids: &[(&str, &str, &str)]) -> Vec<(String, Json)> {
         ids.iter()
             .map(|(id, cwd, device)| (id.to_string(), watch_params(&json!({ "cwd": cwd, "branch": "fix", "device": device })).unwrap()))
@@ -435,7 +460,7 @@ mod tests {
             assert!(w.want(if i % 2 == 0 { &list } else { &[] }, at, 512).is_empty());
             let same = list[0].1.clone();
             assert!(w.wake(|_| Some(same.clone()), |_| Some(true)).is_empty());
-            assert_eq!(w.due(&session, &key), None);
+            assert_eq!(w.due(&session, &key, |_| Some(true)), None);
         }
         assert!(w.want(&list, t0, 512).is_empty());
         let moved = watch_params(&json!({ "cwd": "/elsewhere", "branch": "next", "device": "mac" })).unwrap();
@@ -452,13 +477,61 @@ mod tests {
         let list = shown(&[("a", "/w", "box")]);
         let (session, key, params) = w.want(&list, t0, 512).remove(0);
         w.started(&session, &key, 1);
-        assert_eq!(w.ended(&session, &key, "transport: peer box: device is offline (no recent presence)", t0), Ended::Parked);
+        assert_eq!(w.ended(&session, &key, OFFLINE, t0), Ended::Wait(Retry::FIRST));
         let p = |_: &str| Some(params.clone());
         assert!(w.wake(p, |_| Some(true)).is_empty(), "still called online by the list");
         assert!(w.wake(p, |_| Some(false)).is_empty());
         assert_eq!(w.wake(p, |_| Some(true)).len(), 1, "back");
         w.started(&session, &key, 2);
         assert!(w.get(&session).unwrap().watch.is_some());
+    }
+
+    #[test]
+    fn a_chat_on_a_device_the_list_still_calls_online_is_asked_about_again() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut w: Watches<u32> = Watches::default();
+        let list = shown(&[("a", "/w", "box")]);
+        let (session, key, _) = w.want(&list, t0, 512).remove(0);
+        for (n, wait) in [2, 4, 8].into_iter().enumerate() {
+            w.started(&session, &key, n as u32);
+            assert_eq!(w.ended(&session, &key, OFFLINE, t0), Ended::Wait(Duration::from_secs(wait)));
+            assert!(w.due(&session, &key, |_| Some(true)).is_some(), "no change will come from the list");
+        }
+        w.started(&session, &key, 9);
+        assert!(!w.any_parked());
+        assert!(w.heard(&session));
+    }
+
+    #[test]
+    fn a_chat_on_a_device_already_listed_offline_waits_for_it_and_hears_it_come_back() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        for listed in [Some(false), None] {
+            let mut w: Watches<u32> = Watches::default();
+            let list = shown(&[("a", "/w", "box")]);
+            let (session, key, params) = w.want(&list, t0, 512).remove(0);
+            w.started(&session, &key, 1);
+            w.ended(&session, &key, OFFLINE, t0);
+            assert_eq!(w.due(&session, &key, |_| listed), None, "really away: not asked");
+            assert_eq!(w.due(&session, &key, |_| listed), None);
+            assert!(w.want(&list, t0 + Duration::from_secs(600), 512).is_empty(), "nor as its row shows again");
+            assert_eq!(w.wake(|_| Some(params.clone()), |_| Some(true)).len(), 1, "back, the first the list says since");
+        }
+    }
+
+    #[test]
+    fn a_row_hidden_as_its_wait_ends_is_asked_about_when_shown() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut w: Watches<u32> = Watches::default();
+        let list = shown(&[("a", "/w", "box")]);
+        let (session, key, _) = w.want(&list, t0, 512).remove(0);
+        w.started(&session, &key, 1);
+        w.ended(&session, &key, OFFLINE, t0);
+        w.want(&[], t0 + Duration::from_secs(1), 512);
+        assert_eq!(w.due(&session, &key, |_| Some(true)), None, "not shown: not started");
+        assert_eq!(w.want(&list, t0 + Duration::from_secs(3), 512).len(), 1);
     }
 
     #[test]
@@ -473,9 +546,9 @@ mod tests {
             assert_eq!(w.ended(&session, &key, "closed", t0), Ended::Wait(Duration::from_secs(wait)));
         }
         assert!(w.want(&[], t0 + Duration::from_secs(1), 512).is_empty());
-        assert_eq!(w.due(&session, &key), None, "not shown: not started");
+        assert_eq!(w.due(&session, &key, |_| Some(true)), None, "not shown: not started");
         assert!(w.want(&list, t0 + Duration::from_secs(2), 512).is_empty());
-        assert!(w.due(&session, &key).is_some(), "shown again: its timer starts it");
+        assert!(w.due(&session, &key, |_| Some(true)).is_some(), "shown again: its timer starts it");
         w.want(&[], t0 + Duration::from_secs(3), 512);
         assert_eq!(w.want(&list, t0 + Duration::from_secs(20), 512).len(), 1);
         w.started(&session, &key, 9);
@@ -523,7 +596,7 @@ mod tests {
             let due: Vec<_> = timers.iter().filter(|(t, ..)| *t <= at).cloned().collect();
             timers.retain(|(t, ..)| *t > at);
             for (_, session, key) in due {
-                if let Some(params) = w.due(&session, &key) {
+                if let Some(params) = w.due(&session, &key, |d| Some(d == "mac")) {
                     start(&mut w, &mut timers, at, (session, key, params));
                 }
             }
