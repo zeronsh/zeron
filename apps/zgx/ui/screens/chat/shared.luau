@@ -1110,7 +1110,7 @@ local function group_windows(account: any, harness: string, model: string): { an
 	local mine = {}
 	for _, w in account.windows do
 		if string.sub(w.label, 1, #group) == group then
-			table.insert(mine, { label = string.sub(w.label, #group + 1), used = w.used })
+			table.insert(mine, { label = string.sub(w.label, #group + 1), used = w.used, resets = w.resets })
 		end
 	end
 	return mine
@@ -1133,12 +1133,30 @@ local function account_used(account: any, harness: string, model: string): numbe
 	return most
 end
 
+local function reset_words(at: number?, now: number?): string?
+	if type(at) ~= "number" then
+		return nil
+	end
+	local left = at - (now or os.time())
+	if left <= 0 then
+		return nil
+	end
+	local when = if left < 22 * 3600
+		then locale.clock(at)
+		elseif left < 7 * 86400 then `{locale.weekday(at)} {locale.clock(at)}`
+		else locale.month_day(at)
+	return locale.s("ds.provider_card.resets_at", { when = when })
+end
+
 local function account_detail(account: any, harness: string, model: string): string
 	if account.error and (not account.active or #account.windows == 0) then
 		return account.error
 	end
+	local now = os.time()
 	local function said(w: any): string
-		return `{w.label} {math.floor(w.used * 100 + 0.5)}%`
+		local pct = `{w.label} {math.floor(w.used * 100 + 0.5)}%`
+		local when = reset_words(w.resets, now)
+		return if when then `{pct} ({when})` else pct
 	end
 	local mine = group_windows(account, harness, model)
 	local parts: { string } = {}
@@ -1146,7 +1164,7 @@ local function account_detail(account: any, harness: string, model: string): str
 		local group: string? = nil
 		for _, w in account.windows do
 			local named, span = string.match(w.label, "^(.+) (%S+)$")
-			local part = said({ label = span or w.label, used = w.used })
+			local part = said({ label = span or w.label, used = w.used, resets = w.resets })
 			if named and named ~= group then
 				group = named
 				part = `{named}: {part}`
