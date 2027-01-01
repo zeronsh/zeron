@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use zeron_doc::RegistryDoc;
 use zeron_proto::{Chat, ChatConfig, SidebarPinChange, SidebarSectionChange};
 
-use crate::attachments::{self, AttachmentCache};
+use crate::attachments::{self, AttachmentCache, DiskAttachments};
 use crate::auth::TokenProvider;
 use crate::catalog::{self, HarnessInfo, ModelInfo};
 use crate::config::{AuthTokens, ClientConfig, Credentials};
@@ -25,6 +25,7 @@ use crate::workspace::{SearchHit, WorkspaceSnapshot, WorkspaceStore};
 use crate::{lock, now_ms, read, write};
 
 const ATTACHMENT_CACHE_BYTES: usize = 48 * 1024 * 1024;
+const ATTACHMENT_DISK_BYTES: u64 = 200 * 1024 * 1024;
 const TICK: Duration = Duration::from_secs(1);
 pub const WARM_SESSION_CAP: usize = 6;
 const SUSPENSION_CUTS_SOCKETS: std::time::Duration = std::time::Duration::from_secs(8);
@@ -1695,7 +1696,23 @@ impl Client {
         }
         let bytes = match self.inner.backend() {
             Backend::Demo(demo) => demo.read_attachment(path)?,
-            Backend::Live(live) => Arc::new(live.relay.read_attachment(device_id, path).await?),
+            Backend::Live(live) => {
+                let disk = DiskAttachments::new(&self.inner.config.data_dir, ATTACHMENT_DISK_BYTES);
+                let key = (device_id.to_owned(), path.to_owned());
+                let stored = {
+                    let (disk, key) = (disk.clone(), key.clone());
+                    blocking(move || disk.get(&key.0, &key.1)).await?
+                };
+                match stored {
+                    Some(bytes) => Arc::new(bytes),
+                    None => {
+                        let bytes = Arc::new(live.relay.read_attachment(device_id, path).await?);
+                        let data = bytes.clone();
+                        blocking(move || disk.put(&key.0, &key.1, &data)).await?;
+                        bytes
+                    }
+                }
+            }
         };
         self.inner
             .attachment_cache
@@ -1835,6 +1852,12 @@ impl Client {
         cores.sort_by_key(|c| std::cmp::Reverse(c.touched_ms()));
         cores.iter().map(|c| c.chat_id.clone()).collect()
     }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| ClientError::Closed)
 }
 
 pub(crate) fn ms(at: i64) -> chrono::DateTime<Utc> {
