@@ -406,6 +406,25 @@ fn typed_call_with_kind(update: &Value, remembered_kind: Option<&str>) -> ToolCa
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    if title.trim() == "Run update_steps"
+        || title.trim() == "update_steps"
+        || raw_str("_toolName").as_deref() == Some("update_steps")
+    {
+        if let Some(steps) = raw.and_then(|r| r.get("steps")).and_then(Value::as_array) {
+            let items = steps
+                .iter()
+                .filter_map(|s| {
+                    let text = str_field(s, "title");
+                    if text.is_empty() {
+                        return None;
+                    }
+                    let status = s.get("status").and_then(Value::as_str).unwrap_or("");
+                    Some(TodoItem::new(text, TodoStatus::parse(status)))
+                })
+                .collect();
+            return ToolCall::Todo { items };
+        }
+    }
     match kind {
         "execute" => ToolCall::Exec {
             command: raw_str("command")
@@ -917,6 +936,37 @@ mod tests {
                     items: vec![
                         TodoItem::new("read code", TodoStatus::Completed),
                         TodoItem::new("write fix", TodoStatus::InProgress),
+                    ]
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn update_steps_maps_to_todo_call() {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-1",
+            "kind": "other",
+            "title": "Run update_steps",
+            "rawInput": {
+                "steps": [
+                    { "title": "Read file", "status": "done" },
+                    { "title": "Edit code", "status": "in_progress" },
+                    { "title": "Run tests", "status": "pending" },
+                ],
+            },
+        });
+        let events = map_update(&update);
+        assert_eq!(
+            events[0],
+            AgentEvent::ToolCall {
+                id: "tc-1".into(),
+                call: ToolCall::Todo {
+                    items: vec![
+                        TodoItem::new("Read file", TodoStatus::Completed),
+                        TodoItem::new("Edit code", TodoStatus::InProgress),
+                        TodoItem::new("Run tests", TodoStatus::Pending),
                     ]
                 },
             }
