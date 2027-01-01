@@ -3,6 +3,7 @@
 local CommandPalette = require("@ds/command_palette")
 local material = require("@ds/material")
 local locale = require("@ds/locale")
+local toast = require("@ds/toast")
 local sessions = require("@account/sessions")
 local route = require("@app/screens/shell/route")
 local view = require("@app/screens/shell/view")
@@ -117,6 +118,96 @@ local function projects_page(): any
 		end,
 		empty = { title = locale.s("shell.palette.no_projects") },
 	}
+end
+
+local function claude_import_hint(s: any): string?
+	local out: { string } = {}
+	if type(s.cwd) == "string" and s.cwd ~= "" then
+		table.insert(out, paths.base_name(s.cwd))
+	end
+	if type(s.modified) == "number" then
+		table.insert(out, locale.ago(math.max(0, os.time() - s.modified // 1000)))
+	end
+	return if #out > 0 then table.concat(out, " · ") else nil
+end
+
+local function run_claude_import(ids: { string }, open_id: string?)
+	ui.call("claude_import.run", ids):after(function(summary: any)
+		local errors = if type(summary) == "table" and type(summary.errors) == "table" then summary.errors else {}
+		if #errors > 0 then
+			toast.show { title = locale.s("shell.palette.import_failed"), body = tostring(errors[1]), tone = "danger" }
+			return
+		end
+		if open_id then
+			route.open_session(open_id)
+			return
+		end
+		local imported = if type(summary) == "table" and type(summary.imported) == "number" then summary.imported else 0
+		toast.show { title = locale.s("shell.palette.import_done", { n = imported }), tone = "success" }
+	end, function(err: any)
+		toast.show { title = locale.s("shell.palette.import_failed"), body = tostring(err), tone = "danger" }
+	end)
+end
+
+local function claude_import_page(): any
+	local page: any = {
+		id = "claude-import",
+		title = locale.s("shell.palette.import_claude"),
+		placeholder = locale.s("shell.palette.import_search"),
+		loading = { title = locale.s("shell.palette.import_listing") },
+		empty = {
+			title = locale.s("shell.palette.import_none"),
+			hint = locale.s("shell.palette.import_none_hint"),
+		},
+	}
+	page.load = function(done: ({ Item }) -> ())
+		ui.call("claude_import.list"):after(function(found: any)
+			local transcripts = if type(found) == "table" then found else {}
+			local out: { Item } = {}
+			local fresh = 0
+			for _, s in transcripts do
+				if s.imported ~= true then
+					fresh += 1
+				end
+			end
+			if fresh > 1 then
+				table.insert(out, {
+					id = "claude-import:all",
+					label = locale.s("shell.palette.import_all", { n = fresh }),
+					section = locale.s("shell.palette.actions"),
+					icon = "download",
+					verb = locale.s("shell.palette.import"),
+					run = function()
+						run_claude_import({})
+					end,
+				})
+			end
+			for _, s in transcripts do
+				local id = s.id :: string
+				local imported = s.imported == true
+				table.insert(out, {
+					id = `claude-import:{id}`,
+					label = if type(s.title) == "string" and s.title ~= "" then s.title else id,
+					section = locale.s("shell.palette.import_sessions"),
+					icon = if imported then "check-circle" else "chat-round-line",
+					hint = claude_import_hint(s),
+					keywords = s.cwd,
+					verb = locale.s(if imported then "shell.palette.open" else "shell.palette.import"),
+					run = function()
+						if imported then
+							route.open_session(id)
+						else
+							run_claude_import({ id }, id)
+						end
+					end,
+				})
+			end
+			done(out)
+		end, function()
+			done({})
+		end)
+	end
+	return page
 end
 
 local function theme_page(): any
@@ -404,6 +495,14 @@ local function root(): { Item }
 				local add: any = boundary.load("@app/screens/shell/add_project")
 				return if add then add.page() else nil
 			end,
+		},
+		{
+			id = "a-import-claude",
+			label = locale.s("shell.palette.import_claude"),
+			section = locale.s("shell.palette.actions"),
+			icon = "download",
+			keywords = "claude code session transcript history resume cli import",
+			page = claude_import_page,
 		},
 		{
 			id = "a-sidebar",

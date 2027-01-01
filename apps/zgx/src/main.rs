@@ -9,6 +9,7 @@ mod appshots;
 mod auth;
 mod carried_settings;
 mod chat;
+mod claude_import;
 mod cloud;
 mod dev;
 mod dictation;
@@ -677,6 +678,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         mcp::install(&host);
         acp_registry::install(cx, &host);
         github::install(cx, &host);
+        claude_import::install(&host);
         cloud::install(cx, &host);
         sessions::install(cx, &host);
         updates::install(&host);

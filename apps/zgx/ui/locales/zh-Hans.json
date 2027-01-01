@@ -2909,7 +2909,17 @@
       "reload_interface": "重新加载界面",
       "commands": "命令",
       "run": "运行",
-      "default_interface": "使用 Zeron v3"
+      "default_interface": "使用 Zeron v3",
+      "import_claude": "导入 Claude Code 会话…",
+      "import_search": "搜索 Claude Code 会话…",
+      "import_listing": "正在读取会话记录…",
+      "import_none": "没有 Claude Code 会话",
+      "import_none_hint": "在本设备的 Claude Code CLI 中运行过的会话会显示在这里",
+      "import_sessions": "Claude Code 会话",
+      "import_all": "导入全部新会话（{n}）",
+      "import": "导入",
+      "import_done": "{n, plural, =0 {没有可导入的新会话} other {已导入 # 个会话}}",
+      "import_failed": "导入失败"
     },
     "add_project": {
       "something_went_wrong": "出错了",

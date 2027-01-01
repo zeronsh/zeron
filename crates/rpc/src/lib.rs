@@ -113,6 +113,10 @@ pub mod methods {
     pub const SELECT_ORG: &str = "SelectOrg";
     pub const LOCAL_IMPORT_STATUS: &str = "LocalImportStatus";
     pub const IMPORT_LOCAL_WORKSPACE: &str = "ImportLocalWorkspace";
+    /// Claude Code transcripts on this device that can be imported (unary).
+    pub const LIST_CLAUDE_SESSIONS: &str = "ListClaudeSessions";
+    /// Import Claude Code transcripts into chats (stream of progress items).
+    pub const IMPORT_CLAUDE_SESSIONS: &str = "ImportClaudeSessions";
     pub const LIST_REPOS: &str = "ListRepos";
     pub const ADD_REPO: &str = "AddRepo";
     pub const CLONE_REPO: &str = "CloneRepo";
