@@ -1014,6 +1014,181 @@ public func FfiConverterTypeClientListener_lower(_ value: ClientListener) -> UIn
 
 
 
+public protocol ComposerPicksProtocol: AnyObject, Sendable {
+    
+    func addFile(path: String, isDir: Bool)  -> String
+    
+    func addInvocation(picked: InvocationMatch)  -> String
+    
+    func encode(text: String)  -> String
+    
+    func load(text: String)  -> String
+    
+    func ranges(text: String)  -> [TokenRange]
+    
+}
+open class ComposerPicks: ComposerPicksProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_zeron_mobile_fn_clone_composerpicks(self.handle, $0) }
+    }
+public convenience init() {
+    let handle =
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_constructor_composerpicks_new(uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_zeron_mobile_fn_free_composerpicks(handle, $0) }
+    }
+
+    
+
+    
+open func addFile(path: String, isDir: Bool) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_composerpicks_add_file(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterBool.lower(isDir),uniffiCallStatus
+    )
+})
+}
+    
+open func addInvocation(picked: InvocationMatch) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_composerpicks_add_invocation(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeInvocationMatch_lower(picked),uniffiCallStatus
+    )
+})
+}
+    
+open func encode(text: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_composerpicks_encode(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+open func load(text: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_composerpicks_load(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+open func ranges(text: String) -> [TokenRange]  {
+    return try!  FfiConverterSequenceTypeTokenRange.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_composerpicks_ranges(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeComposerPicks: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = ComposerPicks
+
+    public static func lift(_ handle: UInt64) throws -> ComposerPicks {
+        return ComposerPicks(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: ComposerPicks) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ComposerPicks {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: ComposerPicks, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeComposerPicks_lift(_ handle: UInt64) throws -> ComposerPicks {
+    return try FfiConverterTypeComposerPicks.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeComposerPicks_lower(_ value: ComposerPicks) -> UInt64 {
+    return FfiConverterTypeComposerPicks.lower(value)
+}
+
+
+
+
+
+
 public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func archiveSession(chatId: String) throws 
@@ -1107,6 +1282,8 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func search(query: String, limit: UInt32)  -> [SearchHit]
     
     func searchFiles(deviceId: String, chatId: String?, spaceId: String?, query: String) async throws  -> [FileMatch]
+    
+    func searchInvocations(deviceId: String, harness: String, chatId: String?, spaceId: String?, skillsOnly: Bool, query: String) async throws  -> [InvocationMatch]
     
     func session(chatId: String)  -> SessionHandle?
     
@@ -1779,6 +1956,22 @@ open func searchFiles(deviceId: String, chatId: String?, spaceId: String?, query
             completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeFileMatch.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+open func searchInvocations(deviceId: String, harness: String, chatId: String?, spaceId: String?, skillsOnly: Bool, query: String)async throws  -> [InvocationMatch]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_search_invocations(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(harness),FfiConverterOptionString.lower(chatId),FfiConverterOptionString.lower(spaceId),FfiConverterBool.lower(skillsOnly),FfiConverterString.lower(query)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeInvocationMatch.lift,
             errorHandler: FfiConverterTypeCoreError_lift
         )
 }
@@ -7094,6 +7287,64 @@ public func FfiConverterTypeCloudUsageInfo_lower(_ value: CloudUsageInfo) -> Rus
 }
 
 
+public struct ComposerQuery: Equatable, Hashable {
+    public var trigger: ComposerTrigger
+    public var start: UInt32
+    public var query: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(trigger: ComposerTrigger, start: UInt32, query: String) {
+        self.trigger = trigger
+        self.start = start
+        self.query = query
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ComposerQuery: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeComposerQuery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ComposerQuery {
+        return
+            try ComposerQuery(
+                trigger: FfiConverterTypeComposerTrigger.read(from: &buf), 
+                start: FfiConverterUInt32.read(from: &buf), 
+                query: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ComposerQuery, into buf: inout [UInt8]) {
+        FfiConverterTypeComposerTrigger.write(value.trigger, into: &buf)
+        FfiConverterUInt32.write(value.start, into: &buf)
+        FfiConverterString.write(value.query, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeComposerQuery_lift(_ buf: RustBuffer) throws -> ComposerQuery {
+    return try FfiConverterTypeComposerQuery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeComposerQuery_lower(_ value: ComposerQuery) -> RustBuffer {
+    return FfiConverterTypeComposerQuery.lower(value)
+}
+
+
 public struct ComposerState: Equatable, Hashable {
     public var chatId: String
     public var revision: UInt64
@@ -8773,6 +9024,68 @@ public func FfiConverterTypeInputRequest_lift(_ buf: RustBuffer) throws -> Input
 #endif
 public func FfiConverterTypeInputRequest_lower(_ value: InputRequest) -> RustBuffer {
     return FfiConverterTypeInputRequest.lower(value)
+}
+
+
+public struct InvocationMatch: Equatable, Hashable {
+    public var kind: InvocationKind
+    public var token: String
+    public var detail: String
+    public var link: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: InvocationKind, token: String, detail: String, link: String) {
+        self.kind = kind
+        self.token = token
+        self.detail = detail
+        self.link = link
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension InvocationMatch: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeInvocationMatch: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> InvocationMatch {
+        return
+            try InvocationMatch(
+                kind: FfiConverterTypeInvocationKind.read(from: &buf), 
+                token: FfiConverterString.read(from: &buf), 
+                detail: FfiConverterString.read(from: &buf), 
+                link: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: InvocationMatch, into buf: inout [UInt8]) {
+        FfiConverterTypeInvocationKind.write(value.kind, into: &buf)
+        FfiConverterString.write(value.token, into: &buf)
+        FfiConverterString.write(value.detail, into: &buf)
+        FfiConverterString.write(value.link, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInvocationMatch_lift(_ buf: RustBuffer) throws -> InvocationMatch {
+    return try FfiConverterTypeInvocationMatch.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInvocationMatch_lower(_ value: InvocationMatch) -> RustBuffer {
+    return FfiConverterTypeInvocationMatch.lower(value)
 }
 
 
@@ -11632,6 +11945,60 @@ public func FfiConverterTypeTextRun_lower(_ value: TextRun) -> RustBuffer {
 }
 
 
+public struct TokenRange: Equatable, Hashable {
+    public var start: UInt32
+    public var end: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(start: UInt32, end: UInt32) {
+        self.start = start
+        self.end = end
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension TokenRange: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTokenRange: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TokenRange {
+        return
+            try TokenRange(
+                start: FfiConverterUInt32.read(from: &buf), 
+                end: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TokenRange, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.start, into: &buf)
+        FfiConverterUInt32.write(value.end, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTokenRange_lift(_ buf: RustBuffer) throws -> TokenRange {
+    return try FfiConverterTypeTokenRange.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTokenRange_lower(_ value: TokenRange) -> RustBuffer {
+    return FfiConverterTypeTokenRange.lower(value)
+}
+
+
 public struct TranscriptStatus: Equatable, Hashable {
     public var revision: UInt64
     public var hydrated: Bool
@@ -13617,6 +13984,79 @@ public func FfiConverterTypeColorRole_lower(_ value: ColorRole) -> RustBuffer {
 
 
 
+public enum ComposerTrigger: Equatable, Hashable {
+    
+    case file
+    case slash
+    case dollar
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension ComposerTrigger: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeComposerTrigger: FfiConverterRustBuffer {
+    typealias SwiftType = ComposerTrigger
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ComposerTrigger {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .file
+        
+        case 2: return .slash
+        
+        case 3: return .dollar
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ComposerTrigger, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .file:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .slash:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .dollar:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeComposerTrigger_lift(_ buf: RustBuffer) throws -> ComposerTrigger {
+    return try FfiConverterTypeComposerTrigger.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeComposerTrigger_lower(_ value: ComposerTrigger) -> RustBuffer {
+    return FfiConverterTypeComposerTrigger.lower(value)
+}
+
+
+
+
 public enum ConnectivityState: Equatable, Hashable {
     
     case disabled
@@ -14412,6 +14852,72 @@ public func FfiConverterTypeFadeEdge_lift(_ buf: RustBuffer) throws -> FadeEdge 
 #endif
 public func FfiConverterTypeFadeEdge_lower(_ value: FadeEdge) -> RustBuffer {
     return FfiConverterTypeFadeEdge.lower(value)
+}
+
+
+
+
+public enum InvocationKind: Equatable, Hashable {
+    
+    case command
+    case skill
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension InvocationKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeInvocationKind: FfiConverterRustBuffer {
+    typealias SwiftType = InvocationKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> InvocationKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .command
+        
+        case 2: return .skill
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: InvocationKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .command:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .skill:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInvocationKind_lift(_ buf: RustBuffer) throws -> InvocationKind {
+    return try FfiConverterTypeInvocationKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeInvocationKind_lower(_ value: InvocationKind) -> RustBuffer {
+    return FfiConverterTypeInvocationKind.lower(value)
 }
 
 
@@ -17638,6 +18144,30 @@ fileprivate struct FfiConverterOptionTypeChatConfig: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeComposerQuery: FfiConverterRustBuffer {
+    typealias SwiftType = ComposerQuery?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeComposerQuery.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeComposerQuery.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeContextUsage: FfiConverterRustBuffer {
     typealias SwiftType = ContextUsage?
 
@@ -18593,6 +19123,31 @@ fileprivate struct FfiConverterSequenceTypeHarnessInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeInvocationMatch: FfiConverterRustBuffer {
+    typealias SwiftType = [InvocationMatch]
+
+    public static func write(_ value: [InvocationMatch], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeInvocationMatch.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [InvocationMatch] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [InvocationMatch]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeInvocationMatch.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeLinkHit: FfiConverterRustBuffer {
     typealias SwiftType = [LinkHit]
 
@@ -19093,6 +19648,31 @@ fileprivate struct FfiConverterSequenceTypeTextRun: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeTokenRange: FfiConverterRustBuffer {
+    typealias SwiftType = [TokenRange]
+
+    public static func write(_ value: [TokenRange], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeTokenRange.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TokenRange] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [TokenRange]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeTokenRange.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeUsageWindowInfo: FfiConverterRustBuffer {
     typealias SwiftType = [UsageWindowInfo]
 
@@ -19579,20 +20159,20 @@ public func workosAuthorizeUrl(state: String) -> String  {
     )
 })
 }
+public func composerQuery(text: String, cursor: UInt32) -> ComposerQuery?  {
+    return try!  FfiConverterOptionTypeComposerQuery.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_func_composer_query(
+        FfiConverterString.lower(text),
+        FfiConverterUInt32.lower(cursor),uniffiCallStatus
+    )
+})
+}
 public func agentLoginRules(harness: String) -> AgentLoginRules  {
     return try!  FfiConverterTypeAgentLoginRules_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_func_agent_login_rules(
         FfiConverterString.lower(harness),uniffiCallStatus
-    )
-})
-}
-public func fileMentionLink(path: String, isDir: Bool) -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_zeron_mobile_fn_func_file_mention_link(
-        FfiConverterString.lower(path),
-        FfiConverterBool.lower(isDir),uniffiCallStatus
     )
 })
 }
@@ -19737,10 +20317,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_func_workos_authorize_url() != 62433) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_agent_login_rules() != 61529) {
+    if (uniffi_zeron_mobile_checksum_func_composer_query() != 16826) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_file_mention_link() != 63693) {
+    if (uniffi_zeron_mobile_checksum_func_agent_login_rules() != 61529) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_default_voice_styles() != 12345) {
@@ -19906,6 +20486,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_search_files() != 56784) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_search_invocations() != 15988) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_session() != 30777) {
@@ -20074,6 +20657,21 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_uploadprogress_on_progress() != 40458) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_composerpicks_add_file() != 18487) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_composerpicks_add_invocation() != 15463) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_composerpicks_encode() != 26342) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_composerpicks_load() != 20630) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_composerpicks_ranges() != 42299) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_sessionhandle_subagents() != 38218) {
@@ -20365,6 +20963,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_constructor_coreclient_new() != 42322) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_constructor_composerpicks_new() != 63266) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_constructor_textsystem_new() != 55727) {

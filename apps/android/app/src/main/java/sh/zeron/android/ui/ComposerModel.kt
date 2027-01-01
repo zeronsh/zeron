@@ -15,9 +15,12 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import uniffi.zeron_core.ComposerPicks
+import uniffi.zeron_core.ComposerQuery
 import uniffi.zeron_core.FileMatch
+import uniffi.zeron_core.InvocationMatch
 import uniffi.zeron_core.OutgoingAttachment
-import uniffi.zeron_core.fileMentionLink
+import uniffi.zeron_core.composerQuery
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import kotlin.math.max
@@ -30,60 +33,43 @@ class StagedImage(val id: String, val name: String, val bytes: ByteArray, val th
 
 @Stable
 class ComposerModel(initial: String = "") {
-    var value by mutableStateOf(TextFieldValue(initial, TextRange(initial.length)))
+    private val picks = ComposerPicks()
+    var value by mutableStateOf(shown(initial))
     val images = mutableStateListOf<StagedImage>()
-    private val tokens = LinkedHashMap<String, FileMatch>()
 
-    val text: String get() = value.text
+    val text: String get() = picks.encode(value.text)
     val hasContent: Boolean get() = value.text.isNotBlank() || images.isNotEmpty()
 
+    private fun shown(s: String): TextFieldValue {
+        val plain = picks.load(s)
+        return TextFieldValue(plain, TextRange(plain.length))
+    }
+
     fun setText(s: String) {
-        value = TextFieldValue(s, TextRange(s.length))
+        value = shown(s)
     }
 
     fun clear() {
         setText("")
         images.clear()
-        tokens.clear()
     }
 
-    fun activeQuery(): Pair<Int, String>? {
-        val t = value.text
-        if (!value.selection.collapsed) return null
-        val cursor = value.selection.start
-        var i = cursor - 1
-        while (i >= 0) {
-            val c = t[i]
-            if (c == '@') {
-                val before = if (i > 0) t[i - 1] else ' '
-                return if (before == ' ' || before == '\n') i to t.substring(i + 1, cursor) else null
-            }
-            if (c == ' ' || c == '\n') return null
-            i--
-        }
-        return null
-    }
+    fun activeQuery(): ComposerQuery? =
+        if (value.selection.collapsed) composerQuery(value.text, value.selection.start.toUInt()) else null
 
-    fun insertMention(file: FileMatch) {
-        val (start, _) = activeQuery() ?: return
-        val parts = file.path.trim('/').split('/')
-        var token = "@" + (parts.lastOrNull() ?: file.path)
-        val existing = tokens[token]
-        if (existing != null && existing.path != file.path && parts.size > 1) token = "@" + parts.takeLast(2).joinToString("/")
-        tokens[token] = file
+    fun insertMention(file: FileMatch) = insert { picks.addFile(file.path, file.isDir) }
+
+    fun insertInvocation(found: InvocationMatch) = insert { picks.addInvocation(found) }
+
+    private fun insert(pick: () -> String) {
+        val start = activeQuery()?.start?.toInt() ?: return
+        val token = pick()
         val t = value.text
-        val cursor = value.selection.start
-        val next = t.substring(0, start) + token + " " + t.substring(cursor)
+        val next = t.substring(0, start) + token + " " + t.substring(value.selection.start)
         value = TextFieldValue(next, TextRange(start + token.length + 1))
     }
 
-    fun encoded(): String {
-        var out = value.text
-        for ((token, file) in tokens.entries.sortedByDescending { it.key.length }) {
-            if (out.contains(token)) out = out.replace(token, fileMentionLink(file.path, file.isDir))
-        }
-        return out.trim()
-    }
+    fun encoded(): String = text.trim()
 }
 
 object Staging {

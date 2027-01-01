@@ -135,6 +135,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         composer.onStop = { [weak self] in self?.source.stop() }
         composer.text = Drafts.load(chatId)
         composer.mentionSearch = { [weak self] q in await self?.source.searchFiles(q) ?? [] }
+        composer.invocationSearch = { [weak self] q, skillsOnly in await self?.source.searchInvocations(q, skillsOnly: skillsOnly) }
         composer.onHeightChange = { [weak self] in self?.view.setNeedsLayout() }
         questions.onSubmit = { [weak self] answers in
             guard let self, let id = self.shown.questions?.requestId else { return }

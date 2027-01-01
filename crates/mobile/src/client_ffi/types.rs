@@ -1010,11 +1010,6 @@ pub struct FileMatch {
     pub is_dir: bool,
 }
 
-#[uniffi::export]
-pub fn file_mention_link(path: String, is_dir: bool) -> String {
-    zeron_proto::file_mentions::local_file_link(&path, is_dir)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct PushPrefs {
     pub done: bool,

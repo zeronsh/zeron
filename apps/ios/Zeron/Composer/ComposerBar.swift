@@ -42,6 +42,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     var onHeightChange: (() -> Void)?
     var onFocusChange: ((Bool) -> Void)?
     var mentionSearch: ((String) async -> [FileMatch])?
+    var invocationSearch: ((String, Bool) async -> [InvocationMatch]?)?
 
     var running = false { didSet { if running != oldValue { refreshAction(animated: true) } } }
     var canSteer = false { didSet { refreshAction(animated: false) } }
@@ -53,9 +54,10 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     var images: [StagedImage] = [] { didSet { rebuildThumbs(); refreshAction(animated: true); updateMode(animated: true) } }
 
     var text: String {
-        get { textView.text }
+        get { picks.encode(text: textView.text) }
         set {
-            textView.text = newValue
+            setPlain(picks.load(text: newValue))
+            styleMentions()
             textChanged()
             updateMode(animated: false)
         }
@@ -78,9 +80,10 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     private var cardConstraints: [NSLayoutConstraint] = []
     private(set) var isCard = false
     private var currentAction: Action = .send
-    private var mentions = MentionIndex()
+    private let picks = ComposerPicks()
+    private var styled = false
     private let suggestions = MentionSuggestions()
-    private var mentionQuery: (range: NSRange, query: String)?
+    private var mentionQuery: ComposerQuery?
     private var mentionTask: Task<Void, Never>?
 
     private let font = Fonts.ui(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
@@ -237,7 +240,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         chipScroll.alpha = 0
         suggestions.isHidden = true
         suggestions.translatesAutoresizingMaskIntoConstraints = false
-        suggestions.onPick = { [weak self] file in self?.insertMention(file) }
         refreshAction(animated: false)
     }
 
@@ -294,20 +296,45 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     }
 
     private func updateMentionQuery() {
-        guard mentionSearch != nil else { return }
-        mentionQuery = MentionIndex.activeQuery(in: textView.text, cursor: textView.selectedRange.location)
         mentionTask?.cancel()
+        mentionQuery = composerQuery(text: textView.text, cursor: UInt32(textView.selectedRange.location))
         guard let q = mentionQuery else {
             setSuggestionsVisible(false)
             return
         }
         mentionTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, let self, let search = self.mentionSearch else { return }
-            let files = await search(q.query)
-            guard !Task.isCancelled, self.mentionQuery?.query == q.query else { return }
-            self.suggestions.show(files)
-            self.setSuggestionsVisible(!files.isEmpty)
+            guard !Task.isCancelled, let self else { return }
+            let loading = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, let self, q.trigger != .file, self.mentionQuery == q, self.suggestions.isHidden else { return }
+                self.suggestions.show(note: "Loading…")
+                self.setSuggestionsVisible(true)
+            }
+            let rows = await self.rows(for: q)
+            loading.cancel()
+            guard !Task.isCancelled, self.mentionQuery == q else { return }
+            if let rows { self.suggestions.show(rows) } else { self.suggestions.show(note: "Couldn't load commands and skills") }
+            self.setSuggestionsVisible(rows?.isEmpty != true)
+        }
+    }
+
+    private func rows(for q: ComposerQuery) async -> [Suggestion]? {
+        if q.trigger == .file {
+            return await (mentionSearch?(q.query) ?? []).prefix(5).map { file in
+                let parts = file.path.split(separator: "/").map(String.init)
+                return Suggestion(title: parts.last ?? file.path, detail: parts.dropLast().joined(separator: "/"), symbol: file.isDir ? "folder" : "doc.text") { [weak self] in
+                    guard let self else { return }
+                    self.insert(self.picks.addFile(path: file.path, isDir: file.isDir))
+                }
+            }
+        }
+        guard let invocationSearch else { return [] }
+        return await invocationSearch(q.query, q.trigger == .dollar)?.map { found in
+            Suggestion(title: found.token, detail: found.detail, symbol: found.kind == .command ? "command" : "wand.and.stars") { [weak self] in
+                guard let self else { return }
+                self.insert(self.picks.addInvocation(picked: found))
+            }
         }
     }
 
@@ -324,36 +351,41 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         }
     }
 
-    private func insertMention(_ file: FileMatch) {
+    private func insert(_ token: String) {
         guard let q = mentionQuery else { return }
         UISelectionFeedbackGenerator().selectionChanged()
-        let token = mentions.token(for: file) + " "
+        let start = Int(q.start)
         let ns = textView.text as NSString
-        textView.text = ns.replacingCharacters(in: q.range, with: token)
-        textView.selectedRange = NSRange(location: q.range.location + (token as NSString).length, length: 0)
+        let typed = NSRange(location: start, length: (q.query as NSString).length + 1)
+        setPlain(ns.replacingCharacters(in: typed, with: token + " "))
+        textView.selectedRange = NSRange(location: start + (token as NSString).length + 1, length: 0)
         mentionQuery = nil
         setSuggestionsVisible(false)
+        styleMentions()
         textChanged()
     }
 
+    private var plainAttributes: [NSAttributedString.Key: Any] { [.font: font, .foregroundColor: Palette.text] }
+
+    private func setPlain(_ text: String) {
+        textView.attributedText = NSAttributedString(string: text, attributes: plainAttributes)
+        textView.typingAttributes = plainAttributes
+        styled = false
+    }
+
     private func styleMentions() {
-        guard !mentions.tokens.isEmpty, textView.markedTextRange == nil else { return }
+        guard textView.markedTextRange == nil else { return }
+        let ranges = picks.ranges(text: textView.text)
+        guard styled || !ranges.isEmpty else { return }
         let selected = textView.selectedRange
-        let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Palette.text]
-        let styled = NSMutableAttributedString(string: textView.text, attributes: base)
-        let ns = textView.text as NSString
-        for token in mentions.tokens.keys {
-            var search = NSRange(location: 0, length: ns.length)
-            while true {
-                let r = ns.range(of: token, options: [], range: search)
-                if r.location == NSNotFound { break }
-                styled.addAttributes([.foregroundColor: Palette.accent, .font: Fonts.ui(.sansMedium, font.pointSize)], range: r)
-                search = NSRange(location: r.upperBound, length: ns.length - r.upperBound)
-            }
+        let text = NSMutableAttributedString(string: textView.text, attributes: plainAttributes)
+        for r in ranges {
+            text.addAttributes([.foregroundColor: Palette.accent, .font: Fonts.ui(.sansMedium, font.pointSize)], range: NSRange(location: Int(r.start), length: Int(r.end - r.start)))
         }
-        textView.attributedText = styled
+        textView.attributedText = text
         textView.selectedRange = selected
-        textView.typingAttributes = base
+        textView.typingAttributes = plainAttributes
+        styled = !ranges.isEmpty
     }
 
     @discardableResult
@@ -591,16 +623,14 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     private func send(_ mode: DeliveryMode) {
         guard hasContent else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        let body = mentions.encode(textView.text.trimmingCharacters(in: .whitespacesAndNewlines))
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let staged = images
         let result = onSend?(body, staged, mode) ?? .sent
         guard result != .kept else { return }
         setSuggestionsVisible(false)
         guard result == .sent else { return }
-        mentions.reset()
-        textView.text = ""
+        text = ""
         images = []
-        textChanged()
     }
 
     override var keyCommands: [UIKeyCommand]? {

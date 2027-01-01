@@ -76,6 +76,7 @@ import kotlinx.coroutines.launch
 import sh.zeron.android.core.AppModel
 import uniffi.zeron_core.BusyPolicy
 import uniffi.zeron_core.ChatConfig
+import uniffi.zeron_core.ComposerPicks
 import uniffi.zeron_core.ComposerState
 import uniffi.zeron_core.CoreClient
 import uniffi.zeron_core.InputRequest
@@ -238,6 +239,8 @@ fun Composer(
         if (c.queue.isNotEmpty()) QueuePanel(c.queue, handle, editingId, onEdit = ::beginEdit)
         MentionSuggestions(draft, search = { q ->
             client.searchFiles(c.host.deviceId, c.chatId, null, q)
+        }, invocations = { q, skillsOnly ->
+            client.searchInvocations(c.host.deviceId, row?.harness ?: "claude-code", c.chatId, null, skillsOnly, q)
         })
         error?.let {
             Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(start = 16.dp, bottom = 6.dp))
@@ -398,7 +401,7 @@ fun QueuePanel(queue: List<QueueItem>, handle: SessionHandle, editingId: String?
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
-                            item.visibleText.ifEmpty { "Attachment" },
+                            remember(item.visibleText) { ComposerPicks().load(item.visibleText) }.ifEmpty { "Attachment" },
                             style = MaterialTheme.typography.bodyMedium,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,

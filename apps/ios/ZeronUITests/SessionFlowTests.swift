@@ -298,6 +298,58 @@ final class SessionFlowTests: XCTestCase {
         XCTAssertTrue((input.value as? String ?? "").contains("@mod.rs"), "token inserted: \(input.value ?? "")")
     }
 
+    func testCommandAndSkillSuggestions() {
+        let app = launch(["-route", "chat:chat-deploy"])
+        let input = app.textViews["composer-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("/")
+        let first = app.buttons["mention-0"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        snapshot(app, "commands")
+        input.typeText("rev")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier == 'mention-0' AND label BEGINSWITH '/review'")).firstMatch.waitForExistence(timeout: 5))
+        first.tap()
+        input.typeText("with $")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier == 'mention-0' AND label BEGINSWITH '$write-tests'")).firstMatch.waitForExistence(timeout: 5))
+        first.tap()
+        XCTAssertEqual(input.value as? String, "/review with $write-tests ")
+        snapshot(app, "skills")
+    }
+
+    func testPickedCommandSurvivesLeavingTheChatAndAQueueEdit() {
+        let app = launch(["-route", "chat:chat-home", "-longreply"], fast: false)
+        let input = app.textViews["composer-input"]
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        input.typeText("Write a long reply please.")
+        app.buttons["composer-send"].tap()
+        XCTAssertTrue(app.buttons["Stop response"].waitForExistence(timeout: 5))
+        input.tap()
+        input.typeText("/comp")
+        let first = app.buttons["mention-0"]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        first.tap()
+        input.typeText("keep the plan")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let cell = app.cells["session-chat-home"].firstMatch
+        XCTAssertTrue(cell.waitForExistence(timeout: 5))
+        cell.tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertEqual(input.value as? String, "/compact keep the plan", "the draft reads as typed")
+        input.tap()
+        app.buttons["Queue message"].tap()
+        let more = app.buttons["More queue actions"]
+        XCTAssertTrue(more.waitForExistence(timeout: 5))
+        snapshot(app, "command-queued")
+        XCTAssertFalse(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'zeron-invoke'")).firstMatch.exists, "the pick was sent as a link and reads as a command")
+        more.tap()
+        app.buttons["Edit"].tap()
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertEqual(input.value as? String, "/compact keep the plan", "editing shows the command, not its link")
+        snapshot(app, "command-editing")
+    }
+
     func testArchiveWithUndo() {
         let app = launch()
         let cell = app.cells["session-chat-deploy"]

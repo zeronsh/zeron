@@ -1,5 +1,6 @@
 mod cloud;
 pub(crate) mod companions;
+mod composer;
 mod providers;
 pub use providers::UsageWindowInfo;
 mod session;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use zeron_client as zc;
 
 pub use cloud::*;
+pub use composer::*;
 pub use session::*;
 pub use types::*;
 
@@ -404,6 +406,28 @@ impl CoreClient {
                 is_dir: f.is_dir,
             })
             .collect())
+    }
+
+    pub async fn search_invocations(
+        &self,
+        device_id: String,
+        harness: String,
+        chat_id: Option<String>,
+        space_id: Option<String>,
+        skills_only: bool,
+        query: String,
+    ) -> CoreResult<Vec<InvocationMatch>> {
+        let client = self.client.clone();
+        let target = zc::invocations::InvocationTarget {
+            device_id,
+            harness,
+            chat_id,
+            space_id,
+        };
+        let found =
+            on_runtime(async move { client.search_invocations(target, skills_only, &query).await })
+                .await?;
+        Ok(found.into_iter().map(Into::into).collect())
     }
 
     pub async fn list_folders(

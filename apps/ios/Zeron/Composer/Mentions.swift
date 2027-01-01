@@ -1,96 +1,90 @@
 import UIKit
 
-struct MentionIndex {
-    private(set) var tokens: [String: FileMatch] = [:]
-
-    mutating func token(for file: FileMatch) -> String {
-        let parts = file.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).split(separator: "/")
-        var token = "@" + (parts.last.map(String.init) ?? file.path)
-        if let existing = tokens[token], existing.path != file.path, parts.count > 1 {
-            token = "@" + parts.suffix(2).joined(separator: "/")
-        }
-        tokens[token] = file
-        return token
-    }
-
-    func encode(_ text: String) -> String {
-        var out = text
-        for (token, file) in tokens.sorted(by: { $0.key.count > $1.key.count }) where out.contains(token) {
-            out = out.replacingOccurrences(of: token, with: fileMentionLink(path: file.path, isDir: file.isDir))
-        }
-        return out
-    }
-
-    mutating func reset() { tokens.removeAll() }
-
-    static func activeQuery(in text: String, cursor: Int) -> (range: NSRange, query: String)? {
-        let ns = text as NSString
-        guard cursor <= ns.length else { return nil }
-        var i = cursor - 1
-        while i >= 0 {
-            let c = ns.character(at: i)
-            if c == 64 {
-                let before = i > 0 ? ns.character(at: i - 1) : 32
-                guard before == 32 || before == 10 else { return nil }
-                let range = NSRange(location: i, length: cursor - i)
-                return (range, ns.substring(with: NSRange(location: i + 1, length: cursor - i - 1)))
-            }
-            if c == 32 || c == 10 { return nil }
-            i -= 1
-        }
-        return nil
-    }
+struct Suggestion {
+    let title: String
+    let detail: String
+    let symbol: String
+    let pick: () -> Void
 }
 
 final class MentionSuggestions: UIView {
-    var onPick: ((FileMatch) -> Void)?
     private let card = Glass.surface(radius: 18)
+    private let scroll = UIScrollView()
     private let stack = UIStackView()
-    private(set) var files: [FileMatch] = []
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         card.translatesAutoresizingMaskIntoConstraints = false
+        card.clipsToBounds = true
         addSubview(card)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.alwaysBounceVertical = false
+        card.contentView.addSubview(scroll)
         stack.axis = .vertical
         stack.translatesAutoresizingMaskIntoConstraints = false
-        card.contentView.addSubview(stack)
+        scroll.addSubview(stack)
+        let fits = scroll.heightAnchor.constraint(equalTo: stack.heightAnchor)
+        fits.priority = .defaultLow
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: topAnchor),
             card.leadingAnchor.constraint(equalTo: leadingAnchor),
             card.trailingAnchor.constraint(equalTo: trailingAnchor),
             card.bottomAnchor.constraint(equalTo: bottomAnchor),
-            stack.topAnchor.constraint(equalTo: card.contentView.topAnchor, constant: 4),
-            stack.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: card.contentView.bottomAnchor, constant: -4),
+            scroll.topAnchor.constraint(equalTo: card.contentView.topAnchor, constant: 4),
+            scroll.leadingAnchor.constraint(equalTo: card.contentView.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: card.contentView.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: card.contentView.bottomAnchor, constant: -4),
+            fits,
+            scroll.heightAnchor.constraint(lessThanOrEqualToConstant: 286),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func show(_ files: [FileMatch]) {
-        self.files = Array(files.prefix(5))
+    private func clear() {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for (i, file) in self.files.enumerated() {
+        scroll.contentOffset = .zero
+    }
+
+    func show(note: String) {
+        clear()
+        let label = UILabel()
+        label.text = note
+        label.font = Fonts.ui(.sans, 14)
+        label.textColor = Palette.tertiary
+        label.accessibilityIdentifier = "mention-note"
+        let row = UIStackView(arrangedSubviews: [label])
+        row.isLayoutMarginsRelativeArrangement = true
+        row.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14)
+        stack.addArrangedSubview(row)
+    }
+
+    func show(_ rows: [Suggestion]) {
+        clear()
+        for (i, row) in rows.enumerated() {
             var c = UIButton.Configuration.plain()
-            let name = file.path.split(separator: "/").last.map(String.init) ?? file.path
-            let dir = file.path.components(separatedBy: "/").dropLast().joined(separator: "/")
-            c.image = UIImage(systemName: file.isDir ? "folder" : "doc.text", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium))
+            c.image = UIImage(systemName: row.symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .medium))
             c.imagePadding = 10
             c.baseForegroundColor = Palette.text
-            var title = AttributedString(name)
+            var title = AttributedString(row.title)
             title.font = Fonts.ui(.sansMedium, 15)
             c.attributedTitle = title
-            if !dir.isEmpty {
-                var sub = AttributedString(dir)
+            c.titleLineBreakMode = .byTruncatingTail
+            if !row.detail.isEmpty {
+                var sub = AttributedString(row.detail)
                 sub.font = Fonts.ui(.mono, 11.5)
                 sub.foregroundColor = Palette.tertiary
                 c.attributedSubtitle = sub
+                c.subtitleLineBreakMode = .byTruncatingTail
             }
             c.titleAlignment = .leading
             c.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14)
-            let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.onPick?(file) })
+            let b = UIButton(configuration: c, primaryAction: UIAction { _ in row.pick() })
             b.contentHorizontalAlignment = .leading
             b.accessibilityIdentifier = "mention-\(i)"
             stack.addArrangedSubview(b)

@@ -244,6 +244,10 @@ fun NewSessionScreen(
                     val c = client
                     if (c == null || project == null) emptyList() else c.searchFiles(project.deviceId, null, project.id, q)
                 },
+                invocations = { q, skillsOnly ->
+                    val c = client
+                    if (c == null || project == null || runsOnCloud) emptyList() else c.searchInvocations(project.deviceId, draft.harness, null, project.id, skillsOnly, q)
+                },
                 modifier = Modifier.padding(horizontal = 12.dp).widthIn(max = 768.dp),
             )
             ComposerSurface(

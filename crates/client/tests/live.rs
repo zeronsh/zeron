@@ -41,6 +41,7 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         cursor_sdk_version: None,
         capabilities: zeron_client::rpc::capability::ALL_QUEUE
             .iter()
+            .chain([&zeron_client::rpc::capability::COMPOSER_REFERENCES_V1])
             .map(|c| (*c).to_owned())
             .collect(),
     };
@@ -528,6 +529,8 @@ struct HostService {
     chunks: Mutex<std::collections::BTreeMap<(String, u64), String>>,
     committed: Mutex<Vec<(String, String, Vec<u8>)>>,
     spaces: Mutex<Vec<String>>,
+    command_lists: std::sync::atomic::AtomicUsize,
+    commands_down: std::sync::atomic::AtomicBool,
 }
 
 const HOST_IMAGE: &str = "/Users/dev/.zeron/uploads/host.png";
@@ -552,6 +555,21 @@ impl zeron_rpc::RpcService for HostService {
                  "canInstall": false, "enabled": true},
                 {"id": "mock", "name": "Mock", "supportsSteering": false,
                  "steeringMode": "turn-boundary", "reasoningLevels": [], "installed": true, "canInstall": false},
+            ]),
+            m::LIST_COMMANDS => {
+                use std::sync::atomic::Ordering::SeqCst;
+                assert_eq!(params["harness"], "claude-code");
+                assert_eq!(params["chatId"], CHAT);
+                self.command_lists.fetch_add(1, SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if self.commands_down.load(SeqCst) {
+                    return Err(zeron_rpc::RpcError::Failed("no agent".into()));
+                }
+                json!([{ "name": "compact", "description": "Free up context" }, { "name": "tidy" }])
+            }
+            m::LIST_SKILLS => json!([
+                {"name": "tidy", "path": "/s/tidy/SKILL.md", "description": "Tidy up", "enabled": true,
+                 "command": {"name": "tidy", "harness": "claude-code"}},
             ]),
             m::LIST_MODELS => json!([
                 {"id": "claude-opus-5", "label": "claude-opus-5", "reasoningLevels": ["high"], "options": []},
@@ -619,6 +637,67 @@ impl zeron_rpc::RpcService for HostService {
         };
         Ok(RpcReply::Value(value))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_and_skills_come_from_the_chats_host_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use zeron_client::invocations::InvocationTarget;
+    let edge = MockEdge::start().await;
+    let _host = HostRegistry::start(&edge).await;
+    let service = Arc::new(HostService::default());
+    let _relay = zeron_rpc::HostRelay::spawn(
+        zeron_rpc::HostRelayConfig::new(
+            edge.edge_url(),
+            HOST,
+            Arc::new(zeron_rpc::StaticToken("t".into())),
+        ),
+        service.clone(),
+        Arc::new(|_| true),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    let start = Instant::now();
+    while !(edge.relay_host_connected(HOST)
+        && client.workspace().device(HOST).is_some_and(|d| d.online))
+    {
+        assert!(start.elapsed() < Duration::from_secs(10), "host never reachable");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let search = |space: Option<&str>, skills: bool, query: &'static str| {
+        let client = client.clone();
+        let target = InvocationTarget {
+            device_id: HOST.into(),
+            harness: "claude-code".into(),
+            chat_id: Some(CHAT.into()),
+            space_id: space.map(Into::into),
+        };
+        zeron_client::runtime::run(async move {
+            client.search_invocations(target, skills, query).await
+        })
+    };
+    let tokens = |rows: Vec<zeron_client::invocations::InvocationMatch>| {
+        rows.into_iter().map(|r| r.token).collect::<Vec<_>>()
+    };
+
+    let (all, typed, skills) =
+        futures::try_join!(search(None, false, ""), search(None, false, "co"), search(None, true, "")).unwrap();
+    assert_eq!(service.command_lists.load(SeqCst), 1, "each key typed asked the host again");
+    assert_eq!(tokens(all.clone()), ["/compact", "$tidy"]);
+    assert_eq!(tokens(typed), ["/compact"]);
+    assert_eq!(tokens(skills), ["$tidy"]);
+    let mut picks = zeron_client::composer::ComposerPicks::default();
+    picks.add_invocation(&all[0].token, &all[0].link);
+    assert_eq!(
+        zeron_proto::invocation::invocation_prompt(&picks.encode("/compact keep the plan")),
+        "/compact keep the plan"
+    );
+
+    service.commands_down.store(true, SeqCst);
+    let left = search(Some(SPACE), false, "").await.unwrap();
+    assert_eq!(tokens(left), ["$tidy"], "skills show while commands can't be listed");
+
+    client.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

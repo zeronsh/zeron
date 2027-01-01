@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -69,11 +70,15 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import sh.zeron.android.design.GeistMono
 import sh.zeron.android.design.ZIcon
 import sh.zeron.android.design.ZIcons
+import uniffi.zeron_core.ComposerTrigger
 import uniffi.zeron_core.FileMatch
+import uniffi.zeron_core.InvocationKind
+import uniffi.zeron_core.InvocationMatch
 
 @Composable
 fun ComposerSurface(
@@ -237,43 +242,73 @@ private fun AttachButton(model: ComposerModel, enabled: Boolean) {
     }
 }
 
+private class Suggestion(val title: String, val detail: String, val icon: Int, val pick: () -> Unit)
+
 @Composable
-fun MentionSuggestions(model: ComposerModel, search: suspend (String) -> List<FileMatch>, modifier: Modifier = Modifier) {
-    val query = model.activeQuery()?.second
-    var files by remember { mutableStateOf<List<FileMatch>>(emptyList()) }
+fun MentionSuggestions(
+    model: ComposerModel,
+    search: suspend (String) -> List<FileMatch>,
+    invocations: suspend (String, Boolean) -> List<InvocationMatch>,
+    modifier: Modifier = Modifier,
+) {
+    val query = model.activeQuery()
+    var rows by remember { mutableStateOf<List<Suggestion>>(emptyList()) }
+    var note by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(query) {
         if (query == null) {
-            files = emptyList()
+            rows = emptyList()
+            note = null
             return@LaunchedEffect
         }
         delay(120)
-        files = runCatching { search(query) }.getOrDefault(emptyList()).take(5)
+        if (query.trigger == ComposerTrigger.FILE) {
+            note = null
+            rows = runCatching { search(query.query) }.getOrDefault(emptyList()).take(5).map { file ->
+                val path = file.path.trimEnd('/')
+                Suggestion(path.substringAfterLast('/'), path.substringBeforeLast('/', ""), if (file.isDir) ZIcons.Folder else ZIcons.Text) { model.insertMention(file) }
+            }
+            return@LaunchedEffect
+        }
+        val loading = launch {
+            delay(300)
+            if (rows.isEmpty()) note = "Loading…"
+        }
+        val found = runCatching { invocations(query.query, query.trigger == ComposerTrigger.DOLLAR) }
+        loading.cancel()
+        ensureActive()
+        note = if (found.isFailure) "Couldn't load commands and skills" else null
+        rows = found.getOrDefault(emptyList()).map {
+            Suggestion(it.token, it.detail, if (it.kind == InvocationKind.COMMAND) ZIcons.Command else ZIcons.Magic) { model.insertInvocation(it) }
+        }
     }
-    AnimatedVisibility(query != null && files.isNotEmpty(), enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically(), modifier = modifier) {
+    AnimatedVisibility(query != null && (rows.isNotEmpty() || note != null), enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically(), modifier = modifier) {
         Surface(
             shape = RoundedCornerShape(24.dp),
             color = composerContainer(),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         ) {
-            Column(Modifier.padding(6.dp)) {
-                files.forEach { file ->
-                    val name = file.path.trimEnd('/').substringAfterLast('/')
-                    val dir = file.path.trimEnd('/').substringBeforeLast('/', "")
+            val scroll = rememberScrollState()
+            LaunchedEffect(rows) { scroll.scrollTo(0) }
+            Column(Modifier.heightIn(max = 280.dp).verticalScroll(scroll).padding(6.dp)) {
+                note?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp))
+                }
+                rows.forEach { row ->
                     Row(
                         Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(18.dp))
-                            .clickable { model.insertMention(file) }
+                            .clickable(onClick = row.pick)
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ZIcon(if (file.isDir) ZIcons.Folder else ZIcons.Text, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        ZIcon(row.icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Spacer(Modifier.width(12.dp))
                         Column {
-                            Text(name, style = MaterialTheme.typography.bodyLargeEmphasized, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (dir.isNotEmpty()) {
-                                Text(dir, style = MaterialTheme.typography.bodySmall, fontFamily = GeistMono, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(row.title, style = MaterialTheme.typography.bodyLargeEmphasized, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (row.detail.isNotEmpty()) {
+                                Text(row.detail, style = MaterialTheme.typography.bodySmall, fontFamily = GeistMono, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
