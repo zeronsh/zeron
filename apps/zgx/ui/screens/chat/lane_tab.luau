@@ -1080,6 +1080,11 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		on_retry = function(message: string)
 			store.retry(chat, message)
 		end,
+		on_fork = if tab.kind == "subagent"
+			then nil
+			else function(message: string)
+				lanes.fork_session(chat, message)
+			end,
 		on_jump = if split
 			then function()
 				ui.after(0, function()

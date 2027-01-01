@@ -745,6 +745,7 @@
     },
     "transcript": {
       "copy_message": "Copy message",
+      "fork_from_here": "Fork from here",
       "switched": "Switched from {from} to {to}",
       "message_from": "Message from",
       "not_delivered": "Not delivered — send again",
@@ -2718,6 +2719,7 @@
         "pin": "Pin",
         "unpin": "Unpin",
         "move_to": "Move to",
+        "fork": "Fork",
         "archive_working": "Stop it first: its agent is still working",
         "archive_working_some": "{n, plural, one {Stop it first: # of them is still working} other {Stop them first: # of them are still working}}",
         "delete": "Delete…",

@@ -259,6 +259,9 @@ local function Session(id: Id?): Node
 								store.retry(s, message)
 							end
 						end,
+						on_fork = function(message: string)
+							lanes.fork_session(which(), message)
+						end,
 						on_attach = shared.attach_quote,
 						pictures = pictures,
 						sent_pictures = sent_pictures,

@@ -745,6 +745,7 @@
     },
     "transcript": {
       "copy_message": "拷贝消息",
+      "fork_from_here": "从此处分叉",
       "switched": "已从 {from} 切换到 {to}",
       "message_from": "消息来自",
       "not_delivered": "未送达——重新发送",
@@ -2718,6 +2719,7 @@
         "pin": "置顶",
         "unpin": "取消置顶",
         "move_to": "移至",
+        "fork": "分叉",
         "archive_working": "请先停止：智能体仍在运行",
         "archive_working_some": "{n, plural, other {请先停止：其中 # 个仍在运行}}",
         "delete": "删除…",
