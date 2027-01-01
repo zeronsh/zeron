@@ -4,6 +4,7 @@ local ds = require("@ds")
 local route = require("@app/screens/shell/route")
 local fit = require("@app/screens/shell/fit")
 local boundary = require("@app/screens/shell/boundary")
+local keys = require("@app/screens/shell/keys")
 local locale = require("@ds/locale")
 
 local actions_width = ui.state("shell_titlebar_actions_w", 0)
@@ -128,7 +129,9 @@ return function(props: Props): Node
 			end,
 			ds.IconButton {
 				label = ui.t("shell.title_bar.panel"),
-				tooltip = locale.s("shell.title_bar.panel_tooltip", { key = ui.shortcut_text("cmd+r") }),
+				tooltip = function(): string
+					return locale.s("shell.title_bar.panel_tooltip", { key = ui.shortcut_text(keys.combo("shell.toggle_files")) })
+				end,
 				tooltip_side = "bottom",
 				w = size,
 				h = size,

@@ -16,6 +16,7 @@ local state = require("@app/screens/panel/state")
 require("@app/screens/panel/lanes_seen")
 local Files = require("@app/screens/files")
 local FilePaths = require("@app/screens/files/paths")
+local shell_keys = require("@app/screens/shell/keys")
 local shell_view: any = nil
 do
 	local ok, found = pcall(function()
@@ -1000,8 +1001,9 @@ M.Panel = ui.component(function(props: Props): Node
 						elseif which == "close" then
 							return IconButton {
 								label = ui.t("panel.tab.close"),
-								-- zgx-lint: allow(untracked-get)
-								tooltip = ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text("cmd+w") }):get(),
+								tooltip = function(): string
+									return ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text(shell_keys.combo("shell.close")) }):get()
+								end,
 								tooltip_side = "bottom",
 								size = "sm",
 								tone = "quiet",
