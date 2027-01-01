@@ -6861,6 +6861,7 @@ dependencies = [
  "tokio",
  "ttf-parser",
  "tungstenite",
+ "unicode-segmentation",
  "ureq 2.12.1",
  "usvg",
  "windows-sys 0.61.2",
