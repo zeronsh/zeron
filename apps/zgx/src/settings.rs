@@ -140,6 +140,25 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
                 .map_err(|error| engine::outcome(&error).into())
         } }
     });
+    host.async_action("account.local_import_status", |_| {
+        let allowed = crate::plugins::preview::refuse("account.local_import_status");
+        async move {
+            allowed?;
+            engine::get()
+                .call("LocalImportStatus", json!({}))
+                .await
+                .map(|answer| json_value(&answer))
+                .map_err(local_import_error)
+        }
+    });
+    host.async_action("account.import_local", |_| {
+        let allowed = crate::plugins::preview::refuse("account.import_local");
+        async move {
+            allowed?;
+            let summary = run_local_import().await?;
+            Ok(json_value(&summary))
+        }
+    });
     host.async_action("account.members", |org| {
         let path = format!("/auth/orgs/{}/members", encode_path(&text(&org)));
         { let allowed = crate::plugins::preview::refuse("account.members"); async move { allowed?; list(path, "members").await } }
@@ -265,6 +284,76 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
                 })
         }
     });
+}
+
+fn local_import_error(error: String) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("unknown method") {
+        "outdated".into()
+    } else if lower.contains("synced workspace") {
+        "local".into()
+    } else {
+        engine::outcome(&error).into()
+    }
+}
+
+async fn run_local_import() -> Result<Json, String> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::task::{Poll, Waker};
+
+    let rpc = engine::get()
+        .connection(std::time::Duration::from_secs(5))
+        .await
+        .ok_or_else(|| "offline".to_string())?;
+
+    struct ImportState {
+        summary: Option<Json>,
+        ended: Option<String>,
+        waker: Option<Waker>,
+    }
+
+    let state = Rc::new(RefCell::new(ImportState {
+        summary: None,
+        ended: None,
+        waker: None,
+    }));
+
+    let on_item_state = state.clone();
+    let on_end_state = state.clone();
+    let _watch = rpc.watch_ending(
+        "ImportLocalWorkspace",
+        json!({}),
+        move |item| {
+            if item.get("kind").and_then(Json::as_str) == Some("summary") {
+                on_item_state.borrow_mut().summary = Some(item);
+            }
+        },
+        move |reason| {
+            let mut st = on_end_state.borrow_mut();
+            st.ended = Some(reason);
+            if let Some(waker) = st.waker.take() {
+                waker.wake();
+            }
+        },
+    );
+
+    let reason = std::future::poll_fn(|cx| {
+        let mut st = state.borrow_mut();
+        if let Some(reason) = st.ended.clone() {
+            return Poll::Ready(reason);
+        }
+        st.waker = Some(cx.waker().clone());
+        Poll::Pending
+    })
+    .await;
+
+    let summary = state.borrow_mut().summary.take();
+    if let Some(summary) = summary {
+        Ok(summary)
+    } else {
+        Err(local_import_error(reason))
+    }
 }
 
 const WALLPAPER_MAX_BYTES: u64 = 64 * 1024 * 1024;

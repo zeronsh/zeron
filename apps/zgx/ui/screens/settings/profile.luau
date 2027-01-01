@@ -24,12 +24,14 @@ search.index(M.ID, ui.t("settings.profile.title"), ui.t("settings.profile.terms"
 	{ key = "card", title = ui.t("settings.profile.card.label"), terms = ui.t("settings.profile.card.terms") },
 	{ key = "devices", title = ui.t("settings.profile.devices.label"), terms = ui.t("settings.profile.devices.terms") },
 	{ key = "signing_keys", title = ui.t("settings.profile.keys.label"), terms = ui.t("settings.profile.keys.terms") },
+	{ key = "local_import", title = ui.t("settings.profile.local_import.label"), terms = ui.t("settings.profile.local_import.terms") },
 	{ key = "sign_out", title = ui.t("settings.profile.sign_out.label"), terms = ui.t("settings.profile.sign_out.terms") },
 	{ key = "delete_account", title = ui.t("settings.profile.delete.label"), terms = ui.t("settings.profile.delete.terms") },
 })
 
 local toast = require("@ds/toast")
 local signing_keys = require("@app/screens/settings/signing_keys")
+local local_import = require("@app/screens/settings/local_import")
 local function toast_failed(title: string, body: string)
 	toast.show { title = title, body = body, tone = "danger" }
 end
@@ -603,6 +605,7 @@ function M.view(): Node
 		store.load_card()
 		if auth.signed_in:peek() then
 			signing_keys.load(true)
+			local_import.load()
 		end
 		if store.org:peek() == nil then
 			store.load_org()
@@ -786,6 +789,7 @@ function M.view(): Node
 					}
 				),
 				search.anchor("signing_keys", signing_keys.section()),
+				search.anchor("local_import", local_import.section()),
 				ui.column {
 					w_full = true,
 					search.anchor(

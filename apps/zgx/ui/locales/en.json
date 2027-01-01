@@ -2283,6 +2283,22 @@
         "none_how": "One is made when you sign a plugin.",
         "failed": "Couldn't load your signing keys",
         "retry": "Try again"
+      },
+      "local_import": {
+        "label": "Local workspace",
+        "terms": "local import sessions chats projects signed out migrate merge sync",
+        "description": "Sessions and projects created while signed out stay on this computer until you import them into your account.",
+        "row_description": "Existing items in your account are skipped.",
+        "available_both": "{chats, plural, one {# session} other {# sessions}} and {spaces, plural, one {# project} other {# projects}} ready to import",
+        "available_chats": "{chats, plural, one {# session} other {# sessions}} ready to import",
+        "available_spaces": "{spaces, plural, one {# project} other {# projects}} ready to import",
+        "action": "Import",
+        "busy": "Importing…",
+        "done_title": "Local workspace imported",
+        "done_body": "Imported {chats, plural, one {# session} other {# sessions}} and {spaces, plural, one {# project} other {# projects}}.",
+        "partial_title": "Import finished with errors",
+        "partial_body": "{count, plural, one {# item} other {# items}} couldn't be imported. You can try again safely.",
+        "failed_title": "Couldn't import local workspace"
       }
     },
     "browser": {
