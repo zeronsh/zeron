@@ -46,6 +46,10 @@ impl Config {
     pub fn follows_bundle(&self) -> bool {
         self.managed
     }
+
+    pub fn session_home(&self) -> Option<PathBuf> {
+        self.home.clone().or_else(std::env::home_dir)
+    }
 }
 
 pub fn build_of(bin: &Path) -> Option<String> {

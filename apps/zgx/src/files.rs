@@ -845,8 +845,8 @@ impl Files {
                 if !self.is_local(target).await {
                     return Err("That device's Zeron is too old to make files. Update it, then try again.".into());
                 }
-                let root = opt_text(target.field("root")).ok_or("This session has no folder to make files in")?;
-                make(Path::new(&root), &relative, dir)?;
+                let root = local_root(target).ok_or("This session has no folder to make files in")?;
+                make(&root, &relative, dir)?;
                 Ok(Value::record([("status", Value::from("applied"))]))
             }
             Err(error) => Err(said(error)),
@@ -858,8 +858,8 @@ impl Files {
         if !self.is_local(target).await {
             return Err("That file is on another device".into());
         }
-        let root = opt_text(target.field("root")).ok_or("This session's folder isn't known")?;
-        let path = inside(Path::new(&root), &text(arg.field("path")))?;
+        let root = local_root(target).ok_or("This session's folder isn't known")?;
+        let path = inside(&root, &text(arg.field("path")))?;
         let opened = if reveal { reveal_in_finder(&path) } else { open::that_detached(&path) };
         opened.map_err(|error| error.to_string())?;
         Ok(Value::Nil)
@@ -1009,6 +1009,32 @@ fn kind(value: Option<&Value>) -> String {
         _ => "file",
     }
     .into()
+}
+
+fn local_root(target: &Value) -> Option<PathBuf> {
+    let root = opt_text(target.field("root"))?;
+    if Path::new(&root).is_absolute() {
+        return Some(root.into());
+    }
+    let engine = engine::get();
+    let config = engine.config()?;
+    expand_session_root(&root, &config.data_dir, config.session_home().as_deref())
+}
+
+fn expand_session_root(root: &str, data: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    use zeron_proto::projectless;
+
+    // Scratch paths are portable chat identifiers, even when the engine uses a custom data folder.
+    let (base, tail) = if projectless::is_scratch_cwd(root) {
+        let name = root.trim().strip_prefix(projectless::SCRATCH_ROOT)?.strip_prefix('/')?;
+        (data.join("scratch"), Path::new(name))
+    } else {
+        (home?.to_owned(), Path::new(root).strip_prefix("~").ok()?)
+    };
+    if !base.is_absolute() || !tail.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    Some(base.join(tail))
 }
 
 fn inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -1281,6 +1307,43 @@ mod tests {
         assert!(make(&dir, ".git/x", false).is_err());
         assert!(make(&dir, "missing/x.rs", false).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reveals_local_scratch_folders_and_files_in_the_engines_data_dir() {
+        use super::{expand_session_root, inside};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("staging");
+        let cwd = "~/.zeron/scratch/2027-01-01-abcd1234";
+        let folder = data.join("scratch/2027-01-01-abcd1234");
+        std::fs::create_dir_all(folder.join("media")).unwrap();
+        std::fs::write(folder.join("media/Scan.h"), "").unwrap();
+        let root = expand_session_root(cwd, &data, Some(&home)).unwrap();
+        for path in ["", "media", "media/Scan.h"] {
+            assert_eq!(inside(&root, path).unwrap(), folder.join(path).canonicalize().unwrap());
+        }
+        assert!(inside(&root, "../other").is_err());
+        assert!(inside(&root, "missing").is_err());
+        let missing = expand_session_root("~/.zeron/scratch/missing", &data, None).unwrap();
+        assert!(inside(&missing, "").is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn expands_home_roots_without_resolving_arbitrary_relative_paths() {
+        use super::expand_session_root;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let expand = |root| expand_session_root(root, &data, Some(&home));
+        assert_eq!(expand("~"), Some(home.clone()));
+        assert_eq!(expand("~/"), Some(home.clone()));
+        assert_eq!(expand("~/a project/src"), Some(home.join("a project/src")));
+        for bad in ["", "src", "~someone", "~/../outside", "~/.zeron/scratch/..", "~/.zeron/scratch/."] {
+            assert!(expand(bad).is_none(), "{bad}");
+        }
+        assert!(expand_session_root("~/src", &data, None).is_none());
     }
 
     #[test]
