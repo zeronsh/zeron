@@ -88,6 +88,13 @@ test("chimes: questions and failures ring at once", function()
 	expect(table.concat(played(app), ",")).to_be("request,attention")
 end)
 
+test("chimes: a muted failure does not silence a simultaneous question", function()
+	local app = open({ chat("q", "working", "t1"), chat("f", "working", "t1") })
+	app:set_state("settings_sound_attention", false)
+	publish(app, { chat("q", "input", "t1"), chat("f", "failed", "t1") })
+	expect(table.concat(played(app), ",")).to_be("request")
+end)
+
 test("chimes: Task completed off keeps done quiet, the rest still ring", function()
 	local app = open({ chat("a", "working", "t1") })
 	app:set_state("settings_sound_done", false)

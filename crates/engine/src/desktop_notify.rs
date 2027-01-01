@@ -19,7 +19,7 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::SeqCst)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ping {
     Done,
     Request,
@@ -112,8 +112,37 @@ impl ConnectivityNotificationState {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+pub(crate) struct SessionSounds {
+    done: bool,
+    request: bool,
+    attention: bool,
+}
+
+#[cfg(windows)]
+fn play_chime(ping: Ping) -> bool {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+    let wav: &[u8] = match ping {
+        Ping::Done => include_bytes!("../../../assets/sounds/done.wav"),
+        Ping::Request => include_bytes!("../../../assets/sounds/request.wav"),
+        Ping::Attention => include_bytes!("../../../assets/sounds/attention.wav"),
+    };
+    unsafe {
+        PlaySoundW(
+            wav.as_ptr().cast(),
+            std::ptr::null_mut(),
+            SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+        ) != 0
+    }
+}
+
 #[derive(Clone, Default)]
-pub struct ViewportFocus(Arc<Mutex<HashMap<String, Instant>>>);
+pub struct ViewportFocus {
+    focused: Arc<Mutex<HashMap<String, Instant>>>,
+    #[cfg(windows)]
+    pub(crate) sounds: tokio::sync::watch::Sender<SessionSounds>,
+}
 
 impl ViewportFocus {
     pub const TTL: Duration = Duration::from_secs(45);
@@ -124,7 +153,7 @@ impl ViewportFocus {
 
     fn set_at(&self, viewport: &str, focused: bool, now: Instant) {
         let mut map = self
-            .0
+            .focused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if focused {
@@ -140,7 +169,7 @@ impl ViewportFocus {
 
     fn any_at(&self, now: Instant) -> bool {
         let mut map = self
-            .0
+            .focused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.retain(|_, at| now.saturating_duration_since(*at) < Self::TTL);
@@ -279,6 +308,8 @@ struct Notifier {
     data_dir: PathBuf,
     device: String,
     focus: ViewportFocus,
+    #[cfg(windows)]
+    sounds: tokio::sync::watch::Receiver<SessionSounds>,
     post: Post,
     baselines: HashMap<String, SessionNotificationState>,
     settling: HashMap<String, (String, chrono::DateTime<chrono::Utc>)>,
@@ -291,6 +322,8 @@ impl Notifier {
         Self {
             data_dir,
             device,
+            #[cfg(windows)]
+            sounds: focus.sounds.subscribe(),
             focus,
             post,
             baselines: HashMap::new(),
@@ -364,7 +397,32 @@ impl Notifier {
         self.post_due(due);
     }
 
+    #[cfg(windows)]
+    fn chime(&self, pings: impl Iterator<Item = Ping>) -> Option<Ping> {
+        let sounds = self.sounds.borrow();
+        pings
+            .filter(|ping| match ping {
+                Ping::Done => sounds.done,
+                Ping::Request => sounds.request,
+                Ping::Attention => sounds.attention,
+            })
+            .max()
+    }
+
+    #[cfg(windows)]
+    fn play(&self, pings: impl Iterator<Item = Ping>) {
+        if let Some(ping) = self.chime(pings) {
+            std::thread::spawn(move || {
+                if !play_chime(ping) {
+                    tracing::warn!(?ping, "could not play session sound");
+                }
+            });
+        }
+    }
+
     fn post_due(&mut self, due: Vec<(String, Ping, String)>) {
+        #[cfg(windows)]
+        self.play(due.iter().map(|(_, ping, _)| *ping));
         if due.is_empty() || self.allowed().is_none() {
             return;
         }
@@ -380,7 +438,10 @@ impl Notifier {
     }
 
     fn connectivity(&mut self, state: ConnectivityState, now: Instant) {
-        if self.connectivity.update(state, true, now).is_none() || self.allowed().is_none() {
+        let ping = self.connectivity.update(state, true, now);
+        #[cfg(windows)]
+        self.play(ping.into_iter());
+        if ping.is_none() || self.allowed().is_none() {
             return;
         }
         let body = match state {
@@ -692,6 +753,93 @@ mod tests {
         focus.set_at("window", true, now);
         focus.set_at("window", false, now);
         assert!(!focus.any_at(now));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_chimes_follow_session_sound_settings_independently_of_focus() {
+        use zeron_rpc::methods::SET_VIEWPORT_FOCUS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(dir.path()).unwrap(),
+            Arc::new(crate::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = zeron_rpc::memory_client(core.rpc_service());
+        std::fs::write(
+            dir.path().join("ui-settings.json"),
+            r#"{"notificationsEnabled":false}"#,
+        )
+        .unwrap();
+        let params = |focused: bool, done: bool| {
+            serde_json::json!({
+                "viewportId": "zgx-main",
+                "focused": focused,
+                "sessionSounds": { "done": done, "request": true, "attention": true }
+            })
+        };
+        let reply = rpc
+            .call(SET_VIEWPORT_FOCUS, params(true, true))
+            .await
+            .unwrap();
+        assert!(reply.get("playsSessionSounds").is_none());
+        let mut notifier = Notifier::new(
+            dir.path().to_owned(),
+            core.device_id.clone(),
+            core.viewport_focus.clone(),
+            Box::new(zeron_notify::post),
+        );
+        assert!(notifier.allowed().is_none());
+        assert_eq!(notifier.chime([Ping::Done].into_iter()), None);
+        for (focused, done) in [(true, true), (false, true), (false, false)] {
+            let reply = rpc
+                .call(SET_VIEWPORT_FOCUS, params(focused, done))
+                .await
+                .unwrap();
+            assert_eq!(reply["playsSessionSounds"], true);
+            assert_eq!(notifier.focus.any(), focused);
+            assert_eq!(
+                notifier.chime([Ping::Done].into_iter()),
+                done.then_some(Ping::Done)
+            );
+        }
+        assert_eq!(
+            notifier.chime([Ping::Request].into_iter()),
+            Some(Ping::Request)
+        );
+        let now = Instant::now();
+        notifier.connectivity(ConnectivityState::Connected, now);
+        let outage = notifier.connectivity.update(
+            ConnectivityState::Reconnecting,
+            true,
+            now + Duration::from_secs(6),
+        );
+        assert_eq!(notifier.chime(outage.into_iter()), Some(Ping::Attention));
+        assert_eq!(
+            notifier.chime([Ping::Attention, Ping::Request].into_iter()),
+            Some(Ping::Attention)
+        );
+        let mut muted = params(false, true);
+        muted["sessionSounds"]["attention"] = false.into();
+        rpc.call(SET_VIEWPORT_FOCUS, muted).await.unwrap();
+        assert_eq!(notifier.chime(outage.into_iter()), None);
+        assert_eq!(
+            notifier.chime([Ping::Attention, Ping::Request].into_iter()),
+            Some(Ping::Request)
+        );
+        core.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "plays the three Windows session sounds"]
+    fn windows_plays_each_session_sound() {
+        for ping in [Ping::Done, Ping::Request, Ping::Attention] {
+            assert!(play_chime(ping), "Windows rejected {ping:?}");
+        }
     }
 
     #[test]
