@@ -2883,7 +2883,7 @@ const OR_KEY: &str = "sk-or-v1-0123456789abcdefZEROTESTkeyWXYZ";
 
 async fn key_server() -> MockServer {
     MockServer::start(|method, path, _| match (method, path) {
-        ("GET", "/api/v1/key") => (200, r#"{"data":{"label":"x"}}"#.into()),
+        ("GET", "/api/v1/key" | "/v1/key") => (200, r#"{"data":{"label":"x"}}"#.into()),
         _ => (404, String::new()),
     })
     .await
@@ -3052,6 +3052,37 @@ async fn opencode_keys_use_its_shape_and_opencode_2s_own_database_is_left_alone(
     assert_eq!(server.hits("GET"), 1, "only the first add was checked");
     let warned = accounts2.list(false).await.unwrap();
     assert!(warned.warnings.iter().any(|w| w.harness == HarnessId::Opencode && w.message.contains("own database")));
+}
+
+#[tokio::test]
+async fn a_trustedrouter_key_is_checked_at_trustedrouter_and_kept_for_opencode_only() {
+    const KEY: &str = "sk-tr-v1-0123456789abcdefZEROTESTkeyWXYZ";
+    let server = key_server().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (accounts, config) = accounts_with(tmp.path(), mocked(&server.base));
+    let snapshot = accounts
+        .add_api_key(HarnessId::Opencode, "trustedrouter", KEY, None)
+        .await
+        .unwrap();
+    assert_eq!(*lock(&server.hits), ["GET /v1/key"]);
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config.opencode_auth_file).unwrap())
+            .unwrap();
+    assert_eq!(
+        live,
+        serde_json::json!({ "trustedrouter": { "type": "api", "key": KEY } })
+    );
+    let row = rows(&snapshot, HarnessId::Opencode)
+        .into_iter()
+        .find(|a| a.provider.as_deref() == Some("trustedrouter"))
+        .unwrap();
+    assert_eq!(row.plan_label.as_deref(), Some("TrustedRouter"));
+    assert!(
+        accounts
+            .add_api_key(HarnessId::Pi, "trustedrouter", KEY, None)
+            .await
+            .is_err()
+    );
 }
 
 #[cfg(unix)]

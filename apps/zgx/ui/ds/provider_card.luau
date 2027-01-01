@@ -133,6 +133,7 @@ local KEY_PROVIDERS: { [string]: { mark: string, shape: string } } = {
 	openai = { mark = "provider-openai", shape = "sk-…" },
 	["openai-api"] = { mark = "provider-openai", shape = "sk-…" },
 	openrouter = { mark = "provider-openrouter", shape = "sk-or-…" },
+	trustedrouter = { mark = "provider-trustedrouter", shape = "sk-tr-…" },
 	google = { mark = "provider-gemini", shape = "AIza…" },
 	gemini = { mark = "provider-gemini", shape = "AIza…" },
 	xai = { mark = "provider-xai", shape = "xai-…" },

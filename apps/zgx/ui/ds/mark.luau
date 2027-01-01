@@ -13,6 +13,7 @@ export type Name =
 	| "provider-anthropic"
 	| "provider-openai"
 	| "provider-openrouter"
+	| "provider-trustedrouter"
 	| "provider-gemini"
 	| "provider-xai"
 	| "provider-deepseek"
@@ -35,6 +36,7 @@ local FILES: { [Name]: string } = {
 	["provider-anthropic"] = "provider-anthropic",
 	["provider-openai"] = "provider-openai",
 	["provider-openrouter"] = "provider-openrouter",
+	["provider-trustedrouter"] = "provider-trustedrouter",
 	["provider-gemini"] = "provider-gemini",
 	["provider-xai"] = "provider-xai",
 	["provider-deepseek"] = "provider-deepseek",
@@ -53,6 +55,7 @@ local MONO: { [Name]: boolean } = {
 	["provider-anthropic"] = true,
 	["provider-openai"] = true,
 	["provider-openrouter"] = true,
+	["provider-trustedrouter"] = true,
 	["provider-gemini"] = true,
 	["provider-xai"] = true,
 	["provider-deepseek"] = true,

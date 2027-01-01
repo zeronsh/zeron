@@ -41,6 +41,12 @@ fn key_check(provider: &str) -> Option<KeyCheck> {
             "/api/v1/key",
             KeyAuth::Bearer,
         ),
+        "trustedrouter" => check(
+            "TrustedRouter",
+            "https://api.trustedrouter.com",
+            "/v1/key",
+            KeyAuth::Bearer,
+        ),
         "google" | "gemini" => check(
             "Google",
             "https://generativelanguage.googleapis.com",
