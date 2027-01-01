@@ -377,6 +377,17 @@ pub struct ProviderSessionMark {
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
+    /// Messages up to `seen` that this session was never given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<HistoryRange>,
+}
+
+/// A run of messages, by the ids of its first and last entry.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryRange {
+    pub from: String,
+    pub through: String,
 }
 
 pub struct ListCache<T> {

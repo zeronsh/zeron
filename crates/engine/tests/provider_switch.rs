@@ -20,7 +20,18 @@ struct Fake {
     seen: Seen,
     gate: Option<Arc<Notify>>,
     failures: Arc<std::sync::atomic::AtomicUsize>,
+    steerable: bool,
+    takes_context: Option<Keeps>,
 }
+
+/// How an agent holds context added to its session without a turn.
+#[derive(Clone, Copy, PartialEq)]
+enum Keeps {
+    OnDisk,
+    InMemory,
+}
+
+const LIVE: &str = "live";
 
 #[async_trait]
 impl Harness for Fake {
@@ -31,7 +42,7 @@ impl Harness for Fake {
         self.name
     }
     fn supports_steering(&self) -> bool {
-        false
+        self.steerable
     }
     fn steering_mode(&self) -> SteeringMode {
         SteeringMode::TurnBoundary
@@ -45,9 +56,19 @@ impl Harness for Fake {
     async fn run(
         &self,
         request: RunRequest,
-        _: RunControls,
+        controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        self.seen.lock().unwrap().push((self.id, request));
+        let mut request = request;
+        if let Some(keeps) = self.takes_context
+            && let Some(context) = controls.turn.take_prior_context()
+        {
+            request.env.insert("CONTEXT".into(), context);
+            match keeps {
+                Keeps::OnDisk => controls.turn.note_context_saved(),
+                Keeps::InMemory => controls.turn.note_context_added(),
+            }
+        }
+        self.seen.lock().unwrap().push((self.id, request.clone()));
         let fail = self
             .failures
             .fetch_update(
@@ -69,7 +90,38 @@ impl Harness for Fake {
         let gate = self.gate.clone();
         let name = self.name;
         let id = self.id;
-        Ok(futures::stream::once(async move {
+        let steers = self.steerable.then(|| {
+            let seen = self.seen.clone();
+            let session = session.clone();
+            futures::stream::unfold(controls.steering, move |mut steering| {
+                let (seen, session, mut request) = (seen.clone(), session.clone(), request.clone());
+                async move {
+                    let steer = steering.recv().await?;
+                    request.env.clear();
+                    request.prompt = steer.prompt;
+                    request.resume = Some(LIVE.into());
+                    seen.lock().unwrap().push((id, request));
+                    let events = vec![
+                        Ok(AgentEvent::Steered {
+                            assistant_message_id: None,
+                            next_assistant_message_id: Some(uuid::Uuid::new_v4().to_string()),
+                        }),
+                        Ok(AgentEvent::TextDelta {
+                            text: format!("{name} live answer"),
+                        }),
+                        Ok(AgentEvent::Done {
+                            status: DoneStatus::Completed,
+                            result: None,
+                            error: None,
+                            session_id: Some(session),
+                        }),
+                    ];
+                    Some((futures::stream::iter(events), steering))
+                }
+            })
+            .flatten()
+        });
+        let first = futures::stream::once(async move {
             if let Some(gate) = gate {
                 gate.notified().await;
             }
@@ -93,8 +145,11 @@ impl Harness for Fake {
                 }),
             ]
         })
-        .flat_map(futures::stream::iter)
-        .boxed())
+        .flat_map(futures::stream::iter);
+        Ok(match steers {
+            Some(steers) => first.chain(steers).boxed(),
+            None => first.boxed(),
+        })
     }
 }
 
@@ -113,7 +168,24 @@ fn rig(gated: Option<HarnessId>) -> Rig {
 }
 
 fn rig_with(gated: Option<HarnessId>, codex_failures: usize) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
+    rig_in(tempfile::tempdir().unwrap(), gated, codex_failures, false, None)
+}
+
+fn steerable_rig() -> Rig {
+    rig_in(tempfile::tempdir().unwrap(), None, 0, true, None)
+}
+
+fn context_rig(keeps: Keeps) -> Rig {
+    rig_in(tempfile::tempdir().unwrap(), None, 0, true, Some(keeps))
+}
+
+fn rig_in(
+    dir: tempfile::TempDir,
+    gated: Option<HarnessId>,
+    codex_failures: usize,
+    steerable: bool,
+    takes_context: Option<Keeps>,
+) -> Rig {
     let seen: Seen = Arc::default();
     let gate = Arc::new(Notify::new());
     let registry = HarnessRegistry::new();
@@ -126,18 +198,22 @@ fn rig_with(gated: Option<HarnessId>, codex_failures: usize) -> Rig {
             failures: Arc::new(std::sync::atomic::AtomicUsize::new(
                 if id == CODEX { codex_failures } else { 0 },
             )),
+            steerable,
+            takes_context,
         }));
     }
     let core = EngineCore::assemble(dir.path(), Arc::new(registry), CLAUDE, None).unwrap();
-    core.workspace
-        .create_chat(
-            "main",
-            None,
-            Some(&core.device_id),
-            None,
-            Some("/tmp".into()),
-        )
-        .unwrap();
+    if core.workspace.chat("main").unwrap().is_none() {
+        core.workspace
+            .create_chat(
+                "main",
+                None,
+                Some(&core.device_id),
+                None,
+                Some("/tmp".into()),
+            )
+            .unwrap();
+    }
     Rig {
         core,
         seen,
@@ -172,6 +248,13 @@ fn run_request(harness: HarnessId, prompt: &str) -> RunRequest {
 }
 
 impl Rig {
+    async fn restart(self) -> Rig {
+        self.core.shutdown().await;
+        let Rig { core, _dir, .. } = self;
+        drop(core);
+        rig_in(_dir, None, 0, false, None)
+    }
+
     async fn wait_idle(&self, count: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while self.seen.lock().unwrap().len() < count
@@ -445,6 +528,8 @@ async fn a_switch_survives_an_engine_restart_and_a_retried_dispatch_writes_one_s
                 seen: seen.clone(),
                 gate: None,
                 failures: Arc::default(),
+                steerable: false,
+                takes_context: None,
             }));
         }
         EngineCore::assemble(dir, Arc::new(registry), CLAUDE, None).unwrap()
@@ -767,4 +852,180 @@ async fn a_switched_side_chat_counts_only_its_own_seams() {
     assert_eq!(rig.seams().len(), 1, "no seam for the side chat's first run");
     rig.turn(CODEX, "over to you", "u2").await;
     assert_eq!(rig.seams().len(), 2, "the side chat's own switch is marked");
+}
+
+fn holds_once(prompt: &str, needle: &str) {
+    assert_eq!(prompt.matches(needle).count(), 1, "{needle:?} in: {prompt}");
+}
+
+fn holds_none(prompt: &str, needles: &[&str]) {
+    for needle in needles {
+        assert!(!prompt.contains(needle), "unexpected {needle:?}: {prompt}");
+    }
+}
+
+#[tokio::test]
+async fn a_command_right_after_a_switch_leaves_the_history_to_the_next_message() {
+    let rig = rig(None);
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+
+    let command = rig.turn(CODEX, "/review the tests", "u2").await;
+    assert_eq!(command.prompt, "/review the tests", "a command is never wrapped");
+    let second = rig.turn(CODEX, "/compact", "u3").await;
+    assert_eq!(second.prompt, "/compact");
+
+    let next = rig.turn(CODEX, "What fruit?", "u4").await;
+    assert_eq!(next.resume.as_deref(), Some("codex-session"));
+    holds_once(&next.prompt, "PINEAPPLE");
+    holds_once(&next.prompt, "Claude answer");
+    holds_none(&next.prompt, &["/review", "/compact", "Codex answer"]);
+    assert!(next.prompt.ends_with("What fruit?"), "{}", next.prompt);
+
+    let after = rig.turn(CODEX, "thanks", "u5").await;
+    assert_eq!(after.prompt, "thanks", "delivered exactly once");
+}
+
+#[tokio::test]
+async fn a_command_right_after_a_switch_leaves_the_history_to_the_next_live_message() {
+    let rig = steerable_rig();
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+
+    assert_eq!(rig.turn(CODEX, "/review", "u2").await.prompt, "/review");
+    let second = rig.turn(CODEX, "/compact", "u3").await;
+    assert_eq!(second.resume.as_deref(), Some(LIVE));
+    assert_eq!(second.prompt, "/compact");
+
+    let before = rig.seen.lock().unwrap().len();
+    rig.core
+        .sessions
+        .steer("main", "What fruit?", Some("u4".into()))
+        .await
+        .unwrap();
+    rig.wait_idle(before + 1).await;
+    let next = rig.seen.lock().unwrap()[before].1.clone();
+    assert_eq!(next.resume.as_deref(), Some(LIVE));
+    holds_once(&next.prompt, "PINEAPPLE");
+    holds_none(&next.prompt, &["/review", "/compact", "Codex"]);
+    assert!(next.prompt.ends_with("What fruit?"), "{}", next.prompt);
+
+    assert_eq!(rig.turn(CODEX, "thanks", "u5").await.prompt, "thanks");
+    rig.core.sessions.interrupt("main").await.unwrap();
+    let cold = rig.turn(CODEX, "again", "u6").await;
+    assert_eq!(cold.resume.as_deref(), Some("codex-session"));
+    assert_eq!(cold.prompt, "again", "delivered exactly once");
+}
+
+#[tokio::test]
+async fn history_owed_after_a_command_survives_an_engine_restart() {
+    let rig = rig(None);
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+    rig.turn(CODEX, "/review", "u2").await;
+
+    let rig = rig.restart().await;
+    let next = rig.turn(CODEX, "What fruit?", "u3").await;
+    assert_eq!(next.resume.as_deref(), Some("codex-session"));
+    holds_once(&next.prompt, "PINEAPPLE");
+    holds_none(&next.prompt, &["/review"]);
+
+    let rig = rig.restart().await;
+    assert_eq!(rig.turn(CODEX, "thanks", "u4").await.prompt, "thanks");
+}
+
+#[tokio::test]
+async fn a_command_first_on_the_way_back_keeps_the_missed_messages_owed() {
+    let rig = rig(None);
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+    rig.turn(CODEX, "Remember MANGO", "u2").await;
+
+    let command = rig.turn(CLAUDE, "/review", "u3").await;
+    assert_eq!(command.resume.as_deref(), Some("claude-session"));
+    assert_eq!(command.prompt, "/review");
+
+    rig.turn(CODEX, "Remember PAPAYA", "u4").await;
+    rig.turn(CLAUDE, "/review again", "u5").await;
+
+    let next = rig.turn(CLAUDE, "Which fruits?", "u6").await;
+    assert_eq!(next.resume.as_deref(), Some("claude-session"));
+    for missed in ["Remember MANGO", "Remember PAPAYA"] {
+        holds_once(&next.prompt, missed);
+    }
+    holds_none(&next.prompt, &["PINEAPPLE", "/review", "Claude answer"]);
+    assert_eq!(rig.turn(CLAUDE, "thanks", "u7").await.prompt, "thanks");
+}
+
+#[tokio::test]
+async fn history_owed_to_one_agent_is_still_owed_after_visiting_another() {
+    let rig = rig(None);
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+    rig.turn(CODEX, "/review", "u2").await;
+    rig.turn(CLAUDE, "Remember MANGO", "u3").await;
+    let next = rig.turn(CODEX, "Which fruits?", "u4").await;
+    assert_eq!(next.resume.as_deref(), Some("codex-session"));
+    holds_once(&next.prompt, "Remember PINEAPPLE");
+    holds_once(&next.prompt, "Remember MANGO");
+    holds_none(&next.prompt, &["/review"]);
+}
+
+#[tokio::test]
+async fn a_command_that_clears_the_session_also_clears_the_history_owed_to_it() {
+    for clear in ["/clear", "/new"] {
+        let rig = rig(None);
+        rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+        rig.turn(CODEX, "/review", "u2").await;
+        rig.turn(CODEX, clear, "u3").await;
+        let next = rig.turn(CODEX, "a fresh topic", "u4").await;
+        assert_eq!(next.prompt, "a fresh topic", "after {clear}");
+    }
+}
+
+fn context(request: &RunRequest) -> &str {
+    request.env.get("CONTEXT").map_or("", String::as_str)
+}
+
+#[tokio::test]
+async fn an_agent_that_can_take_context_runs_the_command_with_the_history() {
+    let rig = context_rig(Keeps::OnDisk);
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+
+    let command = rig.turn(CODEX, "/review", "u2").await;
+    assert_eq!(command.prompt, "/review", "the command itself is untouched");
+    holds_once(context(&command), "Remember PINEAPPLE");
+    holds_none(context(&command), &["/review", "final request"]);
+
+    let next = rig.turn(CODEX, "What fruit?", "u3").await;
+    assert_eq!(next.resume.as_deref(), Some(LIVE));
+    assert_eq!(next.prompt, "What fruit?", "already in the session");
+
+    let back = rig.turn(CLAUDE, "/review", "u4").await;
+    assert_eq!(back.resume.as_deref(), Some("claude-session"));
+    holds_once(context(&back), "What fruit?");
+    holds_none(context(&back), &["PINEAPPLE"]);
+
+    let rig = rig.restart().await;
+    assert_eq!(rig.turn(CLAUDE, "thanks", "u5").await.prompt, "thanks");
+}
+
+#[tokio::test]
+async fn context_an_agent_never_wrote_down_is_sent_again_after_a_restart_only() {
+    let rig = context_rig(Keeps::InMemory);
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+    let command = rig.turn(CODEX, "/review", "u2").await;
+    holds_once(context(&command), "Remember PINEAPPLE");
+    let live = rig.turn(CODEX, "What fruit?", "u3").await;
+    assert_eq!(live.resume.as_deref(), Some(LIVE));
+    assert_eq!(live.prompt, "What fruit?", "the live process has it");
+
+    let rig = rig.restart().await;
+    let next = rig.turn(CODEX, "Still there?", "u4").await;
+    holds_once(&next.prompt, "Remember PINEAPPLE");
+    assert_eq!(rig.turn(CODEX, "thanks", "u5").await.prompt, "thanks");
+}
+
+#[tokio::test]
+async fn a_command_that_clears_the_session_is_not_given_the_history() {
+    let rig = context_rig(Keeps::OnDisk);
+    rig.turn(CLAUDE, "Remember PINEAPPLE", "u1").await;
+    let clear = rig.turn(CODEX, "/new", "u2").await;
+    assert_eq!(context(&clear), "");
+    assert_eq!(rig.turn(CODEX, "a fresh topic", "u3").await.prompt, "a fresh topic");
 }

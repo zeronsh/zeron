@@ -1,5 +1,6 @@
 mod catalog;
 pub(crate) use catalog::provider_name;
+pub(crate) mod history;
 mod mcp;
 pub(crate) mod normalize;
 pub(crate) mod rpc;
@@ -122,6 +123,7 @@ impl PiHarness {
             &["--no-session".into()],
             None,
             &[],
+            None,
             &crate::catalog_env::get(HarnessId::Pi),
         )?;
         let (mut tx, rx) = tokio::sync::oneshot::channel();
@@ -146,6 +148,7 @@ impl PiHarness {
         args: &[String],
         mcp: Option<&zeron_proto::McpServer>,
         extra_mcp: &[zeron_proto::McpServer],
+        history: Option<&history::PriorHistory>,
         run_env: &std::collections::BTreeMap<String, String>,
     ) -> Result<Process, HarnessError> {
         let exe = self.resolve_executable()?;
@@ -169,6 +172,7 @@ impl PiHarness {
             cwd,
             mcp,
             extra_mcp,
+            history,
             run_env,
         })
     }
@@ -182,6 +186,7 @@ pub(crate) struct Launch<'a> {
     pub cwd: &'a Path,
     pub mcp: Option<&'a zeron_proto::McpServer>,
     pub extra_mcp: &'a [zeron_proto::McpServer],
+    pub history: Option<&'a history::PriorHistory>,
     pub run_env: &'a std::collections::BTreeMap<String, String>,
 }
 pub(crate) fn spawn(launch: Launch<'_>) -> Result<Process, HarnessError> {
@@ -201,7 +206,7 @@ pub(crate) fn spawn(launch: Launch<'_>) -> Result<Process, HarnessError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let scratch = self::mcp::configure_all(&mut cmd, launch.mcp, launch.extra_mcp)?;
+    let scratch = self::mcp::configure_all(&mut cmd, launch.mcp, launch.extra_mcp, launch.history)?;
     let child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
         crate::executable::spawn_error(e, Some(launch.cwd), || {
             crate::executable::binary_hint(launch.exe)
@@ -289,6 +294,24 @@ impl Process {
                 self.dialogs.request(self.transport.client.clone(), &frame);
             } else {
                 backlog.push(frame);
+            }
+        }
+    }
+    /// Whether the extension put the earlier conversation into the session.
+    pub(crate) async fn confirm_history(
+        &mut self,
+        history: &history::PriorHistory,
+        backlog: &mut Vec<Value>,
+    ) -> Result<bool, HarnessError> {
+        match self.try_query(json!({"type":"get_entries"}), backlog).await? {
+            Ok(entries) if history.added_to(&entries) => Ok(true),
+            Ok(_) => {
+                tracing::warn!(agent = self.label, "earlier conversation was not added to the session");
+                Ok(false)
+            }
+            Err(error) => {
+                tracing::warn!(agent = self.label, %error, "could not confirm the earlier conversation");
+                Ok(false)
             }
         }
     }
@@ -449,11 +472,14 @@ impl Harness for PiHarness {
             args.extend(no_mcp_arg(version));
         }
         args.extend(append_system_prompt_args(&request));
+        let turn = controls.turn.clone();
+        let history = turn.take_prior_context().map(history::PriorHistory::new);
         let process = self.spawn(
             Path::new(&request.cwd),
             &args,
             request.mcp.as_ref(),
             &request.extra_mcp,
+            history.as_ref(),
             &request.env,
         )?;
         let (tx, rx) = mpsc::channel(256);
@@ -480,6 +506,8 @@ impl Harness for PiHarness {
                 session: String::new(),
                 assistant: uuid::Uuid::new_v4().to_string(),
                 lost_context,
+                history,
+                turn,
                 recheck_state: false,
                 state_deadline: None,
                 idle_queue_timeout,
@@ -545,6 +573,8 @@ struct Runner {
     session: String,
     assistant: String,
     lost_context: Option<String>,
+    history: Option<history::PriorHistory>,
+    turn: crate::TurnControl,
     recheck_state: bool,
     state_deadline: Option<tokio::time::Instant>,
     idle_queue_timeout: Duration,
@@ -649,6 +679,11 @@ impl Runner {
             commands: catalog::commands(&commands),
         })
         .await?;
+        if let Some(history) = self.history.take()
+            && self.process.confirm_history(&history, backlog).await?
+        {
+            self.turn.note_context_added();
+        }
         self.process
             .query(json!({"type":"get_state"}), backlog)
             .await
@@ -941,6 +976,10 @@ impl Runner {
         let file = data["sessionFile"].as_str().map(Path::new);
         if let Some(file) = file {
             self.store.remember(&self.session, file)?;
+        }
+        // Pi keeps a new session in memory until its first model turn.
+        if self.turn.context_added() && (changed || file.is_some_and(Path::exists)) {
+            self.turn.note_context_saved();
         }
         if changed {
             self.started(data["model"]["id"].as_str().unwrap_or("default").into())

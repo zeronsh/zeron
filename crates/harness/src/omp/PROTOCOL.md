@@ -1,8 +1,8 @@
 # Oh My Pi RPC contract used by Zeron
 
 Zeron drives `omp --mode rpc-ui --allow-home` (Oh My Pi ≥ 18.11.0) over JSONL
-stdio. OMP's RPC is a superset of Pi's, so the transport, normalizer, dialogs and
-MCP extension are shared with `../pi`. The lifecycle is OMP's own; this file lists
+stdio. OMP's RPC is a superset of Pi's, so the transport, normalizer, dialogs,
+MCP and history extensions are shared with `../pi`. The lifecycle is OMP's own; this file lists
 only where it differs from `../pi/PROTOCOL.md`. Upstream reference:
 `docs/rpc.md` in `can1357/oh-my-pi`.
 

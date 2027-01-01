@@ -1433,3 +1433,118 @@ fn a_stop_the_engine_dies_before_settling_is_not_revived() {
         core.shutdown().await;
     });
 }
+
+async fn command_then_message(core: &EngineCore) {
+    queue_run(core, "/review", "msg-user-2");
+    wait_for(|| complete_assistant_count(core) == 2, "the command").await;
+    queue_run(core, "what was the code?", "msg-user-3");
+    wait_for(|| complete_assistant_count(core) == 3, "the next message").await;
+    queue_run(core, "thanks", "msg-user-4");
+    wait_for(|| complete_assistant_count(core) == 4, "the last message").await;
+}
+
+fn assert_history_came_once(prompts: &[String]) {
+    let [command, next, last] = prompts else {
+        panic!("three turns: {prompts:#?}");
+    };
+    assert_eq!(command, "/review");
+    assert_eq!(next.matches("remember code OBSIDIAN").count(), 1, "{next}");
+    assert!(!next.contains("/review"), "{next}");
+    assert!(next.ends_with("\n\nwhat was the code?"), "{next}");
+    assert_eq!(last, "thanks");
+}
+
+#[tokio::test]
+async fn a_command_that_meets_a_rejected_resume_leaves_the_history_to_the_next_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data_dir(&tmp);
+    let requests: RequestLog = Default::default();
+    let core = assemble(
+        &dir,
+        ScriptedHarness {
+            requests: requests.clone(),
+            script: Arc::new(|request, call| {
+                Ok(match (call, request.resume.as_deref()) {
+                    (0, _) => completed_turn("hs-gone", "stored"),
+                    (_, Some("hs-gone")) => vec![AgentEvent::Done {
+                        status: DoneStatus::Errored,
+                        result: None,
+                        error: Some(
+                            "Mock exited unexpectedly (exit code 1): No conversation found with session ID: hs-gone".into(),
+                        ),
+                        session_id: None,
+                    }],
+                    _ => completed_turn("hs-fresh", "answer"),
+                })
+            }),
+        },
+    );
+    pre_title(&core);
+    queue_run(&core, "remember code OBSIDIAN", "msg-user-1");
+    wait_for(|| complete_assistant_count(&core) == 1, "first turn").await;
+    command_then_message(&core).await;
+    let prompts: Vec<String> = requests.lock().unwrap()[2..]
+        .iter()
+        .map(|r| r.prompt.clone())
+        .collect();
+    assert_history_came_once(&prompts);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_command_in_a_session_the_agent_replaced_leaves_the_history_to_the_next_message() {
+    struct Replacing(RequestLog);
+    #[async_trait]
+    impl Harness for Replacing {
+        fn id(&self) -> HarnessId {
+            HarnessId::Mock
+        }
+        fn display_name(&self) -> &str {
+            "Replacing"
+        }
+        fn supports_steering(&self) -> bool {
+            false
+        }
+        fn steering_mode(&self) -> SteeringMode {
+            SteeringMode::TurnBoundary
+        }
+        fn reasoning_levels(&self) -> &[ReasoningLevel] {
+            &[]
+        }
+        async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+            Ok(vec![])
+        }
+        async fn run(
+            &self,
+            request: RunRequest,
+            controls: RunControls,
+        ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+            let lost = request.resume.as_deref() == Some("hs-corrupt");
+            if lost {
+                controls.turn.note_session_lost();
+            }
+            let session = if lost || request.resume.is_some() {
+                "hs-fresh"
+            } else {
+                "hs-corrupt"
+            };
+            self.0.lock().unwrap().push(request);
+            let events = completed_turn(session, "answer");
+            Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed())
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = data_dir(&tmp);
+    let requests: RequestLog = Default::default();
+    let core = assemble(&dir, Replacing(requests.clone()));
+    pre_title(&core);
+    queue_run(&core, "remember code OBSIDIAN", "msg-user-1");
+    wait_for(|| complete_assistant_count(&core) == 1, "first turn").await;
+    command_then_message(&core).await;
+    let prompts: Vec<String> = requests.lock().unwrap()[1..]
+        .iter()
+        .map(|r| r.prompt.clone())
+        .collect();
+    assert_history_came_once(&prompts);
+    core.shutdown().await;
+}

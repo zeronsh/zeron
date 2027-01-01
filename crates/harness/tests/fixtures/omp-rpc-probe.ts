@@ -56,7 +56,8 @@ export default function(pi) {
         }
         msg.content.push({type:'text',text:''});
         stream.push({type:'text_start',contentIndex:0,partial:msg});
-        msg.content[0].text = 'MOCK:'+(asked ?? system ?? echo ?? (gate ? batch.join('|') : text));
+        const recalled = text.startsWith('recall') ? JSON.stringify(context.messages.filter(m => m.role !== 'assistant')).match(/FRUIT:[A-Z]+/g) || [] : [];
+        msg.content[0].text = 'MOCK:'+(asked ?? system ?? echo ?? (gate ? batch.join('|') : [text, ...recalled].join(' ')));
         stream.push({type:'text_delta',contentIndex:0,delta:msg.content[0].text,partial:msg});
         stream.push({type:'text_end',contentIndex:0,content:msg.content[0].text,partial:msg});
         stream.push({type:'done',reason:'stop',message:msg});stream.end();

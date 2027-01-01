@@ -63,6 +63,10 @@ pub struct TurnControl {
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
     resume_path: Option<tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>>,
     recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    session_lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    prior_context: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    context_added: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    context_saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TurnControl {
@@ -203,6 +207,64 @@ impl TurnControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
+    }
+
+    /// The agent could not restore the session and started an empty one.
+    pub fn note_session_lost(&self) {
+        self.session_lost
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn session_lost(&self) -> bool {
+        self.session_lost.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Earlier conversation the session lacks, for a first prompt that cannot
+    /// carry it (a native command). A harness that can add it to the session
+    /// without a model turn takes it; the others leave it, and the engine sends
+    /// it with the next ordinary message.
+    pub fn set_prior_context(&self, context: Option<String>) {
+        *self
+            .prior_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = context;
+    }
+
+    pub fn has_prior_context(&self) -> bool {
+        self.prior_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub fn take_prior_context(&self) -> Option<String> {
+        self.prior_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// The live process has the prior context, so this run must not send it again.
+    pub fn note_context_added(&self) {
+        self.context_added
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn context_added(&self) -> bool {
+        self.context_added
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The prior context is stored with the session and survives a resume.
+    pub fn note_context_saved(&self) {
+        self.note_context_added();
+        self.context_saved
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn context_saved(&self) -> bool {
+        self.context_saved
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn set_background(&self, tasks: usize) {
