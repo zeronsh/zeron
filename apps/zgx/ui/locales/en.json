@@ -95,7 +95,7 @@
       "confirm_delete_one": "Delete \"{name}\" for good?",
       "confirm_delete_many": "Delete {n} items for good?",
       "collapse_all_folders": "Collapse All Folders",
-      "show_ignored_files": "Show Ignored Files",
+      "show_ignored_files": "Show Hidden and Ignored Files",
       "new_folder_name": "New folder's name",
       "new_file_name": "New file's name",
       "rename_named": "Rename {name}",
