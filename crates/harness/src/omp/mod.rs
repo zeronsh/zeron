@@ -1,5 +1,6 @@
 mod catalog;
 pub(crate) mod sessions;
+mod workers;
 
 use crate::{
     Harness, HarnessError, RunControls,
@@ -384,6 +385,8 @@ impl Harness for OmpHarness {
                 tx,
                 request,
                 norm: Normalizer::for_omp(LABEL),
+                workers: Default::default(),
+                watching_workers: false,
                 active: true,
                 interrupted: false,
                 initial_pending: true,
@@ -418,6 +421,9 @@ impl Harness for OmpHarness {
             if let Err(error) = result {
                 runner.norm.error = Some(runner.process.failure_message(error).await);
             }
+            for event in runner.workers.disconnect() {
+                let _ = runner.emit(event).await;
+            }
             runner.process.shutdown(kill_grace).await;
             let _ = runner.finish().await;
         });
@@ -433,6 +439,8 @@ struct Runner {
     tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     request: RunRequest,
     norm: Normalizer,
+    workers: workers::Workers,
+    watching_workers: bool,
     active: bool,
     interrupted: bool,
     initial_pending: bool,
@@ -533,6 +541,98 @@ impl Runner {
             .query(json!({"type":"get_state"}), backlog)
             .await
     }
+    /// Subagents are an optional OMP capability, independent of protocol v2.
+    /// Use the already authenticated session transport; never open a worker-
+    /// supplied path, load another session or issue a worker control command.
+    async fn watch_workers(&mut self, backlog: &mut Vec<Value>) -> Result<(), HarnessError> {
+        if self.request.disable_native_subagents {
+            return Ok(());
+        }
+        let end = tokio::time::Instant::now() + Duration::from_secs(3);
+        let result = tokio::time::timeout_at(
+            end,
+            self.process.query(
+                json!({"type":"set_subagent_subscription","level":"events"}),
+                backlog,
+            ),
+        )
+        .await;
+        if !matches!(result,Ok(Ok(ref data)) if data["level"]=="events") {
+            tracing::debug!("OMP worker event subscription unavailable");
+            return Ok(());
+        }
+        self.watching_workers = true;
+        let Ok(Ok(roster)) = tokio::time::timeout_at(
+            end,
+            self.process.query(json!({"type":"get_subagents"}), backlog),
+        )
+        .await
+        else {
+            return Ok(());
+        };
+        for worker in roster["subagents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(workers::MAX_LIVE)
+        {
+            let Some(id) = worker["id"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 512)
+            else {
+                continue;
+            };
+            if !matches!(worker["status"].as_str(), Some("pending" | "running")) {
+                continue;
+            }
+            // If we already captured the start, its complete live stream is
+            // in the queue. Do not replay the same transcript a second time.
+            if backlog.iter().any(|f| {
+                f["type"] == "subagent_lifecycle"
+                    && f["payload"]["status"] == "started"
+                    && f["payload"]["id"] == id
+            }) {
+                continue;
+            }
+            let start = self.workers.start(&self.session, worker);
+            if start.is_empty() {
+                continue;
+            }
+            for ev in start {
+                self.emit(ev).await?;
+            }
+            let result = tokio::time::timeout_at(
+                end,
+                self.process.query(
+                    json!({"type":"get_subagent_messages","subagentId":id,"fromByte":0}),
+                    backlog,
+                ),
+            )
+            .await;
+            let events = match result {
+                Ok(Ok(history))
+                    if worker["sessionFile"]
+                        .as_str()
+                        .is_some_and(|f| history["sessionFile"] == f)
+                        && history["fromByte"] == 0
+                        && history["nextByte"]
+                            .as_u64()
+                            .is_some_and(|size| size <= 8 * 1024 * 1024)
+                        && history["messages"]
+                            .as_array()
+                            .is_some_and(|m| m.len() <= 2048) =>
+                {
+                    self.workers
+                        .hydrate(id, history["messages"].as_array().expect("checked above"))
+                }
+                _ => self.workers.history_unavailable(id),
+            };
+            for ev in events {
+                self.emit(ev).await?;
+            }
+        }
+        Ok(())
+    }
     async fn configure(
         &mut self,
         request: &RunRequest,
@@ -628,12 +728,14 @@ impl Runner {
         if let Some(message) = self.lost_context.take() {
             self.emit(AgentEvent::Error { message }).await?;
         }
+        self.watch_workers(&mut backlog).await?;
         for frame in backlog {
             if frame["type"] == "extension_ui_request" && frame["method"] == "notify" {
                 continue;
             }
             self.frame(frame).await?;
         }
+        self.workers.end_hydration();
         let images = self
             .images(&self.request.prompt, &self.request.attachments)
             .await;
@@ -751,6 +853,9 @@ impl Runner {
             self.store.remember(&self.session, Path::new(file))?;
         }
         if changed {
+            for ev in self.workers.disconnect() {
+                self.emit(ev).await?;
+            }
             self.started(data["model"]["id"].as_str().unwrap_or("default").into())
                 .await?;
         }
@@ -792,6 +897,14 @@ impl Runner {
     }
     async fn frame(&mut self, frame: Value) -> Result<(), HarnessError> {
         match string(&frame, "type") {
+            "subagent_lifecycle" | "subagent_progress" | "subagent_event" => {
+                if self.watching_workers {
+                    for event in self.workers.observe(&self.session, &frame) {
+                        self.emit(event).await?;
+                    }
+                }
+                return Ok(());
+            }
             "extension_ui_request" => {
                 if !self.active {
                     ui::Dialogs::new(LABEL).request(self.process.transport.client.clone(), &frame);

@@ -14,6 +14,7 @@ use std::{
 const MAX_FRAME: usize = 1024 * 1024;
 static V2: AtomicBool = AtomicBool::new(false);
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
+static WATCHING: AtomicBool = AtomicBool::new(false);
 static STATES: AtomicU64 = AtomicU64::new(0);
 
 fn emit(v: Value) {
@@ -43,6 +44,62 @@ fn ack(v: &Value) {
 }
 fn failure(v: &Value, error: &str) {
     emit(json!({"type":"response","id":v["id"],"command":v["type"],"success":false,"error":error}));
+}
+fn life(id: &str, owner: &str, status: &str) {
+    emit(
+        json!({"type":"subagent_lifecycle","payload":{"id":id,"agent":"Reviewer",
+        "parentToolCallId":owner,"agentSource":"project","description":id,"status":status,"index":0}}),
+    )
+}
+fn child(id: &str, event: Value) {
+    emit(json!({"type":"subagent_event","payload":{"id":id,"event":event}}))
+}
+fn assistant(text: &str, stamp: i64) -> Value {
+    json!({"role":"assistant","timestamp":stamp,"content":[{"type":"text","text":text}],"stopReason":"stop"})
+}
+fn workers_demo() {
+    let owner = "parallel-task";
+    child(
+        "unregistered",
+        json!({"type":"message_end","message":assistant("wrong worker",1)}),
+    );
+    for id in ["Alfa", "Beta"] {
+        life(id, owner, "started");
+        life(id, owner, "started");
+    }
+    for (id, text) in [("Alfa", "first"), ("Beta", "second")] {
+        child(
+            id,
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+        );
+        child(
+            id,
+            json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":text}}),
+        );
+        child(
+            id,
+            json!({"type":"tool_execution_start","toolName":"read","toolCallId":"same-tool-id","args":{"path":id}}),
+        );
+    }
+    for (id, text, status) in [
+        ("Beta", "second", "aborted"),
+        ("Alfa", "first", "completed"),
+    ] {
+        child(
+            id,
+            json!({"type":"tool_execution_end","toolName":"read","toolCallId":"same-tool-id","result":{"content":[{"type":"text","text":id}]},"isError":false}),
+        );
+        child(
+            id,
+            json!({"type":"message_end","message":assistant(text,2)}),
+        );
+        life(id, "wrong-owner", "failed");
+        life(id, owner, status);
+        child(
+            id,
+            json!({"type":"message_end","message":assistant("late",3)}),
+        );
+    }
 }
 fn prompt_result(id: &str, invoked: bool, status: &str, settled: bool) {
     let mut frame = json!({"type":"prompt_result","id":id,"agentInvoked":invoked,"status":status,"sessionSettled":settled});
@@ -128,6 +185,19 @@ impl Run {
                     {
                         std::thread::sleep(Duration::from_millis(5));
                     }
+                }
+                if text == "worker-demo" {
+                    workers_demo();
+                } else if text == "snapshot-demo" {
+                    child(
+                        "Existing",
+                        json!({"type":"message_start","message":{"role":"assistant","timestamp":12}}),
+                    );
+                    child(
+                        "Existing",
+                        json!({"type":"message_end","message":assistant(" new",12)}),
+                    );
+                    life("Existing", "batch-1", "completed");
                 }
                 if text == "slow" {
                     for _ in 0..100 {
@@ -356,6 +426,37 @@ fn main() {
             "set_thinking_level" => {
                 thinking = v["level"].as_str().unwrap().into();
                 ack(&v);
+            }
+            "set_subagent_subscription" => {
+                std::fs::write("worker-subscription", v["level"].as_str().unwrap_or("")).unwrap();
+                if Path::new("no-workers").exists() {
+                    failure(&v, "Unknown command: set_subagent_subscription");
+                } else {
+                    WATCHING.store(v["level"] == "events", Ordering::SeqCst);
+                    response(&v, json!({"level":v["level"]}));
+                }
+            }
+            "get_subagents" => {
+                assert!(WATCHING.load(Ordering::SeqCst));
+                let rows = if Path::new("initial-roster").exists() {
+                    json!([{"id":"Existing","index":1,"agent":"Scout","agentSource":"bundled",
+                        "status":"running","parentToolCallId":"batch-1","sessionFile":"/opaque/from-rpc"}])
+                } else {
+                    json!([])
+                };
+                response(&v, json!({"subagents":rows}));
+            }
+            "get_subagent_messages" => {
+                assert_eq!(v["subagentId"], "Existing");
+                assert!(v["sessionFile"].is_null());
+                assert_eq!(v["fromByte"], 0);
+                let old = assistant("history", 11);
+                child("Existing", json!({"type":"message_end","message":old}));
+                response(
+                    &v,
+                    json!({"sessionFile":"/opaque/from-rpc","fromByte":0,"nextByte":175,"reset":false,
+                    "messages":[{"role":"user","content":"review","timestamp":10},old]}),
+                );
             }
             "set_steering_mode" => {
                 run.steering_all.store(v["mode"] == "all", Ordering::SeqCst);

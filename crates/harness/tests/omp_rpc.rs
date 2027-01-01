@@ -1071,3 +1071,91 @@ async fn a_model_switch_applies_to_the_live_process() {
     assert!(text.contains("reply:mock/medium|"), "{text}");
     assert!(text.contains("reply:mock-2/high|"), "{text}");
 }
+
+#[tokio::test]
+async fn worker_branches_keep_parallel_role_transcripts_and_terminals_separate() {
+    use std::collections::HashMap;
+    let events = collect("worker-demo").await;
+    assert_eq!(text(&events), "reply:worker-demo");
+    let mut keys = HashMap::new();
+    let mut children = HashMap::<String, Vec<AgentEvent>>::new();
+    for ev in events {
+        match ev {
+            AgentEvent::ToolCall {
+                id,
+                call:
+                    zeron_proto::ToolCall::Unknown {
+                        name,
+                        input: Some(input),
+                    },
+            } if name.starts_with("Agent: ") => {
+                assert!(name.starts_with("Agent: Reviewer"));
+                assert_eq!(input["agentSource"], "project");
+                assert_eq!(input["parentToolCallId"], "parallel-task");
+                assert!(
+                    keys.insert(input["workerId"].as_str().unwrap().to_owned(), id)
+                        .is_none()
+                );
+            }
+            AgentEvent::Subagent {
+                parent_tool_use_id,
+                event,
+            } => children.entry(parent_tool_use_id).or_default().push(*event),
+            _ => {}
+        }
+    }
+    assert_eq!(keys.len(), 2);
+    assert_eq!(children.len(), 2);
+    assert_ne!(keys["Alfa"], keys["Beta"]);
+    for (id, expected, status) in [
+        ("Alfa", "first", DoneStatus::Completed),
+        ("Beta", "second", DoneStatus::Interrupted),
+    ] {
+        let lane = &children[&keys[id]];
+        assert_eq!(text(lane), expected);
+        assert_eq!(dones(lane), [status]);
+        assert!(lane.iter().any(|e|matches!(e,AgentEvent::ToolResult{id:tool,output:Some(s),..} if tool=="same-tool-id" && s==id)));
+    }
+}
+
+#[tokio::test]
+async fn active_roster_rehydrates_history_then_appends_only_new_live_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("initial-roster"), "").unwrap();
+    let h = harness().with_session_store(dir.path().join("index"));
+    let events = collect_in(&h, request(dir.path(), "snapshot-demo")).await;
+    assert_eq!(text(&events), "reply:snapshot-demo");
+    let children = events
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent { event, .. } => Some(*event),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(text(&children), "history new");
+    assert_eq!(dones(&children), [DoneStatus::Completed]);
+    assert!(
+        children
+            .iter()
+            .any(|e| matches!(e,AgentEvent::UserMessage{text} if text=="review"))
+    );
+}
+#[tokio::test]
+async fn absent_or_disabled_worker_support_preserves_the_parent_chat() {
+    for disabled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("no-workers"), "").unwrap();
+        let mut req = request(dir.path(), "worker-demo");
+        req.disable_native_subagents = disabled;
+        let h = harness().with_session_store(dir.path().join("index"));
+        let events = collect_in(&h, req).await;
+        assert_eq!(text(&events), "reply:worker-demo");
+        assert_eq!(dones(&events), [DoneStatus::Completed]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Subagent { .. } | AgentEvent::Error { .. }))
+        );
+        assert_eq!(dir.path().join("worker-subscription").exists(), !disabled);
+    }
+}
