@@ -88,27 +88,81 @@ local function trim(s: string): string
 	return (string.gsub(string.gsub(s, "^%s+", ""), "%s+$", ""))
 end
 
+local function windows_path(path: string): boolean
+	return string.match(path, "^[A-Za-z]:[/\\]") ~= nil or string.match(path, "^[/\\][/\\][^/\\]") ~= nil
+end
+
+local function normalize_path(path: string): string
+	if windows_path(path) then
+		path = string.gsub(path, "\\", "/")
+		if string.sub(path, 1, 2) == "//" then
+			path = "//" .. string.gsub(string.sub(path, 3), "/+", "/")
+		else
+			path = string.gsub(string.gsub(path, "/+", "/"), "^%l", string.upper)
+		end
+	end
+	if string.match(path, "^/+$") then
+		return "/"
+	end
+	if string.match(path, "^[A-Z]:/$") then
+		return path
+	end
+	return (string.gsub(path, "/+$", ""))
+end
+
+local function path_prefix(folder: string): string
+	return if string.sub(folder, -1) == "/" then folder else folder .. "/"
+end
+
+local function under(path: string, folder: string): string?
+	if path == folder then
+		return ""
+	end
+	if folder == "/" and string.match(path, "^//[^/]") then
+		return nil
+	end
+	local prefix = path_prefix(folder)
+	if string.sub(path, 1, #prefix) == prefix then
+		return string.sub(path, #prefix + 1)
+	end
+	return nil
+end
+
+local function checkout_path(path: string): string?
+	path = normalize_path(path)
+	local windows = windows_path(path)
+	-- Require a UNC server and share, excluding device namespaces.
+	if (not windows and string.sub(path, 1, 1) ~= "/")
+		or (windows and string.sub(path, 1, 2) == "//" and not string.match(path, "^//[^/?]+/[^/]+"))
+		or (windows and string.find(path, ":", 3, true))
+	then
+		return nil
+	end
+	for part in string.gmatch(path, "[^/\\]+") do
+		-- Win32 can trim trailing spaces and dots from a component.
+		if part == "." or part == ".." or (windows and string.match(part, "^%.[. ]*$")) then
+			return nil
+		end
+	end
+	return path
+end
+
 local folders: { string } = {}
 local function among(cwd: string): boolean
 	for _, f in folders do
-		local root = if string.sub(f, -1) == "/" then string.sub(f, 1, -2) else f
-		if cwd == root or string.sub(cwd, 1, #root + 1) == root .. "/" then
+		local root = checkout_path(f)
+		if root and under(cwd, root) then
 			return true
 		end
 	end
 	return false
 end
 
-local function check_cwd(cwd: any): string
-	if type(cwd) ~= "string" or cwd == "" or string.sub(cwd, 1, 1) ~= "/" then
+local function check_cwd(value: any): string
+	local cwd = if type(value) == "string" then checkout_path(value) else nil
+	if not cwd then
 		error("no_checkout: This chat has no folder to look in", 0)
 	end
-	for part in string.gmatch(cwd, "[^/]+") do
-		if part == "." or part == ".." then
-			error("no_checkout: This chat has no folder to look in", 0)
-		end
-	end
-	cwd = if #cwd > 1 and string.sub(cwd, -1) == "/" then string.sub(cwd, 1, -2) else cwd
 	if not among(cwd) then
 		folders = zeron.folders():await() or {}
 	end
@@ -966,16 +1020,6 @@ type Watched = {
 }
 local watched: { [string]: Watched } = {}
 
-local function under(path: string, folder: string): string?
-	if path == folder then
-		return ""
-	end
-	if string.sub(path, 1, #folder + 1) == folder .. "/" then
-		return string.sub(path, #folder + 2)
-	end
-	return nil
-end
-
 local function moved_in(rel: string, shared: boolean): boolean
 	if string.sub(rel, -5) == ".lock" then
 		return false
@@ -1065,8 +1109,13 @@ local function matters(w: Watched, changed: { [string]: any }): boolean
 		if paths == true then
 			return true
 		end
+		folder = normalize_path(folder)
+		local windows = windows_path(folder)
 		for _, rel in paths do
-			local path = if rel == "" then folder else folder .. "/" .. rel
+			if windows then
+				rel = string.gsub(rel, "\\", "/")
+			end
+			local path = if rel == "" then folder else path_prefix(folder) .. rel
 			local in_dir = under(path, w.dir)
 			if in_dir then
 				if moved_in(in_dir, false) then
@@ -1090,7 +1139,7 @@ local function matters(w: Watched, changed: { [string]: any }): boolean
 	return #tree > 0 and kept(w, tree)
 end
 
-local function keep_watched(cwd: string)
+local function keep_watched(cwd: string, requested_cwd: string)
 	local now = os.time()
 	for root, w in watched do
 		for c, at in w.cwds do
@@ -1104,8 +1153,8 @@ local function keep_watched(cwd: string)
 		end
 	end
 	for _, w in watched do
-		if w.cwds[cwd] then
-			w.cwds[cwd] = now
+		if w.cwds[requested_cwd] then
+			w.cwds[requested_cwd] = now
 			return
 		end
 	end
@@ -1115,9 +1164,10 @@ local function keep_watched(cwd: string)
 	if not root or not dir or not common then
 		return
 	end
+	root, dir, common = normalize_path(root), normalize_path(dir), normalize_path(common)
 	local w = watched[root]
 	if w then
-		w.cwds[cwd] = now
+		w.cwds[requested_cwd] = now
 		return
 	end
 	local folders = { root }
@@ -1132,7 +1182,7 @@ local function keep_watched(cwd: string)
 			table.insert(folders, f)
 		end
 	end
-	local made: Watched = { root = root, dir = dir, common = common, stop = function() end, cwds = { [cwd] = now }, ignored = {} }
+	local made: Watched = { root = root, dir = dir, common = common, stop = function() end, cwds = { [requested_cwd] = now }, ignored = {} }
 	made.stop = zeron.watch(folders, function(changed: any)
 		if watched[root] ~= made then
 			return
@@ -1153,7 +1203,8 @@ zeron.serve("status", function(args: any): any
 	local cwd = check_cwd(args.cwd)
 	local s = status(cwd)
 	if args.watch then
-		local ok, why = pcall(keep_watched, cwd)
+		-- Subscribers match the cwd in change notifications against the original request.
+		local ok, why = pcall(keep_watched, cwd, args.cwd)
 		if not ok then
 			print(`watching {cwd}: {why}`)
 		end
