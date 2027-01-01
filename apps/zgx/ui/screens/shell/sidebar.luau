@@ -19,6 +19,7 @@ local control = require("@ds/control")
 local locale = require("@ds/locale")
 local ds_session_row = require("@ds/session_row")
 local activity = require("@app/screens/shell/activity")
+local keys = require("@app/screens/shell/keys")
 
 export type Props = {
 	collapsed: State<boolean>,
@@ -1506,6 +1507,8 @@ M.Sidebar = ui.component(function(props: Props): Node
 		on_search = function()
 			view.palette:set(true)
 		end,
+		new_key = keys.key("shell.new_chat"),
+		search_key = keys.key("shell.palette"),
 		on_user = M.account.on_user,
 		user_open = M.account.user_open,
 		on_settings = M.account.on_settings,

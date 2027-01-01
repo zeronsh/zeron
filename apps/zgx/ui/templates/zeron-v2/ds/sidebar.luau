@@ -76,6 +76,8 @@ export type Props = {
 	top: number?,
 	on_new: ((project: string?, device: string?) -> ())?,
 	on_search: (() -> ())?,
+	new_key: (() -> string)?,
+	search_key: (() -> string)?,
 	pages: State<{ any }>?,
 	on_page: ((page: any) -> ())?,
 	on_archive: ((id: string) -> ())?,
@@ -1884,7 +1886,9 @@ return ui.component(function(props: Props): Node
 			lead = Icon { name = "plus", size = 16 },
 			words = line(label(function(): string
 				return locale.s("ds.sidebar.new_chat")
-			end, nil, "$font.weight.medium"), hint(ui.shortcut_text("cmd+n"))),
+			end, nil, "$font.weight.medium"), hint(function(): string
+				return ui.shortcut_text(if props.new_key then props.new_key() else "cmd+n")
+			end)),
 			on_click = function()
 				if props.on_new then
 					props.on_new(nil)
@@ -1898,7 +1902,9 @@ return ui.component(function(props: Props): Node
 			lead = Icon { name = "search", size = 16 },
 			words = line(label(function(): string
 				return locale.s("ds.sidebar.search")
-			end), hint(ui.shortcut_text("cmd+k"))),
+			end), hint(function(): string
+				return ui.shortcut_text(if props.search_key then props.search_key() else "cmd+k")
+			end)),
 			on_click = props.on_search,
 		},
 		if props.pages
