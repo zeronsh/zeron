@@ -165,8 +165,8 @@ impl CursorHarness {
             .map_err(|_| HarnessError::Protocol("cursor models probe timed out".into()))?
     }
 
-    async fn catalog_for_defaults(&self) -> Vec<Model> {
-        let mut models = match self
+    async fn run_catalog(&self) -> RunCatalog {
+        let models = match self
             .model_context()
             .ok()
             .flatten()
@@ -175,12 +175,15 @@ impl CursorHarness {
             Some(models) => models,
             None => self.models().await.unwrap_or_default(),
         };
-        let max_mode = self
+        let max_mode_defaults = self
             .max_mode_defaults
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        models.retain(|model| !max_mode.contains(&model.id));
-        models
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        RunCatalog {
+            models,
+            max_mode_defaults,
+        }
     }
 
     pub async fn resolve_shim(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
@@ -301,12 +304,8 @@ impl Harness for CursorHarness {
         mut request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        let catalog = self.catalog_for_defaults().await;
-        fill_catalog_defaults(
-            &catalog,
-            request.model.as_deref(),
-            &mut request.model_options,
-        );
+        let catalog = self.run_catalog().await;
+        catalog.fit_options(request.model.as_deref(), &mut request.model_options);
 
         let lease = if self.executable.is_none() {
             Some(state::Lease::acquire(&state::state_root(), request.resume.as_deref()).await?)
@@ -409,22 +408,48 @@ impl Harness for CursorHarness {
     }
 }
 
-fn fill_catalog_defaults(
-    catalog: &[Model],
-    model: Option<&str>,
-    options: &mut serde_json::Map<String, Value>,
-) {
-    let Some(model) = model.and_then(|id| catalog.iter().find(|m| m.id == id)) else {
-        return;
-    };
-    for option in &model.options {
-        if option.id == "optimize_for" && options.contains_key("optimizeFor") {
-            continue;
+struct RunCatalog {
+    models: Vec<Model>,
+    max_mode_defaults: std::collections::HashSet<String>,
+}
+
+impl RunCatalog {
+    /// Makes `options` ones `model` takes. A chat keeps its options when its model changes, and
+    /// Cursor refuses the whole run over one the new model doesn't have. A model the catalog
+    /// doesn't list keeps them all.
+    fn fit_options(&self, model: Option<&str>, options: &mut serde_json::Map<String, Value>) {
+        let Some(model) = model.and_then(|id| self.models.iter().find(|m| m.id == id)) else {
+            return;
+        };
+        options.retain(|id, value| takes_option(model, id, value));
+        if self.max_mode_defaults.contains(&model.id) {
+            return;
         }
-        options
-            .entry(option.id.clone())
-            .or_insert_with(|| Value::String(option.default_choice.clone()));
+        for option in &model.options {
+            if option.id == "optimize_for" && options.contains_key("optimizeFor") {
+                continue;
+            }
+            options
+                .entry(option.id.clone())
+                .or_insert_with(|| Value::String(option.default_choice.clone()));
+        }
     }
+}
+
+fn takes_option(model: &Model, id: &str, value: &Value) -> bool {
+    // The shim still translates this older spelling.
+    let (id, value) = match (id, value.as_str()) {
+        ("optimizeFor", Some("speed")) => ("optimize_for", Some("cost")),
+        ("optimizeFor", value) => ("optimize_for", value),
+        other => other,
+    };
+    model.options.iter().any(|option| {
+        option.id == id
+            && option
+                .choices
+                .iter()
+                .any(|choice| Some(choice.id.as_str()) == value)
+    })
 }
 
 fn max_mode_default_ids(items: &Value) -> std::collections::HashSet<String> {
@@ -554,7 +579,7 @@ struct Session {
     controls: RunControls,
     request_cwd: String,
     request_model: String,
-    catalog: Vec<Model>,
+    catalog: RunCatalog,
     interrupt_grace: Duration,
     kill_grace: Duration,
     stop_timeout: Duration,
@@ -791,7 +816,7 @@ async fn run_session(session: Session) {
                         line["images"] = load_images(&msg.attachments).await;
                     }
                     if let Some(mut next) = msg.config {
-                        fill_catalog_defaults(&catalog, next.model.as_deref(), &mut next.model_options);
+                        catalog.fit_options(next.model.as_deref(), &mut next.model_options);
                         line["reconfigure"] = Value::Bool(true);
                         line["model"] = json!(next.model);
                         line["modelOptions"] = Value::Object(next.model_options);

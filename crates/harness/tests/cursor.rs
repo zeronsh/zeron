@@ -193,6 +193,8 @@ async fn model_switch_mid_session_sends_catalog_defaults() {
     let mut stream = harness().run(req, controls).await.expect("run starts");
     let mut next = request("switch");
     next.model = Some("claude-fable-5".into());
+    next.model_options
+        .insert("optimize_for".into(), serde_json::json!("cost"));
     let mut statuses = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = stream.next().await {
@@ -225,6 +227,96 @@ async fn max_mode_defaults_are_not_sent() {
     let (controls, _steer, _token) = controls();
     let mut req = request("scenario:model-maxmode");
     req.model = Some("grok-4.7".into());
+    let events = run_to_first_done(&harness(), req, controls).await;
+
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn options_of_another_model_are_not_sent() {
+    let (controls, _steer, _token) = controls();
+    let mut req = request("scenario:model-default");
+    req.model = Some("auto-smart".into());
+    req.model_options
+        .insert("contextWindow".into(), serde_json::json!("200k"));
+    req.model_options
+        .insert("fast".into(), serde_json::json!("false"));
+    let events = run_to_first_done(&harness(), req, controls).await;
+
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_choice_the_model_does_not_have_falls_back_to_its_default() {
+    let (controls, _steer, _token) = controls();
+    let mut req = request("scenario:model-default");
+    req.model = Some("auto-smart".into());
+    req.model_options
+        .insert("optimize_for".into(), serde_json::json!("turbo"));
+    let events = run_to_first_done(&harness(), req, controls).await;
+
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_max_mode_default_model_drops_foreign_options_and_keeps_its_own() {
+    let (controls, _steer, _token) = controls();
+    let mut req = request("scenario:model-foreign");
+    req.model = Some("grok-4.7".into());
+    req.model_options
+        .insert("contextWindow".into(), serde_json::json!("200k"));
+    req.model_options
+        .insert("fast".into(), serde_json::json!("false"));
+    req.model_options
+        .insert("context".into(), serde_json::json!("256k"));
+    let events = run_to_first_done(&harness(), req, controls).await;
+
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_model_missing_from_the_catalog_keeps_its_options() {
+    let (controls, _steer, _token) = controls();
+    let mut req = request("scenario:model-unlisted");
+    req.model = Some("brand-new".into());
+    req.model_options
+        .insert("effort".into(), serde_json::json!("high"));
     let events = run_to_first_done(&harness(), req, controls).await;
 
     assert!(

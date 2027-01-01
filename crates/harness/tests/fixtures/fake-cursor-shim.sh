@@ -58,6 +58,26 @@ case "$first" in
   read -r next || exit 0
   ;;
 
+*scenario:model-foreign*)
+  case "$first" in
+    *'"modelOptions":{"context":"256k"}'*) ;;
+    *) emit '{"ev":"fatal","message":"options do not fit the model"}'; exit 1 ;;
+  esac
+  emit '{"ev":"ready","agentId":"agent-options","model":"grok-4.7"}'
+  emit '{"ev":"turn","status":"finished"}'
+  read -r next || exit 0
+  ;;
+
+*scenario:model-unlisted*)
+  case "$first" in
+    *'"modelOptions":{"effort":"high"}'*) ;;
+    *) emit '{"ev":"fatal","message":"options of an unlisted model were changed"}'; exit 1 ;;
+  esac
+  emit '{"ev":"ready","agentId":"agent-options","model":"brand-new"}'
+  emit '{"ev":"turn","status":"finished"}'
+  read -r next || exit 0
+  ;;
+
 *scenario:model-override*)
   case "$first" in
     *'"modelOptions":{"optimize_for":"intelligence"}'*) ;;
