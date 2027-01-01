@@ -59,24 +59,22 @@ fn antigravity_binary() -> PathBuf {
     PathBuf::from(home).join(".zeron/adapters/antigravity-acp/1.5.0/agy_acp_server.par")
 }
 
-fn prepare_isolated_gemini_home(tmp: &tempfile::TempDir) -> PathBuf {
-    let home = std::env::var("HOME").expect("HOME set");
-    let src_dir = PathBuf::from(home).join(".gemini/antigravity-acp");
-    let dst_home = tmp.path().join("gemini-home");
-    let dst_dir = dst_home.join("antigravity-acp");
-    std::fs::create_dir_all(&dst_dir).expect("create isolated antigravity-acp dir");
-    for file in ["antigravity-oauth-token", "acp_token.json", "settings.json"] {
-        let src = src_dir.join(file);
-        if src.exists() {
-            std::fs::copy(&src, dst_dir.join(file))
-                .unwrap_or_else(|e| panic!("copy {file} into scratch GEMINI_HOME: {e}"));
-        }
-    }
-    assert!(
-        dst_dir.join("antigravity-oauth-token").exists() || dst_dir.join("acp_token.json").exists(),
-        "expected ~/.gemini/antigravity-acp/antigravity-oauth-token or acp_token.json for live test"
-    );
-    dst_home
+async fn prepare_isolated_gemini_home(tmp: &tempfile::TempDir, bin: &Path) -> PathBuf {
+    let home = tmp.path().join("gemini-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let harness = AcpHarness::antigravity().with_executable(bin);
+    harness
+        .sign_in_with(
+            zeron_harness::acp::SignInOptions {
+                env: vec![("GEMINI_HOME".into(), home.as_os_str().to_owned())],
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .expect("interactive ACP sign-in");
+    assert!(harness.antigravity_signed_in(Some(&home)).await.unwrap());
+    home
 }
 
 fn assemble(data_dir: &Path, bin: &Path) -> EngineCore {
@@ -186,7 +184,7 @@ async fn wait_for<F: FnMut() -> bool>(mut predicate: F, timeout_secs: u64, what:
 }
 
 #[tokio::test]
-#[ignore = "live end-to-end test against real agy_acp_server 1.5.0 with local OAuth token"]
+#[ignore = "live end-to-end test with interactive ACP sign-in"]
 async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
     let bin = antigravity_binary();
     assert!(
@@ -196,7 +194,7 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
     );
 
     let tmp = tempfile::tempdir().unwrap();
-    let gemini_home = prepare_isolated_gemini_home(&tmp);
+    let gemini_home = prepare_isolated_gemini_home(&tmp, &bin).await;
     let cwd = tmp.path().join("workspace");
     std::fs::create_dir_all(&cwd).unwrap();
     let data_dir = tmp.path().join("data");
@@ -415,7 +413,11 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
     drop(core);
 
     eprintln!("[5/6] Corrupting isolated trajectory DB and testing automatic recovery...");
-    let conv_dir = gemini_home.join("antigravity-acp/conversations");
+    let conv_dir = gemini_home.join(if harness.uses_unified_antigravity_cli() {
+        "antigravity-cli/conversations"
+    } else {
+        "antigravity-acp/conversations"
+    });
     let db_path = conv_dir.join(format!("{session_id}.db"));
     assert!(
         db_path.exists(),
@@ -537,8 +539,8 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
 }
 
 #[tokio::test]
-#[ignore = "hits live Antigravity CCPA backend using isolated GEMINI_HOME"]
-async fn antigravity_live_neon_streams_reasoning_summaries() {
+#[ignore = "live Antigravity ACP turn with interactive sign-in"]
+async fn antigravity_live_neon_answers_via_acp() {
     let bin = antigravity_binary();
     assert!(bin.is_file(), "missing Antigravity binary at {}", bin.display());
 
@@ -546,7 +548,7 @@ async fn antigravity_live_neon_streams_reasoning_summaries() {
     let data_dir = tmp.path().join("zeron-data");
     let work_dir = tmp.path().join("work");
     std::fs::create_dir_all(&work_dir).expect("mkdir work");
-    let gemini_home = prepare_isolated_gemini_home(&tmp);
+    let gemini_home = prepare_isolated_gemini_home(&tmp, &bin).await;
     let _gemini_guard = EnvGuard::set("GEMINI_HOME", &gemini_home);
 
     let core = assemble(&data_dir, &bin);
@@ -581,25 +583,8 @@ async fn antigravity_live_neon_streams_reasoning_summaries() {
         .rev()
         .find(|e| e.role == MessageRole::Assistant)
         .expect("assistant entry present");
-    let reasoning: String = assistant
-        .parts
-        .iter()
-        .filter_map(|p| match p {
-            MessagePart::Reasoning { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
     let text = entry_text(assistant);
-    eprintln!("LIVE NEON REASONING ({} chars): {:?}", reasoning.len(), reasoning);
-    eprintln!("LIVE NEON ANSWER: {:?}", text);
-
     core.shutdown().await;
-
-    assert!(
-        !reasoning.trim().is_empty(),
-        "expected non-empty Reasoning parts from gemini-4-neon via CCPA thoughts proxy; parts={:?}",
-        assistant.parts
-    );
     assert!(
         text.contains("391"),
         "expected answer containing 391, got: {text:?}"
@@ -607,14 +592,14 @@ async fn antigravity_live_neon_streams_reasoning_summaries() {
 }
 
 #[tokio::test]
-#[ignore = "live verification of unified Antigravity CLI manifest install, paste-login, and token refresh"]
-async fn antigravity_live_unified_cli_install_paste_login_and_refresh() {
+#[ignore = "live verification of unified Antigravity CLI manifest install"]
+async fn antigravity_live_unified_cli_install() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let adapters_dir = tmp.path().join("adapters");
     std::fs::create_dir_all(&adapters_dir).expect("mkdir adapters");
     let _adapters_guard = EnvGuard::set("ZERON_ADAPTERS_DIR", &adapters_dir);
 
-    eprintln!("[1/4] Fetching live Antigravity manifest & installing verified release...");
+    eprintln!("Fetching live Antigravity manifest & installing verified release...");
     let client = reqwest::Client::new();
     let release = zeron_harness::acp::fetch_antigravity_release(&client)
         .await
@@ -638,92 +623,48 @@ async fn antigravity_live_unified_cli_install_paste_login_and_refresh() {
         "installed binary {} should be recognized as unified CLI",
         installed_bin.display()
     );
-    eprintln!(
-        "Installed and verified unified CLI at {}",
-        installed_bin.display()
-    );
-
-    eprintln!("[2/4] Testing live paste-code login start + cancel...");
-    let login_home = tmp.path().join("paste-login-home");
-    std::fs::create_dir_all(&login_home).expect("mkdir paste-login-home");
-    let harness = AcpHarness::antigravity().with_executable(&installed_bin);
-    assert!(harness.uses_unified_antigravity_cli());
-    let paste = harness
-        .start_antigravity_paste_login(&login_home)
-        .await
-        .expect("start_antigravity_paste_login");
-    eprintln!("Captured paste-login URL: {}", paste.url());
-    assert!(
-        paste
-            .url()
-            .starts_with("https://accounts.google.com/o/oauth2/auth?"),
-        "unexpected paste-login URL: {}",
-        paste.url()
-    );
-    paste.cancel().await;
-    eprintln!("Cancelled paste-login cleanly.");
-
-    eprintln!("[3/4] Testing live isolated OAuth token refresh...");
-    let isolated_home = prepare_isolated_gemini_home(&tmp);
-    zeron_harness::acp::ensure_antigravity_oauth_token(&isolated_home)
-        .expect("migrate isolated antigravity oauth token");
-    let migrated_path = zeron_harness::acp::antigravity_oauth_token_file(&isolated_home);
-    let mut doc: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(&migrated_path).expect("read migrated token"),
-    )
-    .expect("parse migrated token");
-    doc["token"]["access_token"] = serde_json::json!("ya29.expired-for-test");
-    doc["token"]["expiry"] = serde_json::json!("2020-01-01T00:00:00Z");
-
-    let refreshed = harness
-        .refresh_antigravity_oauth_token(&doc)
-        .await
-        .expect("live isolated token refresh");
-    let new_access = refreshed["token"]["access_token"]
-        .as_str()
-        .expect("refreshed access_token present");
-    assert_ne!(new_access, "ya29.expired-for-test");
-    assert!(
-        new_access.starts_with("ya29."),
-        "expected Google OAuth access token, got prefix {:?}",
-        &new_access[..new_access.len().min(8)]
-    );
-    eprintln!("Live isolated OAuth refresh succeeded cleanly!");
-
-    eprintln!("[4/4] Testing live AgentAccounts usage probe with unified CLI auto-refresh...");
-    let accounts_root = tmp.path().join("accounts-root");
-    let config = zeron_engine::AgentAccountsConfig::isolated(&accounts_root);
-    let agy_home = config.antigravity_home.clone().expect("antigravity_home");
-    let oauth_dest = zeron_harness::acp::antigravity_oauth_token_file(&agy_home);
-    std::fs::create_dir_all(oauth_dest.parent().unwrap()).expect("mkdir agy_home");
-    std::fs::write(&oauth_dest, serde_json::to_string_pretty(&doc).unwrap())
-        .expect("write expired unified token");
-
-    let accounts = zeron_engine::AgentAccounts::new(config);
-    let snap = accounts.list(true).await.expect("live accounts.list(true)");
-    let agy_rows: Vec<_> = snap
-        .accounts
-        .iter()
-        .filter(|a| a.harness == HarnessId::Antigravity)
-        .collect();
-    eprintln!("Live Antigravity account rows: {agy_rows:#?}");
-    assert_eq!(agy_rows.len(), 1, "expected 1 Antigravity account row");
-    assert!(agy_rows[0].active);
-    assert!(
-        agy_rows[0].usage_error.is_none(),
-        "unexpected live usage_error: {:?}",
-        agy_rows[0].usage_error
-    );
-    assert!(
-        !agy_rows[0].usage_windows.is_empty() || agy_rows[0].plan_label.is_some(),
-        "expected live quota windows or plan label: {:?}",
-        agy_rows[0]
-    );
-    eprintln!(
-        "Live usage probe succeeded! email={:?} plan={:?} windows={}",
-        agy_rows[0].email,
-        agy_rows[0].plan_label,
-        agy_rows[0].usage_windows.len()
-    );
 }
 
+#[tokio::test]
+#[ignore = "queries the signed-in default profile through agy usage"]
+async fn antigravity_live_native_usage() {
+    let harness = AcpHarness::antigravity().with_executable(antigravity_binary());
+    let body = harness.antigravity_usage_json(None).await.expect("agy usage");
+    let (windows, _) = zeron_proto::plan_usage::antigravity(&body).expect("usage format");
+    assert!(!windows.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires AGY_ACP_BIN and an offline GEMINI_API_KEY fixture"]
+async fn antigravity_native_key_profile_is_detected_through_acp() {
+    assert_eq!(std::env::var("GEMINI_API_KEY").unwrap(), "zeron-offline-check");
+    let tmp = tempfile::tempdir().unwrap();
+    let config = zeron_engine::AgentAccountsConfig::isolated(tmp.path());
+    let home = config.antigravity_home.as_ref().unwrap();
+    let dir = home.join("antigravity-cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), r#"{"auth":{"type":"gemini-api-key"}}"#).unwrap();
+    let accounts = zeron_engine::AgentAccounts::new(config);
+    accounts.override_cli(HarnessId::Antigravity, antigravity_binary());
+    let refresh = accounts.list(true);
+    tokio::pin!(refresh);
+    tokio::select! {
+        biased;
+        result = &mut refresh => panic!("ACP probe finished synchronously: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    // Suspend the real ACP probe while a second request reads the cached list.
+    let cached = tokio::time::timeout(Duration::from_secs(5), accounts.list(false))
+        .await
+        .expect("account listing waited for the suspended ACP probe")
+        .unwrap();
+    assert!(!cached.accounts.iter().any(|row| row.harness == HarnessId::Antigravity));
+    let snapshot = refresh.await.unwrap();
+    let row = snapshot.accounts.iter()
+        .find(|row| row.harness == HarnessId::Antigravity)
+        .expect("ACP confirmed the key profile");
+    assert!(row.active && !row.switchable);
+    assert_eq!(row.auth_kind, Some(zeron_proto::AgentAuthKind::ApiKey));
+    assert!(row.usage_windows.is_empty() && row.usage_error.is_none());
+    assert!(!tmp.path().join("data/agent-accounts/antigravity").exists());
+}

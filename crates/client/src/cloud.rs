@@ -305,6 +305,11 @@ impl Client {
         provider: VaultProvider,
         slot: Option<&str>,
     ) -> Result<Vec<VaultAccount>> {
+        if provider == VaultProvider::Antigravity {
+            return Err(ClientError::Unsupported(
+                "Antigravity on Cloud requires a Gemini API key.".into(),
+            ));
+        }
         if self.inner.is_demo() {
             return Ok(demo::accounts(provider));
         }
@@ -325,7 +330,6 @@ impl Client {
         let harness = match provider {
             VaultProvider::Claude => zeron_proto::HarnessId::ClaudeCode,
             VaultProvider::Codex => zeron_proto::HarnessId::Codex,
-            VaultProvider::Antigravity => zeron_proto::HarnessId::Antigravity,
             _ => return Ok(None),
         };
         if self.inner.is_demo() {

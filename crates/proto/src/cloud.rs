@@ -387,7 +387,6 @@ impl VaultProvider {
             VaultProvider::AnthropicKey => Some(VaultProvider::Claude),
             VaultProvider::OpenaiKey => Some(VaultProvider::Codex),
             VaultProvider::XaiKey => Some(VaultProvider::Grok),
-            VaultProvider::GeminiKey => Some(VaultProvider::Antigravity),
             VaultProvider::MetaKey => Some(VaultProvider::Muse),
             _ => None,
         }

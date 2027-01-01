@@ -17,9 +17,6 @@ export interface Env {
   readonly GITHUB_APP_PRIVATE_KEY?: string;
   readonly GITHUB_APP_SLUG?: string;
 
-  readonly ANTIGRAVITY_OAUTH_CLIENT_ID?: string;
-  readonly ANTIGRAVITY_OAUTH_CLIENT_SECRET?: string;
-
   readonly CANARY_USER_ID?: string;
 }
 

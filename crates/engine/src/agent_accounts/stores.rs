@@ -1004,7 +1004,6 @@ impl AgentAccounts {
                     created_at: None,
                     store_key: Some(provider.clone()),
                     credentials_verified: false,
-                    source_fingerprint: None,
                 });
             }
         }

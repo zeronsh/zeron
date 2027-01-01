@@ -31,6 +31,8 @@ export type Account = {
 	plan: string,
 	session: number,
 	week: number,
+	usage_error: string?,
+	usage_missing: boolean?,
 	resets_at: string?,
 	banked: number?,
 	resets: { Reset }?,
@@ -161,6 +163,7 @@ export type CardProps = {
 	on_remove: ((a: Account) -> ())?,
 	sign_in_only: boolean?,
 	login_note: (() -> string?)?,
+	account_warning: (() -> string?)?,
 	terminal: (() -> boolean)?,
 	on_terminal: (() -> ())?,
 	login_page: (() -> boolean)?,
@@ -300,7 +303,9 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 	end
 	local function detail(): string
 		local a = row:get()
-		if reset() then
+		if a.usage_error then
+			return a.usage_error
+		elseif reset() then
 			return locale.s("ds.provider_card.reset_just_now", { plan = a.plan })
 		elseif a.resets_at then
 			return locale.s("ds.provider_card.limit_reached_at", { plan = a.plan, at = a.resets_at })
@@ -356,7 +361,8 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 			gap = "$space.3",
 			items = "center",
 			ui.show(function(): boolean
-				return row:get().key ~= true
+				local a = row:get()
+				return a.key ~= true and not a.usage_missing and not a.usage_error
 			end, ui.column {
 				gap = "$zeron.space.hair",
 				tooltip = Tooltip {
@@ -1265,6 +1271,10 @@ function M.Card(c: CardProps): Node
 	local head = Settings.Row {
 		label = provider.name,
 		description = function()
+			local warning = if c.account_warning then c.account_warning() else nil
+			if warning then
+				return warning
+			end
 			local v, l = version(), latest()
 			if not v then
 				return ""

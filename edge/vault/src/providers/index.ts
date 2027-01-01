@@ -5,7 +5,6 @@ import { copilotAdapter } from "./copilot";
 import { devinAdapter } from "./devin";
 import { githubAdapter } from "./github";
 import { grokAdapter } from "./grok";
-import { antigravityAdapter } from "./antigravity";
 import { anthropicKeyAdapter, keyAdapter, openaiKeyAdapter } from "./keys";
 import { museAdapter } from "./muse";
 import { nousAdapter } from "./nous";
@@ -21,7 +20,6 @@ const ADAPTERS = {
   grok: grokAdapter,
   "xai-oauth": xaiOauthAdapter,
   nous: nousAdapter,
-  antigravity: antigravityAdapter,
   muse: museAdapter,
   "anthropic-key": anthropicKeyAdapter,
   "openai-key": openaiKeyAdapter,
@@ -32,9 +30,9 @@ const ADAPTERS = {
   "ai-gateway-key": keyAdapter("ai-gateway-key"),
   "meta-key": keyAdapter("meta-key"),
   "cursor-key": keyAdapter("cursor-key")
-} satisfies Record<VaultProviderId, { readonly id: VaultProviderId }>;
+} satisfies Record<Exclude<VaultProviderId, "antigravity">, { readonly id: VaultProviderId }>;
 
-export const adapterFor = (provider: VaultProviderId): ProviderAdapter<unknown> =>
+export const adapterFor = (provider: keyof typeof ADAPTERS): ProviderAdapter<unknown> =>
   ADAPTERS[provider] as unknown as ProviderAdapter<unknown>;
 
-export const CANARY_PROVIDERS: readonly VaultProviderId[] = ["codex", "claude", "github", "grok", "xai-oauth", "nous", "antigravity"];
+export const CANARY_PROVIDERS: readonly VaultProviderId[] = ["codex", "claude", "github", "grok", "xai-oauth", "nous"];

@@ -234,8 +234,19 @@ const noLongerReaches = (account: string | null | undefined, repo: string): stri
 const hardExpired = (row: AccountRow, now: number): boolean =>
   row.hard_expires_at !== null && row.hard_expires_at <= now;
 
-const statusOf = (row: AccountRow, now: number): "connected" | "needsReconnect" =>
-  row.status === "connected" && !hardExpired(row, now) ? "connected" : "needsReconnect";
+const accountAccess = (
+  provider: VaultProviderId,
+  row: AccountRow,
+  active: boolean,
+  now: number
+): Pick<VaultAccountView, "status" | "authorizedDevices" | "active"> => {
+  if (provider === "antigravity") return { status: "needsReconnect", authorizedDevices: [], active: false };
+  return {
+    status: row.status === "connected" && !hardExpired(row, now) ? "connected" : "needsReconnect",
+    authorizedDevices: parseDevices(row.authorized_devices),
+    active
+  };
+};
 
 const kindOf = (provider: VaultProviderId, secret: unknown): AccountKind => {
   if (provider === "github") return "github";
@@ -411,14 +422,14 @@ export class VaultAccount extends DurableObject<Env> {
     if (rows.length === 0) return ok(null);
     const active = this.activeRow();
     const shown = active ?? rows.reduce((latest, row) => (row.updated_at > latest.updated_at ? row : latest));
+    const { active: hasActive, ...access } = accountAccess(provider, shown, active !== undefined, Date.now());
     return ok({
       provider,
-      status: statusOf(shown, Date.now()),
-      authorizedDevices: parseDevices(shown.authorized_devices),
+      ...access,
       ...(shown.account ? { account: shown.account } : {}),
       updatedAt: Math.max(...rows.map((row) => row.updated_at)),
       accounts: rows.length,
-      hasActive: active !== undefined
+      hasActive
     });
   }
 
@@ -435,7 +446,7 @@ export class VaultAccount extends DurableObject<Env> {
     authorizedDevices: string[],
     profile?: VaultAccountProfile
   ): Promise<VaultResult<null>> {
-    const owner = this.claim(userId, provider);
+    const owner = this.claimForUse(userId, provider);
     if (owner) return Promise.resolve(owner);
     return this.guard(async () => {
       const adapter = this.adapter();
@@ -451,7 +462,7 @@ export class VaultAccount extends DurableObject<Env> {
   }
 
   authorize(userId: string, provider: VaultProviderId, authorizedDevices: string[]): VaultResult<null> {
-    const owner = this.claim(userId, provider);
+    const owner = this.claimForUse(userId, provider);
     if (owner) return owner;
     if (this.rows().length === 0) return fail("not_found", `no ${provider} credential`);
     this.sql.exec("UPDATE accounts SET authorized_devices = ?, updated_at = ?", JSON.stringify(authorizedDevices), Date.now());
@@ -459,7 +470,7 @@ export class VaultAccount extends DurableObject<Env> {
   }
 
   activate(userId: string, provider: VaultProviderId, slot: string | null): VaultResult<VaultAccountView[]> {
-    const owner = this.claim(userId, provider);
+    const owner = this.claimForUse(userId, provider);
     if (owner) return owner;
     if (slot === null) {
       this.deleteMeta("active");
@@ -476,7 +487,7 @@ export class VaultAccount extends DurableObject<Env> {
     slot: string,
     displayName: string | null
   ): Promise<VaultResult<VaultAccountView[]>> {
-    const owner = this.claim(userId, provider);
+    const owner = this.claimForUse(userId, provider);
     if (owner) return Promise.resolve(owner);
     return this.guard(async () => {
       const row = this.row(slot);
@@ -598,7 +609,7 @@ export class VaultAccount extends DurableObject<Env> {
     forceRefresh?: boolean,
     expectedSlot?: string
   ): Promise<VaultResult<Grant>> {
-    const owner = this.claim(userId, provider);
+    const owner = this.claimForUse(userId, provider);
     if (owner) return Promise.resolve(owner);
     return this.guard(async () => {
       const allowed = (row: AccountRow): VaultFailure | undefined => {
@@ -628,7 +639,7 @@ export class VaultAccount extends DurableObject<Env> {
   }
 
   usage(userId: string, provider: VaultProviderId, slot: string): Promise<VaultResult<VaultUsageView>> {
-    const owner = this.claim(userId, provider);
+    const owner = this.claimForUse(userId, provider);
     if (owner) return Promise.resolve(owner);
     if (!hasUsage(provider)) return Promise.resolve(fail("not_found", `${provider} has no usage view`));
     return this.guard(async () => {
@@ -725,7 +736,7 @@ export class VaultAccount extends DurableObject<Env> {
       this.sql.exec("DELETE FROM canary WHERE seq <= (SELECT MAX(seq) FROM canary) - ?", CANARY_KEEP);
       return { provider, ok: okFlag, status, at };
     };
-    const owner = this.claim(userId, provider);
+    const owner = this.claimForUse(userId, provider);
     if (owner) return { provider, ok: false, status: "error", at };
     const rows = this.rows();
     if (rows.length === 0) return finish(false, "missing");
@@ -1440,9 +1451,7 @@ export class VaultAccount extends DurableObject<Env> {
       fetch: this.fetchFn,
       now: Date.now(),
       githubClientId: this.env.GITHUB_APP_CLIENT_ID,
-      githubClientSecret: this.env.GITHUB_APP_CLIENT_SECRET,
-      antigravityClientId: this.env.ANTIGRAVITY_OAUTH_CLIENT_ID,
-      antigravityClientSecret: this.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET
+      githubClientSecret: this.env.GITHUB_APP_CLIENT_SECRET
     });
     let generation = row.generation;
     const done = await this.ctx.blockConcurrencyWhile(async (): Promise<RefreshDone> => {
@@ -1625,6 +1634,7 @@ export class VaultAccount extends DurableObject<Env> {
   }
 
   private adapter(): ProviderAdapter<unknown> {
+    if (this.provider === "antigravity") throw new Error("Antigravity OAuth is disabled");
     return adapterFor(this.provider);
   }
 
@@ -1652,6 +1662,11 @@ export class VaultAccount extends DurableObject<Env> {
     } catch (error) {
       console.error(JSON.stringify({ event: "vault.audit.error", message: errorMessage(error) }));
     }
+  }
+
+  private claimForUse(userId: string, provider: VaultProviderId): VaultFailure | undefined {
+    if (provider === "antigravity") return fail("not_authorized", "Antigravity Cloud requires a Gemini API key");
+    return this.claim(userId, provider);
   }
 
   private claim(userId: string, provider: VaultProviderId): VaultFailure | undefined {
@@ -1687,15 +1702,13 @@ export class VaultAccount extends DurableObject<Env> {
     const now = Date.now();
     return this.rows().map((row) => ({
       slot: row.slot,
-      status: statusOf(row, now),
-      active: row.slot === active,
+      ...accountAccess(this.provider, row, row.slot === active, now),
       kind: (ACCOUNT_KINDS.includes(row.kind as AccountKind) ? row.kind : "oauth") as AccountKind,
       ...(row.account ? { account: row.account } : {}),
       ...parseProfile(row.profile),
       ...(row.kind === "github" && row.account
         ? { avatarUrl: `https://github.com/${encodeURIComponent(row.account)}.png?size=64` }
         : {}),
-      authorizedDevices: parseDevices(row.authorized_devices),
       createdAt: row.created_at,
       updatedAt: row.updated_at
     }));

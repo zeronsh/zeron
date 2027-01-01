@@ -69,9 +69,13 @@ private data class Account(
     val note: String?,
     val active: Boolean,
     val switchable: Boolean,
+    val isDeviceAntigravity: Boolean,
     val isKey: Boolean,
     val cloudProvider: String?,
-)
+) {
+    val removable get() = switchable || isDeviceAntigravity
+    val signOut get() = isDeviceAntigravity && active
+}
 
 private data class SignInState(val option: String, val message: String? = null)
 
@@ -132,15 +136,17 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
                     detail = listOfNotNull(usage?.plan ?: a.plan, a.organization).joinToString(" · ").ifEmpty { null },
                     usage = usage?.windows.orEmpty(),
                     note = if (a.needsReconnect) "Sign in again" else if (usage?.windows?.isNotEmpty() == true) null else cloud.usageErrors[key],
-                    active = a.active, switchable = true, isKey = false, cloudProvider = agent.login,
+                    active = a.active, switchable = true, isDeviceAntigravity = false, isKey = false, cloudProvider = agent.login,
                 )
             }
             val keys = cloud.accounts[agent.key].orEmpty().map { a ->
-                Account("${agent.key}:${a.slot}", agent.keyName, null, emptyList(), null, a.active, true, true, agent.key)
+                Account("${agent.key}:${a.slot}", agent.keyName, null, emptyList(), null, a.active,
+                    switchable = true, isDeviceAntigravity = false, isKey = true, cloudProvider = agent.key)
             }
             logins + keys
         }
         is AccountsTarget.Device -> deviceAccounts.orEmpty().filter { it.harness == target.harness }.map { a ->
+            val isDeviceAntigravity = a.harness == "antigravity"
             val option = a.provider?.let { p -> if (rules.options.size > 1) rules.options.firstOrNull { it.provider == p }?.label else null }
             Account(
                 id = a.id,
@@ -149,7 +155,8 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
                 usage = if (rules.reportsUsage) a.usage else emptyList(),
                 note = a.usageError,
                 active = a.active,
-                switchable = a.switchable && rules.switches,
+                switchable = a.switchable && rules.switches && !isDeviceAntigravity,
+                isDeviceAntigravity = isDeviceAntigravity,
                 isKey = a.apiKey,
                 cloudProvider = null,
             )
@@ -316,7 +323,7 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
                         a, target.harness, i++, count,
                         busy = busy == a.id,
                         onSwitch = { activate(a) },
-                        onRemove = if (a.switchable && busy == null) ({ removing = a }) else null,
+                        onRemove = if (a.removable && busy == null) ({ removing = a }) else null,
                     )
                 }
             }
@@ -358,19 +365,22 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
     removing?.let { a ->
         AlertDialog(
             onDismissRequest = { removing = null },
-            icon = { ZIcon(ZIcons.Delete, null) },
-            title = { Text("Remove account?") },
+            icon = { ZIcon(if (a.signOut) ZIcons.Logout else ZIcons.Delete, null) },
+            title = { Text(if (a.signOut) "Sign out?" else "Remove account?") },
             text = {
                 Text(
-                    if (target is AccountsTarget.Cloud) "“${a.title}” will be removed from Cloud."
-                    else "“${a.title}” will be signed out on $deviceName.",
+                    when {
+                        target is AccountsTarget.Cloud -> "“${a.title}” will be removed from Cloud."
+                        a.isDeviceAntigravity && !a.active -> "The saved account “${a.title}” will be removed from $deviceName."
+                        else -> "“${a.title}” will be signed out on $deviceName."
+                    },
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     removing = null
                     remove(a)
-                }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
+                }) { Text(if (a.signOut) "Sign out" else "Remove", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         )
@@ -382,7 +392,7 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
 private fun AccountRow(a: Account, harness: String, index: Int, count: Int, busy: Boolean, onSwitch: () -> Unit, onRemove: (() -> Unit)?) {
     val view = LocalView.current
     var menu by remember { mutableStateOf(false) }
-    val fixed = !a.active && !a.switchable
+    val fixed = !a.active && !a.removable
     Box {
         SegmentedListItem(
             onClick = { if (!a.active && a.switchable && !busy) onSwitch() },
@@ -435,7 +445,13 @@ private fun AccountRow(a: Account, harness: String, index: Int, count: Int, busy
                 { menu = false },
                 listOfNotNull(
                     if (!a.active && a.switchable) MenuAction("Switch to this account", ZIcons.Refresh) { onSwitch() } else null,
-                    onRemove?.let { MenuAction("Remove account", ZIcons.Delete, destructive = true) { it() } },
+                    onRemove?.let {
+                        MenuAction(
+                            if (a.signOut) "Sign out" else "Remove account",
+                            if (a.signOut) ZIcons.Logout else ZIcons.Delete,
+                            destructive = true,
+                        ) { it() }
+                    },
                 ),
             )
         }

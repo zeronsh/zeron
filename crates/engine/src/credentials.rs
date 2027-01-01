@@ -1,5 +1,3 @@
-mod antigravity_proxy;
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -44,12 +42,10 @@ const RUN_REVALIDATE: Duration = Duration::from_secs(30);
 const REFRESH_TICK: Duration = Duration::from_secs(60);
 const GITHUB_PROBE_EVERY: Duration = Duration::from_secs(5 * 60);
 const OFFLINE_MIN_VALIDITY: Duration = Duration::from_secs(30);
-const ANTIGRAVITY_MIN_LIFE: Duration = Duration::from_secs(50 * 60);
 const XAI_OAUTH_AHEAD: Duration = Duration::from_secs(75 * 60);
 
 fn run_min_validity(provider: VaultProvider) -> Duration {
     match provider {
-        VaultProvider::Antigravity => ANTIGRAVITY_MIN_LIFE,
         VaultProvider::XaiOauth => XAI_OAUTH_AHEAD,
         _ => GRANT_SLACK,
     }
@@ -57,7 +53,6 @@ fn run_min_validity(provider: VaultProvider) -> Duration {
 
 fn refresh_ahead(provider: VaultProvider) -> Duration {
     match provider {
-        VaultProvider::Antigravity => ANTIGRAVITY_MIN_LIFE,
         VaultProvider::XaiOauth => XAI_OAUTH_AHEAD,
         _ => REFRESH_AHEAD,
     }
@@ -161,9 +156,6 @@ pub struct BrokerConfig {
     pub agents: AgentPaths,
     pub env_logins: BTreeSet<String>,
     pub install_missing: bool,
-    /// Optional broker-owned fixed upstream URL for the Antigravity CCPA auth proxy
-    /// (used in tests; `None` in production resolves trusted Google CCPA endpoints).
-    pub antigravity_ccpa_upstream: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,7 +163,6 @@ pub struct AgentPaths {
     pub grok_home: PathBuf,
     pub pi_agent_dir: PathBuf,
     pub devin_dir: PathBuf,
-    pub antigravity_home: Option<PathBuf>,
     pub opencode_dir: PathBuf,
     pub hermes_home: PathBuf,
     pub muse_dir: PathBuf,
@@ -186,7 +177,6 @@ impl AgentPaths {
             grok_home: home.join(".grok"),
             pi_agent_dir: home.join(".pi").join("agent"),
             devin_dir: data.join("devin"),
-            antigravity_home: Some(home.join(".gemini")),
             opencode_dir: data.join("opencode"),
             hermes_home: home.join(".hermes"),
             muse_dir: home.join(".config").join("muse"),
@@ -208,7 +198,6 @@ impl AgentPaths {
             grok_home: env("GROK_HOME").unwrap_or(defaults.grok_home),
             pi_agent_dir: env("PI_CODING_AGENT_DIR").unwrap_or(defaults.pi_agent_dir),
             devin_dir: data.join("devin"),
-            antigravity_home: zeron_harness::acp::antigravity_home().ok(),
             opencode_dir: data.join("opencode"),
             hermes_home: env("HERMES_HOME").unwrap_or(defaults.hermes_home),
             muse_auth_file: env("MUSE_AUTH_PATH")
@@ -266,7 +255,6 @@ impl BrokerConfig {
             github_repo: crate::runner::session()
                 .and_then(crate::runner::CloudSession::github_repo),
             home,
-            antigravity_ccpa_upstream: None,
         }
     }
 }
@@ -275,33 +263,6 @@ impl BrokerConfig {
 struct FileState {
     git_helper_configured: bool,
     last_github_probe: Option<Instant>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct AntigravityProxyKey {
-    slot: Option<String>,
-    fixed_upstream: Option<String>,
-}
-
-#[derive(Debug)]
-enum ProxyEnsureError {
-    StaleSlot,
-    StartFailed(std::io::Error),
-}
-
-enum FetchGrantResult {
-    Outcome(Box<GrantOutcome>),
-    SlotMismatch(String),
-}
-
-fn antigravity_slot_is_current(
-    cache: &HashMap<VaultProvider, Cached>,
-    expected_slot: &Option<String>,
-) -> bool {
-    matches!(
-        cache.get(&VaultProvider::Antigravity),
-        Some(Cached::Granted { grant, .. }) if grant.slot == *expected_slot
-    )
 }
 
 struct Inner {
@@ -316,8 +277,6 @@ struct Inner {
     codex_check: tokio::sync::Mutex<CodexCheck>,
     installs: Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<InstallCheck>>>>,
     usage_reported: Mutex<HashMap<String, (Instant, String)>>,
-    antigravity_proxies: Mutex<HashMap<AntigravityProxyKey, antigravity_proxy::AntigravityProxy>>,
-    antigravity_proxy_init: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -368,8 +327,6 @@ impl CredentialBroker {
                 codex_check: tokio::sync::Mutex::new(CodexCheck::Unchecked),
                 installs: Mutex::new(HashMap::new()),
                 usage_reported: Mutex::new(HashMap::new()),
-                antigravity_proxies: Mutex::new(HashMap::new()),
-                antigravity_proxy_init: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -440,109 +397,12 @@ impl CredentialBroker {
         if let Some(task) = lock(&self.inner.refresher).take() {
             task.abort();
         }
-        lock(&self.inner.antigravity_proxies).clear();
-    }
-
-    fn has_antigravity_proxy_for_slot(&self, slot: Option<&str>) -> bool {
-        lock(&self.inner.antigravity_proxies)
-            .keys()
-            .any(|k| k.slot.as_deref() == slot)
-    }
-
-    fn publish_antigravity_proxy(
-        &self,
-        key: AntigravityProxyKey,
-        proxy: antigravity_proxy::AntigravityProxy,
-    ) -> Result<String, ProxyEnsureError> {
-        let cache = lock(&self.inner.cache);
-        if !antigravity_slot_is_current(&cache, &key.slot) {
-            drop(proxy);
-            return Err(ProxyEnsureError::StaleSlot);
-        }
-        let url = proxy.base_url().to_owned();
-        let mut proxies = lock(&self.inner.antigravity_proxies);
-        // Retire listeners bound to any superseded Vault slot only after confirming
-        // `key.slot` is still the broker's current Antigravity slot.
-        proxies.retain(|existing, _| existing.slot == key.slot);
-        proxies.insert(key, proxy);
-        Ok(url)
-    }
-
-    async fn ensure_antigravity_proxy(
-        &self,
-        expected_slot: Option<String>,
-        fixed_upstream: Option<String>,
-    ) -> Result<String, ProxyEnsureError> {
-        let key = AntigravityProxyKey {
-            slot: expected_slot,
-            fixed_upstream: fixed_upstream
-                .as_deref()
-                .map(|u| u.trim_end_matches('/').to_owned()),
-        };
-        {
-            let cache = lock(&self.inner.cache);
-            if !antigravity_slot_is_current(&cache, &key.slot) {
-                return Err(ProxyEnsureError::StaleSlot);
-            }
-            if let Some(proxy) = lock(&self.inner.antigravity_proxies).get(&key) {
-                return Ok(proxy.base_url().to_owned());
-            }
-        }
-        let _guard = self.inner.antigravity_proxy_init.lock().await;
-        {
-            let cache = lock(&self.inner.cache);
-            if !antigravity_slot_is_current(&cache, &key.slot) {
-                return Err(ProxyEnsureError::StaleSlot);
-            }
-            if let Some(proxy) = lock(&self.inner.antigravity_proxies).get(&key) {
-                return Ok(proxy.base_url().to_owned());
-            }
-        }
-        let proxy = antigravity_proxy::AntigravityProxy::start(
-            Arc::downgrade(&self.inner),
-            key.slot.clone(),
-            key.fixed_upstream.clone(),
-        )
-        .await
-        .map_err(ProxyEnsureError::StartFailed)?;
-        self.publish_antigravity_proxy(key, proxy)
-    }
-
-    async fn antigravity_proxy_grant(
-        &self,
-        force_refresh: bool,
-        expected_slot: Option<&str>,
-    ) -> GrantOutcome {
-        if !force_refresh {
-            return self
-                .grant_within(VaultProvider::Antigravity, GRANT_SLACK, Some(RUN_REVALIDATE))
-                .await;
-        }
-        let _gate = self.inner.identity.lock_grant().await;
-        match self
-            .fetch_with_refresh(VaultProvider::Antigravity, true, expected_slot)
-            .await
-        {
-            FetchGrantResult::Outcome(fetched) => self.record(VaultProvider::Antigravity, *fetched),
-            FetchGrantResult::SlotMismatch(reason) => {
-                // Only evict the superseded slot's proxy/cache entry — never clear a newer
-                // active account's proxy or mark Antigravity as disconnected.
-                let mut cache = lock(&self.inner.cache);
-                lock(&self.inner.antigravity_proxies)
-                    .retain(|key, _| key.slot.as_deref() != expected_slot);
-                let cache_matches_stale = matches!(
-                    cache.get(&VaultProvider::Antigravity),
-                    Some(Cached::Granted { grant, .. }) if grant.slot.as_deref() == expected_slot
-                );
-                if cache_matches_stale {
-                    cache.remove(&VaultProvider::Antigravity);
-                }
-                GrantOutcome::NotConnected(reason)
-            }
-        }
     }
 
     pub async fn grant(&self, provider: VaultProvider) -> GrantOutcome {
+        if provider == VaultProvider::Antigravity {
+            return GrantOutcome::NotConnected(not_signed_in(HarnessId::Antigravity));
+        }
         self.grant_within(provider, GRANT_SLACK, None).await
     }
 
@@ -692,12 +552,7 @@ impl CredentialBroker {
                     expires_in_s = grant.remaining_ms() / 1000,
                     "credentials: vault grant"
                 );
-                let mut cache = lock(&self.inner.cache);
-                if provider == VaultProvider::Antigravity {
-                    lock(&self.inner.antigravity_proxies)
-                        .retain(|key, _| key.slot == grant.slot);
-                }
-                cache.insert(
+                lock(&self.inner.cache).insert(
                     provider,
                     Cached::Granted {
                         grant: grant.clone(),
@@ -708,11 +563,7 @@ impl CredentialBroker {
             }
             GrantOutcome::NotConnected(reason) => {
                 tracing::info!(provider = provider.as_str(), %reason, "credentials: provider not connected");
-                let mut cache = lock(&self.inner.cache);
-                if provider == VaultProvider::Antigravity {
-                    lock(&self.inner.antigravity_proxies).clear();
-                }
-                cache.insert(
+                lock(&self.inner.cache).insert(
                     provider,
                     Cached::Missing {
                         at: Instant::now(),
@@ -763,25 +614,13 @@ impl CredentialBroker {
     }
 
     async fn fetch(&self, provider: VaultProvider) -> GrantOutcome {
-        match self.fetch_with_refresh(provider, false, None).await {
-            FetchGrantResult::Outcome(outcome) => *outcome,
-            FetchGrantResult::SlotMismatch(reason) => GrantOutcome::NotConnected(reason),
-        }
-    }
-
-    async fn fetch_with_refresh(
-        &self,
-        provider: VaultProvider,
-        force_refresh: bool,
-        expected_slot: Option<&str>,
-    ) -> FetchGrantResult {
         let repo = match provider {
             VaultProvider::Github => match self.inner.config.github_repo.as_deref() {
                 Some(repo) => Some(repo),
                 None => {
-                    return FetchGrantResult::Outcome(Box::new(GrantOutcome::NotConnected(
+                    return GrantOutcome::NotConnected(
                         "this Cloud device has no GitHub repository".into(),
-                    )));
+                    );
                 }
             },
             _ => None,
@@ -789,20 +628,13 @@ impl CredentialBroker {
         let bearer = match self.inner.tokens.token().await {
             Ok(token) => token,
             Err(err) => {
-                return FetchGrantResult::Outcome(Box::new(GrantOutcome::Unavailable(format!(
-                    "no runner token: {err}"
-                ))));
+                return GrantOutcome::Unavailable(format!("no runner token: {err}"));
             }
         };
         let identity = &self.inner.identity;
         let url = format!("{}/vault/{}/grant", identity.edge_url(), identity.org_id());
         for attempt in 0..2 {
-            let body = identity.grant_request_with_refresh(
-                provider.as_str(),
-                repo,
-                force_refresh,
-                expected_slot,
-            );
+            let body = identity.grant_request(provider.as_str(), repo);
             let res = match self
                 .inner
                 .http
@@ -813,35 +645,29 @@ impl CredentialBroker {
                 .await
             {
                 Ok(res) => res,
-                Err(err) => {
-                    return FetchGrantResult::Outcome(Box::new(GrantOutcome::Unavailable(
-                        describe_http_error(err),
-                    )));
-                }
+                Err(err) => return GrantOutcome::Unavailable(describe_http_error(err)),
             };
             let status = res.status().as_u16();
             if res.status().is_success() {
-                return FetchGrantResult::Outcome(Box::new(match res.json::<Grant>().await {
+                return match res.json::<Grant>().await {
                     Ok(grant) if !grant.access_token.is_empty() => GrantOutcome::Granted(grant),
                     Ok(_) => GrantOutcome::Unavailable("the vault returned an empty grant".into()),
                     Err(err) => GrantOutcome::Unavailable(format!(
                         "malformed grant: {}",
                         describe_http_error(err)
                     )),
-                }));
+                };
             }
             let body = EdgeErrorBody::read(res).await;
             if body.error == "slot_mismatch" {
-                return FetchGrantResult::SlotMismatch(body.describe());
+                return GrantOutcome::NotConnected(body.describe());
             }
             if body.error == "stale" && attempt == 0 {
                 continue;
             }
-            return FetchGrantResult::Outcome(Box::new(classify_grant_failure(status, &body)));
+            return classify_grant_failure(status, &body);
         }
-        FetchGrantResult::Outcome(Box::new(GrantOutcome::Unavailable(
-            "vault grant timestamp refused".into(),
-        )))
+        GrantOutcome::Unavailable("vault grant timestamp refused".into())
     }
 
     pub async fn prepare(
@@ -898,82 +724,12 @@ impl CredentialBroker {
         Ok(())
     }
 
-    fn resolve_antigravity_upstream(&self, request: &RunRequest) -> Result<Option<String>, String> {
-        let broker_upstream = self
-            .inner
-            .config
-            .antigravity_ccpa_upstream
-            .as_deref()
-            .map(|u| u.trim().trim_end_matches('/'))
-            .filter(|u| !u.is_empty());
-        let mut selected: Option<String> = None;
-        for name in [
-            antigravity_proxy::CLOUD_CODE_URL_ENV,
-            antigravity_proxy::CCPA_BASE_URL_ENV,
-        ] {
-            let Some(raw) = request.env.get(name) else {
-                continue;
-            };
-            let trimmed = raw.trim().trim_end_matches('/');
-            if trimmed.is_empty() {
-                continue;
-            }
-            let allowed = if let Some(canonical) =
-                antigravity_proxy::canonical_trusted_ccpa_upstream(trimmed)
-            {
-                canonical.to_owned()
-            } else if broker_upstream == Some(trimmed) {
-                trimmed.to_owned()
-            } else {
-                return Err(format!(
-                    "Disallowed Antigravity CCPA upstream override in {name}; only trusted Google CCPA endpoints are allowed."
-                ));
-            };
-            if selected.is_none() {
-                selected = Some(allowed);
-            }
-        }
-        Ok(selected.or_else(|| broker_upstream.map(str::to_owned)))
-    }
-
     async fn prepare_agent(
         &self,
         harness: HarnessId,
         request: &mut RunRequest,
     ) -> Result<(), String> {
-        let mut plan = AgentPlan::default();
-        let mut antigravity_proxy_url: Option<String> = None;
-        for attempt in 0..2 {
-            plan = self.plan(harness).await;
-            antigravity_proxy_url = None;
-            if harness == HarnessId::Antigravity
-                && let Some((_, grant)) = plan
-                    .use_grants
-                    .iter()
-                    .find(|(c, _)| c.vault == VaultProvider::Antigravity)
-            {
-                let fixed_upstream = self.resolve_antigravity_upstream(request)?;
-                match self
-                    .ensure_antigravity_proxy(grant.slot.clone(), fixed_upstream)
-                    .await
-                {
-                    Ok(url) => antigravity_proxy_url = Some(url),
-                    Err(ProxyEnsureError::StaleSlot) if attempt == 0 => continue,
-                    Err(ProxyEnsureError::StaleSlot) => {
-                        return Err(
-                            "Antigravity account changed while preparing the run — retry.".into(),
-                        );
-                    }
-                    Err(ProxyEnsureError::StartFailed(error)) => {
-                        tracing::warn!(
-                            %error,
-                            "credentials: failed to start Antigravity CCPA auth proxy; falling back to static token"
-                        );
-                    }
-                }
-            }
-            break;
-        }
+        let plan = self.plan(harness).await;
         let mut handoffs: Vec<Value> = Vec::new();
         for (credential, grant) in &plan.use_grants {
             match credential.delivery {
@@ -985,47 +741,7 @@ impl CredentialBroker {
                     }
                 }
                 CloudDelivery::File => {
-                    if credential.vault == VaultProvider::GeminiKey {
-                        request
-                            .env
-                            .insert("GEMINI_API_KEY".into(), grant.access_token.clone());
-                    }
-                    let antigravity_proxied = if harness == HarnessId::Antigravity
-                        && credential.vault == VaultProvider::Antigravity
-                    {
-                        if let Some(proxy_url) = &antigravity_proxy_url {
-                            request.env.insert(
-                                antigravity_proxy::CCPA_BASE_URL_ENV.into(),
-                                proxy_url.clone(),
-                            );
-                            request.env.insert(
-                                antigravity_proxy::CLOUD_CODE_URL_ENV.into(),
-                                proxy_url.clone(),
-                            );
-                        }
-                        let ssh = request
-                            .env
-                            .entry("SSH_CONNECTION".into())
-                            .or_insert_with(|| {
-                                zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into()
-                            });
-                        if ssh.as_str() == zeron_harness::acp::ANTIGRAVITY_SSH_FILE_STORAGE_VALUE {
-                            request.env.insert(
-                                zeron_harness::acp::ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.into(),
-                                "1".into(),
-                            );
-                        }
-                        antigravity_proxy_url.is_some()
-                    } else {
-                        false
-                    };
-                    self.write_agent_file_with_proxy(
-                        harness,
-                        credential.vault,
-                        grant,
-                        antigravity_proxied,
-                    )
-                    .await;
+                    self.write_agent_file(harness, credential.vault, grant).await;
                 }
                 CloudDelivery::Api => {
                     if let Some(value) = opencode_value(credential.vault, grant) {
@@ -1046,7 +762,38 @@ impl CredentialBroker {
                 Value::Array(handoffs).to_string(),
             );
         }
+        for vault in &plan.cleared_files {
+            self.clear_agent_file(harness, *vault).await;
+        }
+        if plan.use_grants.is_empty()
+            && (!plan.unavailable || harness == HarnessId::Antigravity)
+            && !self.agent_native_login(harness)
+        {
+            return Err(not_signed_in(harness));
+        }
         match harness {
+            HarnessId::Antigravity => {
+                // Earlier runners may still have a Google login in ~/.gemini.
+                let home = self.inner.config.data_dir.join("cloud").join("antigravity-home");
+                private_dir(&home).map_err(|e| e.to_string())?;
+                for dir in ["antigravity-cli", "antigravity-acp"] {
+                    let file = home.join(dir).join("settings.json");
+                    update_json_store(&file, flock, |settings| {
+                        let auth = settings.entry("auth").or_insert_with(|| json!({}));
+                        if auth["type"] == "gemini-api-key" {
+                            return false;
+                        }
+                        if !auth.is_object() {
+                            *auth = json!({});
+                        }
+                        auth["type"] = json!("gemini-api-key");
+                        true
+                    })?;
+                }
+                request
+                    .env
+                    .insert("GEMINI_HOME".into(), home.to_string_lossy().into_owned());
+            }
             HarnessId::Hermes => {
                 let shared = hermes_shared_dir(&self.inner.config.data_dir);
                 if private_dir(&shared).is_ok() {
@@ -1062,12 +809,6 @@ impl CredentialBroker {
                     .insert("TBH_CREDENTIAL_BACKEND".into(), "file".into());
             }
             _ => {}
-        }
-        for vault in &plan.cleared_files {
-            self.clear_agent_file(harness, *vault).await;
-        }
-        if plan.use_grants.is_empty() && !plan.unavailable && !self.agent_native_login(harness) {
-            return Err(not_signed_in(harness));
         }
         Ok(())
     }
@@ -1128,16 +869,7 @@ impl CredentialBroker {
                 let mut used: Vec<String> = plan
                     .use_grants
                     .iter()
-                    .map(|(c, g)| {
-                        let mut id = credential_part(c.vault.as_str(), g);
-                        if c.vault == VaultProvider::Antigravity
-                            && !self.has_antigravity_proxy_for_slot(g.slot.as_deref())
-                            && g.remaining_ms() < ANTIGRAVITY_MIN_LIFE.as_millis() as i64
-                        {
-                            id.push_str(":expiring");
-                        }
-                        id
-                    })
+                    .map(|(c, g)| credential_part(c.vault.as_str(), g))
                     .collect();
                 if !used.is_empty() {
                     used.sort();
@@ -1591,7 +1323,6 @@ impl CredentialBroker {
         for (harness, provider) in [
             (HarnessId::Hermes, VaultProvider::XaiOauth),
             (HarnessId::Hermes, VaultProvider::Nous),
-            (HarnessId::Antigravity, VaultProvider::Antigravity),
         ] {
             let ahead = refresh_ahead(provider);
             let Some(grant) = self.cached_grant(provider) else {
@@ -1712,18 +1443,6 @@ impl CredentialBroker {
     }
 
     async fn write_agent_file(&self, harness: HarnessId, vault: VaultProvider, grant: &Grant) {
-        let antigravity_proxied = self.has_antigravity_proxy_for_slot(grant.slot.as_deref());
-        self.write_agent_file_with_proxy(harness, vault, grant, antigravity_proxied)
-            .await;
-    }
-
-    async fn write_agent_file_with_proxy(
-        &self,
-        harness: HarnessId,
-        vault: VaultProvider,
-        grant: &Grant,
-        antigravity_proxied: bool,
-    ) {
         let _files = self.inner.files.lock().await;
         let agents = self.inner.config.agents.clone();
         let record = devin_record(&self.inner.config.data_dir);
@@ -1740,20 +1459,12 @@ impl CredentialBroker {
             (HarnessId::Hermes, VaultProvider::Codex | VaultProvider::Nous | VaultProvider::XaiOauth) => {
                 write_hermes(&agents.hermes_home, vault, &grant, chrono::Utc::now())
             }
-            (HarnessId::Antigravity, VaultProvider::Antigravity) => match &agents.antigravity_home {
-                Some(home) => write_antigravity_login(home, &grant, antigravity_proxied),
-                None => Ok(()),
-            },
             (HarnessId::Muse, VaultProvider::Muse) => {
                 write_muse(&agents.muse_auth_file, &muse_record, &grant)
             }
             (HarnessId::Devin, VaultProvider::Devin) => {
                 write_devin(&agents.devin_dir, &record, &grant)
             }
-            (HarnessId::Antigravity, VaultProvider::GeminiKey) => match &agents.antigravity_home {
-                Some(home) => write_antigravity_key_method(home),
-                None => Ok(()),
-            },
             _ => Ok(()),
         })
         .await
@@ -1778,11 +1489,6 @@ impl CredentialBroker {
             (HarnessId::Hermes, VaultProvider::Codex | VaultProvider::Nous | VaultProvider::XaiOauth) => {
                 clear_hermes(&agents.hermes_home, vault)
             }
-            (HarnessId::Antigravity, VaultProvider::Antigravity) => {
-                if let Some(home) = &agents.antigravity_home {
-                    clear_antigravity_login(home);
-                }
-            }
             (HarnessId::Muse, VaultProvider::Muse) => clear_muse(&agents.muse_auth_file, &muse_record),
             (HarnessId::Devin, VaultProvider::Devin) => clear_devin(&agents.devin_dir, &record),
             _ => {}
@@ -1803,10 +1509,6 @@ impl CredentialBroker {
             (HarnessId::Hermes, VaultProvider::Codex | VaultProvider::Nous | VaultProvider::XaiOauth) => {
                 hermes_record_native(&agents.hermes_home, vault)
             }
-            (HarnessId::Antigravity, VaultProvider::Antigravity) => agents
-                .antigravity_home
-                .as_deref()
-                .is_some_and(antigravity_token_exists),
             (HarnessId::Muse, VaultProvider::Muse) => muse_native(
                 &agents.muse_auth_file,
                 &muse_record(&self.inner.config.data_dir),
@@ -1815,10 +1517,6 @@ impl CredentialBroker {
                 &agents.devin_dir,
                 &devin_record(&self.inner.config.data_dir),
             ),
-            (HarnessId::Antigravity, VaultProvider::GeminiKey) => agents
-                .antigravity_home
-                .as_deref()
-                .is_some_and(antigravity_token_exists),
             _ => false,
         }
     }
@@ -1845,10 +1543,7 @@ impl CredentialBroker {
             HarnessId::Hermes => {
                 hermes_native(&agents.hermes_home) || agents.hermes_home.join(".env").exists()
             }
-            HarnessId::Antigravity => agents
-                .antigravity_home
-                .as_deref()
-                .is_some_and(antigravity_token_exists),
+            HarnessId::Antigravity => false,
             HarnessId::Muse => muse_native(&agents.muse_auth_file, &muse_record(&config.data_dir)),
             _ => true,
         }
@@ -2470,150 +2165,6 @@ fn clear_devin(devin_dir: &Path, record: &Path) {
     }
 }
 
-fn antigravity_token_file(home: &Path) -> PathBuf {
-    home.join("antigravity-acp").join("acp_token.json")
-}
-
-fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
-    zeron_harness::acp::antigravity_oauth_token_file(home)
-}
-
-fn has_nested_refresh(doc: &Value) -> bool {
-    doc.get("token")
-        .is_some_and(|token| has_refresh(token, "refresh_token"))
-}
-
-fn is_managed_oauth_token(doc: &Value) -> bool {
-    let Some(token) = doc.get("token").filter(|v| v.is_object()) else {
-        return false;
-    };
-    !has_refresh(token, "refresh_token")
-        && token
-            .get("access_token")
-            .and_then(Value::as_str)
-            .is_some()
-}
-
-fn antigravity_token_exists(home: &Path) -> bool {
-    let business = home.join("antigravity-acp").join("acp_business_token.json");
-    business.is_file()
-        || read_json(&antigravity_token_file(home))
-            .is_some_and(|token| has_refresh(&token, "refresh_token"))
-        || read_json(&antigravity_oauth_token_file(home))
-            .is_some_and(|token| has_nested_refresh(&token))
-}
-
-fn write_antigravity_key_method(home: &Path) -> Result<(), String> {
-    write_antigravity_method(home, "gemini-api-key")
-}
-
-fn antigravity_token_json(grant: &Grant, proxied: bool) -> Value {
-    let expiry = if proxied {
-        antigravity_proxy::PROXIED_TOKEN_EXPIRY.to_owned()
-    } else {
-        chrono::DateTime::from_timestamp_millis(grant.expires_at)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%S")
-            .to_string()
-    };
-    let scopes: Vec<&str> = grant
-        .settings
-        .get("scopes")
-        .map(|s| s.split_whitespace().collect())
-        .unwrap_or_default();
-    json!({
-        "token": grant.access_token,
-        "expiry": expiry,
-        "refresh_token": "",
-        "client_id": grant.settings.get("client_id").cloned().unwrap_or_default(),
-        "client_secret": "",
-        "scopes": scopes,
-        "project_id": grant.settings.get("project_id").cloned().unwrap_or_default(),
-    })
-}
-
-fn antigravity_oauth_token_json(grant: &Grant, proxied: bool) -> Value {
-    let expiry = if proxied {
-        antigravity_proxy::PROXIED_TOKEN_EXPIRY_RFC3339.to_owned()
-    } else {
-        chrono::DateTime::from_timestamp_millis(grant.expires_at)
-            .unwrap_or_default()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
-    };
-    json!({
-        "token": {
-            "access_token": grant.access_token,
-            "token_type": "Bearer",
-            "expiry": expiry,
-        },
-        "auth_method": "consumer",
-    })
-}
-
-fn write_antigravity_login(home: &Path, grant: &Grant, proxied: bool) -> Result<(), String> {
-    if antigravity_token_exists(home) {
-        return Ok(());
-    }
-    for (file, desired) in [
-        (
-            antigravity_oauth_token_file(home),
-            antigravity_oauth_token_json(grant, proxied),
-        ),
-        (
-            antigravity_token_file(home),
-            antigravity_token_json(grant, proxied),
-        ),
-    ] {
-        if read_json(&file).as_ref() != Some(&desired) {
-            if let Some(dir) = file.parent() {
-                private_dir(dir).map_err(|e| e.to_string())?;
-            }
-            let bytes = serde_json::to_vec_pretty(&desired).map_err(|e| e.to_string())?;
-            write_private_atomic(&file, &bytes).map_err(|e| e.to_string())?;
-        }
-    }
-    write_antigravity_method(home, "oauth-personal")
-}
-
-fn clear_antigravity_login(home: &Path) {
-    let mut removed = false;
-    let legacy = antigravity_token_file(home);
-    if read_json(&legacy).is_some_and(|token| is_managed(&token, "refresh_token")) {
-        let _ = std::fs::remove_file(&legacy);
-        removed = true;
-    }
-    let oauth = antigravity_oauth_token_file(home);
-    if read_json(&oauth).is_some_and(|token| is_managed_oauth_token(&token)) {
-        let _ = std::fs::remove_file(&oauth);
-        removed = true;
-    }
-    if removed {
-        tracing::info!("credentials: removed the managed Antigravity login");
-    }
-}
-
-fn write_antigravity_method(home: &Path, method: &str) -> Result<(), String> {
-    let file = home.join("antigravity-acp").join("settings.json");
-    let mut value = match read_json_guarded(&file) {
-        Ok(Some(value)) => value,
-        Ok(None) => json!({}),
-        Err(()) => return Ok(()),
-    };
-    if value["auth"]["type"] == json!(method) {
-        return Ok(());
-    }
-    if !value["auth"].is_object() {
-        value["auth"] = json!({});
-    }
-    value["auth"]["type"] = json!(method);
-    if let Some(dir) = file.parent() {
-        private_dir(dir).map_err(|e| e.to_string())?;
-    }
-    let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
-    write_private_atomic(&file, &bytes).map_err(|e| e.to_string())
-}
-
 fn muse_record(data_dir: &Path) -> PathBuf {
     data_dir.join("cloud").join("muse-auth.sha256")
 }
@@ -3012,9 +2563,6 @@ pub fn discard_managed_credentials(config: &BrokerConfig) {
     clear_devin(&agents.devin_dir, &devin_record(&config.data_dir));
     for vault in [VaultProvider::Codex, VaultProvider::Nous, VaultProvider::XaiOauth] {
         clear_hermes(&agents.hermes_home, vault);
-    }
-    if let Some(home) = &agents.antigravity_home {
-        clear_antigravity_login(home);
     }
     clear_muse(&agents.muse_auth_file, &muse_record(&config.data_dir));
 }
@@ -3758,84 +3306,6 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_runs_on_an_access_token_file_with_empty_refresh_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let mut g = grant("ya29.token");
-        g.expires_at = chrono::DateTime::parse_from_rfc3339("2026-11-18T13:04:05Z")
-            .unwrap()
-            .timestamp_millis();
-        g.settings = BTreeMap::from([
-            ("client_id".to_string(), "1071.apps.googleusercontent.com".to_string()),
-            ("project_id".to_string(), "proj-1".to_string()),
-            ("scopes".to_string(), "https://www.googleapis.com/auth/cloud-platform openid".to_string()),
-        ]);
-        write_antigravity_login(home, &g, false).unwrap();
-        let token = read_json(&antigravity_token_file(home)).unwrap();
-        assert_eq!(
-            token,
-            json!({
-                "token": "ya29.token",
-                "expiry": "2026-11-18T13:04:05",
-                "refresh_token": "",
-                "client_id": "1071.apps.googleusercontent.com",
-                "client_secret": "",
-                "scopes": ["https://www.googleapis.com/auth/cloud-platform", "openid"],
-                "project_id": "proj-1",
-            })
-        );
-        let oauth_token = read_json(&antigravity_oauth_token_file(home)).unwrap();
-        assert_eq!(
-            oauth_token,
-            json!({
-                "token": {
-                    "access_token": "ya29.token",
-                    "token_type": "Bearer",
-                    "expiry": "2026-11-18T13:04:05Z",
-                },
-                "auth_method": "consumer",
-            })
-        );
-        write_antigravity_login(home, &g, true).unwrap();
-        let proxied_token = read_json(&antigravity_token_file(home)).unwrap();
-        assert_eq!(proxied_token["expiry"], antigravity_proxy::PROXIED_TOKEN_EXPIRY);
-        assert_eq!(proxied_token["token"], "ya29.token");
-        assert_eq!(proxied_token["refresh_token"], "");
-        let proxied_oauth = read_json(&antigravity_oauth_token_file(home)).unwrap();
-        assert_eq!(
-            proxied_oauth["token"]["expiry"],
-            antigravity_proxy::PROXIED_TOKEN_EXPIRY_RFC3339
-        );
-        assert_eq!(proxied_oauth["token"]["access_token"], "ya29.token");
-        assert_eq!(proxied_oauth["auth_method"], "consumer");
-        assert!(proxied_oauth["token"].get("refresh_token").is_none());
-        let settings = read_json(&home.join("antigravity-acp/settings.json")).unwrap();
-        assert_eq!(settings["auth"]["type"], "oauth-personal");
-        assert!(!antigravity_token_exists(home));
-        clear_antigravity_login(home);
-        assert!(!antigravity_token_file(home).exists());
-        assert!(!antigravity_oauth_token_file(home).exists());
-        std::fs::write(antigravity_token_file(home), r#"{"refresh_token":"1//own"}"#).unwrap();
-        assert!(antigravity_token_exists(home));
-        write_antigravity_login(home, &g, true).unwrap();
-        clear_antigravity_login(home);
-        assert_eq!(read_json(&antigravity_token_file(home)).unwrap()["refresh_token"], "1//own");
-        std::fs::remove_file(antigravity_token_file(home)).unwrap();
-        std::fs::write(
-            antigravity_oauth_token_file(home),
-            r#"{"token":{"access_token":"ya29.own","refresh_token":"1//own-cli"},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert!(antigravity_token_exists(home));
-        write_antigravity_login(home, &g, true).unwrap();
-        clear_antigravity_login(home);
-        assert_eq!(
-            read_json(&antigravity_oauth_token_file(home)).unwrap()["token"]["refresh_token"],
-            "1//own-cli"
-        );
-    }
-
-    #[test]
     fn muse_gets_its_document_without_refresh_tokens_and_keeps_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config/muse/auth.json");
@@ -3883,22 +3353,10 @@ mod tests {
 
     #[test]
     fn grants_that_must_outlive_an_agents_own_refresh_are_asked_for_ahead() {
-        assert_eq!(run_min_validity(VaultProvider::Antigravity), ANTIGRAVITY_MIN_LIFE);
         assert_eq!(run_min_validity(VaultProvider::XaiOauth), XAI_OAUTH_AHEAD);
         assert_eq!(run_min_validity(VaultProvider::Codex), GRANT_SLACK);
         assert!(refresh_ahead(VaultProvider::XaiOauth) > Duration::from_secs(3600));
         assert_eq!(refresh_ahead(VaultProvider::Grok), REFRESH_AHEAD);
-    }
-
-    #[test]
-    fn an_antigravity_settings_file_that_isnt_json_is_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("antigravity-acp/settings.json");
-        write_antigravity_key_method(dir.path()).unwrap();
-        assert_eq!(read_json(&file).unwrap()["auth"]["type"], "gemini-api-key");
-        std::fs::write(&file, "{ // hjson\n auth: {type: oauth-personal} }").unwrap();
-        write_antigravity_key_method(dir.path()).unwrap();
-        assert!(std::fs::read_to_string(&file).unwrap().contains("hjson"));
     }
 
     #[test]
@@ -3979,130 +3437,5 @@ mod tests {
             std::fs::read_to_string(home.join("config.toml")).unwrap(),
             "model = \"mine\"\n"
         );
-    }
-
-    #[tokio::test]
-    async fn stale_antigravity_proxy_publication_cannot_retire_current_slot_proxy() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        struct DummyTokens;
-        #[async_trait::async_trait]
-        impl zeron_rpc::TokenSource for DummyTokens {
-            async fn token(&self) -> Result<String, zeron_rpc::TokenError> {
-                Ok("runner-tok".into())
-            }
-        }
-
-        // Start a mock upstream that replies 200 OK so we can verify slot-b's proxy stays alive.
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream.local_addr().unwrap();
-        let upstream_task = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = upstream.accept().await else { break };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.flush().await;
-                });
-            }
-        });
-
-        let dir = tempfile::tempdir().unwrap();
-        let identity = Arc::new(
-            crate::runner::RunnerIdentity::generate_for_test(
-                "org-1",
-                "user-1",
-                "cloud-1",
-                "http://127.0.0.1:9",
-            ),
-        );
-        let config = BrokerConfig {
-            data_dir: dir.path().join("data"),
-            home: dir.path().join("home"),
-            github_api: "http://127.0.0.1:9".into(),
-            claude_config_dir: dir.path().join("home/.claude"),
-            claude_config_file: dir.path().join("home/.claude.json"),
-            claude_env_login: false,
-            codex_env_login: false,
-            github_repo: None,
-            agents: AgentPaths::under(&dir.path().join("home")),
-            env_logins: BTreeSet::new(),
-            install_missing: false,
-            antigravity_ccpa_upstream: Some(format!("http://{upstream_addr}")),
-        };
-        let broker = CredentialBroker::new(config, identity, Arc::new(DummyTokens));
-
-        let grant_b = Grant {
-            provider: "antigravity".into(),
-            access_token: "ya29.slot-b".into(),
-            expires_at: crate::now_ms() + 3_600_000,
-            account_id: None,
-            id_token: None,
-            account: None,
-            scopes: None,
-            subscription_type: None,
-            settings: BTreeMap::new(),
-            generation: 2,
-            slot: Some("slot-b".into()),
-        };
-        broker.record(VaultProvider::Antigravity, GrantOutcome::Granted(grant_b));
-        let url_b = broker
-            .ensure_antigravity_proxy(Some("slot-b".into()), Some(format!("http://{upstream_addr}")))
-            .await
-            .expect("current slot proxy starts");
-
-        // 1. Pre-start check rejects a stale slot-a request without evicting slot-b.
-        assert!(matches!(
-            broker
-                .ensure_antigravity_proxy(Some("slot-a".into()), Some(format!("http://{upstream_addr}")))
-                .await,
-            Err(ProxyEnsureError::StaleSlot)
-        ));
-
-        // 2. Post-listener-start publication race: a stale slot-a listener finishes starting
-        // after slot-b is already current. Publishing it must fail StaleSlot, discard the new
-        // listener, and keep slot-b's live listener running.
-        let stale_listener = antigravity_proxy::AntigravityProxy::start(
-            Arc::downgrade(&broker.inner),
-            Some("slot-a".into()),
-            Some(format!("http://{upstream_addr}")),
-        )
-        .await
-        .unwrap();
-        let stale_url = stale_listener.base_url().to_owned();
-        let stale_key = AntigravityProxyKey {
-            slot: Some("slot-a".into()),
-            fixed_upstream: Some(format!("http://{upstream_addr}")),
-        };
-        assert!(matches!(
-            broker.publish_antigravity_proxy(stale_key, stale_listener),
-            Err(ProxyEnsureError::StaleSlot)
-        ));
-        assert!(broker.has_antigravity_proxy_for_slot(Some("slot-b")));
-        assert!(!broker.has_antigravity_proxy_for_slot(Some("slot-a")));
-
-        // Verify slot-b's proxy is still alive and serving requests, while stale_listener was shut down.
-        let client = reqwest::Client::new();
-        let ok_resp = client
-            .post(format!("{url_b}/v1internal:generateContent"))
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
-        assert!(
-            client
-                .post(format!("{stale_url}/v1internal:generateContent"))
-                .body("{}")
-                .send()
-                .await
-                .is_err(),
-            "discarded stale listener must not accept connections"
-        );
-
-        broker.shutdown();
-        upstream_task.abort();
     }
 }

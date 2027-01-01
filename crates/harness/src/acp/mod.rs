@@ -1,6 +1,4 @@
-mod antigravity_eligibility;
 mod antigravity_paths;
-mod ccpa_thoughts;
 mod devin_models;
 mod hermes_names;
 const HERMES_NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1277,6 +1275,14 @@ pub fn antigravity_home() -> Result<PathBuf, HarnessError> {
     antigravity_paths::home()
 }
 
+pub fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
+    home.join("antigravity-cli").join("antigravity-oauth-token")
+}
+
+pub fn antigravity_token_file(home: &Path) -> PathBuf {
+    home.join("antigravity-acp").join("acp_token.json")
+}
+
 fn signs_in_to(env: &[(String, std::ffi::OsString)], live: Option<&Path>) -> Option<PathBuf> {
     env.iter()
         .rev()
@@ -1300,219 +1306,50 @@ fn resolve_antigravity_home(
     antigravity_paths::resolve_override(override_home)
 }
 
-pub const ANTIGRAVITY_SSH_FILE_STORAGE_VALUE: &str = "127.0.0.1 0 127.0.0.1 0";
-
-pub const ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
-
-pub fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
-    home.join("antigravity-acp").join("antigravity-oauth-token")
+#[derive(Debug, thiserror::Error)]
+pub enum AntigravityUsageError {
+    #[error("this Antigravity installation does not support `agy usage --json`")]
+    Unsupported,
+    #[error("sign in to Antigravity to view account usage")]
+    SignedOut,
+    #[error("`agy usage --json` timed out")]
+    TimedOut,
+    #[error("`agy usage --json` returned invalid JSON: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+    #[error("`agy usage --json` exited with {0}")]
+    Failed(std::process::ExitStatus),
+    #[error(transparent)]
+    Launch(#[from] HarnessError),
 }
 
-pub fn antigravity_token_file(home: &Path) -> PathBuf {
-    home.join("antigravity-acp").join("acp_token.json")
-}
-
-fn json_has_nonempty_str(value: &Value, pointer: &str) -> bool {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-}
-
-fn json_has_valid_access_token(value: &Value, pointer: &str) -> bool {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty() && s != "expired")
-}
-
-pub fn parse_antigravity_expiry(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.with_timezone(&chrono::Utc));
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(naive.and_utc());
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
-        return Some(naive.and_utc());
-    }
-    None
-}
-
-fn json_expiry_is_elapsed(value: &Value, pointer: &str) -> bool {
-    value
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .and_then(parse_antigravity_expiry)
-        .is_some_and(|expiry| expiry <= chrono::Utc::now())
-}
-
-fn antigravity_unified_token_doc_usable(doc: &Value) -> bool {
-    if json_has_nonempty_str(doc, "/token/refresh_token") {
-        return true;
-    }
-    json_has_valid_access_token(doc, "/token/access_token")
-        && !json_expiry_is_elapsed(doc, "/token/expiry")
-}
-
-fn antigravity_legacy_token_doc_usable(token: &Value) -> bool {
-    if json_has_nonempty_str(token, "/refresh_token") {
-        return true;
-    }
-    (json_has_valid_access_token(token, "/token")
-        || json_has_valid_access_token(token, "/access_token"))
-        && !json_expiry_is_elapsed(token, "/expiry")
-}
-
-fn canonical_lock_key(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    let mut missing = Vec::new();
-    let mut cur = path;
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            missing.push(name.to_os_string());
-        }
-        if let Ok(mut canon) = std::fs::canonicalize(parent) {
-            for part in missing.into_iter().rev() {
-                canon.push(part);
-            }
-            return canon;
-        }
-        cur = parent;
-    }
-    path.to_path_buf()
-}
-
-pub fn with_antigravity_token_lock<R>(
-    home: &Path,
-    f: impl FnOnce() -> R,
-) -> std::io::Result<R> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let dir = home.join("antigravity-acp");
-    std::fs::create_dir_all(&dir)?;
-
-    let canonical = canonical_lock_key(&dir);
-    let mem_lock = {
-        let mut map = LOCKS
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(
-            map.entry(canonical)
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
-    };
-    let _mem_guard = mem_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let lock_path = dir.join(".token.lock");
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&lock_path)?;
-    file.lock()?;
-    let _file_guard = file;
-
-    Ok(f())
-}
-
-pub fn antigravity_reads_unified_token_file(home: &Path) -> bool {
-    std::fs::read(antigravity_oauth_token_file(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|doc| antigravity_unified_token_doc_usable(&doc))
-}
-
-pub fn antigravity_reads_legacy_token_file(home: &Path) -> bool {
-    std::fs::read(antigravity_token_file(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|token| antigravity_legacy_token_doc_usable(&token))
-}
-
-pub fn antigravity_reads_token_file(home: &Path) -> bool {
-    antigravity_reads_unified_token_file(home) || antigravity_reads_legacy_token_file(home)
-}
-
-fn ensure_antigravity_oauth_token_locked(home: &Path) {
-    if antigravity_reads_unified_token_file(home) {
-        return;
-    }
-    let dest = antigravity_oauth_token_file(home);
-    let Ok(bytes) = std::fs::read(antigravity_token_file(home)) else {
-        return;
-    };
-    let Ok(legacy) = serde_json::from_slice::<Value>(&bytes) else {
-        return;
-    };
-    let Some(refresh_token) = legacy
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    let migrated = json!({
-        "token": {
-            "access_token": "expired",
-            "token_type": "Bearer",
-            "refresh_token": refresh_token,
-            "expiry": "2020-01-01T00:00:00Z"
-        },
-        "auth_method": "consumer"
-    });
-    let Ok(payload) = serde_json::to_vec(&migrated) else {
-        return;
-    };
-    if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    if write_private_file(&tmp, &payload).is_ok() {
-        if std::fs::rename(&tmp, &dest).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+fn antigravity_usage_failure(
+    stderr: &str,
+    status: std::process::ExitStatus,
+) -> AntigravityUsageError {
+    if stderr.lines().any(|line| {
+        line.trim()
+            .starts_with("Error: Please sign in to view account usage.")
+    }) {
+        AntigravityUsageError::SignedOut
+    } else if stderr.contains("unknown command \"usage\"") {
+        AntigravityUsageError::Unsupported
+    } else {
+        AntigravityUsageError::Failed(status)
     }
 }
 
-pub fn ensure_antigravity_oauth_token(home: &Path) -> std::io::Result<()> {
-    with_antigravity_token_lock(home, || ensure_antigravity_oauth_token_locked(home))
-}
-
-fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+fn antigravity_data_dir(unified_cli: bool) -> &'static str {
+    if unified_cli {
+        "antigravity-cli"
+    } else {
+        "antigravity-acp"
     }
-    let mut file = opts.open(path)?;
-    file.write_all(contents)?;
-    file.flush()
-}
-
-pub fn antigravity_saved_auth_method(home: &Path) -> Option<String> {
-    configured_auth_method_in(&home.join("antigravity-acp").join("settings.json"))
-        .ok()
-        .flatten()
-        .map(|method| method.canonical)
 }
 
 async fn antigravity_has_active_background_task(
     run_env: &std::collections::BTreeMap<String, String>,
     session_id: &str,
+    unified_cli: bool,
 ) -> bool {
     if session_id.is_empty()
         || session_id.contains('/')
@@ -1525,7 +1362,7 @@ async fn antigravity_has_active_background_task(
         return false;
     };
     let db_path = home
-        .join("antigravity-acp")
+        .join(antigravity_data_dir(unified_cli))
         .join("conversations")
         .join(format!("{session_id}.db"));
     tokio::task::spawn_blocking(move || antigravity_db_has_active_background_task(&db_path))
@@ -2062,72 +1899,8 @@ struct WarmAgent {
     spawned: Spawned,
 }
 
-pub struct AntigravityPasteLogin {
-    child: crate::process::Child,
-    stdin: Option<ChildStdin>,
-    url: String,
-    stderr_tail: crate::StderrTail,
-    kill_grace: Duration,
-}
-
-impl AntigravityPasteLogin {
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    pub async fn complete(mut self, code: &str) -> Result<(), HarnessError> {
-        use tokio::io::AsyncWriteExt;
-        let trimmed = code.trim();
-        if trimmed.is_empty() {
-            self.cancel().await;
-            return Err(HarnessError::Protocol("authorization code is empty".into()));
-        }
-        if let Some(mut stdin) = self.stdin.take() {
-            stdin
-                .write_all(format!("{trimmed}\n").as_bytes())
-                .await
-                .map_err(|e| {
-                    HarnessError::Protocol(format!("failed sending authorization code to Antigravity: {e}"))
-                })?;
-            let _ = stdin.flush().await;
-            drop(stdin);
-        }
-        let status = match tokio::time::timeout(Duration::from_secs(60), self.child.wait()).await {
-            Ok(Ok(status)) => status,
-            Ok(Err(error)) => {
-                return Err(HarnessError::Protocol(format!(
-                    "Antigravity sign-in process failed: {error}"
-                )));
-            }
-            Err(_) => {
-                shutdown_child(&mut self.child, self.kill_grace).await;
-                return Err(HarnessError::Protocol(
-                    "Antigravity sign-in did not complete within 60s".into(),
-                ));
-            }
-        };
-        if status.success() {
-            Ok(())
-        } else {
-            let detail = match self.stderr_tail.snapshot() {
-                Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
-                _ => format!("exit status {status}"),
-            };
-            Err(HarnessError::Protocol(format!(
-                "Antigravity sign-in failed: {detail}"
-            )))
-        }
-    }
-
-    pub async fn cancel(mut self) {
-        drop(self.stdin.take());
-        shutdown_child(&mut self.child, self.kill_grace).await;
-    }
-}
-
 struct ChildGuards {
     _scratch: Option<ScratchDir>,
-    thoughts_proxy: Option<ccpa_thoughts::ThoughtsProxy>,
     unified_antigravity_cli: bool,
 }
 
@@ -2213,209 +1986,113 @@ impl AcpHarness {
                 .is_some_and(|path| is_unified_antigravity_cli(&path))
     }
 
-    pub async fn start_antigravity_paste_login(
+    pub fn antigravity_saved_auth_method(&self, home: &Path) -> Option<String> {
+        let dir = antigravity_data_dir(self.uses_unified_antigravity_cli());
+        configured_auth_method_in(&home.join(dir).join("settings.json"))
+            .ok()
+            .flatten()
+            .map(|method| method.canonical)
+    }
+
+    pub async fn antigravity_usage_json(
         &self,
-        gemini_home: &Path,
-    ) -> Result<AntigravityPasteLogin, HarnessError> {
+        home: Option<&Path>,
+    ) -> Result<Value, AntigravityUsageError> {
+        if self.spec.id != HarnessId::Antigravity {
+            return Err(AntigravityUsageError::Unsupported);
+        }
         let (exe, _) = self.resolve_program(false).await?;
-        let effective_home =
-            antigravity_paths::resolve_override(Some(gemini_home.as_os_str()))
-                .unwrap_or_else(|_| gemini_home.to_path_buf());
+        if !is_unified_antigravity_cli(&exe) {
+            return Err(AntigravityUsageError::Unsupported);
+        }
+        let home = home
+            .map(Path::to_path_buf)
+            .map_or_else(antigravity_paths::home, Ok)?;
+        // Unlike `agy acp`, `agy usage` ignores GEMINI_HOME and has no --gemini-dir flag.
+        if crate::executable::home_dir()
+            .map(|dir| dir.join(".gemini"))
+            .as_ref()
+            != Some(&home)
+        {
+            return Err(AntigravityUsageError::Unsupported);
+        }
         let mut cmd = Command::new(&exe);
-        cmd.args(["acp", "--login", "--disable-telemetry"]);
-        crate::compose_child_path(&mut cmd, &exe);
-        self.configure_adapter_environment(&mut cmd, &exe);
-        if let Some(home) = crate::executable::home_dir() {
-            cmd.current_dir(home);
-        }
-        self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, None, true)
-            .await?;
-        if let Ok(browser) = noop_browser() {
-            cmd.env("BROWSER", browser);
-        }
-        cmd.stdin(Stdio::piped())
+        cmd.args(["usage", "--json"])
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+            .env("GEMINI_HOME", home)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
-            crate::executable::spawn_error(e, None, || crate::executable::binary_hint(&exe))
-        })?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let stderr_tail = crate::StderrTail::default();
-        let (url_tx, mut url_rx) = mpsc::channel::<String>(4);
-
-        let spawn_reader = |reader: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
-                            tx: mpsc::Sender<String>,
-                            tail: Option<crate::StderrTail>| {
-            if let Some(stream) = reader {
-                tokio::spawn(async move {
-                    let mut lines = crate::lossy_lines::lossy_lines(stream);
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if let Some(t) = &tail {
-                            t.push(&line);
-                        }
-                        if let Some(url) = sign_in_url(&line) {
-                            let _ = tx.try_send(url);
-                        }
-                    }
-                    if let Some(t) = &tail {
-                        t.close();
-                    }
-                });
-            }
+        child::configure(&mut cmd);
+        crate::compose_child_path(&mut cmd, &exe);
+        let launch_error = |error| {
+            crate::executable::spawn_error(error, None, || crate::executable::binary_hint(&exe))
         };
-        spawn_reader(
-            stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-            url_tx.clone(),
-            None,
-        );
-        spawn_reader(
-            stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-            url_tx,
-            Some(stderr_tail.clone()),
-        );
-
-        let url = match tokio::time::timeout(Duration::from_secs(30), url_rx.recv()).await {
-            Ok(Some(url)) => url,
-            Ok(None) => {
-                shutdown_child(&mut child, self.kill_grace).await;
-                let detail = match stderr_tail.snapshot() {
-                    Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
-                    _ => "Antigravity exited before printing a sign-in URL".to_owned(),
-                };
-                return Err(HarnessError::Protocol(format!(
-                    "Antigravity sign-in did not start: {detail}"
-                )));
-            }
-            Err(_) => {
-                shutdown_child(&mut child, self.kill_grace).await;
-                return Err(HarnessError::Protocol(
-                    "Antigravity sign-in did not print a sign-in URL within 30s".into(),
-                ));
-            }
-        };
-        Ok(AntigravityPasteLogin {
-            child,
-            stdin,
-            url,
-            stderr_tail,
-            kill_grace: self.kill_grace,
+        let mut process = Child::new(crate::process::spawn_agent(&mut cmd).map_err(launch_error)?);
+        let mut stdout = process.stdout.take().expect("piped usage stdout");
+        let mut stderr = process.stderr.take().expect("piped usage stderr");
+        let mut body = Vec::new();
+        let mut diagnostics = Vec::new();
+        let (status, _, _) = tokio::time::timeout(Duration::from_secs(15), async {
+            use tokio::io::AsyncReadExt;
+            tokio::try_join!(
+                process.wait(),
+                stdout.read_to_end(&mut body),
+                stderr.read_to_end(&mut diagnostics),
+            )
         })
-    }
-
-    pub async fn refresh_antigravity_oauth_token(
-        &self,
-        token_json: &Value,
-    ) -> Result<Value, HarnessError> {
-        struct TempCleanup(PathBuf);
-        impl Drop for TempCleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+        .await
+        .map_err(|_| AntigravityUsageError::TimedOut)?
+        .map_err(HarnessError::Io)?;
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&diagnostics);
+            return Err(antigravity_usage_failure(&stderr, status));
         }
-        fn shred_file(path: &Path) {
-            if let Ok(meta) = std::fs::metadata(path) {
-                let zeros = vec![0u8; meta.len().min(64 * 1024) as usize];
-                let _ = std::fs::write(path, zeros);
-            }
-            let _ = std::fs::remove_file(path);
-        }
-
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "zeron-agy-refresh-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(&tmp_dir)?;
-        let _cleanup = TempCleanup(tmp_dir.clone());
-        let token_path = antigravity_oauth_token_file(&tmp_dir);
-        if let Some(parent) = token_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let payload = serde_json::to_vec(token_json).map_err(|e| {
-            HarnessError::Protocol(format!("invalid Antigravity token JSON: {e}"))
-        })?;
-        write_private_file(&token_path, &payload)?;
-
-        let mut env = std::collections::BTreeMap::new();
-        env.insert(
-            "GEMINI_HOME".into(),
-            tmp_dir.to_string_lossy().into_owned(),
-        );
-        env.insert(
-            "SSH_CONNECTION".into(),
-            ANTIGRAVITY_SSH_FILE_STORAGE_VALUE.into(),
-        );
-        env.insert(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV.into(), "1".into());
-        env.insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into());
-        env.insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
-
-        let (_guards, mut child, stderr_tail, sign_in_prompted) = self
-            .spawn_agent(None, false, &[], None, &env, false, None)
-            .await?;
-        let (client, incoming) = match (child.stdin.take(), child.stdout.take()) {
-            (Some(stdin), Some(stdout)) => {
-                client_with_sign_in_prompt(stdin, stdout, self.spec.id, &sign_in_prompted)
-            }
-            _ => {
-                child.shutdown(self.kill_grace).await;
-                shred_file(&token_path);
-                return Err(HarnessError::Protocol("agent child has no stdio".into()));
-            }
-        };
-        let drain = tokio::spawn(drain_discovery_incoming(client.clone(), incoming));
-        let cwd = tmp_dir.to_string_lossy().into_owned();
-        let probe = async {
-            client
-                .request("initialize", initialize_params(self.spec.id))
-                .await?;
-            client
-                .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
-                .await?;
-            Ok::<(), HarnessError>(())
-        };
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(20),
-            unless_sign_in_prompted(probe, &sign_in_prompted, self.spec.display_name),
-        )
-        .await;
-        client.close_stdin_for_teardown();
-        child.shutdown(self.kill_grace).await;
-        drain.abort();
-
-        let refreshed = std::fs::read(&token_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        shred_file(&token_path);
-
-        match outcome {
-            Ok(Ok(())) => refreshed.ok_or_else(|| {
-                HarnessError::Protocol("Antigravity did not write a refreshed OAuth token".into())
-            }),
-            Ok(Err(err)) => Err(err),
-            Err(_) => {
-                let detail = match stderr_tail.snapshot() {
-                    Some(tail) if !tail.is_empty() => crate::redact::redact_output(&tail),
-                    _ => "timed out after 20s".to_owned(),
-                };
-                Err(HarnessError::Protocol(format!(
-                    "Antigravity token refresh failed: {detail}"
-                )))
-            }
-        }
+        Ok(serde_json::from_slice(&body)?)
     }
 
     pub async fn sign_out(&self) -> Result<(), HarnessError> {
-        let home = crate::executable::home_dir().map(|p| p.to_string_lossy().into_owned());
+        self.auth_request("logout", None).await
+    }
+
+    pub async fn antigravity_sign_out(&self, home: Option<&Path>) -> Result<(), HarnessError> {
+        self.auth_request("logout", home).await
+    }
+
+    pub async fn antigravity_signed_in(&self, home: Option<&Path>) -> Result<bool, HarnessError> {
+        match self.auth_request("session/list", home).await {
+            Ok(()) => Ok(true),
+            Err(HarnessError::Protocol(message))
+                if message == not_signed_in(self.spec.display_name) =>
+            {
+                Ok(false)
+            }
+            Err(error) if still_signed_out(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn auth_request(
+        &self,
+        method: &'static str,
+        home: Option<&Path>,
+    ) -> Result<(), HarnessError> {
+        let mut env = std::collections::BTreeMap::new();
+        if let Some(home) = home {
+            let home = home.to_str().ok_or_else(|| {
+                HarnessError::Protocol("Antigravity home must be valid UTF-8".into())
+            })?;
+            env.insert("GEMINI_HOME".into(), home.to_owned());
+        }
+        let cwd = crate::executable::home_dir();
         let (_guards, mut child, _stderr, sign_in_prompted) = self
             .spawn_agent(
-                home.as_deref(),
+                cwd.as_deref().and_then(Path::to_str),
                 false,
                 &[],
                 None,
-                &Default::default(),
-                false,
+                &env,
                 None,
             )
             .await?;
@@ -2436,7 +2113,7 @@ impl AcpHarness {
                 &client,
                 &mut incoming,
                 AccessMode::FullAccess,
-                "logout",
+                method,
                 json!({}),
             )
             .await
@@ -2448,7 +2125,7 @@ impl AcpHarness {
         match result {
             Ok(outcome) => outcome.map(|_| ()),
             Err(_) => Err(HarnessError::Protocol(format!(
-                "{} sign-out did not finish within {}s",
+                "{} {method} did not finish within {}s",
                 self.spec.display_name,
                 SIGN_OUT_TIMEOUT.as_secs()
             ))),
@@ -2498,7 +2175,8 @@ impl AcpHarness {
         let configured_method = effective_gemini_home
             .as_ref()
             .map(|home| {
-                configured_auth_method_in(&home.join("antigravity-acp").join("settings.json"))
+                let data_dir = antigravity_data_dir(is_unified_antigravity_cli(&exe));
+                configured_auth_method_in(&home.join(data_dir).join("settings.json"))
             })
             .transpose()?
             .flatten();
@@ -2511,8 +2189,7 @@ impl AcpHarness {
             cmd.current_dir(home);
         }
         if let Some(home) = &effective_gemini_home {
-            self.configure_antigravity_cli(&mut cmd, &exe, home, None, false)
-                .await?;
+            Self::configure_antigravity_cli(&mut cmd, &exe, home, None);
         }
         self.registry_environment(&mut cmd);
         if let Some(browser) = browser {
@@ -3220,47 +2897,20 @@ impl AcpHarness {
         Ok(cmd)
     }
 
-    async fn configure_antigravity_cli(
-        &self,
+    fn configure_antigravity_cli(
         cmd: &mut Command,
         exe: &Path,
         effective_home: &Path,
         access: Option<AccessMode>,
-        force_file_storage: bool,
-    ) -> Result<(), HarnessError> {
+    ) {
         if is_unified_antigravity_cli(exe) {
-            let home_for_lock = effective_home.to_path_buf();
-            let reads_token_file = tokio::task::spawn_blocking(move || {
-                with_antigravity_token_lock(&home_for_lock, || {
-                    ensure_antigravity_oauth_token_locked(&home_for_lock);
-                    antigravity_reads_unified_token_file(&home_for_lock)
-                })
-            })
-            .await
-            .map_err(|err| {
-                HarnessError::Protocol(format!("antigravity token preparation failed: {err}"))
-            })??;
-            cmd.arg("--gemini-dir")
-                .arg(effective_home)
-                .args(["--app-data-dir", "antigravity-acp"]);
+            cmd.arg("--gemini-dir").arg(effective_home);
             if access == Some(AccessMode::FullAccess) {
                 cmd.arg("--dangerously-skip-permissions");
             }
             cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
-            if force_file_storage || reads_token_file {
-                cmd.env("SSH_CONNECTION", ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
-                    .env(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV, "1");
-            } else if std::env::var("SSH_CONNECTION").as_deref()
-                == Ok(ANTIGRAVITY_SSH_FILE_STORAGE_VALUE)
-            {
-                cmd.env_remove("SSH_CONNECTION")
-                    .env_remove(ANTIGRAVITY_FORCE_FILE_TOKEN_STORAGE_ENV);
-            }
-        } else if force_file_storage || antigravity_reads_legacy_token_file(effective_home) {
-            cmd.env("AGY_ACP_FORCE_FILE_STORAGE", "1");
         }
         cmd.env("GEMINI_HOME", effective_home);
-        Ok(())
     }
 
     fn configure_adapter_environment(&self, cmd: &mut Command, executable: &Path) {
@@ -3298,7 +2948,6 @@ impl AcpHarness {
         extra_args: &[String],
         _mcp: Option<&zeron_proto::McpServer>,
         run_env: &std::collections::BTreeMap<String, String>,
-        enable_thoughts_proxy: bool,
         access: Option<AccessMode>,
     ) -> Result<Spawned, HarnessError> {
         let (exe, args) = self.resolve_program(block_on_install).await?;
@@ -3315,8 +2964,7 @@ impl AcpHarness {
         let mut effective_antigravity_home = None;
         if self.spec.id == HarnessId::Antigravity {
             let effective_home = resolve_antigravity_home(run_env)?;
-            self.configure_antigravity_cli(&mut cmd, &exe, &effective_home, access, false)
-                .await?;
+            Self::configure_antigravity_cli(&mut cmd, &exe, &effective_home, access);
             effective_antigravity_home = Some(effective_home);
             match noop_browser() {
                 Ok(browser) => {
@@ -3331,27 +2979,9 @@ impl AcpHarness {
         if let Some(dir) = &scratch {
             dir.apply(&mut cmd);
         }
-        let thoughts_proxy = if self.spec.id == HarnessId::Antigravity && enable_thoughts_proxy {
-            match ccpa_thoughts::ThoughtsProxy::start(run_env).await {
-                Ok(proxy) => proxy,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "Antigravity CCPA thoughts proxy failed to start; running without thought summary injection"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
         crate::apply_run_env(&mut cmd, run_env);
         if let Some(home) = &effective_antigravity_home {
             cmd.env("GEMINI_HOME", home);
-        }
-        if let Some(proxy) = &thoughts_proxy {
-            cmd.env(ccpa_thoughts::CCPA_BASE_URL_ENV, proxy.base_url());
-            cmd.env(ccpa_thoughts::CLOUD_CODE_URL_ENV, proxy.base_url());
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -3385,7 +3015,6 @@ impl AcpHarness {
         }
         let guards = ChildGuards {
             _scratch: scratch,
-            thoughts_proxy,
             unified_antigravity_cli: self.spec.id == HarnessId::Antigravity
                 && is_unified_antigravity_cli(&exe),
         };
@@ -3404,7 +3033,6 @@ impl AcpHarness {
                 &[],
                 None,
                 &env,
-                false,
                 None,
             )
             .await?;
@@ -3473,7 +3101,7 @@ impl AcpHarness {
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let env = crate::catalog_env::get(self.id());
         let (_guards, mut child, stderr_tail, sign_in_prompted) = self
-            .spawn_agent(None, false, &[], None, &env, false, None)
+            .spawn_agent(None, false, &[], None, &env, None)
             .await?;
         let (client, incoming) = match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => {
@@ -3952,18 +3580,7 @@ impl Harness for AcpHarness {
             }
             Launch::Archive { entry, .. } => entry,
         };
-        let extra = if self.id() == HarnessId::Antigravity {
-            let root = antigravity_paths::home()?.join("antigravity-acp");
-            vec![
-                root.join("oauth_creds.json"),
-                root.join("google_accounts.json"),
-                root.join("credentials.json"),
-                root.join("auth.json"),
-            ]
-        } else {
-            vec![]
-        };
-        crate::model_context::context(self.id(), &binary, &extra).map(Some)
+        crate::model_context::context(self.id(), &binary, &[]).map(Some)
     }
     fn fallback_models(&self) -> Vec<Model> {
         (self.spec.models)()
@@ -4103,7 +3720,6 @@ impl Harness for AcpHarness {
                 &[],
                 request.mcp.as_ref(),
                 &request.env,
-                true,
                 access,
             )
             .await?;
@@ -4181,7 +3797,6 @@ impl AcpHarness {
                     &[],
                     request.mcp.as_ref(),
                     &request.env,
-                    true,
                     Some(access),
                 )
                 .await?
@@ -4230,11 +3845,6 @@ impl AcpHarness {
             }
             _ => None,
         };
-        let eligibility_home = if self.spec.id == HarnessId::Antigravity {
-            resolve_antigravity_home(&request.env).ok()
-        } else {
-            None
-        };
         let concurrent_prompt_steer = guards.unified_antigravity_cli;
         tokio::spawn(run_session(Session {
             child,
@@ -4274,10 +3884,7 @@ impl AcpHarness {
         })
         .boxed();
         Ok(if self.spec.id == HarnessId::Antigravity {
-            antigravity_eligibility::explain_refusals(
-                system_message::strip_system_message_echoes(events),
-                eligibility_home,
-            )
+            system_message::strip_system_message_echoes(events)
         } else {
             events
         })
@@ -6489,10 +6096,6 @@ async fn run_session(session: Session) {
     };
     let mut prompt_stall_deadline: Option<tokio::time::Instant> =
         prompt_stall.map(|d| tokio::time::Instant::now() + d);
-    let mut ccpa_activity = guards
-        .thoughts_proxy
-        .as_ref()
-        .map(ccpa_thoughts::ThoughtsProxy::subscribe_activity);
     let mut prompt_instructions = crate::PromptInstructions::new(
         harness,
         (!native_system_prompt)
@@ -8396,24 +7999,6 @@ async fn run_session(session: Session) {
                 }
             },
 
-            changed = async {
-                match ccpa_activity.as_mut() {
-                    Some(rx) => rx.changed().await,
-                    None => std::future::pending().await,
-                }
-            }, if ccpa_activity.is_some() => {
-                if changed.is_err() {
-                    ccpa_activity = None;
-                } else if harness == HarnessId::Antigravity
-                    && turn.is_some()
-                    && open_tools.is_empty()
-                    && questions.is_empty()
-                {
-                    prompt_stall_deadline =
-                        prompt_stall.map(|d| tokio::time::Instant::now() + d);
-                }
-            },
-
             _ = tokio::time::sleep_until(
                 prompt_stall_deadline.unwrap_or_else(tokio::time::Instant::now),
             ), if prompt_stall_deadline.is_some()
@@ -8425,7 +8010,11 @@ async fn run_session(session: Session) {
                 && !preempt_sent =>
             {
                 if harness == HarnessId::Antigravity
-                    && antigravity_has_active_background_task(&request.env, &session_id).await
+                    && antigravity_has_active_background_task(
+                        &request.env,
+                        &session_id,
+                        guards.unified_antigravity_cli,
+                    ).await
                 {
                     tracing::debug!(
                         target: "zeron_harness::acp",
@@ -8658,149 +8247,6 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, body).unwrap();
         (home, path)
-    }
-
-    #[test]
-    fn antigravity_reads_its_token_file_once_it_holds_a_google_login() {
-        let home = tempfile::tempdir().unwrap();
-        assert!(!antigravity_reads_token_file(home.path()));
-        let file = antigravity_token_file(home.path());
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "{}").unwrap();
-        assert!(!antigravity_reads_token_file(home.path()), "no login in it");
-        std::fs::write(&file, r#"{"refresh_token":"","client_id":"c"}"#).unwrap();
-        assert!(!antigravity_reads_token_file(home.path()));
-        std::fs::write(&file, r#"{"refresh_token":"grt","client_id":"c"}"#).unwrap();
-        assert!(antigravity_reads_token_file(home.path()));
-
-        ensure_antigravity_oauth_token(home.path()).unwrap();
-        let migrated: Value = serde_json::from_slice(
-            &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(migrated["auth_method"], "consumer");
-        assert_eq!(migrated["token"]["refresh_token"], "grt");
-        assert_eq!(migrated["token"]["access_token"], "expired");
-
-        std::fs::remove_file(&file).unwrap();
-        assert!(antigravity_reads_token_file(home.path()));
-
-        // Cloud Runner writes access-token-only files without a refresh_token (no expiry or future expiry).
-        std::fs::write(
-            antigravity_oauth_token_file(home.path()),
-            r#"{"token":{"access_token":"ya29.cloud","refresh_token":""},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert!(antigravity_reads_token_file(home.path()));
-        std::fs::write(
-            antigravity_oauth_token_file(home.path()),
-            r#"{"token":{"access_token":"ya29.cloud","refresh_token":"","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert!(antigravity_reads_token_file(home.path()));
-
-        // Explicitly elapsed access-only credentials must NOT force file storage / block Keychain,
-        // and migration must overwrite them when a valid legacy refresh_token exists.
-        std::fs::write(
-            antigravity_oauth_token_file(home.path()),
-            r#"{"token":{"access_token":"ya29.stale","refresh_token":"","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert!(!antigravity_reads_unified_token_file(home.path()));
-        assert!(!antigravity_reads_token_file(home.path()));
-
-        // Legacy access-only file with explicitly elapsed expiry is also unusable.
-        std::fs::write(
-            &file,
-            r#"{"token":"ya29.legacy-stale","refresh_token":"","expiry":"2020-01-01T00:00:00"}"#,
-        )
-        .unwrap();
-        assert!(!antigravity_reads_legacy_token_file(home.path()));
-        assert!(!antigravity_reads_token_file(home.path()));
-
-        // Migration replaces an elapsed access-only unified file when a valid legacy refresh_token exists.
-        std::fs::write(&file, r#"{"refresh_token":"grt-migrated","client_id":"c"}"#).unwrap();
-        ensure_antigravity_oauth_token(home.path()).unwrap();
-        let replaced: Value = serde_json::from_slice(
-            &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(replaced["token"]["refresh_token"], "grt-migrated");
-        assert!(antigravity_reads_unified_token_file(home.path()));
-        std::fs::remove_file(&file).unwrap();
-
-        // Empty, corrupt, or expired-sentinel-only files must NOT force file storage / block Keychain.
-        std::fs::write(
-            antigravity_oauth_token_file(home.path()),
-            r#"{"token":{"access_token":"expired","refresh_token":""},"auth_method":"consumer"}"#,
-        )
-        .unwrap();
-        assert!(!antigravity_reads_token_file(home.path()));
-        std::fs::write(antigravity_oauth_token_file(home.path()), "not json").unwrap();
-        assert!(!antigravity_reads_token_file(home.path()));
-    }
-
-    #[test]
-    fn with_antigravity_token_lock_creates_lock_dir_and_propagates_lock_errors() {
-        // 1. Fresh home without `antigravity-acp` still creates and acquires `.token.lock`.
-        let fresh_home = tempfile::tempdir().unwrap();
-        let lock_path = fresh_home.path().join("antigravity-acp").join(".token.lock");
-        assert!(!lock_path.parent().unwrap().exists());
-        let ran = with_antigravity_token_lock(fresh_home.path(), || {
-            assert!(lock_path.is_file(), ".token.lock must exist while locked");
-            let probe = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .unwrap();
-            assert!(
-                matches!(
-                    probe.try_lock(),
-                    Err(std::fs::TryLockError::WouldBlock)
-                ),
-                "OS file lock must be held even when antigravity-acp did not exist beforehand"
-            );
-            true
-        })
-        .expect("fresh home lock succeeds");
-        assert!(ran);
-
-        // 2. When `.token.lock` cannot be opened (e.g. it is a directory), the lock returns Err
-        //    and never executes the closure or mutates token files.
-        let blocked_home = tempfile::tempdir().unwrap();
-        let acp_dir = blocked_home.path().join("antigravity-acp");
-        std::fs::create_dir_all(acp_dir.join(".token.lock")).unwrap();
-        std::fs::write(
-            antigravity_token_file(blocked_home.path()),
-            r#"{"refresh_token":"1//should-not-migrate","client_id":"c"}"#,
-        )
-        .unwrap();
-        let mut closure_ran = false;
-        let err = with_antigravity_token_lock(blocked_home.path(), || {
-            closure_ran = true;
-        })
-        .expect_err("unopenable .token.lock must fail");
-        assert!(!closure_ran, "closure must not run without the lock ({err})");
-        assert!(
-            ensure_antigravity_oauth_token(blocked_home.path()).is_err(),
-            "migration must propagate lock error"
-        );
-        assert!(
-            !antigravity_oauth_token_file(blocked_home.path()).exists(),
-            "token file must not be created when lock acquisition fails"
-        );
-
-        // 3. When `antigravity-acp` is a regular file, create_dir_all fails and closure never runs.
-        let file_collision_home = tempfile::tempdir().unwrap();
-        std::fs::write(file_collision_home.path().join("antigravity-acp"), "blocker").unwrap();
-        let mut collision_ran = false;
-        assert!(
-            with_antigravity_token_lock(file_collision_home.path(), || {
-                collision_ran = true;
-            })
-            .is_err()
-        );
-        assert!(!collision_ran);
     }
 
     #[test]

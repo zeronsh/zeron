@@ -15,12 +15,14 @@ pub fn from_reply(
 }
 
 pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, Option<String>)> {
-    let groups = body.get("groups")?.as_array()?;
+    let data = body.pointer("/command/data").unwrap_or(body);
+    let groups = data.get("groups")?.as_array()?;
     let mut ranked = Vec::new();
     for group in groups {
         let name = group
             .get("displayName")
             .or_else(|| group.get("display_name"))
+            .or_else(|| group.get("name"))
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let (group_rank, group_label) = antigravity_group(name);
@@ -41,7 +43,10 @@ pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, O
                 AgentUsageWindow {
                     label: format!("{group_label} {span}"),
                     used_fraction: (1.0 - remaining).clamp(0.0, 1.0) as f32,
-                    resets_at: parse_when(bucket.get("resetTime").or_else(|| bucket.get("reset_time"))),
+                    resets_at: parse_when(
+                        bucket.get("resetTime").or_else(|| bucket.get("reset_time")),
+                    )
+                    .filter(|t| t.timestamp() > 0),
                 },
             ));
         }
@@ -49,7 +54,7 @@ pub fn antigravity(body: &serde_json::Value) -> Option<(Vec<AgentUsageWindow>, O
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
     let plan = ["paidTier", "currentTier"]
         .iter()
-        .filter_map(|tier| body.get(*tier))
+        .filter_map(|tier| data.get(*tier).or_else(|| body.get(*tier)))
         .find(|tier| tier.get("id").and_then(|id| id.as_str()).is_some_and(|id| id != "free-tier"))
         .and_then(|tier| tier.get("name")?.as_str())
         .filter(|name| !name.is_empty())
@@ -80,6 +85,7 @@ fn antigravity_span(bucket: &serde_json::Value) -> (u8, String) {
             let name = bucket
                 .get("displayName")
                 .or_else(|| bucket.get("display_name"))
+                .or_else(|| bucket.get("name"))
                 .and_then(|n| n.as_str())
                 .map(|n| n.trim_end_matches(" Remaining").trim_end_matches(" Limit").trim())
                 .filter(|n| !n.is_empty())

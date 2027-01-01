@@ -194,7 +194,6 @@ export type VaultMaterial =
   | { readonly grokAuth: Record<string, unknown>; readonly scope: string }
   | { readonly xaiOauth: Record<string, unknown>; readonly clientId?: string }
   | { readonly nousAuth: Record<string, unknown> }
-  | { readonly antigravityToken: Record<string, unknown> }
   | { readonly museAuth: Record<string, unknown> };
 
 export interface PutCredentialRequest {

@@ -5,6 +5,15 @@ import { call, newUser, userBearer } from "./cloud-helpers";
 const lastCall = async (method: string) => (await env.VAULT.calls()).filter((c) => c.method === method).at(-1)!;
 
 describe("/vault routes → VAULT service binding", () => {
+  it("rejects legacy Antigravity OAuth uploads before forwarding them to the vault", async () => {
+    const bearer = userBearer(newUser());
+    const upload = { material: { antigravityToken: { refresh_token: "legacy" } }, authorizedDevices: ["cloud-1"] };
+    const response = await call("PUT", "/vault/org1/credentials/antigravity", bearer, upload);
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain("Gemini API key");
+    expect((await env.VAULT.calls()).some((c) => c.method === "putCredential" && c.args[1] === "antigravity")).toBe(false);
+  });
+
   it("maps each route to its RPC with the verified caller", async () => {
     const u = newUser();
     const bearer = userBearer(u);

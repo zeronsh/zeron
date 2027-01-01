@@ -160,7 +160,6 @@ describe("canary", () => {
       { provider: "grok", ok: false, status: "missing" },
       { provider: "xai-oauth", ok: false, status: "missing" },
       { provider: "nous", ok: false, status: "missing" },
-      { provider: "antigravity", ok: false, status: "missing" },
       { provider: "github", ok: true, status: "app_valid" }
     ]);
     expect(upstream.count(CODEX_TOKEN_URL)).toBe(1);
@@ -174,7 +173,6 @@ describe("canary", () => {
       { event: "vault.canary", provider: "grok", ok: false, status: "missing" },
       { event: "vault.canary", provider: "xai-oauth", ok: false, status: "missing" },
       { event: "vault.canary", provider: "nous", ok: false, status: "missing" },
-      { event: "vault.canary", provider: "antigravity", ok: false, status: "missing" },
       { event: "vault.canary", provider: "github", ok: true, status: "app_valid" }
     ]);
     expect(value(await accountStub(env, userId, "codex").canaryLog(userId, "codex"))[0]).toMatchObject({

@@ -153,6 +153,7 @@ export const handleVaultRoute = async (
     const provider = rest[1];
     if (!isProvider(provider)) return bad("Unknown provider.");
     if (method === "PUT") {
+      if (provider === "antigravity") return bad("Antigravity Cloud requires a Gemini API key.");
       const b = await body();
       if (b instanceof Response) return b;
       const authorizedDevices = deviceList(b.authorizedDevices);
