@@ -6,7 +6,7 @@
  * the page component inside `<AppShell>` in `App.tsx`.
  */
 
-export type AdminPageId = "errors" | "prs" | "contributors" | "pages" | "settings" | "users";
+export type AdminPageId = "errors" | "prs" | "contributors" | "pages" | "settings" | "users" | "credits";
 export type SettingsTabId = "general" | "reviewer" | "connections" | "access";
 
 export interface PrRouteTarget {
@@ -69,6 +69,13 @@ export const ADMIN_NAV_GROUPS: readonly AdminNavGroup[] = [
     label: "Accounts",
     items: [
       {
+        id: "credits",
+        label: "Cloud credits",
+        path: "/credits",
+        keywords: ["billing", "grant", "email", "add credits"],
+        superadminOnly: true,
+      },
+      {
         id: "users",
         label: "Users",
         path: "/users",
@@ -119,6 +126,7 @@ export function navGroupsFor(superadmin: boolean): AdminNavGroup[] {
 
 export function resolveAdminPage(pathname: string): AdminPageId {
   const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/credits") return "credits";
   if (clean === "/users") return "users";
   if (clean === "/prs" || clean.startsWith("/prs/")) {
     return "prs";

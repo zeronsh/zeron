@@ -160,7 +160,7 @@ export const getErrorStats = async (
       .bind(...evParams),
     db
       .prepare(
-        `SELECT kind AS name, COUNT(*) AS count
+        `SELECT COALESCE(kind, 'unknown') AS name, COUNT(*) AS count
          FROM error_events ${whereEvents}
          GROUP BY kind ORDER BY count DESC LIMIT 8`
       )

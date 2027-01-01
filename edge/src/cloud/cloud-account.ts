@@ -2117,6 +2117,26 @@ export class CloudAccount extends DurableObject<Env> {
     return { balance: Math.floor(this.balance() * 100) / 100 };
   }
 
+  /** The grant and its receipt commit together. Keys are scoped to this Cloud account. */
+  grantAdminCredits(grant: { requestId: string; actorId: string; reason: string; credits: number }) {
+    const sql = this.sql();
+    const key = "admin-grant:" + grant.requestId;
+    return this.ctx.storage.transactionSync(() => {
+      const previous = readBillingState<typeof grant & { at: number }>(sql, key);
+      if (previous && (previous.actorId !== grant.actorId || previous.credits !== grant.credits || previous.reason !== grant.reason)) {
+        return null;
+      }
+      const now = Date.now();
+      if (!previous) {
+        addCredits(sql, { at: now, credits: grant.credits, reason: "admin " + grant.actorId + ": " + grant.reason });
+        writeBillingState(sql, key, { ...grant, at: now });
+      }
+      // A grant may predate the first Cloud activation.
+      const balance = this.acct.orgId ? this.balance(now) : this.breakdown(now).extra;
+      return { balance: Math.floor(balance * 100) / 100, replayed: !!previous, grantedAt: previous?.at ?? now };
+    });
+  }
+
   billingUsage(month: string, now = Date.now()): CloudBillingRow {
     return this.billing(month, now);
   }

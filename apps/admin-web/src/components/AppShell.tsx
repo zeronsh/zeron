@@ -29,6 +29,7 @@ import {
   PanelLeftIcon,
   SearchIcon,
   SettingsIcon,
+  PlusIcon,
   UsersIcon,
   UserXIcon,
   ZeronMark,
@@ -102,6 +103,8 @@ function PageIcon(props: { id: AdminPageId }) {
       return <FileTextIcon size={15} />;
     case "settings":
       return <SettingsIcon size={15} />;
+    case "credits":
+      return <PlusIcon size={15} />;
     case "users":
       return <UserXIcon size={15} />;
   }

@@ -167,6 +167,8 @@
     //                           (`@zeron.sh`), or org ids (`org_…`) separated
     //                           by commas or spaces. Unset ⇒ nobody. A secret
     //                           so access changes take effect immediately.
+    //   ZERON_SUPERADMIN       WorkOS allowlist for account deletion (web) and
+    //                           Cloud credit grants by email (web and MCP).
     //   ADMIN_SESSION_SECRET    optional HMAC secret for admin session cookies
     //                           (defaults to key derived from WORKOS_API_KEY).
     //   WorkOS redirect URI:    add `https://admin.zeron.sh/auth/callback` in

@@ -6,6 +6,7 @@
  * `ADMIN_TOKEN` bearer (never browser cookies). Exposes read + triage tools
  * backed by the exact same `admin-errors.ts` queries/mutations as the web UI.
  */
+import { adminCredits, canGrantCredits } from "./admin-credits";
 import type { AdminActor } from "./admin-auth";
 import { getContributorProfileService, listContributorsService } from "./admin-contributors";
 import {
@@ -107,6 +108,34 @@ interface McpToolDefinition {
     readonly openWorldHint: boolean;
   };
 }
+
+const CREDIT_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "lookup_cloud_account",
+    description: "Superadmins only. Resolve a Zeron email to its WorkOS user ID and active Cloud workspaces before granting credits.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["email"],
+      properties: { email: { type: "string", format: "email" } }
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+  },
+  {
+    name: "grant_cloud_credits",
+    description: "Superadmins only. Add non-expiring Cloud credits to a user by email. For multiple workspaces call lookup_cloud_account and specify orgId. Reuse the same requestId and recipient workspace on retries.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["email", "credits", "reason", "requestId"],
+      properties: {
+        email: { type: "string", format: "email" },
+        orgId: { type: "string", description: "Active workspace ID. Required when there is more than one." },
+        userId: { type: "string", description: "Optional expected user ID from lookup_cloud_account." },
+        credits: { type: "integer", minimum: 1, maximum: 1000000 },
+        reason: { type: "string", minLength: 1, maxLength: 120 },
+        requestId: { type: "string", pattern: "^[a-zA-Z0-9_-]{8,80}$", description: "Unique per grant, e.g. a UUID. Deduplicated within the target Cloud account." }
+      }
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+  }
+];
 
 const TOOLS: readonly McpToolDefinition[] = [
   {
@@ -946,6 +975,11 @@ const executeTool = async (
   actor: AdminActor,
   nowMs: number
 ): Promise<{ readonly unknownTool?: boolean; readonly result?: unknown }> => {
+  if (name === "lookup_cloud_account" || name === "grant_cloud_credits") {
+    const res = await adminCredits(env, actor, name === "lookup_cloud_account" ? "lookup" : "grant", args);
+    return { result: res.ok ? toolOk(res.data) : toolError(res.error, res.message) };
+  }
+
   if (name === "whoami") {
     return {
       result: toolOk({
@@ -1493,7 +1527,7 @@ const handleRpcMessage = async (
     case "ping":
       return rpcResult(id, {});
     case "tools/list":
-      return rpcResult(id, { tools: TOOLS });
+      return rpcResult(id, { tools: canGrantCredits(actor) ? [...TOOLS, ...CREDIT_TOOLS] : TOOLS });
     case "resources/list":
       return rpcResult(id, { resources: [] });
     case "prompts/list":

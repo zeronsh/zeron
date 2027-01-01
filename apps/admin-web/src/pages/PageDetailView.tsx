@@ -819,6 +819,9 @@ export function PageDetailView(props: PageDetailViewProps) {
             <div class="empty-state">
               <div class="empty-title">Page unavailable</div>
               <div class="empty-desc">{props.error}</div>
+              <button type="button" class="btn btn-primary pages-empty-action" onClick={() => props.onRefresh()}>
+                Try again
+              </button>
               <button
                 type="button"
                 class="btn btn-sm pages-empty-action"

@@ -1,6 +1,7 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
+import readIndexesSql from "../../migrations/0012_admin_error_reads.sql?raw";
 import reclassifyMigrationSql from "../../migrations/0011_reclassify_cf_do_internal_warnings.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import { lockOrgs } from "../../src/auth-routes";
@@ -72,6 +73,7 @@ const extractCookie = (res: Response, name: string): string | undefined => {
 describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
   beforeAll(async () => {
     await applyMigration(env.ERRORS_DB);
+    await applySqlScript(env.ERRORS_DB, readIndexesSql);
   });
 
   beforeEach(async () => {

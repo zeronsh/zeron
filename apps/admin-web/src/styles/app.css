@@ -9435,3 +9435,8 @@
 
 
 
+
+.credits-body .users-confirm { min-width: 0; }
+.credits-body .users-confirm:focus { border-color: var(--ink-2); }
+.credits-body .users-search-field { min-width: 0; }
+.credits-body .users-card { font-size: 13px; overflow-wrap: anywhere; }

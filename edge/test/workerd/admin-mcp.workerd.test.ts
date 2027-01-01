@@ -4,7 +4,7 @@ import migrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import oauthAssetsMigrationSql from "../../migrations/0004_admin_oauth_and_assets.sql?raw";
 import hardeningMigrationSql from "../../migrations/0009_admin_hardening.sql?raw";
-import { b64urlEncode } from "../../src/admin-auth";
+import { b64urlEncode, signCookiePayload } from "../../src/admin-auth";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 
@@ -648,6 +648,61 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     expect(whoami.result.structuredContent.user.name).toBe("Grace Hopper");
     expect(whoami.result.structuredContent.user.via).toBe("workos");
     expect(whoami.result.structuredContent.dbConfigured).toBe(true);
+
+    // Role changes apply to the same access token. Credit rights do not
+    // enable account deletion, and a retry across HTTP and MCP grants once.
+    const privileged = { ...prodEnv, ZERON_SUPERADMIN: "admin@zeron.sh" };
+    const creditRpc = async (config: Env, name: string, args: unknown, token = tokens.access_token) =>
+      (await (await mcpRpc(config, token, {
+        jsonrpc: "2.0", id: 300, method: "tools/call", params: { name, arguments: args }
+      })).json() as { result: { isError?: boolean; structuredContent?: unknown } }).result;
+    const grant = { email: " ADMIN@zeron.sh ", credits: 100000, reason: "Test", requestId: crypto.randomUUID() };
+    expect((await creditRpc(prodEnv, "grant_cloud_credits", grant)).isError).toBe(true);
+    expect((await creditRpc(privileged, "whoami", {})).structuredContent).toMatchObject({
+      user: { superadmin: false, canGrantCredits: true }
+    });
+    expect((await creditRpc(privileged, "lookup_cloud_account", grant)).structuredContent).toMatchObject({
+      userId: "user_mcp_admin", orgs: [{ id: "org_zeron_mcp_staff" }]
+    });
+    const available = await (await mcpRpc(privileged, tokens.access_token, {
+      jsonrpc: "2.0", id: 301, method: "tools/list"
+    })).text();
+    expect(available).toContain("grant_cloud_credits");
+    expect((await creditRpc(privileged, "grant_cloud_credits", grant)).structuredContent).toMatchObject({
+      orgId: "org_zeron_mcp_staff", balance: 100000, replayed: false
+    });
+    const cookie = "__Host-zeron_admin=" + await signCookiePayload("explicit:" + prodEnv.ADMIN_SESSION_SECRET, {
+      v: 1, typ: "admin_session", userId: "user_mcp_admin", email: "admin@zeron.sh",
+      name: null, orgIds: [], exp: Date.now() + 60000
+    }, "admin_session");
+    const post = (config: Env, body: unknown, headers: Record<string, string> = { cookie, "x-zeron-admin": "1" }) =>
+      callAdmin("https://admin.zeron.sh/api/credits/grant", { method: "POST", headers, body: JSON.stringify(body) }, config);
+    expect((await post(prodEnv, grant)).status).toBe(403);
+    expect((await post(privileged, grant, { cookie })).status).toBe(403);
+    expect((await post(privileged, grant, {})).status).toBe(401);
+    const operator = { ...privileged, ADMIN_TOKEN: "test-operator" };
+    expect((await post(operator, grant, { authorization: "Bearer test-operator" })).status).toBe(403);
+    expect((await creditRpc(operator, "grant_cloud_credits", grant, "test-operator")).isError).toBe(true);
+    expect(await (await post(privileged, grant)).json()).toMatchObject({ replayed: true, balance: 100000 });
+    expect((await post(privileged, { ...grant, credits: 2 })).status).toBe(409);
+    for (const credits of [0, -1, 1.5, "9", 1000001]) {
+      expect((await post(privileged, { ...grant, credits })).status).toBe(400);
+    }
+    expect((await post(privileged, { ...grant, userId: "user_wrong" })).status).toBe(409);
+    expect((await post(privileged, { ...grant, email: "unknown@example.com" })).status).toBe(404);
+    await workosControl("__users", { id: "user_multi", email: "multi@example.com" });
+    for (const organization_id of ["org_a", "org_b"]) {
+      await workosControl("__memberships", { user_id: "user_multi", organization_id, role: "member" });
+    }
+    const multi = { ...grant, email: "multi@example.com", requestId: crypto.randomUUID() };
+    expect((await post(privileged, multi)).status).toBe(409);
+    expect((await post(privileged, { ...multi, orgId: "org_wrong" })).status).toBe(409);
+    const concurrent = await Promise.all([1, 2].map(async () =>
+      await (await post(privileged, { ...multi, orgId: "org_b" })).json() as { replayed: boolean; balance: number }
+    ));
+    expect(concurrent.map(r => r.replayed).sort()).toEqual([false, true]);
+    expect(concurrent.map(r => r.balance)).toEqual([100000, 100000]);
+    expect((await creditRpc(prodEnv, "grant_cloud_credits", grant)).isError).toBe(true);
 
     const stats = (await (
       await mcpRpc(prodEnv, tokens.access_token, {

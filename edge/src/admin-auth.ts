@@ -107,6 +107,8 @@ export interface AdminActor {
   readonly name: string | null;
   /** Listed in ZERON_SUPERADMIN: may delete user accounts. Never true for the operator token. */
   readonly superadmin: boolean;
+  /** MCP can delegate credit grants independently of account deletion. */
+  readonly canGrantCredits?: boolean;
 }
 
 export type AdminAuthResult =
@@ -256,7 +258,7 @@ type AdminIdentity = {
 
 /**
  * ADMIN_ACCESS: who may open admin.zeron.sh (all maintainers).
- * ZERON_SUPERADMIN: the smaller group that may also delete user accounts.
+ * ZERON_SUPERADMIN: the smaller group that may delete accounts and grant Cloud credits.
  * Both take the same entries (email, @domain, user_ id, org_ id, *), and a
  * superadmin is always an admin. Fail-closed when a list is unset outside
  * `AUTH_MODE=dev`. Exact-address and `@domain` rules require
@@ -720,7 +722,7 @@ export const renderMcpConsentResponse = async (
 </style></head>
 <body><div class="card">
   <h1>Authorize ${escapeHtml(mcp.clientName)}?</h1>
-  <p>This MCP client is requesting full <code>${escapeHtml(mcp.scope)}</code> access to Zeron Admin on your behalf. Approve only if you initiated this request.</p>
+  <p>This MCP client is requesting full <code>${escapeHtml(mcp.scope)}</code> access to Zeron Admin on your behalf. For superadmins this includes granting Cloud credits. Approve only if you initiated this request.</p>
   <div class="meta">
     <div class="row"><span class="label">Client</span><strong>${escapeHtml(mcp.clientName)}</strong></div>
     <div class="row"><span class="label">Redirect URI</span><code>${escapeHtml(mcp.redirectUri)}</code></div>

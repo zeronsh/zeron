@@ -482,6 +482,7 @@ export const resolveAdminMcpAuth = async (
       userId: payload.userId,
       email: access.email,
       name: access.name,
+      canGrantCredits: access.superadmin,
       // MCP access tokens never carry account-deletion rights, even for a superadmin.
       superadmin: false
     }

@@ -124,7 +124,7 @@ export interface PageDetailResponse {
   readonly htmlTotalBytes?: number;
 }
 
-interface PageRow {
+export interface PageRow {
   id: string;
   slug: string;
   title: string;
@@ -246,7 +246,7 @@ export const parsePageRef = (raw: string): string => {
   return trimmed.replace(/^\/+|\/+$/g, "");
 };
 
-const toSummary = (row: PageRow, url: URL): AdminPageSummary => {
+export const toSummary = (row: PageRow, url: URL): AdminPageSummary => {
   const visibility: PageVisibility = row.visibility === "public" ? "public" : "private";
   const pubOrigin = publicPagesOrigin(url);
   return {
@@ -509,15 +509,13 @@ export const listPages = async (
 
   const whereSql = where.join(" AND ");
 
-  const [rowsRes, countRes, statsRes, authorsRes] = await Promise.all([
+  const [rowsRes, countRes, statsRes, authorsRes] = await db.batch<Record<string, unknown>>([
     db
       .prepare(`SELECT * FROM admin_pages WHERE ${whereSql} ORDER BY ${orderBy} LIMIT ?${binds.length + 1} OFFSET ?${binds.length + 2}`)
-      .bind(...binds, limit, offset)
-      .all<PageRow>(),
+      .bind(...binds, limit, offset),
     db
       .prepare(`SELECT COUNT(*) AS cnt FROM admin_pages WHERE ${whereSql}`)
-      .bind(...binds)
-      .first<{ cnt: number }>(),
+      .bind(...binds),
     db
       .prepare(
         `SELECT
@@ -526,8 +524,7 @@ export const listPages = async (
            (SELECT COUNT(*) FROM admin_page_versions v JOIN admin_pages p ON p.id = v.page_id WHERE p.deleted_at IS NULL) AS ver_cnt
          FROM admin_pages
          WHERE deleted_at IS NULL`
-      )
-      .first<{ pub_cnt: number | null; priv_cnt: number | null; ver_cnt: number | null }>(),
+      ),
     db
       .prepare(
         `SELECT created_by_email AS email, MAX(created_by_name) AS name, COUNT(*) AS count
@@ -537,20 +534,20 @@ export const listPages = async (
          ORDER BY count DESC, email ASC
          LIMIT 50`
       )
-      .all<{ email: string; name: string | null; count: number }>()
   ]);
 
+  const stats = statsRes?.results[0];
   return {
-    pages: (rowsRes.results ?? []).map((row) => toSummary(row, url)),
-    total: Number(countRes?.cnt ?? 0),
-    publicCount: Number(statsRes?.pub_cnt ?? 0),
-    privateCount: Number(statsRes?.priv_cnt ?? 0),
-    totalVersions: Number(statsRes?.ver_cnt ?? 0),
+    pages: ((rowsRes?.results ?? []) as unknown as PageRow[]).map((row) => toSummary(row, url)),
+    total: Number(countRes?.results[0]?.cnt ?? 0),
+    publicCount: Number(stats?.pub_cnt ?? 0),
+    privateCount: Number(stats?.priv_cnt ?? 0),
+    totalVersions: Number(stats?.ver_cnt ?? 0),
     limit,
     offset,
-    authors: (authorsRes.results ?? []).map((a) => ({
-      email: a.email,
-      name: a.name ?? null,
+    authors: (authorsRes?.results ?? []).map((a) => ({
+      email: String(a.email),
+      name: typeof a.name === "string" ? a.name : null,
       count: Number(a.count)
     }))
   };
@@ -567,19 +564,17 @@ export const getPageDetail = async (
   const row = await findActivePageRow(db, idOrSlug);
   if (!row) return null;
 
-  const [versionsRes, auditRes] = await Promise.all([
+  const [versionsRes, auditRes] = await db.batch([
     db
       .prepare("SELECT * FROM admin_page_versions WHERE page_id = ?1 ORDER BY version DESC LIMIT 100")
-      .bind(row.id)
-      .all<VersionRow>(),
+      .bind(row.id),
     db
       .prepare("SELECT * FROM admin_page_audit WHERE page_id = ?1 ORDER BY created_at DESC LIMIT 50")
       .bind(row.id)
-      .all<AuditRow>()
   ]);
 
-  const versions = (versionsRes.results ?? []).map((v) => toVersion(v, row.current_version));
-  const audit = (auditRes.results ?? []).map(toAudit);
+  const versions = ((versionsRes?.results ?? []) as unknown as VersionRow[]).map((v) => toVersion(v, row.current_version));
+  const audit = ((auditRes?.results ?? []) as unknown as AuditRow[]).map(toAudit);
   const base: PageDetailResponse = {
     page: toSummary(row, url),
     versions,

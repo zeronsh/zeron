@@ -147,6 +147,18 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     await fetch("https://api.github.com/__reset", { method: "POST" });
   });
 
+  it("serves the signed-in sidebar without loading full lists", async () => {
+    const url = "https://admin.zeron.sh/api/sidebar";
+    expect((await callAdmin(url, {}, makeEnv())).status).toBe(401);
+    const response = await callAdmin(url, { headers: authHeaders() }, makeEnv());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      issues: { openIssues: 0, totalIssues: 0 },
+      prs: { open: 0, needsReview: 0, reviewed: 0, blockingP0P1: 0 },
+      total: 0, pages: []
+    });
+  });
+
   it("grades findings deterministically (Anara-style caps) and classifies PR risk accurately", () => {
     const clean = gradeFindings([]);
     expect(clean.grade).toBe("A+");

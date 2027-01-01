@@ -20,7 +20,7 @@ export type AuthMeResponse =
     }
   | {
       authenticated: false;
-      reason: "unauthenticated" | "forbidden";
+      reason: "unauthenticated" | "forbidden" | "upstream_unavailable";
       email?: string;
       userId?: string;
       dbConfigured: boolean;

@@ -36,20 +36,25 @@ async function requestJson<T>(
     }
   }
 
-  const res = await fetch(path, {
-    credentials: "same-origin",
-    ...init,
-    headers,
-  });
-
-  let data: unknown = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
+  // Only replay reads. A lost response from a mutation says nothing about
+  // whether the server already committed it.
+  const read = (init.method ?? "GET").toUpperCase() === "GET";
+  for (let attempt = 0; ; attempt++) {
+    init.signal?.throwIfAborted();
+    try {
+      const res = await fetch(path, { credentials: "same-origin", ...init, headers });
+      const data = await res.json().catch(() => null);
+      init.signal?.throwIfAborted();
+      const transient = [500, 502, 503, 504].includes(res.status) || (res.ok && data === null);
+      if (!read || !transient || attempt >= 2) {
+        if (read && res.ok && data === null) throw new ApiError(502, "invalid_response", "The server returned an incomplete response.");
+        return { status: res.status, data: data as T };
+      }
+    } catch (err) {
+      if (!read || init.signal?.aborted || attempt >= 2 || !(err instanceof TypeError)) throw err;
+    }
+    await new Promise(resolve => setTimeout(resolve, (attempt ? 800 : 250) + Math.random() * 150));
   }
-
-  return { status: res.status, data: data as T };
 }
 
 export async function fetchMe(): Promise<AuthMeResponse> {
@@ -59,7 +64,7 @@ export async function fetchMe(): Promise<AuthMeResponse> {
   }
   return {
     authenticated: false,
-    reason: res.status === 403 ? "forbidden" : "unauthenticated",
+    reason: res.status === 403 ? "forbidden" : res.status === 401 ? "unauthenticated" : "upstream_unavailable",
     dbConfigured: false,
   };
 }
@@ -1084,3 +1089,34 @@ export const deleteUserAccount = (userId: string, confirm: string): Promise<Dele
 
 export const fetchDeletions = (signal?: AbortSignal): Promise<{ deletions: AccountDeletion[] }> =>
   adminCall("/api/users/deletions?limit=50", {}, signal);
+
+export interface CreditRecipient {
+  userId: string;
+  email: string;
+  orgs: { id: string; name: string }[];
+}
+
+export interface CreditGrant {
+  userId: string;
+  email: string;
+  orgId: string;
+  credits: number;
+  reason: string;
+  requestId: string;
+}
+
+export const lookupCloudAccount = (email: string): Promise<CreditRecipient> =>
+  adminCall("/api/credits/lookup", { method: "POST", body: JSON.stringify({ email }) });
+
+export const grantCloudCredits = (grant: CreditGrant): Promise<{ balance: number; replayed: boolean }> =>
+  adminCall("/api/credits/grant", { method: "POST", body: JSON.stringify(grant) });
+
+export interface SidebarSummary {
+  issues: Pick<StatsResponse, "totalIssues" | "openIssues">;
+  prs: Pick<import("./types").PullRequestsMetrics, "open" | "needsReview" | "blockingP0P1" | "reviewed">;
+  pages: import("./types").AdminPageSummary[];
+  total: number;
+}
+
+export const fetchSidebar = (signal: AbortSignal): Promise<SidebarSummary> =>
+  adminCall("/api/sidebar", {}, signal);

@@ -8,14 +8,15 @@
  * `/health`, so admin session cookies never share an origin with user
  * sync/relay routes.
  */
-import { handleAdminAuthRoute } from "./admin-auth";
+import { handleAdminCreditsApi } from "./admin-credits";
+import { handleAdminAuthRoute, resolveAdminAuth } from "./admin-auth";
 import { handleAdminChatGptApi } from "./admin-chatgpt";
 import { handleAdminContributorsApi } from "./admin-contributors";
 import { handleAdminErrorsApi } from "./admin-errors";
 import { handleAdminGithubConnectionApi } from "./admin-github";
 import { handleAdminMcpRoute } from "./admin-mcp";
 import { handleAdminOAuthRoute } from "./admin-oauth";
-import { handleAdminPagesApi } from "./admin-pages";
+import { handleAdminPagesApi, toSummary, type PageRow } from "./admin-pages";
 import { handleAdminPrsApi } from "./admin-prs";
 import { handleAdminSettingsApi } from "./admin-settings";
 import { handleAdminUsersApi } from "./admin-users";
@@ -76,6 +77,7 @@ const isAdminSpaPath = (pathname: string): boolean => {
     pathname === "/" ||
     pathname === "/errors" ||
     pathname === "/users" ||
+    pathname === "/credits" ||
     pathname === "/admin" ||
     pathname === "/pages" ||
     pathname === "/prs" ||
@@ -117,6 +119,29 @@ export const handleAdminDashboard = async (
   const auth = await handleAdminAuthRoute(request, env, url, nowMs);
   if (auth) return auth;
 
+  // One small read for the navigation rail. Opening a page should never
+  // start the event analytics, issue search and PR review services together.
+  if (url.pathname === "/api/sidebar" && request.method === "GET") {
+    const auth = await resolveAdminAuth(request, env, url, nowMs);
+    if (!auth.ok) return Response.json({ error: auth.reason }, { status: auth.status });
+    const db = env.ERRORS_DB;
+    if (!db) return Response.json({ error: "db_not_configured" }, { status: 503 });
+    const [issues, prs, pages, total] = await db.batch<Record<string, unknown>>([
+      db.prepare("SELECT COUNT(*) AS totalIssues, COUNT(*) FILTER (WHERE status = 'open') AS openIssues FROM error_issues"),
+      db.prepare(`SELECT COUNT(*) FILTER (WHERE state = 'open') AS open,
+        COUNT(*) FILTER (WHERE state = 'open' AND latest_review_id IS NULL) AS needsReview,
+        COUNT(*) FILTER (WHERE state = 'open' AND (open_p0_count > 0 OR open_p1_count > 0)) AS blockingP0P1,
+        COUNT(*) FILTER (WHERE latest_review_id IS NOT NULL) AS reviewed FROM admin_pull_requests`),
+      db.prepare("SELECT * FROM admin_pages WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC LIMIT 5"),
+      db.prepare("SELECT COUNT(*) AS total FROM admin_pages WHERE deleted_at IS NULL")
+    ]);
+    return Response.json({
+      issues: issues?.results[0], prs: prs?.results[0],
+      pages: (pages?.results ?? []).map(row => toSummary(row as unknown as PageRow, url)),
+      total: total?.results[0]?.total
+    }, { headers: { "cache-control": "no-store" } });
+  }
+
   const errorsApi = await handleAdminErrorsApi(request, env, url, nowMs);
   if (errorsApi) return errorsApi;
 
@@ -144,6 +169,9 @@ export const handleAdminDashboard = async (
   ) {
     return serveDashboardHtml(env, url);
   }
+
+  const credits = await handleAdminCreditsApi(request, env, url, nowMs);
+  if (credits) return credits;
 
   const users = await handleAdminUsersApi(request, env, url, nowMs);
   if (users) return users;

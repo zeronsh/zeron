@@ -27,6 +27,8 @@ import {
   fetchPages,
   fetchPullRequests,
   fetchStats,
+  fetchSidebar,
+  type SidebarSummary,
   patchIssue,
   patchPage,
   rollbackPageApi,
@@ -57,6 +59,7 @@ import { PagesDirectoryPage } from "./pages/PagesDirectoryPage";
 import { PullRequestDetailView } from "./pages/PullRequestDetailView";
 import { PullRequestsPage } from "./pages/PullRequestsPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { CreditsPage } from "./pages/CreditsPage";
 import { UsersPage } from "./pages/UsersPage";
 import type {
   AdminPageSummary,
@@ -172,6 +175,7 @@ export function App() {
     totalCostUsd: 0,
     totalReviews: 0,
   });
+  const [prMetricsLoaded, setPrMetricsLoaded] = createSignal(false);
   const [prLoading, setPrLoading] = createSignal(false);
   const [prSyncing, setPrSyncing] = createSignal(false);
   const [prError, setPrError] = createSignal<string | null>(null);
@@ -202,6 +206,7 @@ export function App() {
   const [detailError, setDetailError] = createSignal<string | null>(null);
 
   // Zeron Pages state (sidebar recent 5 + directory + active page detail)
+  const [sidebar, setSidebar] = createSignal<SidebarSummary | null>(null);
   const [recentPages, setRecentPages] = createSignal<AdminPageSummary[]>([]);
   const [recentPagesTotal, setRecentPagesTotal] = createSignal(0);
   const [pagesFilters, setPagesFilters] = createSignal<PageFilters>({
@@ -445,7 +450,7 @@ export function App() {
         if (!active) return;
         setAuth({
           authenticated: false,
-          reason: "unauthenticated",
+          reason: "upstream_unavailable",
           dbConfigured: false,
         });
       })
@@ -498,7 +503,7 @@ export function App() {
   // Load summary stats when range or refreshTick changes
   createEffect(
     () => ({
-      authed: isAuthenticated(),
+      authed: isAuthenticated() && activePage() === "errors",
       hasDb: dbConfigured(),
       range: filters().range,
       tick: refreshTick(),
@@ -525,7 +530,7 @@ export function App() {
   // Load issue ledger when filters or refreshTick changes
   createEffect(
     () => ({
-      authed: isAuthenticated(),
+      authed: isAuthenticated() && activePage() === "errors",
       hasDb: dbConfigured(),
       f: filters(),
       tick: refreshTick(),
@@ -565,7 +570,7 @@ export function App() {
   // Load inspected issue detail when selectedId or refreshTick changes
   createEffect(
     () => ({
-      authed: isAuthenticated(),
+      authed: isAuthenticated() && activePage() === "errors",
       hasDb: dbConfigured(),
       id: selectedId(),
       tick: refreshTick(),
@@ -748,7 +753,7 @@ export function App() {
     },
   );
 
-  // Load 5 most recent pages for the left sidebar rail whenever authenticated
+  // Sidebar counts and recent pages share one lightweight request.
   createEffect(
     () => ({
       authed: isAuthenticated(),
@@ -758,10 +763,11 @@ export function App() {
     ({ authed, hasDb }) => {
       if (!authed || !hasDb) return;
       const controller = new AbortController();
-      fetchPages({ sort: "updated", limit: 5, offset: 0 }, controller.signal)
+      fetchSidebar(controller.signal)
         .then((res) => {
+          setSidebar(res);
           setRecentPages(res.pages);
-          setRecentPagesTotal(res.publicCount + res.privateCount);
+          setRecentPagesTotal(res.total);
         })
         .catch((err) => {
           if (err instanceof DOMException && err.name === "AbortError") return;
@@ -846,13 +852,11 @@ export function App() {
         })
         .catch((err) => {
           if (err instanceof DOMException && err.name === "AbortError") return;
-          if (activePageSlug() !== slug) return;
+          if (controller.signal.aborted || activePageSlug() !== slug) return;
           setPageDetailError(
             err instanceof ApiError && err.status === 404
               ? "This page was not found or has been deleted."
-              : err instanceof Error
-                ? err.message
-                : String(err),
+              : "Couldn’t load this page. Try again in a moment.",
           );
           setPageDetail(null);
         })
@@ -888,10 +892,10 @@ export function App() {
     },
   );
 
-  // Load Pull Requests ledger & metrics whenever authenticated (keeps sidebar PR counts fresh)
+  // Only the list view needs the full PR ledger.
   createEffect(
     () => ({
-      authed: isAuthenticated(),
+      authed: isAuthenticated() && activePage() === "prs" && !activePrTarget(),
       hasDb: dbConfigured(),
       f: prFilters(),
       tick: prRefreshTick(),
@@ -903,6 +907,7 @@ export function App() {
       setPrError(null);
       fetchPullRequests(f, PAGE_LIMIT, controller.signal)
         .then((res) => {
+          setPrMetricsLoaded(true);
           setPrItems(res.items);
           setPrTotal(res.total);
           setPrRepos(res.repos);
@@ -1033,7 +1038,7 @@ export function App() {
 
   // Contextual sub-navigation rendered under Errors in AppShell Tree
   const errorsSubNav = createMemo<ShellSubNavItem[]>(() => {
-    const s = stats();
+    const s = stats() ?? sidebar()?.issues;
     const curStatus = filters().status;
     return [
       {
@@ -1085,7 +1090,7 @@ export function App() {
 
   // Contextual sub-navigation rendered under Pull Requests in AppShell Tree
   const prsSubNav = createMemo<ShellSubNavItem[]>(() => {
-    const m = prMetrics();
+    const m = prMetricsLoaded() ? prMetrics() : sidebar()?.prs ?? prMetrics();
     const f = prFilters();
     const onPrList = activePage() === "prs" && activePrTarget() === null;
     return [
@@ -1210,8 +1215,8 @@ export function App() {
   }));
 
   const pageBadges = createMemo<Partial<Record<AdminPageId, string | null>>>(() => {
-    const open = stats()?.openIssues ?? 0;
-    const openPrs = prMetrics().open;
+    const open = stats()?.openIssues ?? sidebar()?.issues.openIssues ?? 0;
+    const openPrs = prMetricsLoaded() ? prMetrics().open : sidebar()?.prs.open ?? 0;
     const totalPages = recentPagesTotal();
     return {
       errors: open > 0 ? formatCount(open) : null,
@@ -1477,6 +1482,11 @@ export function App() {
                           onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
                           onNotify={notify}
                         />
+                      </Match>
+                      <Match when={activePage() === "credits"}>
+                        <Show when={user().superadmin === true} fallback={<div class="empty-state">Superadmins only</div>}>
+                          <CreditsPage onOpenMobileNav={() => setMobileNavOpen(v => !v)} />
+                        </Show>
                       </Match>
                       <Match when={activePage() === "users"}>
                         <Show

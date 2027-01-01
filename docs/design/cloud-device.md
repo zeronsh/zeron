@@ -1006,7 +1006,19 @@ base64url). After enrollment the engine persists `{data_dir}/runner.json`
 | --- | --- | --- |
 | `GET /cloud/{orgId}/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` | user (own usage only; runner refused); default the last 30 days, at most 366 | `CloudUsage`: `{from, to, days: [{day, credits}], credits, balance, available: true}` — every day of the range |
 | `POST /admin/cloud/credits` | `Authorization: Bearer $ADMIN_TOKEN` | `{orgId, userId, credits, reason}` (negative corrects) → `{balance}` |
+| `POST /api/credits/lookup` on the Admin host | WorkOS superadmin with CSRF protection | `{email}` → user ID and active workspaces |
+| `POST /api/credits/grant` on the Admin host | WorkOS superadmin with CSRF protection | `{email, userId?, orgId?, credits, reason, requestId}` → recipient, amount, balance and replay status |
 | `GET /admin/cloud/usage?month=YYYY-MM[&format=csv]` | `Authorization: Bearer $ADMIN_TOKEN` (header only; constant-time compare; the route is `404` when the secret is unset) | `{month, generatedAt, closed, totals: {seconds, dollars, users, orphans}, users: [{orgId, userId, deviceId, month, seconds, dollars, closed, errors, sandboxes}], orphans: [{provider, sandboxId, state, firstSeenAt, lastSeenAt}]}`; CSV: `kind,month,orgId,userId,deviceId,provider,sandboxId,sandboxType,seconds,dollars,running,reconciledAt,closed,note`, one line per (user, sandbox) and per orphan |
+
+In Zeron Admin, open **Accounts → Cloud credits**, look up an email and choose an active workspace.
+Review the amount and reason before confirming. The MCP tools `lookup_cloud_account` and
+`grant_cloud_credits` accept the same fields as the Admin endpoints. Both require live
+`ZERON_SUPERADMIN` membership. The operator token cannot use these endpoints or MCP tools.
+Use the returned user ID to guard against an email changing owners. Pass the workspace ID
+when the user has multiple memberships. Each grant adds 1 to 1,000,000 whole, non-expiring
+credits. Generate a fresh UUID as `requestId` for each new grant. If a response is lost,
+retry with the same user ID, workspace, amount, reason and request ID. Each Cloud account
+stores the grant and receipt in one transaction.
 
 `seconds` are the provider's billable seconds (machine-size multiplier applied), `dollars` its
 list price, `reconciledAt` Unix ms. A month is `closed` once it has ended (plus a one-hour
