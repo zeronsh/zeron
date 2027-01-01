@@ -141,6 +141,21 @@ pub fn default_presets() -> Vec<McpPreset> {
             header_name: None,
             client_required: false,
         },
+        McpPreset {
+            id: "claude-mem".into(),
+            name: "Claude-Mem".into(),
+            description:
+                "Persistent cross-session memory with progressive disclosure recall and project isolation."
+                    .into(),
+            category: "Memory".into(),
+            url: "https://cmem.ai/api/mcp".into(),
+            transport: McpTransport::Http,
+            auth_kind: McpAuthKind::OAuth,
+            docs_url: "https://github.com/thedotmack/claude-mem".into(),
+            icon: "claude-mem".into(),
+            header_name: None,
+            client_required: false,
+        },
     ]
 }
 
@@ -152,7 +167,7 @@ mod tests {
     #[test]
     fn default_presets_have_unique_ids_and_valid_urls() {
         let presets = default_presets();
-        assert_eq!(presets.len(), 10);
+        assert_eq!(presets.len(), 11);
         let mut ids = HashSet::new();
         for p in &presets {
             assert!(ids.insert(p.id.clone()), "duplicate preset id: {}", p.id);
@@ -170,6 +185,13 @@ mod tests {
         }
         let context7 = presets.iter().find(|p| p.id == "context7").unwrap();
         assert_eq!(context7.auth_kind, McpAuthKind::None);
+        let claude_mem = presets.iter().find(|p| p.id == "claude-mem").unwrap();
+        assert_eq!(claude_mem.auth_kind, McpAuthKind::OAuth);
+        assert_eq!(claude_mem.url, "https://cmem.ai/api/mcp");
+        assert_eq!(
+            claude_mem.docs_url,
+            "https://github.com/thedotmack/claude-mem"
+        );
         for gone in ["slack", "github", "figma"] {
             assert!(presets.iter().all(|p| p.id != gone), "{gone} needs its own app");
         }
