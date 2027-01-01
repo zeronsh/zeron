@@ -1,6 +1,6 @@
 use crate::HarnessId;
 
-pub const PROVIDERS: [(HarnessId, &str, &str); 10] = [
+pub const PROVIDERS: [(HarnessId, &str, &str); 11] = [
     (HarnessId::ClaudeCode, "Claude Code", "claude"),
     (HarnessId::Codex, "Codex", "codex"),
     (HarnessId::Cursor, "Cursor", "cursor-agent"),
@@ -9,6 +9,7 @@ pub const PROVIDERS: [(HarnessId, &str, &str); 10] = [
     (HarnessId::Devin, "Devin", "devin auth login"),
     (HarnessId::Opencode, "OpenCode", "opencode auth login"),
     (HarnessId::Pi, "Pi", "pi"),
+    (HarnessId::Omp, "Oh My Pi", "omp login"),
     (HarnessId::Hermes, "Hermes", "hermes auth add"),
     (HarnessId::Muse, "Muse Code", "muse login"),
 ];
@@ -38,7 +39,7 @@ pub fn keeps_one_login(_harness: HarnessId) -> bool {
 }
 
 pub fn switches_accounts(harness: HarnessId) -> bool {
-    !matches!(harness, HarnessId::Hermes | HarnessId::Fx)
+    !matches!(harness, HarnessId::Hermes | HarnessId::Omp | HarnessId::Fx)
 }
 
 pub fn provider_note(harness: HarnessId) -> Option<&'static str> {
@@ -46,6 +47,10 @@ pub fn provider_note(harness: HarnessId) -> Option<&'static str> {
         HarnessId::Hermes => Some(
             "Hermes manages its own credential pool and rotates through it. Accounts added \
              here go through `hermes auth add`; remove one with `hermes auth remove`.",
+        ),
+        HarnessId::Omp => Some(
+            "Oh My Pi manages its own credential pool. Zeron shows it but doesn't switch or \
+             remove accounts; manage them with /login in Oh My Pi.",
         ),
         _ => None,
     }
@@ -77,6 +82,7 @@ pub fn login_options(harness: HarnessId) -> Vec<LoginOption> {
             option("nous", "Nous Portal"),
             option("xai-oauth", "xAI"),
         ],
+        HarnessId::Omp => Vec::new(),
         _ => vec![LoginOption {
             provider: None,
             label: provider_name(harness),
@@ -131,7 +137,7 @@ pub fn add_key_label(option: ApiKeyOption, in_group: bool) -> String {
 pub fn groups_by_provider(harness: HarnessId) -> bool {
     matches!(
         harness,
-        HarnessId::Opencode | HarnessId::Pi | HarnessId::Hermes
+        HarnessId::Opencode | HarnessId::Pi | HarnessId::Omp | HarnessId::Hermes
     )
 }
 
@@ -160,6 +166,7 @@ pub fn account_group_label(harness: HarnessId, provider: &str) -> String {
         "minimax-oauth" => "MiniMax",
         "meta" => "Meta",
         "vercel" | "vercel-ai-gateway" => "Vercel AI Gateway",
+        "zai" => "Z.ai",
         _ => "",
     };
     if !known.is_empty() {
@@ -542,5 +549,21 @@ mod tests {
         assert!(account_group_hint(HarnessId::Hermes, "openrouter").is_none());
         assert!(account_group_hint(HarnessId::Opencode, "github-copilot").is_none());
         assert!(account_group_hint(HarnessId::ClaudeCode, "anthropic").is_none());
+    }
+
+    #[test]
+    fn omp_shows_its_own_pool_read_only_without_a_sign_in() {
+        assert!(signs_in(HarnessId::Omp));
+        assert_eq!(provider_name(HarnessId::Omp), "Oh My Pi");
+        assert!(!switches_accounts(HarnessId::Omp));
+        assert!(groups_by_provider(HarnessId::Omp));
+        assert!(provider_note(HarnessId::Omp).is_some());
+        assert!(login_options(HarnessId::Omp).is_empty());
+        assert!(api_key_options(HarnessId::Omp).is_empty());
+        assert_eq!(account_group_label(HarnessId::Omp, "zai"), "Z.ai");
+        assert_eq!(
+            account_group_label(HarnessId::Omp, "openai-codex"),
+            "ChatGPT"
+        );
     }
 }

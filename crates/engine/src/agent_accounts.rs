@@ -120,6 +120,7 @@ pub struct AgentAccountsConfig {
     pub opencode_auth_file: PathBuf,
     pub pi_agent_dir: PathBuf,
     pub hermes_home: PathBuf,
+    pub omp_agent_dir: PathBuf,
     pub muse_config_root: PathBuf,
 }
 
@@ -153,6 +154,7 @@ impl AgentAccountsConfig {
             opencode_auth_file: stores::default_opencode_auth_file(),
             pi_agent_dir: stores::default_pi_agent_dir(),
             hermes_home: stores::default_hermes_home(),
+            omp_agent_dir: stores::default_omp_agent_dir(),
             muse_config_root: std::env::var_os("XDG_CONFIG_HOME")
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
@@ -176,6 +178,7 @@ impl AgentAccountsConfig {
             opencode_auth_file: root.join("opencode").join("auth.json"),
             pi_agent_dir: root.join("pi"),
             hermes_home: root.join("hermes"),
+            omp_agent_dir: root.join("omp"),
             muse_config_root: root.join("xdg-config"),
         }
     }
@@ -966,6 +969,19 @@ impl AgentAccounts {
                 }
             }
         }
+        match self.omp_slots() {
+            Ok((slots, active)) => {
+                active_keys.insert(HarnessId::Omp, active);
+                providers.push((HarnessId::Omp, slots));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "reading Oh My Pi's credential pool failed");
+                warnings.push(AgentAccountWarning {
+                    harness: HarnessId::Omp,
+                    message: format!("Zeron couldn't read Oh My Pi's accounts ({error})."),
+                });
+            }
+        }
         let now = now_ms();
         let usage = lock(&self.inner.usage).clone();
         let mut accounts: Vec<AgentAccount> = Vec::new();
@@ -1003,8 +1019,9 @@ impl AgentAccounts {
                     display_name: slot.profile.display_name.clone(),
                     organization: slot.profile.organization.clone(),
                     auth_kind: Some(slot.profile.auth_kind),
-                    switchable: harness != HarnessId::Hermes,
-                    saved_at: (harness != HarnessId::Hermes).then_some(slot.saved_at),
+                    switchable: zeron_proto::providers::switches_accounts(harness),
+                    saved_at: zeron_proto::providers::switches_accounts(harness)
+                        .then_some(slot.saved_at),
                     provider: provider_group(harness, slot.store_key.as_deref()),
                 });
             }
@@ -1065,6 +1082,12 @@ impl AgentAccounts {
             return Err(EngineError::Other(
                 "Hermes picks from its own credential pool — zeron doesn't reorder it. Use \
                  `hermes auth` to manage it."
+                    .into(),
+            ));
+        }
+        if harness == HarnessId::Omp {
+            return Err(EngineError::Other(
+                "Oh My Pi picks from its own credential pool — manage it with /login in Oh My Pi."
                     .into(),
             ));
         }
@@ -1586,6 +1609,12 @@ impl AgentAccounts {
             return Err(EngineError::Other(
                 "Hermes keeps this login in its own credential pool — remove it with \
                  `hermes auth remove`."
+                    .into(),
+            ));
+        }
+        if harness == HarnessId::Omp {
+            return Err(EngineError::Other(
+                "Oh My Pi keeps this login in its own credential pool — remove it in Oh My Pi."
                     .into(),
             ));
         }
@@ -6207,7 +6236,7 @@ async fn antigravity_keychain_tokens_for_sign_out()
 fn provider_group(harness: HarnessId, store_key: Option<&str>) -> Option<String> {
     matches!(
         harness,
-        HarnessId::Opencode | HarnessId::Pi | HarnessId::Hermes
+        HarnessId::Opencode | HarnessId::Pi | HarnessId::Omp | HarnessId::Hermes
     )
     .then(|| store_key.map(str::to_string))
     .flatten()

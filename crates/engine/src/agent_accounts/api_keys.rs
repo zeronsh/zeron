@@ -487,6 +487,11 @@ impl AgentAccounts {
                 "Hermes names its own keys — rename one with `hermes auth`.".into(),
             ));
         }
+        if harness == HarnessId::Omp {
+            return Err(EngineError::Other(
+                "Oh My Pi names its own keys — rename one in Oh My Pi.".into(),
+            ));
+        }
         let _ops = self.inner.ops.lock().await;
         let mut slot = self
             .read_slot(harness, account_id)
