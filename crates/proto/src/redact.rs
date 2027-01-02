@@ -46,7 +46,10 @@ enum State {
     Text,
     Separator(Label),
     Value(Label),
-    Hidden { quote: Option<char>, masked: bool },
+    Hidden {
+        quote: Option<char>,
+        masked: bool,
+    },
 }
 
 #[derive(Default)]
@@ -78,7 +81,14 @@ impl Redactor {
     }
 
     fn word(&mut self, word: &str) {
-        self.segment(word);
+        if self.command
+            && matches!(self.state, State::Text)
+            && ordinary_command_word(word, &self.previous, &self.space)
+        {
+            self.emit(word);
+        } else {
+            self.segment(word);
+        }
         self.previous = word.to_ascii_lowercase();
     }
 
@@ -106,6 +116,15 @@ impl Redactor {
                 }
                 self.state = State::Text;
                 match label {
+                    // A status in plain command output, never an OAuth assignment.
+                    Label::Secret
+                        if self.command
+                            && self.previous == "state:"
+                            && !self.space.contains('\n')
+                            && matches!(part, "open" | "closed" | "merged") =>
+                    {
+                        self.emit(part);
+                    }
                     Label::Secret => self.secret_value(part),
                     Label::Authorization => self.authorization_value(part),
                 }
@@ -115,6 +134,10 @@ impl Redactor {
     }
 
     fn text(&mut self, part: &str) {
+        if self.command && part.eq_ignore_ascii_case("author:") {
+            self.emit(part);
+            return;
+        }
         if let Some(parts) = parse_label(part) {
             let kind = label_kind(parts.key, &self.previous)
                 .or_else(|| {
@@ -405,7 +428,8 @@ fn segment_prints_secrets(words: Vec<&str>) -> bool {
         "env" => args.iter().all(|a| a.starts_with('-') || a.contains('=')),
         "export" | "declare" | "typeset" => args.is_empty() || has("-p") || has("-x"),
         "set" => args.is_empty(),
-        "cat" | "bat" | "less" | "more" | "head" | "tail" | "strings" | "xxd" | "nl" => {
+        "cat" | "bat" | "less" | "more" | "head" | "tail" | "strings" | "xxd" | "nl" | "grep"
+        | "rg" | "sed" | "awk" | "cut" | "sort" | "jq" | "yq" | "od" | "hexdump" | "diff" => {
             args.iter().any(|a| secret_file(a))
         }
         "base64" => has("-d") || has("--decode") || has("-D"),
@@ -441,14 +465,27 @@ fn secret_file(arg: &str) -> bool {
         return false;
     }
     let base = arg.rsplit('/').next().unwrap_or(arg).to_ascii_lowercase();
-    base.starts_with(".env")
+    (base.starts_with(".env")
+        && !matches!(
+            base.as_str(),
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        ))
         || base.contains("credentials")
+        || base.starts_with("secrets.")
+        || arg.ends_with(".kube/config")
+        || arg.ends_with(".docker/config.json")
         || base.ends_with(".pem")
         || base.ends_with(".key")
-        || base.starts_with("id_")
+        || (base.starts_with("id_") && !base.ends_with(".pub"))
         || matches!(
             base.as_str(),
-            ".netrc" | ".pgpass" | ".npmrc" | ".pypirc" | "grant.json"
+            ".netrc"
+                | ".pgpass"
+                | ".npmrc"
+                | ".pypirc"
+                | "grant.json"
+                | ".git-credentials"
+                | "auth.json"
         )
         || arg.contains("ZERON_RUN_FILE")
 }
@@ -647,14 +684,66 @@ fn redact_url(url: &str, scheme_end: usize) -> String {
     format!("{scheme}{authority}{path}{tail}")
 }
 
-fn looks_like_secret(token: &str) -> bool {
+fn known_token(token: &str) -> bool {
     if token.starts_with("eyJ") && token.contains('.') && token.len() > 20 {
         return true;
     }
-    if SECRET_PREFIXES
+    SECRET_PREFIXES
         .iter()
         .any(|p| token.starts_with(p) && token.len() >= p.len() + 8)
+}
+
+// Limit exceptions to plain command output. Labelled values, URL segments,
+// and diagnostic logs still go through the full redactor.
+fn ordinary_command_word(word: &str, previous: &str, space: &str) -> bool {
+    if word.len() < 32 || known_token(word) || word.contains(['=', ':', '/', '+']) {
+        return false;
+    }
+    let new_line = space.contains(['\n', '\r']);
+    if !new_line
+        && previous == "commit"
+        && matches!(word.len(), 40 | 64)
+        && word.bytes().all(|b| b.is_ascii_hexdigit())
     {
+        return true;
+    }
+    let previous = previous.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if matches!(previous, "bearer" | "basic")
+        || (!new_line && (label_kind(previous, "").is_some() || command_secret_key(previous)))
+    {
+        return false;
+    }
+    if word.len() == 36 && uuid::Uuid::try_parse(word).is_ok() {
+        return true;
+    }
+    let Some((stem, ext)) = word.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "md" | "txt"
+            | "rs"
+            | "toml"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "py"
+            | "luau"
+            | "png"
+            | "jpg"
+            | "svg"
+            | "pdf"
+    ) && stem.contains(['-', '_'])
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn looks_like_secret(token: &str) -> bool {
+    if known_token(token) {
         return true;
     }
     if token.starts_with(['/', '~', '.']) || token.matches('/').count() >= 3 {
@@ -952,6 +1041,122 @@ mod tests {
         );
         assert!(!out.contains("eyJ"), "{out}");
         assert!(!out.contains("0123456789abcdef0123"), "{out}");
+    }
+
+    #[test]
+    fn reading_secret_files_withholds_output_but_examples_and_public_keys_show() {
+        for command in [
+            "grep API .env.local",
+            "rg TOKEN .env",
+            "sed -n 1,5p ~/.aws/credentials",
+            "jq . ~/.docker/config.json",
+            "cat ~/.git-credentials",
+        ] {
+            assert!(command_prints_secrets(command), "{command}");
+        }
+        for command in [
+            "cat .env.example",
+            "cat ~/.ssh/id_ed25519.pub",
+            "grep TODO src/main.rs",
+        ] {
+            assert!(!command_prints_secrets(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn ordinary_command_output_preserves_files_and_identifiers() {
+        let listing = "-rw-r--r-- 1 user staff 11374 Oct 30 14:21 DEEPMERGE_PATCH_CLAUDE_R1_20261030.md\n\
+            ENROLLMENT_LINK_FORMAT_VALIDATION_20261029.md\n\
+            2026-12-11-slate-groups-drag-review-notes-v2.md\n\
+            commit c71f2c42f8a9e3b1d4f6a7c8e9b0a1d2e3f4a5b6\n\
+            id 550e8400-e29b-41d4-a716-446655440000\nstate: open\nauthor: someone";
+        assert_eq!(redact_command_output(listing), listing);
+    }
+
+    #[test]
+    fn camel_case_credentials_stay_masked_in_compact_and_pretty_json() {
+        for redact in [redact_output, redact_command_output] {
+            for label in [
+                "accessToken",
+                "refreshToken",
+                "sessionToken",
+                "secretAccessKey",
+            ] {
+                for separator in [":", ": ", ":\n  "] {
+                    let field = |value: &str| format!(r#"{{"{label}"{separator}"{value}"}}"#);
+                    assert_eq!(redact(&field("short")), field(REDACTED));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_exceptions_do_not_override_secret_contexts() {
+        for label in [
+            "accessToken",
+            "refreshToken",
+            "sessionToken",
+            "secretAccessKey",
+            "auth",
+            "session",
+            "key",
+            "state",
+            "MY_CUSTOM_VAR",
+        ] {
+            assert_eq!(
+                redact_command_output(&format!("{label}=short")),
+                format!("{label}=[redacted]")
+            );
+        }
+        for value in [
+            "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5",
+            "ghp_DEEPMERGE_PATCH_CLAUDE_R1_20261030.md",
+            "eyJfirst.second_0123456789abcdefgh.md",
+            "0123456789abcdef0123456789abcdef01234567",
+        ] {
+            assert_eq!(redact_command_output(value), REDACTED);
+            assert_eq!(
+                redact_command_output(&format!("https://example.org/{value}")),
+                "https://example.org/[redacted]"
+            );
+        }
+        for value in [
+            "DEEPMERGE_PATCH_CLAUDE_R1_20261030.md",
+            "550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert_eq!(
+                redact_command_output(&format!("token: {value}")),
+                "token: [redacted]"
+            );
+            assert_eq!(
+                redact_command_output(&format!("https://example.org/{value}")),
+                "https://example.org/[redacted]"
+            );
+        }
+        assert_eq!(redact_command_output("state=open"), "state=[redacted]");
+        assert_eq!(redact_command_output("state: 7"), "state: [redacted]");
+        assert_eq!(redact_output("state: open"), "state: [redacted]");
+        assert_eq!(redact_output("Author: x"), "Author: [redacted]");
+        assert_eq!(redact_command_output("author=x"), "author=[redacted]");
+        assert_eq!(
+            redact_command_output("commit\n0123456789abcdef0123456789abcdef01234567"),
+            "commit\n[redacted]"
+        );
+        let hex = "0123456789abcdef0123456789abcdef01234567";
+        for prefix in [
+            "commit= ",
+            "commit value=",
+            "commit: ",
+            "token: ",
+            "digest ",
+        ] {
+            assert_eq!(
+                redact_command_output(&format!("{prefix}{hex}")),
+                format!("{prefix}[redacted]")
+            );
+        }
+        let listing = "token\nDEEPMERGE_PATCH_CLAUDE_R1_20261030.md";
+        assert_eq!(redact_command_output(listing), listing);
     }
 
     #[test]
