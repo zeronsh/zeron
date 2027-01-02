@@ -153,7 +153,7 @@ class AppModel(private val app: Application) {
             if (persistsNewSession) drafts.save(Drafts.NEW_SESSION, value) else volatileNewSessionText = value
         }
 
-    var newSessionImages: List<sh.zeron.android.ui.StagedImage> = emptyList()
+    var newSessionAttachments: List<sh.zeron.android.ui.StagedAttachment> = emptyList()
 
     var lastDraft: NewSessionDraft = storedDraft()
         set(value) {
@@ -372,7 +372,7 @@ class AppModel(private val app: Application) {
         }
         lastDraft = NewSessionDraft()
         newSessionText = ""
-        newSessionImages = emptyList()
+        newSessionAttachments = emptyList()
     }
 
     val accountName: String
