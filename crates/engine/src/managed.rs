@@ -1325,6 +1325,8 @@ impl Engine {
             crate::update_trial::commit_without_a_profile(&config);
         }
         let trial_config = config.clone();
+        let local_account = engine.local_account();
+        let mut auth_state = engine.auth.watch_state();
         let boot = engine.spawn_boot(
             config.clone(),
             lock,
@@ -1338,7 +1340,6 @@ impl Engine {
             },
         );
 
-        let mut auth_state = engine.auth.watch_state();
         let mut assembly = engine.state();
         let synced = engine.workspace_scope == WorkspaceScope::Synced;
         let mut stop_requested = false;
@@ -1351,6 +1352,10 @@ impl Engine {
             }
             () = stop_after_quit(engine.runtime.clone(), quit.clone()) => {
                 tracing::info!("the app quit and nothing is pending: stopping");
+                Ok(())
+            }
+            _ = crate::wait_for_local_switch(auth_state.clone(), engine.workspace_scope, local_account.as_ref()) => {
+                tracing::info!("local workspace account changed; stopping background engine");
                 Ok(())
             }
             _ = crate::wait_for_signed_out(&mut auth_state), if synced => {

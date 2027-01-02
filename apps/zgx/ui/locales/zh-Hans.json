@@ -1192,7 +1192,7 @@
       },
       "keep_chats_local": {
         "label": "将对话保留在此设备上",
-        "description": "保持登录，但此设备的对话、对话列表和项目不会同步到 Zeron 的服务器。你的其他设备看不到它们，此设备也看不到其他设备的。切换时 Zeron 会重启其引擎。",
+        "description": "在此设备上为当前账号和组织保留独立的本地工作区。Zeron 会复制尚未导入的缓存对话和项目（最多 512 MiB、10,000 项），本地更改不会上传。退出登录或关闭此选项后，该工作区将隐藏。切换时会重启引擎。",
         "terms": "同步 本地 离线 隐私 服务器 云端 上传 对话 记录 设备 sync synced local only offline private privacy server cloud upload chats transcripts devices"
       },
       "error_reporting": {

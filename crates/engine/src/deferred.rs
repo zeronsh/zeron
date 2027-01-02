@@ -128,6 +128,14 @@ impl DeferredEngine {
         })
     }
 
+    pub(crate) fn local_account(&self) -> Option<crate::profile::LocalAccount> {
+        self.initial_profile
+            .as_ref()?
+            .as_ref()?
+            .local_account
+            .clone()
+    }
+
     pub fn state(&self) -> watch::Receiver<DeferredState> {
         self.state.clone()
     }

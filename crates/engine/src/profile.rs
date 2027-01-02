@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeron_proto::WorkspaceScope;
 
@@ -15,6 +16,7 @@ const LEGACY_UPLOADS_OWNER_FILE: &str = "legacy-uploads-owner.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineProfile {
     scope: WorkspaceScope,
+    pub(crate) local_account: Option<LocalAccount>,
     device_root: PathBuf,
     store_root: PathBuf,
     uploads_root: PathBuf,
@@ -22,7 +24,57 @@ pub struct EngineProfile {
     user_id: String,
 }
 
+/// The identity which may see an account's on-device workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalAccount {
+    org: String,
+    user: String,
+}
+
+impl LocalAccount {
+    pub fn from_state(state: &crate::AuthState) -> Option<Self> {
+        Some(Self {
+            org: state.org_id()?.to_owned(),
+            user: state.user()?.id.clone(),
+        })
+    }
+
+    pub fn matches(&self, state: &crate::AuthState) -> bool {
+        state.org_id() == Some(&self.org) && state.user().is_some_and(|user| user.id == self.user)
+    }
+
+    fn root(&self, data_dir: &Path) -> PathBuf {
+        let mut key = Sha256::new();
+        key.update((self.org.len() as u64).to_be_bytes());
+        key.update(&self.org);
+        key.update(&self.user);
+        data_dir
+            .join("profiles")
+            .join("accounts")
+            .join(format!("{:x}", key.finalize()))
+    }
+}
+
 impl EngineProfile {
+    pub(crate) fn account_local(data_dir: &Path, owner: LocalAccount) -> Result<Self, EngineError> {
+        // A lossy path mapping could pick up another account's synced cache.
+        for id in [&owner.org, &owner.user] {
+            if id.is_empty() || sanitize_path_id(id) != *id {
+                return Err(EngineError::Other("invalid local account identity".into()));
+            }
+        }
+        let store_root = owner.root(data_dir);
+        Ok(Self {
+            scope: WorkspaceScope::Local,
+            device_root: data_dir.to_owned(),
+            uploads_root: store_root.join("uploads"),
+            store_root,
+            org_id: owner.org.clone(),
+            user_id: owner.user.clone(),
+            local_account: Some(owner),
+        })
+    }
+
     pub fn local(data_dir: &Path) -> Result<Self, EngineError> {
         let profile_id = load_or_create_local_profile_id(data_dir)?;
         let store_root = data_dir.join("profiles").join("local");
@@ -33,6 +85,7 @@ impl EngineProfile {
             store_root,
             org_id: LOCAL_ORG_ID.to_string(),
             user_id: profile_id,
+            local_account: None,
         })
     }
 
@@ -56,6 +109,7 @@ impl EngineProfile {
             store_root,
             org_id: org_id.to_string(),
             user_id: user_id.to_string(),
+            local_account: None,
         }
     }
 
