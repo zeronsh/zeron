@@ -24,6 +24,8 @@ export type Turn = {
 	wake_failed: boolean?,
 	held: boolean?,
 	setup: boolean?,
+	-- When its host last finished a turn without it being interrupted (the sessions list, which arrives before the chat's rows catch up).
+	done: number?,
 }
 
 local function stage_words(stage: string?): string?
@@ -95,6 +97,10 @@ end
 
 function M.of(t: Turn): State?
 	if not t.streaming then
+		return nil
+	end
+	if not t.sending and t.done and t.started and t.started > 0 and t.started <= t.done then
+		-- Its host finished this turn: the rows here are behind, not interrupted.
 		return nil
 	end
 	local s = t.cloud
