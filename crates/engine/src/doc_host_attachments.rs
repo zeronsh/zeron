@@ -751,7 +751,12 @@ impl DocHost {
             && !self.bytes_on_their_way(missing)
     }
 
-    pub(super) fn fail_queued_row(&self, handle: &Arc<ChatDocHandle>, row: &QueuedMessage) -> bool {
+    pub(super) fn record_queued_row_rejection(
+        &self,
+        handle: &Arc<ChatDocHandle>,
+        row: &QueuedMessage,
+        resolution: &str,
+    ) -> bool {
         let prompt = super::queued_message_prompt(&row.text, &row.attachments);
         let Some(mut request) = self.request_from_chat_row(&handle.chat_id, &prompt) else {
             return false;
@@ -769,17 +774,24 @@ impl DocHost {
             based_on: None,
             expires_at: Some(now + CLOUD_COMMAND_TTL_MS),
             status: SessionCommandStatus::Rejected,
-            resolution: Some("attachments never arrived".into()),
+            resolution: Some(resolution.into()),
         };
         let recorded = handle.doc.queue_command(&entry).and_then(|()| {
             handle.doc.set_command_status(
                 &entry.id,
                 SessionCommandStatus::Rejected,
-                Some("attachments never arrived"),
+                Some(resolution),
             )
         });
         if let Err(err) = recorded {
-            tracing::warn!(chat = %handle.chat_id, row = %row.id, %err, "lost row not recorded");
+            tracing::warn!(chat = %handle.chat_id, row = %row.id, %err, "rejected row not recorded");
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn fail_queued_row(&self, handle: &Arc<ChatDocHandle>, row: &QueuedMessage) -> bool {
+        if !self.record_queued_row_rejection(handle, row, "attachments never arrived") {
             return false;
         }
         match handle.doc.take_queued(&row.id) {
