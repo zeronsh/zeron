@@ -34,3 +34,17 @@ test("acronym, scattered, and long non-matching queries resolve accurately", fun
 	expect(app:error()).to_be_nil()
 	expect(app:has(`"Refresh models"`)).to_be(false)
 end)
+
+test("a page without a search_min keeps the two-character search threshold", function()
+	local app = mount("command_palette_order_fixture.luau")
+	app:resize(900, 600)
+	app:frames(10)
+	app:type("role:textbox", ".")
+	app:frames(10)
+	local before = (app:state("test_palette_searches") :: any) or {}
+	expect(table.find(before, ".")).to_be(nil)
+	app:type("role:textbox", "d")
+	app:frames(10)
+	local searches = (app:state("test_palette_searches") :: any) or {}
+	expect(table.find(searches, ".d") ~= nil).to_be(true)
+end)
