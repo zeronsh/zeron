@@ -1507,3 +1507,28 @@ fn truncated_tool_diff_shows_truncation_notice() {
         d.text
     );
 }
+
+#[test]
+fn file_links_draw_as_plain_text_and_unknown_targets_are_not_links() {
+    let mut w = worker(390.0);
+    let text = "See [transcript.rs](zeron-file:crates/ui/src/transcript.rs), the [docs](https://example.com/docs), or [slack](slack://channel).".to_owned();
+    w.input = debug_input(vec![DebugEntry { id: "u".into(), user: false, text, streaming: false }], false);
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert_eq!(d.links.len(), 2, "{:?}", d.links);
+    assert!(matches!(d.links[0].kind, display::LinkKind::File { .. }), "{:?}", d.links[0]);
+    assert!(matches!(d.links[1].kind, display::LinkKind::Web { .. }), "{:?}", d.links[1]);
+    let file = &d.links[0];
+    assert!(
+        d.runs
+            .iter()
+            .filter(|r| r.baseline > file.y && r.baseline <= file.y + file.h && r.x < file.x + file.w && r.x + r.width > file.x)
+            .all(|r| r.color != display::ColorRole::Link),
+        "file painted as a link"
+    );
+    let web = &d.links[1];
+    assert!(
+        d.runs.iter().any(|r| r.color == display::ColorRole::Link && r.baseline > web.y && r.baseline <= web.y + web.h),
+        "web link not accented"
+    );
+}

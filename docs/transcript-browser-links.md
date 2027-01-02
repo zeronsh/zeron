@@ -14,6 +14,62 @@ Only explicit HTTP(S) web addresses without embedded credentials, control charac
 
 macOS uses its integrated WebKit browser. Linux uses WebKitGTK and requires the [Linux browser runtime packages](reference/linux-browser.md). If that runtime is unavailable, the Browser tab displays an error; its external-browser button and the link's external action remain explicit alternatives. Platforms without an integrated implementation use the system browser for valid web links.
 
+## Files and links on the phone (iOS, Android)
+
+The phone's core uses the same `zeron_proto::links`; `LinkHit.kind` says what a
+tapped link is and the app only dispatches: web ⇒ in-app browser (`mailto:` ⇒ the
+system's mail app, on iOS and Android); a chat ⇒ opens that chat; a localhost link ⇒ the in-app
+**preview screen**; a file, `sandbox:` or `zeron-file:` path ⇒ the read-only
+**file viewer** (long-press: Copy path); anything else is not a link. `mailto:`
+is the only target handed to the OS; nothing else ever is.
+
+- **Localhost.** `localhost:<port>` is rewritten to the chat's machine's preview
+  host and loaded in a webview of its own, whose traffic goes through the
+  phone's own `127.0.0.1` HTTP CONNECT proxy and a direct P2P stream to that
+  machine — no TURN, no relay, so a network that blocks P2P can't show it (the
+  screen says so). See `docs/preview-networking.md` ("Phone viewer proxy", iOS)
+  and `apps/android/README.md` ("Localhost previews").
+- **Files.** The viewer reads through `CoreClient.pathsMetadata` / `readFile`
+  (`ReadWorkspaceFile` inside the chat's folder, `ReadHostFile` outside), colours
+  text with the core's highlighter and lands on the link's line, highlighting its
+  range; a binary, too large or missing file says why. The core can also read a
+  file's bytes (`CoreClient.readFileBytes`, `isImage` for a PNG, JPEG, GIF or
+  WebP), when `readFile` says binary. **Both phone viewers draw a picture.**
+  - **Android:** decoded to at most 3072 px on a side, pinch or double tap to
+    zoom, drag to move; one named `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` is
+    drawn up to 10 MiB, though text stops at 8 MiB; a file that is not a picture,
+    or that the core can't read as bytes, still reads "No preview for this file".
+  - **iOS:** one `readFileBytes` call per open, off the main thread, a spinner
+    meanwhile; the picture is fitted to the screen with pinch-zoom, pan and
+    double-tap, and a caption gives its size in pixels, type and bytes (a huge
+    photo is decoded down to 4096 px). A binary that isn't a picture, an older
+    computer (`Unsupported`), an unknown folder (`Other`) or bytes that don't
+    decode still read "Binary file". A picture between 8 and 10 MiB, which the
+    text read refuses as too large, is tried through the bytes call by its
+    extension (png, jpg, jpeg, gif, webp); over 10 MiB it is "Too large".
+  - An animated GIF or WebP shows its first frame.
+- **Finding files.** The core has the resolver of the desktop
+  (`CoreClient.resolveLinks`: as written, repeated head, the agent's `cd`
+  folders, a search by name, a name in two places is `ambiguous`; no
+  `remote_outside`, as every chat is on another machine). **The apps do not call
+  it yet**: inline code and tool rows on the phone are not links, and a path
+  is opened as written.
+
+The client's `read_file_bytes` and the phone core's `readFileBytes` read a host file whole through `ReadHostFileChunk`.
+
+### Known limits on the phone
+
+- **The phone apps don't call `resolveLinks` yet** (the FFI is there): inline
+  code and tool rows are not links on iOS or Android, and a path is opened as
+  written.
+- **Android has not been built here** (no SDK on this machine; the picture
+  viewer is not built or run by this PR's checks either): its code is
+  written to the same contract and untested on a device. The iOS preview
+  screen and file viewer still need checking by hand on a device.
+- **Not done:** TURN for phone previews.
+
+Validation: `cargo test -p zeron-client -p zeron-mobile -p zeron-preview`.
+
 ## Reproducible validation
 
 The fixture uses synthetic chat data, temporary app storage, and a local HTTP server. Its Markdown corpus includes short and long URLs, misleading labels, rejected destinations, Unicode, and tables:

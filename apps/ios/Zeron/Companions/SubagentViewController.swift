@@ -46,6 +46,18 @@ final class SubagentViewController: UIViewController {
         list.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         list.accessibilityIdentifier = "subagent-transcript"
         list.onSubagent = { [weak self] doc, title, running in self?.openNested(doc, title: title, running: running) }
+        list.onOpenChat = { [weak self] id in
+            guard let self, id != self.rootChatId else { return }
+            self.openLinkedChat(id, app: self.app)
+        }
+        list.onOpenFile = { [weak self] file in
+            guard let self else { return }
+            self.presentFile(file, chatId: self.rootChatId, app: self.app)
+        }
+        list.onOpenLocalhost = { [weak self] port, url in
+            guard let self else { return }
+            self.presentLocalhostPreview(chatId: self.rootChatId, url: url, port: port, app: self.app)
+        }
         list.alpha = 0
         view.addSubview(list)
         setContentScrollView(list, for: .top)

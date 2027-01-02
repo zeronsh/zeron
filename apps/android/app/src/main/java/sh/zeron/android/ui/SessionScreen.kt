@@ -1,5 +1,6 @@
 package sh.zeron.android.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -89,9 +90,11 @@ import sh.zeron.android.transcript.TranscriptActions
 import sh.zeron.android.transcript.TranscriptState
 import uniffi.zeron_core.ComposerState
 import uniffi.zeron_core.ConnectivityState
+import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.SendState
 import uniffi.zeron_core.SessionHandle
 import uniffi.zeron_core.TranscriptLoad
+import uniffi.zeron_core.classifyLink
 
 private data class TextSheet(val title: String, val text: String, val mono: Boolean)
 
@@ -106,6 +109,7 @@ fun SessionScreen(
     onOpenSideChat: (String) -> Unit = {},
     onOpenChat: (String) -> Unit = {},
     onOpenTerminal: (chatId: String, terminalId: String?) -> Unit = { _, _ -> },
+    onOpenPreview: (chatId: String, url: String) -> Unit = { _, _ -> },
     onOpenSubagent: (parentId: String, docId: String, title: String, running: Boolean) -> Unit = { _, _, _, _ -> },
     openCompanion: String? = null,
     sendOnOpen: String? = null,
@@ -163,6 +167,7 @@ fun SessionScreen(
     val scope = rememberCoroutineScope()
     var sheet by remember { mutableStateOf<TextSheet?>(null) }
     var viewing by remember { mutableStateOf<ImageBitmap?>(null) }
+    var viewingFile by remember(chatId) { mutableStateOf<LinkKind.File?>(null) }
     val actions = remember(chatId) {
         suspend fun load(ref: String): ImageBitmap? {
             val device = handle.composer().host.deviceId
@@ -172,16 +177,35 @@ fun SessionScreen(
             }.getOrNull()
         }
         val open: (String) -> Unit = { ref -> scope.launch { load(ref)?.let { viewing = it } } }
-        TranscriptActions(
-            openUrl = { url ->
-                val uri = Uri.parse(url)
-                when (uri.scheme) {
-                    "http", "https" -> CustomTabsIntent.Builder().build().launchUrl(context, uri)
-                    "zeron-preview" -> uri.getQueryParameter("ref")?.let(open)
-                    "zeron-chat" -> uri.getQueryParameter("id")?.takeIf { it != chatId }?.let(onOpenChat)
-                    else -> runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+        val openWeb: (String) -> Unit = { url ->
+            val uri = Uri.parse(url).normalizeScheme()
+            when (uri.scheme) {
+                "http", "https" -> CustomTabsIntent.Builder().build().launchUrl(context, uri)
+                "mailto" -> try {
+                    context.startActivity(Intent(Intent.ACTION_SENDTO, uri))
+                } catch (e: ActivityNotFoundException) {
+                    model.toast("No mail app")
                 }
-            },
+            }
+        }
+        val openKind: (LinkKind) -> Unit = { kind ->
+            when (kind) {
+                is LinkKind.ImagePreview -> open(kind.reference)
+                is LinkKind.Chat -> {
+                    if (kind.id != chatId) {
+                        if (model.row(kind.id) != null) onOpenChat(kind.id)
+                        else model.toast("That chat isn't in this workspace")
+                    }
+                }
+                is LinkKind.Web -> openWeb(kind.url)
+                is LinkKind.Localhost -> onOpenPreview(chatId, kind.url)
+                is LinkKind.File -> viewingFile = kind
+                LinkKind.Unknown -> {}
+            }
+        }
+        TranscriptActions(
+            openUrl = { url -> openKind(classifyLink(url)) },
+            openLink = { hit -> openKind(hit.kind) },
             loadImage = ::load,
             showText = { title, text, mono -> sheet = TextSheet(title, text, mono) },
             openImage = open,
@@ -375,6 +399,7 @@ fun SessionScreen(
     }
 
     viewing?.let { ImageViewer(it) { viewing = null } }
+    viewingFile?.let { FileViewer(core, chatId, it) { viewingFile = null } }
 
     if (showCompanions) {
         CompanionsSheet(

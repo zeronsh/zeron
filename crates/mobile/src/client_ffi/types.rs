@@ -50,6 +50,44 @@ impl From<zc::ClientError> for CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PreviewTarget {
+    pub proxy_port: u16,
+    pub url: String,
+    pub hostname: String,
+}
+
+impl From<zc::PreviewTarget> for PreviewTarget {
+    fn from(target: zc::PreviewTarget) -> Self {
+        Self {
+            proxy_port: target.proxy_port,
+            url: target.url,
+            hostname: target.hostname,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
+pub enum PreviewError {
+    #[error("no service of the device listens on that port")]
+    NoService,
+    #[error("the device hosting the chat is offline")]
+    DeviceOffline,
+    #[error("the direct path or the local preview proxy is unavailable")]
+    DirectUnavailable,
+}
+
+impl From<zc::PreviewError> for PreviewError {
+    fn from(error: zc::PreviewError) -> Self {
+        match error {
+            zc::PreviewError::NoService => PreviewError::NoService,
+            zc::PreviewError::DeviceOffline => PreviewError::DeviceOffline,
+            zc::PreviewError::DirectUnavailable => PreviewError::DirectUnavailable,
+        }
+    }
+}
+
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CoreConfig {
     pub edge_url: String,

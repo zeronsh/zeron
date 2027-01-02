@@ -30,4 +30,17 @@ impl From<zeron_doc::DocError> for ClientError {
     }
 }
 
+impl ClientError {
+    pub(crate) fn host_failure(method: &str, message: &str) -> Self {
+        ClientError::HostError(format!("{method}: {message}"))
+    }
+
+    pub(crate) fn host_failure_of(&self, method: &str) -> Option<&str> {
+        match self {
+            ClientError::HostError(text) => text.strip_prefix(method)?.strip_prefix(": "),
+            _ => None,
+        }
+    }
+}
+
 pub type Result<T, E = ClientError> = std::result::Result<T, E>;
