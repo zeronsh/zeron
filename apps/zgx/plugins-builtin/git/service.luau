@@ -89,10 +89,20 @@ local function trim(s: string): string
 end
 
 local folders: { string } = {}
-local function among(cwd: string): boolean
+
+local function path_key(path: string): string
+	if not string.match(path, "^%a:[/\\]") then
+		return path
+	end
+	local drive = string.upper(string.sub(path, 1, 2))
+	return drive .. string.gsub(string.sub(path, 3), "[/\\]+", "/")
+end
+
+local function among(key: string): boolean
 	for _, f in folders do
+		f = path_key(f)
 		local root = if string.sub(f, -1) == "/" then string.sub(f, 1, -2) else f
-		if cwd == root or string.sub(cwd, 1, #root + 1) == root .. "/" then
+		if key == root or string.sub(key, 1, #root + 1) == root .. "/" then
 			return true
 		end
 	end
@@ -100,19 +110,23 @@ local function among(cwd: string): boolean
 end
 
 local function check_cwd(cwd: any): string
-	if type(cwd) ~= "string" or cwd == "" or string.sub(cwd, 1, 1) ~= "/" then
+	if type(cwd) ~= "string" or cwd == "" then
 		error("no_checkout: This chat has no folder to look in", 0)
 	end
-	for part in string.gmatch(cwd, "[^/]+") do
+	local key = path_key(cwd)
+	if string.sub(key, 1, 1) ~= "/" and not string.match(key, "^%a:/") then
+		error("no_checkout: This chat has no folder to look in", 0)
+	end
+	for part in string.gmatch(key, "[^/]+") do
 		if part == "." or part == ".." then
 			error("no_checkout: This chat has no folder to look in", 0)
 		end
 	end
-	cwd = if #cwd > 1 and string.sub(cwd, -1) == "/" then string.sub(cwd, 1, -2) else cwd
-	if not among(cwd) then
+	cwd = if string.sub(cwd, 1, 1) == "/" and #cwd > 1 and string.sub(cwd, -1) == "/" then string.sub(cwd, 1, -2) else cwd
+	if not among(key) then
 		folders = zeron.folders():await() or {}
 	end
-	if not among(cwd) then
+	if not among(key) then
 		error("not_a_checkout: That folder isn't one of this device's chats or projects", 0)
 	end
 	return cwd
