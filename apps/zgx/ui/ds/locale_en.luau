@@ -1,3 +1,5 @@
+-- Made by tools/i18n.py from ui/locales/en.json: don't edit. The design
+-- system's English, for a VM with no catalog yet (ds/locale.luau).
 -- zgx-lint: allow(*)
 return {
 	["language.system"] = "System",
@@ -530,6 +532,8 @@ return {
 	["ds.markdown.copied"] = "Copied",
 	["ds.markdown.view_named"] = "View {name}",
 	["ds.markdown.done"] = "Done",
+	["ds.markdown.footnote_ref"] = "Footnote {n}",
+	["ds.markdown.footnote_back"] = "Back to reference {n}",
 	["ds.mermaid.show_source"] = "Show source",
 	["ds.mermaid.show_diagram"] = "Show diagram",
 	["ds.mermaid.failed"] = "Couldn't draw this diagram: {reason}",
