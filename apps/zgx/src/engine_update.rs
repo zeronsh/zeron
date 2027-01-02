@@ -20,10 +20,24 @@ fn record(stale: bool, ours: bool) -> Value {
     Value::record([("stale", Value::Bool(stale)), ("ours", Value::Bool(ours))])
 }
 
+/// When a build was installed: the seconds after its commit in its id
+/// (`<commit>.<exe mtime>`), none when unknown.
+fn installed_at(id: &str) -> Option<u64> {
+    id.rsplit_once('.')?.1.parse().ok().filter(|t| *t > 0)
+}
+
+/// Stale: the engine on disk is a newer build than the running one (a
+/// different build whose age can't be told counts as newer). An older one on
+/// disk never replaces a newer one running.
 pub fn judge(running: Option<&str>, on_disk: Option<&str>, started: Option<&str>) -> (bool, bool) {
-    let stale = match on_disk {
-        None => false,
-        Some(disk) => running != Some(disk),
+    let stale = match (running, on_disk) {
+        (_, None) => false,
+        (Some(run), Some(disk)) if run == disk => false,
+        (Some(run), Some(disk)) => match (installed_at(run), installed_at(disk)) {
+            (Some(run), Some(disk)) => disk > run,
+            _ => true,
+        },
+        (None, Some(_)) => true,
     };
     let ours = running.is_some() && running == started;
     (stale, ours)
@@ -131,7 +145,18 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             while generation.get() == mine {
                 let bin = config.startable().map(std::path::Path::to_path_buf);
                 let on_disk = match bin {
-                    Some(bin) => build_of(bin).await,
+                    Some(bin) => {
+                        // (The binary may be a wrapper whose stamp stays put
+                        // while the engine under it is replaced: a cached
+                        // answer that differs is asked again.)
+                        let cached = build_of(bin.clone()).await;
+                        if cached.is_some() && cached != running {
+                            ASKED.with(|a| a.borrow_mut().take());
+                            build_of(bin).await
+                        } else {
+                            cached
+                        }
+                    }
                     None => None,
                 };
                 let started = manager::started_build(config);
@@ -221,7 +246,19 @@ mod tests {
         assert_eq!(judge(Some("a.1"), Some("a.1"), Some("a.1")), (false, true));
         assert_eq!(judge(Some("a.1"), Some("a.2"), Some("a.1")), (true, true));
         assert_eq!(judge(None, Some("a.2"), Some("a.1")), (true, false));
-        assert_eq!(judge(Some("b.9"), Some("a.2"), Some("a.1")), (true, false));
+        assert_eq!(judge(Some("b.9"), Some("a.2"), Some("a.1")), (false, false));
+        assert_eq!(judge(Some("b.2"), Some("a.9"), Some("a.1")), (true, false));
         assert_eq!(judge(Some("a.1"), None, None), (false, false));
+    }
+
+    #[test]
+    fn an_older_engine_on_disk_never_replaces_a_newer_one() {
+        let running = "8d4af830902a.1796339146";
+        let disk = "46450fa8d611.1796338173";
+        assert_eq!(judge(Some(running), Some(disk), Some(running)), (false, true));
+        assert_eq!(judge(Some(disk), Some(running), Some(disk)), (true, true));
+        // An age that can't be read: a different build still counts as newer.
+        assert_eq!(judge(Some("x.5"), Some("y"), Some("x.5")), (true, true));
+        assert_eq!(judge(Some("x.0"), Some("y.0"), Some("x.0")), (true, true));
     }
 }
