@@ -50,8 +50,20 @@ pub fn endpoint() -> Endpoint {
 }
 
 #[cfg(feature = "beta")]
-fn endpoint_with(_var: impl Fn(&str) -> Option<String>) -> Endpoint {
-    production()
+fn endpoint_with(var: impl Fn(&str) -> Option<String>) -> Endpoint {
+    let (Some(edge), Some(client)) = (var("ZERON_EDGE_URL"), var("ZERON_WORKOS_CLIENT_ID")) else {
+        return production();
+    };
+    let (edge, client) = (edge.trim().trim_end_matches('/'), client.trim());
+    if (edge, client) == (PRODUCTION.edge, PRODUCTION.client) {
+        return production();
+    }
+    Endpoint {
+        name: "custom",
+        edge: edge.into(),
+        client: client.into(),
+        port: var("ZERON_CALLBACK_PORT").and_then(|p| p.trim().parse().ok()).unwrap_or(PRODUCTION.port),
+    }
 }
 
 #[cfg(not(feature = "beta"))]
@@ -96,16 +108,44 @@ mod endpoint_tests {
     }
 
     #[cfg(feature = "beta")]
+    fn self_hosted_vars(key: &str) -> Option<String> {
+        match key {
+            "ZERON_EDGE_URL" => Some("https://zeron.example.com/".into()),
+            "ZERON_WORKOS_CLIENT_ID" => Some("client_self_hosted".into()),
+            "ZERON_CALLBACK_PORT" => Some("27642".into()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "beta")]
     #[test]
-    fn a_beta_build_is_production_only() {
-        for vars in [staging_vars as fn(&str) -> Option<String>, |_: &str| None] {
+    fn a_beta_build_is_production_unless_given_an_edge_and_its_client() {
+        let half = [
+            staging_vars as fn(&str) -> Option<String>,
+            |_: &str| None,
+            |key: &str| (key == "ZERON_EDGE_URL").then(|| "https://zeron.example.com".into()),
+            |key: &str| (key == "ZERON_WORKOS_CLIENT_ID").then(|| "client_self_hosted".into()),
+            |key: &str| match key {
+                "ZERON_EDGE_URL" => Some("https://edge.zeron.sh/".into()),
+                "ZERON_WORKOS_CLIENT_ID" => Some("client_01KWD0EAKZKD50YCQJNYSRE4BY".into()),
+                "ZERON_CALLBACK_PORT" => Some("27642".into()),
+                _ => None,
+            },
+        ];
+        for vars in half {
             let at = endpoint_with(vars);
             assert_eq!(
                 (at.name, at.edge.as_str(), at.client.as_str(), at.port),
                 ("production", "https://edge.zeron.sh", "client_01KWD0EAKZKD50YCQJNYSRE4BY", 27641)
             );
         }
-        assert_eq!(endpoint().edge, "https://edge.zeron.sh");
+        let at = endpoint_with(self_hosted_vars);
+        assert_eq!(
+            (at.name, at.edge.as_str(), at.client.as_str(), at.port),
+            ("custom", "https://zeron.example.com", "client_self_hosted", 27642)
+        );
+        let at = endpoint_with(|key| self_hosted_vars(key).filter(|_| key != "ZERON_CALLBACK_PORT"));
+        assert_eq!(at.port, 27641);
     }
 
     #[cfg(not(feature = "beta"))]
